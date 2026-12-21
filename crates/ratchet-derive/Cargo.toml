@@ -1,0 +1,11 @@
+[package]
+name = "ratchet-derive"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Syntactic summary derivation, body analysis, and code generation for Ratchet (no proc-macro dependency; reusable by a future compiler driver)"
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "parsing", "printing"] }

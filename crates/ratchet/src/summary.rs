@@ -1,0 +1,366 @@
+//! Derived summaries (§4) and registration data structures.
+//!
+//! Summaries are syntactic: macro-derived operation lists over field
+//! names. The elaborator resolves them against each component's field
+//! table (field classes are known there, not in the impl macro).
+
+use crate::{CallerInner, DeclaredSummary, Target};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// Visibility class of a pending slot (§1, §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vis {
+    Bypass,
+    Pipe,
+}
+
+impl Vis {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Vis::Bypass => "bypass",
+            Vis::Pipe => "pipe",
+        }
+    }
+}
+
+/// Which element(s) of a field an access touches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elem {
+    /// Whole field: a single slot, or a widened indexed access (§4 —
+    /// dynamic index widens to the whole field; no index reasoning).
+    Whole,
+    /// A literal-index element.
+    Index(usize),
+    /// The indexed-family parameter (§3): refined to a concrete index
+    /// per bound family entry at elaboration.
+    Family,
+}
+
+/// A syntactic reference to a field (pending slot, next field, or other),
+/// with element refinement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotRef {
+    pub field: String,
+    pub elem: Elem,
+}
+
+impl SlotRef {
+    pub fn new(field: &str, elem: Elem) -> Self {
+        SlotRef { field: field.to_string(), elem }
+    }
+}
+
+/// Call form at a call site (§3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallForm {
+    Call,
+    TryCall,
+    Rdy,
+}
+
+/// A call site inside an action body, through a `#[caller]` field.
+#[derive(Clone, Debug)]
+pub struct CallSite {
+    pub caller_field: String,
+    /// `Whole` = single caller field or dynamically-indexed caller array;
+    /// `Index(i)` = literal element; `Family` never occurs here.
+    pub elem: Elem,
+    pub form: CallForm,
+}
+
+/// One operation kind a checked `#[cl_pure]` helper applies through its
+/// single `&mut` parameter (§2 single-field form, audit fix A(a)). The
+/// `#[cl_pure]` macro derives these from the helper's checked body and
+/// emits a summary-descriptor function beside it; generated summary
+/// code at a call site `pure::f(&mut self.field, ...)` invokes the
+/// descriptor to charge exactly these parts to the calling action for
+/// the named field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelperOp {
+    ValidTest,
+    Peek,
+    ConsumedTest,
+    Set,
+    Consume,
+    PayloadWrite,
+    Take,
+    Get,
+    /// Plain read of the field value.
+    Read,
+    /// Whole-value write through the parameter (`*out = v`, field
+    /// assignment rooted at the parameter).
+    Write,
+    /// A dominating `try_consume()` before the set (§3): the slot is
+    /// freed on every path, excluded from derived `rdy`.
+    ConsumeBeforeSet,
+    /// Unclassifiable use of the parameter: charged conservatively
+    /// with all parts for the field.
+    All,
+}
+
+/// A derived summary (§4): six parts plus syntactic field reads/writes
+/// and call sites. Reads are split by kind (valid-test / peek /
+/// consumed-test) because §5's observable pairs are stated over kinds.
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub valid_tests: Vec<SlotRef>,
+    pub peeks: Vec<SlotRef>,
+    pub consumed_tests: Vec<SlotRef>,
+    pub set_writes: Vec<SlotRef>,
+    pub consume_writes: Vec<SlotRef>,
+    pub payload_writes: Vec<SlotRef>,
+    /// `take()` operations (resolved against field class later).
+    pub takes: Vec<SlotRef>,
+    /// `get()` operations (Poison state reads).
+    pub gets: Vec<SlotRef>,
+    /// Plain `self.field` reads not otherwise classified.
+    pub field_reads: Vec<String>,
+    /// Plain assignments `self.field = ..` / `self.field[i] = ..`.
+    pub field_writes: Vec<String>,
+    /// `&mut self.field` passed to a helper whose use of the parameter
+    /// was unclassifiable (§2 single-field form): charged
+    /// conservatively with all parts for that field.
+    pub helper_mut: Vec<String>,
+    /// Fields named by a `&mut self.field` checked-helper call (§2):
+    /// recorded even when the helper's derived ops are empty, so phase
+    /// writability of the named field is checked at elaboration.
+    pub helper_mut_fields: Vec<SlotRef>,
+    /// Whole-value writes through a helper's `&mut` parameter.
+    pub helper_writes: Vec<SlotRef>,
+    /// `&self.field` passed to a helper: charged reads.
+    pub helper_ref: Vec<String>,
+    pub calls: Vec<CallSite>,
+    /// Slots freed on every path before each set (§3): excluded from
+    /// derived `rdy`.
+    pub consume_before_set: Vec<SlotRef>,
+}
+
+impl Summary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Charge a checked helper's derived summary (§2 single-field
+    /// form) to this action for the field named at the call site.
+    /// Called by macro-generated summary code through the descriptor
+    /// function `#[cl_pure]` emits beside each checked helper.
+    pub fn charge_helper(&mut self, field: &str, elem: Elem, ops: &[HelperOp]) {
+        let r = SlotRef::new(field, elem);
+        if !self.helper_mut_fields.contains(&r) {
+            self.helper_mut_fields.push(r.clone());
+        }
+        for op in ops {
+            match op {
+                HelperOp::ValidTest => self.valid_tests.push(r.clone()),
+                HelperOp::Peek => self.peeks.push(r.clone()),
+                HelperOp::ConsumedTest => self.consumed_tests.push(r.clone()),
+                HelperOp::Set => self.set_writes.push(r.clone()),
+                HelperOp::Consume => self.consume_writes.push(r.clone()),
+                HelperOp::PayloadWrite => self.payload_writes.push(r.clone()),
+                HelperOp::Take => self.takes.push(r.clone()),
+                HelperOp::Get => self.gets.push(r.clone()),
+                HelperOp::Read => self.field_reads.push(field.to_string()),
+                HelperOp::Write => self.helper_writes.push(r.clone()),
+                HelperOp::ConsumeBeforeSet => self.consume_before_set.push(r.clone()),
+                HelperOp::All => self.helper_mut.push(field.to_string()),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldClass {
+    State,
+    Pending,
+    Next,
+    Caller,
+    Plain,
+}
+
+impl FieldClass {
+    pub fn name(&self) -> &'static str {
+        match self {
+            FieldClass::State => "#[state]",
+            FieldClass::Pending => "#[pending]",
+            FieldClass::Next => "#[next]",
+            FieldClass::Caller => "#[caller]",
+            FieldClass::Plain => "plain",
+        }
+    }
+}
+
+/// Field shape: single value, fixed array (length known at registration),
+/// or vec frozen at construct (cfg-sized; §1 fixed-size encoding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Single,
+    Array(usize),
+    Vec(usize),
+}
+
+impl Shape {
+    pub fn len(&self) -> usize {
+        match self {
+            Shape::Single => 1,
+            Shape::Array(n) | Shape::Vec(n) => *n,
+        }
+    }
+    pub fn is_single(&self) -> bool {
+        matches!(self, Shape::Single)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldInfo {
+    pub name: String,
+    pub class: FieldClass,
+    pub vis: Option<Vis>,
+    pub shape: Shape,
+    /// For a `#[next]` field `x_next`, the paired `#[state]` field `x`
+    /// if it exists.
+    pub paired_state: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    Once,
+    Commit,
+}
+
+/// Type-erased view of a caller field's binding state, for elaboration.
+pub trait CallerState {
+    fn target(&self) -> Option<Target>;
+    fn declared(&self) -> Option<DeclaredSummary>;
+}
+
+impl<A, R> CallerState for RefCell<CallerInner<A, R>> {
+    fn target(&self) -> Option<Target> {
+        self.borrow().target.clone()
+    }
+    fn declared(&self) -> Option<DeclaredSummary> {
+        self.borrow().declared.clone()
+    }
+}
+
+pub struct CompRecord {
+    pub name: String,
+    pub fields: Vec<FieldInfo>,
+    pub reset: Rc<dyn Fn()>,
+    pub auto_commit: Rc<dyn Fn()>,
+    pub clear: Rc<dyn Fn()>,
+}
+
+pub struct ActionRecord {
+    pub comp: usize,
+    pub name: String,
+    pub kind: ActionKind,
+    pub summary: Summary,
+    pub exec: Rc<dyn Fn()>,
+}
+
+pub struct MethodRecord {
+    pub comp: usize,
+    pub name: String,
+    pub summary: Summary,
+    pub guard: Summary,
+    pub vis: Option<Vis>,
+    pub family: bool,
+}
+
+pub struct CallerFieldRecord {
+    pub comp: usize,
+    pub name: String,
+    pub elem: Option<usize>,
+    pub state: Rc<dyn CallerState>,
+}
+
+/// Collects component/action/method registrations during `Sim::add`.
+/// Macro-generated code calls these methods.
+pub struct Registrar {
+    pub comps: Vec<CompRecord>,
+    pub actions: Vec<ActionRecord>,
+    pub methods: Vec<MethodRecord>,
+    pub caller_fields: Vec<CallerFieldRecord>,
+}
+
+impl Registrar {
+    pub fn new() -> Self {
+        Registrar {
+            comps: Vec::new(),
+            actions: Vec::new(),
+            methods: Vec::new(),
+            caller_fields: Vec::new(),
+        }
+    }
+
+    pub fn comp(
+        &mut self,
+        name: &str,
+        fields: Vec<FieldInfo>,
+        reset: Rc<dyn Fn()>,
+        auto_commit: Rc<dyn Fn()>,
+        clear: Rc<dyn Fn()>,
+    ) -> usize {
+        let id = self.comps.len();
+        self.comps.push(CompRecord {
+            name: name.to_string(),
+            fields,
+            reset,
+            auto_commit,
+            clear,
+        });
+        id
+    }
+
+    pub fn action(
+        &mut self,
+        comp: usize,
+        name: &str,
+        kind: ActionKind,
+        summary: Summary,
+        exec: Rc<dyn Fn()>,
+    ) {
+        self.actions.push(ActionRecord {
+            comp,
+            name: name.to_string(),
+            kind,
+            summary,
+            exec,
+        });
+    }
+
+    pub fn method(
+        &mut self,
+        comp: usize,
+        name: &str,
+        summary: Summary,
+        guard: Summary,
+        vis: Option<Vis>,
+        family: bool,
+    ) {
+        self.methods.push(MethodRecord {
+            comp,
+            name: name.to_string(),
+            summary,
+            guard,
+            vis,
+            family,
+        });
+    }
+
+    pub fn caller_field(
+        &mut self,
+        comp: usize,
+        name: &str,
+        elem: Option<usize>,
+        state: Rc<dyn CallerState>,
+    ) {
+        self.caller_fields.push(CallerFieldRecord {
+            comp,
+            name: name.to_string(),
+            elem,
+            state,
+        });
+    }
+}

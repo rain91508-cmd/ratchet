@@ -1,0 +1,14 @@
+[package]
+name = "ratchet-macros"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Thin proc-macro shell over ratchet-derive: #[cl_component], #[cl_impl], #[cl_pure]"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+ratchet-derive = { path = "../ratchet-derive" }
+syn = "2"

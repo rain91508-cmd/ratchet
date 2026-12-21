@@ -1,0 +1,1185 @@
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.9)
+
+v0.9 (2026-12-21): the nine-item sweep ruled and landed (single
+clock/sync reset §6; poison `uninit` §1; single-writer `#[next]`
+§1; one `vis` class per family §3; no `#[reset = expr]` §1;
+indexed widening kept §4; FL out of scope §10; formal direction
+noted, plain-Rust base §12; MVP ordered, built, and green —
+§12); helper purity enforced via macro-visible helpers (§2);
+array-`Next` pairing, shape mismatch an error (§1); DelayPipe
+slot count and `vis` form corrected to the implemented design
+(§7); testbench pseudo-actions per interface, `tick_parts`
+normative (§9); `up_count` caution (§4). Post-v0.8 audit:
+associated functions only from `#[cl_pure]`-checked impls, and
+`#[cl_pure]` carries the `&mut` single-field form (§2).
+v0.8 (2026-12-21): audit pass over v0.7 — summaries distinguish
+read kinds (valid-test / peek / consumed-test) and §5's
+observable pairs are stated completely over them (§4, §5);
+BypassQueueCL's marker enters `deq`'s guard (§7); DelayPipe
+middle slots are `vis = pipe`, advance tail-to-head (§7);
+component types are `cfg`-dependent, so `cfg`-sized arrays are
+stateable (§1, §3); the may-set "guard refinement" escape is
+deleted (there is none) and consume-before-set is repaired with
+`try_consume` (§1, §3); smaller: per-lifecycle consume rule,
+commit state-read restriction, guard `consumed()` tests, the
+bypass refill bubble (§1, §3, §5, §6).
+v0.7 (2026-12-21): pending slots split *valid* from *consumed* —
+consume is a claim, not a clear; readers are order-free against
+consume; at most one consume action per slot per component;
+clearing deferred to end of COMMIT; `set` legal on a consumed
+slot (§1, §3, §5, §6). Multi-`#[commit]` item dissolved (§11).
+v0.6 (2026-12-21): audit pass over v0.5 plus two rulings — the
+schedule DAG is *defined* as derived edges + `vis`-generated edges
++ accepted witnesses (§5); pending slots carry a visibility class
+(`bypass`/`pipe`) declared at the setting callee or on the field,
+generating the sequence edges automatically (§1, §3, §5);
+consume-before-set requires dominance (§3, §4); §8 backpressure
+gate moved to `up_process`; component storage is elaboration-time
+fixed-size only — no dynamic containers (§1); interface arrays
+and indexed callee families defined, summaries materialize at
+`bind` as declared ⊇ derived (§3); `Next` clearing order and
+`take()` rules (§1, §6).
+v0.5 (2026-12-21): audit pass over v0.4 — per-slot lifecycle
+sequencing replaces kind-level pending edges (§5); explicit guards
+may read pending validity, and slots consumed before they are set
+in a body are excluded from derived `rdy` (§3, §4); external calls
+are pseudo-actions in the DAG (§5, §9); auto-commit precedes
+`#[commit]`, explicit writes override (§1, §6); reset recurses and
+consumes its cycle (§1, §6); call-restriction holes closed (§2, §4);
+§8 output held in a pending slot until accepted. Unique call site
+per method (§3): arbitration is explicit code, not scheduler
+semantics.
+v0.4 (2026-12-21): audit pass over v0.3 (derived summaries distinguish
+set-writes from consume-writes; `rdy` read sets and call-site set
+inheritance defined; `Next<T>` defined); `#[state]` defaults replace
+the reset branch (§1, §6); pending assignment sugar (§1); call
+restriction — interface or pure functions only (§2); the schedule is
+*derived* from RAW dependencies and `order` constraints are optional
+assertions that cannot change result or timing (§5); stdlib queues
+redefined by behavior, not order edges (§7).
+v0.3 (2026-12-21): `#[pending]` fields are `Pending<T>` slots with
+set/valid/peek/consume semantics; callee `rdy` is derived from
+pending validity (§1, §3); call forms `rdy()` / `call` / `try_call`
+defined, calls return immediately and never block (§3).
+v0.2 (2026-12-21): access sets are *derived* from typed bodies, not
+declared in `#[once]` annotations (§4, §5, §11.1).
+
+Purpose: **Ratchet** (named 2026-12-21 — it advances one tooth per
+cycle and cannot slip backward; the design began as an
+investigation of Anthropic's Rattle and is built on plain Rust,
+§12) defines a syntax with the *feature set* of PyMTL3's CL level
+(as used in the gem5 O3 CL models and codified in the author's
+`pymtl3-modeling` skill), without replicating
+PyMTL3's syntax. Where PyMTL3 leaves semantics undefined, this spec
+defines them; every such divergence is marked **[defined]**.
+
+Source feature inventory: `SKILL.md` (CL sections) and
+`CL_MODELING_CHECKLIST.md` in that skill. Rule numbers R14–R37 below
+refer to the checklist.
+
+---
+
+## 1. Component
+
+A CL component is a Rust struct marked `#[cl_component]`, built by a
+`construct` function. Size-affecting parameters are const generics;
+everything else is a `Config` struct (the `cfg_` convention, R31, is
+kept as field naming inside `Config`). A component type is
+**`cfg`-dependent**: its declaration is elaborated with `cfg` in
+scope as an elaboration constant, exactly as if `cfg` fields were
+const generics — so a field may be sized by either
+(`data: [T; cfg.depth]`, `send: [Caller<I>; cfg.n_ports]`),
+`construct(cfg)` returns the dependent type `Component(cfg)`, and
+`Sim::new(..)` carries it. This is what makes §3's `cfg`-sized
+interface arrays stateable under §1's fixed-size rule: once `cfg`
+is given, every size is a fixed elaboration constant.
+
+```rust
+#[cl_component]
+pub struct QueueCL<T, const N: usize> {
+    #[state]   data: [T; N] = uninit,
+    #[state]   head: u32 = 0,
+    #[state]   tail: u32 = 0,
+    #[state]   count: u32 = 0,
+    #[next]    count_next: Next<u32>,     // pair of `count`
+    #[pending] pop_req: Pending<()>,
+    #[pending] push_req: Pending<T>,
+}
+
+impl QueueCL<T, N> {
+    pub fn construct(cfg: Config) -> Self { .. }
+}
+```
+
+Field classes replace PyMTL3's naming prefixes (`state_*`, `pending_*`,
+`next_*`) with checked declarations:
+
+| Class | PyMTL3 | Written by | Read by | Lifetime |
+|---|---|---|---|---|
+| `#[state]` | `state_*` | `#[commit]` only | callee methods, `#[once]`, `#[commit]` | across cycles |
+| `#[pending]` | `pending_*` | callee methods, `#[once]` | callee methods, `#[once]`, `#[commit]` | until consumed; cleared at COMMIT |
+| `#[next]` | `next_*` | `#[once]` only | `#[once]`, `#[commit]` | one cycle, committed at the edge |
+
+### State defaults — there is no reset branch
+
+Every `#[state]` field is declared with a default value, or with
+`uninit` for state that has no hardware reset value (SRAM and
+register-file contents; reading it before a write is a simulation
+error — poison, the CL-honest form of X **[ruled 2026-12-21:
+poison, not X-propagation — the value domain stays two-valued]**).
+A model that reads a location which may be unwritten tracks
+validity explicitly (a valid-bit array alongside the data — the
+structure the hardware itself has when correctness depends on
+it). Defaults are const expressions and may use
+`Config`/const generics (`#[state] pc: u64 = cfg.reset_pc;`).
+
+- The default **is** the reset value. A component starts in its
+  default state; no reset cycle is needed to reach a known state.
+  `cfg`-dependent defaults are evaluated in `construct` and the
+  component stores its `Config`, so the generated reset reapplies
+  the captured values.
+- If a reset signal is asserted, its behavior is **generated**:
+  state := defaults, every `#[pending]` slot invalidated, every
+  `#[next]` valid bit cleared — recursively, into every
+  subcomponent. The reset **consumes the cycle**: ONCE does not
+  run in a reset tick (§6). The designer writes no reset code,
+  and `#[commit]` has no reset branch or reset parameter (§6).
+  R17 (every state variable assigned in the reset branch) is
+  discharged by construction — there is no branch to forget one in.
+- Plain (unclassified) fields — subcomponents, `#[caller]` fields,
+  configuration — are construct-time only: set in `construct`,
+  never written afterwards. Their contents follow their own
+  classes (a subcomponent's `#[state]` fields are that component's
+  business).
+- A field whose power-on value must differ from its reset value
+  is deliberately inexpressible **[ruled 2026-12-21: no
+  `#[reset = expr]` override in this version]** — power-on is
+  reset, as a language limit. A model needing the distinction
+  models it explicitly (a boot-value field consumed on the
+  first cycle). The override can be added later without
+  breaking models written under this rule.
+
+### `Next<T>`
+
+A `#[next]` field `x_next` paired with a `#[state]` field `x` has
+type `Next<T>`: a value plus a valid bit. Pairing is by name and
+shape: `x_next: Next<T>` pairs with `x: T`, including array state
+(`regs_next: Next<[i64; 8]>` with `regs: [i64; 8]` — the
+register-file writeback shape). An `x_next` whose `x` exists but
+with a mismatched shape is an **elaboration error, never a silent
+non-pairing [ruled 2026-12-21, after the MVP silently dropped
+exactly this commit]**; an `x_next` with no `x` at all is a
+standalone next field, read explicitly in `#[commit]`.
+
+```rust
+x_next = v;          // write: sets the value and the valid bit
+x_next.valid()       // written this cycle?
+x_next.peek()        // the value (requires valid)
+x_next.take()        // the value, and clear the valid bit — a
+                     // forwarding block uses this to suppress
+                     // the auto-commit (§8). On an invalid
+                     // field it is a hard error, as peek() is.
+```
+
+- Auto-commit: at the edge, `x := x_next` **iff `x_next.valid()`**.
+  Auto-commit runs *before* `#[commit]` blocks, so an explicit
+  commit write to `x` overrides the auto-committed value (§6);
+  `take()` suppresses it entirely. An unwritten `#[next]` field
+  leaves `x` unchanged (hold) — the valid bit is what
+  distinguishes "not written" from "written with the held
+  value," which PyMTL3 models by making `next_*` an `Option`.
+- The valid bit is cleared at the **end** of COMMIT, after
+  auto-commit and after `#[commit]` blocks (§6): a commit block
+  reading `x_next` sees the value produced by last cycle's ONCE.
+  A `#[next]` field has no default and needs none: its resting
+  state is "not written."
+- Single writer per cycle (checklist R14b) **[ruled 2026-12-21:
+  no declared writer priority and no combine function]** — two
+  `#[once]` blocks writing the same `#[next]` field is an
+  elaboration error (§5), not an ordering question. An override
+  shape (flush beats normal path) is written as an `if/else`
+  inside the one writer block, where the priority is program
+  order, visible at the site.
+
+### Pending slots
+
+A `#[pending]` field has type `Pending<T>` (`T: Copy`) — a single
+slot with **two independent bits**, replacing PyMTL3's
+`Option`/flag-variable idiom. *Valid* and *consumed* are separate
+states: consumption is a claim, not a clear.
+
+```rust
+slot.set(v);        // requires !slot.valid() || slot.consumed()
+slot.valid()        // -> bool: a value is present (set, not yet cleared)
+slot.consumed()     // -> bool: the value has been claimed
+slot.peek()         // -> &T: read (any number of readers, before
+                    // or after consumption — same value)
+slot.peek_mut()     // -> &mut T: payload update (requires valid
+                    // and not consumed)
+slot.consume()      // -> T: claim the value; sets consumed, does
+                    // NOT clear valid. The slot is invalidated at
+                    // the end of COMMIT (§6)
+slot.try_consume()  // -> Option<T>: consume iff valid; on an
+                    // invalid slot, no-op returning None. After
+                    // it, the slot is invalid-or-consumed on
+                    // every path (§3)
+slot = v;           // assignment sugar for set(v); reading the slot
+                    // in value position is sugar for peek()
+```
+
+Rules:
+
+- **At most one consume action per slot, in the whole component.**
+  The consume logic for a slot is standalone — exactly one action
+  (a callee method, a `#[once]` block, or a `#[commit]` block)
+  contains its `consume()`, checked at elaboration from the
+  derived summaries (§4). Everyone else reads with `peek()`.
+  Dropping a request in `#[commit]` is `consume()` and discard the
+  result — explicit, never a silent clear.
+- **Readers are order-free against consume.** Because consume
+  does not clear valid, a reader sees the value whether it runs
+  before or after the consumer, in ONCE or in COMMIT. This is
+  what makes multi-block readers (and multi-`#[commit]`
+  components, §11) safe without ordering machinery: "last
+  consumer clears" is discharged by the consumed bit and the
+  COMMIT clearing rule, not by read/consume ordering.
+- **A second `consume()` of the same lifecycle, `peek()` /
+  `consume()` on an invalid slot, `peek_mut()` on a consumed
+  slot, and `set()` on a valid unconsumed slot are hard errors**
+  (asserted in simulation; contract violations in the formal
+  layer). Within the unique consumer action, consume → set →
+  consume is legal: the set starts a new lifecycle, and the
+  second consume claims that one. An unconsumed
+  request can never be silently overwritten, and a missing
+  request can never be silently read — the R20 bug class is
+  unrepresentable, not just checked.
+- **`set()` on a valid *consumed* slot is legal**: the new value
+  replaces the claimed one and clears the consumed bit — a new
+  lifecycle. Same-cycle forwarding chains (consume, then set)
+  work through the consumed bit, not through invalidation.
+- **Direct assignment is `set()`.** `slot = v` has identical
+  semantics and classifies identically in the derived summary
+  (a *set-write*, §4). Mutating the payload in place
+  (`slot.peek_mut().x = v`) is a third, distinct operation: an
+  in-place update that requires the slot valid and unconsumed,
+  preserves both bits, and is recorded as a *payload-write* —
+  neither a set-write nor a consume-write (§4). A payload-write
+  must be sequenced before the slot's consume (§5): mutating a
+  claimed value is a model bug.
+- `invalidate()` — drop any value, no questions — is reserved to
+  the generated reset (§1, §6). Model code never calls it.
+- A value set in cycle N's ONCE phase and not consumed there is
+  still valid for cycle N+1's COMMIT (§6); a consumed slot is
+  invalidated at the end of COMMIT (§6), never mid-phase, so no
+  reader in any phase observes a half-cleared state.
+- Reset invalidates every `#[pending]` slot (§6).
+- Latest-wins overwriting is deliberately inexpressible with
+  `Pending<T>`; a value that is meant to be overwritten every cycle
+  is a register, modeled as `#[next]`/`#[state]`.
+- Flag-style pendings (PyMTL3's `pending_x_valid: bool` + separate
+  data fields) are `Pending<()>` for a pure request, or one
+  `Pending<Payload>` carrying the data — never a bool plus loose
+  fields that can disagree with it.
+- **Visibility class.** A slot may carry `vis = bypass | pipe`,
+  declared on the setting callee method (§3) or on the field for
+  internal slots. The class states whether the slot's readers in
+  the same cycle see the new value (`bypass`) or the carried-over
+  one (`pipe`), and the elaborator generates the corresponding
+  sequence edges for every reader automatically (§5). Undeclared
+  slots fall back to witness assertions or ambiguity rejection
+  (§5).
+
+### Fixed-size storage — no dynamic containers
+
+Every field of a component is a fixed-size structure whose size
+is determined at elaboration, from `cfg` and const generics:
+scalars, fixed arrays `[T; N]`, structs, tuples, enums. There are
+no growable containers in component storage — no `Vec`, no hash
+map, no Python-dict analogue. A bounded collection is a fixed
+array plus an explicit `#[state]` count (the queue shape of §7);
+an associative lookup is a fixed array searched explicitly, or a
+declared structure — never an invisible CAM. Elaboration itself
+(`construct`, the testbench) is ordinary code and may use `Vec`
+and friends as scratch — an array accumulated in a `Vec` during
+`construct` is frozen into a `[T; N]` field, `N` a `cfg` value,
+before `construct` returns; the restriction is on what a
+constructed component *holds*. Message and payload types are struct-shaped —
+named fields, fixed layout (PyMTL3's `@dataclass` rule R28);
+a Python dataclass is the right mental model, a Python dict is
+not a type here.
+
+## 2. Phase-typed `self` — the state discipline is a type rule
+
+PyMTL3 enforces the layer discipline with an AST checker
+(`cl_checker`, R14–R20). Here it is enforced by what `self` *is* in
+each kind of function:
+
+| Function kind | `self` view | May write | May read |
+|---|---|---|---|
+| `#[callee]` method | `CalleeSelf` | `#[pending]` | `#[state]`, `#[pending]` |
+| `#[once]` block | `OnceSelf` | `#[pending]`, `#[next]` | `#[state]`, `#[pending]`, `#[next]` |
+| `#[commit]` block | `CommitSelf` | `#[state]`, `#[pending]` (consume only) | all own fields |
+| any other `fn` | — | nothing | `#[state]` (pure query) |
+
+Consequences, by construction rather than by checker:
+
+- R14 (each state variable written in exactly one place): a `#[state]`
+  field can only be written inside `#[commit]`, and two `#[commit]`
+  blocks writing the same field is a compile error.
+- R19 (callee methods only buffer to `pending_*`): a callee method
+  has no handle with which to write `#[state]`.
+- R16/R18 (no interface calls in `@update_ff`): `CommitSelf` has no
+  caller-interface fields (§3), so there is nothing to call.
+- Cross-component state modification is impossible except through a
+  callee method, i.e. through the pending buffer — the Pending Buffer
+  pattern is the only pattern the types admit.
+
+### Call restriction — no unexpected effects
+
+A `#[once]`, `#[callee]`, or `#[commit]` body may only:
+
+- access its own component's fields directly (every effect is a
+  syntactic field path in the body itself),
+- use the built-in slot operations of §1,
+- call **caller interfaces** (`#[once]` bodies only; `#[callee]`
+  bodies make no interface calls at all, and `CommitSelf` has none
+  to call), whose effects enter through the interface's effect
+  summary (§3, §4), or
+- call **pure functions**: parameters by value or shared reference,
+  result by return value, no mutation outside their own locals.
+  A helper taking a *shared* reference to a field (`f(&self.req)`)
+  charges that field's reads to the caller.
+  The one relaxation: a helper taking `&mut` of a *single field*,
+  called as `pure::f(&mut self.val_next)` — the field is named at
+  the call site, so the effect is visible there, and the helper's
+  own derived summary for that field (all six parts, §4) is
+  charged to the caller. The field must be writable in the caller's
+  phase: `&mut` of a `#[state]` field from a `#[once]` or
+  `#[callee]` body is rejected, exactly as a direct write is (§2
+  table).
+
+Forbidden: helpers that take the whole phase view (or the whole
+component) and write fields behind the call site, and mutable
+globals/statics anywhere in component code. Those are effects that
+neither the derived-set computation (§4) nor a reader can see at
+the call site — "changing a variable unexpectedly." With this
+restriction, derivation is a purely local computation over each
+body plus interface summaries; there is no helper-shaped hole for
+an undeclared dependency to hide in.
+
+**Purity is enforced, not trusted [ruled 2026-12-21].** In
+PyMTL3 a helper stops being pure invisibly — closure capture, a
+module global, a mutated list argument — and surfaces as
+schedule-order dependence. Here, a helper must be
+**macro-visible**: either a method on the component (its body is
+checked and its summary derived like any action's), or a function
+inside a module annotated `#[cl_pure]`, where every function body
+in the module is checked: no `static`, no thread-local, no
+`unsafe`, no interior-mutability types (`RefCell`, `Cell`, `Rc`,
+…) in signatures or locals. A `#[cl_pure]` function takes
+parameters by value or shared reference, **or exactly one `&mut`
+parameter** — the single-field form above: the call site names
+the field (`pure::accumulate(&mut self.val_next, ...)`), the
+helper's summary for that field is derived from its checked body
+and charged to the caller, and the field must be writable in the
+caller's phase. Call sites enforce the **path shape**: a
+free-function call inside a body must be spelled `pure::foo(...)`
+— any path with a `pure` segment before the final one — or be a
+`self.` method. Associated functions (`Msg::decode`) are legal
+only from a `#[cl_pure]`-checked impl (an impl block inside a
+`#[cl_pure]` module, or itself annotated `#[cl_pure]`), spelled
+with the `pure` path segment like any other checked helper
+(`pure::Msg::decode(...)`); language value constructors
+(`Some`, `Ok`) are exempt. Any other call target is rejected.
+Payload and state types are plain data — no interior-mutability
+fields — so a helper receiving values has no mutation channel
+except the globals the module check forbids. The residual hole
+is deliberate circumvention (an unannotated `mod pure` with an
+impure function), which is the `unsafe` boundary: visible in
+review, not an accident of refactoring. The `#[sched_seed]`
+permutation hook (§5) remains the runtime net.
+
+## 3. Interfaces — `#[callee]` and caller fields
+
+`CalleeIfcCL` (with `@non_blocking`) becomes a method whose `rdy`
+is **derived, not hand-written**:
+
+```
+rdy(method) = (every #[pending] slot in the method's derived
+               *set-write* set (§4) is currently invalid or
+               consumed, excluding slots the body consumes
+               before setting)
+              ∧ (the method's explicit guard, if any)
+```
+
+The formula ranges over **set-writes only**. Derived summaries
+distinguish set-writes from consume-writes (§4) and record, per
+slot, whether the slot is **freed on every path** before each
+set: either a `consume()` of it dominates every set *and* the
+explicit guard implies the slot is valid at entry (a dominating
+consume of an invalid slot faults, so dominance alone does not
+make the method callable), or a `try_consume()` (§1) dominates
+every set — after it the slot is invalid-or-consumed on every
+path, no guard condition needed. Either form requires the body
+to be the slot's unique consumer action (§1); a method that
+consumes a slot whose consumer lives elsewhere is rejected by
+that rule before `rdy` derivation ever sees it. A method that only *consumes*
+a slot (an ack/accept method) is not required to find it
+invalid — its readiness is the guard's business — and a method
+that frees a slot on every path before setting it is callable
+whenever the guard holds; its summary marks that slot
+consume-before-set and the formula skips it. The set is a
+may-set: a method that sets slot A *or* slot B depending on its
+argument requires both invalid-or-consumed. Conservative and
+safe, and there is **no escape**: a guard is ANDed with the
+derived half, so it can only narrow readiness, never relax it.
+A method that needs per-target readiness is split into one
+method per target.
+
+The derived half — the half PyMTL3 modelers write by hand, and get
+wrong (R20: a guard that forgets to check pending-slot availability
+silently loses requests) — is never written again. The explicit
+guard, written with `#[callee(rdy = ...)]`, ranges over `#[state]`
+**and pending tests** (`slot.valid()` and `slot.consumed()` —
+never payload values): readiness that is a disjunction over state
+and pending exists and must be expressible, e.g. a bypass queue's
+`deq`, ready when `count > 0 || push_req.valid()`. Pending tests
+in the guard join `rdy`'s read set (§4) with their read kinds,
+so §5 orders them against sets and consumes like any other read.
+
+```rust
+impl QueueCL<T, N> {
+    #[callee(rdy = self.count < N as u32)]   // explicit guard;
+    pub fn enq(&mut self, msg: T) {          // derived half adds:
+        self.push_req.set(msg);              //   push_req invalid
+    }
+
+    #[callee(rdy = self.count > 0)]
+    pub fn deq(&mut self) -> T {
+        let v = self.data[self.head as usize];
+        self.pop_req.set(());                // pop is buffered, not applied
+        v
+    }
+
+    #[callee(rdy = self.count > 0)]
+    pub fn peek(&self) -> T {               // pure: sets no pending,
+        self.data[self.head as usize]        // pending half is `true`
+    }
+}
+```
+
+### Call forms and call semantics
+
+A call through a caller interface (or from the testbench) **returns
+immediately and never blocks**. It executes inline at the call site,
+in the ONCE phase, in schedule order (§5, §6); a return value is
+available to the caller's next statement in the same cycle. There is
+no "return when ready": waiting is expressed by retrying in a later
+cycle — the ready/valid handshake, not a blocking call. (Blocking
+calls exist only at FL level, i.e. plain functions.)
+
+Three forms, for the three things a caller needs to know:
+
+| Form | Meaning |
+|---|---|
+| `ifc.rdy()` | Pure query: would a call now be accepted? No side effects. |
+| `ifc.call(args)` | The transfer. **Requires** `rdy()` true at the call point; `call` evaluates `rdy()` at the call point in simulation and faults if it is false (in the formal layer, a proof obligation). Returns the method's return value. |
+| `ifc.try_call(args)` | Atomic test-and-transfer: evaluates `rdy()` at the call point; if true, executes the method and returns `true` / `Some(retval)`; if false, **no side effects** and returns `false` / `None`. |
+
+- The caller knows a call was made **from `try_call`'s return
+  value**, locally — PyMTL3 has no equivalent: there, knowledge that
+  a transfer happened is only the control flow of having reached
+  `s.send(msg)` inside an `if s.send.rdy():` branch, and the test
+  can go stale between the test and the call (an earlier call in
+  the same block setting the same slot is the common case).
+  `try_call` collapses test and transfer into one operation, which
+  is what the hardware handshake does.
+- `call` is for sites that have established readiness structurally
+  (e.g. immediately after a `consume()` freed the slot, or under a
+  `rdy()` test with no intervening call). `rdy()` alone is for
+  selection: choosing among several *downstream* interfaces
+  before committing to one — `try_call` commits, so selection
+  must query first. (An arbiter does not poll requesters with
+  `rdy()`; requesters call the arbiter's callee interfaces, and
+  the arbiter tests its own pending slots' validity, §3 below.)
+- Message types are ordinary Rust types: a `struct`/`enum`
+  (PyMTL3's `@dataclass` rule R28), `Bits<N>` when the message is
+  destined for an RTL boundary, `Option<T>` for optional fields.
+  `Type=None` (arbitrary Python object) has no equivalent and is not
+  needed: the type is the Rust type.
+
+A `CallerIfcCL` is a field holding the callee interface of another
+component. Connection is made in `construct` with `bind`, which
+forwards calls and guards (PyMTL3's `//=` on interfaces):
+
+```rust
+pub struct Top {
+    queue: QueueCL<Msg, 4>,
+    #[caller] recv: Caller<EnqIfc<Msg>>,   // Top's own callee, forwarded
+    #[caller] send: Caller<DeqIfc<Msg>>,   // calls out to a downstream callee
+}
+
+impl Top {
+    pub fn construct(cfg: Config) -> Self {
+        let queue = QueueCL::construct(cfg);
+        bind(recv, queue.enq);            // calls to Top.recv land in queue.enq
+        ..
+    }
+}
+```
+
+A `Caller<I>` type carries interface `I`'s effect summary (the
+`#[pending]`/`#[next]` fields a call may read/write); `bind` checks
+it against the target method's derived set (§4).
+
+An **interface type** (`EnqIfc<T>`, `DeqIfc<T>`, …) is a named
+declaration listing method signatures — names, argument and return
+types, which methods carry guards, and each method's visibility
+class (§1) for the slots it sets. A component provides an
+interface by defining matching `#[callee]` methods; a `Caller<I>`
+may be bound to any component providing `I`. The declaration is
+the contract a caller is compiled against. Effect summaries
+materialize at `bind`: an interface declaration can only carry an
+abstract shape (it cannot name the target's `#[pending]` fields,
+which are the target's own), so `bind` computes the target's
+derived summary (§4) and checks **declared ⊇ derived** — the
+declaration must cover everything the target may do; a target
+whose derived summary exceeds the declaration is a `bind` error.
+Scheduling then uses the derived summary (the tighter one).
+
+### Unique call site — arbitration is explicit
+
+**Each callee method of each component instance has exactly one
+calling action in the entire hierarchy**: one `#[once]` block, or
+the testbench. Within that action the method may be called any
+number of times (program order and per-call `rdy` govern, §3);
+across actions, never. `bind` aliases collapse — a forwarded
+callee inherits its forwarder's call site as its one site — and a
+helper containing an interface call may itself be called from
+only one action. Elaboration checks the call graph and rejects a
+method with two calling actions, naming both.
+
+Consequences:
+
+- No interface is ever contended, so the schedule needs no
+  arbitration semantics and §5's invariance has no exceptions.
+  A method's effects enter exactly one action's derived summary.
+- Where several requesters need one service, the designer inserts
+  an explicit **arbiter component**: one callee interface per
+  requester (each uniquely called by its requester), and one
+  `#[once]` block that selects a requester and makes the single
+  downstream call. The policy — fixed priority, round-robin (a
+  `#[state]` field), weighted, grant-locking — is ordinary,
+  visible, testable code, not a scheduler property. A stdlib
+  `ArbiterCL` provides the common policies.
+- In an `order` assertion (§5), `M(x)` denotes the unique action
+  containing x's call site — well-defined only because of this
+  rule.
+
+### Interface arrays and indexed families
+
+`cfg` values are **elaboration-time constants**: supplied when
+the program starts, frozen before the first tick. Structure is
+built from them freely, and what cannot happen is a structure
+that resizes from a value computed during simulation.
+
+- **Caller arrays**: `#[caller] send: [Caller<I>; cfg.n]`, bound
+  in a `construct` loop (`bind(send[i], ports[i].enq)`). A call
+  site may index an array with a *dynamic* index
+  (`send[idx].try_call(..)`): all elements share one interface
+  type and summary shape, so the site contributes that summary
+  once, and per-slot sequencing applies per instance at run
+  time. Unique call site is per method *per instance*; the one
+  textual site serves all instances.
+- **Indexed callee families**: one component may provide a
+  family `recv[i]`, `i in 0..cfg.n` — an array of callee entries
+  on one component, each a distinct method identity with its own
+  unique call site and its own slots (`pending.req[i]`). `bind`
+  takes a **bind-time index** (`bind(req[i], arb.recv_at(i))`);
+  since the index is an elaboration constant at the binding,
+  derivation keeps per-element precision (no §4 widening —
+  widening applies to dynamic indices inside a body). This is
+  what multi-port components and `ArbiterCL` (one `recv[i]` per
+  requester) are built from. A family carries **one `vis` class
+  for all entries [ruled 2026-12-21]** — a differently-timed
+  port is a separate named method outside the family. Per-index
+  classes (declared on the slot array, checked at `bind`,
+  required uniform across dynamically indexed caller arrays)
+  are a recorded future extension, not in this version.
+- Arrays of components are the composition form of the same
+  idea (`[QueueCL::construct(cfg); N]`, PyMTL3's
+  `[CalleeIfcCL(..) for _ in range(n)]`).
+
+## 4. `#[once]` — the `@update_once` equivalent
+
+```rust
+#[once]
+pub fn up_count(&mut self) {
+    if self.push_req.valid() && !self.pop_req.valid() {
+        self.count_next = self.count + 1;   // via the #[next] pair of count
+    }
+}
+// derived summary: reads {pending.push_req, pending.pop_req},
+//                  next-writes {next.count_next}
+```
+
+Caution **[added 2026-12-21, found by the MVP build]**: this
+shape composes only when the slots it tests are `vis = bypass`.
+Under `vis = pipe`, a reader of `push_req.valid()` is sequenced
+*before* the setting action, so `up_count` sees the previous
+cycle's validity and cannot count the same-cycle push. The
+stdlib queues therefore maintain `count` in `#[commit]`, where
+the consumed slots are visible directly; a `#[once]` count block
+is for bypass-class hand-offs.
+
+- A `#[once]` block runs **exactly once per cycle**, in the once phase
+  (§6). It may call caller interfaces and callee methods of other
+  components; the call executes inline at the call site.
+- Pure combinational CL logic (PyMTL3's "CL pure-comb template") is a
+  `#[once]` block, or simply a callee method with no `#[pending]`
+  write. There is no `@update` at CL level.
+- **Access sets are derived, not declared.** The elaborator computes
+  each action's **derived summary** over `#[pending]`/`#[next]`
+  fields from its typed body: field accesses through the phase-typed
+  `self` view (§2) are static field paths, and the call restriction
+  (§2) guarantees every effect is visible in the body or enters
+  through an interface summary — so the sets are exact by
+  construction, from a purely local computation. A summary has six
+  parts: *reads*, *set-writes*, *consume-writes*, *payload-writes*
+  (§1), *next-writes*, and *next-takes* (§1); and per pending slot
+  it marks *consume-before-set* (§3) — the slot is freed on every
+  path before each set. Reads are split **by kind** —
+  *valid-tests*, *peeks* (payload reads), and *consumed-tests* —
+  because §5's observable pairs are stated over kinds: a
+  consumed-test observes the consume, a peek observes a
+  payload-write, a valid-test observes neither. The distinctions matter:
+  derived `rdy` (§3) ranges over set-writes minus
+  consume-before-set slots, while the schedule (§5) uses all six
+  parts. Rules:
+  - An indexed access (`pending.ops[tid]`) widens to the whole
+    field. This is deliberately conservative: two blocks setting
+    `pending.ops[tid]` at provably disjoint indices are rejected
+    as two sets of one slot (§5), and two actions consuming
+    disjoint elements are likewise rejected by the
+    unique-consumer rule (§1) over the widened field.
+    **[Ruled 2026-12-21: widening stays; no index reasoning in
+    the elaborator.]** The sanctioned shape for per-thread (or
+    per-port) pending state is an array of *components*, one per
+    thread, each with its own slot fields — disjointness by
+    construction, summaries exact per instance, as the indexed
+    callee family (§3) already does on the interface side. A
+    shared slot array remains legal where one action owns all
+    elements. The rejection is the price of not tracking
+    indices, and it is a rejection, never a mis-schedule;
+    index-aware summaries can be added later without
+    invalidating models written this way.
+  - A single-field helper (`f(&mut self.val_next)`, §2) charges
+    that field to the caller at the call site, in the parts the
+    helper's own summary uses. A helper taking a shared reference
+    to a field charges reads. Pure helpers contribute nothing.
+  - Operations executed in a loop inside one body are one
+    occurrence in the body's sequence (§5); how many times they
+    execute is a run-time matter, policed by the valid-bit
+    assertions (§1), not by the summary.
+  - A **call site** inside a body contributes the callee interface's
+    effect summary to the containing action's summary, plus — for
+    `rdy()` and `try_call` — the guard's reads (below). `try_call`'s
+    writes are may-writes: they happen only on acceptance. Call
+    sites are not separate schedule entries; they execute inside
+    the containing block's schedule slot (§5).
+  - The read set of a `rdy` evaluation (`M(x.rdy)`, and the guard
+    evaluation inside `try_call`) is the explicit guard's reads
+    (state reads and pending-validity tests, §3) **union the
+    validity and consumed state of every slot in x's set-write
+    set** — the derived pending half of `rdy` (§3) is a real
+    read, and §5 orders other actions against it.
+  - A body that reaches `#[pending]`/`#[next]` storage through raw
+    pointers or `unsafe`, bypassing the phase view, forfeits
+    derivation: it is rejected, unless it carries a declared set
+    backed by a formal-layer proof.
+  - `reads = [...]` / `writes = [...]` may still be written on
+    `#[once]` as an optional **assertion**, checked against the
+    derived summary — documentation that cannot drift, never the
+    source of truth.
+  (PyMTL3 recovers these sets by AST analysis of signals, and they
+  are *invisible* for the Python variables CL models actually use —
+  the gap `PendingVarCheckPass` was written to close, by name-pattern
+  inference. Derivation from typed field paths is the same idea made
+  exact.)
+- The one place a set is still *declared* is a `#[caller]` interface
+  type (§3): the target method's body is not visible at the call
+  site, so the interface carries its effect summary — with the same
+  six parts — and `bind` checks that summary against the target's
+  derived summary. Declaration at the interface boundary only,
+  verified where the body is known.
+
+## 5. The schedule is derived; `order` constraints are assertions
+
+The ONCE-phase schedule is **constructed from the derived summaries
+(§4), not written by the designer**. Per variable kind, the
+dependency edges are:
+
+- **`Pending<T>` slot** — the dependency is a **sequence**, not a
+  set of kind-level edges. A slot's life is a state machine over
+  its two bits (§1): invalid → set → valid → consume → valid +
+  consumed → {cleared at COMMIT | set replaces it}. The concrete
+  actions touching the slot in one ONCE phase must admit a
+  **total order that is a valid path through that machine**,
+  where every *observable* ordering is witnessed by intra-action
+  program order, by derived edges from *other* variables, by
+  the slot's **visibility class** (§1, §3), or by an `order`
+  assertion (below). (Kind-level edges — `set → consume`,
+  `consume → set` — cycle on exactly the same-cycle reuse they
+  were meant to allow; a path constraint cannot be expressed as
+  pairwise edges between operation kinds.) The observable
+  pairs, stated completely over §4's read kinds, are: **set
+  vs every reader kind and vs payload-write/consume** (which
+  value, and which valid bit, is seen — settled by the `vis`
+  class, whose generated edges cover all reader kinds:
+  `bypass` sequences the setting action before every other
+  action touching the slot, `pipe` sequences every *other*
+  such action before the setting action — an action's own
+  operations are governed by its program order, never by a
+  self-edge); **payload-write vs peek, vs payload-write, and
+  vs consume** (a mutation must be sequenced before the read
+  or claim that observes it); and **consume vs consumed-test,
+  vs `rdy` evaluation, and vs a later set** (the claim is
+  observed by all three). Valid-tests and peeks are
+  unobservable against consume and against each other, and
+  need no witness. Two actions on one slot whose relative
+  order is observable and witnessed by nothing are an
+  elaboration error — the model is ambiguous, and ambiguity is
+  rejected, not scheduled. Two sets with no consume sequenced
+  between them are rejected by the same rule (the machine has
+  no such path); two consume actions are rejected statically
+  (§1). One consequence worth stating: under `bypass` the
+  setting action precedes the consumer, and actions run once —
+  so a bypass slot consumed in cycle N cannot be re-set until
+  cycle N+1, even though `set` on a consumed slot is legal
+  (§1); same-cycle refill is a `pipe`-direction pattern
+  (setter sequenced after the consume). The bubble is correct
+  behavior, not a defect. The unit of sequencing is the **action**:
+  interleavings inside a block cannot witness another block's
+  middle, so a pair of blocks whose operation-level
+  interleaving would work but whose action-level order cycles
+  is rejected — conservative, and intended.
+- **`Next<T>` field** — `writer → {peek, valid-test} → take`:
+  reading a `#[next]` field in the ONCE phase *means* "the new
+  value"; wanting the old value is expressed by reading the
+  paired `#[state]` field, so a `#[next]` read is unambiguously
+  a RAW dependency. Single writer per cycle (§1) and at most one
+  `take` per cycle: two writers, or two takes, are errors, not
+  ordering questions.
+- **`#[state]` field** — no edges: written only in COMMIT,
+  read-only throughout ONCE.
+- **Method call sites** contribute their interface summaries to
+  the containing action (§4), so a RAW chain crossing a component
+  boundary — block A calls `enq` (set-write), block B calls `deq`
+  (peek) — derives the A → B edge through the summaries. A `rdy`
+  evaluation is a read action with the read set of §4. External
+  (testbench) calls are pseudo-actions in the same DAG, one per
+  tick closure, with the union of their interfaces' summaries
+  (§9) — they are ordered against internal blocks by the same
+  derived edges, not by fiat.
+
+Semantics **[defined, where PyMTL3 is silent]**:
+
+1. The **schedule DAG** is the derived RAW edges (§4) **plus**
+   `vis`-generated edges **plus** accepted witness assertions
+   (below). The schedule is a topological order of that DAG over
+   all `#[once]` blocks in the hierarchy (methods execute inside
+   their call sites' blocks, §4; external calls are
+   pseudo-actions). Actions the DAG leaves unordered are
+   *independent* — disjoint effects, or read/read — so the cycle
+   result is **invariant over all linear extensions** of the
+   DAG, and the §5.4 permutation hook ranges over extensions of
+   this DAG, witnesses included.
+2. Ties are broken deterministically by (hierarchy path, block
+   name, declaration order) — the fork's opt-in
+   `PYMTL3_DETERMINISTIC_SCHED` as the only mode — but the
+   tie-break serves only reproducibility of the schedule listing,
+   never semantics. Accepted `order` assertions (below) are fed
+   to the tie-break, so the produced schedule respects them;
+   since they join only independent actions, this still changes
+   no result and no timing.
+3. **A cycle in the derived DAG is an elaboration error** naming
+   the cycle: a combinational loop through `#[once]` blocks
+   (PyMTL3's `UpblkCyclicError`, on the full derived graph rather
+   than on hand-written constraints). The fix is structural —
+   break the loop with a `Pending`/COMMIT boundary, i.e. a
+   register, as in hardware.
+4. A schedule-permutation test hook (`#[sched_seed = k]`, cf. the
+   fork's `PYMTL3_SCHED_PERM_SEED`) may select any other linear
+   extension for testing; by (1), conforming models are invariant
+   under it by construction.
+
+`order { }` blocks (PyMTL3's `add_constraints`) survive as
+**optional assertions**, in the `M(x) < U(y)` / `U(x) < U(y)` /
+`M(x) < M(y)` forms over the same names (`M(x)` denotes x's
+unique calling action, §3). An entry is *checked against* the
+derived DAG:
+
+- implied by the derived edges → accepted (documentation that the
+  elaborator verifies — its real use: flagging the day a refactor
+  silently removes an intended dependency);
+- joining two actions the DAG leaves unordered and independent →
+  accepted, and vacuous: the assertion provably changes nothing,
+  and is fed to the tie-break so the schedule respects it (§5.2);
+- contradicting a derived edge → **rejected**.
+
+One further role: **an assertion may witness a per-slot
+sequence** (pending rule above) for a slot with no `vis` class.
+A callee method's set and the callee component's consuming
+`#[once]` block may have *no* other-variable edge between them —
+yet `M(recv) < U(up_process)` is exactly PyMTL3's idiom for "the
+request is processed this cycle, not carried over." Without a
+witness the model is ambiguous and rejected; the assertion is
+the designer's stated choice between the same-cycle and
+carried-over readings, and it enters the schedule DAG as an
+edge (point 1 above). It is checked for consistency with the
+lifecycle machine and with every derived edge, and rejected if
+it contradicts either. This does not break the rule that
+assertions cannot change a result: where the graph already
+fixes the result, an assertion changes nothing (above); where
+it does not, there is no result to change — the model is
+rejected without the assertion, and the assertion is a semantic
+input of the same standing as a `Config` value. Where a `vis`
+class fits, prefer it: the class states the latency once, at
+the interface, and covers every present and future reader.
+
+So: assertions never override a derived dependency, and no
+model's result depends on the tie-break. `M == M` is dropped:
+with a derived schedule there is no "same slot" to assert. Like
+all constraints here, assertions express same-cycle dependencies
+only — cross-cycle flow goes through `#[commit]` (checklist,
+Constraint discipline).
+
+## 6. Cycle semantics — one tick, three phases
+
+```
+tick():
+  1. COMMIT   auto-commit applies valid #[next] fields (§1); then
+              every component's #[commit] runs (explicit writes
+              override auto-committed values; commit blocks may
+              still read the #[next] values — the valid bits are
+              cleared at the *end* of COMMIT, together with the
+              invalidation of consumed #[pending] slots). If
+              reset is asserted, the generated reset (§1) runs
+              *instead*, and the tick ends — reset consumes the
+              cycle.
+  2. ONCE     #[once] blocks and method calls, in the §5 schedule
+  3. (end)    #[pending]/#[next] values persist into next tick's COMMIT
+```
+
+- This is PyMTL3's CL tick order (`@update_ff` → flip → `@update_once`)
+  with the flip folded into COMMIT: `#[commit]` reads the
+  `#[pending]`/`#[next]` values produced by *last* cycle's ONCE phase
+  and writes `#[state]`, which ONCE then reads. There is no separate
+  double-buffer: `#[next]` *is* the shadow, `#[state]` the visible copy.
+- **COMMIT order across components is irrelevant by construction**
+  **[defined]**: a `#[commit]` block may access only its own
+  component's fields (§2), so commits commute. This removes PyMTL3's
+  undefined cross-component `@update_ff` order — and the cycle-count
+  sensitivity the fork's `ff_order_sweep.py` measured — rather than
+  pinning an arbitrary order.
+- Within one component, multiple `#[commit]` blocks run in
+  declaration order; they must write disjoint `#[state]` fields
+  (§2), and a commit block may not *read* a `#[state]` field
+  another commit block of the same component writes — an
+  elaboration error from the summaries, so declaration order
+  never silently decides old-vs-new for state either.
+  Auto-commit counts as a writer for this rule in one defined
+  direction: a commit block reading a `#[state]` field whose
+  paired `#[next]` is valid sees the **new** (auto-committed)
+  value, since auto-commit runs first; reading the old value is
+  expressed in ONCE, before the edge.
+- A `#[pending]` slot's validity ends at the end of COMMIT if
+  its consumed bit is set — whether the consume happened in
+  ONCE or in that COMMIT — and otherwise carries to the next
+  cycle, exactly as a PyMTL3 pending slot that no block consumed
+  this cycle. Validity ends only by a consume taking effect at
+  COMMIT (or reset) — §1.
+- Synchronous reset only, and it is generated (§1): defaults are
+  applied, pendings invalidated, `#[next]` valid bits cleared.
+  `#[commit]` never sees reset.
+- **One clock domain, as a language limit [ruled 2026-12-21].**
+  There is exactly one implicit clock; a component cannot name a
+  second domain, and reset is synchronous only. A slower or
+  gated domain is modeled in the single domain with
+  clock-enable-style valid bits — the sanctioned idiom.
+  Clock-domain crossing (synchronizers, metastability) has no
+  CL meaning and belongs to the RTL level, as in PyMTL3.
+- The first tick's COMMIT runs normally; with all pendings
+  invalid and all `#[next]` bits clear it is a no-op for
+  well-formed bodies. Commit bodies must test `valid()` before
+  `consume()`/`peek()` (§1) — there is no reset branch to hide
+  behind on tick 0.
+
+```rust
+#[commit]
+pub fn up_state(&mut self) {
+    if self.pop_req.valid() {
+        self.head = (self.head + 1) % N as u32;
+        self.pop_req.consume();             // exactly one consume (§1)
+    }
+    if self.push_req.valid() {
+        let v = self.push_req.consume();
+        self.data[self.tail as usize] = v;
+        self.tail = (self.tail + 1) % N as u32;
+    }
+    // `count` is not written here: count_next (§1) auto-commits.
+}
+```
+
+Note what is *absent*: no `<<=` vs `=` distinction. Phase, not
+operator, carries the timing. A write in COMMIT lands in `#[state]`
+at the start of the tick and is visible to *this* cycle's ONCE
+phase; but everything COMMIT computed it from — the `#[pending]` and
+`#[next]` values — was produced by *last* cycle's ONCE phase. So a
+request that arrives in cycle N's ONCE phase affects `#[state]` in
+cycle N+1, exactly PyMTL3's pending-buffer latency. The two-phase
+structure replaces PyMTL3's double-buffer flip and its two
+assignment operators.
+
+## 7. Standard CL components (stdlib equivalents)
+
+Defined by behavior, matching the skill. Users write no `order`
+blocks for them: their orderings come from derived edges and
+`vis` classes, with any remaining witnesses internal to the
+component (§5).
+
+| Component | Defining behavior | Latency |
+|---|---|---|
+| `BypassQueueCL<T, N>` | One queue implementation, `push_req` declared `vis = bypass` at `enq`. `deq`/`peek` have a **bypass read**: if `count == 0` and `push_req` is valid, `deq` returns `push_req.peek()` and sets a marker slot `bypassed`; the value never enters `#[state]`. The marker is in both guards — `count > 0 \|\| (push_req.valid() && !bypassed.valid())` for `deq` *and* `peek` — so neither a second `deq` nor a `peek` in the same cycle can return the bypassed value again (`peek` sets nothing, so its derived `rdy` half cannot do this alone; the marker test in its explicit guard is load-bearing). The commit block is the only consumer of both slots (§1): it stores `push_req`'s value unless the marker is set, and consumes the marker with it; a cycle with no bypass leaves the marker unset. Otherwise the state path. The `enq → deq` sequence on `push_req` is the `bypass` class's generated edge | 0-cycle: enq visible to deq same cycle |
+| `PipeQueueCL<T, N>` | The same implementation with `push_req` declared `vis = pipe`. `deq`/`peek` read `#[state]` only; an enqueued value is visible only after COMMIT applies it | 1-cycle: deq reads old data |
+| `NormalQueueCL<T, N>` | As `PipeQueueCL`, but the state guards of `enq`/`deq` are non-trivial state expressions. There is no separately "computed" rdy: `rdy` is §3's derived formula, evaluated at the call point — combinational by construction | 1-cycle data, combinational rdy |
+| `DelayPipeDeqCL<T, D>` | `D = 0`: the bypass read, as `BypassQueueCL`. `D ≥ 1`: a `push_req` slot (`vis = pipe`) feeding a chain of `D` pending slots — D+1 slots total, since a chain of D alone yields latency D−1 **[corrected 2026-12-21, found by the MVP build]**. One `#[once]` advance block processes the chain **tail-to-head** (consume + set per slot, sequenced intra-block): a value set into `push_req` in cycle N reaches the tail in cycle N+D. The chain is one field, `vis = bypass` **[corrected 2026-12-21]**: `vis` is per-field (§1), so per-slot classes (middle pipe, tail bypass) are unstateable — and unnecessary, since the advance block is the chain's only setter and tail-to-head program order inside it gives one step per slot per cycle; `bypass` sequences the advance before `deq`/`peek` reading the tail, which is the only cross-action edge the chain needs | D cycles |
+| `DelayPipeSendCL<T, D>` | `D = 0`: pure `bind`. `D ≥ 1`: as above, with a `#[once]` block forwarding from the tail slot to `send` via `try_call` | D cycles |
+
+## 8. Worked example — the skill's 5-layer pattern, translated
+
+PyMTL3 (skill, CL 5-Layer Design Pattern), abbreviated:
+
+```python
+@update_once
+def up_process():
+    if s.pending_req is not None:
+        s.next_val = s.pending_req + 1
+        s.pending_req = None
+s.add_constraints(M(s.recv_req) < U(up_process))
+
+@update_once
+def up_caller():
+    if s.next_val is not None:
+        s.send(s.next_val); s.next_val = None
+s.add_constraints(U(up_process) < U(up_caller))
+
+@update_ff
+def up_state():
+    if s.reset: s.state_val = 0
+    else:       s.state_val <<= s.next_val
+```
+
+Ratchet equivalent — same layers, but layers 1–5 are the *type* of
+each function, and Layer 5's copy is generated (`Next<T>`, §1).
+No `order` block and no hand-derived edges: both slot sequences
+come from visibility classes (§1, §5) — `recv_req` is
+`vis = bypass`, so its set is sequenced before `up_process`'s
+consume (the request is processed this cycle, not carried over —
+PyMTL3's `M(recv_req) < U(up_process)`, stated once at the
+interface instead of as a constraint); `out` is `vis = bypass`,
+sequencing `up_process`'s set before `up_send`'s consume.
+Two deliberate differences from the PyMTL3 text: the output is
+staged through a pending slot and held until the downstream
+accepts it, and `up_process` is gated on the output slot being
+free — under backpressure the request stays in `req`, whose
+derived `rdy` then backpressures the producer, so no value is
+lost (the PyMTL3 text sends unconditionally and clears
+`next_val` after sending; here Layer 4's clearing, where
+suppression of a commit is intended, is `take()` on the
+`#[next]` field — not needed in this example).
+
+```rust
+#[cl_component]
+pub struct IncrStage {
+    #[state]   val: u64 = 0,
+    #[pending] req: Pending<u64>,
+    #[pending(vis = bypass)] out: Pending<u64>,
+    #[next]    val_next: Next<u64>,        // pair of `val`
+    #[caller]  send: Caller<SendIfc<u64>>, // bound in construct (§3)
+}
+
+impl IncrStage {
+    #[callee(vis = bypass)]   // rdy derived: req invalid (§3)
+    pub fn recv_req(&mut self, msg: u64) { self.req.set(msg); }
+
+    #[once]
+    pub fn up_process(&mut self) {
+        if self.req.valid() && !self.out.valid() {
+            let v = self.req.consume() + 1;
+            self.out.set(v);
+            self.val_next = v;
+        }   // else: req holds the request; recv_req's rdy falls
+    }
+    // derived summary: reads {pending.req, pending.out},
+    //   consume-writes {pending.req}, set-writes {pending.out},
+    //   next-writes {next.val_next}
+
+    #[once]
+    pub fn up_send(&mut self) {
+        if self.out.valid() && self.send.try_call(self.out.peek()) {
+            self.out.consume();            // accepted: release the slot
+        }                                  // else: held for next cycle
+    }
+    // derived summary: reads {pending.out} ∪ send's guard reads,
+    //   consume-writes {pending.out} ∪ send's summary (§4)
+
+    // no #[commit] needed: `val := val_next` auto-commits (§1)
+}
+```
+
+## 9. Testbench
+
+```rust
+#[test]
+fn queue_bypass() {
+    let mut sim = Sim::new(Top::construct(cfg));  // starts in the
+                                                  // default state (§1)
+    sim.tick(|top| assert!(top.recv.try_call(42)));   // ONCE, cycle 0
+    let mut got = None;
+    sim.tick(|top| got = top.send.try_call());        // ONCE, cycle 1
+    assert!(got == Some(42));
+}
+```
+
+External calls execute in that cycle's ONCE phase. The testbench
+is **one calling action** for unique-call-site purposes (§3).
+For scheduling, the pseudo-actions are **per external interface**
+**[corrected 2026-12-21, found by the MVP build]**: the calls
+made through one interface in a tick form one pseudo-action in
+the §5 DAG carrying that interface's summary, ordered against
+internal actions by derived edges exactly like an internal call.
+Calls through *different* interfaces in the same tick are
+separate DAG positions, ordered only by their edges — so a
+feedforward hierarchy driven at both ends (send in, deq out) is
+legal in one tick, which a single union pseudo-action wrongly
+cycled. Because one closure cannot occupy two DAG positions, the
+normative form is **per-interface closure parts**
+(`tick_parts(&[(id, closure), ...])`): each part runs
+contiguously at its interface's schedule position, in the order
+the part makes its calls; an interface with no part makes no
+call that tick. A single whole-tick closure (`tick_with`) is the
+convenience form for designs with one external interface; with
+several, it runs at the first interface's position, which
+compromises the others — use `tick_parts` when position matters.
+Contiguity holds per interface: through one interface, a closure
+cannot enqueue, let internal blocks process, and dequeue within
+the same tick. No reset tick is needed: construction
+applies the §1 defaults. `line_trace` is
+`pub fn line_trace(&self) -> String` on the component, as in
+PyMTL3.
+
+## 10. What is deliberately not carried over
+
+- `@update` (RTL comb blocks) and signal-level `RD`/`WR` constraints:
+  RTL level, separate spec.
+- FL level: plain Rust functions and method calls, no attributes —
+  as in PyMTL3, where FL has no decorators. **[Ruled 2026-12-21:
+  FL parity is out of scope for this spec; no FL interface types
+  and no FL composition rules.]** The two mixed shapes are covered
+  by what already exists: an FL parent driving CL children is a
+  testbench-shaped component (§9 — one tick closure per cycle,
+  calls landing as pseudo-actions), and an FL child inside a CL
+  parent is a plain struct whose methods are called under §2's
+  call restriction (pure, or single-field `&mut`).
+- Dynamic Python data structures in state: component storage is
+  elaboration-time fixed-size only (§1) — no dicts, no growable
+  lists; the checklist's fixed-size rule (R24) is a type
+  constraint here. Struct-shaped (dataclass-style) types are the
+  norm.
+- `sim_tick`'s pure-RTL double execution of `@update`: RTL level.
+
+## 11. Open issues
+
+1. CL→RTL bridging (PyMTL3's manual adapter components): out of
+   scope until the RTL spec exists. **Parked by ruling
+   (2026-12-21)** — nothing in this spec is written for bridging's
+   sake. Expected mappings, noted as expectations and not
+   commitments: callee interface ↔ ready/valid; `vis = bypass` ↔
+   combinational path, `vis = pipe` ↔ registered path; method
+   return value ↔ output data; pending slot ↔ skid buffer.
+
+Closed in v0.4, previously listed here: `Next<T>` semantics (§1);
+BypassQueueCL same-cycle visibility (bypass read, §7); `M == M`
+(dropped, §5).
+Closed in v0.5: per-slot lifecycle sequencing (§5); pending-aware
+guards and consume-before-set in derived `rdy` (§3); unique call
+site (§3).
+Closed in v0.6: schedule DAG defined over derived + generated +
+witness edges (§5); visibility classes (§1, §3, §5);
+consume-before-set dominance (§3); fixed-size storage (§1);
+indexed callee families and `bind`-time summary materialization
+(§3); `Next` clearing order (§1, §6).
+Ruled 2026-12-21: the `bind` summary check is a plain elaboration
+pass (§3); no per-bind proof obligation. If CL gains a formal
+semantics, all of elaboration — derivation, scheduling, `bind` —
+is justified together, not piecemeal.
+Dissolved in v0.7: the multi-`#[commit]` last-consumer question —
+with valid/consumed separated (§1), commit blocks read a slot
+identically in any declaration order, and the unique-consumer
+rule makes the consume logic standalone.
+Closed in v0.8: read-kind summaries and the complete observable
+pairs (§4, §5); BypassQueueCL double-deq (marker in the guard,
+§7); DelayPipe middle slots (§7); `cfg`-dependent component
+types (§1); `try_consume` and the deleted guard-refinement
+escape (§1, §3); commit state-read restriction (§6). Ruled
+2026-12-21: single clock domain, synchronous reset only (§6).
+Closed in v0.9: the nine-item sweep (defaults, small items, FL
+scope, formal direction, MVP — §1, §3, §4, §6, §10, §12); helper
+purity enforcement and the checked associated-function form
+(§2); array-`Next` pairing with shape-mismatch error (§1);
+DelayPipe slot count/`vis` form and per-interface testbench
+pseudo-actions, both corrected from MVP evidence (§7, §9).
+
+## 12. Implementation base and the formal direction
+
+**The implementation base is plain Rust [ruled 2026-12-21].**
+Rattle is a research preview whose continued development is not
+guaranteed; this design is built on a well-supported open-source
+base instead, and Rattle's ideas are ported over later if the
+formal layer is taken up — or Rattle is extended directly, if it
+matures. The surface syntax in this spec is deliberately
+Rust-compatible: the attributes (`#[cl_component]`, `#[state]`,
+`#[callee]`, …) are proc-macro attributes, phase views are
+library types, and the elaborator/scheduler/simulator are
+library code. The one piece proc macros make hard — derived
+summaries, since macros see syntax rather than typed bodies —
+is exactly what §2's call restriction is for: every effect in a
+body is a syntactic field path or an interface call, so
+derivation is a syntactic computation over a restricted body
+grammar, no type-directed analysis needed.
+
+The formal direction is **noted, not committed**: the constructs
+are designed so a semantics can be given later (two-bit slots,
+derived summaries, and the schedule are finitary, checkable
+objects), and interface contracts — `requires`/`ensures` over
+abstract state on `#[callee]` methods — are the intended first
+formal artifact if that direction is taken. No model in this
+version carries a proof obligation, and elaboration is justified
+uniformly if and when a semantics is defined (§11), not
+piecemeal.
+
+**MVP built [ordered and landed 2026-12-21]**: a Rust prototype
+at `~/ratchet/` on dev host — attribute proc
+macros, syntactic summary derivation, schedule construction with
+ambiguity rejection, tick simulator; no rustc fork needed.
+Acceptance was this spec's own examples (§7 stdlib queues and
+delay pipes, §8 `IncrStage`, `ArbiterCL` over an indexed family)
+plus negative tests for every promised rejection, and a 3-stage
+pipeline model end to end (exact retire trace, exact cycle
+count, flush, backpressure, schedule-seed invariance). Surface
+forms stable Rust cannot carry are recorded in the workspace
+README (`#[state(default = 0)]`, `set()`/`peek()`,
+`Caller<A,R>`, phase discipline elaboration-checked rather than
+phase-typed `self`). No formal contracts, no RTL emission, no
+performance work.

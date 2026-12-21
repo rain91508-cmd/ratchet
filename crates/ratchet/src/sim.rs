@@ -1,0 +1,1794 @@
+//! Elaborator (§3–§5 checks + schedule construction) and tick simulator (§6).
+
+use crate::summary::{
+    ActionKind, CallForm, Elem, FieldClass, Registrar, SlotRef, Summary, Vis,
+};
+use crate::{Caller, ClActions, ClComponent, Target};
+use std::cell::{Ref, RefCell, RefMut};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::rc::Rc;
+
+#[derive(Debug)]
+pub struct ElabError(pub String);
+
+impl fmt::Display for ElabError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "elaboration error: {}", self.0)
+    }
+}
+impl std::error::Error for ElabError {}
+
+fn err<T>(msg: String) -> Result<T, ElabError> {
+    Err(ElabError(msg))
+}
+
+/// Declared interface effect summary (§3): the abstract shape an interface
+/// declaration carries. `bind_declared` checks declared ⊇ derived.
+#[derive(Clone, Debug, Default)]
+pub struct DeclaredSummary {
+    pub set_writes: Vec<String>,
+    pub consume_writes: Vec<String>,
+    pub payload_writes: Vec<String>,
+    pub reads: Vec<String>,
+}
+
+impl DeclaredSummary {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn set_writes(mut self, v: &[&str]) -> Self {
+        self.set_writes = v.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    pub fn consume_writes(mut self, v: &[&str]) -> Self {
+        self.consume_writes = v.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    pub fn payload_writes(mut self, v: &[&str]) -> Self {
+        self.payload_writes = v.iter().map(|s| s.to_string()).collect();
+        self
+    }
+    pub fn reads(mut self, v: &[&str]) -> Self {
+        self.reads = v.iter().map(|s| s.to_string()).collect();
+        self
+    }
+}
+
+/// A reference to a callee method, produced by macro-generated
+/// `Type::method_ref()` / `Type::method_ref(index)` functions.
+pub struct MethodRef<T, A, R> {
+    pub name: String,
+    pub index: Option<usize>,
+    pub summary: Summary,
+    pub vis: Option<Vis>,
+    pub rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
+    pub call_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A) -> R>,
+}
+
+impl<T, A, R> MethodRef<T, A, R> {
+    #[doc(hidden)]
+    pub fn new(
+        name: &str,
+        index: Option<usize>,
+        summary: Summary,
+        vis: Option<Vis>,
+        rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
+        call_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A) -> R>,
+    ) -> Self {
+        MethodRef {
+            name: name.to_string(),
+            index,
+            summary,
+            vis,
+            rdy_fn,
+            call_fn,
+        }
+    }
+}
+
+/// Handle to a registered component instance.
+pub struct CompHandle<T> {
+    id: usize,
+    rc: Rc<RefCell<T>>,
+}
+
+impl<T> Clone for CompHandle<T> {
+    fn clone(&self) -> Self {
+        CompHandle { id: self.id, rc: self.rc.clone() }
+    }
+}
+
+impl<T> CompHandle<T> {
+    pub fn id(&self) -> usize {
+        self.id
+    }
+    pub fn borrow(&self) -> Ref<'_, T> {
+        self.rc.borrow()
+    }
+    pub fn borrow_mut(&self) -> RefMut<'_, T> {
+        self.rc.borrow_mut()
+    }
+    #[doc(hidden)]
+    pub fn rc(&self) -> Rc<RefCell<T>> {
+        self.rc.clone()
+    }
+}
+
+/// Connect a caller interface to a callee method (§3 `bind`).
+pub fn bind<T: 'static, A: 'static, R: 'static>(caller: &mut Caller<A, R>, comp: &CompHandle<T>, m: MethodRef<T, A, R>) {
+    bind_inner(caller, comp, m, None);
+}
+
+/// `bind` with a declared interface summary; elaboration checks
+/// declared ⊇ derived (§3).
+pub fn bind_declared<T: 'static, A: 'static, R: 'static>(
+    caller: &mut Caller<A, R>,
+    comp: &CompHandle<T>,
+    m: MethodRef<T, A, R>,
+    declared: DeclaredSummary,
+) {
+    bind_inner(caller, comp, m, Some(declared));
+}
+
+fn bind_inner<T: 'static, A: 'static, R: 'static>(
+    caller: &mut Caller<A, R>,
+    comp: &CompHandle<T>,
+    m: MethodRef<T, A, R>,
+    declared: Option<DeclaredSummary>,
+) {
+    let rc1 = comp.rc.clone();
+    let rc2 = comp.rc.clone();
+    let rdy_fn = m.rdy_fn.clone();
+    let call_fn = m.call_fn.clone();
+    let mut inner = caller.inner.borrow_mut();
+    inner.target = Some(Target {
+        comp: comp.id,
+        method: m.name.clone(),
+        index: m.index,
+    });
+    inner.rdy_fn = Some(Rc::new(move || rdy_fn(&rc1)));
+    inner.call_fn = Some(Rc::new(move |a| call_fn(&rc2, a)));
+    inner.declared = declared;
+}
+
+// ---------- resolved summaries ----------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SlotKey {
+    comp: usize,
+    field: String,
+    elem: Option<usize>, // None = whole field / widened
+}
+
+impl SlotKey {
+    fn overlaps(&self, o: &SlotKey) -> bool {
+        self.comp == o.comp
+            && self.field == o.field
+            && (self.elem.is_none() || o.elem.is_none() || self.elem == o.elem)
+    }
+    fn display(&self, reg: &Registrar) -> String {
+        match self.elem {
+            Some(i) => format!("{}.{}[{}]", reg.comps[self.comp].name, self.field, i),
+            None => format!("{}.{}", reg.comps[self.comp].name, self.field),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct RSum {
+    valid_tests: Vec<SlotKey>,
+    peeks: Vec<SlotKey>,
+    consumed_tests: Vec<SlotKey>,
+    set_writes: Vec<SlotKey>,
+    consume_writes: Vec<SlotKey>,
+    payload_writes: Vec<SlotKey>,
+    next_writes: Vec<SlotKey>,
+    next_reads: Vec<SlotKey>,
+    next_takes: Vec<SlotKey>,
+    state_reads: Vec<(usize, String)>,
+    state_writes: Vec<(usize, String)>,
+    plain_writes: Vec<(usize, String)>,
+    consume_before_set: Vec<SlotKey>,
+    /// Fields named by a `&mut self.field` checked-helper call (§2):
+    /// phase writability is checked even if the helper's ops are empty.
+    helper_mut: Vec<SlotKey>,
+}
+
+impl RSum {
+    fn extend(&mut self, o: &RSum) {
+        self.valid_tests.extend(o.valid_tests.iter().cloned());
+        self.peeks.extend(o.peeks.iter().cloned());
+        self.consumed_tests.extend(o.consumed_tests.iter().cloned());
+        self.set_writes.extend(o.set_writes.iter().cloned());
+        self.consume_writes.extend(o.consume_writes.iter().cloned());
+        self.payload_writes.extend(o.payload_writes.iter().cloned());
+        self.next_writes.extend(o.next_writes.iter().cloned());
+        self.next_reads.extend(o.next_reads.iter().cloned());
+        self.next_takes.extend(o.next_takes.iter().cloned());
+        self.state_reads.extend(o.state_reads.iter().cloned());
+        self.state_writes.extend(o.state_writes.iter().cloned());
+        self.plain_writes.extend(o.plain_writes.iter().cloned());
+        self.consume_before_set
+            .extend(o.consume_before_set.iter().cloned());
+        self.helper_mut.extend(o.helper_mut.iter().cloned());
+    }
+
+    /// All (slot, op-kind) touches on pending slots, for §5 pair checks.
+    fn slot_touches(&self) -> Vec<(SlotKey, OpKind)> {
+        let mut v = Vec::new();
+        for s in &self.set_writes {
+            v.push((s.clone(), OpKind::Set));
+        }
+        for s in &self.consume_writes {
+            v.push((s.clone(), OpKind::Consume));
+        }
+        for s in &self.payload_writes {
+            v.push((s.clone(), OpKind::Payload));
+        }
+        for s in &self.valid_tests {
+            v.push((s.clone(), OpKind::ValidTest));
+        }
+        for s in &self.peeks {
+            v.push((s.clone(), OpKind::Peek));
+        }
+        for s in &self.consumed_tests {
+            v.push((s.clone(), OpKind::ConsumedTest));
+        }
+        v
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Set,
+    Consume,
+    Payload,
+    ValidTest,
+    Peek,
+    ConsumedTest,
+}
+
+impl OpKind {
+    fn name(&self) -> &'static str {
+        match self {
+            OpKind::Set => "set",
+            OpKind::Consume => "consume",
+            OpKind::Payload => "payload-write",
+            OpKind::ValidTest => "valid-test",
+            OpKind::Peek => "peek",
+            OpKind::ConsumedTest => "consumed-test",
+        }
+    }
+}
+
+/// §5 observable pairs, stated over read kinds. Valid-tests and peeks are
+/// unobservable against consume and against each other.
+fn observable(a: OpKind, b: OpKind) -> bool {
+    use OpKind::*;
+    match (a, b) {
+        (Set, _) | (_, Set) => true,
+        (Payload, Peek) | (Peek, Payload) => true,
+        (Payload, Payload) => true,
+        (Payload, Consume) | (Consume, Payload) => true,
+        (Consume, ConsumedTest) | (ConsumedTest, Consume) => true,
+        _ => false,
+    }
+}
+
+fn field_class(reg: &Registrar, comp: usize, field: &str) -> Option<FieldClass> {
+    reg.comps[comp]
+        .fields
+        .iter()
+        .find(|f| f.name == field)
+        .map(|f| f.class)
+}
+
+fn resolve_ref(
+    reg: &Registrar,
+    comp: usize,
+    r: &SlotRef,
+    family_index: Option<usize>,
+) -> SlotKey {
+    let _ = reg;
+    let elem = match r.elem {
+        Elem::Whole => None,
+        Elem::Index(i) => Some(i),
+        Elem::Family => family_index,
+    };
+    SlotKey { comp, field: r.field.clone(), elem }
+}
+
+/// Resolve a syntactic summary against the component's field table.
+fn resolve(
+    reg: &Registrar,
+    comp: usize,
+    s: &Summary,
+    family_index: Option<usize>,
+    ctx: &str,
+) -> Result<RSum, ElabError> {
+    let mut out = RSum::default();
+    let class_of = |field: &str| -> Result<FieldClass, ElabError> {
+        field_class(reg, comp, field).ok_or_else(|| {
+            ElabError(format!(
+                "{ctx}: access to unknown field `{field}` of {}",
+                reg.comps[comp].name
+            ))
+        })
+    };
+    let key = |r: &SlotRef| resolve_ref(reg, comp, r, family_index);
+
+    for r in &s.set_writes {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.set_writes.push(key(r)),
+            FieldClass::Next => out.next_writes.push(key(r)),
+            FieldClass::State => out.state_writes.push((comp, r.field.clone())),
+            c => {
+                return err(format!(
+                    "{ctx}: set() on {} field `{}`",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.consume_writes {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.consume_writes.push(key(r)),
+            c => {
+                return err(format!(
+                    "{ctx}: consume() on {} field `{}` (only #[pending] slots are consumed)",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.payload_writes {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.payload_writes.push(key(r)),
+            c => {
+                return err(format!(
+                    "{ctx}: peek_mut() on {} field `{}`",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.valid_tests {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.valid_tests.push(key(r)),
+            FieldClass::Next => out.next_reads.push(key(r)),
+            c => {
+                return err(format!(
+                    "{ctx}: valid() on {} field `{}`",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.peeks {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.peeks.push(key(r)),
+            FieldClass::Next => out.next_reads.push(key(r)),
+            c => {
+                return err(format!(
+                    "{ctx}: peek() on {} field `{}`",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.consumed_tests {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.consumed_tests.push(key(r)),
+            c => {
+                return err(format!(
+                    "{ctx}: consumed() on {} field `{}`",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.takes {
+        match class_of(&r.field)? {
+            FieldClass::Next => out.next_takes.push(key(r)),
+            c => {
+                return err(format!(
+                    "{ctx}: take() on {} field `{}` (only #[next] fields are taken)",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for r in &s.gets {
+        match class_of(&r.field)? {
+            FieldClass::State => out.state_reads.push((comp, r.field.clone())),
+            c => {
+                return err(format!(
+                    "{ctx}: get() on {} field `{}`",
+                    c.name(),
+                    r.field
+                ))
+            }
+        }
+    }
+    for f in &s.field_reads {
+        match class_of(f)? {
+            FieldClass::State => out.state_reads.push((comp, f.clone())),
+            FieldClass::Pending => {
+                // Whole-slot read (e.g. shared-ref helper): charge all
+                // read kinds conservatively.
+                let k = SlotKey { comp, field: f.clone(), elem: None };
+                out.valid_tests.push(k.clone());
+                out.peeks.push(k.clone());
+                out.consumed_tests.push(k);
+            }
+            FieldClass::Next => out.next_reads.push(SlotKey {
+                comp,
+                field: f.clone(),
+                elem: None,
+            }),
+            FieldClass::Caller | FieldClass::Plain => {}
+        }
+    }
+    for f in &s.field_writes {
+        match class_of(f)? {
+            FieldClass::State => out.state_writes.push((comp, f.clone())),
+            FieldClass::Next => out.next_writes.push(SlotKey {
+                comp,
+                field: f.clone(),
+                elem: None,
+            }),
+            FieldClass::Pending => {
+                return err(format!(
+                    "{ctx}: direct assignment to #[pending] field `{f}`; use set()"
+                ))
+            }
+            FieldClass::Caller => {
+                return err(format!(
+                    "{ctx}: assignment to #[caller] field `{f}` outside construct"
+                ))
+            }
+            FieldClass::Plain => out.plain_writes.push((comp, f.clone())),
+        }
+    }
+    for f in &s.helper_ref {
+        match class_of(f)? {
+            FieldClass::State => out.state_reads.push((comp, f.clone())),
+            FieldClass::Pending => {
+                let k = SlotKey { comp, field: f.clone(), elem: None };
+                out.valid_tests.push(k.clone());
+                out.peeks.push(k.clone());
+                out.consumed_tests.push(k);
+            }
+            FieldClass::Next => out.next_reads.push(SlotKey {
+                comp,
+                field: f.clone(),
+                elem: None,
+            }),
+            FieldClass::Caller | FieldClass::Plain => {}
+        }
+    }
+    for f in &s.helper_mut {
+        // Single-field &mut helper (§2): charged conservatively with all
+        // parts for that field.
+        match class_of(f)? {
+            FieldClass::State => {
+                out.state_reads.push((comp, f.clone()));
+                out.state_writes.push((comp, f.clone()));
+            }
+            FieldClass::Pending => {
+                let k = SlotKey { comp, field: f.clone(), elem: None };
+                out.valid_tests.push(k.clone());
+                out.peeks.push(k.clone());
+                out.consumed_tests.push(k.clone());
+                out.set_writes.push(k.clone());
+                out.consume_writes.push(k.clone());
+                out.payload_writes.push(k);
+            }
+            FieldClass::Next => {
+                let k = SlotKey { comp, field: f.clone(), elem: None };
+                out.next_reads.push(k.clone());
+                out.next_writes.push(k.clone());
+                out.next_takes.push(k);
+            }
+            FieldClass::Caller | FieldClass::Plain => {
+                out.plain_writes.push((comp, f.clone()))
+            }
+        }
+    }
+    for r in &s.helper_writes {
+        // Whole-value write through a helper's &mut parameter (§2).
+        match class_of(&r.field)? {
+            FieldClass::State => {
+                out.state_reads.push((comp, r.field.clone()));
+                out.state_writes.push((comp, r.field.clone()));
+            }
+            FieldClass::Pending => {
+                // Replacing the whole slot: a new lifecycle.
+                out.set_writes.push(key(r));
+                out.consume_writes.push(key(r));
+            }
+            FieldClass::Next => out.next_writes.push(key(r)),
+            FieldClass::Caller => {
+                return err(format!(
+                    "{ctx}: &mut helper write to #[caller] field `{}`",
+                    r.field
+                ))
+            }
+            FieldClass::Plain => out.plain_writes.push((comp, r.field.clone())),
+        }
+    }
+    for r in &s.helper_mut_fields {
+        class_of(&r.field)?;
+        out.helper_mut.push(key(r));
+    }
+    for f in &s.helper_mut {
+        out.helper_mut.push(SlotKey { comp, field: f.clone(), elem: None });
+    }
+    for r in &s.consume_before_set {
+        out.consume_before_set.push(key(r));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Callee,
+    Once,
+    Commit,
+}
+
+fn phase_check(
+    reg: &Registrar,
+    phase: Phase,
+    s: &Summary,
+    r: &RSum,
+    ctx: &str,
+) -> Result<(), ElabError> {
+    let bad = |what: &str, field: &str| -> ElabError {
+        ElabError(format!("{ctx}: phase violation (§2): {what} `{field}`"))
+    };
+    // §2 single-field form: the field named by `&mut self.field` must
+    // be writable in the caller's phase, exactly as a direct write is
+    // — even if the helper's derived ops happen to be read-only.
+    for k in &r.helper_mut {
+        let class = field_class(reg, k.comp, &k.field);
+        let writable = match phase {
+            Phase::Callee => class == Some(FieldClass::Pending),
+            Phase::Once => matches!(class, Some(FieldClass::Pending | FieldClass::Next)),
+            Phase::Commit => matches!(class, Some(FieldClass::State | FieldClass::Pending)),
+        };
+        if !writable {
+            let phase_name = match phase {
+                Phase::Callee => "#[callee]",
+                Phase::Once => "#[once]",
+                Phase::Commit => "#[commit]",
+            };
+            return Err(bad(
+                &format!(
+                    "&mut helper argument names a field not writable in the {phase_name} phase:"
+                ),
+                &k.field,
+            ));
+        }
+    }
+    match phase {
+        Phase::Callee => {
+            if !s.calls.is_empty() {
+                return err(format!(
+                    "{ctx}: phase violation (§2): #[callee] bodies make no interface calls"
+                ));
+            }
+            if let Some((_, f)) = r.state_writes.first() {
+                return Err(bad("#[callee] may not write #[state] field", f));
+            }
+            if let Some(k) = r.next_writes.first() {
+                return Err(bad("#[callee] may not write #[next] field", &k.field));
+            }
+            if let Some(k) = r.next_takes.first() {
+                return Err(bad("#[callee] may not take #[next] field", &k.field));
+            }
+            if let Some((_, f)) = r.plain_writes.first() {
+                return Err(bad("#[callee] may not write plain field", f));
+            }
+        }
+        Phase::Once => {
+            if let Some((_, f)) = r.state_writes.first() {
+                return Err(bad(
+                    "#[once] may not write #[state] field (state changes in #[commit] / via #[next])",
+                    f,
+                ));
+            }
+            if let Some((_, f)) = r.plain_writes.first() {
+                return Err(bad("#[once] may not write plain field", f));
+            }
+        }
+        Phase::Commit => {
+            if !s.calls.is_empty() {
+                return err(format!(
+                    "{ctx}: phase violation (§2): #[commit] has no caller interfaces to call"
+                ));
+            }
+            if let Some(k) = r.set_writes.first() {
+                return Err(bad(
+                    "#[commit] may only consume #[pending] slots, not set",
+                    &k.field,
+                ));
+            }
+            if let Some(k) = r.payload_writes.first() {
+                return Err(bad(
+                    "#[commit] may only consume #[pending] slots, not payload-write",
+                    &k.field,
+                ));
+            }
+            if let Some(k) = r.next_writes.first() {
+                return Err(bad("#[commit] may not write #[next] field", &k.field));
+            }
+            if let Some(k) = r.next_takes.first() {
+                return Err(bad("#[commit] may not take #[next] field", &k.field));
+            }
+            if let Some((_, f)) = r.plain_writes.first() {
+                return Err(bad("#[commit] may not write plain field", f));
+            }
+        }
+    }
+    let _ = reg;
+    Ok(())
+}
+
+struct MethodInst {
+    target: Target,
+    rsum: RSum,
+    guard_rsum: RSum,
+    vis: Option<Vis>,
+    display: String,
+}
+
+impl MethodInst {
+    /// §4 rdy read set: guard reads ∪ validity+consumed state of every
+    /// set-write slot not freed on every path before its set.
+    fn rdy_reads(&self) -> RSum {
+        let mut out = RSum::default();
+        out.valid_tests.extend(self.guard_rsum.valid_tests.iter().cloned());
+        out.consumed_tests
+            .extend(self.guard_rsum.consumed_tests.iter().cloned());
+        out.state_reads.extend(self.guard_rsum.state_reads.iter().cloned());
+        for s in &self.rsum.set_writes {
+            if self
+                .rsum
+                .consume_before_set
+                .iter()
+                .any(|c| c.overlaps(s))
+            {
+                continue;
+            }
+            out.valid_tests.push(s.clone());
+            out.consumed_tests.push(s.clone());
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SchedNode {
+    Action(usize),   // index into reg.actions
+    External(usize), // index into externals: one pseudo-action per
+                     // external interface (§9, corrected 2026-12-21)
+}
+
+/// Handle for one declared external (testbench) interface, returned by
+/// `declare_external`. Used with `tick_parts` to run each interface's
+/// calls at its own pseudo-action position in the schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExternalId(usize);
+
+pub struct Sim {
+    reg: Registrar,
+    externals: Vec<Target>,
+    external_states: Vec<Rc<dyn crate::CallerState>>,
+    witnesses: Vec<(usize, String, usize, String)>,
+    schedule: Option<Vec<SchedNode>>,
+    node_names: Vec<String>,
+    binding_snapshot: Vec<(usize, String, Option<usize>, Option<Target>)>,
+    seed: Option<u64>,
+    cycle: u64,
+}
+
+enum TickClosure<'a> {
+    None,
+    Single(&'a mut dyn FnMut()),
+    Parts(&'a mut [(ExternalId, &'a mut dyn FnMut())]),
+}
+
+impl TickClosure<'_> {
+    fn is_present(&self) -> bool {
+        !matches!(self, TickClosure::None)
+    }
+}
+
+impl Sim {
+    pub fn new() -> Self {
+        Sim {
+            reg: Registrar::new(),
+            externals: Vec::new(),
+            external_states: Vec::new(),
+            witnesses: Vec::new(),
+            schedule: None,
+            node_names: Vec::new(),
+            binding_snapshot: Vec::new(),
+            seed: None,
+            cycle: 0,
+        }
+    }
+
+    /// Register a component instance. Subcomponents are added explicitly
+    /// (hierarchy registration is explicit in this encoding); bind caller
+    /// fields afterwards, then `elaborate`.
+    pub fn add<T: ClComponent + ClActions>(&mut self, comp: T) -> CompHandle<T> {
+        assert!(
+            self.schedule.is_none(),
+            "Sim::add after elaborate(); add all components before elaborating"
+        );
+        let rc = Rc::new(RefCell::new(comp));
+        let id = T::cl_register(rc.clone(), &mut self.reg);
+        T::cl_register_actions(rc.clone(), &mut self.reg, id);
+        CompHandle { id, rc }
+    }
+
+    /// Declare that the testbench calls through this (bound) caller
+    /// interface: the testbench becomes its unique calling action (§3),
+    /// and the interface gets its own pseudo-action in the schedule DAG
+    /// (§9). Returns the interface's handle for `tick_parts`.
+    pub fn declare_external<A: 'static, R: 'static>(
+        &mut self,
+        caller: &Caller<A, R>,
+    ) -> ExternalId {
+        assert!(
+            self.schedule.is_none(),
+            "declare_external after elaborate()"
+        );
+        let target = caller
+            .inner
+            .borrow()
+            .target
+            .clone()
+            .expect("declare_external on an unbound Caller; bind first");
+        if let Some(i) = self.externals.iter().position(|t| t == &target) {
+            return ExternalId(i);
+        }
+        self.externals.push(target);
+        self.external_states
+            .push(caller.inner.clone() as Rc<dyn crate::CallerState>);
+        ExternalId(self.externals.len() - 1)
+    }
+
+    /// `order` witness assertion (§5): action/method `a` is sequenced
+    /// before `b`. Names are `#[once]` block names or `#[callee]` method
+    /// names (M(x) = x's unique calling action) within the given
+    /// components.
+    pub fn order_before(
+        &mut self,
+        a_comp: usize,
+        a_name: &str,
+        b_comp: usize,
+        b_name: &str,
+    ) {
+        assert!(self.schedule.is_none(), "order_before after elaborate()");
+        self.witnesses
+            .push((a_comp, a_name.to_string(), b_comp, b_name.to_string()));
+    }
+
+    /// Schedule-permutation test hook (§5.4): select another linear
+    /// extension of the schedule DAG. Conforming models are invariant.
+    pub fn set_sched_seed(&mut self, seed: u64) {
+        self.seed = Some(seed);
+        self.schedule = None;
+    }
+
+    pub fn cycle(&self) -> u64 {
+        self.cycle
+    }
+
+    pub fn schedule_listing(&self) -> String {
+        match &self.schedule {
+            None => "<not elaborated>".to_string(),
+            Some(_) => self
+                .node_names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{}. {}", i + 1, n))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    fn comp_name(&self, comp: usize) -> &str {
+        &self.reg.comps[comp].name
+    }
+
+    fn action_display(&self, action_idx: usize) -> String {
+        let a = &self.reg.actions[action_idx];
+        format!("{}.{}", self.comp_name(a.comp), a.name)
+    }
+
+    pub fn elaborate(&mut self) -> Result<(), ElabError> {
+        let reg = &self.reg;
+
+        // ---- bindings ----
+        // (comp, field, elem) -> target ; also collect declared summaries.
+        let mut bindings: HashMap<(usize, String, Option<usize>), Target> = HashMap::new();
+        let mut declared_map: HashMap<(usize, String, Option<usize>), DeclaredSummary> =
+            HashMap::new();
+        for cf in &reg.caller_fields {
+            match cf.state.target() {
+                Some(t) => {
+                    bindings.insert((cf.comp, cf.name.clone(), cf.elem), t);
+                    if let Some(d) = cf.state.declared() {
+                        declared_map.insert((cf.comp, cf.name.clone(), cf.elem), d);
+                    }
+                }
+                None => {
+                    return err(format!(
+                        "unbound #[caller] field {}.{}{}: every caller interface must be bound before elaboration",
+                        self.comp_name(cf.comp),
+                        cf.name,
+                        cf.elem.map(|i| format!("[{i}]")).unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        self.binding_snapshot = reg
+            .caller_fields
+            .iter()
+            .map(|cf| (cf.comp, cf.name.clone(), cf.elem, cf.state.target()))
+            .collect();
+
+        // ---- method instances ----
+        let method_def = |t: &Target| -> Result<usize, ElabError> {
+            reg.methods
+                .iter()
+                .position(|m| m.comp == t.comp && m.name == t.method)
+                .ok_or_else(|| {
+                    ElabError(format!(
+                        "bound target {}.{} is not a #[callee] method of that component",
+                        self.comp_name(t.comp),
+                        t.method
+                    ))
+                })
+        };
+        let mut inst_targets: Vec<Target> = Vec::new();
+        for t in bindings.values().chain(self.externals.iter()) {
+            if !inst_targets.contains(t) {
+                inst_targets.push(t.clone());
+            }
+        }
+        // Unbound non-family methods still count for phase/unique-consumer.
+        for m in &reg.methods {
+            if !m.family {
+                let t = Target { comp: m.comp, method: m.name.clone(), index: None };
+                if !inst_targets.contains(&t) {
+                    inst_targets.push(t);
+                }
+            }
+        }
+        let mut insts: Vec<MethodInst> = Vec::new();
+        for t in &inst_targets {
+            let def = &reg.methods[method_def(t)?];
+            if def.family && t.index.is_none() {
+                return err(format!(
+                    "indexed callee family {}.{} bound without a bind-time index",
+                    self.comp_name(t.comp),
+                    t.method
+                ));
+            }
+            if !def.family && t.index.is_some() {
+                return err(format!(
+                    "{}.{} is not an indexed family but was bound with an index",
+                    self.comp_name(t.comp),
+                    t.method
+                ));
+            }
+            let display = match t.index {
+                Some(i) => format!("{}.{}[{}]", self.comp_name(t.comp), t.method, i),
+                None => format!("{}.{}", self.comp_name(t.comp), t.method),
+            };
+            let rsum = resolve(reg, t.comp, &def.summary, t.index, &display)?;
+            phase_check(reg, Phase::Callee, &def.summary, &rsum, &display)?;
+            let guard_rsum = resolve(reg, t.comp, &def.guard, t.index, &display)?;
+            if let Some(k) = guard_rsum.peeks.first() {
+                return err(format!(
+                    "{display}: explicit guard may test pending validity/consumed but never payload values (§3); guard peeks {}",
+                    k.display(reg)
+                ));
+            }
+            if !guard_rsum.set_writes.is_empty()
+                || !guard_rsum.consume_writes.is_empty()
+                || !guard_rsum.payload_writes.is_empty()
+                || !guard_rsum.next_writes.is_empty()
+                || !guard_rsum.helper_mut.is_empty()
+            {
+                return err(format!(
+                    "{display}: explicit guard must be a pure test over #[state] and pending validity/consumed (§3)"
+                ));
+            }
+            insts.push(MethodInst {
+                target: t.clone(),
+                rsum,
+                guard_rsum,
+                vis: def.vis,
+                display,
+            });
+        }
+        let inst_of = |t: &Target| -> &MethodInst {
+            insts.iter().find(|i| &i.target == t).expect("instance exists")
+        };
+
+        // ---- declared ⊇ derived (§3) ----
+        for (key, declared) in &declared_map {
+            let t = &bindings[key];
+            let inst = inst_of(t);
+            let check = |what: &str,
+                         derived: &[SlotKey],
+                         declared: &[String]|
+             -> Result<(), ElabError> {
+                for k in derived {
+                    if !declared.contains(&k.field) {
+                        return err(format!(
+                            "bind check failed: declared interface summary for {} does not cover derived {what} of field `{}` (declared must be a superset of derived, §3)",
+                            inst.display, k.field
+                        ));
+                    }
+                }
+                Ok(())
+            };
+            check("set-write", &inst.rsum.set_writes, &declared.set_writes)?;
+            check("consume-write", &inst.rsum.consume_writes, &declared.consume_writes)?;
+            check("payload-write", &inst.rsum.payload_writes, &declared.payload_writes)?;
+            let mut reads: Vec<SlotKey> = Vec::new();
+            reads.extend(inst.rsum.valid_tests.iter().cloned());
+            reads.extend(inst.rsum.peeks.iter().cloned());
+            reads.extend(inst.rsum.consumed_tests.iter().cloned());
+            check("read", &reads, &declared.reads)?;
+        }
+
+        for state in &self.external_states {
+            if let (Some(t), Some(declared)) = (state.target(), state.declared()) {
+                let inst = inst_of(&t);
+                for k in &inst.rsum.set_writes {
+                    if !declared.set_writes.contains(&k.field) {
+                        return err(format!(
+                            "bind check failed: declared interface summary for {} does not cover derived set-write of field `{}` (declared must be a superset of derived, §3)",
+                            inst.display, k.field
+                        ));
+                    }
+                }
+                for k in &inst.rsum.consume_writes {
+                    if !declared.consume_writes.contains(&k.field) {
+                        return err(format!(
+                            "bind check failed: declared interface summary for {} does not cover derived consume-write of field `{}` (declared must be a superset of derived, §3)",
+                            inst.display, k.field
+                        ));
+                    }
+                }
+                for k in &inst.rsum.payload_writes {
+                    if !declared.payload_writes.contains(&k.field) {
+                        return err(format!(
+                            "bind check failed: declared interface summary for {} does not cover derived payload-write of field `{}` (declared must be a superset of derived, §3)",
+                            inst.display, k.field
+                        ));
+                    }
+                }
+            }
+        }
+
+        // ---- resolve actions; unique call site ----
+        // calling action identity: Some(action_idx) or None = testbench.
+        let mut calling: HashMap<Target, Vec<Option<usize>>> = HashMap::new();
+        for t in &self.externals {
+            calling.entry(t.clone()).or_default().push(None);
+        }
+        let mut own_rsum: Vec<RSum> = Vec::new();
+        let mut merged_rsum: Vec<RSum> = Vec::new();
+        for (ai, a) in reg.actions.iter().enumerate() {
+            let display = self.action_display(ai);
+            let own = resolve(reg, a.comp, &a.summary, None, &display)?;
+            let phase = match a.kind {
+                ActionKind::Once => Phase::Once,
+                ActionKind::Commit => Phase::Commit,
+            };
+            phase_check(reg, phase, &a.summary, &own, &display)?;
+            let mut merged = own.clone();
+            if a.kind == ActionKind::Once {
+                for site in &a.summary.calls {
+                    // Resolve call-site targets through bindings.
+                    let field_info = reg.comps[a.comp]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == site.caller_field)
+                        .ok_or_else(|| {
+                            ElabError(format!(
+                                "{display}: call through unknown field `{}`",
+                                site.caller_field
+                            ))
+                        })?;
+                    if field_info.class != FieldClass::Caller {
+                        return err(format!(
+                            "{display}: call/try_call/rdy through {} field `{}` (only #[caller] fields are interfaces)",
+                            field_info.class.name(),
+                            site.caller_field
+                        ));
+                    }
+                    let targets: Vec<Target> = match site.elem {
+                        Elem::Index(i) => {
+                            vec![bindings
+                                .get(&(a.comp, site.caller_field.clone(), Some(i)))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    ElabError(format!(
+                                        "{display}: unbound caller element {}.{}[{}]",
+                                        self.comp_name(a.comp),
+                                        site.caller_field,
+                                        i
+                                    ))
+                                })?]
+                        }
+                        _ => {
+                            if field_info.shape.is_single() {
+                                vec![bindings
+                                    .get(&(a.comp, site.caller_field.clone(), None))
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        ElabError(format!(
+                                            "{display}: unbound #[caller] field {}.{}",
+                                            self.comp_name(a.comp),
+                                            site.caller_field
+                                        ))
+                                    })?]
+                            } else {
+                                (0..field_info.shape.len())
+                                    .filter_map(|i| {
+                                        bindings
+                                            .get(&(a.comp, site.caller_field.clone(), Some(i)))
+                                            .cloned()
+                                    })
+                                    .collect()
+                            }
+                        }
+                    };
+                    for t in targets {
+                        let inst = inst_of(&t);
+                        merged.extend(&inst.rdy_reads());
+                        if site.form != CallForm::Rdy {
+                            merged.extend(&inst.rsum);
+                            let entry = calling.entry(t.clone()).or_default();
+                            if !entry.contains(&Some(ai)) {
+                                entry.push(Some(ai));
+                            }
+                        }
+                    }
+                }
+            }
+            own_rsum.push(own);
+            merged_rsum.push(merged);
+        }
+        for (t, callers) in &calling {
+            if callers.len() > 1 {
+                let names: Vec<String> = callers
+                    .iter()
+                    .map(|c| match c {
+                        Some(ai) => self.action_display(*ai),
+                        None => "testbench".to_string(),
+                    })
+                    .collect();
+                return err(format!(
+                    "unique call site violated (§3): callee method {} has {} calling actions ({}); each method has exactly one calling action — insert an explicit arbiter component",
+                    inst_of(t).display,
+                    callers.len(),
+                    names.join(", ")
+                ));
+            }
+        }
+
+        // ---- unique consumer (§1) ----
+        // Consumer identity: display name; node mapping for schedule checks.
+        struct ConsumerEntry {
+            display: String,
+            slot: SlotKey,
+            node: Option<usize>, // schedule node index, filled later
+            action: Option<usize>,
+            target: Option<Target>,
+        }
+        let mut consumers: Vec<ConsumerEntry> = Vec::new();
+        for (ai, a) in reg.actions.iter().enumerate() {
+            for s in &own_rsum[ai].consume_writes {
+                consumers.push(ConsumerEntry {
+                    display: self.action_display(ai),
+                    slot: s.clone(),
+                    node: None,
+                    action: Some(ai),
+                    target: None,
+                });
+                let _ = a;
+            }
+        }
+        for inst in &insts {
+            for s in &inst.rsum.consume_writes {
+                consumers.push(ConsumerEntry {
+                    display: inst.display.clone(),
+                    slot: s.clone(),
+                    node: None,
+                    action: None,
+                    target: Some(inst.target.clone()),
+                });
+            }
+        }
+        for i in 0..consumers.len() {
+            for j in (i + 1)..consumers.len() {
+                let (x, y) = (&consumers[i], &consumers[j]);
+                if x.display != y.display && x.slot.overlaps(&y.slot) {
+                    return err(format!(
+                        "unique consumer violated (§1): slot {} is consumed by both {} and {}; at most one consume action per slot per component — everyone else reads with peek()",
+                        x.slot.display(reg),
+                        x.display,
+                        y.display
+                    ));
+                }
+            }
+        }
+
+        // ---- single #[next] writer / take (§1, §5) ----
+        let mut next_writers: HashMap<SlotKey, Vec<usize>> = HashMap::new();
+        let mut next_takes: HashMap<SlotKey, Vec<usize>> = HashMap::new();
+        for (ai, a) in reg.actions.iter().enumerate() {
+            if a.kind != ActionKind::Once {
+                continue;
+            }
+            for k in &merged_rsum[ai].next_writes {
+                let e = next_writers.entry(k.clone()).or_default();
+                if !e.contains(&ai) {
+                    e.push(ai);
+                }
+            }
+            for k in &merged_rsum[ai].next_takes {
+                let e = next_takes.entry(k.clone()).or_default();
+                if !e.contains(&ai) {
+                    e.push(ai);
+                }
+            }
+        }
+        for (k, writers) in &next_writers {
+            if writers.len() > 1 {
+                let names: Vec<String> =
+                    writers.iter().map(|ai| self.action_display(*ai)).collect();
+                return err(format!(
+                    "single-writer #[next] violated (§1): {} is written by {} #[once] blocks ({}); write the override as if/else inside one writer block",
+                    k.display(reg),
+                    writers.len(),
+                    names.join(", ")
+                ));
+            }
+        }
+        for (k, takes) in &next_takes {
+            if takes.len() > 1 {
+                let names: Vec<String> =
+                    takes.iter().map(|ai| self.action_display(*ai)).collect();
+                return err(format!(
+                    "at most one take() per #[next] field per cycle (§5): {} is taken by {}",
+                    k.display(reg),
+                    names.join(", ")
+                ));
+            }
+        }
+
+        // ---- commit discipline (§6) ----
+        for comp in 0..reg.comps.len() {
+            let commits: Vec<usize> = reg
+                .actions
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.comp == comp && a.kind == ActionKind::Commit)
+                .map(|(i, _)| i)
+                .collect();
+            for &x in &commits {
+                for &y in &commits {
+                    if x == y {
+                        continue;
+                    }
+                    for (_, f) in &own_rsum[x].state_writes {
+                        if own_rsum[y].state_writes.iter().any(|(_, g)| g == f) {
+                            return err(format!(
+                                "commit discipline violated (§6): #[state] field {}.{} is written by both {} and {}; commit blocks write disjoint state",
+                                self.comp_name(comp),
+                                f,
+                                self.action_display(x),
+                                self.action_display(y)
+                            ));
+                        }
+                        if own_rsum[y].state_reads.iter().any(|(_, g)| g == f) {
+                            return err(format!(
+                                "commit discipline violated (§6): {} reads #[state] field {}.{} written by {}; declaration order must not decide old-vs-new",
+                                self.action_display(y),
+                                self.comp_name(comp),
+                                f,
+                                self.action_display(x)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- vis resolution (§1, §3) ----
+        let mut slot_vis: HashMap<(usize, String), Vis> = HashMap::new();
+        for (ci, comp) in reg.comps.iter().enumerate() {
+            for f in &comp.fields {
+                if let Some(v) = f.vis {
+                    slot_vis.insert((ci, f.name.clone()), v);
+                }
+            }
+        }
+        for inst in &insts {
+            if let Some(v) = inst.vis {
+                for s in &inst.rsum.set_writes {
+                    match slot_vis.get(&(s.comp, s.field.clone())) {
+                        Some(existing) if *existing != v => {
+                            return err(format!(
+                                "conflicting vis classes for slot {}: {} vs {} (declared on field / setting method {})",
+                                s.display(reg),
+                                existing.name(),
+                                v.name(),
+                                inst.display
+                            ));
+                        }
+                        _ => {
+                            slot_vis.insert((s.comp, s.field.clone()), v);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- schedule graph (§5) ----
+        let once_actions: Vec<usize> = reg
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == ActionKind::Once)
+            .map(|(i, _)| i)
+            .collect();
+        // One pseudo-action per external interface (§9): a hierarchy
+        // driven at both ends (send in + deq out) no longer cycles the
+        // DAG through a single union testbench node.
+        let n_nodes = once_actions.len() + self.externals.len();
+        let external_node_of = |t: &Target| -> Option<usize> {
+            self.externals
+                .iter()
+                .position(|x| x == t)
+                .map(|i| once_actions.len() + i)
+        };
+        let node_of_action: HashMap<usize, usize> = once_actions
+            .iter()
+            .enumerate()
+            .map(|(n, ai)| (*ai, n))
+            .collect();
+        let mut node_rsum: Vec<RSum> = once_actions
+            .iter()
+            .map(|ai| merged_rsum[*ai].clone())
+            .collect();
+        let mut node_display: Vec<String> = once_actions
+            .iter()
+            .map(|ai| self.action_display(*ai))
+            .collect();
+        for t in &self.externals {
+            let inst = inst_of(t);
+            let mut r = RSum::default();
+            r.extend(&inst.rsum);
+            r.extend(&inst.rdy_reads());
+            node_rsum.push(r);
+            node_display.push(format!("testbench({})", inst.display));
+        }
+        // Consumer node mapping (for two-sets lifecycle check).
+        for c in &mut consumers {
+            c.node = if let Some(ai) = c.action {
+                node_of_action.get(&ai).copied()
+            } else if let Some(t) = &c.target {
+                match calling.get(t).and_then(|v| v.first()) {
+                    Some(Some(ai)) => node_of_action.get(ai).copied(),
+                    Some(None) => external_node_of(t),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        }
+
+        let mut edges: HashSet<(usize, usize)> = HashSet::new();
+        let add_edge = |edges: &mut HashSet<(usize, usize)>, a: usize, b: usize| {
+            if a != b {
+                edges.insert((a, b));
+            }
+        };
+
+        // Next RAW edges: writer -> readers -> take.
+        for (k, writers) in &next_writers {
+            let w = node_of_action[&writers[0]];
+            for (n, r) in node_rsum.iter().enumerate() {
+                if r.next_reads.iter().any(|x| x.overlaps(k)) {
+                    add_edge(&mut edges, w, n);
+                }
+                if r.next_takes.iter().any(|x| x.overlaps(k)) {
+                    add_edge(&mut edges, w, n);
+                }
+            }
+        }
+        for (k, takes) in &next_takes {
+            let t = node_of_action[&takes[0]];
+            for (n, r) in node_rsum.iter().enumerate() {
+                if r.next_reads.iter().any(|x| x.overlaps(k)) {
+                    add_edge(&mut edges, n, t);
+                }
+            }
+        }
+
+        // vis-generated edges: setter vs every other touching action.
+        let node_touches: Vec<Vec<(SlotKey, OpKind)>> =
+            node_rsum.iter().map(|r| r.slot_touches()).collect();
+        for ((comp, field), vis) in &slot_vis {
+            for s_node in 0..n_nodes {
+                let setter_refs: Vec<&SlotKey> = node_rsum[s_node]
+                    .set_writes
+                    .iter()
+                    .filter(|k| k.comp == *comp && &k.field == field)
+                    .collect();
+                if setter_refs.is_empty() {
+                    continue;
+                }
+                for o_node in 0..n_nodes {
+                    if o_node == s_node {
+                        continue;
+                    }
+                    let touches = node_touches[o_node].iter().any(|(k, _)| {
+                        k.comp == *comp
+                            && &k.field == field
+                            && setter_refs.iter().any(|s| s.overlaps(k))
+                    });
+                    if touches {
+                        match vis {
+                            Vis::Bypass => add_edge(&mut edges, s_node, o_node),
+                            Vis::Pipe => add_edge(&mut edges, o_node, s_node),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Witness assertions.
+        let resolve_witness = |comp: usize, name: &str| -> Result<usize, ElabError> {
+            for (ai, a) in reg.actions.iter().enumerate() {
+                if a.comp == comp && a.name == name && a.kind == ActionKind::Once {
+                    return Ok(node_of_action[&ai]);
+                }
+            }
+            // M(x): x's unique calling action.
+            let targets: Vec<&Target> = inst_targets
+                .iter()
+                .filter(|t| t.comp == comp && t.method == name)
+                .collect();
+            if targets.len() == 1 {
+                match calling.get(targets[0]).and_then(|v| v.first()) {
+                    Some(Some(ai)) => return Ok(node_of_action[ai]),
+                    Some(None) => {
+                        if let Some(n) = external_node_of(targets[0]) {
+                            return Ok(n);
+                        }
+                    }
+                    _ => {}
+                }
+                return err(format!(
+                    "order witness: method {}.{} has no calling action to sequence",
+                    self.comp_name(comp),
+                    name
+                ));
+            }
+            err(format!(
+                "order witness: no #[once] block or uniquely-called #[callee] method named `{}` in {}",
+                name,
+                self.comp_name(comp)
+            ))
+        };
+        for (ac, an, bc, bn) in &self.witnesses {
+            let a = resolve_witness(*ac, an)?;
+            let b = resolve_witness(*bc, bn)?;
+            add_edge(&mut edges, a, b);
+        }
+
+        // Cycle detection with path.
+        let adj: Vec<Vec<usize>> = {
+            let mut adj = vec![Vec::new(); n_nodes];
+            for (a, b) in &edges {
+                adj[*a].push(*b);
+            }
+            for v in &mut adj {
+                v.sort_unstable();
+            }
+            adj
+        };
+        {
+            #[derive(Clone, Copy, PartialEq)]
+            enum Mark {
+                White,
+                Gray,
+                Black,
+            }
+            fn dfs(
+                u: usize,
+                adj: &[Vec<usize>],
+                mark: &mut [Mark],
+                stack: &mut Vec<usize>,
+            ) -> Option<Vec<usize>> {
+                mark[u] = Mark::Gray;
+                stack.push(u);
+                for &v in &adj[u] {
+                    match mark[v] {
+                        Mark::Gray => {
+                            let pos = stack.iter().position(|x| *x == v).unwrap();
+                            let mut cyc = stack[pos..].to_vec();
+                            cyc.push(v);
+                            return Some(cyc);
+                        }
+                        Mark::White => {
+                            if let Some(c) = dfs(v, adj, mark, stack) {
+                                return Some(c);
+                            }
+                        }
+                        Mark::Black => {}
+                    }
+                }
+                stack.pop();
+                mark[u] = Mark::Black;
+                None
+            }
+            let mut mark = vec![Mark::White; n_nodes];
+            let mut stack = Vec::new();
+            for u in 0..n_nodes {
+                if mark[u] == Mark::White {
+                    if let Some(cyc) = dfs(u, &adj, &mut mark, &mut stack) {
+                        let names: Vec<String> =
+                            cyc.iter().map(|n| node_display[*n].clone()).collect();
+                        return err(format!(
+                            "schedule cycle (§5): {} — a combinational loop through #[once] blocks; break it with a Pending/COMMIT boundary (a register)",
+                            names.join(" -> ")
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Reachability (transitive closure).
+        let mut reach = vec![vec![false; n_nodes]; n_nodes];
+        for (a, b) in &edges {
+            reach[*a][*b] = true;
+        }
+        for k in 0..n_nodes {
+            for i in 0..n_nodes {
+                if reach[i][k] {
+                    for j in 0..n_nodes {
+                        if reach[k][j] {
+                            reach[i][j] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Observable-pair ambiguity rejection (§5).
+        for i in 0..n_nodes {
+            for j in (i + 1)..n_nodes {
+                if reach[i][j] || reach[j][i] {
+                    continue;
+                }
+                for (ka, opa) in &node_touches[i] {
+                    for (kb, opb) in &node_touches[j] {
+                        if ka.overlaps(kb) && observable(*opa, *opb) {
+                            return err(format!(
+                                "ambiguous ordering (§5): slot {} — {} performs {} and {} performs {}, and nothing sequences them (no vis class on the slot/setting method, no derived edge, no order witness). Declare vis = bypass|pipe or add an order witness; ambiguity is rejected, not scheduled",
+                                ka.display(reg),
+                                node_display[i],
+                                opa.name(),
+                                node_display[j],
+                                opb.name()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Two sets with no consume sequenced between them (§5).
+        {
+            // Group setter nodes per (comp, field).
+            let mut setters: HashMap<(usize, String), Vec<(usize, SlotKey)>> = HashMap::new();
+            for (n, r) in node_rsum.iter().enumerate() {
+                for k in &r.set_writes {
+                    setters
+                        .entry((k.comp, k.field.clone()))
+                        .or_default()
+                        .push((n, k.clone()));
+                }
+            }
+            for ((comp, field), entries) in &setters {
+                // Distinct setter nodes with overlapping elements.
+                let mut nodes: Vec<usize> = Vec::new();
+                for (n, _) in entries {
+                    if !nodes.contains(n) {
+                        nodes.push(*n);
+                    }
+                }
+                if nodes.len() < 2 {
+                    continue;
+                }
+                // Only consider node pairs whose set refs overlap.
+                let overlapping_pairs: Vec<(usize, usize)> = {
+                    let mut v = Vec::new();
+                    for &a in &nodes {
+                        for &b in &nodes {
+                            if a < b {
+                                let ov = entries
+                                    .iter()
+                                    .filter(|(n, _)| *n == a)
+                                    .any(|(_, ka)| {
+                                        entries
+                                            .iter()
+                                            .filter(|(n, _)| *n == b)
+                                            .any(|(_, kb)| ka.overlaps(kb))
+                                    });
+                                if ov {
+                                    v.push((a, b));
+                                }
+                            }
+                        }
+                    }
+                    v
+                };
+                if overlapping_pairs.is_empty() {
+                    continue;
+                }
+                // Order setter nodes by reachability (pair check already
+                // ensured observable pairs are ordered).
+                let mut ordered = nodes.clone();
+                ordered.sort_by(|a, b| {
+                    if reach[*a][*b] {
+                        std::cmp::Ordering::Less
+                    } else if reach[*b][*a] {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        a.cmp(b)
+                    }
+                });
+                let consumer_node = consumers
+                    .iter()
+                    .find(|c| c.slot.comp == *comp && &c.slot.field == field)
+                    .and_then(|c| c.node);
+                for w in ordered.windows(2) {
+                    let (s1, s2) = (w[0], w[1]);
+                    if !overlapping_pairs
+                        .iter()
+                        .any(|(a, b)| (*a == s1 && *b == s2) || (*a == s2 && *b == s1))
+                    {
+                        continue;
+                    }
+                    let ok = match consumer_node {
+                        Some(c) if c == s2 => node_rsum[s2]
+                            .consume_writes
+                            .iter()
+                            .any(|k| k.comp == *comp && &k.field == field),
+                        Some(c) => {
+                            (c == s1 || reach[s1][c]) && (c == s2 || reach[c][s2]) && c != s1
+                        }
+                        None => false,
+                    };
+                    if !ok {
+                        return err(format!(
+                            "ambiguous slot lifecycle (§5): slot {}.{} is set by both {} and {} with no consume sequenced between them; the lifecycle machine has no set->set path",
+                            self.comp_name(*comp),
+                            field,
+                            node_display[s1],
+                            node_display[s2]
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Topological order: deterministic tie-break (hierarchy path =
+        // component registration order, then block name), or seeded
+        // permutation of ready nodes (§5.4 hook).
+        let order = {
+            let mut indeg = vec![0usize; n_nodes];
+            for (_, b) in &edges {
+                indeg[*b] += 1;
+            }
+            let mut ready: Vec<usize> = (0..n_nodes).filter(|n| indeg[*n] == 0).collect();
+            let mut out: Vec<usize> = Vec::new();
+            let mut rng_state = self.seed.unwrap_or(0).wrapping_add(0x9E3779B97F4A7C15);
+            let mut next_rand = move || {
+                // xorshift64*
+                let mut x = rng_state;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                rng_state = x;
+                x.wrapping_mul(0x2545F4914F6CDD1D)
+            };
+            while !ready.is_empty() {
+                let pick = if self.seed.is_some() {
+                    (next_rand() % ready.len() as u64) as usize
+                } else {
+                    // Deterministic: smallest (node_display) — component
+                    // name then block name; testbench sorts by name too.
+                    let mut best = 0;
+                    for i in 1..ready.len() {
+                        if node_display[ready[i]] < node_display[ready[best]] {
+                            best = i;
+                        }
+                    }
+                    best
+                };
+                let n = ready.remove(pick);
+                out.push(n);
+                for &m in &adj[n] {
+                    indeg[m] -= 1;
+                    if indeg[m] == 0 {
+                        ready.push(m);
+                    }
+                }
+            }
+            out
+        };
+
+        self.node_names = order.iter().map(|n| node_display[*n].clone()).collect();
+        self.schedule = Some(
+            order
+                .iter()
+                .map(|n| {
+                    if *n >= once_actions.len() {
+                        SchedNode::External(n - once_actions.len())
+                    } else {
+                        SchedNode::Action(once_actions[*n])
+                    }
+                })
+                .collect(),
+        );
+        Ok(())
+    }
+
+    fn check_bindings_unchanged(&self) {
+        for (i, cf) in self.reg.caller_fields.iter().enumerate() {
+            let (_, _, _, snap) = &self.binding_snapshot[i];
+            if &cf.state.target() != snap {
+                panic!(
+                    "CL hard error: caller field {}.{} was rebound after elaborate(); re-elaborate",
+                    self.comp_name(cf.comp),
+                    cf.name
+                );
+            }
+        }
+    }
+
+    /// One tick (§6): COMMIT (auto-commit, commit blocks, clear consumed
+    /// slots + next valid bits), then ONCE in derived schedule order.
+    pub fn tick(&mut self) {
+        self.tick_inner(TickClosure::None);
+    }
+
+    /// One tick with a single testbench closure (§9). The closure is
+    /// one contiguous block and runs at the first external interface's
+    /// pseudo-action position in the schedule; calls through other
+    /// interfaces inside it therefore execute at that position, not at
+    /// their own. When a tick drives several interfaces whose relative
+    /// order against internal actions matters (e.g. send into a stage
+    /// and deq from a downstream queue in the same cycle), use
+    /// `tick_parts` so each interface's calls run at its own position.
+    pub fn tick_with(&mut self, mut f: impl FnMut()) {
+        self.tick_inner(TickClosure::Single(&mut f));
+    }
+
+    /// One tick with per-interface testbench closures (§9): each part
+    /// runs contiguously at its interface's pseudo-action position in
+    /// the derived schedule, ordered against internal actions only by
+    /// DAG edges. Interfaces with no part make no call this tick. The
+    /// testbench remains one calling action for unique-call-site (§3)
+    /// regardless of how many parts a tick supplies.
+    pub fn tick_parts<'a>(&mut self, parts: &'a mut [(ExternalId, &'a mut dyn FnMut())]) {
+        self.tick_inner(TickClosure::Parts(parts));
+    }
+
+    fn tick_inner(&mut self, mut closure: TickClosure<'_>) {
+        let schedule = self
+            .schedule
+            .clone()
+            .expect("Sim::tick before elaborate()");
+        if closure.is_present() && self.externals.is_empty() {
+            panic!(
+                "CL hard error: testbench closure but no external interface declared; \
+                 call declare_external() for each testbench-called interface"
+            );
+        }
+        if let TickClosure::Parts(parts) = &closure {
+            let mut seen: Vec<usize> = Vec::new();
+            for (id, _) in parts.iter() {
+                assert!(
+                    id.0 < self.externals.len(),
+                    "CL hard error: tick_parts ExternalId out of range (not from this Sim's declare_external)"
+                );
+                assert!(
+                    !seen.contains(&id.0),
+                    "CL hard error: tick_parts supplies two closures for one external interface; \
+                     calls through one interface are contiguous in one part"
+                );
+                seen.push(id.0);
+            }
+        }
+        self.check_bindings_unchanged();
+        // COMMIT
+        for comp in &self.reg.comps {
+            (comp.auto_commit)();
+        }
+        for a in &self.reg.actions {
+            if a.kind == ActionKind::Commit {
+                (a.exec)();
+            }
+        }
+        for comp in &self.reg.comps {
+            (comp.clear)();
+        }
+        // ONCE
+        let mut single_ran = false;
+        for node in &schedule {
+            match node {
+                SchedNode::Action(ai) => (self.reg.actions[*ai].exec)(),
+                SchedNode::External(i) => match &mut closure {
+                    TickClosure::None => {}
+                    TickClosure::Single(f) => {
+                        if !single_ran {
+                            f();
+                            single_ran = true;
+                        }
+                    }
+                    TickClosure::Parts(parts) => {
+                        for (id, f) in parts.iter_mut() {
+                            if id.0 == *i {
+                                f();
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        self.cycle += 1;
+    }
+
+    /// Reset tick (§1, §6): generated reset runs instead of COMMIT/ONCE;
+    /// reset consumes the cycle.
+    pub fn tick_reset(&mut self) {
+        assert!(self.schedule.is_some(), "Sim::tick_reset before elaborate()");
+        self.check_bindings_unchanged();
+        for comp in &self.reg.comps {
+            (comp.reset)();
+        }
+        self.cycle += 1;
+    }
+}
+
+impl Default for Sim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
