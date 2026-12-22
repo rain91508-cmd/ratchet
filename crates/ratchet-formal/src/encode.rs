@@ -330,6 +330,8 @@ struct EnumDef {
     type_params: Vec<String>,
     const_params: Vec<String>,
     variants: Vec<(String, Vec<syn::Type>)>,
+    /// Struct-variant field names, parallel to variants.
+    variant_fields: Vec<Vec<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -410,10 +412,26 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         (v.ident.to_string(), ts)
                     })
                     .collect();
+                let variant_fields = e
+                    .variants
+                    .iter()
+                    .map(|v| match &v.fields {
+                        syn::Fields::Named(named) => named
+                            .named
+                            .iter()
+                            .map(|f| f.ident.as_ref().map(|i| i.to_string()))
+                            .collect(),
+                        syn::Fields::Unnamed(u) => {
+                            vec![None; u.unnamed.len()]
+                        }
+                        syn::Fields::Unit => Vec::new(),
+                    })
+                    .collect();
                 world.enums.entry(e.ident.to_string()).or_insert(EnumDef {
                     type_params: tp,
                     const_params: cp,
                     variants,
+                    variant_fields,
                 });
             }
             syn::Item::Fn(f) => {
@@ -986,7 +1004,26 @@ fn generic_parts(
         if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
             for arg in &ab.args {
                 match arg {
-                    syn::GenericArgument::Type(t) => tys.push(t.clone()),
+                    syn::GenericArgument::Type(t) => {
+                        tys.push(t.clone());
+                        // `PendingBatch<T, MAX>`: syn parses
+                        // the const parameter as a type path.
+                        if let syn::Type::Path(tp) = t {
+                            if tp.path.segments.len() == 1 {
+                                let id = &tp.path.segments[0].ident;
+                                let ids = id.to_string();
+                                if ids.len() > 1
+                                    && ids.chars().all(|c| {
+                                        c.is_ascii_uppercase()
+                                            || c.is_ascii_digit()
+                                            || c == '_'
+                                    })
+                                {
+                                    consts.push(syn::parse_quote!(#id));
+                                }
+                            }
+                        }
+                    }
                     syn::GenericArgument::Const(e) => consts.push(e.clone()),
                     _ => {}
                 }
@@ -2704,12 +2741,16 @@ impl<'a> Lower<'a> {
                 }
                 Ok(Val::unit())
             }
-            "drain" | "clear" => {
-                self.shape(if op == "drain" { "batch-drain" } else { "batch-clear" });
-                // Snapshot entries + length, then empty.
+            "drain" | "clear" | "as_slice" => {
+                self.shape(match op {
+                    "drain" => "batch-drain",
+                    "clear" => "batch-clear",
+                    _ => "batch-as-slice",
+                });
+                // Snapshot entries + length; drain/clear empty.
                 let mut leaves = BTreeMap::new();
                 leaves.insert(".len".to_string(), len.clone());
-                if op == "drain" {
+                if op != "clear" {
                     for j in 0..cap {
                         let entry = self.batch_entry(field, elem, idx, j, &payload_ty);
                         entry.with_prefix(&format!("[{j}]"), &mut leaves);
@@ -2723,20 +2764,22 @@ impl<'a> Lower<'a> {
                     }
                     _ => vec![None],
                 };
-                for e in elems {
-                    let mut c = cond.clone();
-                    if let (None, Some(ix)) = (elem, idx) {
-                        c = Expr::and(vec![
-                            c,
-                            Expr::eq(
-                                ix.clone(),
-                                Expr::bv(e.unwrap_or(0) as u128, 64),
-                            ),
-                        ]);
+                if op != "as_slice" {
+                    for e in elems {
+                        let mut c = cond.clone();
+                        if let (None, Some(ix)) = (elem, idx) {
+                            c = Expr::and(vec![
+                                c,
+                                Expr::eq(
+                                    ix.clone(),
+                                    Expr::bv(e.unwrap_or(0) as u128, 64),
+                                ),
+                            ]);
+                        }
+                        let prefix = self.slot_prefix(field, e);
+                        self.env
+                            .assign_if(&format!("{prefix}.len"), c, Expr::int(0));
                     }
-                    let prefix = self.slot_prefix(field, e);
-                    self.env
-                        .assign_if(&format!("{prefix}.len"), c, Expr::int(0));
                 }
                 Ok(Val {
                     ty: Ty::Array(Box::new(payload_ty), cap),
@@ -3638,8 +3681,37 @@ impl<'a> Lower<'a> {
             syn::Expr::Closure(_) => {
                 err("closure outside formal subset (named refusal)")
             }
-            syn::Expr::Try(_) => {
-                err("`?` operator outside formal subset (named refusal)")
+            syn::Expr::Try(t) => {
+                // Option `?`: None returns None from the
+                // enclosing function; Some unwraps.
+                self.shape("option-try");
+                let v = self.expr(&t.expr, cond)?;
+                let inner_ty = match &v.ty {
+                    Ty::Option(inner) => (**inner).clone(),
+                    _ => {
+                        return err(
+                            "`?` on non-Option outside formal subset (named refusal)",
+                        )
+                    }
+                };
+                let is_some = v
+                    .leaves
+                    .get(".is_some")
+                    .cloned()
+                    .unwrap_or(Expr::Bool(false));
+                let none_cond =
+                    Expr::and(vec![cond.clone(), is_some.not()]);
+                if !matches!(none_cond, Expr::Bool(false)) {
+                    let none_val = Val::zero(self.ret_ty.clone());
+                    let merged = match self.ret_val.take() {
+                        None => self.merge_val(&none_cond, none_val, Val::zero(self.ret_ty.clone())),
+                        Some(prev) => self.merge_val(&none_cond, none_val, prev),
+                    };
+                    self.ret_val = Some(merged);
+                    let r = self.returned.clone();
+                    self.returned = self.flag_or(r, &none_cond);
+                }
+                Ok(v.sub(".value", inner_ty))
             }
             syn::Expr::Await(_) => {
                 err("await outside formal subset (named refusal)")
@@ -3850,6 +3922,26 @@ impl<'a> Lower<'a> {
                 self.shape("associated-const");
                 return self.expr(&ce, cond);
             }
+            // Type-parameter associated const (`T::FRESH`):
+            // the fresh/zero value of the resolved payload
+            // type. Named assumption: payload fresh = zero.
+            let tp_name = segs[segs.len() - 2].clone();
+            let tp_ty = self
+                .subst
+                .types
+                .get(&tp_name)
+                .cloned()
+                .or_else(|| {
+                    self.cfg.type_params.get(&tp_name).and_then(|text| {
+                        syn::parse_str::<syn::Type>(text).ok().and_then(|t| {
+                            resolve_ty(&t, self.cfg, &self.subst, self.world).ok()
+                        })
+                    })
+                });
+            if let Some(ty) = tp_ty {
+                self.shape("associated-const");
+                return Ok(Val::zero(ty));
+            }
         }
         // Qualified: Enum::Variant unit form.
         if segs.len() >= 2 {
@@ -3982,8 +4074,9 @@ impl<'a> Lower<'a> {
                 Ok(base.sub(&format!(".{i}"), ty))
             }
             _ => err(format!(
-                "field access .{member} on {} outside formal subset (named refusal)",
-                base.ty.describe()
+                "field access .{member} on {} at `{}` outside formal subset (named refusal)",
+                base.ty.describe(),
+                quote::ToTokens::to_token_stream(&*f.base)
             )),
         }
     }
@@ -4414,6 +4507,61 @@ impl<'a> Lower<'a> {
                 ))
             }
             syn::Pat::Struct(s) => {
+                if let Ty::Enum(ename, variants) = &val.ty {
+                    // Enum struct-variant pattern:
+                    // `PeekCursor::At { idx }`.
+                    let vname = s
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| seg.ident.to_string())
+                        .unwrap_or_default();
+                    let (vi, tys) = variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (n, _))| n == &vname)
+                        .map(|(i, (_, ts))| (i, ts.clone()))
+                        .ok_or_else(|| {
+                            format!("enum variant {vname} not found")
+                        })?;
+                    let fnames = self
+                        .world
+                        .enums
+                        .get(ename)
+                        .and_then(|d| d.variant_fields.get(vi).cloned())
+                        .unwrap_or_default();
+                    let tag = val
+                        .leaves
+                        .get(".tag")
+                        .cloned()
+                        .unwrap_or(Expr::bv(0, 8));
+                    let mut conds =
+                        vec![Expr::eq(tag, Expr::bv(vi as u128, 8))];
+                    let mut binds = Vec::new();
+                    for f in &s.fields {
+                        let fname = match &f.member {
+                            syn::Member::Named(id) => id.to_string(),
+                            syn::Member::Unnamed(i) => i.index.to_string(),
+                        };
+                        let j = fnames
+                            .iter()
+                            .position(|n| n.as_deref() == Some(&fname))
+                            .ok_or_else(|| {
+                                format!(
+                                    "enum variant field {fname} not found"
+                                )
+                            })?;
+                        let ty =
+                            tys.get(j).cloned().unwrap_or(Ty::Unit);
+                        let sub =
+                            val.sub(&format!(".v{vi}.{j}"), ty);
+                        let (c, b) = self.pattern_match(&f.pat, &sub)?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    self.shape("enum-value");
+                    return Ok((Expr::and(conds), binds));
+                }
                 let fields = match &val.ty {
                     Ty::Struct(_, fs) => fs.clone(),
                     _ => return err("struct pattern on non-struct"),
@@ -6189,6 +6337,39 @@ impl<'a> Lower<'a> {
                         Val { ty: elem_ty.clone(), leaves }
                     };
                     let v = combine(self, cur)?;
+                    // `[None; N]` locals upgrade element type
+                    // on first `Some(..)` assignment.
+                    if v.ty != elem_ty
+                        && (elem_ty == Ty::Unit
+                            || matches!(&elem_ty, Ty::Option(inner) if **inner == Ty::Unit))
+                    {
+                        self.local_tys.insert(
+                            prefix.clone(),
+                            Ty::Array(Box::new(v.ty.clone()), len),
+                        );
+                        let mut spec = Vec::new();
+                        v.ty.leaves(&mut spec);
+                        for i in 0..len {
+                            for (suffix, sort) in &spec {
+                                let key = format!("{prefix}[{i}]{suffix}");
+                                if !self.env.cur.contains_key(&key) {
+                                    self.env.assign(&key, zero_expr(*sort));
+                                }
+                            }
+                        }
+                    }
+                    // Fill leaves the RHS lacks (assigning
+                    // `None` to Option<T> element) with zero.
+                    let mut v = v;
+                    if v.ty != elem_ty {
+                        let mut spec = Vec::new();
+                        elem_ty.leaves(&mut spec);
+                        for (suffix, sort) in spec {
+                            v.leaves
+                                .entry(suffix)
+                                .or_insert_with(|| zero_expr(sort));
+                        }
+                    }
                     match elem {
                         Some(i) => {
                             self.write_leaves(&format!("{prefix}[{i}]"), &v, cond)
@@ -6412,11 +6593,14 @@ impl<'a> Lower<'a> {
     /// still encoded per iteration, so a wrong bound would be
     /// unsound — hence the conservative scan, falling back to
     /// the generic cap (and named refusal) when unsure.
+    /// Counter-loop trip bound: (bound, proven). Unproven
+    /// bounds (non-concrete limit/init) cap unrolling and
+    /// leave a `loop-bound` obligation for the remainder.
     fn counter_loop_bound(
         &self,
         w: &syn::ExprWhile,
         cond: &Expr,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         fn strip(e: &syn::Expr) -> &syn::Expr {
             match e {
                 syn::Expr::Paren(p) => strip(&p.expr),
@@ -6444,18 +6628,21 @@ impl<'a> Lower<'a> {
             _ => return None,
         };
         let limit = match const_eval_int(limit_e, self.cfg, &self.subst, self.world) {
-            Ok(v) => v as i128,
+            Ok(v) => Some(v as i128),
             Err(_) => {
                 // Limit is a concrete local (helper parameter
-                // bound to a constant at the call site).
-                let syn::Expr::Path(p) = strip(limit_e) else {
-                    return None;
-                };
-                let name = p.path.segments.last()?.ident.to_string();
-                self.concrete_get_loose(&self.mangle(&name), cond)?
+                // bound to a constant at the call site), or
+                // non-concrete: bound unproven.
+                match strip(limit_e) {
+                    syn::Expr::Path(p) => {
+                        let name = p.path.segments.last()?.ident.to_string();
+                        self.concrete_get_loose(&self.mangle(&name), cond)
+                    }
+                    _ => None,
+                }
             }
         };
-        let init = self.concrete_get_loose(&self.mangle(&kname), cond)?;
+        let init = self.concrete_get_loose(&self.mangle(&kname), cond);
         // Direct top-level increment statement, exactly one:
         // `k += step`, `k = k + step`, `k = k.wrapping_add(step)`
         // (and mirrored subtraction forms).
@@ -6592,15 +6779,20 @@ impl<'a> Lower<'a> {
         } else if increments != 1 || assigns != 0 {
             return None;
         }
-        let span = if increasing {
-            limit - init
-        } else {
-            init - limit
-        };
-        if span < 0 {
-            return Some(1);
+        match (limit, init) {
+            (Some(limit), Some(init)) => {
+                let span = if increasing {
+                    limit - init
+                } else {
+                    init - limit
+                };
+                if span < 0 {
+                    return Some((1, true));
+                }
+                Some(((span / step) as usize + 2, true))
+            }
+            _ => Some((64, false)),
         }
-        Some((span / step) as usize + 2)
     }
 
     fn while_stmt(&mut self, w: &syn::ExprWhile, cond: &Expr) -> EncResult<()> {
@@ -6639,8 +6831,19 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     symbolic_iters += 1;
-                    if let Some(bound) = counter_bound {
+                    if let Some((bound, proven)) = counter_bound {
                         if symbolic_iters > bound {
+                            if !proven {
+                                // Remainder must be dead:
+                                // obligation, discharged by
+                                // solver/BMC, never assumed.
+                                self.shape("counter-loop-bound-obligation");
+                                self.oblig(
+                                    "loop-bound",
+                                    &eff,
+                                    loop_cond.clone(),
+                                );
+                            }
                             // Remaining iterations are dead:
                             // either the loop broke or the
                             // counter reached its limit.

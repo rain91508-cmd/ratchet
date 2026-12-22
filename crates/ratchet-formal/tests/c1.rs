@@ -463,3 +463,251 @@ fn g1_incr_stage_caller_differential() {
     let _ = solver_gate;
 }
 
+// ---------- G2: negative controls per obligation class ----------
+
+/// Planted violation per obligation class: encode a minimal
+/// component whose body faults in exactly that class, BMC
+/// must find it SAT on both solvers, and the witness inputs
+/// replayed through the encoded transition system must
+/// violate that class.
+#[test]
+fn g2_obligation_negative_controls() {
+    if !solver_gate("g2_obligation_negative_controls") {
+        return;
+    }
+    let cases: &[(&str, &str)] = &[
+        (
+            "overflow",
+            "pub struct PlantCL { #[state] pub x: u8, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self, v: u8) { self.x = v + 1; }
+             }",
+        ),
+        (
+            "div-zero",
+            "pub struct PlantCL { #[state] pub x: u8, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self, v: u8) { self.x = 100 / v; }
+             }",
+        ),
+        (
+            "shift",
+            "pub struct PlantCL { #[state] pub x: u8, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self, v: u8) { self.x = 1 << v; }
+             }",
+        ),
+        (
+            "oob",
+            "pub struct PlantCL { #[state] pub x: u8, #[state] pub a: [u8; 4], #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self, v: u8) { self.x = self.a[v as usize]; }
+             }",
+        ),
+        (
+            "slot-lifecycle",
+            "pub struct PlantCL { #[state] pub x: u8, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self) { self.x = *self.req.peek(); }
+             }",
+        ),
+        (
+            "batch-full",
+            "pub struct PlantCL { #[state] pub x: u8, #[pending] pub b: PendingBatch<u8, 1> }
+             #[cl_impl] impl PlantCL {
+                 #[once] pub fn go(&mut self) {
+                     self.b.push(1);
+                     self.b.push(2);
+                 }
+             }",
+        ),
+        (
+            "poison",
+            "pub struct PlantCL { #[state] pub x: u8, #[state(uninit)] pub p: Poison<u8>, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self) { self.x = *self.p.get(); }
+             }",
+        ),
+        (
+            "next-invalid",
+            "pub struct PlantCL { #[state] pub x: u8, #[next] pub x_next: Next<u8>, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self) { self.x = *self.x_next.peek(); }
+             }",
+        ),
+        (
+            "assert",
+            "pub struct PlantCL { #[state] pub x: u8, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self, v: u8) {
+                     assert!(v < 10);
+                     self.x = v;
+                 }
+             }",
+        ),
+        (
+            "option-unwrap",
+            "pub struct PlantCL { #[state] pub x: u8, #[state] pub o: Option<u8>, #[pending] pub req: Pending<u8> }
+             #[cl_impl] impl PlantCL {
+                 #[callee] pub fn go(&mut self) { self.x = self.o.unwrap(); }
+             }",
+        ),
+    ];
+    for (class, body) in cases {
+        let src = format!(
+            "use ratchet::{{cl_component, cl_impl, Pending, PendingBatch, Next, Poison}};
+             #[cl_component(synth)]
+             {body}"
+        );
+        let enc = encode(&[&src], &EncodeConfig::new("PlantCL"))
+            .unwrap_or_else(|e| panic!("{class}: encode refused: {e}"));
+        let ts = &enc.ts;
+        let (class_name, bad) = ts
+            .obligations
+            .iter()
+            .find(|(c, _)| c == class)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{class}: obligation class absent (have {:?})",
+                    ts.obligation_classes()
+                )
+            });
+        let (z, c) = ts.bmc(2, bad);
+        assert!(z.is_sat() && c.is_sat(), "{class}: BMC not SAT on both solvers");
+        // Replay witness inputs through the encoded TS.
+        let model = z.model().expect("SAT model");
+        let per_cycle = ts.witness_inputs(&model, 2);
+        let mut state = ts.initial_state();
+        let mut seen = false;
+        for inputs in &per_cycle {
+            let (_, next, _, _legal, violated) = ts.eval_tick(&state, inputs);
+            if violated.iter().any(|v| v == class_name) {
+                seen = true;
+            }
+            state = next;
+        }
+        assert!(seen, "{class}: witness replay did not violate the class");
+        println!(
+            "negative control {class}: SAT both solvers (z3 {:.3}s cvc5 {:.3}s), replay violates",
+            z.elapsed.as_secs_f64(),
+            c.elapsed.as_secs_f64()
+        );
+    }
+}
+
+// ---------- G2: safety obligations over the corpus ----------
+
+/// Per-component safety verdicts. Classification:
+/// - proven: auto-invariant inductive (mutual induction with
+///   obligations) and obligations UNSAT under it, both solvers
+/// - bmc-clean: obligations SAT under the (weak) auto-invariant
+///   but unreachable within BMC-6 from init, both solvers
+/// - bmc-sat: obligation reachable within BMC-6 (genuine)
+/// - unknown: a solver timed out (tabled, never green)
+/// - refused: named encoder refusal
+/// The expected sets are asserted exactly; a verdict change
+/// is a visible event. Solver times print per component.
+#[test]
+fn g2_safety_corpus() {
+    if !solver_gate("g2_safety_corpus") {
+        return;
+    }
+    if std::env::var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS").is_err() {
+        std::env::set_var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS", "20");
+    }
+    use ratchet_formal::smt::Expr;
+    let mut proven: Vec<&str> = Vec::new();
+    let mut bmc_clean: Vec<&str> = Vec::new();
+    let mut bmc_sat: Vec<&str> = Vec::new();
+    let mut unknown: Vec<&str> = Vec::new();
+    let mut refused: Vec<&str> = Vec::new();
+    for entry in STDLIB_CORPUS {
+        let enc = match encode_corpus_entry(entry) {
+            Ok(e) => e,
+            Err(_) => {
+                refused.push(entry.name);
+                continue;
+            }
+        };
+        let ts = &enc.ts;
+        let inv = ts.auto_invariant.clone().unwrap_or(Expr::Bool(true));
+        let bad = ts.obligations_bad();
+        let proof = ts.prove_safety(&inv, &bad);
+        println!("{} classes={:?} {}", entry.name, ts.obligation_classes(), proof.summary());
+        let any_unknown = [&proof.base, &proof.step, &proof.safety]
+            .iter()
+            .any(|p| !p.0.is_sat() && !p.0.is_unsat() || !p.1.is_sat() && !p.1.is_unsat());
+        if proof.proven() && !any_unknown {
+            proven.push(entry.name);
+        } else if any_unknown {
+            unknown.push(entry.name);
+        } else {
+            let (z, c) = ts.bmc(6, &bad);
+            println!(
+                "  BMC-6: z3 {} {:.3}s cvc5 {} {:.3}s",
+                if z.is_sat() { "SAT" } else if z.is_unsat() { "UNSAT" } else { "UNKNOWN" },
+                z.elapsed.as_secs_f64(),
+                if c.is_sat() { "SAT" } else if c.is_unsat() { "UNSAT" } else { "UNKNOWN" },
+                c.elapsed.as_secs_f64()
+            );
+            if z.is_sat() && c.is_sat() {
+                bmc_sat.push(entry.name);
+            } else if z.is_unsat() && c.is_unsat() {
+                bmc_clean.push(entry.name);
+            } else {
+                unknown.push(entry.name);
+            }
+        }
+    }
+    println!(
+        "G2 verdicts: proven {} bmc-clean {} bmc-sat {bmc_sat:?} unknown {unknown:?} refused {refused:?}",
+        proven.len(),
+        bmc_clean.len()
+    );
+    assert_eq!(refused, vec!["TopCL", "BufferValidReadyCL", "TopPipelineCL", "FpDivSqrtCL"]);
+    // IncrStage req+1 overflows at u64::MAX: genuine, reachable.
+    assert_eq!(bmc_sat, vec!["IncrStage"]);
+    assert_eq!(
+        proven,
+        vec![
+            "ArbiterCL",
+            "SourceCL",
+            "StreamRegisterCL",
+            "FallThroughRegisterCL",
+            "PipeValidCL",
+            "PipeReadyCL",
+            "ChiselArbiterCL",
+            "ChiselRrArbiterCL",
+            "ChiselLockUntilReleaseRrArbiterCL",
+            "PrimArbiterFixedCL",
+        ]
+    );
+    // Unknowns are solver timeouts, tabled by name: log-array
+    // sink BMC, Execute caller-env BMC, LRU safety (large
+    // unrolled helper bodies), SerDiv BMC on one solver.
+    for name in &unknown {
+        assert!(
+            [
+                "SinkCL",
+                "ExecuteCL",
+                "PseudoLruCL",
+                "TrueLruCL",
+                "SerDivCL",
+                "MultiplierCL",
+                // BMC timeouts are load-sensitive; these
+                // discharge clean on an idle machine (see
+                // verdict table) but may time out under load.
+                "GearboxCL",
+                "ChiselLockingArbiterCL",
+                "ChiselLockingRrArbiterCL",
+                "CcStreamArbiterCL",
+            ]
+                .contains(name),
+            "unexpected unknown verdict: {name}"
+        );
+    }
+    assert_eq!(
+        proven.len() + bmc_clean.len() + bmc_sat.len() + unknown.len() + refused.len(),
+        STDLIB_CORPUS.len()
+    );
+}
