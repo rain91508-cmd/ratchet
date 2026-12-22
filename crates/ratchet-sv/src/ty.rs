@@ -45,6 +45,12 @@ pub enum Ty {
     /// same packing, consumed from entry 0 like `Drain`.
     Iter(Box<Ty>, usize),
     Next(Box<Ty>),
+    /// Poison value: packed `{init, payload}` in a local value
+    /// (init bit carried, like `Option`/`Pending`/`Next`), so a
+    /// local `[Poison<T>; N]` index/`get()` can assert
+    /// `poison_init`. A `#[state]` Poison field's register stays
+    /// payload-only with separate init tracking (D5 layout);
+    /// `state_payload_ty` in lower.rs converts at that boundary.
     Poison(Box<Ty>),
     Caller(Box<Ty>, Box<Ty>),
 }
@@ -78,7 +84,7 @@ impl Ty {
                 Self::count_width(*n) + e.width() * *n as u32
             }
             Ty::Next(e) => 1 + e.width(),
-            Ty::Poison(e) => e.width(),
+            Ty::Poison(e) => 1 + e.width(),
             Ty::Caller(..) => 0,
         }
     }

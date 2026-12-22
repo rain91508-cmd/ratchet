@@ -360,6 +360,7 @@ module tb;
     logic msg_valid; logic msg_ready; logic [65:0] msg_arg; logic [63:0] msg_ret;
     logic send_s0_valid; logic send_s0_ready; logic [63:0] send_s0_arg;
     logic send_s1_valid; logic send_s1_ready; logic [63:0] send_s1_arg;
+    logic send_s2_valid; logic send_s2_ready; logic [63:0] send_s2_arg;
     FaultStage dut (
         .clk(clk), .rst(rst),
         .run_valid(run_valid), .run_ready(run_ready), .run_arg(run_arg), .run_ret(run_ret),
@@ -374,7 +375,8 @@ module tb;
         .set_slot_idx_arg(set_slot_idx_arg),
         .msg_valid(msg_valid), .msg_ready(msg_ready), .msg_arg(msg_arg), .msg_ret(msg_ret),
         .send_s0_valid(send_s0_valid), .send_s0_ready(send_s0_ready), .send_s0_arg(send_s0_arg),
-        .send_s1_valid(send_s1_valid), .send_s1_ready(send_s1_ready), .send_s1_arg(send_s1_arg)
+        .send_s1_valid(send_s1_valid), .send_s1_ready(send_s1_ready), .send_s1_arg(send_s1_arg),
+        .send_s2_valid(send_s2_valid), .send_s2_ready(send_s2_ready), .send_s2_arg(send_s2_arg)
     );
     integer case_id;
     task automatic clear_valids;
@@ -399,7 +401,7 @@ module tb;
     endtask
     initial begin
         if (!$value$plusargs("CASE=%d", case_id)) case_id = 0;
-        clk = 0; rst = 1; send_s0_ready = 0; send_s1_ready = 0;
+        clk = 0; rst = 1; send_s0_ready = 0; send_s1_ready = 0; send_s2_ready = 0;
         run_arg = 0; slot_ops_arg = 0; push_one_arg = 0;
         batch_idx_arg = 0; set_slot_idx_arg = 0; msg_arg = 0;
         clear_valids;
@@ -418,7 +420,7 @@ module tb;
             10: run_op(10, 0, 0);                              // call not ready
             11: run_op(11, 0, 0);                              // next peek empty
             12: run_op(12, 0, 0);                              // poison get
-            13: begin send_s0_ready = 1; send_s1_ready = 1; run_op(13, 0, 0); end    // caller exclusive
+            13: begin send_s1_ready = 1; send_s2_ready = 1; run_op(13, 0, 0); end    // repeated site: per-instance groups, no fault
             14: run_op(14, 5, 0);                              // unsigned neg
             15: run_op(15, 1, 32);                             // usize shift
             16: run_op(16, 1, 64'h100000001);                  // wide shift amount
@@ -524,7 +526,11 @@ const FAULT_CASES: &[(u32, Option<&str>, Option<i64>)] = &[
     (10, Some("[call_not_ready]"), None),
     (11, Some("[next_peek]"), None),
     (12, Some("[poison_init]"), None),
-    (13, Some("[caller_exclusive]"), None),
+    // Case 13 evaluates one textual try_call site twice in a
+    // bounded loop: per-instance port groups (send_s1/send_s2)
+    // chain both evaluations, so it completes with ret 0. The
+    // caller_exclusive fault class is retired for synth bodies.
+    (13, None, Some(0)),
     (14, Some("[overflow]: negation overflow (unsigned"), None),
     (15, Some("[shift]"), None),
     (16, Some("[shift]"), None),

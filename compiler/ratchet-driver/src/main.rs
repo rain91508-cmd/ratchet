@@ -34,7 +34,19 @@
 //!    decides — constructors lower to MIR aggregates, never calls,
 //!    so a call resolving to a capitalized function that is not a
 //!    marked `#[cl_pure]` helper rejects: the constructor spelling
-//!    cannot launder an unchecked body.
+//!    cannot launder an unchecked body. A `#[cl_pure]` helper in a
+//!    foreign crate is recognized by its summary descriptor: the
+//!    `ratchet_cl::pure` tool attribute is inert and does not
+//!    survive into crate metadata, but the macro always emits a
+//!    sibling `__cl_summary_<name>(&mut Summary, &str, Elem)`
+//!    descriptor beside the helper, which does. Recognition is
+//!    therefore descriptor presence with the exact descriptor
+//!    signature in the same module/impl; the helper body itself
+//!    was macro-checked at its own crate's compile and is
+//!    MIR-checked when that crate runs under the driver (the
+//!    default `check.sh` over the stdlib, or the downstream
+//!    workspace wrapper when the helper crate is a workspace
+//!    member).
 //! 3. **Registration**: a component type appearing in another
 //!    component's storage (embedded by value, possibly nested in a
 //!    plain struct) rejects — registration is explicit (`Sim::add`),
@@ -1592,6 +1604,14 @@ impl<'tcx> Checker<'tcx> {
             }
         }
         for d in extra_roots {
+            // A closure's own type appears among its locals (the
+            // capture environment); that self-reference is not a
+            // call and must not read as recursion. Genuine
+            // recursion through a fn pointer is an indirect call
+            // and rejects at the call site.
+            if d == def {
+                continue;
+            }
             if d.is_local() {
                 let desc = format!("{} (closure reachable from {})", self.tcx.def_path_str(d), root_desc);
                 self.check_fn(d, &desc, false, synth);
@@ -1760,6 +1780,87 @@ impl<'tcx> Checker<'tcx> {
         }
     }
 
+    /// Constant shift amount provably below the shifted type's
+    /// width, if the RHS operand is such a constant.
+    fn const_shift_amount(
+        &self,
+        pair: &(Operand<'tcx>, Operand<'tcx>),
+        lhs_ty: Ty<'tcx>,
+    ) -> Option<u128> {
+        let width = int_width(self.tcx, lhs_ty)
+            .unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits() as u32);
+        let Operand::Constant(c) = &pair.1 else {
+            return None;
+        };
+        let amount = c.const_.try_eval_bits(self.tcx, ty::TypingEnv::fully_monomorphized())?;
+        (amount < width as u128).then_some(amount)
+    }
+
+    /// Exact summary-descriptor signature:
+    /// `fn(&mut ratchet::summary::Summary, &str, ratchet::summary::Elem)`.
+    fn is_descriptor_sig(&self, def: DefId) -> bool {
+        if !matches!(self.tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn) {
+            return false;
+        }
+        let sig = self.tcx.fn_sig(def).skip_binder();
+        let inputs = sig.inputs().skip_binder();
+        if inputs.len() != 3 || !sig.output().skip_binder().is_unit() {
+            return false;
+        }
+        let summary_ok = match inputs[0].kind() {
+            ty::Ref(_, inner, rustc_middle::mir::Mutability::Mut) => match inner.kind() {
+                ty::Adt(adt, _) => {
+                    matches!(self.tcx.def_path_str(adt.did()).as_str(), "ratchet::summary::Summary" | "ratchet::Summary")
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let field_ok = match inputs[1].kind() {
+            ty::Ref(_, inner, _) => matches!(inner.kind(), ty::Str),
+            _ => false,
+        };
+        let elem_ok = match inputs[2].kind() {
+            ty::Adt(adt, _) => {
+                matches!(self.tcx.def_path_str(adt.did()).as_str(), "ratchet::summary::Elem" | "ratchet::Elem")
+            }
+            _ => false,
+        };
+        summary_ok && field_ok && elem_ok
+    }
+
+    /// Foreign `#[cl_pure]` recognition (see module doc): the
+    /// macro-emitted sibling descriptor `__cl_summary_<name>`
+    /// with the exact descriptor signature, in the same module
+    /// (free helper) or impl (associated helper). A descriptor
+    /// itself is summary machinery and is recognized directly.
+    fn is_foreign_pure(&self, def: DefId) -> bool {
+        let name = self.tcx.item_name(def).to_string();
+        if name.starts_with("__cl_summary_") {
+            return self.is_descriptor_sig(def);
+        }
+        let desc_name = format!("__cl_summary_{name}");
+        let parent = self.tcx.parent(def);
+        match self.tcx.def_kind(parent) {
+            DefKind::Mod => self.tcx.module_children(parent).iter().any(|child| {
+                child.ident.to_string() == desc_name
+                    && child
+                        .res
+                        .opt_def_id()
+                        .is_some_and(|d| self.is_descriptor_sig(d))
+            }),
+            DefKind::Impl { .. } => self
+                .tcx
+                .associated_items(parent)
+                .in_definition_order()
+                .any(|item| {
+                    item.name().to_string() == desc_name
+                        && self.is_descriptor_sig(item.def_id)
+                }),
+            _ => false,
+        }
+    }
+
     fn check_rvalue(&mut self, body: &Body<'tcx>, rvalue: &Rvalue<'tcx>, span: Span) {
         // Unchecked plain-integer arithmetic: overflow semantics
         // must not flip with build profile (spec §1). With the
@@ -1777,7 +1878,20 @@ impl<'tcx> Checker<'tcx> {
                 ) =>
             {
                 let lhs_ty = pair.0.ty(&body.local_decls, self.tcx);
-                matches!(lhs_ty.kind(), ty::Int(_) | ty::Uint(_))
+                if !matches!(lhs_ty.kind(), ty::Int(_) | ty::Uint(_)) {
+                    false
+                } else if matches!(op, BinOp::Shl | BinOp::Shr)
+                    && self.const_shift_amount(pair, lhs_ty).is_some()
+                {
+                    // A constant shift amount below the operand
+                    // width cannot overflow in any profile, so
+                    // rustc elides the overflow check and emits
+                    // the unchecked op even with the pin present
+                    // (`x << 8`); that is not a missing pin.
+                    false
+                } else {
+                    true
+                }
             }
             Rvalue::UnaryOp(UnOp::Neg, op) => {
                 let ty = op.ty(&body.local_decls, self.tcx);
@@ -2084,7 +2198,8 @@ impl<'tcx> Checker<'tcx> {
                 .as_local()
                 .and_then(|local| marker(self.tcx, local))
                 .map(|(kind, _)| kind == "pure" || kind == "descriptor")
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || (!resolved.is_local() && self.is_foreign_pure(resolved));
             if !marked_pure {
                 self.err(
                     span,
@@ -2181,6 +2296,10 @@ impl<'tcx> Checker<'tcx> {
                 );
             }
             return;
+        }
+
+        if self.is_foreign_pure(resolved) {
+            return; // #[cl_pure] helper from a dependency crate
         }
 
         self.err(

@@ -1,5 +1,18 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.12)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.13)
 
+v0.13 (2026-12-22): topology is config **[both ruled (a),
+2026-12-22]** (§3 "Topology is config", §11 item 1):
+`Option<CompHandle<T>>` is design-time specialization — an absent
+child and its binds do not exist, a caller site/bind targeting it
+is an elaboration/emission error naming it, two configs are two
+designs, no runtime tied-off semantics; conditional wiring in
+`construct` is decided by an elaboration-constant condition only,
+a non-constant condition guarding wiring is a spec-stated named
+error (ruled spec, not a hole). Also records that the SV emitter
+has landed since v0.12 (P1 single-component, P2 hierarchy, P3
+polish, in `ratchet-sv`; §11 item 1) — v0.12's "No emitter yet
+(P1)" was true when written and is corrected prospectively here,
+not rewritten.
 v0.12 (2026-12-22): CL→RTL generation unparked (§11 item 1, ruling
 2026-12-22, D1–D10 in `docs/SV_EXPLORATION.md` §11): synthesizable
 subset defined in that report, to be folded into a future §13; P0
@@ -110,7 +123,12 @@ const generics — so a field may be sized by either
 `construct(cfg)` returns the dependent type `Component(cfg)`, and
 `Sim::new(..)` carries it. This is what makes §3's `cfg`-sized
 interface arrays stateable under §1's fixed-size rule: once `cfg`
-is given, every size is a fixed elaboration constant.
+is given, every size is a fixed elaboration constant. Topology
+is config in the same sense **[ruled 2026-12-22]**: which child
+instances exist and how they are wired is decided at elaboration
+from `cfg`/const generics, never by a value computed during
+simulation — §3 "Topology is config" states the two rulings
+(optional children, conditional wiring) normatively.
 
 ```rust
 #[cl_component]
@@ -843,7 +861,11 @@ impl Top {
 
 A `Caller<I>` type carries interface `I`'s effect summary (the
 `#[pending]`/`#[next]` fields a call may read/write); `bind` checks
-it against the target method's derived set (§4).
+it against the target method's derived set (§4). `bind` is
+elaboration-time wiring: whether a bind exists at all is config
+(§3 "Topology is config" — conditional wiring and optional
+children), and a bind targeting an absent optional child is an
+error naming that child, not a tied-off connection.
 
 An **interface type** (`EnqIfc<T>`, `DeqIfc<T>`, …) is a named
 declaration listing method signatures — names, argument and return
@@ -997,6 +1019,57 @@ that resizes from a value computed during simulation.
 - Arrays of components are the composition form of the same
   idea (`[QueueCL::construct(cfg); N]`, PyMTL3's
   `[CalleeIfcCL(..) for _ in range(n)]`).
+
+### Topology is config **[both ruled (a), 2026-12-22]**
+
+Which instances exist and how they are wired is part of the
+configuration, decided at elaboration exactly as sizes are (§1):
+`cfg` values and const generics are elaboration constants, and
+the elaborated design — instance tree, binds, schedule — is a
+function of them alone. Nothing about topology may depend on a
+value computed during simulation, and no elaborated design
+carries runtime machinery for a topology it does not have. Two
+rulings state this for the two spellings that could suggest
+otherwise:
+
+- **`Option<CompHandle<T>>` is design-time specialization.**
+  A child held in an `Option<CompHandle<T>>` field either exists
+  in the elaborated design (`Some(handle)`, an ordinary child)
+  or does not exist at all (`None`): the absent child, its
+  binds, and its interfaces are simply not in the design — no
+  instance, no ports, no tied-off ready/valid stub, no runtime
+  presence bit. Presence is decided in `construct` from
+  elaboration constants (a const generic, a `cfg` field, a const
+  local), so two configs of one component — child present vs
+  absent — are **two different designs**, elaborated, scheduled,
+  and (under §11 item 1) emitted separately, exactly as two
+  sizes of a `cfg`-sized array are. A caller site or `bind`
+  whose target is the absent child is an **elaboration/emission
+  error naming the absent child**: the site calls into a
+  component this config does not contain, and the fix is in the
+  config or the wiring (make the caller/bind conditional on the
+  same elaboration constant, or instantiate the child), never a
+  runtime tie-off that silently drops or stalls the call. A
+  caller field that is merely unbound in a config is not this
+  case — unbound means external (§3, §11 item 1), and it is the
+  designer's `bind`, not the field's existence, that targets a
+  child.
+- **Conditional wiring takes an elaboration-constant condition
+  only.** `bind`, instance creation (`sim.add`/`add_named`), and
+  optional-child presence inside `construct` may be guarded by
+  a condition the elaborator can evaluate — a const generic, a
+  `cfg` value, a const local, or a constant expression over
+  them — and only the taken branch is elaborated: instances
+  created in the untaken branch do not exist, binds in the
+  untaken branch do not exist. A condition that is **not** an
+  elaboration constant guarding wiring is a **spec-stated named
+  error** — the error names the site and states the
+  elaboration-constant requirement. This is ruled spec, not an
+  implementation hole: there is no semantics to fill in later,
+  because a data-dependent topology has no elaborated design to
+  schedule or emit. (The same applies to wiring under a
+  data-dependent loop; loops over elaboration-constant ranges
+  unroll, as caller-array binds already do.)
 
 ## 4. `#[once]` — the `@update_once` equivalent
 
@@ -1625,8 +1698,12 @@ header's end-time is finalized at finish, as the format requires).
 
 1. CL→RTL generation: **unparked by ruling 2026-12-22** for the
    restriction exploration (TODO item 2); the synthesizable subset
-   and lowering are defined in `docs/SV_EXPLORATION.md` and, once
-   the emitter lands, in a future §13. Decisions D1–D10 are ruled
+   and lowering are defined in `docs/SV_EXPLORATION.md`, to be
+   folded into a future §13. The emitter has since landed in
+   `ratchet-sv` (P1 single-component, P2 hierarchy, P3 polish;
+   shape ledger `docs/SV_P1_LEDGER.md`) — v0.12's "No emitter
+   yet (P1)" is corrected prospectively (v0.13 changelog), not
+   rewritten. Decisions D1–D10 are ruled
    there (§11): per-component `#[cl_component(synth)]` marker with
    elaboration closure and a declared-blackbox escape;
    `usize`/`isize` banned in storage/payload/ports; faults become
@@ -1638,7 +1715,24 @@ header's end-time is finalized at finish, as the format requires).
    values, equivalence under edge-aligned reset — CL reset stays
    synchronous and consumes the cycle); syn-AST emitter in a new
    `ratchet-sv` crate plus a driver layout pass. P0 (subset
-   checker + layout, no emitter) is landed. The expected mappings
+   checker + layout) is landed, and so is the emitter: P1
+   single-component emission with CL-vs-SV equivalence, P2
+   hierarchy emission (`emit_design` elaborates the instance
+   tree into leaf/core modules plus a flattened top wrapper;
+   binds parsed from `construct` or supplied explicitly), P3
+   polish (batch/next arrays, classed fault assertions, blackbox
+   per-site caller groups). Emission is per specialization
+   config, and topology is config (§3, both rulings (a)
+   2026-12-22): an absent `Option<CompHandle<T>>` child emits
+   as a design without that child — no instance, no module, no
+   ports, no tied-off stub — while a caller site/`bind`
+   targeting the absent child is an emission error naming it,
+   and two configs (present/absent) emit as two designs;
+   conditional wiring in `construct` is decided by an
+   elaboration-constant condition only (only the taken branch
+   is elaborated), and a non-constant condition guarding wiring
+   is a spec-stated named error stating the elaboration-constant
+   requirement — ruled spec, not a named hole. The expected mappings
    recorded here in 2026-12-21 — callee interface ↔ ready/valid,
    `vis = bypass` ↔ combinational path, `vis = pipe` ↔ registered
    path, method return ↔ output data, pending slot ↔ skid buffer —

@@ -96,7 +96,7 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   (rustc_private, pinned nightly-2026-12-22 in
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
-  `docs/SPEC.md` — the language spec (v0.12). `docs/SV_EXPLORATION.md` —
+  `docs/SPEC.md` — the language spec (v0.13). `docs/SV_EXPLORATION.md` —
   SystemVerilog generation: synthesizable subset, lowering, D1–D10 rulings.
 - `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
   CL models with Ratchet.
