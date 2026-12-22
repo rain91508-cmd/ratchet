@@ -292,23 +292,16 @@ impl Prop {
             let e = ts.at_cycle(&ts.leaves[name], tt);
             match e.sort() {
                 crate::smt::Sort::Bool => {
-                    let want = value != 0;
-                    match op {
-                        "!=" => {
-                            if want {
-                                e
-                            } else {
-                                e.not()
-                            }
-                        }
-                        "==" => {
-                            if want {
-                                e
-                            } else {
-                                e.not()
-                            }
-                        }
-                        _ => panic!("ordering comparison on bool leaf {name}"),
+                    // Bool leaf as 0/1 compared against value:
+                    // a bare leaf compiles from leaf != 0, and
+                    // its negation from leaf == 0.
+                    match (op, value) {
+                        ("==", 0) | ("!=", 1) | ("<", 1) | ("<=", 0) => e.not(),
+                        ("==", 1) | ("!=", 0) | (">", 0) | (">=", 1) => e,
+                        ("!=", _) | ("<=", _) if value > 1 => Expr::Bool(true),
+                        (">=", 0) => Expr::Bool(true),
+                        ("<", _) if value > 1 => Expr::Bool(true),
+                        _ => Expr::Bool(false),
                     }
                 }
                 crate::smt::Sort::Int => {

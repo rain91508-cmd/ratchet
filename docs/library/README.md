@@ -35,6 +35,10 @@ equivalence. Pure helpers are combinational (zero latency); stage with pending s
 | ram | async/sync RAM, regfiles, 1R1W/2RW transparency | [ram.md](ram.md) |
 | ram_rom_ecc | ROM, SECDED/parity ECC RAM, N:1 SRAM arbiter (P-class) | [ram.md](ram.md) |
 | ram_banked | banked/width-split/tiled/LVT-replicated RAM, macro blackbox shells + synth twins | [ram.md](ram.md) |
+| csa_prefix | CSA/Wallace/Dadda trees, KS/BK/Han-Carlson/Sklansky prefix adders | [csa_prefix.md](csa_prefix.md) |
+| booth | Booth-4 recoding/partials/product, exact+approx truncated mulh, BoothMulCL | [booth.md](booth.md) |
+| chunked_mul | chunked/truncated multiply helpers, DigitSerialMulCL | [chunked_mul.md](chunked_mul.md) |
+| rocket_alu | Rocket ALU + AMOALU + LoadGen/StoreGen pure helpers | [rocket_alu.md](rocket_alu.md) |
 
 ## License table
 
@@ -64,6 +68,10 @@ copies its header obligations. The file header wins over this table.
 | `src/fp_divsqrt.rs` | authored recurrence, FPnew wrapper contract shape | MIT OR Apache-2.0 |
 | `src/ram.rs` | prim_ram / tc_sram contracts; Amaranth transparency; cv32e40p/Ibex regfile | Apache-2.0 (SHL-0.51 election / SPDX) + BSD-2-Clause notice |
 | `src/ram_rom_ecc.rs` | OpenTitan prim_rom / prim_ram_1p_adv / prim_sram_arbiter (PPC); SECDED reused from crc_ecc | Apache-2.0, no MIT |
+| `src/csa_prefix.rs` | Chisel CarrySaveAdder semantics; Zaozi BrentKung interface; textbook prefix/Wallace/Dadda | Apache-2.0, no MIT |
+| `src/booth.rs` | authored textbook Booth-4 | MIT OR Apache-2.0 |
+| `src/chunked_mul.rs` | clean-room authored, Spinal chunked shapes only | MIT OR Apache-2.0 |
+| `src/rocket_alu.rs` | Rocket Chip ALU/AMOALU | Apache-2.0 (SiFive Apache / Berkeley BSD-3 dual upstream), no MIT |
 | `src/ram_banked.rs` | authored compositions after PULP axi/common_cells banking, prim tiling, CVA6 FPGA regfile, OpenRAM/sky130 macro shape | no explicit SPDX line in header; SHL-0.51 Apache-2.0-election / Apache-2.0 / BSD-3-Clause sources listed there, no MIT claimed |
 
 Obligations when copying: Apache-2.0 — retain license/attribution notices, state
