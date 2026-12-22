@@ -324,12 +324,15 @@ impl OpKind {
     }
 }
 
-/// §5 observable pairs, stated over read kinds. Valid-tests and peeks are
-/// unobservable against consume and against each other. A batch
-/// len-test differs: drain/clear (the consume-write analogue) changes
-/// occupancy, so len-test vs consume is observable, as push (the
-/// set-write analogue) vs len-test already is via the set rule.
-fn observable(a: OpKind, b: OpKind) -> bool {
+/// §5 observable pairs, stated over read kinds. On a slot,
+/// valid-tests and peeks are unobservable against consume and
+/// against each other: consume leaves valid+payload readable. A
+/// batch differs in two pairs, because drain/clear (the
+/// consume-write analogue) empties it: len-test vs consume is
+/// observable (occupancy changes, as push vs len-test already is
+/// via the set rule), and entry peek vs consume is observable (an
+/// entry reader sees the entries or nothing).
+fn observable(a: OpKind, b: OpKind, is_batch: bool) -> bool {
     use OpKind::*;
     match (a, b) {
         (Set, _) | (_, Set) => true,
@@ -338,6 +341,7 @@ fn observable(a: OpKind, b: OpKind) -> bool {
         (Payload, Consume) | (Consume, Payload) => true,
         (Consume, ConsumedTest) | (ConsumedTest, Consume) => true,
         (Consume, ControlTest) | (ControlTest, Consume) => true,
+        (Consume, Peek) | (Peek, Consume) if is_batch => true,
         _ => false,
     }
 }
@@ -1735,7 +1739,13 @@ impl Sim {
                 }
                 for (ka, opa) in &node_touches[i] {
                     for (kb, opb) in &node_touches[j] {
-                        if ka.overlaps(kb) && observable(*opa, *opb) {
+                        if ka.overlaps(kb)
+                            && observable(
+                                *opa,
+                                *opb,
+                                field_is_batch(reg, ka.comp, &ka.field),
+                            )
+                        {
                             return err(format!(
                                 "ambiguous ordering (§5): slot {} — {} performs {} and {} performs {}, and nothing sequences them (no vis class on the slot/setting method, no derived edge, no order witness). Declare vis = bypass|pipe or add an order witness; ambiguity is rejected, not scheduled",
                                 ka.display(reg),

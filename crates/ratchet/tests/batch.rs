@@ -2,7 +2,7 @@
 //! is control state — derived `rdy` includes capacity, guards may do
 //! arithmetic over `len()`, entries stay payload.
 
-use ratchet::{bind, cl_component, cl_impl, cl_pure, Caller, Next, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, cl_pure, Caller, Next, Pending, PendingBatch, Sim};
 
 // ---- Nova-shaped capped alloc: cap 2/cycle, commit drains in order ----
 
@@ -729,6 +729,217 @@ fn unwitnessed_drain_vs_len_reader_rejected() {
     assert!(msg.contains("ambiguous ordering"), "{msg}");
     assert!(msg.contains("len-test"), "{msg}");
     assert!(msg.contains("consume_it") && msg.contains("observe"), "{msg}");
+}
+
+// ---- ambiguity: unwitnessed drain vs entry reader ----
+//
+// The second batch pair the slot does not have (§5): drain/clear
+// empties the batch, so an entry reader (as_slice/iter/index, a
+// peek) sees the entries or nothing depending on order — unlike a
+// slot peek, which reads the payload consume leaves behind.
+
+#[cl_component]
+pub struct DrainVsEntry {
+    #[state(default = 0)]
+    pub observed: u64,
+    #[next]
+    pub observed_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub batch: PendingBatch<u64, 4>,
+}
+
+impl DrainVsEntry {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl DrainVsEntry {
+    #[callee(vis = bypass)]
+    pub fn push(&mut self, v: u64) {
+        self.batch.push(v);
+    }
+
+    #[once]
+    pub fn consume_it(&mut self) {
+        for _v in self.batch.drain() {}
+    }
+
+    #[once]
+    pub fn observe(&mut self) {
+        let mut sum = 0u64;
+        for v in self.batch.as_slice() {
+            sum = sum.wrapping_add(*v);
+        }
+        self.observed_next.set(sum);
+    }
+}
+
+fn drain_vs_entry_sim(
+    witness: Option<(&str, &str)>,
+    seed: u64,
+) -> (Sim, ratchet::CompHandle<DrainVsEntry>, Caller<u64, ()>) {
+    let mut sim = Sim::new();
+    sim.set_sched_seed(seed);
+    let comp = sim.add(DrainVsEntry::construct());
+    let mut push = Caller::unbound();
+    bind(&mut push, &comp, DrainVsEntry::push_ref());
+    sim.declare_external(&push);
+    if let Some((a, b)) = witness {
+        sim.order_before(comp.id(), a, comp.id(), b);
+    }
+    (sim, comp, push)
+}
+
+#[test]
+fn unwitnessed_drain_vs_entry_reader_rejected() {
+    // Twin of unwitnessed_drain_vs_len_reader_rejected with the
+    // len() read replaced by an entry read: vis = bypass sequences
+    // the pusher before both blocks, but nothing sequences the
+    // drain against the entry reader.
+    let (mut sim, _comp, _push) = drain_vs_entry_sim(None, 0);
+    let e = sim.elaborate().expect_err("must reject ambiguity");
+    let msg = e.to_string();
+    assert!(msg.contains("ambiguous ordering"), "{msg}");
+    assert!(msg.contains("peek"), "{msg}");
+    assert!(msg.contains("consume_it") && msg.contains("observe"), "{msg}");
+}
+
+#[test]
+fn witnessed_drain_vs_entry_reader_seed_invariant() {
+    // Either witness direction elaborates, and the observed sum is
+    // the witnessed order's value under every schedule seed.
+    for (witness, expected) in [
+        (("consume_it", "observe"), 0u64),
+        (("observe", "consume_it"), 7u64),
+    ] {
+        for seed in 0..8u64 {
+            let (mut sim, comp, push) = drain_vs_entry_sim(Some(witness), seed);
+            sim.elaborate().expect("elaborate");
+            sim.tick_with(|| assert!(push.try_call(7).is_some()));
+            sim.tick();
+            assert_eq!(comp.borrow().observed, expected, "seed {seed}");
+        }
+    }
+}
+
+// ---- commit drain vs entry reader: phase order sequences them ----
+
+#[cl_component]
+pub struct CommitDrainEntry {
+    #[state(default = 0)]
+    pub observed: u64,
+    #[next]
+    pub observed_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub batch: PendingBatch<u64, 4>,
+}
+
+impl CommitDrainEntry {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl CommitDrainEntry {
+    #[callee(vis = bypass)]
+    pub fn push(&mut self, v: u64) {
+        self.batch.push(v);
+    }
+
+    #[once]
+    pub fn observe(&mut self) {
+        let mut sum = 0u64;
+        for v in self.batch.as_slice() {
+            sum = sum.wrapping_add(*v);
+        }
+        self.observed_next.set(sum);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        for _v in self.batch.drain() {}
+    }
+}
+
+#[test]
+fn commit_drain_vs_entry_reader_allowed() {
+    // The usual shape: drain in #[commit] runs after the ONCE entry
+    // reader by phase order, so no witness is needed and the reader
+    // always sees the pre-drain entries.
+    for seed in 0..8u64 {
+        let mut sim = Sim::new();
+        sim.set_sched_seed(seed);
+        let comp = sim.add(CommitDrainEntry::construct());
+        let mut push = Caller::unbound();
+        bind(&mut push, &comp, CommitDrainEntry::push_ref());
+        sim.declare_external(&push);
+        sim.elaborate().expect("elaborate");
+        sim.tick_with(|| assert!(push.try_call(7).is_some()));
+        sim.tick();
+        assert_eq!(comp.borrow().observed, 7, "seed {seed}");
+    }
+}
+
+// ---- slot peek vs consume stays unobservable ----
+
+#[cl_component]
+pub struct SlotPeekConsume {
+    #[state(default = 0)]
+    pub observed: u64,
+    #[next]
+    pub observed_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub slot: Pending<u64>,
+}
+
+impl SlotPeekConsume {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl SlotPeekConsume {
+    #[callee(vis = bypass)]
+    pub fn put(&mut self, v: u64) {
+        self.slot.set(v);
+    }
+
+    #[once]
+    pub fn peek_it(&mut self) {
+        if self.slot.valid() {
+            self.observed_next.set(self.slot.peek());
+        }
+    }
+
+    #[once]
+    pub fn consume_it(&mut self) {
+        if self.slot.valid() {
+            let _ = self.slot.consume();
+        }
+    }
+}
+
+#[test]
+fn slot_peek_vs_consume_unwitnessed_allowed() {
+    // Contrast with the batch pair: slot consume leaves valid and
+    // payload readable, so an unwitnessed peeker racing the consumer
+    // elaborates and observes the same value under every seed.
+    for seed in 0..8u64 {
+        let mut sim = Sim::new();
+        sim.set_sched_seed(seed);
+        let comp = sim.add(SlotPeekConsume::construct());
+        let mut put = Caller::unbound();
+        bind(&mut put, &comp, SlotPeekConsume::put_ref());
+        sim.declare_external(&put);
+        sim.elaborate().expect("elaborate");
+        sim.tick_with(|| assert!(put.try_call(7).is_some()));
+        sim.tick();
+        assert_eq!(comp.borrow().observed, 7, "seed {seed}");
+    }
 }
 
 // ---- two pushers into one batch, sequenced by witness ----

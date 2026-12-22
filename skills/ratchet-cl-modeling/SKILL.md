@@ -332,8 +332,11 @@ drains every `#[commit]`. Reset empties. `clear()` discards unread (explicit dro
 - **Unique consumer**: at most one drain/clear action per batch, elaboration-checked. Entry
 reads (`as_slice()`/`iter()`/`batch[i]`) are payload: bodies only, never guards.
 - Ordering: push vs `len()` reader is observable — declare `vis` (bypass: reader sees new
-occupancy; pipe: carried-over) or witness it. Cross-reading guards (alloc/insert each reading
-both lens) cycle under `vis = bypass` on both; witness the order instead
+occupancy; pipe: carried-over) or witness it. Entry read vs drain/clear is likewise
+observable (drain empties the batch; a `#[commit]` drain is sequenced after ONCE readers
+by phase order, a `#[once]` drainer needs a witness against an entry reader).
+Cross-reading guards (alloc/insert each reading both lens) cycle under
+`vis = bypass` on both; witness the order instead
 (`sim.order_before(.., "alloc", .., "insert")`), matching the call order in the one calling
 action. Two pushers into one batch are legal if sequenced.
 - Tracing: `<name>.len` + `<name>.entries[i]…` (stale beyond len, x before first write).

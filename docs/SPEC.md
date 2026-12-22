@@ -3,7 +3,8 @@
 v0.11 (2026-12-22): batch occupancy as control state **[ruling A]** —
 `PendingBatch<T, N>` (§1): `len()` is guard-readable, derived `rdy`
 includes capacity, entries stay payload (§3); push/drain/len-test
-summary kinds and observable pairs (§4, §5); `.len` + entries tracing
+summary kinds and observable pairs (§4, §5: len-test and
+entry-peek vs drain/clear); `.len` + entries tracing
 (§9.1). Motivated by Nova's StorageManager, whose per-cycle caps and
 free-capacity readiness could not be reflected in `rdy()` while
 occupancy was payload.
@@ -935,9 +936,10 @@ is for bypass-class hand-offs.
   *consumed-tests*, and *len-tests* (batch occupancy, control
   reads) — because §5's observable pairs are stated over kinds: a
   consumed-test observes the consume, a peek observes a
-  payload-write, a valid-test observes neither, and a len-test
-  observes both push and drain (occupancy changes under each,
-  unlike validity under consume). The distinctions matter:
+  payload-write (and, on a batch, the drain/clear that empties
+  the entries it reads), a valid-test observes neither, and a
+  len-test observes both push and drain (occupancy changes under
+  each, unlike validity under consume). The distinctions matter:
   derived `rdy` (§3) ranges over set-writes minus
   consume-before-set slots, while the schedule (§5) uses all six
   parts. Rules:
@@ -1030,13 +1032,19 @@ dependency edges are:
   vs consume** (a mutation must be sequenced before the read
   or claim that observes it); and **consume vs consumed-test,
   vs `rdy` evaluation, and vs a later set** (the claim is
-  observed by all three). Valid-tests and peeks are
+  observed by all three). On a slot, valid-tests and peeks are
   unobservable against consume and against each other, and
-  need no witness. A batch (§1 ruling A) runs the same machinery
-  with push as set and drain/clear as consume, plus one pair the
-  slot does not have: **len-test vs drain/clear** is observable
+  need no witness: consume leaves valid and payload readable. A
+  batch (§1 ruling A) runs the same machinery
+  with push as set and drain/clear as consume, plus two pairs the
+  slot does not have, both because drain/clear empties the batch
+  where consume leaves the slot readable: **len-test vs
+  drain/clear** is observable
   (draining changes occupancy, where consuming does not change
-  validity), and push vs len-test is observable by the set rule —
+  validity) and **entry-peek vs drain/clear** is observable (an
+  entry reader — `as_slice()`/`iter()`/`batch[i]` — sees the
+  entries or nothing depending on order), and push vs len-test is
+  observable by the set rule —
   so a `vis` class sequences the pusher against every `len()`
   reader (`bypass`: pusher first, reader sees the new occupancy;
   `pipe`: reader first, carried-over occupancy), and an

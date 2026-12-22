@@ -540,7 +540,17 @@ impl<'tcx> Checker<'tcx> {
                 }
 
                 // Ratchet runtime types: payload arguments only, as
-                // in storage.
+                // in storage. The summary-machinery types ride along:
+                // generated `__cl_rdy_*` code charges a checked
+                // helper descriptor into a scratch `Summary` local to
+                // decide the derived-rdy check, and that local (with
+                // its `Vec<SlotRef>`/`String` internals) is
+                // elaboration machinery, not model data — the same
+                // exemption the descriptor fns themselves get in
+                // check_call. User temporaries are unaffected: these
+                // types cannot be named in a checked body (the macro
+                // layer admits no such path), and storage still
+                // rejects them as field types.
                 if krate == "ratchet"
                     && matches!(
                         name.as_str(),
@@ -552,6 +562,11 @@ impl<'tcx> Checker<'tcx> {
                             | "Caller"
                             | "CompHandle"
                             | "MethodRef"
+                            | "Summary"
+                            | "SlotRef"
+                            | "CallSite"
+                            | "Elem"
+                            | "HelperOp"
                     )
                 {
                     for arg in args.iter() {
@@ -932,9 +947,16 @@ impl<'tcx> Checker<'tcx> {
         };
         // Resolve trait methods to the concrete impl where possible
         // (impure Add/Clone/Index impls are local defs after this).
+        // The typing env must be the caller body owner's, not the
+        // callee def's: args may mention the caller's generic
+        // parameters (e.g. `PendingBatch<T, MAX>` in a const-generic
+        // component, resolved through `SlotCheck`), and resolving
+        // those against the trait method's param-env panics in the
+        // trait solver (`cannot find !BoundConst ... in param-env`).
+        let env_owner = self.cur_local.map(|d| d.to_def_id()).unwrap_or(def);
         let resolved = ty::Instance::try_resolve(
             self.tcx,
-            ty::TypingEnv::codegen(self.tcx, def),
+            ty::TypingEnv::codegen(self.tcx, env_owner),
             def,
             args,
         )
