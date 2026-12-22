@@ -13,10 +13,10 @@ cover-directed generation. Code: `crates/ratchet-formal/src/crg.rs`
 Out of scope, named boundary: UVM (classes, sequences, phases,
 factory, TLM), an SV front-end, DPI, testbench concurrency
 (mailbox/semaphore/event/process), SV emission of assertions
-(C3), and interface contracts/composition (C2). Assume
-properties are consumed as generation constraints now;
-`requires`-style contracts are consumed only if/when they land
-through a gate merge. Solver-selection configuration (engine
+Assume properties are consumed as generation
+constraints, and callee contract requires predicates (C2,
+landed during the G5 gate) are consumed per call site by
+Campaign::from_encoded.
 set/paths, timeout, agreement policy) is owned by the formal
 layer config work; this stream measures per-engine sampling
 behaviour (G1 below) as data for that config and otherwise uses
