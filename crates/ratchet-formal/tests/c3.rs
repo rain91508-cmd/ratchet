@@ -95,6 +95,16 @@ fn emit_dut(name: &str) -> Dut {
     }
 }
 
+/// Tool-absent discipline: skip-with-lines and pass
+/// (tool_gate panics instead under
+/// RATCHET_FORMAL_REQUIRE_TOOLS=1). Returns false when the
+/// caller must skip; never assert after a skip.
+fn tools_present(test: &str, tools: &[(&str, &str)]) -> bool {
+    tools
+        .iter()
+        .all(|(env, bin)| tool_gate(test, env, bin).is_some())
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "ratchet-c3-{tag}-{}",
@@ -465,8 +475,10 @@ fn monitor_differential(
         "{name} iverilog compile failed:\n{}\n{}",
         run.stdout, run.stderr
     );
-    let vvp = tool_gate("c3_g1_monitor_differential", "RATCHET_FORMAL_VVP", "vvp")
-        .expect("vvp beside iverilog");
+    let Some(vvp) = tool_gate("c3_g1_monitor_differential", "RATCHET_FORMAL_VVP", "vvp")
+    else {
+        return (0, None);
+    };
     let run = run_tool(&vvp, &["sim"], &dir, Duration::from_secs(60));
     assert!(run.success, "{name} sim failed: {}", run.stderr);
     let mut sim_rows: Vec<(bool, bool, bool)> = Vec::new();
@@ -540,6 +552,15 @@ fn assert_prop(name: &str, prop: Prop) -> NamedProp {
 
 #[test]
 fn c3_g1_monitor_differential() {
+    if !tools_present(
+        "c3_g1_monitor_differential",
+        &[
+            ("RATCHET_FORMAL_IVERILOG", "iverilog"),
+            ("RATCHET_FORMAL_VVP", "vvp"),
+        ],
+    ) {
+        return;
+    }
     let enq = |v: u128| -> Vec<(&'static str, u128)> {
         vec![("enq_called", 1), ("enq_arg0", v), ("deq_called", 0), ("peek_called", 0)]
     };
@@ -833,10 +854,7 @@ fn sby_bmc(name: &str, named: &NamedProp, depth: u32, expect_pass: bool) {
         "[options]\nmode bmc\ndepth {depth}\n\n[engines]\nsmtbmc z3\n\n[script]\nverilog_defines -D RATCHET_FORMAL_ASSERT\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
     );
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
-    let path = std::env::var("PATH").unwrap_or_default();
-    let extra = format!(
-        "/Local/chenpeng/tools/oss-cad-suite/bin:/Local/chenpeng/codon-ir-test/z3deps/bin:{path}"
-    );
+    let extra = engine_path(&sby);
     let run = run_tool_env(
         &sby,
         &["-f", "check.sby"],
@@ -922,4 +940,449 @@ fn c3_g1_yosys_and_sby() {
         10,
         true,
     );
+}
+
+// ---------- G2: CL<->SV inductive refinement ----------
+
+fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
+    match name {
+        "BypassQueueCL" | "PipeQueueCL" => Some(bypass_queue_invariant(4)),
+        "NormalQueueCL" => {
+            // Depth-4 queue; a pending push may ride a full
+            // queue when a pop is also pending (unlike the
+            // bypass queue invariant).
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("count", 32);
+            let head = Expr::bv_var("head", 32);
+            let tail = Expr::bv_var("tail", 32);
+            Some(Expr::and(vec![
+                Expr::ule(count.clone(), Expr::bv(4, 32)),
+                Expr::ult(head.clone(), Expr::bv(4, 32)),
+                Expr::ult(tail.clone(), Expr::bv(4, 32)),
+                Expr::eq(
+                    tail,
+                    Expr::urem(Expr::add(head, count.clone()), Expr::bv(4, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("push_req.valid"),
+                    Expr::or(vec![
+                        Expr::ult(count.clone(), Expr::bv(4, 32)),
+                        Expr::bool_var("pop_req.valid"),
+                    ]),
+                ),
+                Expr::implies(
+                    Expr::bool_var("pop_req.valid"),
+                    Expr::ugt(count, Expr::bv(0, 32)),
+                ),
+            ]))
+        }
+        "CcFifoCL" | "CcFifoFallThroughCL" | "CcStreamFifoCL" | "CcStreamFifoFallThroughCL" => {
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("count", 32);
+            let head = Expr::bv_var("head", 32);
+            let tail = Expr::bv_var("tail", 32);
+            Some(Expr::and(vec![
+                Expr::ule(count.clone(), Expr::bv(4, 32)),
+                Expr::ult(head.clone(), Expr::bv(4, 32)),
+                Expr::ult(tail.clone(), Expr::bv(4, 32)),
+                Expr::eq(
+                    tail,
+                    Expr::urem(Expr::add(head, count), Expr::bv(4, 32)),
+                ),
+                Expr::ule(
+                    Expr::int_var("push_batch.len"),
+                    Expr::int(1),
+                ),
+            ]))
+        }
+        "TopCL" => {
+            // Queue child invariant, instance-prefixed leaves.
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("queue.count", 32);
+            let head = Expr::bv_var("queue.head", 32);
+            let tail = Expr::bv_var("queue.tail", 32);
+            Some(Expr::and(vec![
+                Expr::ule(count.clone(), Expr::bv(4, 32)),
+                Expr::ult(head.clone(), Expr::bv(4, 32)),
+                Expr::ult(tail.clone(), Expr::bv(4, 32)),
+                Expr::eq(
+                    tail,
+                    Expr::urem(Expr::add(head, count.clone()), Expr::bv(4, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("queue.push_req.valid"),
+                    Expr::ult(count.clone(), Expr::bv(4, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("queue.pop_req.valid"),
+                    Expr::ugt(count.clone(), Expr::bv(0, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("queue.bypassed.valid"),
+                    Expr::and(vec![
+                        Expr::eq(count, Expr::bv(0, 32)),
+                        Expr::bool_var("queue.push_req.valid"),
+                    ]),
+                ),
+            ]))
+        }
+        "SyncFifoCL" | "SyncFifoBufferedCL" => {
+            use ratchet_formal::Expr;
+            Some(Expr::and(vec![
+                Expr::ult(Expr::bv_var("head", 32), Expr::bv(4, 32)),
+                Expr::ult(Expr::bv_var("tail", 32), Expr::bv(4, 32)),
+            ]))
+        }
+        _ => None,
+    }
+}
+
+/// PATH for sby engine subprocesses, derived from the
+/// configured tool locations (no host paths baked in).
+fn engine_path(sby: &std::path::Path) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    for var in ["RATCHET_FORMAL_Z3", "RATCHET_FORMAL_CVC5"] {
+        if let Ok(p) = std::env::var(var) {
+            if let Some((dir, _)) = p.rsplit_once('/') {
+                dirs.push(dir.to_string());
+            }
+        }
+    }
+    if let Some(dir) = sby.parent() {
+        dirs.push(dir.to_string_lossy().into_owned());
+    }
+    dirs.push(std::env::var("PATH").unwrap_or_default());
+    dirs.join(":")
+}
+
+enum SbyVerdict {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+fn sby_run(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (SbyVerdict, std::time::Duration, String) {
+    let Some(sby) = tool_gate("c3_g2_sby", "RATCHET_FORMAL_SBY", "sby") else {
+        return (SbyVerdict::Unknown, Duration::ZERO, "sby absent (skip)".into());
+    };
+    let dir = temp_dir(&format!("refine-{tag}-{mode}-{engine}"));
+    std::fs::write(dir.join("design.sv"), sv).unwrap();
+    let defines = if mode == "prove" {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT"
+    };
+    let cfg = format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
+    );
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", engine_path(&sby))],
+    );
+    let verdict = if run.timed_out {
+        SbyVerdict::Unknown
+    } else if run.success {
+        SbyVerdict::Pass
+    } else {
+        SbyVerdict::Fail
+    };
+    (verdict, run.elapsed, format!("{}\n{}", run.stdout, run.stderr))
+}
+
+/// Prove one component: sby prove (k-induction) with both
+/// engines (agreement required) + BMC base from reset.
+fn refine_component(name: &str, timeout_s: u64) -> Result<Vec<String>, String> {
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )?;
+    let mut lines = Vec::new();
+    for note in &miter.notes {
+        lines.push(format!("{name}: note: {note}"));
+    }
+    for engine in ["z3", "cvc5"] {
+        let (v, elapsed, out) =
+            sby_run(name, &miter.sv, &miter.top, "prove", 4, engine, timeout_s);
+        match v {
+            SbyVerdict::Pass => {
+                lines.push(format!("{name}: prove {engine} PASS {elapsed:?}"));
+            }
+            SbyVerdict::Fail => {
+                return Err(format!(
+                    "{name}: prove {engine} FAIL (counterexample) {elapsed:?}\n{out}"
+                ));
+            }
+            SbyVerdict::Unknown => {
+                return Err(format!(
+                    "{name}: prove {engine} Unknown (timeout {timeout_s}s, tabled)"
+                ));
+            }
+        }
+    }
+    let (v, elapsed, out) = sby_run(name, &miter.sv, &miter.top, "bmc", 6, "z3", timeout_s);
+    match v {
+        SbyVerdict::Pass => lines.push(format!("{name}: bmc-base z3 PASS {elapsed:?}")),
+        SbyVerdict::Fail => {
+            return Err(format!("{name}: bmc-base FAIL {elapsed:?}\n{out}"));
+        }
+        SbyVerdict::Unknown => {
+            return Err(format!("{name}: bmc-base Unknown (timeout, tabled)"));
+        }
+    }
+    Ok(lines)
+}
+
+#[test]
+fn c3_g2_refinement_core() {
+    if !tools_present(
+        "c3_g2_refinement_core",
+        &[
+            ("RATCHET_FORMAL_SBY", "sby"),
+            ("RATCHET_FORMAL_Z3", "z3"),
+            ("RATCHET_FORMAL_CVC5", "cvc5"),
+        ],
+    ) {
+        return;
+    }
+    // Representative shapes: slot queues, pipe registers,
+    // batch FIFO, hierarchy top (forwarded interfaces),
+    // plain state stage.
+    for name in [
+        "PipeValidCL",
+        "PipeReadyCL",
+        "BypassQueueCL",
+        "NormalQueueCL",
+        "CcFifoCL",
+        "IncrStage",
+        "BufferValidReadyCL",
+        "TopCL",
+    ] {
+        match refine_component(name, 180) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+#[test]
+fn c3_g2_refinement_refusals() {
+    // ArbiterCL: caller site-count correspondence gap.
+    let (enc, _) = corpus_enc("ArbiterCL");
+    let dut = emit_dut("ArbiterCL");
+    let err = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .err()
+    .expect("ArbiterCL refinement must refuse by name");
+    println!("ArbiterCL refused: {err}");
+    assert!(err.contains("refused by name"), "{err}");
+}
+
+#[test]
+fn c3_g2_negative_controls() {
+    if !tools_present(
+        "c3_g2_negative_controls",
+        &[("RATCHET_FORMAL_SBY", "sby"), ("RATCHET_FORMAL_Z3", "z3")],
+    ) {
+        return;
+    }
+    // Planted SV divergence: break the slot valid equation
+    // in the emitted PipeValidCL; refinement must fail.
+    let (enc, _) = corpus_enc("PipeValidCL");
+    let dut = emit_dut("PipeValidCL");
+    let mutated = dut.sv.replacen(
+        "out_valid_d = out_valid_c & ~out_consumed_c;",
+        "out_valid_d = out_valid_c;",
+        1,
+    );
+    assert_ne!(mutated, dut.sv, "mutation anchor must exist");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &mutated,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .expect("miter for mutated DUT");
+    let (v, elapsed, _) = sby_run(
+        "PipeValidCL-mutsv",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        8,
+        "z3",
+        120,
+    );
+    println!("planted SV divergence: bmc verdict elapsed={elapsed:?}");
+    assert!(
+        matches!(v, SbyVerdict::Fail),
+        "planted SV divergence must be caught with a counterexample"
+    );
+    // Planted CL-side mutation: PipeReadyCL reference
+    // against PipeValidCL DUT must not refine.
+    let (enc_ready, _) = corpus_enc("PipeReadyCL");
+    let miter2 = ratchet_formal::refine::emit_miter(
+        &enc_ready,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    );
+    match miter2 {
+        Ok(m2) => {
+            let (v, elapsed, _) = sby_run(
+                "PipeValidCL-mutcl",
+                &m2.sv,
+                &m2.top,
+                "bmc",
+                8,
+                "z3",
+                120,
+            );
+            println!("planted CL mutation: bmc verdict elapsed={elapsed:?}");
+            assert!(
+                matches!(v, SbyVerdict::Fail),
+                "planted CL-side mutation must be caught"
+            );
+        }
+        Err(e) => println!("planted CL mutation refused at miter build: {e}"),
+    }
+}
+
+/// Full corpus sweep (manual/ledger run, gated by env):
+/// classify every corpus component proven / Unknown /
+/// refused-by-name. Prints one line per component.
+#[test]
+fn c3_g2_refinement_sweep() {
+    if std::env::var("RATCHET_FORMAL_C3_SWEEP").is_err() {
+        println!("SKIP c3_g2_refinement_sweep (set RATCHET_FORMAL_C3_SWEEP=1)");
+        return;
+    }
+    let timeout_s: u64 = std::env::var("RATCHET_FORMAL_C3_SWEEP_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    for entry in STDLIB_CORPUS {
+        let name = entry.name;
+        let enc = match encode_corpus_entry(entry) {
+            Ok(e) => e,
+            Err(e) => {
+                println!("SWEEP {name}: ENCODE-REFUSED {e}");
+                continue;
+            }
+        };
+        let dut = match std::panic::catch_unwind(|| emit_dut(name)) {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown panic".into());
+                println!("SWEEP {name}: EMIT-REFUSED {msg}");
+                continue;
+            }
+        };
+        let inv = invariant_for(name);
+        let miter = match ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("SWEEP {name}: REFUSED {e}");
+                continue;
+            }
+        };
+        let mut verdicts = Vec::new();
+        for engine in ["z3", "cvc5"] {
+            let (v, elapsed, _) =
+                sby_run(name, &miter.sv, &miter.top, "prove", 4, engine, timeout_s);
+            verdicts.push(match v {
+                SbyVerdict::Pass => format!("{engine}=PASS({:.1}s)", elapsed.as_secs_f64()),
+                SbyVerdict::Fail => format!("{engine}=FAIL({:.1}s)", elapsed.as_secs_f64()),
+                SbyVerdict::Unknown => format!("{engine}=UNKNOWN"),
+            });
+        }
+        let (v, elapsed, _) =
+            sby_run(name, &miter.sv, &miter.top, "bmc", 6, "z3", timeout_s);
+        verdicts.push(match v {
+            SbyVerdict::Pass => format!("bmc=PASS({:.1}s)", elapsed.as_secs_f64()),
+            SbyVerdict::Fail => format!("bmc=FAIL({:.1}s)", elapsed.as_secs_f64()),
+            SbyVerdict::Unknown => "bmc=UNKNOWN".to_string(),
+        });
+        println!("SWEEP {name}: {} notes={:?}", verdicts.join(" "), miter.notes);
+    }
+}
+
+/// Manual single-component refinement probe (env-driven).
+#[test]
+fn c3_g2_debug_one() {
+    let Ok(name) = std::env::var("RATCHET_FORMAL_C3_ONE") else {
+        println!("SKIP c3_g2_debug_one");
+        return;
+    };
+    let mode = std::env::var("RATCHET_FORMAL_C3_MODE").unwrap_or_else(|_| "bmc".into());
+    let depth: u32 = std::env::var("RATCHET_FORMAL_C3_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let (enc, _) = corpus_enc(&name);
+    let dut = emit_dut(&name);
+    let inv = invariant_for(&name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap_or_else(|e| panic!("miter {name}: {e}"));
+    println!("{name} notes={:?}", miter.notes);
+    let engine = std::env::var("RATCHET_FORMAL_C3_ENGINE").unwrap_or_else(|_| "z3".into());
+    let (v, elapsed, out) = sby_run(&name, &miter.sv, &miter.top, &mode, depth, &engine, 300);
+    let verdict = match v {
+        SbyVerdict::Pass => "PASS",
+        SbyVerdict::Fail => "FAIL",
+        SbyVerdict::Unknown => "UNKNOWN",
+    };
+    println!("{name} {mode} depth {depth} {engine}: {verdict} {elapsed:?}");
+    if verdict == "FAIL" {
+        println!("{out}");
+    }
 }

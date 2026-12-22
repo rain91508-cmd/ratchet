@@ -138,3 +138,97 @@ monitor-RTL + immediate assertions as the portable form,
 native SVA deferred with price; `always(p)` per-attempt
 monitor semantics named against the evaluator's
 trace-global verdict.
+
+## G2 — CL↔SV inductive refinement
+
+Method (`ratchet_formal::refine::emit_miter`): a reference
+module generated from the transition encoding (boundary
+registers, combinational tick from the same `Expr` AST the
+SMT discharge uses, next-state / post-COMMIT / output /
+readiness / caller-attempt wires) beside the exposed DUT.
+Discharge is SymbiYosys `prove` (k-induction, depth 4,
+smtbmc engines; z3 and cvc5 runs must agree) plus a BMC
+base check from reset (depth 6). A timeout is `Unknown`,
+tabled, never green. Tool absence is skip-with-lines
+(failure only under `RATCHET_FORMAL_REQUIRE_TOOLS=1`).
+
+Correspondence proved, exactly:
+
+- State: at each cycle start, DUT registers (`q` phase)
+  equal the reference post-COMMIT boundary values, per
+  leaf class: equality for state / Poison-init /
+  slot-valid / batch-len leaves; slot payload only while
+  valid, Poison payload only while init, batch entry `j`
+  only while `j < len` (stale payload registers are not
+  reset, D5). Slot-consumed and `#[next]` leaves have no
+  register; their correspondence is the end-of-ONCE (`v`)
+  phase against the reference next-boundary values,
+  asserted every cycle for every leaf with the same
+  payload conditionals. Plain uninit state leaves refuse
+  by name (no init tracking to condition on).
+- Inputs: callee `valid` is the TS `called` input, `arg`
+  the TS argument input (scalar only; composite arguments
+  refuse by name); caller `ready`/`ret` are the TS
+  caller-environment ok/ret inputs per site. Unbound
+  child callees exposed at a hierarchy top are tied
+  valid=0, matching the encoder assumption (noted per
+  component: `queue_peek` in TopCL, `pipe_valid_peek` in
+  BufferValidReadyCL).
+- Outputs: callee `ready` equals the encoder readiness
+  formula at the schedule point; scalar `ret` equals the
+  TS output under the fire condition and caller `arg`
+  the argument expression under the attempt (ret/arg are
+  0-driven when not firing/attempting); caller `valid`
+  equals the TS attempt expression. A DUT caller group
+  with no TS site refuses by name.
+- Reset/init: BMC base from edge-aligned async reset
+  (rst held one cycle) establishes the correspondence;
+  the inductive step assumes it (plus auto-invariant and
+  any supplied component invariant) at `$initstate`.
+  Async-reset caveat (SV P1 D9(b)): equivalence is stated
+  under edge-aligned reset; mid-cycle reset assertion is
+  outside the correspondence.
+- Environment: TS legality constraints and no CL fault
+  obligation violated that tick.
+
+Trusted: the encoder (tick semantics, post-COMMIT
+snapshot, readiness formulas — C1/C2 differentially
+gated), the emitter version-signal table (G1
+differentially gated), yosys/sby translation, solver-pair
+agreement. The equivalence harness is untouched and
+remains the coverage for shapes refinement refuses.
+
+Negative controls: planted SV divergence (slot valid
+equation `valid_d = valid_c`, dropping consumed
+clearing) fails BMC with a counterexample; planted
+CL-side mutation (PipeReadyCL reference against
+PipeValidCL DUT) fails BMC. Both in
+`c3_g2_negative_controls`.
+
+Core shapes (in `c3_g2_refinement_core`, both engines +
+BMC base): PipeValidCL, PipeReadyCL, BypassQueueCL,
+NormalQueueCL, CcFifoCL, IncrStage, BufferValidReadyCL,
+TopCL — all prove. Queue/FIFO shapes need their
+component invariant as induction strengthening
+(count/head/tail relation, pending-slot coherence);
+without it induction fails on unreachable index states,
+which the counterexamples showed (correspondence itself
+held). Prove times under load: pipe/register shapes
+<1 s, queues 6–30 s, CcFifo 27–63 s, TopCL 10–41 s.
+
+Corpus sweep (56 entries, 60 s/engine timeout; full
+table in the ledger): 21 proven both engines + BMC
+(20 in-sweep plus CcFifoCL, whose z3/BMC runs exceeded
+60 s under load but prove in the core test at 180 s),
+5 induction-FAIL without a component invariant
+(CcFifo variants, SyncFifo pair — BMC-clean where
+checked; four since proven with the family invariant,
+SyncFifoBufferedCL remains harness-only), 3 Unknown (GearboxCL, PseudoLruCL,
+TrueLruCL), 18 refused by name at miter build
+(17 packed-slice composite arg/ret/caller-arg, 1 caller
+site-count), 10 refused by name at SV emission
+(synth opt-in, emitter type-inference/turbofish limits,
+plain-config specialization), 1 encode-refused
+(FpDivSqrtCL, pre-existing). No systematic query
+explosion: the Unknown set is three named shapes, not a
+class-wide blowup.

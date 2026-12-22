@@ -109,10 +109,13 @@ fn width_adjust(expr: &str, from: u32, to: u32) -> String {
         expr.to_string()
     } else if from < to {
         format!("{{{}'b0, {expr}}}", to - from)
-    } else if to == 1 {
-        format!("{expr}[0]")
     } else {
-        format!("{expr}[{}:0]", to - 1)
+        // Mask form: part-select on a compound operand is
+        // not accepted by yosys. The masked value equals the
+        // truncation; surrounding width bookkeeping stays
+        // value-correct (masked high bits are zero).
+        let mask = if to >= 128 { u128::MAX } else { (1u128 << to) - 1 };
+        format!("({expr} & {from}'h{mask:x})")
     }
 }
 

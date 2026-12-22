@@ -254,3 +254,50 @@ G1 (assertion emission; verdict in `docs/FORMAL_C3.md`):
   per-cycle bad/hit agreement incl. planted false
   properties; yosys read/check on exposed emissions;
   sby BMC true-clean / planted-fails.
+
+G2 (CL↔SV refinement; verdict in `docs/FORMAL_C3.md`).
+Miter: reference module from the transition encoding
+beside the exposed DUT; sby prove (k-induction depth 4,
+z3+cvc5 agreement) + BMC base from reset (depth 6);
+60 s/engine sweep timeout, core test 180 s. Correspondence
+and trusted base as stated in `docs/FORMAL_C3.md` G2.
+
+- Proven (both engines + BMC base): BypassQueueCL,
+  PipeQueueCL, NormalQueueCL, IncrStage, DelayPipeDeqCL,
+  DelayPipeDeq0CL, DelayPipeSendCL, DelayPipeSend0CL,
+  SourceCL, TopCL, SpillRegisterCL, StreamRegisterCL,
+  FallThroughRegisterCL, PipeValidCL, PipeReadyCL,
+  BufferValidReadyCL, DelayCL, PrimFifoSyncCL,
+  PrimFifoPassthroughCL, CcFifoCL (core-test timeout;
+  z3/BMC Unknown at the 60 s sweep timeout under load),
+  CcFifoFallThroughCL, CcStreamFifoCL,
+  CcStreamFifoFallThroughCL, SyncFifoCL (post-sweep,
+  family invariants, both engines prove).
+  Queue/FIFO/Top shapes carry a component invariant as
+  induction strengthening.
+- Harness-only (induction FAIL, correspondence held in
+  counterexamples; equivalence harness remains
+  coverage): SyncFifoBufferedCL (BMC-clean depth 6;
+  head/tail invariant insufficient).
+- Unknown (tabled, 60 s/engine): GearboxCL, PseudoLruCL,
+  TrueLruCL.
+- Refused by name at miter build — packed-slice composite
+  argument/return/caller-argument binding not generated:
+  DeltaCounterCL, CounterCL, WrapCounterCL,
+  CrcProcessorCL, ChiselArbiterCL, ChiselRrArbiterCL,
+  ChiselLockingArbiterCL, ChiselLockingRrArbiterCL,
+  ChiselLockUntilReleaseRrArbiterCL, CcStreamArbiterCL,
+  PrimArbiterFixedCL, PacketArbiterCL, FetchCL, DecodeCL,
+  ExecuteCL, ReorderQueueCamCL. Caller site-count
+  correspondence: ArbiterCL.
+- Refused by name at SV emission (emitter-side, before
+  refinement): SinkCL, PacketDispatcherCL, PacketFifoCL,
+  RetireSinkCL (synth opt-in / specialization),
+  PackCL, UpConverterCL (type-inference limit),
+  PrimLfsrCL, MultiplierCL, SerDivCL (turbofish
+  limits), TopPipelineCL (plain-config `imem`
+  specialization not supplied).
+- Encode-refused (pre-existing): FpDivSqrtCL.
+- Negative controls: planted SV slot-equation divergence
+  and planted CL-side reference mutation both fail BMC
+  with counterexamples.

@@ -11,6 +11,7 @@ pub mod crg;
 pub mod encode;
 pub mod prop;
 pub mod solver;
+pub mod refine;
 pub mod sv;
 pub mod smt;
 pub mod ts;
