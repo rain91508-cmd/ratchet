@@ -564,3 +564,187 @@ fn g3_dist_soft_solve_before() {
     }
 }
 
+// ---------- G4: functional coverage + cover-directed ----------
+
+fn bypass_covergroup() -> ratchet_formal::coverage::Covergroup {
+    use ratchet_formal::coverage::*;
+    let mut g = Covergroup::new("bypass_cg");
+    g.add_point(
+        Coverpoint::new("count_cp", "count")
+            .bins_split("cnt", 0, 4, 5)
+            .illegal_bin(Bin::range("overflow", 5, 255)),
+    )
+    .expect("count_cp");
+    g.add_point(
+        Coverpoint::new("enq_cp", "enq_called")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("enq", 1)),
+    )
+    .expect("enq_cp");
+    g.add_point(
+        Coverpoint::new("deq_cp", "deq_called")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("deq", 1)),
+    )
+    .expect("deq_cp");
+    // Note: enq with boundary count==4 is legal when a commit
+    // pop frees a slot first, so no combo here is illegal.
+    g.add_cross(Cross::new("enq_x_count", &["enq_cp", "count_cp"]))
+        .expect("cross");
+    g.add_cross(Cross::new(
+        "enq_x_deq_x_count",
+        &["enq_cp", "deq_cp", "count_cp"],
+    ))
+    .expect("cross3");
+    g
+}
+
+#[test]
+fn g4_cover_directed_closure() {
+    if !solver_gate("g4_cover_directed_closure") {
+        return;
+    }
+    let ts = corpus_ts("BypassQueueCL"); // N=4
+                                         // Plain random campaign first: record coverage reached.
+    let mut plain =
+        Campaign::new(ts.clone(), 0xf00d, Vec::new(), &BTreeMap::new()).expect("campaign");
+    let mut g_plain = bypass_covergroup();
+    for _ in 0..25 {
+        let rec = plain.step().expect("plain step");
+        g_plain.sample(&rec.leaves).expect("sample");
+    }
+    let before = g_plain.report();
+    println!("G4 before directed (25 plain cycles):\n{}", before.render());
+
+    // Cover-directed from a fresh campaign/group.
+    let mut directed =
+        Campaign::new(ts.clone(), 0xf00d, Vec::new(), &BTreeMap::new()).expect("campaign");
+    let mut g = bypass_covergroup();
+    let after = directed.run_cover_directed(&mut g, 200).expect("directed");
+    println!(
+        "G4 after directed ({} cycles):\n{}",
+        directed.history.len(),
+        after.render()
+    );
+    assert_eq!(
+        after.hit, after.total,
+        "cover-directed closure: {}/{}",
+        after.hit, after.total
+    );
+    println!(
+        "G4 closure: plain 25 cycles {}/{} vs directed {} cycles {}/{}",
+        before.hit,
+        before.total,
+        directed.history.len(),
+        after.hit,
+        after.total
+    );
+}
+
+#[test]
+fn g4_illegal_bin_negative_control() {
+    use ratchet_formal::coverage::*;
+    let mut g = bypass_covergroup();
+    let mut row = BTreeMap::new();
+    row.insert("count".to_string(), 9u128);
+    row.insert("enq_called".to_string(), 0u128);
+    row.insert("deq_called".to_string(), 0u128);
+    match g.sample(&row) {
+        Err(CrgError::Illegal(msg)) => {
+            assert!(msg.contains("illegal bin"), "named: {msg}");
+            println!("G4 illegal bin caught: {msg}");
+        }
+        other => panic!("expected illegal-bin failure, got {other:?}"),
+    }
+    assert_eq!(g.illegal_hits, 1);
+    // Illegal cross combination likewise (mechanism control:
+    // declared illegal here regardless of reachability).
+    let mut g = Covergroup::new("illegal_cross_cg");
+    g.add_point(Coverpoint::new("count_cp", "count").bins_split("cnt", 0, 4, 5))
+        .expect("count_cp");
+    g.add_point(
+        Coverpoint::new("enq_cp", "enq_called")
+            .bin(Bin::value("idle", 0))
+            .bin(Bin::value("enq", 1)),
+    )
+    .expect("enq_cp");
+    g.add_cross(
+        Cross::new("enq_x_count", &["enq_cp", "count_cp"]).illegal_combo(&["enq", "cnt_4"]),
+    )
+    .expect("cross");
+    row.insert("count".to_string(), 4u128);
+    row.insert("enq_called".to_string(), 1u128);
+    match g.sample(&row) {
+        Err(CrgError::Illegal(msg)) => {
+            assert!(msg.contains("illegal cross"), "named: {msg}");
+            println!("G4 illegal cross caught: {msg}");
+        }
+        other => panic!("expected illegal-cross failure, got {other:?}"),
+    }
+    // Ignore bins: excluded from goal, not counted, no error.
+    let mut g = Covergroup::new("ig");
+    g.add_point(
+        Coverpoint::new("x_cp", "x")
+            .bin(Bin::range("lo", 0, 3))
+            .bin(Bin::range("hi", 4, 7))
+            .ignore_bin(Bin::range("skip", 8, 15)),
+    )
+    .expect("point");
+    let mut row = BTreeMap::new();
+    row.insert("x".to_string(), 12u128);
+    g.sample(&row).expect("ignored sample");
+    let report = g.report();
+    assert_eq!((report.hit, report.total), (0, 2));
+    // Overlapping bins and unknown cross bins refused by name.
+    let mut g = Covergroup::new("bad");
+    match g.add_point(
+        Coverpoint::new("x_cp", "x")
+            .bin(Bin::range("a", 0, 5))
+            .bin(Bin::range("b", 5, 9)),
+    ) {
+        Err(CrgError::Refused(msg)) => assert!(msg.contains("overlap"), "named: {msg}"),
+        other => panic!("expected overlap refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn g4_cover_property_collection_and_directed() {
+    if !solver_gate("g4_cover_property_collection_and_directed") {
+        return;
+    }
+    use ratchet_formal::prop::Prop;
+    let ts = storage_manager_projection();
+    let mut campaign = Campaign::new(ts, 0xabcd, Vec::new(), &BTreeMap::new()).expect("campaign");
+    // Cover: pop accepted (window 0) and reset |=> count==0.
+    campaign
+        .add_cover_prop(Prop::leaf("pop_accepted"))
+        .expect("cover prop");
+    campaign
+        .add_cover_prop(Prop::NonOverlap(
+            Box::new(Prop::leaf("reset")),
+            Box::new(Prop::cmp("count", "==", 0)),
+        ))
+        .expect("cover prop 2");
+    // Directed step at the window-0 cover property may be
+    // UNSAT from init (no pending pop yet); run plain cycles
+    // interleaved until it hits, bounded.
+    let mut directed_hits = 0;
+    for _ in 0..100 {
+        match campaign.step_cover_prop(&Prop::leaf("pop_accepted")) {
+            Ok(rec) => {
+                assert_eq!(rec.leaves["pop_accepted"], 1);
+                directed_hits += 1;
+                break;
+            }
+            Err(CrgError::Unsat(_)) => {
+                campaign.step().expect("plain step");
+            }
+            Err(e) => panic!("directed cover prop: {e}"),
+        }
+    }
+    assert_eq!(directed_hits, 1, "cover-directed pop_accepted hit");
+    campaign.run(50).expect("run");
+    let counts = campaign.cover_prop_counts();
+    println!("G4 cover property counts (true/false/undecided): {counts:?}");
+    assert!(counts[0].0 >= 1, "pop_accepted covered");
+}

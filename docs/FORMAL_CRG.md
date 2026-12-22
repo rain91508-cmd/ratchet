@@ -123,3 +123,103 @@ is asymmetric). Payload words are near-uniform
 (frac < 2^63 ≈ 0.5). This is the documented corner bias:
 legal, seeded, and measured — not uniform.
 
+## Feature ledger
+
+| SV feature | Status |
+|---|---|
+| `rand` variables (bool, BV widths, Int count-like) | supported; domains are hard bounds |
+| `constraint` blocks (comparisons, `inside`, implication `->`, boolean combinations over the Expr surface) | supported as named hard constraints |
+| `randomize()` / `randomize() with {}` inline constraints | supported (`randomize` / `randomize_with`) |
+| `randc` | supported: shuffled permutation cycling, no adjacent repeat across reshuffle; domain > 4096 refused by name; `randc`+`dist` refused (SV forbids) |
+| `dist` (`:=` per-value, `:/` split) | best-effort, measured: G3 fractions 0.24/0.26/0.24/0.26 vs 0.25 targets unconstrained; hard constraints distort by pin-dropping |
+| soft constraints | supported: honored when satisfiable, dropped lowest-weight-first only under conflict, after proposal pins |
+| `solve a before b` | supported: pin-drop priority (G3: a mean 7.42 vs uniform 7.5, b adapts to 4.16 under a+b≤15); cycles/unknown vars refused by name |
+| implication constraints | supported (`implies`, and assume-property overlap forms) |
+| per-cycle state-aware generation from legality + assume properties | supported (`Campaign`); temporal assume refused by name here |
+| transaction generation under temporal assume (bounded unroll, `always` bounded by depth) | supported (`randomize_transaction`); window ≥ depth refused by name |
+| cover-directed generation (uncovered bins/crosses, window-0 cover properties) | supported (`run_cover_directed`, `step_cover_prop`); UNSAT target = unreachable this cycle, next target tried |
+| covergroup / coverpoint / bins (range, value, split) | supported |
+| `ignore_bins` | supported: precedence over regular bins, excluded from goal |
+| `illegal_bins` | supported: hit is a named failure, negative-controlled |
+| crosses, ignore/illegal combinations | supported; totals = product − ignore − illegal |
+| coverage collection + report (bins hit/total, weighted %) | supported (`CoverReport`) |
+| cover property collection (attempt true/false/undecided) | supported (`cover_prop_counts`) |
+| seed reproducibility | supported, bit-exact per engine (tested) |
+| legality self-check | supported: concrete evaluator on every sample + tick legality; planted-illegal negative control |
+| signed `rand int` | refused by name in Int sort (nonnegative count-like domains only); spell signed rand as BV width + signed constraints |
+| unbounded Int `rand` | refused by name (explicit domain, or bound inferred from `<= c` legality for TS inputs) |
+| overlapping bins in one coverpoint | refused by name (deterministic cross attribution) |
+| unbounded temporal assume / goto repetition | refused by name (inherited property surface) |
+| UVM, SV front-end, DPI, TB concurrency (mailbox/semaphore/event) | out of scope, named boundary |
+| SV assertion emission | C3, not built here |
+| solver-selection config | owned by formal-layer config work; per-engine G1 data above is the input |
+
+## Gate evidence
+
+- **G1 spike** (`g1_latency_bias_spike`, count via
+  `CRG_SPIKE_SAMPLES`): table above; kill criterion asserted
+  for z3 incremental in-test.
+- **G2 core sampler**: BypassQueueCL campaign differentially
+  gated against the simulator (300 cycles, assume-constrained,
+  acceptance/returns/state agree every cycle, zero obligation
+  violations); same-seed campaign bit-exact, different seed
+  diverges; contradictory hard and inline constraints are
+  named UNSAT; planted illegal sample caught by the concrete
+  self-check; solver absence is a named error.
+- **G3 transaction + features**: temporal assume
+  (`enq |=> deq`, `always` no enq+peek) over a 10-cycle
+  bounded unroll, replay-checked; per-cycle temporal and
+  over-deep windows refused by name; `randc` permutation
+  blocks exact over 24 draws; `dist`/`soft`/`solve_before`
+  measured above; `inside` + implication exercised.
+- **G4 coverage + directed**: BypassQueueCL covergroup
+  (count/enq/deq coverpoints, two crosses, 39 bins): plain
+  random 25 cycles reached 18/39 (46.2%); cover-directed
+  closed 39/39 in 56 cycles. Illegal bin and illegal cross
+  combination hits are named failures (negative controls);
+  ignore bins excluded from the goal; cover-property
+  collection and directed cover-property hit demonstrated on
+  the StorageManager projection.
+- **G5 verdict**: this document; merge state recorded below.
+
+A monitor-compilation bug found by G2 and fixed in
+`prop.rs`: Bool property leaves compiled inverted for the
+bare-leaf form (`leaf != 0`); C1 leaves were Int-sorted, so
+discharge never exercised it. The concrete evaluator was
+correct; the SMT monitor now matches it for all comparison
+operators against 0/1.
+
+## Judgment calls
+
+- One-engine sampling with concrete legality proof per sample,
+  instead of two-solver agreement (proof verdicts keep
+  agreement; samples are self-checked).
+- Proposal-pin dropping over random-objective / threshold
+  sampling: keeps the proposal distribution visible and the
+  distortion attributable to named legality constraints.
+- Rand domains are hard bounds. A dropped pin never lets the
+  solver leave the declared domain.
+- Soft constraints outrank proposal pins (pins drop first);
+  among softs, lowest weight drops first.
+- `randc` values are consumed even if their pin is dropped
+  under hard constraints (permutation state is not rewound).
+- Per-cycle assume properties must be window-0; temporal
+  assume is transaction mode. A per-cycle campaign can still
+  paint itself into a state where a state-leaf assume is
+  UNSAT — that surfaces as named UNSAT, and lookahead is the
+  transaction mode's job.
+- Campaigns expose inputs/outputs as property leaves alongside
+  the encoder census (assume/cover over controllable and
+  observable signals). Coverpoint bins over boundary-state
+  leaves are directed only when reachable at the current
+  boundary; driving state toward a bin is plain stepping or
+  transaction lookahead.
+- Int-sort rand domains are nonnegative and explicit
+  (count-like state discipline from C1); TS Int inputs infer
+  their bound from legality constraints or refuse by name.
+- Zero new dependencies; no existing-crate changes outside
+  `ratchet-formal` (the `prop.rs` Bool-leaf fix is inside it).
+
+## Merge state
+
+MERGE-STATE
