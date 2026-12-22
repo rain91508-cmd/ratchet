@@ -22,7 +22,7 @@ pub enum Sort {
     Int,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Bool(bool),
     /// Bitvector literal, value modulo 2^width.
@@ -42,6 +42,8 @@ pub enum Expr {
     BvNeg(Box<Expr>),
     /// Zero-extend to width.
     ZExt(Box<Expr>, u32),
+    /// Sign-extend to width.
+    SExt(Box<Expr>, u32),
     /// Extract bits [hi:lo].
     Extract(Box<Expr>, u32, u32),
     Concat(Box<Expr>, Box<Expr>),
@@ -63,7 +65,7 @@ impl Expr {
             Expr::Ite(_, a, _) => a.sort(),
             Expr::BvBin(_, a, _) => a.sort(),
             Expr::BvNot(a) | Expr::BvNeg(a) => a.sort(),
-            Expr::ZExt(_, w) => Sort::Bv(*w),
+            Expr::ZExt(_, w) | Expr::SExt(_, w) => Sort::Bv(*w),
             Expr::Extract(_, hi, lo) => Sort::Bv(hi - lo + 1),
             Expr::Concat(a, b) => match (a.sort(), b.sort()) {
                 (Sort::Bv(x), Sort::Bv(y)) => Sort::Bv(x + y),
@@ -134,12 +136,35 @@ impl Expr {
     pub fn implies(a: Expr, b: Expr) -> Expr {
         Expr::or(vec![a.not(), b])
     }
+    /// Width coercion for mixed-width BV pairs: literals
+    /// resize to the other width; otherwise zero-extend the
+    /// narrower side. (Signed widening is the encoder's job,
+    /// done at cast sites; this only repairs literal widths.)
+    fn coerce_pair(a: Expr, b: Expr) -> (Expr, Expr) {
+        match (a.sort(), b.sort()) {
+            (x, y) if x == y => (a, b),
+            (Sort::Bv(w), Sort::Bv(v)) => {
+                if let Expr::Bv(val, _) = a {
+                    (Expr::bv(val, v), b)
+                } else if let Expr::Bv(val, _) = b {
+                    (a, Expr::bv(val, w))
+                } else if w < v {
+                    (a.zext(v), b)
+                } else {
+                    (a, b.zext(w))
+                }
+            }
+            _ => (a, b),
+        }
+    }
     pub fn eq(a: Expr, b: Expr) -> Expr {
+        let (a, b) = Self::coerce_pair(a, b);
         assert_eq!(a.sort(), b.sort(), "eq sort mismatch");
         Expr::Eq(Box::new(a), Box::new(b))
     }
     pub fn ite(c: Expr, a: Expr, b: Expr) -> Expr {
         assert_eq!(c.sort(), Sort::Bool);
+        let (a, b) = Self::coerce_pair(a, b);
         assert_eq!(a.sort(), b.sort(), "ite sort mismatch");
         match c {
             Expr::Bool(true) => a,
@@ -148,6 +173,7 @@ impl Expr {
         }
     }
     fn bin(op: &'static str, a: Expr, b: Expr) -> Expr {
+        let (a, b) = Self::coerce_pair(a, b);
         assert_eq!(a.sort(), b.sort(), "{op} sort mismatch");
         assert!(matches!(a.sort(), Sort::Bv(_) | Sort::Int));
         let op = if a.sort() == Sort::Int {
@@ -202,6 +228,7 @@ impl Expr {
         Self::bin("bvashr", a, b)
     }
     fn cmp(op: &'static str, a: Expr, b: Expr) -> Expr {
+        let (a, b) = Self::coerce_pair(a, b);
         assert_eq!(a.sort(), b.sort(), "{op} sort mismatch");
         let op = if a.sort() == Sort::Int {
             match op {
@@ -240,6 +267,13 @@ impl Expr {
     pub fn sge(a: Expr, b: Expr) -> Expr {
         Self::cmp("bvsge", a, b)
     }
+    pub fn sext(self, w: u32) -> Expr {
+        match self.sort() {
+            Sort::Bv(x) if x == w => self,
+            Sort::Bv(x) if x < w => Expr::SExt(Box::new(self), w),
+            s => panic!("sext from {s:?} to {w}"),
+        }
+    }
     pub fn zext(self, w: u32) -> Expr {
         match self.sort() {
             Sort::Bv(x) if x == w => self,
@@ -273,6 +307,7 @@ impl Expr {
             Expr::BvNot(a) => Expr::BvNot(Box::new(a.rename(f))),
             Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.rename(f))),
             Expr::ZExt(a, w) => Expr::ZExt(Box::new(a.rename(f)), *w),
+            Expr::SExt(a, w) => Expr::SExt(Box::new(a.rename(f)), *w),
             Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.rename(f)), *hi, *lo),
             Expr::Concat(a, b) => {
                 Expr::Concat(Box::new(a.rename(f)), Box::new(b.rename(f)))
@@ -299,6 +334,7 @@ impl Expr {
             Expr::BvNot(a) => Expr::BvNot(Box::new(a.subst(map))),
             Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.subst(map))),
             Expr::ZExt(a, w) => a.subst(map).zext(*w),
+            Expr::SExt(a, w) => a.subst(map).sext(*w),
             Expr::Extract(a, hi, lo) => {
                 Expr::Extract(Box::new(a.subst(map)), *hi, *lo)
             }
@@ -313,7 +349,7 @@ impl Expr {
                 out.insert(n.clone(), *s);
             }
             Expr::Bool(_) | Expr::Bv(..) => {}
-            Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) | Expr::ZExt(a, _) => {
+            Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) | Expr::ZExt(a, _) | Expr::SExt(a, _) => {
                 a.free_vars(out)
             }
             Expr::Extract(a, ..) => a.free_vars(out),
@@ -506,6 +542,18 @@ impl Expr {
                 (0u128.wrapping_sub(a.eval(env))) & mask(w)
             }
             Expr::ZExt(a, _) => a.eval(env),
+            Expr::SExt(a, w) => {
+                let from = match a.sort() {
+                    Sort::Bv(x) => x,
+                    _ => unreachable!(),
+                };
+                let v = a.eval(env);
+                if from > 0 && (v >> (from - 1)) & 1 == 1 {
+                    v | (mask(*w) ^ mask(from))
+                } else {
+                    v
+                }
+            }
             Expr::Extract(a, hi, lo) => (a.eval(env) >> lo) & mask(hi - lo + 1),
             Expr::Concat(a, b) => {
                 let bw = match b.sort() {
@@ -599,6 +647,15 @@ impl Expr {
                 a.write_smt(out);
                 out.push(')');
             }
+            Expr::SExt(a, w) => {
+                let from = match a.sort() {
+                    Sort::Bv(x) => x,
+                    _ => unreachable!(),
+                };
+                out.push_str(&format!("((_ sign_extend {}) ", w - from));
+                a.write_smt(out);
+                out.push(')');
+            }
             Expr::Extract(a, hi, lo) => {
                 out.push_str(&format!("((_ extract {hi} {lo}) "));
                 a.write_smt(out);
@@ -664,10 +721,15 @@ impl Query {
         for a in &self.asserts {
             a.free_vars(&mut vars0);
         }
-        let logic = if vars0.values().any(|s| *s == Sort::Int) {
-            "QF_LIA"
-        } else {
-            "QF_BV"
+        let has_int = vars0.values().any(|s| *s == Sort::Int);
+        let has_bv = vars0.values().any(|s| matches!(s, Sort::Bv(_)));
+        // Batch occupancy is Int-sorted (count-like state) while
+        // payload/width state stays BV; mixed queries need the
+        // combined logic (both solvers accept it).
+        let logic = match (has_int, has_bv) {
+            (true, true) => "QF_AUFBVLIA",
+            (true, false) => "QF_LIA",
+            _ => "QF_BV",
         };
         let mut s = format!("(set-logic {logic})\n");
         for (name, sort) in &vars {
@@ -822,9 +884,93 @@ impl Solver {
     }
 }
 
-/// Run both solvers; agreement is required (spike ruling).
-/// Returns both results; panics on disagreement or Unknown.
+/// Solver-absent discipline, mirroring ratchet-sv tool
+/// discovery: absent solvers print explicit SKIP lines (never a
+/// silent pass, never a panic on spawn);
+/// `RATCHET_FORMAL_REQUIRE_SOLVERS=1` makes absence a failure
+/// for callers that check `require_solvers()`.
+pub fn solvers_available() -> bool {
+    let z = Solver::z3();
+    let c = Solver::cvc5();
+    let (za, ca) = (z.available(), c.available());
+    if !za {
+        eprintln!(
+            "SKIP: z3 not found (set RATCHET_FORMAL_Z3 or PATH); formal discharge not run"
+        );
+    }
+    if !ca {
+        eprintln!(
+            "SKIP: cvc5 not found (set RATCHET_FORMAL_CVC5 or PATH); formal discharge not run"
+        );
+    }
+    za && ca
+}
+
+pub fn require_solvers() -> bool {
+    std::env::var("RATCHET_FORMAL_REQUIRE_SOLVERS").is_ok_and(|v| v == "1")
+}
+
+/// Gate for solver tests: true = run discharge; false = skip
+/// with lines already printed. Panics only when solvers are
+/// required but absent.
+pub fn solver_gate(test: &str) -> bool {
+    if solvers_available() {
+        return true;
+    }
+    assert!(
+        !require_solvers(),
+        "RATCHET_FORMAL_REQUIRE_SOLVERS=1 but a solver is absent ({test})"
+    );
+    eprintln!("SKIP {test}: solver absent; formal discharge not run");
+    false
+}
+
+fn absent_result(solver: &Solver) -> SolverResult {
+    SolverResult {
+        solver: solver.name.clone(),
+        verdict: Verdict::Unknown(format!(
+            "solver absent: {} (SKIP, not a verdict)",
+            solver.program
+        )),
+        elapsed: Duration::ZERO,
+    }
+}
+
+/// Run both solvers; agreement is required on every final
+/// verdict (standing ruling). Absent solvers and spawn
+/// failures yield Unknown results (never panic-on-spawn);
+/// disagreement between two definite verdicts is an
+/// encoder/solver bug and still panics, naming both.
 pub fn check_both(q: &Query) -> (SolverResult, SolverResult) {
+    let zs = Solver::z3();
+    let cs = Solver::cvc5();
+    let run = |solver: &Solver| -> SolverResult {
+        if solver.available() {
+            solver.check(q).unwrap_or_else(|e| SolverResult {
+                solver: solver.name.clone(),
+                verdict: Verdict::Unknown(e),
+                elapsed: Duration::ZERO,
+            })
+        } else {
+            absent_result(solver)
+        }
+    };
+    let z = run(&zs);
+    let c = run(&cs);
+    if (z.is_sat() || z.is_unsat()) && (c.is_sat() || c.is_unsat()) {
+        assert_eq!(
+            z.is_sat(),
+            c.is_sat(),
+            "solver disagreement: z3={:?} cvc5={:?}",
+            z.verdict,
+            c.verdict
+        );
+    }
+    (z, c)
+}
+
+#[allow(dead_code)]
+fn check_both_strict(q: &Query) -> (SolverResult, SolverResult) {
     let z = Solver::z3().check(q).expect("z3 run");
     let c = Solver::cvc5().check(q).expect("cvc5 run");
     assert_eq!(

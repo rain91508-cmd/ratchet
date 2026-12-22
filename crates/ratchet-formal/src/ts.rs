@@ -50,6 +50,25 @@ pub struct TransitionSystem {
     /// Property leaves: name -> expression over one tick's
     /// state/inputs/internals. Census-validated at bind time.
     pub leaves: BTreeMap<String, Expr>,
+    /// Safety obligations collected during encoding: (class,
+    /// bad) where bad is a one-tick expression that must never
+    /// hold on a legal tick (overflow, OOB, slot lifecycle,
+    /// batch-full push, poison read, assert, ...). Classes are
+    /// merged by name with `or`.
+    pub obligations: Vec<(String, Expr)>,
+    /// Encoder-derived boundary invariant (slot lifecycle,
+    /// batch occupancy bounds): inductive by construction of
+    /// the lifecycle equations, still discharged, never assumed.
+    pub auto_invariant: Option<Expr>,
+    /// ONCE action order the encoder used (derived schedule:
+    /// callee + once actions in topological order).
+    pub schedule: Vec<String>,
+    /// Named environment assumptions (caller-field downstream
+    /// readiness, external call order): every proof over this
+    /// system is modulo exactly these.
+    pub assumptions: Vec<String>,
+    /// Encoding shapes exercised (shape ledger vocabulary).
+    pub shapes: Vec<String>,
 }
 
 impl TransitionSystem {
@@ -166,15 +185,25 @@ impl TransitionSystem {
         }
     }
 
-    /// Invariant + safety: inv inductive and inv => ¬bad every
-    /// tick (bad is a one-tick expression; checked at cycle 0
-    /// under inv, which covers all cycles by induction).
+    /// Invariant + safety, by mutual induction: init => inv,
+    /// inv => ¬bad every tick, and inv ∧ ¬bad ∧ tick => inv'.
+    /// The step assumes ¬bad because obligation-violating
+    /// transitions (e.g. consume of an invalid slot) may
+    /// leave the invariant; those states are exactly what
+    /// the safety leg excludes. Jointly sound: by induction
+    /// inv holds and bad never fires.
     pub fn prove_safety(
         &self,
         inv: &Expr,
         bad: &Expr,
     ) -> SafetyProof {
-        let (base, step) = self.prove_invariant(inv);
+        let (base, _) = self.prove_invariant(inv);
+        let mut q = Query::new();
+        self.unroll_tick(&mut q, 0);
+        q.assert(self.state_at(inv, 0));
+        q.assert(self.at_cycle(bad, 0).not());
+        q.assert(self.state_at(inv, 1).not());
+        let step = check_both(&q);
         let mut q = Query::new();
         self.unroll_tick(&mut q, 0);
         q.assert(self.state_at(inv, 0));
@@ -254,6 +283,86 @@ impl TransitionSystem {
             .map(|(n, e)| (n.clone(), e.eval(&env)))
             .collect();
         (next, outputs, leaves)
+    }
+
+    /// Evaluate one tick without asserting legality: returns
+    /// (full env, next state, outputs, legality holds,
+    /// obligation classes violated this tick). Missing
+    /// state/input values default to 0.
+    pub fn eval_tick(
+        &self,
+        state: &BTreeMap<String, u128>,
+        inputs: &BTreeMap<String, u128>,
+    ) -> (
+        BTreeMap<String, u128>,
+        BTreeMap<String, u128>,
+        BTreeMap<String, u128>,
+        bool,
+        Vec<String>,
+    ) {
+        let mut env: BTreeMap<String, u128> = BTreeMap::new();
+        for v in &self.state {
+            env.insert(v.name.clone(), state.get(&v.name).copied().unwrap_or(0));
+        }
+        for v in &self.inputs {
+            env.insert(v.name.clone(), inputs.get(&v.name).copied().unwrap_or(0));
+        }
+        for a in &self.step {
+            let val = a.expr.eval(&env);
+            env.insert(a.target.clone(), val);
+        }
+        let legal = self.constraints.iter().all(|c| c.eval(&env) != 0);
+        let violated: Vec<String> = self
+            .obligations
+            .iter()
+            .filter(|(_, e)| e.eval(&env) != 0)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let next: BTreeMap<String, u128> = self
+            .next_state
+            .iter()
+            .map(|(n, e)| (n.clone(), e.eval(&env)))
+            .collect();
+        let outputs: BTreeMap<String, u128> = self
+            .outputs
+            .iter()
+            .map(|(n, e)| (n.clone(), e.eval(&env)))
+            .collect();
+        (env, next, outputs, legal, violated)
+    }
+
+    /// Combined bad expression over all obligation classes.
+    pub fn obligations_bad(&self) -> Expr {
+        Expr::or(self.obligations.iter().map(|(_, e)| e.clone()).collect())
+    }
+
+    pub fn obligation_classes(&self) -> Vec<String> {
+        self.obligations.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Witness inputs per cycle from a solver model (missing
+    /// variables default to 0, as solvers may omit don't-cares).
+    pub fn witness_inputs(
+        &self,
+        model: &BTreeMap<String, u128>,
+        depth: usize,
+    ) -> Vec<BTreeMap<String, u128>> {
+        (0..depth)
+            .map(|t| {
+                self.inputs
+                    .iter()
+                    .map(|v| {
+                        (
+                            v.name.clone(),
+                            model
+                                .get(&format!("{}@{t}", v.name))
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Render a solver model as a CL cycle trace: per cycle, the

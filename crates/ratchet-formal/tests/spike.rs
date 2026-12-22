@@ -5,7 +5,7 @@ use ratchet::{bind, Caller, Sim};
 use ratchet_formal::corpus::*;
 use ratchet_formal::prop::Prop;
 use ratchet_formal::smt::{Expr, Query};
-use ratchet_formal::{encode, EncodeConfig};
+use ratchet_formal::{encode, solver_gate, EncodeConfig};
 use ratchet_stdlib::BypassQueueCL;
 use std::collections::BTreeMap;
 
@@ -137,6 +137,7 @@ fn g1_bypass_queue_differential() {
 
 #[test]
 fn g2_bypass_queue_invariant() {
+    if !solver_gate("g2_bypass_queue_invariant") { return; }
     let enc = bypass_encoded();
     let inv = bypass_queue_invariant(2);
     let proof = enc.ts.prove_safety(&inv, &Expr::Bool(false));
@@ -146,6 +147,7 @@ fn g2_bypass_queue_invariant() {
 
 #[test]
 fn g2_bypass_queue_mutated_block_negative_control() {
+    if !solver_gate("g2_bypass_queue_mutated_block_negative_control") { return; }
     // Mutate the commit count increment; count <= N must fail.
     let src = include_str!("../../ratchet-stdlib/src/lib.rs");
     let mutated = src.replacen(
@@ -200,6 +202,7 @@ fn g2_bypass_queue_mutated_block_negative_control() {
 
 #[test]
 fn g2_storage_manager_free_count_invariant() {
+    if !solver_gate("g2_storage_manager_free_count_invariant") { return; }
     let ts = storage_manager_projection();
     let inv = sm_invariant();
     let proof = ts.prove_safety(&inv, &Expr::Bool(false));
@@ -361,6 +364,7 @@ fn g1_g3_storage_manager_differential_and_props() {
 
 #[test]
 fn g3_p1_p2_smt_discharge_and_planted() {
+    if !solver_gate("g3_p1_p2_smt_discharge_and_planted") { return; }
     let ts = storage_manager_projection();
     let inv = sm_invariant();
     // P1/P2 stated in the SVA surface (primary), lowering to
@@ -454,6 +458,7 @@ fn g3_p1_p2_smt_discharge_and_planted() {
 
 #[test]
 fn g3_monitor_evaluator_differential() {
+    if !solver_gate("g3_monitor_evaluator_differential") { return; }
     // Random concrete traces: evaluator verdict vs compiled
     // monitor under SMT with inputs pinned to the trace.
     let ts = storage_manager_projection();

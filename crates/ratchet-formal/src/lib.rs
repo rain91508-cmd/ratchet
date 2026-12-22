@@ -1,8 +1,8 @@
-//! Formal layer for Ratchet (hybrid path, spike): C0 transition
-//! semantics encoding for single-slot components, SMT discharge
+//! Formal layer for Ratchet (hybrid path, C1): transition
+//! semantics encoding for the stdlib subset, SMT discharge
 //! via SMT-LIB subprocesses (two-solver agreement), and an
 //! SVA-style assertion surface with concrete evaluator and
-//! monitor compilation. See docs/FORMAL_SPIKE.md.
+//! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
 pub mod corpus;
 pub mod encode;
@@ -12,5 +12,5 @@ pub mod ts;
 
 pub use encode::{encode, EncodeConfig, Encoded};
 pub use prop::Prop;
-pub use smt::{Expr, Query, Solver, Sort, Verdict};
+pub use smt::{solver_gate, solvers_available, Expr, Query, Solver, Sort, Verdict};
 pub use ts::TransitionSystem;

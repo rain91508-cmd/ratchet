@@ -223,3 +223,142 @@ pub fn bypass_queue_invariant(n: u128) -> Expr {
         ),
     ])
 }
+
+// ---------- C1 stdlib corpus ----------
+
+use crate::encode::{encode, EncodeConfig, Encoded};
+
+/// One stdlib component in the C1 corpus: source file(s) and
+/// the small-parameter specialization the encoder runs at.
+/// Proofs are about exactly this specialization.
+pub struct CorpusEntry {
+    pub name: &'static str,
+    pub file: &'static str,
+}
+
+pub fn stdlib_sources(file: &str) -> Vec<&'static str> {
+    let helpers = include_str!("../../ratchet-stdlib/src/helpers.rs");
+    let packet = include_str!("../../ratchet-stdlib/src/packet.rs");
+    let main = match file {
+        "lib" => include_str!("../../ratchet-stdlib/src/lib.rs"),
+        "elastic" => include_str!("../../ratchet-stdlib/src/elastic.rs"),
+        "counters" => include_str!("../../ratchet-stdlib/src/counters.rs"),
+        "crc_ecc" => include_str!("../../ratchet-stdlib/src/crc_ecc.rs"),
+        "fifo_flagship" => include_str!("../../ratchet-stdlib/src/fifo_flagship.rs"),
+        "gearbox" => include_str!("../../ratchet-stdlib/src/gearbox.rs"),
+        "lfsr" => include_str!("../../ratchet-stdlib/src/lfsr.rs"),
+        "arbiters" => include_str!("../../ratchet-stdlib/src/arbiters.rs"),
+        "packet" => packet,
+        "pipeline" => include_str!("../../ratchet-stdlib/src/pipeline.rs"),
+        "replacement" => include_str!("../../ratchet-stdlib/src/replacement.rs"),
+        "sync_fifo" => include_str!("../../ratchet-stdlib/src/sync_fifo.rs"),
+        other => panic!("unknown corpus file {other}"),
+    };
+    if file == "packet" {
+        vec![main, helpers]
+    } else {
+        // PacketBeat payload definitions live in packet.rs;
+        // gearbox/packet-shaped payloads resolve from there.
+        vec![main, packet, helpers]
+    }
+}
+
+/// Small-parameter specialization shared across the corpus:
+/// payload u64, depths 2-4, widths 8, families of 4.
+pub fn corpus_config(name: &str) -> EncodeConfig {
+    let mut c = EncodeConfig::new(name)
+        .type_param("T", "u64")
+        .type_param("P", "u64");
+    for (k, v) in [
+        ("N", 4), ("DEPTH", 4), ("D", 2), ("W", 8), ("COUNT", 2),
+        ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16),
+        ("LCM", 16), ("FROM", 8), ("TO", 16), ("RATIO", 2),
+        ("PAYLOAD_DEPTH", 4), ("PARAM_DEPTH", 2), ("WAYS", 4),
+        ("POLY", 0x07), ("INIT", 0), ("XOROUT", 0), ("XOR_OUT", 0),
+        ("RESIDUE", 0),
+    ] {
+        c = c.const_param(k, v);
+    }
+    for k in [
+        "STICKY", "MSB_FIRST", "FIB", "PASS", "BUFFERED",
+        "REFLECT_IN", "REFLECT_OUT", "SECURE", "REVERSE",
+        "EN_DATA", "FALL_THROUGH", "OUTPUT_ZERO", "ONE_HOT", "PERM",
+    ] {
+        c = c.bool_param(k, false);
+    }
+    for (k, v) in [("req", 4), ("slots", 3), ("sel_mark", 4), ("taken", 4)] {
+        c = c.field_len(k, v);
+    }
+    c.config_value("policy", "ArbPolicy::FixedPriority")
+        .config_value("base", "0")
+        .config_value("limit", "16")
+        .config_value("param", "0")
+        .config_value("mode", "CcArbMode::RoundRobin")
+        .config_value("default_seed", "Bits::<8>::ZERO")
+        .config_value("coeffs", "Bits::<8>::ZERO")
+        .config_value("perm", "[0u16; 4]")
+        .config_value(
+            "imem",
+            "[Instr { op: Op::Halt, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; 16]",
+        )
+}
+
+pub const STDLIB_CORPUS: &[CorpusEntry] = &[
+    CorpusEntry { name: "BypassQueueCL", file: "lib" },
+    CorpusEntry { name: "PipeQueueCL", file: "lib" },
+    CorpusEntry { name: "NormalQueueCL", file: "lib" },
+    CorpusEntry { name: "IncrStage", file: "lib" },
+    CorpusEntry { name: "DelayPipeDeqCL", file: "lib" },
+    CorpusEntry { name: "DelayPipeDeq0CL", file: "lib" },
+    CorpusEntry { name: "DelayPipeSendCL", file: "lib" },
+    CorpusEntry { name: "DelayPipeSend0CL", file: "lib" },
+    CorpusEntry { name: "ArbiterCL", file: "lib" },
+    CorpusEntry { name: "SinkCL", file: "lib" },
+    CorpusEntry { name: "SourceCL", file: "lib" },
+    CorpusEntry { name: "TopCL", file: "lib" },
+    CorpusEntry { name: "SpillRegisterCL", file: "elastic" },
+    CorpusEntry { name: "StreamRegisterCL", file: "elastic" },
+    CorpusEntry { name: "FallThroughRegisterCL", file: "elastic" },
+    CorpusEntry { name: "PipeValidCL", file: "elastic" },
+    CorpusEntry { name: "PipeReadyCL", file: "elastic" },
+    CorpusEntry { name: "BufferValidReadyCL", file: "elastic" },
+    CorpusEntry { name: "DelayCL", file: "elastic" },
+    CorpusEntry { name: "DeltaCounterCL", file: "counters" },
+    CorpusEntry { name: "CounterCL", file: "counters" },
+    CorpusEntry { name: "WrapCounterCL", file: "counters" },
+    CorpusEntry { name: "CrcProcessorCL", file: "crc_ecc" },
+    CorpusEntry { name: "CcFifoCL", file: "fifo_flagship" },
+    CorpusEntry { name: "CcFifoFallThroughCL", file: "fifo_flagship" },
+    CorpusEntry { name: "CcStreamFifoCL", file: "fifo_flagship" },
+    CorpusEntry { name: "CcStreamFifoFallThroughCL", file: "fifo_flagship" },
+    CorpusEntry { name: "PrimFifoSyncCL", file: "fifo_flagship" },
+    CorpusEntry { name: "PrimFifoPassthroughCL", file: "fifo_flagship" },
+    CorpusEntry { name: "GearboxCL", file: "gearbox" },
+    CorpusEntry { name: "PackCL", file: "gearbox" },
+    CorpusEntry { name: "UpConverterCL", file: "gearbox" },
+    CorpusEntry { name: "PrimLfsrCL", file: "lfsr" },
+    CorpusEntry { name: "ChiselArbiterCL", file: "arbiters" },
+    CorpusEntry { name: "ChiselRrArbiterCL", file: "arbiters" },
+    CorpusEntry { name: "ChiselLockingArbiterCL", file: "arbiters" },
+    CorpusEntry { name: "ChiselLockingRrArbiterCL", file: "arbiters" },
+    CorpusEntry { name: "ChiselLockUntilReleaseRrArbiterCL", file: "arbiters" },
+    CorpusEntry { name: "CcStreamArbiterCL", file: "arbiters" },
+    CorpusEntry { name: "PrimArbiterFixedCL", file: "arbiters" },
+    CorpusEntry { name: "PacketArbiterCL", file: "packet" },
+    CorpusEntry { name: "PacketDispatcherCL", file: "packet" },
+    CorpusEntry { name: "PacketFifoCL", file: "packet" },
+    CorpusEntry { name: "FetchCL", file: "pipeline" },
+    CorpusEntry { name: "DecodeCL", file: "pipeline" },
+    CorpusEntry { name: "ExecuteCL", file: "pipeline" },
+    CorpusEntry { name: "RetireSinkCL", file: "pipeline" },
+    CorpusEntry { name: "TopPipelineCL", file: "pipeline" },
+    CorpusEntry { name: "PseudoLruCL", file: "replacement" },
+    CorpusEntry { name: "TrueLruCL", file: "replacement" },
+    CorpusEntry { name: "ReorderQueueCamCL", file: "replacement" },
+    CorpusEntry { name: "SyncFifoCL", file: "sync_fifo" },
+    CorpusEntry { name: "SyncFifoBufferedCL", file: "sync_fifo" },
+];
+
+pub fn encode_corpus_entry(entry: &CorpusEntry) -> Result<Encoded, String> {
+    encode(&stdlib_sources(entry.file), &corpus_config(entry.name))
+}

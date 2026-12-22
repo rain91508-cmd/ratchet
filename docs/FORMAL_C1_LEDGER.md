@@ -1,0 +1,167 @@
+# Formal layer C1 — encoder shape ledger
+
+Supported / refused-by-name shapes for the `ratchet-formal`
+transition-semantics encoder, mirroring the ratchet-sv ledger
+discipline. Every shape the encoder exercises is recorded in
+`TransitionSystem.shapes`; every unsupported form refuses by
+name (never a silent approximation). Proofs are about the
+corpus specialization in `crates/ratchet-formal/src/corpus.rs`
+(small parameters: depth 4, width 8, `T = u64`, bool
+parameters false unless an entry says otherwise); the ledger
+says so wherever that matters.
+
+## Corpus census (G1)
+
+53 stdlib components in the corpus table; **50 encode**, 3
+refuse by name, all hierarchy/composition (C2 scope):
+
+| Component | Verdict |
+|---|---|
+| TopCL | refused: `field source: subcomponent handle (hierarchy/composition is C2; named refusal)` |
+| BufferValidReadyCL | refused: `field pipe_valid: subcomponent handle (hierarchy/composition is C2; named refusal)` |
+| TopPipelineCL | refused: `field fetch: subcomponent handle (hierarchy/composition is C2; named refusal)` |
+
+The census is a test (`g1_corpus_census`): the refusal set is
+asserted exactly, so a new refusal or a newly-encoding
+component is a visible change, not drift.
+
+## Supported shapes
+
+Fields / boundary state:
+
+- `state-field` — scalar/array/struct/enum/Option/tuple state
+  flattened to leaves
+  (`.field`, `.0`, `[i]`, `.is_some`/`.value`, `.tag`/`.v<n>.<j>`)
+- `poison-field` — Poison scalar or array elements: value +
+  init bit per element
+- `pending-slot` — valid/consumed/payload leaves
+- `pending-slot-family` — `Vec<Pending<T>>` / `[Pending<T>; N]`
+  at a frozen length from the corpus config (`field_lens`)
+- `pending-batch`, `pending-batch-family` — occupancy is an
+  **Int-sorted** boundary variable; entries are payload leaves.
+  Int↔BV conversion is by bounded case split (no solver
+  bv2int/int2bv extensions). Scalar count/head/tail state
+  stays BV at declared width, because overflow obligations
+  are width properties.
+- `next-field` — Next scalar/array/struct: valid + value
+  leaves; `next-auto-commit` pairs `x_next` to state `x`
+- `caller-env`, `caller-family`, `caller-call-site`, `caller-try-call-site`,
+  `caller-rdy-site` — caller fields are environment
+  abstraction: each textual site gets nondeterministic `_ok`
+  and return-value inputs; `call` constrains execution to
+  imply downstream ok. Downstream readiness/returns are a
+  named C2 assumption, recorded in `TransitionSystem.assumptions`.
+- `plain-config-field`, `config-specialized` — plain fields
+  (policy/mode/seed/coeffs/perm/imem) specialized by corpus
+  config value; a plain field without a config value refuses
+  by name. Proofs are about that specialization.
+
+Methods / actions:
+
+- callee (guard, `vis`, family, multi-site via `method_sites`),
+  once, commit, plain methods and `#[cl_pure]` helpers inlined
+  (`pure-helper-inline`, `helper-mut-field` for `&mut self.field`)
+- Derived readiness is schedule-exact: set-writes minus
+  dominating consume-before-set, `try_consume` dominating
+  free, `consume` free only when the guard syntactically
+  implies slot valid, batch segment-max pushes after a
+  dominating drain/clear. This replaces the spike's
+  derived-readiness approximation (spike judgment call 6);
+  callee and once actions interleave in the derived schedule
+  (no pipe snapshot, no once-after-callees).
+- Schedule edges mirror the simulator elaborator: Next RAW,
+  vis-generated, order witnesses; ambiguous observable
+  unordered pairs and schedule cycles refuse by name.
+  Topological tie-break is smallest display name
+  (`Component.block` for once, `testbench(Component.method)`
+  for callees — spelling is schedule-significant).
+- External calls are assumed at their derived-schedule
+  points, at most one per site per tick, in schedule order
+  (named assumption; differentially gated with `tick_parts`).
+- No reset tick is modeled (named assumption).
+
+Bodies:
+
+- `if-expr`, `if-let`, `let-else`, `match`, `early-return`,
+  `short-circuit`
+- `while-unroll`, `for-unroll`, `counter-loop-bound` — bounded
+  unrolling; counter loops (`while k < B` etc. with a direct
+  top-level increment) get a proven trip bound by token scan;
+  the loop condition is still encoded per iteration
+- `struct-value`, `struct-field`, `tuple-value`, `tuple-field`,
+  `tuple-struct-value`, `enum-value`, `option-value`,
+  `option-test`, `option-unwrap`, `array-literal`, `array-index`
+- `slot-set`, `slot-peek`, `slot-peek-mut`, `slot-consume`,
+  `slot-try-consume`, `slot-valid-test`, `slot-consumed-test`,
+  `slot-payload-write`, `batch-push`, `batch-drain`,
+  `batch-clear`, `batch-entry-read`, `batch-len`, `next-set`,
+  `next-peek`, `next-take`, `next-valid-test`,
+  `poison-get`, `poison-set`, `state-read`, `state-write`
+- `bits-construct`, `bits-convert`, `bits-get`, `bits-set`,
+  `bits-slice`, `bits-concat`, `bits-extend`, `bits-arithmetic`,
+  `arithmetic`, `wrapping-arithmetic`, `saturating-arithmetic`,
+  `checked-arithmetic`, `cast`, `shift`, `divmod`, `assert-macro`,
+  `callee-call`, `callee-guard`, `once-block`, `commit-block`
+- wrapping / saturating / checked arithmetic; sign-aware casts;
+  generic type/const substitution with inference from helper
+  arguments (including struct-field inference, e.g.
+  `CounterState<W>` gives `W` from its `Bits<W>` field, and
+  `Bits::<W>` turbofish in both const and type-path spelling)
+
+Safety obligations collected during lowering, by class:
+`overflow`, `div-zero`, `shift`, `oob`, `slot-lifecycle`,
+`batch-full`, `poison`, `next-invalid`, `assert`,
+`option-unwrap`, and guard-prefixed variants (`guard-oob`,
+`guard-overflow`, …). A class with no sites in a component
+is absent from its obligation list — discharged vacuously,
+not silently.
+
+Auto-invariant (discharged, never assumed): consumed ⇒ valid
+per slot; `0 <= batch.len <= cap` per batch.
+
+## Refused by name
+
+- Subcomponent handles (hierarchy/composition) — C2.
+- Plain field without a config specialization value.
+- Ambiguous observable schedule ordering; schedule cycles;
+  vis conflicts between field and callee.
+- Closures, `?`, await, unsafe, range values outside
+  for-loops, Result values, binding `@` patterns, tuple-struct
+  patterns outside the subset, casts outside the subset,
+  assign-index targets outside the subset, set method on
+  non-Bits values, calls of non-path functions, plain methods
+  with out-of-subset signatures when actually called
+  (constructors returning `Self`, `Sim`-taking methods are
+  marked unusable at parse; calling one refuses).
+- Unbounded liveness / temporal properties beyond the bounded
+  fragment — refused at the property surface, not encoded.
+
+## Differential gate (G1)
+
+Encoding is differentially gated against the simulator before
+any proof at every layer:
+
+- BypassQueueCL (spike): 200 trials × 24 cycles.
+- CcFifoCL batch: 100 × 32 = 3,200 cycles agree (peek, deq
+  return, count/head/tail, batch occupancy).
+- DelayPipeDeqCL slot family: 3,200 cycles agree.
+- CounterCL Bits/struct/helper: 3,200 cycles agree
+  (q/ext/sticky, step/q returns).
+- IncrStage caller-environment: 3,200 cycles agree, with the
+  caller `_ok` input observed from the wired sink.
+- Generic legal-input stepping over all 50 encoded
+  components: 200 cycles each, legality holds with external
+  calls zeroed; obligation violations only where named
+  (log-array sinks `oob`; ExecuteCL caller-environment
+  `assert`/`div-zero`/`oob`).
+
+## Solver discipline
+
+Two-solver agreement (z3 + cvc5) on every final verdict;
+definite disagreement is a hard panic naming both verdicts.
+Solver-absent behavior is explicit skip-with-lines
+(`SKIP: z3 not found (set RATCHET_FORMAL_Z3 or PATH); formal
+discharge not run`), never silent green, never panic-on-spawn;
+`RATCHET_FORMAL_REQUIRE_SOLVERS=1` makes absence a failure.
+Per-query timeout via `RATCHET_FORMAL_SOLVER_TIMEOUT_SECS`
+(default 120 s); a timeout is `Unknown`, tabled as such.
