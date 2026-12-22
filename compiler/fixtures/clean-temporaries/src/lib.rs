@@ -8,6 +8,16 @@ pub mod pure {
 }
 #[derive(Clone, Copy)]
 pub struct Pkt { pub x: i64, pub tag: u8 }
+// Local trait impl (macro-unchecked, driver-recursed): float abs is
+// IEEE-defined and unsigned_abs is overflow-free; both must pass.
+impl std::ops::Add for Pkt {
+    type Output = Pkt;
+    fn add(self, rhs: Pkt) -> Pkt {
+        let f = (self.x as f64).abs() as i64;
+        let u = self.x.unsigned_abs() as i64;
+        Pkt { x: f.wrapping_add(u).wrapping_add(rhs.x), tag: self.tag }
+    }
+}
 #[cl_component]
 pub struct Comp {
     #[state(default = 0)]
@@ -34,8 +44,9 @@ impl Comp {
             for i in 0..4 {
                 acc = acc.wrapping_add(r[i]);
             }
-            let chained: i64 = table.iter().map(|v| v.wrapping_mul(2)).sum();
+            let chained: i64 = table.iter().map(|v| v.wrapping_mul(2)).fold(0i64, |acc, v| acc.wrapping_add(v));
             let tmp = Pkt { x: pure::inc2(acc + chained), tag: p.tag };
+            let tmp = tmp + tmp;
             let opt = Some(tmp);
             let out = opt.unwrap_or(Pkt { x: 0, tag: 0 });
             self.val_next.set(out.x);

@@ -229,7 +229,9 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   methods, and `#[cl_pure]` code alike: plain-value method calls are
   restricted to a whitelist of known-pure operations (arithmetic
   `wrapping_*`/`saturating_*`/`checked_*`/`overflowing_*`,
-  `min`/`max`/`clamp`/`abs`/`signum`, bit queries, `len`/`is_empty`/
+  `min`/`max`/`clamp`/`unsigned_abs`/`abs_diff`/`signum` (not
+  `abs`/`pow`/`sum`/`product` — overflow semantics flip with build
+  profile, spec §1), bit queries, `len`/`is_empty`/
   `contains`/`first`/`last`/`get`/`iter`, `Option`/`Result` queries and
   `unwrap*`, `clone`/`copied`/`cloned`, iterator
   adapters with inline closures checked by the same rules, and
@@ -277,7 +279,9 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   impure Add/Drop/Clone/Index, whitelisted-name method,
   forged-descriptor pure bypass, local struct containing `Vec`,
   `Vec` temporary, unchecked plain-integer arithmetic without the
-  overflow pin, embedded component nested in a plain struct) plus
+  overflow pin, overflow-flipping `abs`/`pow`/`sum`/`product` calls
+  in a local trait impl, embedded component nested in a plain
+  struct) plus
   clean models. The check runs the release profile so a missing
   `overflow-checks` pin is visible as unchecked MIR arithmetic.
   Model crates: see "Using Ratchet from a model crate" above and

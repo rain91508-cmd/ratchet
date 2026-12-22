@@ -352,14 +352,29 @@ overflow **fault** (panic) in every build profile. A model must
 not change meaning between debug and release builds. Wrapping
 arithmetic is spelled explicitly — `wrapping_*`, `saturating_*`,
 `checked_*`, `overflowing_*`, or `Bits<N>` arithmetic (wrapping by
-definition, above). Enforcement: the workspace manifest pins
-`overflow-checks = true` for both profiles, model crates carry the
-same pin in their workspace root manifest, and the rustc driver
-check runs the release profile and rejects unchecked
-plain-integer MIR arithmetic, so a missing pin is caught
-mechanically rather than by convention. Division/remainder by
-zero and `MIN / -1` fault in every profile already; float
-arithmetic is IEEE-defined in every profile.
+definition, above). The same rule covers the overflow-bearing
+operations that reach MIR as calls rather than arithmetic ops:
+signed-integer `abs` (faults at `MIN` with checks on, returns
+`MIN` with them off) and integer `pow`, iterator `sum`/`product`
+(plain-integer folds inheriting the caller's overflow-checks
+setting), and primitive-integer `Add`/`Sub`/`Mul`/`Shl`/`Shr`/`Neg`
+called through the trait are **not whitelisted spellings** in
+checked bodies (§2) — spell `checked_abs`/`saturating_abs`/
+`wrapping_abs`/`unsigned_abs`, `checked_pow` etc., and `fold` with
+a checked closure. `debug_assert!` is likewise not whitelisted:
+compiled out in release, it would flip the model's meaning with
+build profile; spell `assert!`. Enforcement: the workspace
+manifest pins `overflow-checks = true` for both profiles, model
+crates carry the same pin in their workspace root manifest, and
+the rustc driver check runs the release profile and rejects both
+unchecked plain-integer MIR arithmetic and the call forms above
+(including in macro-unchecked local trait/`Drop`/`Clone` impls it
+recurses into), so a missing pin is caught mechanically rather
+than by convention. Division/remainder by zero and `MIN / -1`
+fault in every profile already; float arithmetic is IEEE-defined
+in every profile (float `abs` included — it is unavailable in
+checked bodies only because the method whitelist is name-based;
+spell `if x < 0.0 { -x } else { x }`).
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
@@ -459,7 +474,9 @@ bodies, guards, component pure methods, and `#[cl_pure]` code:
 method calls on plain values are restricted to a documented
 whitelist of known-pure operations (arithmetic
 `wrapping_*`/`saturating_*`/`checked_*`/`overflowing_*`,
-`min`/`max`/`clamp`/`abs`, `len`/`is_empty`, `Option`/`Result`
+`min`/`max`/`clamp`/`unsigned_abs`/`abs_diff` — not `abs`/`pow`/
+`sum`/`product`, whose overflow semantics flip with build profile
+(§1) — `len`/`is_empty`, `Option`/`Result`
 queries, iterator adapters whose inline closures are checked by
 the same rules; mutating container methods only on plain locals,
 never on fields) — a payload-type method is an unchecked body

@@ -339,7 +339,7 @@ impl WhitelistStage {
         if self.req.valid() {
             let v = self.req.consume();
             let a = v.wrapping_add(1).min(100).max(0);
-            let b: u64 = (0..3).map(|i| i + a).sum();
+            let b: u64 = (0..3).map(|i| i + a).fold(0u64, |acc, v| acc + v);
             let c = Some(b).unwrap_or(0);
             let mut local = [a, b, c, a];
             local.reverse();

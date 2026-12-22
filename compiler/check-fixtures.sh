@@ -49,6 +49,7 @@ run_fixture local-struct-vec  reject "temporary of type"
 run_fixture vec-local         reject "temporary of type"
 run_fixture clean-temporaries accept ""
 run_fixture unchecked-arithmetic reject "unchecked plain-integer arithmetic"
+run_fixture overflow-calls    reject "unchecked plain-integer arithmetic"
 run_fixture embedded-component reject "embedded component"
 
 if [ $fail -ne 0 ]; then

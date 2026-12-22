@@ -35,11 +35,15 @@
 //!    the direct/container forms; this walk catches nesting.
 //! 4. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
 //!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
-//!    `*WithOverflow` checked forms) in checked code rejects.
+//!    `*WithOverflow` checked forms) in checked code rejects, as do
+//!    the overflow-flipping core calls that reach MIR as calls
+//!    rather than ops: signed-integer `abs`/`pow`, iterator
+//!    `sum`/`product`, and primitive-integer `Add`/`Sub`/`Mul`/
+//!    `Shl`/`Shr`/`Neg` (and assign forms) called through the trait.
 //!    `compiler/check.sh` runs the release profile, where a missing
 //!    `overflow-checks = true` pin (spec §1) shows up as unchecked
 //!    ops; wrapping arithmetic spelled `wrapping_*`/`Bits` is a
-//!    call and passes.
+//!    call and passes, as does float `abs` (IEEE-defined).
 //! 5. **Temporaries**: every MIR local declaration type in those same
 //!    bodies (compiler-generated temporaries included) is walked with
 //!    the storage rules, so temporaries are fixed-size plain data
@@ -964,6 +968,34 @@ impl<'tcx> Checker<'tcx> {
                 "intrinsics::atomic",
                 "UnsafeCell",
             ];
+            // Overflow-flipping core calls (spec §1): these reach
+            // MIR as calls, not unchecked ops, so the rvalue check
+            // cannot see them, and their meaning flips with the
+            // caller's overflow-checks setting. The macro whitelist
+            // already rejects the spellings in checked bodies; this
+            // catches macro-unchecked local code (trait/Drop/Clone
+            // impls) the behavior walk recurses into. Float `abs`
+            // (`core::f64::<impl f64>::abs`) is IEEE-defined and
+            // passes; only the signed-integer form rejects.
+            let overflow_call = (def_path.starts_with("core::num::<impl ")
+                && (def_path.ends_with(">::abs") || def_path.ends_with(">::pow")))
+                || def_path.ends_with("::Iterator::sum")
+                || def_path.ends_with("::Iterator::product")
+                || is_primitive_int_ops_call(&def_path);
+            if overflow_call {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: call to `{}` in checked code; \
+                         unchecked plain-integer arithmetic whose overflow \
+                         semantics flip with build profile (spec §1) — spell \
+                         wrapping_*/saturating_*/checked_*/unsigned_abs or \
+                         Bits<N>, and fold with a checked closure instead of \
+                         sum/product",
+                        self.root, def_path
+                    ),
+                );
+            }
             if BANNED.iter().any(|b| def_path.contains(b)) {
                 self.err(
                     span,
@@ -987,6 +1019,31 @@ impl<'tcx> Checker<'tcx> {
             ),
         );
     }
+}
+
+/// Primitive-integer arithmetic called through the trait, e.g.
+/// `<i64 as std::ops::Add>::add`: same overflow-flip as the MIR op
+/// form (spec §1). Float trait arithmetic is IEEE-defined and
+/// passes; ADT impls are local (recursed) or foreign (rejected).
+fn is_primitive_int_ops_call(def_path: &str) -> bool {
+    const INTS: &[&str] = &[
+        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32",
+        "u64", "u128", "usize",
+    ];
+    const OPS: &[&str] = &[
+        ">::add", ">::sub", ">::mul", ">::shl", ">::shr", ">::neg",
+        ">::add_assign", ">::sub_assign", ">::mul_assign",
+        ">::shl_assign", ">::shr_assign",
+    ];
+    let Some(rest) = def_path.strip_prefix('<') else {
+        return false;
+    };
+    let Some((self_ty, _)) = rest.split_once(" as ") else {
+        return false;
+    };
+    INTS.contains(&self_ty)
+        && def_path.contains("::ops::")
+        && OPS.iter().any(|op| def_path.ends_with(op))
 }
 
 fn collect_code_defs(ty: Ty<'_>, out: &mut Vec<DefId>) {

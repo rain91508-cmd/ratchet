@@ -373,9 +373,16 @@ fn check_call_target(func: &Expr) -> Option<Error> {
 /// tracked `&mut` parameter are handled separately; anything else
 /// must be a `pure::` free function or a component pure method.
 const READ_METHODS: &[&str] = &[
-    // arithmetic / numeric queries
-    "min", "max", "clamp", "abs", "signum", "is_positive", "is_negative",
-    "pow", "ilog2", "count_ones", "count_zeros", "leading_zeros",
+    // arithmetic / numeric queries. No `abs`/`pow`: signed `abs`
+    // (MIN) and integer `pow` overflow-flip with the overflow-checks
+    // profile and reach MIR as calls, so the driver's unchecked-op
+    // rejection cannot see them (spec §1); spell `checked_abs` /
+    // `saturating_abs` / `wrapping_abs` / `unsigned_abs` and
+    // `checked_pow` etc. Float `abs` is lost with the name (the
+    // whitelist is name-based): spell `if x < 0.0 { -x } else { x }`.
+    "min", "max", "clamp", "signum", "is_positive", "is_negative",
+    "unsigned_abs", "abs_diff",
+    "ilog2", "count_ones", "count_zeros", "leading_zeros",
     "trailing_zeros", "rotate_left", "rotate_right", "swap_bytes",
     "to_be", "to_le", "from_be", "from_le",
     // container / slice queries
@@ -390,8 +397,11 @@ const READ_METHODS: &[&str] = &[
     "to_u64", "to_u128", "to_i128", "to_bool", "is_zero", "width",
     "slice", "concat", "zext", "sext", "sign_extend",
     // iterator adapters (inline closures are walked by the same rules)
+    // No `sum`/`product`: plain-integer folds whose overflow
+    // inherits the caller's overflow-checks setting and reaches MIR
+    // as a call (spec §1); spell `fold` with a checked closure.
     "map", "filter", "filter_map", "fold", "scan", "for_each", "count",
-    "sum", "product", "collect", "enumerate", "zip", "chain", "rev",
+    "collect", "enumerate", "zip", "chain", "rev",
     "take", "skip", "take_while", "skip_while", "any", "all", "find",
     "position",
 ];
@@ -422,8 +432,11 @@ fn is_local_mut_method(name: &str) -> bool {
 /// expressions by the same rules. Any other macro invocation can
 /// expand to arbitrary unchecked code and is rejected.
 const MACRO_WHITELIST: &[&str] = &[
-    "assert", "debug_assert", "assert_eq", "debug_assert_eq", "assert_ne",
-    "debug_assert_ne", "panic", "unreachable", "todo", "unimplemented",
+    // No `debug_assert` family: compiled out in release, so the
+    // model's meaning would flip with build profile (spec §1);
+    // spell `assert!`.
+    "assert", "assert_eq", "assert_ne",
+    "panic", "unreachable", "todo", "unimplemented",
     // No `format!` / `vec!`: both materialize a heap temporary
     // (String / Vec), and temporaries are fixed-size plain data
     // (§2) — the driver rejects the local type; this is the
@@ -3787,7 +3800,7 @@ mod tests {
                 #[once]
                 pub fn up(&mut self) {
                     let a = self.x.wrapping_add(1).min(10).max(0);
-                    let b: u64 = (0..3).map(|i| i + a).sum();
+                    let b: u64 = (0..3).map(|i| i + a).fold(0u64, |acc, v| acc + v);
                     let c = Some(b).unwrap_or(0);
                     let mut v = [a, b, c];
                     v.reverse();
@@ -3807,12 +3820,56 @@ mod tests {
                 pub fn up(&mut self) {
                     let d: u64 = (0..3)
                         .map(|_| COUNTER.fetch_add(1, Ordering::SeqCst))
-                        .sum();
+                        .fold(0u64, |acc, v| acc + v);
                     self.x_next.set(d);
                 }
             }
         ));
         assert!(msg.contains("static/global"), "{msg}");
+    }
+
+    #[test]
+    fn overflow_flipping_methods_rejected() {
+        // abs/pow/sum/product flip meaning with the overflow-checks
+        // profile and reach MIR as calls (spec §1); debug_assert is
+        // compiled out in release. All rejected at the macro layer.
+        for body in [
+            "self.x_next.set(self.x.abs() as u64);",
+            "self.x_next.set(self.x.pow(2));",
+            "self.x_next.set([1u64, 2].iter().sum());",
+            "self.x_next.set([1u64, 2].iter().product());",
+        ] {
+            let src = format!(
+                "impl C {{ #[once] pub fn up(&mut self) {{ {body} }} }}"
+            );
+            let item: ItemImpl = syn::parse_str(&src).expect("parse");
+            let msg = expand_impl(&item).expect_err("must reject").to_string();
+            assert!(msg.contains("not a slot/interface"), "{body}: {msg}");
+        }
+        let msg = impl_err(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    debug_assert!(self.x > 0);
+                }
+            }
+        });
+        assert!(msg.contains("whitelist"), "{msg}");
+        // Overflow-free spellings stay usable.
+        let item: ItemImpl = syn::parse2(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let a = (-5i64).unsigned_abs();
+                    let b = 3u64.abs_diff(9);
+                    let c = (-5i64).checked_abs().unwrap_or(0) as u64;
+                    let d = 2u64.checked_pow(3).unwrap_or(0);
+                    self.x_next.set(a + b + c + d);
+                }
+            }
+        })
+        .expect("parse");
+        expand_impl(&item).expect("overflow-free spellings ok");
     }
 
     #[test]

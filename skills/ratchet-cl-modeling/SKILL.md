@@ -384,13 +384,16 @@ descriptor, so an unannotated `mod pure` fails to compile in every form.
 - Temporaries are free-form locals (accumulators, temporary structs, iterator chains over fixed
 arrays) but fixed-size plain data — the driver checks every temporary's type. No `Vec`/`String`
 locals; `vec!`/`format!` are rejected in bodies.
-- Method calls on plain values are whitelist-only: wrapping/ saturating/checked arithmetic,
-`min`/`max`/`clamp`/`abs`, bit queries, `len`/`is_empty`/`contains`/`get`/`iter`, `Option`/
-`Result` queries and `unwrap*`, `clone`/`copied`, iterator adapters with inline closures
+- Method calls on plain values are whitelist-only: wrapping/saturating/checked arithmetic,
+`min`/`max`/`clamp`/`unsigned_abs`/`abs_diff`, bit queries, `len`/`is_empty`/`contains`/`get`/`iter`,
+`Option`/`Result` queries and `unwrap*`, `clone`/`copied`, iterator adapters with inline closures
 (checked by the same rules), `Bits` operations. Mutating container methods only on plain locals,
-never on fields. Unknown method on a field is an error.
-- Macro invocations in bodies are whitelist-only: `assert!` family, `panic!` family. Arguments
-are checked as expressions.
+never on fields. Unknown method on a field is an error. Not whitelisted, because their overflow
+semantics flip with build profile: `abs` (spell `checked_abs`/`saturating_abs`/`wrapping_abs`/
+`unsigned_abs`; float `abs` too — spell `if x < 0.0 { -x } else { x }`), integer `pow`
+(`checked_pow` etc.), iterator `sum`/`product` (spell `fold` with a checked closure).
+- Macro invocations in bodies are whitelist-only: `assert!` family (not `debug_assert!` —
+compiled out in release), `panic!` family. Arguments are checked as expressions.
 - No static/global access, no item declarations inside bodies, no closures that capture fields
 mutably, no function-value calls. Inline closures are checked by the same rules as bodies.
 
@@ -622,8 +625,9 @@ Run both; passing `cargo test` but failing the driver is not done.
 - Model crates outside the workspace need, in their workspace root `Cargo.toml`, the check-cfg
 lines (stable builds warning-free) and the overflow pin. Plain-integer overflow and
 shift-overflow fault in every build profile; wrapping arithmetic is spelled `wrapping_*` /
-`saturating_*` / `checked_*` or `Bits<N>`. The driver check runs the release profile and
-rejects unchecked plain-integer arithmetic, so a missing pin fails mechanically:
+`saturating_*` / `checked_*` or `Bits<N>`, and `abs`/`pow`/`sum`/`product` are not whitelisted
+spellings at all. The driver check runs the release profile and rejects unchecked
+plain-integer arithmetic in both op and call form, so a missing pin fails mechanically:
 
 ```toml
 [lints.rust]
@@ -653,7 +657,7 @@ Common errors — cause and fix:
 | bind check failed | declared summary ⊉ derived | fix the declaration or the body; scheduling uses derived |
 | caller field unbound at elaborate | missing `bind` | bind every `#[caller]` field before `elaborate()` |
 | bound to a component registered in a different Sim / embeds component / never added | target or owner not registered in this `Sim` | `sim.add` every component in the same `Sim`; store handles, never embed by value (§8) |
-| unchecked plain-integer arithmetic (driver) | missing overflow pin in workspace root manifest | add the profile pin above, or spell `wrapping_*` / `Bits<N>` |
+| unchecked plain-integer arithmetic (driver) | missing overflow pin, or `abs`/`pow`/`sum`/`product`/trait-call arithmetic | add the profile pin above; spell `checked_*`/`unsigned_abs`/`fold`/`Bits<N>` |
 | set() on valid unconsumed slot | producer overwrote a waiting request | gate on `!valid()`, hold in a slot, or consume-before-set replace |
 | peek/consume on invalid slot | missing `valid()` guard | guard, or use `try_consume()` |
 | second consume of one lifecycle | two consumes, or consume after consume | unique consumer; peek for additional readers |

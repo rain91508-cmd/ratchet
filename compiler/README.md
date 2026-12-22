@@ -78,10 +78,17 @@ containing markers are checked; other crates pass through.
    `CompHandle<T>`'s argument is exempt (the hierarchy link).
 4. **Overflow.** Unchecked plain-integer MIR arithmetic
    (`Add`/`Sub`/`Mul`/`Shl`/`Shr`/`Neg` as opposed to the
-   `*WithOverflow` checked forms) in checked code rejects.
+   `*WithOverflow` checked forms) in checked code rejects, as do
+   the overflow-flipping core calls that reach MIR as calls:
+   signed-integer `abs`/`pow`, iterator `sum`/`product`, and
+   primitive-integer arithmetic called through the trait
+   (`<i64 as Add>::add` etc., assign forms included) — the macro
+   whitelist rejects those spellings in checked bodies, this
+   catches macro-unchecked local trait/`Drop`/`Clone` impls.
    `check.sh` runs the release profile, where a missing
    `overflow-checks = true` pin (spec §1) shows up as unchecked
-   ops; `wrapping_*`/`Bits` arithmetic is a call and passes.
+   ops; `wrapping_*`/`Bits` arithmetic is a call and passes, as
+   does float `abs` (IEEE-defined).
 5. **Temporaries, fixed-size.** Every MIR local declaration type in
    the same bodies (marked actions/helpers, recursed local callees,
    closure bodies; compiler-generated temporaries included) is
@@ -155,6 +162,8 @@ driver must reject the impure ones and accept the clean ones:
 descriptor), `alias-refcell-local`, `local-struct-vec`,
 `vec-local` (heap/interior-mutability temporaries),
 `unchecked-arithmetic` (plain `+` with no overflow pin),
+`overflow-calls` (`abs`/`pow`/`sum`/`product`/trait-call
+arithmetic in a local `Add` impl),
 `embedded-component` (component nested in a plain struct field),
 `clean-model`, `clean-temporaries` (accumulators, temporary
 structs, iterator chain over a fixed array, reference
