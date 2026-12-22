@@ -109,8 +109,16 @@ Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsq
 | FIR filter | `fir::pure::{fir_dot,fir_round_sat}` or `fir::{FirSeqCL,FirParallelCL}` | exact i64 acc (bound asserted), round-half-away+saturate; seq latency/II K, parallel latency 1 throughput 1 |
 | Keccak / SHA3 / SHAKE | `keccak::pure::{keccak_round,keccak_f1600}`, `keccak::{sha3_256,shake128,KeccakF1600CL}` | [u64;25] lanes; component latency 24, throughput 1/24 |
 | Multiply/divide by constant | `const_arith::pure::{const_mul_csd,div_const_u32,div_const_u64,div_const_s32,div_const_s64}` | CSD shift-add network; magic-number division, params exposed, D=0 asserts |
+| Low-precision FP16/BF16/E5M2/E4M3 | `lowprec_fp::pure::*` | explicit OCP/FNUZ naming, OVF/SAT converts, widening FMA, stochastic rounding rbits caller-supplied |
+| Int/FP dot product | `dotprod::pure::{dot4_*,dot2_*,e4m3_dot*}` | acc wrap default, sat explicit; FP dot fused single rounding |
+| Systolic matmul tile | `systolic::SystolicWsCL` | WS int8, valid-only lock-step, no backpressure |
+| GF / AES S-box / GHASH | `gf::pure::*` | poly explicit, GHASH reflected convention |
+| NTT (Kyber/Dilithium) | `ntt::pure::*` | moduli not interchangeable, Montgomery forms pinned |
+| Reed-Solomon | `rs::pure::*` | erasure != error, two parity constructions |
+| BCD / complex Q | `bcd_complex::pure::*` | validity flags; complex single RNE + saturate |
+| Posit / quire | `posit::pure::*`, `posit::QuireAccCL` | pattern RNE, NaR only special, quire exact |
 
-Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`, `cordic.md`, `fir.md`, `keccak.md`, `const_arith.md`.
+Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`, `cordic.md`, `fir.md`, `keccak.md`, `const_arith.md`, `lowprec_fp.md`, `dotprod.md`, `systolic.md`, `gf.md`, `ntt.md`, `rs.md`, `bcd_complex.md`, `posit.md`.
 Reference model: `docs/library/pipeline.md`.
 
 ## RAM, ROM, ECC, banked memory
@@ -154,8 +162,8 @@ overclaim them. Copying a file copies its header obligations. Full table:
 
 | Family | SPDX | Obligation |
 |---|---|---|
-| core, pipeline, fp_divsqrt, booth, chunked_mul, cordic, fir, keccak, const_arith | MIT OR Apache-2.0 | authored; either license |
-| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there), csa_prefix, rocket_alu | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
+| core, pipeline, fp_divsqrt, booth, chunked_mul, cordic, fir, keccak, const_arith, gf, rs | MIT OR Apache-2.0 | authored; either license |
+| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there), csa_prefix, rocket_alu, lowprec_fp, dotprod, ntt, bcd_complex | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
 | elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), ram (Amaranth transparency notice), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
 
 Mixed files split per component in their family doc. When in doubt, the file header wins.
