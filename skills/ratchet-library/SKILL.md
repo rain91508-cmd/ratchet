@@ -1,0 +1,122 @@
+---
+name: ratchet-library
+description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
+---
+
+# Ratchet Library Selection
+
+`ratchet_stdlib` blocks are synth-marked (except test helpers) and judged against their
+originals by formal equivalence, stimulus replay, golden models, or KATs — the judge and
+result are recorded per family in `docs/library/<family>.md`. Read the family doc before
+instantiating: contracts differ in latency, ready waveform, and quirks that the type
+signature does not show. Language rules live in the `ratchet-cl-modeling` skill; this
+skill only chooses blocks.
+
+## Ready class E vs P — check before composing
+
+- **E-class**: ready derives from registered state. Cycle-exact against the original,
+  ready included. Compose freely; backpressure timing matches the source design.
+- **P-class**: original ready is combinational through the block. Ratchet captures the
+  beat in a pending/skid slot, so slot acceptance can be a cycle earlier than the
+  original ready waveform; grant/data/valid remain cycle-exact, ready is masked in
+  equivalence. Selection consequence: if a producer depends on ready deasserting in
+  the transfer cycle, or on ready propagating combinationally through several stages
+  in one cycle, a P-class block changes that timing — add a skid/elastic stage or
+  pick the E-class alternative. Never claim cycle-exact ready for a P-class block.
+
+## Queues, FIFOs, elastic stages
+
+| Need | Choose | Contract |
+|---|---|---|
+| 0-cycle empty hand-off | `BypassQueueCL<T,N>` | enq→deq same cycle when empty; refill bubble after bypass deq |
+| Registered boundary | `PipeQueueCL<T,N>` | enq→deq 1 cycle |
+| Max throughput small depth | `NormalQueueCL<T,N>` | full queue accepts when pop pending same cycle |
+| Fixed latency D, pull | `DelayPipeDeqCL<T,D>` / `DelayPipeDeq0CL` | exactly D / 0 cycles |
+| Fixed latency D, push | `DelayPipeSendCL<T,D>` / `DelayPipeSend0CL` | forwards via `send` caller |
+| Skid, registered ready, cap 2 | `elastic::SpillRegisterCL` | latency 1, no refill on drain (E) |
+| Skid, refill ready, cap 1 | `elastic::StreamRegisterCL` / `PipeValidCL` | latency 1, combinational refill |
+| 0-cycle empty skid | `elastic::FallThroughRegisterCL` / `PipeReadyCL` | bypass when empty (E) |
+| Both valid+ready pipelined | `elastic::BufferValidReadyCL` | cap 2 composition |
+| Exact FIFO ready semantics, level queries | `sync_fifo::SyncFifoCL` (FWFT) / `SyncFifoBufferedCL` | no same-cycle refill; `level/writable/readable` |
+| Flagship FIFO, flush/usage | `fifo_flagship::CcFifoCL` / `CcFifoFallThroughCL` (+ stream forms) | no push-when-full even with pop (E) |
+| Byte-enable/secure FIFO | `fifo_flagship::PrimFifoSyncCL` | PASS/OUTPUT_ZERO/SECURE params; Depth0 wire is P-class passthrough |
+
+Queues have no flush — tag and drop at consumer. Capacity counts stored entries; the
+push slot is extra buffering. Details: `docs/library/core.md`, `elastic.md`,
+`sync_fifo.md`, `fifo_flagship.md`.
+
+## Arbitration, packet, width conversion
+
+| Need | Choose | Contract |
+|---|---|---|
+| Simple fixed/RR, same-cycle forward | `ArbiterCL<T,N>` + `ArbPolicy` | authored; selected requester holds until downstream accepts |
+| Translated fixed/RR grant semantics | `arbiters::{ChiselArbiter,ChiselRrArbiter,PrimArbiterFixed,CcStreamArbiter}CL` | P-class masked ready |
+| Locked bursts | `arbiters::ChiselLocking{,Rr}ArbiterCL`, `ChiselLockUntilReleaseRrArbiterCL` | `LockBeat`/`ReleaseBeat` per-beat attributes |
+| Packet mux/demux | `packet::{PacketArbiter,PacketDispatcher}CL` | packet-locked, P-class; invalid sel sinks |
+| Packet FIFO | `packet::PacketFifoCL` | E-class; readable after last beat |
+| Arbitrary-ratio gearbox | `gearbox::GearboxCL<I,O,LCM,MSB>` | E-class, `level()` query |
+| Pack / up-convert | `gearbox::{Pack,UpConverter}CL` | token count, early-last |
+
+Details: `docs/library/arbiters.md`, `packet.md`, `gearbox.md`.
+
+## State helpers: counters, LFSR, replacement, CRC/ECC
+
+| Need | Choose |
+|---|---|
+| clr/load/en counter, overflow flag | `counters::{Counter,DeltaCounter}CL<W,STICKY>` |
+| Wrap-at-N counter | `counters::WrapCounterCL<N>` |
+| LFSR widths 3..=168 | `lfsr::PrimLfsrCL` Galois/Fibonacci, seed/entropy/reseed |
+| Cache replacement per set | `replacement::pure::{plru,lru}_{way,next}` embed; `PseudoLruCL`/`TrueLruCL` component form |
+| Tag-matched reorder storage | `replacement::ReorderQueueCamCL` (no-match deq frees slot 0 — upstream quirk) |
+| CRC processor | `crc_ecc::CrcProcessorCL` + catalog aliases, 1 word/cycle |
+| SECDED | `crc_ecc::pure::{ecc_encode,ecc_decode}` combinational |
+
+Details: `docs/library/counters.md`, `lfsr.md`, `replacement.md`, `crc_ecc.md`.
+
+## Combinational helpers (pure, call via `pure::` in checked bodies)
+
+| Need | Choose |
+|---|---|
+| popcount, priority encode, one-hot mux | `helpers::pure::{pop_count,priority_encoder,mux1h,oh_to_uint,uint_to_oh,...}` — zero-hot encoder returns N-1, use safe variant |
+| Zbb/Zbkb/Zbc/Zbs | `bitmanip::pure::{clz,ctz,cpop,rol,ror,orc_b,rev8,clmul*,bclr/bext/binv/bset(+i),...}` shift/index modulo N |
+| Saturating / rounding / Q-format | `saturating::pure::{sat_add_*,clamp_*,round_shift_rne_*,q_resize_rne_*}` |
+| AES / SHA-2 rounds | `crypto_rounds::pure::{aes64*,sha256_*,sha512_*}` no round-key XOR in aes64 forms |
+
+Details: `docs/library/helpers.md`, `bitmanip.md`, `saturating.md`, `crypto_rounds.md`.
+
+## RISC-V arithmetic
+
+| Need | Choose | Contract |
+|---|---|---|
+| MUL/MULH[SU/U]/MULW/CLMUL | `m_unit::MultiplierCL<XLEN,IDW>` | latency 1, throughput 1, E-class |
+| DIV/REM (+W) | `m_unit::SerDivCL<WIDTH,IDW>` | latency 1 early-out else `div_shift+2` (`serdiv_latency` exact), P-class ready, flush/take_result contract |
+| FCLASS/FSGNJ/FMIN/FMAX/FCMP/FMV/FCVT | `fp_foundation::pure::{f16,f32,f64}_*`, `fcvt_*` | combinational, Bits boundary, canonical NaN |
+| FADD/FSUB/FMUL/FMA | `fp_addmul::pure::{f16,f32,f64}_{add,sub,mul,fmadd,...}` | fused single rounding, all rm; stage with pending slots |
+| FDIV/FSQRT | `fp_divsqrt::{FpDivSqrt32CL,FpDivSqrt64CL}` | latency 28/57, specials 2, P-class ready |
+
+Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsqrt.md`.
+Reference model: `docs/library/pipeline.md`.
+
+## Compose vs translate vs author
+
+- Compose library blocks first: hierarchy bind wiring is free, contracts are judged.
+- Translate a new block only when its exact ready/latency contract matters and no
+  composition matches; record judge + ready class in the file header and family doc.
+- Author when semantics are textbook (pure helpers) — mark MIT OR Apache-2.0.
+- Pure helper + pending slot = pipelined unit; do not widen a slot for multi-outstanding,
+  use a queue plus tag.
+
+## Licenses
+
+Crate default is dual MIT OR Apache-2.0, but translated files stay under their original
+license at file level with attribution retained — the blanket crate license does not
+overclaim them. Copying a file copies its header obligations. Full table:
+`docs/library/README.md`. Summary:
+
+| Family | SPDX | Obligation |
+|---|---|---|
+| core, pipeline, fp_divsqrt | MIT OR Apache-2.0 | authored; either license |
+| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
+| elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
+
+Mixed files split per component in their family doc. When in doubt, the file header wins.
