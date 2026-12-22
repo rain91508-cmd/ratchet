@@ -4,7 +4,12 @@
 
 use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, TraceValue};
 
+pub mod counters;
+pub mod crc_ecc;
+pub mod elastic;
+pub mod helpers;
 pub mod pipeline;
+pub mod sync_fifo;
 use ratchet::{cl_component, cl_impl};
 
 // ============================ queues (§7) ============================

@@ -503,6 +503,12 @@ From `ratchet_stdlib`. All queues expose `enq(msg)`, `deq() -> T`, `peek() -> T`
 | `IncrStage` | reference stage shape | copy the shape, not the component |
 | `SinkCL` / `SourceCL` | test helpers | record received values; send a counted sequence |
 | `pipeline::TopPipelineCL` | 3-stage pipeline | end-to-end reference model |
+| `elastic::{Spill,Stream,FallThrough}RegisterCL<T>` | cap 2/1/1, latency 1/1/0-empty | translated PULP register contracts; spill = registered ready, stream = refill, fall-through = bypass |
+| `elastic::{PipeValid,PipeReady,Buffer,BufferValidReady,Delay}CL` | elastic stages, Delay N cycles | translated LiteX stream pipes/skid |
+| `sync_fifo::{SyncFifo,SyncFifoBuffered}CL<T,DEPTH>` | write→readable 1 / 2 cycles, `level/writable/readable` queries | translated Amaranth FIFO exact ready semantics (no same-cycle refill) |
+| `counters::{Counter,DeltaCounter}CL<W,STICKY>`, `WrapCounterCL<N>` | step callee + query | PULP counter priority/overflow; Chisel wrap counter |
+| `crc_ecc::CrcProcessorCL<...>` + catalog aliases; `ecc_encode/decode` | 1 word/cycle; comb | Amaranth CRC; PULP SECDED helpers |
+| `helpers::pure::{pop_count,priority_encoder,mux1h,oh_to_uint,uint_to_oh,...}` | combinational | Chisel util helpers in checked bodies via `pure::` |
 
 Notes: queue capacity `N` counts stored entries (the push slot is additional buffering) — size
 for the burst. Double-deq cannot take a bypassed value twice and `peek` after a bypass `deq`
