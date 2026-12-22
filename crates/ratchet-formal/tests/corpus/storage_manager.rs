@@ -1,3 +1,9 @@
+// CORPUS FIXTURE COPY — StorageManager from the Nova project,
+// copied verbatim for the formal-layer spike (read-only corpus;
+// the original is never modified by this crate). Used as the
+// simulation corpus against which the count projection in
+// ratchet-formal::corpus is differentially gated. Do not edit
+// here; fixes belong upstream in Nova and re-copy.
 //! StorageManager: fixed-depth linked-list storage with per-thread
 //! head/tail pointers, converted from `storage_manager_cl.py`.
 //!

@@ -207,8 +207,8 @@ fn g2_storage_manager_free_count_invariant() {
     assert!(proof.proven(), "SM invariant not proven: {}", proof.summary());
     // BMC sanity at depth 10 for the same bad state.
     let bad = Expr::eq(
-        Expr::add(Expr::bv_var("free", 8), Expr::bv_var("cnt", 8)),
-        Expr::bv(4, 8),
+        Expr::add(Expr::int_var("free"), Expr::int_var("cnt")),
+        Expr::int(4),
     )
     .not();
     let (z, c) = ts.bmc(10, &bad);
@@ -382,10 +382,15 @@ fn g3_p1_p2_smt_discharge_and_planted() {
         // BMC: bad = some attempt fails.
         let mut q = Query::new();
         ts.unroll(&mut q, depth);
+        // Strengthened BMC: proven invariant at every cycle.
+        for t in 0..=depth {
+            q.assert(ts.state_at(&inv, t));
+        }
         let bads: Vec<Expr> = (0..depth - w)
             .map(|t| prop.compile_at(&ts, t, depth).unwrap().not())
             .collect();
         q.assert(Expr::or(bads));
+        eprintln!("G3 {name} BMC query built, solving");
         let (z, c) = ratchet_formal::smt::check_both(&q);
         println!(
             "G3 {name} BMC depth{depth}: z3 unsat={} {:.3}s cvc5 unsat={} {:.3}s",
@@ -496,8 +501,8 @@ fn g3_monitor_evaluator_differential() {
             for (t, inputs) in trace_inputs.iter().enumerate() {
                 for (n, v) in inputs {
                     q.assert(Expr::eq(
-                        Expr::bv_var(format!("{n}@{t}"), 8),
-                        Expr::bv(*v, 8),
+                        Expr::int_var(format!("{n}@{t}")),
+                        Expr::int(*v as i128),
                     ));
                 }
             }
@@ -564,4 +569,32 @@ fn g3_sva_dsl_refusals() {
         assert!(msg.contains(needle), "{src}: error {msg:?} lacks {needle:?}");
         println!("G3 sva! refusal: {msg}");
     }
+}
+
+#[test]
+fn g3_macro_census_fixture() {
+    // Attribute form census-validates at macro time against the
+    // component's fields; unknown leaf is a compile error
+    // (exercised via expand_formal_attr_item directly).
+    let item: proc_macro2::TokenStream = quote::quote! {
+        pub struct Q { pub count: u32 }
+    };
+    let ok = ratchet_derive::expand_formal_attr_item(
+        "assert_prop",
+        "p1, events(pop_accepted), overlap(pop_accepted, count > 0)"
+            .parse::<proc_macro2::TokenStream>()
+            .unwrap(),
+        item.clone(),
+    );
+    assert!(ok.is_ok(), "valid census must expand: {:?}", ok.err());
+    let bad = ratchet_derive::expand_formal_attr_item(
+        "assert_prop",
+        "p1, overlap(nope, count > 0)"
+            .parse::<proc_macro2::TokenStream>()
+            .unwrap(),
+        item,
+    );
+    let msg = bad.expect_err("unknown leaf must error").to_string();
+    assert!(msg.contains("nope"), "error names leaf: {msg}");
+    println!("G3 macro census fixture: {msg}");
 }

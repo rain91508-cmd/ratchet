@@ -311,6 +311,18 @@ impl Prop {
                         _ => panic!("ordering comparison on bool leaf {name}"),
                     }
                 }
+                crate::smt::Sort::Int => {
+                    let c = Expr::int(value);
+                    match op {
+                        "==" => Expr::eq(e, c),
+                        "!=" => Expr::eq(e, c).not(),
+                        "<" => Expr::ult(e, c),
+                        "<=" => Expr::ule(e, c),
+                        ">" => Expr::ugt(e, c),
+                        ">=" => Expr::uge(e, c),
+                        _ => unreachable!(),
+                    }
+                }
                 crate::smt::Sort::Bv(w) => {
                     let c = Expr::bv(value as u128, w);
                     match op {

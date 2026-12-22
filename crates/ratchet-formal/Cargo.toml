@@ -14,6 +14,8 @@ quote = "1"
 ratchet = { path = "../ratchet" }
 ratchet-stdlib = { path = "../ratchet-stdlib" }
 ratchet-derive = { path = "../ratchet-derive" }
+quote = "1"
+proc-macro2 = "1"
 
 [lints]
 workspace = true

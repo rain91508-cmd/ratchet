@@ -18,13 +18,14 @@ use crate::smt::{Expr, Sort};
 use crate::ts::{Env, TransitionSystem, Var};
 
 pub const SM_DEPTH: u128 = 4;
-const W: u32 = 8; // counts fit easily; small width = fast queries
+// Count projection in Int (QF_LIA): BV subtraction chains
+// bit-blast explosively at BMC depth (measured, spike G3).
 
 fn bv(v: u128) -> Expr {
-    Expr::bv(v, W)
+    Expr::int(v as i128)
 }
 fn var(n: &str) -> Expr {
-    Expr::bv_var(n, W)
+    Expr::int_var(n)
 }
 
 /// StorageManager projection: DEPTH=4, 1 thread, FTQ mode,
@@ -42,7 +43,7 @@ pub fn storage_manager_projection() -> TransitionSystem {
     for n in state_names {
         ts.state.push(Var {
             name: n.into(),
-            sort: Sort::Bv(W),
+            sort: Sort::Int,
         });
     }
     ts.init = vec![
@@ -59,7 +60,7 @@ pub fn storage_manager_projection() -> TransitionSystem {
     for n in input_names {
         ts.inputs.push(Var {
             name: n.into(),
-            sort: Sort::Bv(W),
+            sort: Sort::Int,
         });
     }
     let mut env = Env::new();
@@ -102,6 +103,12 @@ pub fn storage_manager_projection() -> TransitionSystem {
     // ONCE legality: caps + alloc/push guard
     // (free_count > reservations at each call => total <= free).
     let mut constraints = vec![
+        Expr::ule(bv(0), var("i_alloc")),
+        Expr::ule(bv(0), var("i_push")),
+        Expr::ule(bv(0), var("i_pop")),
+        Expr::ule(bv(0), var("i_rel")),
+        Expr::ule(bv(0), var("i_clear")),
+        Expr::ule(bv(0), var("i_reset")),
         Expr::ule(var("i_alloc"), bv(2)),
         Expr::ule(var("i_push"), bv(2)),
         Expr::ule(var("i_pop"), bv(1)),
@@ -147,6 +154,7 @@ pub fn sm_invariant() -> Expr {
         Expr::eq(Expr::add(var("free"), var("cnt")), bv(SM_DEPTH)),
         Expr::ule(var("cnt"), bv(SM_DEPTH)),
         Expr::ule(var("free"), bv(SM_DEPTH)),
+        Expr::ule(Expr::add(var("pa"), var("pp")), var("free")),
         Expr::ule(var("pa"), bv(2)),
         Expr::ule(var("pp"), bv(2)),
         Expr::ule(var("ppop"), bv(1)),

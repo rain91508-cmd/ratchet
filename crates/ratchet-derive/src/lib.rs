@@ -7055,14 +7055,14 @@ pub fn expand_formal_attr_item(
         for t in toks {
             match t {
                 proc_macro2::TokenTree::Group(g) => {
-                    out.push(proc_macro2::TokenTree::Punct(proc_macro2::Punct::new(
-                        '(',
-                        proc_macro2::Spacing::Alone,
+                    out.push(proc_macro2::TokenTree::Ident(syn::Ident::new(
+                        "__formal_lparen",
+                        proc_macro2::Span::call_site(),
                     )));
                     flatten(&g.stream().into_iter().collect::<Vec<_>>(), out);
-                    out.push(proc_macro2::TokenTree::Punct(proc_macro2::Punct::new(
-                        ')',
-                        proc_macro2::Spacing::Alone,
+                    out.push(proc_macro2::TokenTree::Ident(syn::Ident::new(
+                        "__formal_rparen",
+                        proc_macro2::Span::call_site(),
                     )));
                 }
                 other => out.push(other.clone()),
@@ -7080,10 +7080,14 @@ pub fn expand_formal_attr_item(
                 let mut j = i + 1;
                 while j < flat.len() {
                     match &flat[j] {
-                        proc_macro2::TokenTree::Punct(p) if p.as_char() == '(' => {
+                        proc_macro2::TokenTree::Ident(p)
+                            if p.to_string() == "__formal_lparen" =>
+                        {
                             depth += 1
                         }
-                        proc_macro2::TokenTree::Punct(p) if p.as_char() == ')' => {
+                        proc_macro2::TokenTree::Ident(p)
+                            if p.to_string() == "__formal_rparen" =>
+                        {
                             depth -= 1;
                             if depth == 0 {
                                 break;
@@ -7115,6 +7119,7 @@ pub fn expand_formal_attr_item(
                 }
                 seen_first_ident = true;
                 if prev_was_dot
+                    || name.starts_with("__formal_")
                     || FORMAL_COMBINATORS.contains(&name.as_str())
                     || name == "self"
                     || name == "true"
@@ -7283,7 +7288,13 @@ impl SvaParser {
 
     // seq := bool (##n bool | ##[m:n] bool)*
     fn seq_expr(&mut self) -> syn::Result<TokenStream2> {
-        let mut cur = self.bool_expr()?;
+        // Leading ## delay (e.g. `a |-> ##[1:3] b`): antecedent
+        // is the attempt cycle itself.
+        let mut cur = if self.peek_punct('#') {
+            quote!(::ratchet_formal::prop::Prop::And(vec![]))
+        } else {
+            self.bool_expr()?
+        };
         loop {
             if self.peek_punct('#') {
                 self.pos += 1;

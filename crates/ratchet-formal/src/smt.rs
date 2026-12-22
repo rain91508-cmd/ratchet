@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 pub enum Sort {
     Bool,
     Bv(u32),
+    /// Mathematical integers (QF_LIA): count projections where
+    /// bit-blasting subtraction chains explodes solver time.
+    Int,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +51,7 @@ impl Expr {
     pub fn sort(&self) -> Sort {
         match self {
             Expr::Bool(_) => Sort::Bool,
+            Expr::Bv(_, 0) => Sort::Int,
             Expr::Bv(_, w) => Sort::Bv(*w),
             Expr::Var(_, s) => *s,
             Expr::Not(_)
@@ -79,6 +83,12 @@ impl Expr {
     }
     pub fn bv(v: u128, w: u32) -> Expr {
         Expr::Bv(v, w)
+    }
+    pub fn int(v: i128) -> Expr {
+        Expr::Bv(v as u128, 0)
+    }
+    pub fn int_var(name: impl Into<String>) -> Expr {
+        Expr::var(name, Sort::Int)
     }
     pub fn not(self) -> Expr {
         assert_eq!(self.sort(), Sort::Bool);
@@ -139,7 +149,17 @@ impl Expr {
     }
     fn bin(op: &'static str, a: Expr, b: Expr) -> Expr {
         assert_eq!(a.sort(), b.sort(), "{op} sort mismatch");
-        assert!(matches!(a.sort(), Sort::Bv(_)));
+        assert!(matches!(a.sort(), Sort::Bv(_) | Sort::Int));
+        let op = if a.sort() == Sort::Int {
+            match op {
+                "bvadd" => "+",
+                "bvsub" => "-",
+                "bvmul" => "*",
+                other => panic!("Int op {other} not in fragment"),
+            }
+        } else {
+            op
+        };
         Expr::BvBin(op, Box::new(a), Box::new(b))
     }
     pub fn add(a: Expr, b: Expr) -> Expr {
@@ -183,6 +203,17 @@ impl Expr {
     }
     fn cmp(op: &'static str, a: Expr, b: Expr) -> Expr {
         assert_eq!(a.sort(), b.sort(), "{op} sort mismatch");
+        let op = if a.sort() == Sort::Int {
+            match op {
+                "bvult" | "bvslt" => "<",
+                "bvule" | "bvsle" => "<=",
+                "bvugt" | "bvsgt" => ">",
+                "bvuge" | "bvsge" => ">=",
+                other => panic!("Int cmp {other}"),
+            }
+        } else {
+            op
+        };
         Expr::BvCmp(op, Box::new(a), Box::new(b))
     }
     pub fn ult(a: Expr, b: Expr) -> Expr {
@@ -314,6 +345,7 @@ impl Expr {
         };
         match self {
             Expr::Bool(b) => *b as u128,
+            Expr::Bv(v, 0) => *v,
             Expr::Bv(v, w) => v & mask(*w),
             Expr::Var(n, _) => *env
                 .get(n)
@@ -331,6 +363,15 @@ impl Expr {
                 }
             }
             Expr::BvBin(op, a, b) => {
+                if a.sort() == Sort::Int {
+                    let (x, y) = (a.eval(env) as i128, b.eval(env) as i128);
+                    return (match *op {
+                        "+" => x + y,
+                        "-" => x - y,
+                        "*" => x * y,
+                        other => panic!("eval Int op {other}"),
+                    }) as u128;
+                }
                 let w = match a.sort() {
                     Sort::Bv(w) => w,
                     _ => unreachable!(),
@@ -415,6 +456,16 @@ impl Expr {
                 r & m
             }
             Expr::BvCmp(op, a, b) => {
+                if a.sort() == Sort::Int {
+                    let (x, y) = (a.eval(env) as i128, b.eval(env) as i128);
+                    return (match *op {
+                        "<" => x < y,
+                        "<=" => x <= y,
+                        ">" => x > y,
+                        ">=" => x >= y,
+                        other => panic!("eval Int cmp {other}"),
+                    }) as u128;
+                }
                 let w = match a.sort() {
                     Sort::Bv(w) => w,
                     _ => unreachable!(),
@@ -468,6 +519,9 @@ impl Expr {
     fn write_smt(&self, out: &mut String) {
         match self {
             Expr::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Expr::Bv(v, 0) => {
+                out.push_str(&format!("{}", *v as i128));
+            }
             Expr::Bv(v, w) => {
                 let masked = if *w >= 128 { *v } else { v & ((1u128 << w) - 1) };
                 out.push_str(&format!("(_ bv{masked} {w})"));
@@ -606,7 +660,16 @@ impl Query {
         for a in &self.asserts {
             a.free_vars(&mut vars);
         }
-        let mut s = String::from("(set-logic QF_BV)\n");
+        let mut vars0 = BTreeMap::new();
+        for a in &self.asserts {
+            a.free_vars(&mut vars0);
+        }
+        let logic = if vars0.values().any(|s| *s == Sort::Int) {
+            "QF_LIA"
+        } else {
+            "QF_BV"
+        };
+        let mut s = format!("(set-logic {logic})\n");
         for (name, sort) in &vars {
             match sort {
                 Sort::Bool => {
@@ -617,6 +680,9 @@ impl Query {
                         "(declare-const {} (_ BitVec {w}))\n",
                         smt_name(name)
                     ))
+                }
+                Sort::Int => {
+                    s.push_str(&format!("(declare-const {} Int)\n", smt_name(name)))
                 }
             }
         }
@@ -695,6 +761,9 @@ impl Solver {
     }
     pub fn check(&self, q: &Query) -> Result<SolverResult, String> {
         let input = q.to_smtlib();
+        if let Ok(path) = std::env::var("RATCHET_FORMAL_DUMP_QUERY") {
+            let _ = std::fs::write(&path, &input);
+        }
         let t0 = Instant::now();
         let mut child = Command::new(&self.program)
             .args(&self.args)
@@ -709,6 +778,34 @@ impl Solver {
             .unwrap()
             .write_all(input.as_bytes())
             .map_err(|e| format!("{}: write stdin: {e}", self.name))?;
+        drop(child.stdin.take()); // EOF: solver processes and exits
+        // Solver timeout (env, default 120s): a query that
+        // explodes is reported Unknown with elapsed time, never
+        // an unbounded hang.
+        let timeout_secs: u64 = std::env::var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() > deadline {
+                        let _ = child.kill();
+                        return Ok(SolverResult {
+                            solver: self.name.clone(),
+                            verdict: Verdict::Unknown(format!(
+                                "timeout after {timeout_secs}s"
+                            )),
+                            elapsed: t0.elapsed(),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(format!("{}: wait: {e}", self.name)),
+            }
+        }
         let out = child
             .wait_with_output()
             .map_err(|e| format!("{}: wait: {e}", self.name))?;
@@ -806,7 +903,9 @@ fn parse_model(s: &str) -> BTreeMap<String, u128> {
                 let parsed = match v.as_str() {
                     "true" => Some(1),
                     "false" => Some(0),
-                    _ => parse_bv_atom(v),
+                    _ => parse_bv_atom(v).or_else(|| {
+                        v.parse::<i128>().ok().map(|n| n as u128)
+                    }),
                 };
                 if let Some(n) = parsed {
                     out.insert(name, n);

@@ -560,6 +560,7 @@ impl<'a> Lower<'a> {
                     syn::UnOp::Not(_) => match v.sort() {
                         Sort::Bool => Ok(v.not()),
                         Sort::Bv(_) => Ok(Expr::BvNot(Box::new(v))),
+                        Sort::Int => err("`!` on integer outside formal subset"),
                     },
                     syn::UnOp::Neg(_) => Ok(Expr::BvNeg(Box::new(v))),
                     _ => err("unary op outside formal subset"),
@@ -876,6 +877,7 @@ impl<'a> Lower<'a> {
                             let zero = match sort {
                                 Sort::Bool => Expr::Bool(false),
                                 Sort::Bv(w) => Expr::bv(0, w),
+        Sort::Int => Expr::int(0),
                             };
                             self.ret_val = Some(Expr::ite(cond.clone(), val, zero));
                         }
@@ -1350,6 +1352,7 @@ fn zero(sort: Sort) -> Expr {
     match sort {
         Sort::Bool => Expr::Bool(false),
         Sort::Bv(w) => Expr::bv(0, w),
+        Sort::Int => Expr::int(0),
     }
 }
 
@@ -1375,5 +1378,28 @@ fn const_expr(e: &syn::Expr, cfg: &EncodeConfig, sort: Sort) -> EncResult<Expr> 
             Ok(Expr::BvNeg(Box::new(v)))
         }
         _ => err("state default form outside formal subset"),
+    }
+}
+
+fn mentions_signed(e: &syn::Expr) -> bool {
+    match e {
+        syn::Expr::Cast(c) => {
+            let ty = &c.ty;
+            let t = quote::quote!(#ty).to_string();
+            ["i8", "i16", "i32", "i64", "i128", "isize"]
+                .iter()
+                .any(|s| t.split_whitespace().any(|w| w == *s))
+                || mentions_signed(&c.expr)
+        }
+        syn::Expr::Lit(l) => {
+            let lit = &l.lit;
+            let t = quote::quote!(#lit).to_string();
+            ["i8", "i16", "i32", "i64", "i128", "isize"]
+                .iter()
+                .any(|s| t.ends_with(s))
+        }
+        syn::Expr::Paren(p) => mentions_signed(&p.expr),
+        syn::Expr::Binary(b) => mentions_signed(&b.left) || mentions_signed(&b.right),
+        _ => false,
     }
 }
