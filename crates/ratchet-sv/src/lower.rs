@@ -3,7 +3,10 @@
 
 use crate::parse::{generic_params, FieldClass, FnDef, MethodDef, MethodKind, StructDef, World};
 use crate::ty::{int_literal, logic_decl, resize, slice_msb, Ty};
-use crate::{err, EmitConfig, EmitError, Emitted, PortGroup, PortKind};
+use crate::{
+    err, EmitConfig, EmitError, Emitted, LeafClass, PhaseSignal, PortGroup, PortKind,
+    VersionSignal,
+};
 use quote::ToTokens;
 use ratchet::sv::{CostReport, DivModOp, DivModSite, SynthClass};
 use ratchet::Vis;
@@ -1864,6 +1867,9 @@ pub struct Emitter<'w> {
     pub indent: usize,
     pub notes: Vec<String>,
     pub inline_stack: Vec<String>,
+    /// Leaf-binding table (C3), built from the model before
+    /// assembly; drives the `obs_*` ports when exposed.
+    pub signals: Vec<VersionSignal>,
 }
 
 pub fn is_simple_expr(e: &str) -> bool {
@@ -12592,7 +12598,20 @@ impl<'w> Emitter<'w> {
         }
         out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
         out.push_str(&format!("module {module_name} (\n"));
-        out.push_str(&port_decls(&self.ports).join(",\n"));
+        let mut decls = port_decls(&self.ports);
+        for sig in &self.signals {
+            for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+                if let Some(ps) = slot {
+                    if let Some(obs) = &ps.obs {
+                        decls.push(format!(
+                            "    output {} {obs}",
+                            logic_decl(ps.width)
+                        ));
+                    }
+                }
+            }
+        }
+        out.push_str(&decls.join(",\n"));
         out.push_str("\n);\n\n");
         for field in &self.model.fields.clone() {
             if let Shape::Plain { ty, .. } = &field.shape {
@@ -12622,6 +12641,28 @@ impl<'w> Emitter<'w> {
             out.push_str("    /*verilator lint_on UNUSEDSIGNAL*/\n");
         }
         out.push('\n');
+        // Formal-observation assigns (C3): each obs port is a
+        // direct alias of its version signal expression.
+        for sig in &self.signals {
+            for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+                if let Some(ps) = slot {
+                    if let Some(obs) = &ps.obs {
+                        out.push_str(&format!(
+                            "    assign {obs} = {}; // leaf {}\n",
+                            ps.expr, sig.leaf
+                        ));
+                    }
+                }
+            }
+        }
+        if self.signals.iter().any(|sig| {
+            [&sig.q, &sig.v, &sig.c, &sig.d]
+                .iter()
+                .any(|slot| slot.as_ref().is_some_and(|ps| ps.obs.is_some()))
+        }) {
+            out.push('\n');
+            self.shape("expose-versions");
+        }
         out.push_str("    always_comb begin : once_phase\n");
         for line in &self.once_defaults {
             out.push_str("        ");
@@ -13128,6 +13169,7 @@ fn emit_component_pass(
         indent: 0,
         notes: Vec::new(),
         inline_stack: Vec::new(),
+        signals: Vec::new(),
     };
     emitter.shape("async-reset");
     emitter.shape("schedule-versioned-signals");
@@ -13252,6 +13294,7 @@ fn emit_component_pass(
     let cost = CostReport {
         sites: emitter.cost.clone(),
     };
+    emitter.signals = version_signals(&emitter.model, cfg.expose_versions);
     let sv = emitter.assemble(
         &module_name,
         &schedule_names,
@@ -13269,6 +13312,7 @@ fn emit_component_pass(
         shapes: emitter.shapes.clone(),
         schedule: schedule_names,
         notes: emitter.notes.clone(),
+        signals: emitter.signals.clone(),
     })
 }
 
@@ -13439,5 +13483,489 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
         notes: vec![
             "blackbox: body is external; stub assigns keep the shell elaborable".to_string(),
         ],
+        signals: Vec::new(),
     })
+}
+
+// ===================== leaf-binding table (C3) =====================
+//
+// Boundary-state leaf -> schedule-versioned signal expressions.
+// Leaf spelling mirrors the formal encoder's census (`count`,
+// `push_req.valid`, `data[0]`, `data.init[0]`, `push_batch.len`,
+// `req[0].payload`, `val_next.value`); packed-layout slicing
+// mirrors the lowering above (struct/tuple/option/enum MSB-first
+// with enum payload right-aligned; array/slot/batch/next
+// elements LSB-first, element 0 at the LSB end).
+
+fn sanitize_leaf(leaf: &str) -> String {
+    leaf.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn slice_expr(signal: &str, hi: u32, lo: u32, total: u32) -> String {
+    if lo == 0 && hi + 1 == total {
+        signal.to_string()
+    } else if hi == lo {
+        format!("{signal}[{hi}]")
+    } else {
+        format!("{signal}[{hi}:{lo}]")
+    }
+}
+
+/// Leaves of a packed value type within `signal[hi:lo]`:
+/// (suffix, expression, width). Zero-width leaves are omitted,
+/// matching the formal census.
+fn ty_leaves(
+    ty: &Ty,
+    signal: &str,
+    hi: u32,
+    lo: u32,
+    total: u32,
+    out: &mut Vec<(String, String, u32)>,
+) {
+    let w = hi + 1 - lo;
+    match ty {
+        Ty::Unit | Ty::Caller(..) => {}
+        Ty::Bool | Ty::Int { .. } | Ty::Bits { .. } | Ty::Usize | Ty::Isize => {
+            if w > 0 {
+                out.push((String::new(), slice_expr(signal, hi, lo, total), w));
+            }
+        }
+        Ty::Struct { fields, .. } => {
+            let mut off = 0u32;
+            for (name, ft) in fields {
+                let fw = ft.width();
+                if fw > 0 {
+                    let mut sub = Vec::new();
+                    ty_leaves(ft, signal, hi - off, hi - off + 1 - fw, total, &mut sub);
+                    for (sfx, e, sw) in sub {
+                        out.push((format!(".{name}{sfx}"), e, sw));
+                    }
+                }
+                off += fw;
+            }
+        }
+        Ty::Tuple(elems) => {
+            let mut off = 0u32;
+            for (i, et) in elems.iter().enumerate() {
+                let ew = et.width();
+                if ew > 0 {
+                    let mut sub = Vec::new();
+                    ty_leaves(et, signal, hi - off, hi - off + 1 - ew, total, &mut sub);
+                    for (sfx, e, sw) in sub {
+                        out.push((format!(".{i}{sfx}"), e, sw));
+                    }
+                }
+                off += ew;
+            }
+        }
+        Ty::Array(elem, n) => {
+            let ew = elem.width();
+            for i in 0..*n {
+                if ew == 0 {
+                    break;
+                }
+                let elo = lo + i as u32 * ew;
+                let mut sub = Vec::new();
+                ty_leaves(elem, signal, elo + ew - 1, elo, total, &mut sub);
+                for (sfx, e, sw) in sub {
+                    out.push((format!("[{i}]{sfx}"), e, sw));
+                }
+            }
+        }
+        Ty::Option(elem) => {
+            out.push((".is_some".into(), slice_expr(signal, hi, hi, total), 1));
+            let ew = elem.width();
+            if ew > 0 {
+                let mut sub = Vec::new();
+                ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
+                for (sfx, e, sw) in sub {
+                    out.push((format!(".value{sfx}"), e, sw));
+                }
+            }
+        }
+        Ty::Enum { variants, .. } => {
+            let (tag_w, payload_w) = ty.enum_parts().unwrap_or((0, 0));
+            if tag_w > 0 {
+                out.push((
+                    ".tag".into(),
+                    slice_expr(signal, hi, hi + 1 - tag_w, total),
+                    tag_w,
+                ));
+            } else {
+                // Single variant: no tag bits in SV; the formal
+                // census still carries an 8-bit tag leaf (0).
+                out.push((".tag".into(), "1'b0".into(), 1));
+            }
+            for (i, (_, payload)) in variants.iter().enumerate() {
+                let used: u32 = payload.iter().map(|t| t.width()).sum();
+                // Payload right-aligned below the tag.
+                let mut off = tag_w + (payload_w - used);
+                for (j, pt) in payload.iter().enumerate() {
+                    let pw = pt.width();
+                    if pw > 0 {
+                        let mut sub = Vec::new();
+                        ty_leaves(pt, signal, hi - off, hi - off + 1 - pw, total, &mut sub);
+                        for (sfx, e, sw) in sub {
+                            out.push((format!(".v{i}.{j}{sfx}"), e, sw));
+                        }
+                    }
+                    off += pw;
+                }
+            }
+        }
+        Ty::Pending(elem) => {
+            out.push((".valid".into(), slice_expr(signal, hi, hi, total), 1));
+            let ew = elem.width();
+            if ew > 0 {
+                let mut sub = Vec::new();
+                ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
+                for (sfx, e, sw) in sub {
+                    out.push((format!(".payload{sfx}"), e, sw));
+                }
+            }
+        }
+        Ty::Next(elem) => {
+            out.push((".valid".into(), slice_expr(signal, hi, hi, total), 1));
+            let ew = elem.width();
+            if ew > 0 {
+                let mut sub = Vec::new();
+                ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
+                for (sfx, e, sw) in sub {
+                    out.push((format!(".value{sfx}"), e, sw));
+                }
+            }
+        }
+        Ty::Poison(elem) => {
+            out.push((".init".into(), slice_expr(signal, hi, hi, total), 1));
+            let ew = elem.width();
+            if ew > 0 {
+                let mut sub = Vec::new();
+                ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
+                for (sfx, e, sw) in sub {
+                    out.push((format!(".value{sfx}"), e, sw));
+                }
+            }
+        }
+        Ty::Batch(elem, cap) | Ty::Drain(elem, cap) | Ty::Slice(elem, cap)
+        | Ty::Iter(elem, cap) => {
+            let cw = Ty::count_width(*cap);
+            out.push((
+                ".len".into(),
+                slice_expr(signal, hi, hi + 1 - cw, total),
+                cw,
+            ));
+            let ew = elem.width();
+            for j in 0..*cap {
+                if ew == 0 {
+                    break;
+                }
+                let elo = lo + j as u32 * ew;
+                let mut sub = Vec::new();
+                ty_leaves(elem, signal, elo + ew - 1, elo, total, &mut sub);
+                for (sfx, e, sw) in sub {
+                    out.push((format!(".entry[{j}]{sfx}"), e, sw));
+                }
+            }
+        }
+    }
+}
+
+fn phase_signal(expr: String, width: u32) -> Option<PhaseSignal> {
+    Some(PhaseSignal {
+        expr,
+        width,
+        obs: None,
+    })
+}
+
+/// Build the leaf-binding table for one component model.
+/// When `expose` is set, each phase also names its observation
+/// output port (`obs_<leaf>_<phase>`, deduplicated).
+pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
+    let mut out: Vec<VersionSignal> = Vec::new();
+    for field in &model.fields {
+        match &field.shape {
+            Shape::State { ty, poison, uninit, .. } => {
+                let payload_ty = state_payload_ty(ty);
+                let w = payload_ty.width();
+                if w > 0 {
+                    // Leaves per phase signal; suffix sets agree.
+                    let mut per_phase: Vec<Vec<(String, String, u32)>> = Vec::new();
+                    for sig in [
+                        format!("{}_q", field.name),
+                        format!("{}_c", field.name),
+                        format!("{}_d", field.name),
+                    ] {
+                        let mut leaves = Vec::new();
+                        ty_leaves(&payload_ty, &sig, w - 1, 0, w, &mut leaves);
+                        per_phase.push(leaves);
+                    }
+                    for (idx, (sfx, qe, qw)) in per_phase[0].iter().enumerate() {
+                        let ce = per_phase[1][idx].1.clone();
+                        let de = per_phase[2][idx].1.clone();
+                        out.push(VersionSignal {
+                            leaf: format!("{}{sfx}", field.name),
+                            class: LeafClass::State,
+                            uninit: *uninit || *poison,
+                            q: phase_signal(qe.clone(), *qw),
+                            // ONCE does not write state: the
+                            // end-of-ONCE version is q itself.
+                            v: phase_signal(qe.clone(), *qw),
+                            c: phase_signal(ce, *qw),
+                            d: phase_signal(de, *qw),
+                        });
+                    }
+                }
+                if *poison {
+                    let iw = poison_init_width(ty);
+                    let array_len = match ty {
+                        Ty::Array(_, n) => Some(*n),
+                        _ => None,
+                    };
+                    match array_len {
+                        Some(n) => {
+                            for i in 0..n {
+                                let mk = |sig: &str| {
+                                    phase_signal(
+                                        slice_expr(sig, i as u32, i as u32, iw),
+                                        1,
+                                    )
+                                };
+                                out.push(VersionSignal {
+                                    leaf: format!("{}.init[{i}]", field.name),
+                                    class: LeafClass::PoisonInit,
+                                    uninit: false,
+                                    q: mk(&format!("{}_init_q", field.name)),
+                                    v: mk(&format!("{}_init_q", field.name)),
+                                    c: mk(&format!("{}_init_c", field.name)),
+                                    d: mk(&format!("{}_init_d", field.name)),
+                                });
+                            }
+                        }
+                        None => {
+                            let mk = |sig: &str| phase_signal(sig.to_string(), 1);
+                            out.push(VersionSignal {
+                                leaf: format!("{}.init", field.name),
+                                class: LeafClass::PoisonInit,
+                                uninit: false,
+                                q: mk(&format!("{}_init_q", field.name)),
+                                v: mk(&format!("{}_init_q", field.name)),
+                                c: mk(&format!("{}_init_c", field.name)),
+                                d: mk(&format!("{}_init_d", field.name)),
+                            });
+                        }
+                    }
+                }
+            }
+            Shape::Pending { elem, len, single } => {
+                let ew = elem.width();
+                for i in 0..*len {
+                    let prefix = if *single {
+                        field.name.clone()
+                    } else {
+                        format!("{}[{i}]", field.name)
+                    };
+                    let bit = |sig: &str| {
+                        phase_signal(
+                            slice_expr(sig, i as u32, i as u32, *len as u32),
+                            1,
+                        )
+                    };
+                    out.push(VersionSignal {
+                        leaf: format!("{prefix}.valid"),
+                        class: LeafClass::SlotValid,
+                        uninit: false,
+                        q: bit(&format!("{}_valid_q", field.name)),
+                        v: bit(&format!("{}_valid_v", field.name)),
+                        c: bit(&format!("{}_valid_c", field.name)),
+                        d: bit(&format!("{}_valid_d", field.name)),
+                    });
+                    out.push(VersionSignal {
+                        leaf: format!("{prefix}.consumed"),
+                        class: LeafClass::SlotConsumed,
+                        uninit: false,
+                        q: None,
+                        v: bit(&format!("{}_consumed_v", field.name)),
+                        c: bit(&format!("{}_consumed_c", field.name)),
+                        d: None,
+                    });
+                    if ew > 0 {
+                        let total = ew * *len as u32;
+                        let elo = i as u32 * ew;
+                        let mut per_phase: Vec<Vec<(String, String, u32)>> = Vec::new();
+                        for sig in [
+                            format!("{}_payload_q", field.name),
+                            format!("{}_payload_v", field.name),
+                            format!("{}_payload_c", field.name),
+                            format!("{}_payload_d", field.name),
+                        ] {
+                            let mut leaves = Vec::new();
+                            ty_leaves(elem, &sig, elo + ew - 1, elo, total, &mut leaves);
+                            per_phase.push(leaves);
+                        }
+                        for (idx, (sfx, qe, qw)) in per_phase[0].iter().enumerate() {
+                            out.push(VersionSignal {
+                                leaf: format!("{prefix}.payload{sfx}"),
+                                class: LeafClass::SlotPayload,
+                                uninit: true,
+                                q: phase_signal(qe.clone(), *qw),
+                                v: phase_signal(per_phase[1][idx].1.clone(), *qw),
+                                c: phase_signal(per_phase[2][idx].1.clone(), *qw),
+                                d: phase_signal(per_phase[3][idx].1.clone(), *qw),
+                            });
+                        }
+                    }
+                }
+            }
+            Shape::Batch { elem, cap, len, single } => {
+                let cw = Ty::count_width(*cap);
+                let ew = elem.width();
+                for i in 0..*len {
+                    let prefix = if *single {
+                        field.name.clone()
+                    } else {
+                        format!("{}[{i}]", field.name)
+                    };
+                    let count = |sig: &str, width: u32| {
+                        let lo = i as u32 * width;
+                        phase_signal(
+                            slice_expr(sig, lo + width - 1, lo, width * *len as u32),
+                            width,
+                        )
+                    };
+                    out.push(VersionSignal {
+                        leaf: format!("{prefix}.len"),
+                        class: LeafClass::BatchLen,
+                        uninit: false,
+                        q: count(&format!("{}_count_q", field.name), cw),
+                        v: count(&format!("{}_count_v", field.name), cw + 1),
+                        c: count(&format!("{}_count_c", field.name), cw + 1),
+                        d: count(&format!("{}_count_d", field.name), cw),
+                    });
+                    if ew > 0 && *cap > 0 {
+                        let total = ew * *cap as u32 * *len as u32;
+                        for j in 0..*cap {
+                            let elo = (i * *cap + j) as u32 * ew;
+                            let mut per_phase: Vec<Vec<(String, String, u32)>> =
+                                Vec::new();
+                            for sig in [
+                                format!("{}_entries_q", field.name),
+                                format!("{}_entries_v", field.name),
+                                format!("{}_entries_c", field.name),
+                                format!("{}_entries_d", field.name),
+                            ] {
+                                let mut leaves = Vec::new();
+                                ty_leaves(
+                                    elem,
+                                    &sig,
+                                    elo + ew - 1,
+                                    elo,
+                                    total,
+                                    &mut leaves,
+                                );
+                                per_phase.push(leaves);
+                            }
+                            for (idx, (sfx, qe, qw)) in
+                                per_phase[0].iter().enumerate()
+                            {
+                                out.push(VersionSignal {
+                                    leaf: format!("{prefix}.entry[{j}]{sfx}"),
+                                    class: LeafClass::BatchEntry,
+                                    uninit: true,
+                                    q: phase_signal(qe.clone(), *qw),
+                                    v: phase_signal(
+                                        per_phase[1][idx].1.clone(),
+                                        *qw,
+                                    ),
+                                    c: phase_signal(
+                                        per_phase[2][idx].1.clone(),
+                                        *qw,
+                                    ),
+                                    d: phase_signal(
+                                        per_phase[3][idx].1.clone(),
+                                        *qw,
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Shape::Next { elem, len, single, .. } => {
+                let ew = elem.width();
+                for i in 0..*len {
+                    let prefix = if *single {
+                        field.name.clone()
+                    } else {
+                        format!("{}[{i}]", field.name)
+                    };
+                    let bit = |sig: &str| {
+                        phase_signal(
+                            slice_expr(sig, i as u32, i as u32, *len as u32),
+                            1,
+                        )
+                    };
+                    out.push(VersionSignal {
+                        leaf: format!("{prefix}.valid"),
+                        class: LeafClass::NextValid,
+                        uninit: false,
+                        q: None,
+                        v: bit(&format!("{}_valid_v", field.name)),
+                        c: bit(&format!("{}_valid_c", field.name)),
+                        d: None,
+                    });
+                    if ew > 0 {
+                        let total = ew * *len as u32;
+                        let elo = i as u32 * ew;
+                        let mut per_phase: Vec<Vec<(String, String, u32)>> = Vec::new();
+                        for sig in [
+                            format!("{}_value_v", field.name),
+                            format!("{}_value_c", field.name),
+                        ] {
+                            let mut leaves = Vec::new();
+                            ty_leaves(elem, &sig, elo + ew - 1, elo, total, &mut leaves);
+                            per_phase.push(leaves);
+                        }
+                        for (idx, (sfx, ve, vw)) in per_phase[0].iter().enumerate() {
+                            out.push(VersionSignal {
+                                leaf: format!("{prefix}.value{sfx}"),
+                                class: LeafClass::NextValue,
+                                uninit: true,
+                                q: None,
+                                v: phase_signal(ve.clone(), *vw),
+                                c: phase_signal(per_phase[1][idx].1.clone(), *vw),
+                                d: None,
+                            });
+                        }
+                    }
+                }
+            }
+            Shape::Caller { .. } | Shape::Plain { .. } => {}
+        }
+    }
+    if expose {
+        let mut used: HashSet<String> = HashSet::new();
+        for sig in &mut out {
+            for (phase, slot) in [
+                ("q", &mut sig.q),
+                ("v", &mut sig.v),
+                ("c", &mut sig.c),
+                ("d", &mut sig.d),
+            ] {
+                if let Some(ps) = slot {
+                    let base = format!("obs_{}_{phase}", sanitize_leaf(&sig.leaf));
+                    let mut name = base.clone();
+                    let mut n = 2;
+                    while !used.insert(name.clone()) {
+                        name = format!("{base}_{n}");
+                        n += 1;
+                    }
+                    ps.obs = Some(name);
+                }
+            }
+        }
+    }
+    out
 }

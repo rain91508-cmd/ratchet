@@ -207,6 +207,14 @@ pub struct EmitConfig {
     /// (e.g. two batch pushers). Mirrors `Sim::order_before`.
     pub order_before: Vec<(String, String)>,
     pub mutations: Mutations,
+    /// Formal-observation mode (C3): expose every schedule
+    /// version signal in [`Emitted::signals`] as an extra
+    /// output port (`obs_<leaf>_<phase>`), so an external
+    /// monitor / refinement miter can bind property leaves to
+    /// versioned signals without hierarchical references
+    /// (which yosys silently misbinds). Default off; emission
+    /// is otherwise unchanged.
+    pub expose_versions: bool,
 }
 
 impl EmitConfig {
@@ -243,6 +251,88 @@ impl EmitConfig {
     pub fn order_before(mut self, a: &str, b: &str) -> Self {
         self.order_before.push((a.to_string(), b.to_string()));
         self
+    }
+    pub fn expose_versions(mut self) -> Self {
+        self.expose_versions = true;
+        self
+    }
+}
+
+/// Which boundary-state leaf class a version signal carries.
+/// The class decides the correspondence discipline a formal
+/// consumer may assume (e.g. a slot payload register is only
+/// meaningful while its valid bit is set; a Poison payload
+/// only while its init bit is set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafClass {
+    State,
+    PoisonInit,
+    SlotValid,
+    SlotConsumed,
+    SlotPayload,
+    BatchLen,
+    BatchEntry,
+    NextValid,
+    NextValue,
+}
+
+/// One schedule phase of a version signal: the SV expression
+/// inside the module, its width, and — when
+/// `expose_versions` was set — the observation output port
+/// carrying it at the module boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhaseSignal {
+    pub expr: String,
+    pub width: u32,
+    pub obs: Option<String>,
+}
+
+/// Leaf-binding table entry (C3): one boundary-state leaf
+/// (spelled as the formal encoder spells it: `count`,
+/// `push_req.valid`, `data[0]`, `data.init[0]`,
+/// `push_batch.len`, `req[0].payload`, `val_next.value`)
+/// bound to its schedule-versioned SV signals.
+///
+/// Phases, for a tick/cycle N:
+/// - `q`: register value during cycle N = boundary state
+///   after COMMIT of tick N (state, slot valid/payload,
+///   batch count/entries, Poison init). Absent for slot
+///   consumed (no register; consumed starts each cycle
+///   clear) and for `#[next]` fields (no register).
+/// - `v`: end-of-ONCE version of cycle N = boundary state
+///   of tick N+1. For state fields this is the `q` signal
+///   itself (ONCE does not write state).
+/// - `c`: end-of-COMMIT version computed in cycle N's
+///   commit comb, before the slot-clearing equation
+///   (`valid_d = valid_c & ~consumed_c`).
+/// - `d`: next register value loaded at the edge ending
+///   cycle N (= `q` of cycle N+1). Absent where there is
+///   no register.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionSignal {
+    pub leaf: String,
+    pub class: LeafClass,
+    /// The register is not reset-loaded (uninit state, or a
+    /// Poison payload): its value before the first write is
+    /// arbitrary in SV, whatever the CL boundary abstraction
+    /// says. Formal consumers must condition on the init
+    /// leaf (Poison) or refuse the leaf (plain uninit).
+    pub uninit: bool,
+    pub q: Option<PhaseSignal>,
+    pub v: Option<PhaseSignal>,
+    pub c: Option<PhaseSignal>,
+    pub d: Option<PhaseSignal>,
+}
+
+impl VersionSignal {
+    pub fn phase(&self, phase: &str) -> Option<&PhaseSignal> {
+        match phase {
+            "q" => self.q.as_ref(),
+            "v" => self.v.as_ref(),
+            "c" => self.c.as_ref(),
+            "d" => self.d.as_ref(),
+            _ => None,
+        }
     }
 }
 
@@ -293,6 +383,10 @@ pub struct Emitted {
     /// Derived schedule order (callee methods and once blocks).
     pub schedule: Vec<String>,
     pub notes: Vec<String>,
+    /// Leaf-binding table: boundary-state leaf -> schedule
+    /// version signals (C3). Empty for blackbox shells (the
+    /// body, and its state, is external).
+    pub signals: Vec<VersionSignal>,
 }
 
 /// Emission failure. Every unlowerable shape is a named hole in the
@@ -373,6 +467,11 @@ pub struct DesignConfig {
     pub externalize: BTreeSet<String>,
     /// Explicit binds, in addition to `construct`-parsed binds.
     pub binds: Vec<BindSpec>,
+    /// Formal-observation mode (C3): expose every instance's
+    /// version signals as wrapper output ports
+    /// (`obs_<instance>_<leaf>_<phase>`); see
+    /// [`EmitConfig::expose_versions`].
+    pub expose_versions: bool,
 }
 
 impl DesignConfig {
@@ -396,6 +495,10 @@ impl DesignConfig {
     }
     pub fn bind(mut self, caller: &str, callee: &str) -> Self {
         self.binds.push(BindSpec::new(caller, callee));
+        self
+    }
+    pub fn expose_versions(mut self) -> Self {
+        self.expose_versions = true;
         self
     }
 }
@@ -435,6 +538,13 @@ pub struct EmittedDesign {
     pub cost_report: CostReport,
     pub shapes: BTreeSet<String>,
     pub notes: Vec<String>,
+    /// Leaf-binding table for the whole design (C3): leaves
+    /// are instance-path prefixed (`pipe_valid.out.valid`;
+    /// the top core's own leaves are unprefixed), matching
+    /// the formal encoder's flattened hierarchy spelling.
+    /// `obs` ports are wrapper outputs when
+    /// `expose_versions` was set.
+    pub signals: Vec<VersionSignal>,
 }
 
 /// Emit a multi-component design from source text (P2 hierarchy).

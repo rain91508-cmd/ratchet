@@ -8518,6 +8518,10 @@ fn rename_hierarchy(
         *n = rn(n);
         *e = re(e);
     }
+    for (n, e) in &mut ts.post_commit {
+        *n = rn(n);
+        *e = re(e);
+    }
     for (n, e) in &mut ts.outputs {
         *n = rn(n);
         *e = re(e);
@@ -9271,6 +9275,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+
+    // Post-COMMIT boundary snapshot (C3): the SV register
+    // values during this tick's cycle.
+    ts.post_commit = ts
+        .state
+        .iter()
+        .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+        .collect();
 
     // ----- ONCE actions in derived schedule order -----
     let mut method_summaries: Vec<MethodSummary> = Vec::new();

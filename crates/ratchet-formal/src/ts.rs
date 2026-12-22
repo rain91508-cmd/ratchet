@@ -45,6 +45,14 @@ pub struct TransitionSystem {
     pub constraints: Vec<Expr>,
     /// Next boundary value per state variable.
     pub next_state: Vec<(String, Expr)>,
+    /// Boundary value per state variable after the COMMIT
+    /// phase of the tick (auto-commit, commit blocks,
+    /// consumed-slot clearing), before ONCE. This is the
+    /// value the SV register (`*_q`) holds during the cycle
+    /// (C3 correspondence); expressions are over the tick's
+    /// boundary state and step internals. Empty for
+    /// hand-built systems that do not record it.
+    pub post_commit: Vec<(String, Expr)>,
     /// Named observations of one tick (callee returns, counts).
     pub outputs: Vec<(String, Expr)>,
     /// Property leaves: name -> expression over one tick's

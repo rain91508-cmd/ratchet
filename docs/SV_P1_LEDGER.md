@@ -208,6 +208,7 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | externalized-instance, feedthrough | C (TopPipelineCL sink/status) |
 | shared-instance | F (MixTop child) |
 | glitch-free-port-assign | C+F (every emission) |
+| expose-versions | formal C3 G1 (additive `expose_versions` option, default off: leaf-binding table `Emitted::signals`/`EmittedDesign::signals` + `obs_<leaf>_<phase>` observation ports; schedule/D10 shape unchanged, existing verdicts unaffected) |
 
 ## Hierarchy (P2)
 

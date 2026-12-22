@@ -214,6 +214,7 @@ dependencies = [
  "ratchet",
  "ratchet-derive",
  "ratchet-stdlib",
+ "ratchet-sv",
  "syn 2.0.119",
 ]
 

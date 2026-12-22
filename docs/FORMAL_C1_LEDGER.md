@@ -222,3 +222,35 @@ an Unknown mid-discharge. Bitwuzla is supported for
 BV-only query sets and named-unsupported for Int-sorted
 discharge (refuses QF_LIA / QF_AUFBVLIA). Malformed config
 refuses by name; no silent policy weakening.
+
+## C3 — SV emission / refinement shapes
+
+G1 (assertion emission; verdict in `docs/FORMAL_C3.md`):
+
+- `expose-versions` (ratchet-sv shape) — leaf-binding
+  table (`Emitted::signals` / `EmittedDesign::signals`):
+  boundary-state leaf → schedule-versioned signals per
+  phase (`q` post-COMMIT register, `v` end-of-ONCE =
+  next boundary, `c` end-of-COMMIT comb, `d` next
+  register), with leaf class and uninit flag; observation
+  output ports `obs_<leaf>_<phase>` under
+  `expose_versions` (additive, default off).
+- Property-leaf binding classes: registered state leaf
+  (sample `v` at the edge, encoder init at cycle 0),
+  callee fire (`valid && ready`), scalar arg/ret ports,
+  caller-environment ok/ret port inputs.
+- Monitor RTL: leaf registers + window/`$past` history,
+  combinational attempt evaluation mirroring the concrete
+  evaluator, `bad`/`hit`/`attempt_valid` outputs,
+  assert/assume/cover under `RATCHET_FORMAL_ASSERT`.
+- Refused by name: composite arg/ret/caller-ret leaves
+  (packed-slice binding not generated), no-signal leaves
+  (plain config, blackbox), emission without
+  `expose_versions`, caller sites with no SV port group
+  (ArbiterCL `send_site4..6_ok`: encoder 7 textual sites
+  vs emitter 4 expanded instances).
+- Differential: DUT+monitor vs evaluator, 17 property
+  traces over queue/batch/hierarchy-top components,
+  per-cycle bad/hit agreement incl. planted false
+  properties; yosys read/check on exposed emissions;
+  sby BMC true-clean / planted-fails.
