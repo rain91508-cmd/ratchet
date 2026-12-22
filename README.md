@@ -4,7 +4,7 @@ Ratchet advances one tooth per cycle and cannot slip backward. The design
 began from an investigation of Anthropic's Rattle and is built on plain Rust.
 
 Prototype implementation of the Ratchet CL spec (docs/SPEC.md in this repo,
-v0.10, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
+v0.11, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
 syntactic summary derivation + elaborator with ambiguity rejection + tick simulator
 + FST waveform tracing (§9.1).
 
@@ -70,7 +70,8 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
 
 - `crates/ratchet` — library: `Bits<N>` (arbitrary-width bit vectors,
   1..=512 bits, wrapping arithmetic, slice/concat/zext/sext, §1),
-  `Pending<T>` (two-bit slots), `Next<T>`, `Poison<T>`
+  `Pending<T>` (two-bit slots), `PendingBatch<T, N>` (capped
+  request batches, occupancy as control state), `Next<T>`, `Poison<T>`
   (uninit state), `Caller<A,R>`, `bind`/`bind_declared`, `Sim` (elaborator +
   COMMIT→ONCE tick simulator, reset tick, schedule listing, `#[sched_seed]`
   permutation hook via `set_sched_seed`, FST waveform tracing §9.1:
@@ -95,7 +96,7 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   (rustc_private, pinned nightly-2026-12-22 in
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
-  `docs/SPEC.md` — the language spec (v0.10).
+  `docs/SPEC.md` — the language spec (v0.11).
 - `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
   CL models with Ratchet.
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
@@ -263,7 +264,7 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   `--cfg ratchet_driver`; the driver (a `RUSTC_WORKSPACE_WRAPPER`,
   run via `compiler/check.sh`) walks resolved field types
   transitively (rejecting `UnsafeCell` anywhere, heap containers
-  except frozen `Vec<Pending|Next|Caller<...>>`, `dyn`/fn/raw
+  except frozen `Vec<Pending|PendingBatch|Next|Caller<...>>`, `dyn`/fn/raw
   pointers, references) and walks MIR of marked actions/helpers
   through the local call graph with trait impls resolved
   (rejecting static/thread-local access, interior-mutability ops,

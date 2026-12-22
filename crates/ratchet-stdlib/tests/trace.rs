@@ -4,7 +4,7 @@
 //! and assert signal names, values at cycles, filtering, and
 //! trace_enable windows.
 
-use ratchet::{bind, Bits, Caller, ClTrace, Next, Pending, Sim};
+use ratchet::{bind, Bits, Caller, ClTrace, Next, Pending, PendingBatch, Sim};
 use ratchet::{cl_component, cl_impl};
 use ratchet_stdlib::pipeline::{demo_program, TopPipelineCL};
 use ratchet_stdlib::{ArbPolicy, ArbiterCL, SinkCL, TopCL};
@@ -605,4 +605,76 @@ fn trace_flush_long_run_and_duplicate_names() {
     assert!(wave.has("SinkCL_0.count"));
     assert!(wave.has("SinkCL_1.count"));
     assert!(wave.uint_at("stage.val", 1100) > 1000);
+}
+
+// ---- batch tracing (§9.1 ruling A): .len + entries payload ----
+
+#[cl_component]
+struct BatchCL {
+    #[state(default = 0)]
+    applied: u64,
+    #[pending(vis = bypass)]
+    batch: PendingBatch<u64, 2>,
+}
+
+impl BatchCL {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl BatchCL {
+    #[callee(vis = bypass)]
+    fn push(&mut self, v: u64) {
+        self.batch.push(v);
+    }
+
+    #[commit]
+    fn apply(&mut self) {
+        for v in self.batch.drain() {
+            self.applied += v;
+        }
+    }
+}
+
+#[test]
+fn batch_trace_len_and_entries() {
+    let path = tmp_fst("batch");
+    let mut sim = Sim::new();
+    let comp = sim.add(BatchCL::construct());
+    let mut push = Caller::unbound();
+    bind(&mut push, &comp, BatchCL::push_ref());
+    sim.declare_external(&push);
+    sim.elaborate().unwrap();
+    sim.trace_fst(&path).unwrap();
+    sim.tick_reset();
+    sim.tick_with(|| {
+        assert!(push.try_call(10).is_some());
+        assert!(push.try_call(20).is_some());
+        assert!(push.try_call(30).is_none());
+    });
+    sim.tick(); // COMMIT drains
+    sim.trace_finish().unwrap();
+    let wave = read_wave(&path);
+
+    // Entry signals are `batch.entries[i]`; wellen renders a scalar
+    // var named `entries[i]` with a dot before the bracket.
+    for name in ["BatchCL.batch.len", "BatchCL.batch.entries.[0]", "BatchCL.batch.entries.[1]"] {
+        assert!(wave.has(name), "missing signal {name}");
+    }
+    // len width holds the capacity (2 -> 2 bits).
+    assert_eq!(wave.width("BatchCL.batch.len"), 2);
+    // Reset cycle: len 0, entries x (never written).
+    assert_eq!(wave.uint_at("BatchCL.batch.len", 0), 0);
+    assert!(wave.bits_at("BatchCL.batch.entries.[0]", 0).contains('x'));
+    // Push cycle: len 2, entries in order.
+    assert_eq!(wave.uint_at("BatchCL.batch.len", 1), 2);
+    assert_eq!(wave.uint_at("BatchCL.batch.entries.[0]", 1), 10);
+    assert_eq!(wave.uint_at("BatchCL.batch.entries.[1]", 1), 20);
+    // After drain: len 0, entries stale (last written values).
+    assert_eq!(wave.uint_at("BatchCL.batch.len", 2), 0);
+    assert_eq!(wave.uint_at("BatchCL.batch.entries.[0]", 2), 10);
+    assert_eq!(wave.uint_at("BatchCL.batch.entries.[1]", 2), 20);
+    assert_eq!(wave.uint_at("BatchCL.applied", 2), 30);
 }

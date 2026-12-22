@@ -17,9 +17,10 @@
 //!    heap-owning alloc types, `dyn`, fn pointers, raw pointers, and
 //!    references reject — including alias-hidden and foreign-struct
 //!    storage the macro name-scan cannot see. Ratchet runtime types
-//!    (`Pending`/`Next`/`Poison`/`Caller`/handles) are checked by
-//!    their generic arguments only; `Vec` is allowed only as the
-//!    sanctioned frozen shape `Vec<Pending|Next|Caller<...>>`.
+//!    (`Pending`/`PendingBatch`/`Next`/`Poison`/`Caller`/handles) are
+//!    checked by their generic arguments only; `Vec` is allowed only
+//!    as the sanctioned frozen shape
+//!    `Vec<Pending|PendingBatch|Next|Caller<...>>`.
 //! 2. **Behavior**: MIR of every marked action/pure fn is walked,
 //!    recursing through the local call graph with trait impls
 //!    resolved to concrete instances. Static/thread-local references,
@@ -296,7 +297,14 @@ impl<'tcx> Checker<'tcx> {
                 if krate == "ratchet"
                     && matches!(
                         name.as_str(),
-                        "Pending" | "Next" | "Poison" | "Caller" | "CompHandle" | "MethodRef"
+                        "Pending"
+                            | "PendingBatch"
+                            | "BatchDrain"
+                            | "Next"
+                            | "Poison"
+                            | "Caller"
+                            | "CompHandle"
+                            | "MethodRef"
                     )
                 {
                     let suppress = matches!(name.as_str(), "CompHandle" | "MethodRef");
@@ -314,7 +322,7 @@ impl<'tcx> Checker<'tcx> {
                 }
 
                 // Vec is sanctioned only as the frozen cfg-sized shape
-                // Vec<Pending|Next|Caller<...>> (§1); any other heap
+                // Vec<Pending|PendingBatch|Next|Caller<...>> (§1); any other heap
                 // container rejects.
                 if name == "Vec" && matches!(krate.as_str(), "alloc" | "std") {
                     let elem = args.type_at(0);
@@ -323,7 +331,7 @@ impl<'tcx> Checker<'tcx> {
                             self.crate_name(eadt.did()) == "ratchet"
                                 && matches!(
                                     self.tcx.item_name(eadt.did()).to_string().as_str(),
-                                    "Pending" | "Next" | "Caller"
+                                    "Pending" | "PendingBatch" | "Next" | "Caller"
                                 )
                         }
                         _ => false,
@@ -335,8 +343,8 @@ impl<'tcx> Checker<'tcx> {
                             span,
                             format!(
                                 "ratchet driver: {}: heap container `{}` in component storage; \
-                                 only the frozen Vec<Pending|Next|Caller<...>> shape is \
-                                 sanctioned (spec §1/§2)",
+                                 only the frozen Vec<Pending|PendingBatch|Next|Caller<...>> \
+                                 shape is sanctioned (spec §1/§2)",
                                 self.root, ty
                             ),
                         );
@@ -536,7 +544,14 @@ impl<'tcx> Checker<'tcx> {
                 if krate == "ratchet"
                     && matches!(
                         name.as_str(),
-                        "Pending" | "Next" | "Poison" | "Caller" | "CompHandle" | "MethodRef"
+                        "Pending"
+                            | "PendingBatch"
+                            | "BatchDrain"
+                            | "Next"
+                            | "Poison"
+                            | "Caller"
+                            | "CompHandle"
+                            | "MethodRef"
                     )
                 {
                     for arg in args.iter() {

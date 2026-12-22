@@ -50,9 +50,9 @@ containing markers are checked; other crates pass through.
    with a `RefCell` inside), heap-owning alloc types
    (String/Box/Rc/Arc/Cow/collections), `dyn`, fn pointers, raw
    pointers, references, slices. Ratchet runtime types
-   (`Pending`/`Next`/`Poison`/`Caller`/`CompHandle`/`MethodRef`)
+   (`Pending`/`PendingBatch`/`Next`/`Poison`/`Caller`/`CompHandle`/`MethodRef`)
    are checked by payload arguments only. `Vec` is allowed only
-   as the sanctioned frozen shape `Vec<Pending|Next|Caller<...>>`.
+   as the sanctioned frozen shape `Vec<Pending|PendingBatch|Next|Caller<...>>`.
 2. **Behavior, MIR-level.** MIR (`mir_drops_elaborated_and_const_checked`,
    pre-inlining) of every marked action/pure fn is walked,
    recursing through the local call graph with trait impls

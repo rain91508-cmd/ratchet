@@ -234,6 +234,7 @@ struct RSum {
     valid_tests: Vec<SlotKey>,
     peeks: Vec<SlotKey>,
     consumed_tests: Vec<SlotKey>,
+    control_tests: Vec<SlotKey>,
     set_writes: Vec<SlotKey>,
     consume_writes: Vec<SlotKey>,
     payload_writes: Vec<SlotKey>,
@@ -254,6 +255,7 @@ impl RSum {
         self.valid_tests.extend(o.valid_tests.iter().cloned());
         self.peeks.extend(o.peeks.iter().cloned());
         self.consumed_tests.extend(o.consumed_tests.iter().cloned());
+        self.control_tests.extend(o.control_tests.iter().cloned());
         self.set_writes.extend(o.set_writes.iter().cloned());
         self.consume_writes.extend(o.consume_writes.iter().cloned());
         self.payload_writes.extend(o.payload_writes.iter().cloned());
@@ -289,6 +291,9 @@ impl RSum {
         for s in &self.consumed_tests {
             v.push((s.clone(), OpKind::ConsumedTest));
         }
+        for s in &self.control_tests {
+            v.push((s.clone(), OpKind::ControlTest));
+        }
         v
     }
 }
@@ -301,6 +306,8 @@ enum OpKind {
     ValidTest,
     Peek,
     ConsumedTest,
+    /// Batch occupancy read (`len()` etc., §1 ruling A).
+    ControlTest,
 }
 
 impl OpKind {
@@ -312,12 +319,16 @@ impl OpKind {
             OpKind::ValidTest => "valid-test",
             OpKind::Peek => "peek",
             OpKind::ConsumedTest => "consumed-test",
+            OpKind::ControlTest => "len-test",
         }
     }
 }
 
 /// §5 observable pairs, stated over read kinds. Valid-tests and peeks are
-/// unobservable against consume and against each other.
+/// unobservable against consume and against each other. A batch
+/// len-test differs: drain/clear (the consume-write analogue) changes
+/// occupancy, so len-test vs consume is observable, as push (the
+/// set-write analogue) vs len-test already is via the set rule.
 fn observable(a: OpKind, b: OpKind) -> bool {
     use OpKind::*;
     match (a, b) {
@@ -326,8 +337,17 @@ fn observable(a: OpKind, b: OpKind) -> bool {
         (Payload, Payload) => true,
         (Payload, Consume) | (Consume, Payload) => true,
         (Consume, ConsumedTest) | (ConsumedTest, Consume) => true,
+        (Consume, ControlTest) | (ControlTest, Consume) => true,
         _ => false,
     }
+}
+
+/// Is this field `PendingBatch` storage (§1 ruling A)?
+fn field_is_batch(reg: &Registrar, comp: usize, field: &str) -> bool {
+    reg.comps[comp]
+        .fields
+        .iter()
+        .any(|f| f.name == field && f.batch)
 }
 
 fn field_class(reg: &Registrar, comp: usize, field: &str) -> Option<FieldClass> {
@@ -446,6 +466,16 @@ fn resolve(
                     r.field
                 ))
             }
+        }
+    }
+    for r in &s.control_tests {
+        match class_of(&r.field)? {
+            FieldClass::Pending => out.control_tests.push(key(r)),
+            FieldClass::Next => out.next_reads.push(key(r)),
+            // len()/is_empty() on a #[state] array is a state read;
+            // on plain/caller arrays it is elaboration-time shape.
+            FieldClass::State => out.state_reads.push((comp, r.field.clone())),
+            FieldClass::Caller | FieldClass::Plain => {}
         }
     }
     for r in &s.takes {
@@ -672,7 +702,7 @@ fn phase_check(
             }
             if let Some(k) = r.set_writes.first() {
                 return Err(bad(
-                    "#[commit] may only consume #[pending] slots, not set",
+                    "#[commit] may only consume #[pending] slots / drain batches, not set/push",
                     &k.field,
                 ));
             }
@@ -707,12 +737,16 @@ struct MethodInst {
 
 impl MethodInst {
     /// §4 rdy read set: guard reads ∪ validity+consumed state of every
-    /// set-write slot not freed on every path before its set.
-    fn rdy_reads(&self) -> RSum {
+    /// set-write slot not freed on every path before its set. For a
+    /// batch the derived conjunct reads occupancy instead (§3 ruling
+    /// A): a control test, ordered against pushes and drains (§5).
+    fn rdy_reads(&self, reg: &Registrar) -> RSum {
         let mut out = RSum::default();
         out.valid_tests.extend(self.guard_rsum.valid_tests.iter().cloned());
         out.consumed_tests
             .extend(self.guard_rsum.consumed_tests.iter().cloned());
+        out.control_tests
+            .extend(self.guard_rsum.control_tests.iter().cloned());
         out.state_reads.extend(self.guard_rsum.state_reads.iter().cloned());
         for s in &self.rsum.set_writes {
             if self
@@ -723,8 +757,12 @@ impl MethodInst {
             {
                 continue;
             }
-            out.valid_tests.push(s.clone());
-            out.consumed_tests.push(s.clone());
+            if field_is_batch(reg, s.comp, &s.field) {
+                out.control_tests.push(s.clone());
+            } else {
+                out.valid_tests.push(s.clone());
+                out.consumed_tests.push(s.clone());
+            }
         }
         out
     }
@@ -1104,7 +1142,7 @@ impl Sim {
             let guard_rsum = resolve(reg, t.comp, &def.guard, t.index, &display)?;
             if let Some(k) = guard_rsum.peeks.first() {
                 return err(format!(
-                    "{display}: explicit guard may test pending validity/consumed but never payload values (§3); guard peeks {}",
+                    "{display}: explicit guard may test pending validity/consumed and batch occupancy (len()/is_empty()/is_full()) but never payload values or batch entries (§3); guard peeks {}",
                     k.display(reg)
                 ));
             }
@@ -1115,7 +1153,7 @@ impl Sim {
                 || !guard_rsum.helper_mut.is_empty()
             {
                 return err(format!(
-                    "{display}: explicit guard must be a pure test over #[state] and pending validity/consumed (§3)"
+                    "{display}: explicit guard must be a pure test over #[state], pending validity/consumed, and batch occupancy (§3)"
                 ));
             }
             insts.push(MethodInst {
@@ -1155,6 +1193,7 @@ impl Sim {
             reads.extend(inst.rsum.valid_tests.iter().cloned());
             reads.extend(inst.rsum.peeks.iter().cloned());
             reads.extend(inst.rsum.consumed_tests.iter().cloned());
+            reads.extend(inst.rsum.control_tests.iter().cloned());
             check("read", &reads, &declared.reads)?;
         }
 
@@ -1264,7 +1303,7 @@ impl Sim {
                     };
                     for t in targets {
                         let inst = inst_of(&t);
-                        merged.extend(&inst.rdy_reads());
+                        merged.extend(&inst.rdy_reads(reg));
                         if site.form != CallForm::Rdy {
                             merged.extend(&inst.rsum);
                             let entry = calling.entry(t.clone()).or_default();
@@ -1334,7 +1373,7 @@ impl Sim {
                 let (x, y) = (&consumers[i], &consumers[j]);
                 if x.display != y.display && x.slot.overlaps(&y.slot) {
                     return err(format!(
-                        "unique consumer violated (§1): slot {} is consumed by both {} and {}; at most one consume action per slot per component — everyone else reads with peek()",
+                        "unique consumer violated (§1): slot {} is consumed by both {} and {}; at most one consume (or batch drain/clear) action per slot/batch per component — everyone else reads with peek()/as_slice()",
                         x.slot.display(reg),
                         x.display,
                         y.display
@@ -1490,7 +1529,7 @@ impl Sim {
             let inst = inst_of(t);
             let mut r = RSum::default();
             r.extend(&inst.rsum);
-            r.extend(&inst.rdy_reads());
+            r.extend(&inst.rdy_reads(reg));
             node_rsum.push(r);
             node_display.push(format!("testbench({})", inst.display));
         }
@@ -1724,6 +1763,14 @@ impl Sim {
                 }
             }
             for ((comp, field), entries) in &setters {
+                // Batches (§1 ruling A): push -> push is a valid
+                // lifecycle (occupancy accumulates); the observable-
+                // pair check above already requires the pushers to be
+                // sequenced (vis/witness), which is what entry order
+                // and len() readers need. No consume-between rule.
+                if field_is_batch(reg, *comp, field) {
+                    continue;
+                }
                 // Distinct setter nodes with overlapping elements.
                 let mut nodes: Vec<usize> = Vec::new();
                 for (n, _) in entries {

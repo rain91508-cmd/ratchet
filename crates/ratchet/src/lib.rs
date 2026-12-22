@@ -1,7 +1,8 @@
 //! CL (cycle-level) hardware modeling in plain Rust.
 //!
-//! Implements the Ratchet CL spec (docs/SPEC.md v0.10, §12 Rust base):
-//! phase discipline checked at elaboration, `Pending<T>` two-bit slots,
+//! Implements the Ratchet CL spec (docs/SPEC.md v0.11, §12 Rust base):
+//! phase discipline checked at elaboration, `Pending<T>` two-bit slots
+//! and `PendingBatch<T, N>` occupancy-as-control batches (ruling A),
 //! `Next<T>` valid-bit fields with auto-commit, derived callee `rdy`,
 //! unique call site, derived schedule (RAW + `vis`-generated + witness
 //! edges) with ambiguity rejection, and a tick simulator
@@ -164,6 +165,194 @@ impl<T: Copy> Default for Pending<T> {
     }
 }
 
+
+/// A pending batch (§1, ruling A): a fixed-capacity FIFO of pending
+/// entries whose *occupancy* is control state, like a slot's valid /
+/// consumed bits. `len()` / `is_empty()` / `is_full()` are guard-readable
+/// control reads; the entries themselves are payload and stay sealed
+/// from guards. This is what makes a per-cycle cap and free-capacity
+/// readiness expressible in derived `rdy` / explicit guards: a callee
+/// that pushes derives the conjunct `len() < N` (§3), so a caller
+/// trusting `rdy()` can never panic inside the call on a full batch.
+///
+/// Lifecycle: the generalization of the two-bit slot, with the count
+/// replacing valid/consumed. Entries persist across cycles until the
+/// unique consumer drains (or clears) them — there is no end-of-COMMIT
+/// clearing and no epoch flip; a per-cycle batch is one whose consumer
+/// drains it in every `#[commit]`, which is the model's stated choice,
+/// not a second lifecycle rule. Reset empties the batch and drops the
+/// stale entries (they trace as x, §9.1); drain/clear retain the last
+/// entries stale for tracing, beyond the new `len()`.
+pub struct PendingBatch<T: Copy, const N: usize> {
+    entries: [std::mem::MaybeUninit<T>; N],
+    len: usize,
+    /// High-water mark of `len` since reset: entries below it have
+    /// been written at least once and trace stale beyond `len()`.
+    written: usize,
+}
+
+impl<T: Copy, const N: usize> PendingBatch<T, N> {
+    pub fn new() -> Self {
+        PendingBatch {
+            entries: [const { std::mem::MaybeUninit::uninit() }; N],
+            len: 0,
+            written: 0,
+        }
+    }
+
+    /// Append an entry. Push on a full batch is a hard error, like
+    /// `set()` on a valid unconsumed slot: derived `rdy` (§3)
+    /// includes the capacity conjunct, so a caller that established
+    /// readiness never reaches this.
+    pub fn push(&mut self, v: T) {
+        if self.len >= N {
+            panic!(
+                "CL hard error: push() on a full PendingBatch \
+                 (len == capacity == {N}; entry would be lost)"
+            );
+        }
+        self.entries[self.len].write(v);
+        self.len += 1;
+        if self.len > self.written {
+            self.written = self.len;
+        }
+    }
+
+    /// Occupancy: control state, guard-readable (§3).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.len >= N
+    }
+
+    pub fn capacity(&self) -> usize {
+        N
+    }
+
+    /// The live entries, oldest first. Payload: bodies only, never
+    /// guards (§3). Charged as a payload read in the summary (§4).
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: entries[..len] are initialized by push; T: Copy, so
+        // no drop or aliasing hazard beyond the shared borrow.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.entries.as_ptr() as *const T,
+                self.len,
+            )
+        }
+    }
+
+    /// Iterate the live entries, oldest first (payload read, as
+    /// `as_slice`).
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    /// Claim every entry, oldest first, and empty the batch. The
+    /// returned iterator owns a copy of the entries, so a `#[commit]`
+    /// block can apply them while writing state:
+    /// `for req in self.batch.drain() { .. }`. Draining an empty
+    /// batch is a no-op yielding nothing (the `try_consume`
+    /// analogue: after it, the batch is empty on every path, §3).
+    /// At most one drain/clear action per batch (unique consumer,
+    /// §1), elaboration-checked like slot consume.
+    pub fn drain(&mut self) -> BatchDrain<T, N> {
+        let mut out = BatchDrain {
+            entries: [const { std::mem::MaybeUninit::uninit() }; N],
+            pos: 0,
+            len: self.len,
+        };
+        for i in 0..self.len {
+            // SAFETY: entries[..len] initialized; T: Copy.
+            out.entries[i].write(unsafe { self.entries[i].assume_init_read() });
+        }
+        self.len = 0;
+        out
+    }
+
+    /// Discard every entry without reading it: the explicit drop,
+    /// never a silent clear. Same unique-consumer rule as `drain`.
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// End-of-COMMIT clearing hook: deliberately a no-op. Unlike a
+    /// consumed slot, a batch's entries persist until drained (see
+    /// the type doc); COMMIT does not clear occupancy.
+    #[doc(hidden)]
+    pub fn __cl_clear_consumed(&mut self) {}
+
+    /// Generated-reset clearing (§1): occupancy zeroed and stale
+    /// entries dropped, so the reset cycle traces entries as x.
+    /// Model code never calls this.
+    #[doc(hidden)]
+    pub fn __cl_invalidate(&mut self) {
+        self.len = 0;
+        self.written = 0;
+    }
+
+    /// Raw entry for tracing: the last written value at `i`, stale
+    /// when `i >= len()`; `None` only if never written / after reset.
+    #[doc(hidden)]
+    pub fn __cl_trace_entry(&self, i: usize) -> Option<&T> {
+        if i < self.written {
+            // SAFETY: entries[..written] have been written since reset.
+            Some(unsafe { self.entries[i].assume_init_ref() })
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: Copy, const N: usize> Default for PendingBatch<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy, const N: usize> std::ops::Index<usize> for PendingBatch<T, N> {
+    type Output = T;
+    /// Entry access is payload: bodies only, never guards (§3).
+    /// Panics at or beyond `len()`, like slice indexing.
+    fn index(&self, i: usize) -> &T {
+        &self.as_slice()[i]
+    }
+}
+
+/// Owning iterator over a drained batch's entries, oldest first.
+/// Fixed-size plain data (a temporary a checked body may hold, §2).
+pub struct BatchDrain<T: Copy, const N: usize> {
+    entries: [std::mem::MaybeUninit<T>; N],
+    pos: usize,
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> Iterator for BatchDrain<T, N> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        if self.pos >= self.len {
+            None
+        } else {
+            // SAFETY: entries[..len] initialized by drain; T: Copy.
+            let v = unsafe { self.entries[self.pos].assume_init_read() };
+            self.pos += 1;
+            Some(v)
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.len - self.pos;
+        (left, Some(left))
+    }
+}
+
+impl<T: Copy, const N: usize> ExactSizeIterator for BatchDrain<T, N> {}
+
 /// A `#[next]` field (§1): value plus valid bit. Auto-commits into the
 /// paired `#[state]` field at the edge iff valid. The last written
 /// value is retained after the valid bit clears (stale, for tracing
@@ -289,6 +478,17 @@ impl<T: Copy> Poison<T> {
 #[doc(hidden)]
 pub trait SlotCheck {
     fn __cl_all_free(&self) -> bool;
+    /// Room for `n` batch pushes (§3 ruling A): `len() + n <= N` for a
+    /// batch; for a slot, the one-set check. `n` counts push sites in
+    /// the callee body (one in the usual shape: `len() < N`).
+    fn __cl_has_room(&self, _n: usize) -> bool {
+        self.__cl_all_free()
+    }
+    /// Capacity for `n` pushes after a dominating drain emptied the
+    /// batch on every path (§3); trivially true for slots.
+    fn __cl_capacity_at_least(&self, _n: usize) -> bool {
+        true
+    }
 }
 
 impl<T: Copy> SlotCheck for Pending<T> {
@@ -306,6 +506,42 @@ impl<T: Copy, const N: usize> SlotCheck for [Pending<T>; N] {
 impl<T: Copy> SlotCheck for Vec<Pending<T>> {
     fn __cl_all_free(&self) -> bool {
         self.iter().all(|s| s.__cl_all_free())
+    }
+}
+
+impl<T: Copy, const N: usize> SlotCheck for PendingBatch<T, N> {
+    fn __cl_all_free(&self) -> bool {
+        !self.is_full()
+    }
+    fn __cl_has_room(&self, n: usize) -> bool {
+        self.len + n <= N
+    }
+    fn __cl_capacity_at_least(&self, n: usize) -> bool {
+        N >= n
+    }
+}
+
+impl<T: Copy, const N: usize, const M: usize> SlotCheck for [PendingBatch<T, N>; M] {
+    fn __cl_all_free(&self) -> bool {
+        self.iter().all(|s| s.__cl_all_free())
+    }
+    fn __cl_has_room(&self, n: usize) -> bool {
+        self.iter().all(|s| s.__cl_has_room(n))
+    }
+    fn __cl_capacity_at_least(&self, n: usize) -> bool {
+        self.iter().all(|s| s.__cl_capacity_at_least(n))
+    }
+}
+
+impl<T: Copy, const N: usize> SlotCheck for Vec<PendingBatch<T, N>> {
+    fn __cl_all_free(&self) -> bool {
+        self.iter().all(|s| s.__cl_all_free())
+    }
+    fn __cl_has_room(&self, n: usize) -> bool {
+        self.iter().all(|s| s.__cl_has_room(n))
+    }
+    fn __cl_capacity_at_least(&self, n: usize) -> bool {
+        self.iter().all(|s| s.__cl_capacity_at_least(n))
     }
 }
 

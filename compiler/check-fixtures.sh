@@ -36,6 +36,7 @@ run_fixture() {
 }
 
 run_fixture clean-model       accept ""
+run_fixture clean-batch       accept ""
 run_fixture alias-refcell     reject "interior-mutability storage"
 run_fixture foreign-struct    reject "interior-mutability storage"
 run_fixture impure-add        reject "static"

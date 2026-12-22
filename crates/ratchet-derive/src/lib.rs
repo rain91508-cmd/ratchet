@@ -145,6 +145,14 @@ struct Derived {
     valid_tests: Vec<(String, ElemKind)>,
     peeks: Vec<(String, ElemKind)>,
     consumed_tests: Vec<(String, ElemKind)>,
+    // Batch occupancy reads (§1 ruling A): control reads.
+    control_tests: Vec<(String, ElemKind)>,
+    // One entry per push() site (not deduplicated).
+    batch_pushes: Vec<(String, ElemKind)>,
+    // Derived-rdy batch checks from finalize: (field, elem,
+    // pushes before the first dominating drain, max pushes in any
+    // later drain-separated segment).
+    batch_checks: Vec<(String, ElemKind, usize, usize)>,
     set_writes: Vec<(String, ElemKind)>,
     consume_writes: Vec<(String, ElemKind)>,
     payload_writes: Vec<(String, ElemKind)>,
@@ -191,6 +199,8 @@ impl Derived {
         parts.extend(slot_vec("valid_tests", &self.valid_tests));
         parts.extend(slot_vec("peeks", &self.peeks));
         parts.extend(slot_vec("consumed_tests", &self.consumed_tests));
+        parts.extend(slot_vec("control_tests", &self.control_tests));
+        parts.extend(slot_vec("batch_pushes", &self.batch_pushes));
         parts.extend(slot_vec("set_writes", &self.set_writes));
         parts.extend(slot_vec("consume_writes", &self.consume_writes));
         parts.extend(slot_vec("payload_writes", &self.payload_writes));
@@ -248,6 +258,8 @@ impl Derived {
         !self.valid_tests.is_empty()
             || !self.peeks.is_empty()
             || !self.consumed_tests.is_empty()
+            || !self.control_tests.is_empty()
+            || !self.batch_pushes.is_empty()
             || !self.set_writes.is_empty()
             || !self.consume_writes.is_empty()
             || !self.payload_writes.is_empty()
@@ -727,6 +739,35 @@ impl Deriver {
                             );
                             self.record_op(&field, elem, "try_consume", top);
                         }
+                        // Batch ops (§1 ruling A): push is the
+                        // set-write analogue, drain/clear the
+                        // consume-write analogue, occupancy reads
+                        // are control tests. Entry access
+                        // (as_slice/iter/index) falls through to
+                        // the read-method arm below and charges a
+                        // whole-field read (peek included), which
+                        // is what seals entries from guards.
+                        "push" => {
+                            Derived::push_unique(
+                                &mut self.d.set_writes,
+                                (field.clone(), elem),
+                            );
+                            self.d.batch_pushes.push((field.clone(), elem));
+                            self.record_op(&field, elem, "push", top);
+                        }
+                        "drain" | "clear" => {
+                            Derived::push_unique(
+                                &mut self.d.consume_writes,
+                                (field.clone(), elem),
+                            );
+                            self.record_op(&field, elem, "drain", top);
+                        }
+                        "len" | "is_empty" | "is_full" | "capacity" => {
+                            Derived::push_unique(
+                                &mut self.d.control_tests,
+                                (field, elem),
+                            );
+                        }
                         "peek" => {
                             Derived::push_unique(&mut self.d.peeks, (field, elem));
                         }
@@ -959,7 +1000,11 @@ impl Deriver {
                 }
             }
             Expr::ForLoop(f) => {
-                self.walk_expr(&f.expr, false);
+                // The header expression executes once, before the
+                // body: a drain there (`for req in
+                // self.batch.drain()`) dominates following pushes
+                // exactly as a top-level statement does (§3).
+                self.walk_expr(&f.expr, top);
                 self.walk_block(&f.body, false);
             }
             Expr::While(w) => {
@@ -1086,6 +1131,53 @@ impl Deriver {
             if freed {
                 Derived::push_unique(&mut self.d.consume_before_set, (field, elem));
             }
+        }
+        // Batch derived-rdy checks (§3 ruling A): pushes before the
+        // first dominating (top-level) drain need room in the batch
+        // as found; pushes in each later drain-separated segment
+        // need only capacity, the drain having emptied the batch on
+        // every path. A conditional drain dominates nothing, so
+        // pushes after it still count against the as-found room.
+        // Push sites are counted, not executions: a push in a loop
+        // is one site (the §4 loop rule), policed at run time by
+        // the full-batch fault.
+        let mut batch_fields: Vec<(String, ElemKind)> = Vec::new();
+        for (f, e) in &self.d.batch_pushes {
+            if !batch_fields.contains(&(f.clone(), *e)) {
+                batch_fields.push((f.clone(), *e));
+            }
+        }
+        for (field, elem) in batch_fields {
+            let mut initial = 0usize;
+            let mut segment = 0usize;
+            let mut segment_max = 0usize;
+            let mut drained = false;
+            for (f, e, op, top, _) in &self.d.op_seq {
+                if f != &field || *e != elem {
+                    continue;
+                }
+                match (*op, *top) {
+                    ("drain", true) => {
+                        if drained {
+                            segment_max = segment_max.max(segment);
+                            segment = 0;
+                        }
+                        drained = true;
+                    }
+                    ("push", _) => {
+                        if drained {
+                            segment += 1;
+                        } else {
+                            initial += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if drained {
+                segment_max = segment_max.max(segment);
+            }
+            self.d.batch_checks.push((field, elem, initial, segment_max));
         }
     }
 }
@@ -1335,6 +1427,27 @@ fn next_inner(ty: &Type) -> Option<Type> {
 }
 
 
+/// Is this `#[pending]` field type `PendingBatch` storage (§1 ruling
+/// A) — single, array, or vec of batches? Syntactic, like `Next`
+/// pairing: spell the type `PendingBatch<T, N>` (an alias hides the
+/// batch from derivation, exactly as it would hide a slot).
+fn is_batch_type(ty: &Type) -> bool {
+    match ty {
+        Type::Array(a) => is_batch_type(&a.elem),
+        Type::Path(p) => match p.path.segments.last() {
+            Some(seg) if seg.ident == "PendingBatch" => true,
+            Some(seg) if seg.ident == "Vec" => match &seg.arguments {
+                syn::PathArguments::AngleBracketed(args) => args.args.iter().any(|a| {
+                    matches!(a, syn::GenericArgument::Type(t) if is_batch_type(t))
+                }),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// A `#[state(default = ...)]` expression is evaluated in generated
 /// construct/reset code, outside any checked body. Restrict it to
 /// value construction: literals, arrays/tuples/struct literals,
@@ -1567,11 +1680,24 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     quote!(#d)
                 }
             }
-            FieldClassKind::Pending => match shape {
-                ShapeKind::Single => quote!(::ratchet::Pending::new()),
-                ShapeKind::Array => quote!(::std::array::from_fn(|_| ::ratchet::Pending::new())),
-                ShapeKind::Vec => quote!(::std::vec::Vec::new()),
-            },
+            FieldClassKind::Pending => {
+                // Batch fields construct empty (§1 ruling A); reset
+                // and end-of-COMMIT hooks dispatch on the type's own
+                // __cl_invalidate / __cl_clear_consumed (the latter a
+                // no-op: entries persist until drained).
+                let ctor = if is_batch_type(&f.ty) {
+                    quote!(::ratchet::PendingBatch::new())
+                } else {
+                    quote!(::ratchet::Pending::new())
+                };
+                match shape {
+                    ShapeKind::Single => ctor,
+                    ShapeKind::Array => {
+                        quote!(::std::array::from_fn(|_| #ctor))
+                    }
+                    ShapeKind::Vec => quote!(::std::vec::Vec::new()),
+                }
+            }
             FieldClassKind::Next => match shape {
                 ShapeKind::Single => quote!(::ratchet::Next::new()),
                 ShapeKind::Array => quote!(::std::array::from_fn(|_| ::ratchet::Next::new())),
@@ -1724,12 +1850,14 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             } else {
                 quote!(None)
             };
+            let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
             quote!(::ratchet::FieldInfo {
                 name: #fname.to_string(),
                 class: #class,
                 vis: #fvis,
                 shape: #shape,
                 paired_state: #paired,
+                batch: #batch,
                 embedded: {
                     use ::ratchet::EmbeddedDispatch as _;
                     ::ratchet::EmbeddedProbe(&rc.borrow().#n).__cl_embedded()
@@ -2105,9 +2233,18 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                     None => quote!(true),
                 };
                 // Derived-rdy slot checks: set-writes minus consume-before-set.
+                // Batch pushes (§3 ruling A) get the capacity check
+                // below instead of the slot check.
                 let mut checks: Vec<TokenStream2> = Vec::new();
                 let mut seen_checks: Vec<(String, ElemKind)> = Vec::new();
                 for (field, elem) in &derived.set_writes {
+                    if derived
+                        .batch_checks
+                        .iter()
+                        .any(|(f, e, _, _)| f == field && e == elem)
+                    {
+                        continue;
+                    }
                     if derived
                         .consume_before_set
                         .iter()
@@ -2135,6 +2272,35 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                     };
                     checks.push(check);
                 }
+                // Batch capacity checks (§3 ruling A): room for the
+                // pushes before any dominating drain, capacity for
+                // each later drain-separated segment. One push site
+                // and no drain is the usual shape: `len() < N`.
+                for (field, elem, initial, segment_max) in &derived.batch_checks {
+                    let f_ident = format_ident!("{}", field);
+                    let access = match elem {
+                        ElemKind::Whole => quote!(self.#f_ident),
+                        ElemKind::Index(i) => quote!(self.#f_ident[#i]),
+                        ElemKind::Family => {
+                            let idx_ident =
+                                format_ident!("{}", family_param.as_ref().unwrap());
+                            quote!(self.#f_ident[#idx_ident])
+                        }
+                    };
+                    if *initial > 0 {
+                        checks.push(quote!(
+                            ::ratchet::SlotCheck::__cl_has_room(&#access, #initial)
+                        ));
+                    }
+                    if *segment_max > 0 {
+                        checks.push(quote!(
+                            ::ratchet::SlotCheck::__cl_capacity_at_least(
+                                &#access,
+                                #segment_max
+                            )
+                        ));
+                    }
+                }
                 // Checked-helper calls (§2 single-field form): whether
                 // the helper set-writes the named field is known only
                 // from its descriptor, so the derived-rdy slot check
@@ -2142,28 +2308,53 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                 for (field, elem, desc) in &derived.helper_calls {
                     let f_ident = format_ident!("{}", field);
                     let elem_tokens = elem.tokens();
-                    let slot_check = match elem {
-                        ElemKind::Whole => {
-                            quote!(::ratchet::SlotCheck::__cl_all_free(&self.#f_ident))
-                        }
-                        ElemKind::Index(i) => {
-                            quote!(::ratchet::SlotCheck::__cl_all_free(&self.#f_ident[#i]))
-                        }
+                    let slot_access = match elem {
+                        ElemKind::Whole => quote!(self.#f_ident),
+                        ElemKind::Index(i) => quote!(self.#f_ident[#i]),
                         ElemKind::Family => {
                             let idx_ident =
                                 format_ident!("{}", family_param.as_ref().unwrap());
-                            quote!(::ratchet::SlotCheck::__cl_all_free(&self.#f_ident[#idx_ident]))
+                            quote!(self.#f_ident[#idx_ident])
                         }
                     };
+                    let slot_check =
+                        quote!(::ratchet::SlotCheck::__cl_all_free(&#slot_access));
                     checks.push(quote!({
                         let mut __cl_scratch = ::ratchet::Summary::new();
                         #desc(&mut __cl_scratch, #field, #elem_tokens);
-                        !__cl_scratch.set_writes.iter().any(|__r| __r.field == #field)
-                            || __cl_scratch
-                                .consume_before_set
+                        // Batch pushes through the helper (§3 ruling
+                        // A): room for the helper's push sites, or
+                        // capacity if it drains before pushing on
+                        // every path. Slot sets keep the slot check.
+                        let __cl_pushes = __cl_scratch
+                            .batch_pushes
+                            .iter()
+                            .filter(|__r| __r.field == #field)
+                            .count();
+                        let __cl_freed = __cl_scratch
+                            .consume_before_set
+                            .iter()
+                            .any(|__r| __r.field == #field);
+                        if __cl_pushes > 0 {
+                            if __cl_freed {
+                                ::ratchet::SlotCheck::__cl_capacity_at_least(
+                                    &#slot_access,
+                                    __cl_pushes,
+                                )
+                            } else {
+                                ::ratchet::SlotCheck::__cl_has_room(
+                                    &#slot_access,
+                                    __cl_pushes,
+                                )
+                            }
+                        } else {
+                            !__cl_scratch
+                                .set_writes
                                 .iter()
                                 .any(|__r| __r.field == #field)
-                            || #slot_check
+                                || __cl_freed
+                                || #slot_check
+                        }
                     }));
                 }
                 let derived_check = if checks.is_empty() {
@@ -2331,6 +2522,10 @@ pub struct PureCtx {
 #[derive(Default)]
 struct PureFnInfo {
     ops: Vec<&'static str>,
+    // push() sites through the tracked parameter (§3 ruling A):
+    // the descriptor emits one HelperOp::Push per site so derived
+    // rdy counts room for all of them.
+    push_count: usize,
     nested: Vec<TokenStream2>,
     // Descriptor paths of every checked-helper call in the body
     // (value-returning included), referenced from this function's
@@ -2340,17 +2535,21 @@ struct PureFnInfo {
 
 fn descriptor_fn(vis: &Visibility, name: &Ident, info: &PureFnInfo) -> TokenStream2 {
     let desc_name = format_ident!("__cl_summary_{}", name);
-    let ops: Vec<TokenStream2> = info
+    let mut ops: Vec<TokenStream2> = info
         .ops
         .iter()
         // TryConsume is an internal derivation mark (it already
-        // charged Consume); it is not a HelperOp.
-        .filter(|op| **op != "TryConsume")
+        // charged Consume); it is not a HelperOp. Push is expanded
+        // per site below.
+        .filter(|op| **op != "TryConsume" && **op != "Push")
         .map(|op| {
             let op_ident = format_ident!("{}", op);
             quote!(::ratchet::HelperOp::#op_ident)
         })
         .collect();
+    for _ in 0..info.push_count {
+        ops.push(quote!(::ratchet::HelperOp::Push));
+    }
     let nested = &info.nested;
     let refs = &info.refs;
     quote!(
@@ -2838,19 +3037,23 @@ impl PureWalk<'_> {
     fn finalize(&mut self) {
         // §3 consume-before-set inside the helper: a top-level
         // try_consume() dominating every set frees the slot on every
-        // path, so the caller's derived rdy excludes it.
+        // path, so the caller's derived rdy excludes it. Likewise a
+        // top-level drain() dominating every push empties the batch
+        // on every path (§3 ruling A).
         let sets: Vec<usize> = self
             .op_seq
             .iter()
-            .filter(|(op, _, _)| *op == "Set")
+            .filter(|(op, _, _)| *op == "Set" || *op == "Push")
             .map(|(_, _, o)| *o)
             .collect();
-        // Only the try_consume form frees unconditionally; a plain
-        // consume() needs a guard validity test the helper cannot
-        // see, so it is not excluded here.
+        // Only the try_consume/drain forms free unconditionally; a
+        // plain consume() needs a guard validity test the helper
+        // cannot see, so it is not excluded here.
         let freed = !sets.is_empty()
             && self.op_seq.iter().any(|(op, top, o)| {
-                *op == "TryConsume" && *top && sets.iter().all(|s| o < s)
+                (*op == "TryConsume" || *op == "Drain")
+                    && *top
+                    && sets.iter().all(|s| o < s)
             });
         if freed && !self.info.ops.contains(&"ConsumeBeforeSet") {
             self.info.ops.push("ConsumeBeforeSet");
@@ -2960,6 +3163,13 @@ impl PureWalk<'_> {
                 if self.is_tracked(&mc.receiver) {
                     let op = match method.as_str() {
                         "set" => Some("Set"),
+                        // Batch ops (§1 ruling A) through the tracked
+                        // parameter, charged like their slot analogues.
+                        "push" => Some("Push"),
+                        "drain" | "clear" => Some("Drain"),
+                        "len" | "is_empty" | "is_full" | "capacity" => {
+                            Some("ControlTest")
+                        }
                         "consume" => Some("Consume"),
                         "try_consume" => Some("TryConsume"),
                         "peek" => Some("Peek"),
@@ -2977,6 +3187,10 @@ impl PureWalk<'_> {
                             // mark for consume-before-set derivation.
                             self.push_op("Consume", top);
                             self.push_op("TryConsume", top);
+                        }
+                        Some("Push") => {
+                            self.info.push_count += 1;
+                            self.push_op("Push", top);
                         }
                         Some(op) => self.push_op(op, top),
                         None => {
@@ -3114,7 +3328,8 @@ impl PureWalk<'_> {
                 Ok(())
             }
             Expr::ForLoop(f) => {
-                self.expr(&f.expr, false)?;
+                // Header executes once: see Deriver::walk_expr.
+                self.expr(&f.expr, top)?;
                 self.block(&f.body, false)
             }
             Expr::While(w) => {
@@ -4178,8 +4393,40 @@ fn slot_describe(
     bound: &[String],
     path: &TokenStream2,
     out: &TokenStream2,
+    // Capacity expression for a batch element (§9.1 ruling A): the
+    // entry count is a registration-time value, read off the live
+    // component in the describe closure.
+    cap_expr: Option<&TokenStream2>,
 ) -> TokenStream2 {
     match class {
+        FieldClassKind::Pending if inner_of(elem, "PendingBatch").is_some() => {
+            // Batch (§9.1): `<name>.len` (occupancy, width enough for
+            // the capacity) plus `<name>.entries[i]` payload per
+            // capacity slot, stale beyond len, x before first write.
+            let inner = inner_of(elem, "PendingBatch").unwrap();
+            let entry = describe_dispatch(&inner, bound, path, out);
+            let cap = cap_expr.expect("batch describe needs capacity");
+            quote!(
+                {
+                    let __cl_cap = #cap;
+                    let __cl_w =
+                        (usize::BITS - __cl_cap.leading_zeros()).max(1);
+                    #path.push(::std::string::String::from("len"));
+                    #out.push(::ratchet::TraceSignalDef {
+                        path: #path.clone(),
+                        width: __cl_w,
+                        kind: ::ratchet::TraceKind::Logic,
+                        enum_names: ::std::option::Option::None,
+                    });
+                    #path.pop();
+                    for __cl_i in 0..__cl_cap {
+                        #path.push(::std::format!("entries[{}]", __cl_i));
+                        #entry
+                        #path.pop();
+                    }
+                }
+            )
+        }
         FieldClassKind::Pending => {
             let inner = inner_of(elem, "Pending").unwrap_or_else(|| elem.clone());
             let payload = describe_dispatch(&inner, bound, path, out);
@@ -4239,6 +4486,29 @@ fn slot_sample(
     out: &TokenStream2,
 ) -> TokenStream2 {
     match class {
+        FieldClassKind::Pending if inner_of(elem, "PendingBatch").is_some() => {
+            let inner = inner_of(elem, "PendingBatch").unwrap();
+            let entry = sample_opt_dispatch(
+                &inner,
+                bound,
+                &quote!((#access).__cl_trace_entry(__cl_i)),
+                out,
+            );
+            quote!(
+                {
+                    let __cl_cap = (#access).capacity();
+                    let __cl_w =
+                        (usize::BITS - __cl_cap.leading_zeros()).max(1);
+                    #out.push(::ratchet::trace::leaf_bits(
+                        (#access).len() as u128,
+                        __cl_w,
+                    ));
+                    for __cl_i in 0..__cl_cap {
+                        #entry
+                    }
+                }
+            )
+        }
         FieldClassKind::Pending => {
             let inner = inner_of(elem, "Pending").unwrap_or_else(|| elem.clone());
             let payload =
@@ -4307,7 +4577,8 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
     };
     let (describe_body, sample_body) = if per_element {
         let elem = elem_of(&f.ty).unwrap_or_else(|| f.ty.clone());
-        let d = slot_describe(f.class, &elem, bound, &path, &out);
+        let cap_expr = quote!(rc.borrow().#n[__cl_i].capacity());
+        let d = slot_describe(f.class, &elem, bound, &path, &out, Some(&cap_expr));
         let s = slot_sample(f.class, &elem, bound, &quote!(__cl_elem), &out);
         (
             quote!(
@@ -4326,7 +4597,8 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
             ),
         )
     } else {
-        let d = slot_describe(f.class, &f.ty, bound, &path, &out);
+        let cap_expr = quote!(rc.borrow().#n.capacity());
+        let d = slot_describe(f.class, &f.ty, bound, &path, &out, Some(&cap_expr));
         let s = slot_sample(f.class, &f.ty, bound, &quote!(__cl_comp.#n), &out);
         (
             quote!(

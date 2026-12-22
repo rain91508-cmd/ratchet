@@ -18,7 +18,7 @@ or witness) or restructure, never reorder code around it.
 ## 1. Components and fields
 
 ```rust
-use ratchet::{bind, Bits, Caller, Next, Pending, Poison, Sim};
+use ratchet::{bind, Bits, Caller, Next, Pending, PendingBatch, Poison, Sim};
 use ratchet::{cl_component, cl_impl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +57,7 @@ Field classes — choose by lifetime:
 |---|---|---|---|
 | `#[state(default = e)]` | register / architectural state | `#[commit]`, auto-commit | all phases |
 | `#[state(uninit)]` | memory contents, no reset value | `#[commit]` via `.set(v)` | `.get()`; read-before-write panics (poison) |
-| `#[pending]` | one in-flight hand-off, `Pending<T: Copy>` | callee / `#[once]` set | peek/consume, any phase |
+| `#[pending]` | one in-flight hand-off, `Pending<T: Copy>`; or a capped request batch, `PendingBatch<T: Copy, N>` | callee / `#[once]` set/push | peek/consume, drain; batch `len()` is control state |
 | `#[next]` | this cycle's next value, `Next<T: Copy>` | one `#[once]` block | `#[once]`, `#[commit]` |
 | `#[caller]` | downstream interface handle | `bind` at construct | `#[once]` calls only |
 | plain (no attribute) | config, tables, subcomponent handles | construct only | all phases (read-only) |
@@ -76,7 +76,8 @@ structs/enums/tuples of fixed-size parts. No `Vec`, `HashMap`, `String`, `Box`, 
 pointers, raw pointers, interior mutability (`RefCell`/`Cell`/`Rc`/`Mutex`/atomics) in component
 fields. A bounded collection is a fixed array plus an explicit `#[state]` count; associative
 lookup is a fixed array searched explicitly.
-- The one sanctioned dynamic shape: `Vec<Pending<T>>` / `Vec<Next<T>>` / `Vec<Caller<A, R>>`
+- The one sanctioned dynamic shape: `Vec<Pending<T>>` / `Vec<PendingBatch<T, N>>` /
+`Vec<Next<T>>` / `Vec<Caller<A, R>>`
 sized in `construct` and frozen before registration (slot/caller arrays); never resize after.
 Sizes come from const generics or construct arguments; structure cannot change during simulation
 — model occupancy with counts and valid bits.
@@ -129,15 +130,19 @@ Derived `rdy` — you do not compute readiness by hand:
 ```
 rdy(method) = (every pending slot the body set-writes is
                invalid-or-consumed)
+              ∧ (every batch the body pushes to has room:
+               len() < N for one push)
               ∧ explicit guard
 ```
 
 - A slot the body frees on every path before setting (dominating `try_consume()`, or dominating
 `consume()` plus a guard implying entry validity) is excluded — replace-style methods stay
-ready.
-- Explicit guard: `#[callee(rdy = expr)]`. The expression may read `#[state]` fields and test
-pending `valid()`/`consumed()`; never payload values. Example: `rdy = self.count < N as u32 ||
-self.pop_req.valid()`.
+ready. Likewise pushes after a dominating `drain()` need only batch capacity.
+- Explicit guard: `#[callee(rdy = expr)]`. The expression may read `#[state]` fields, test
+pending `valid()`/`consumed()`, and read batch occupancy (`batch.len()`/`is_empty()`/`is_full()`
+— control state); never payload values or batch entries. Example: `rdy = self.count < N as u32 ||
+self.pop_req.valid()`. Free-capacity example: `rdy = self.free_count > self.alloc_batch.len() +
+self.insert_batch.len()` (spell with `>` so the guard cannot underflow).
 - Return values are synchronous: `deq() -> T` returns in the call cycle. A send-style method
 returns `()`.
 - A callee body may set/peek/consume its own slots and read state. It may not call caller
@@ -277,6 +282,61 @@ actions touching provably disjoint elements are still rejected (two sets / two c
 thread or per-port pending state belongs in an array of components, one per thread, each with
 its own slot fields — disjointness by construction. A shared slot array is fine when one action
 owns all elements (arbiter, delay-pipe chain).
+
+### Pending batches: capped callees and free capacity
+
+`PendingBatch<T, N>` on a `#[pending]` field is a fixed-capacity FIFO of pending requests whose
+**occupancy is control state**: `len()`/`is_empty()`/`is_full()`/`capacity()` are guard-readable,
+entries are payload (sealed from guards). Use it when several callees buffer requests that one
+`#[commit]` applies, with a per-cycle cap and/or shared free capacity — the shape where a
+hand-written count in payload would make `rdy()` lie.
+
+```rust
+#[cl_component]
+pub struct Allocator {
+    #[state(default = 8)]
+    pub free_count: usize,
+    #[pending(vis = bypass)]
+    pub alloc_batch: PendingBatch<AllocReq, 2>,   // cap 2 per drain cycle
+    #[pending]
+    pub insert_batch: PendingBatch<InsertReq, 2>,
+}
+
+#[cl_impl]
+impl Allocator {
+    // Derived rdy adds the alloc cap (len() < 2); the guard adds
+    // free capacity net of both batches' reservations. try_call is
+    // None exactly at cap / exhaustion, with no side effects.
+    #[callee(rdy = self.free_count
+                   > self.alloc_batch.len() + self.insert_batch.len(),
+             vis = bypass)]
+    pub fn alloc(&mut self, req: AllocReq) {
+        self.alloc_batch.push(req);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        for req in self.alloc_batch.drain() {   // oldest first, owns a copy
+            // apply to state; free_count -= 1; ...
+        }
+        for req in self.insert_batch.drain() { /* ... */ }
+    }
+}
+```
+
+- `push(v)` on a full batch panics (like set-on-valid); derived `rdy` includes capacity, so a
+caller that established readiness never reaches it. Multiple push sites in one body need room
+for all of them; a dominating `drain()` before the pushes reduces the conjunct to capacity.
+- **Persist until drained**: no end-of-COMMIT clearing, no epoch. Per-cycle cap = the consumer
+drains every `#[commit]`. Reset empties. `clear()` discards unread (explicit drop).
+- **Unique consumer**: at most one drain/clear action per batch, elaboration-checked. Entry
+reads (`as_slice()`/`iter()`/`batch[i]`) are payload: bodies only, never guards.
+- Ordering: push vs `len()` reader is observable — declare `vis` (bypass: reader sees new
+occupancy; pipe: carried-over) or witness it. Cross-reading guards (alloc/insert each reading
+both lens) cycle under `vis = bypass` on both; witness the order instead
+(`sim.order_before(.., "alloc", .., "insert")`), matching the call order in the one calling
+action. Two pushers into one batch are legal if sequenced.
+- Tracing: `<name>.len` + `<name>.entries[i]…` (stale beyond len, x before first write).
 
 ## 4. Once, commit, next, and the schedule
 
@@ -692,7 +752,8 @@ sim.trace_finish().expect("trace finish");
   `sim.add_named("fetch", ..)` (dots nest: `"top.fetch"`); unnamed components trace under
   their type name. Do this in every construct — it is the waveform scope path.
 - Signals: state/plain = value; pending = `<name>.valid` / `.consumed` / `.payload…` (payload
-  stale when invalid); next = `<name>.valid` / `.value…`; poison = `<name>.init` / `.value…`
+  stale when invalid); batch = `<name>.len` / `.entries[i]…` (stale beyond len); next =
+  `<name>.valid` / `.value…`; poison = `<name>.init` / `.value…`
   (x while uninit). Interfaces live at the callee: `<comp>.<method>.rdy` (end-of-tick
   readiness), `.call` strobe (1 in firing cycles), argument under its parameter name
   (`enq.msg.pc`), `.ret…`. Family methods per index: `recv[0].call`.

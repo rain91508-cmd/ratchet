@@ -97,6 +97,16 @@ pub enum HelperOp {
     /// A dominating `try_consume()` before the set (§3): the slot is
     /// freed on every path, excluded from derived `rdy`.
     ConsumeBeforeSet,
+    /// `push()` on a `PendingBatch` (§1 ruling A): charged as a
+    /// set-write plus one batch-push site (derived `rdy` capacity
+    /// conjunct counts sites, §3). Emitted once per push site.
+    Push,
+    /// `drain()` / `clear()` on a `PendingBatch`: charged as a
+    /// consume-write (unique consumer, §1).
+    Drain,
+    /// `len()` / `is_empty()` / `is_full()` / `capacity()` on a
+    /// `PendingBatch`: a control read (§4), guard-legal.
+    ControlTest,
     /// Unclassifiable use of the parameter: charged conservatively
     /// with all parts for the field.
     All,
@@ -110,6 +120,14 @@ pub struct Summary {
     pub valid_tests: Vec<SlotRef>,
     pub peeks: Vec<SlotRef>,
     pub consumed_tests: Vec<SlotRef>,
+    /// Batch occupancy reads (`len()`/`is_empty()`/`is_full()`/
+    /// `capacity()`, §1 ruling A): control reads, the valid-test
+    /// analogue for `PendingBatch`. Guard-legal; entries stay payload.
+    pub control_tests: Vec<SlotRef>,
+    /// One entry per `push()` site on a batch (not deduplicated):
+    /// derived `rdy` requires room for this many entries (§3).
+    /// Each push also appears once in `set_writes`.
+    pub batch_pushes: Vec<SlotRef>,
     pub set_writes: Vec<SlotRef>,
     pub consume_writes: Vec<SlotRef>,
     pub payload_writes: Vec<SlotRef>,
@@ -166,6 +184,22 @@ impl Summary {
                 HelperOp::Read => self.field_reads.push(field.to_string()),
                 HelperOp::Write => self.helper_writes.push(r.clone()),
                 HelperOp::ConsumeBeforeSet => self.consume_before_set.push(r.clone()),
+                HelperOp::Push => {
+                    if !self.set_writes.contains(&r) {
+                        self.set_writes.push(r.clone());
+                    }
+                    self.batch_pushes.push(r.clone());
+                }
+                HelperOp::Drain => {
+                    if !self.consume_writes.contains(&r) {
+                        self.consume_writes.push(r.clone());
+                    }
+                }
+                HelperOp::ControlTest => {
+                    if !self.control_tests.contains(&r) {
+                        self.control_tests.push(r.clone());
+                    }
+                }
                 HelperOp::All => self.helper_mut.push(field.to_string()),
             }
         }
@@ -302,6 +336,11 @@ pub struct FieldInfo {
     /// For a `#[next]` field `x_next`, the paired `#[state]` field `x`
     /// if it exists.
     pub paired_state: Option<String>,
+    /// This `#[pending]` field holds `PendingBatch` storage (§1
+    /// ruling A), not two-bit slots: push is not set (two pushers
+    /// sequenced by vis/witness are a valid lifecycle, §5), and
+    /// occupancy is control state.
+    pub batch: bool,
     /// Embedded component / handle references in this field, found
     /// by [`EmbeddedDispatch`] at registration; validated at
     /// elaboration (embedded-by-value and foreign-`Sim` handles

@@ -1,5 +1,12 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.10)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.11)
 
+v0.11 (2026-12-22): batch occupancy as control state **[ruling A]** —
+`PendingBatch<T, N>` (§1): `len()` is guard-readable, derived `rdy`
+includes capacity, entries stay payload (§3); push/drain/len-test
+summary kinds and observable pairs (§4, §5); `.len` + entries tracing
+(§9.1). Motivated by Nova's StorageManager, whose per-cycle caps and
+free-capacity readiness could not be reflected in `rdy()` while
+occupancy was payload.
 v0.10 (2026-12-21): FST waveform tracing ruled and built (§9.1):
 dump-everything by default, end-of-tick sampling, pending/next/
 interface signal conventions, exclude filter, trace windows.
@@ -120,7 +127,7 @@ Field classes replace PyMTL3's naming prefixes (`state_*`, `pending_*`,
 | Class | PyMTL3 | Written by | Read by | Lifetime |
 |---|---|---|---|---|
 | `#[state]` | `state_*` | `#[commit]` only | callee methods, `#[once]`, `#[commit]` | across cycles |
-| `#[pending]` | `pending_*` | callee methods, `#[once]` | callee methods, `#[once]`, `#[commit]` | until consumed; cleared at COMMIT |
+| `#[pending]` | `pending_*` | callee methods, `#[once]` | callee methods, `#[once]`, `#[commit]` | until consumed/drained; consumed slots cleared at COMMIT, batches persist until drained |
 | `#[next]` | `next_*` | `#[once]` only | `#[once]`, `#[commit]` | one cycle, committed at the edge |
 
 ### State defaults — there is no reset branch
@@ -291,6 +298,80 @@ Rules:
   sequence edges for every reader automatically (§5). Undeclared
   slots fall back to witness assertions or ambiguity rejection
   (§5).
+
+### Pending batches — occupancy is control state **[ruling A, 2026-12-22]**
+
+A `#[pending]` field may instead have type `PendingBatch<T, N>`
+(`T: Copy`): a fixed-capacity FIFO of pending entries whose
+**occupancy is control state**, like a slot's valid/consumed bits,
+while the entries themselves are payload. This is the form for
+buffered request batches with a per-cycle cap — several callees
+append, one `#[commit]` applies — where readiness must reflect both
+the cap and shared free capacity. While occupancy was payload, a
+guard could not read it (§3), so `rdy()` could not reflect either
+and a caller trusting `rdy()` could panic inside the call; ruling A
+closes that by making the count control, not by letting guards read
+payload generally (rejected: payload stays sealed) and not by a
+capacity return value (`try_call` already is that, done right).
+
+```rust
+#[pending(vis = bypass)]
+alloc_batch: PendingBatch<AllocReq, 2>,   // cap 2 per drain cycle
+
+batch.push(v);       // append; push on a full batch is a hard error,
+                     // like set() on a valid unconsumed slot
+batch.len()          // -> usize: occupancy — CONTROL state,
+                     // guard-readable (§3)
+batch.is_empty()     // control tests, guard-readable
+batch.is_full()
+batch.capacity()     // -> usize: N
+batch.as_slice()     // -> &[T]: live entries, oldest first — payload
+batch.iter()         // payload; batch[i] likewise (panics i >= len)
+batch.drain()        // claim all entries, oldest first, and empty;
+                     // the iterator owns a copy, so #[commit] can
+                     // apply entries while writing state:
+                     //   for req in self.batch.drain() { .. }
+                     // Draining an empty batch yields nothing.
+batch.clear()        // discard all entries unread — the explicit
+                     // drop, never a silent clear
+```
+
+Rules:
+
+- **Lifecycle: persist until drained.** The batch generalizes the
+  two-bit slot with the count replacing valid/consumed, and keeps
+  the slot's lifetime rule: entries persist across cycles until the
+  consumer drains or clears them. There is **no end-of-COMMIT
+  clearing and no epoch flip**. A per-cycle batch is one whose
+  consumer drains it in every `#[commit]` — the model's stated
+  choice, not a second lifecycle rule the elaborator must police
+  (a batch drained only when state says so, or accumulated over
+  several cycles, is the same mechanism). Reset empties the batch
+  and drops stale entries (§6, §9.1).
+- **At most one drain/clear action per batch** (unique consumer,
+  as for slots), checked at elaboration from the derived summaries
+  (§4): drain/clear is the consume-write analogue. Everyone else
+  reads entries with `as_slice()`/`iter()`/`batch[i]`. A callee
+  that drains before pushing (refill, §3) is therefore the batch's
+  consumer; it cannot coexist with a `#[commit]` drain.
+- **Push is the set-write analogue** (§4): phase rules follow
+  (push in callee/`#[once]`, never `#[commit]`; drain/clear in any
+  phase the unique consumer lives in), the visibility class is
+  declared on the field or the pushing callee as for slots, and
+  each pushing callee has its one unique call site (§3). Several
+  pushers into one batch are legal — push → push is a valid
+  lifecycle, occupancy accumulating — provided their order is
+  witnessed (§5), since entry order and `len()` readers observe it.
+- **Occupancy reads are control reads** (§4): `len()`/`is_empty()`/
+  `is_full()`/`capacity()` charge a *len-test*, the valid-test
+  analogue, and are legal in guards with arithmetic over state and
+  other batches' lengths (§3). Entry access charges a payload read
+  and is rejected in guards, exactly as `peek()` is.
+- Arrays and frozen vecs of batches (`[PendingBatch<T, N>; M]`,
+  `Vec<PendingBatch<T, N>>`) follow the slot shapes; indexed access
+  widens to the whole field (§4). Spell the type
+  `PendingBatch<T, N>` directly — derivation is syntactic, and an
+  alias hides the batch as it would hide a slot.
 
 ### Fixed-size storage — no dynamic containers
 
@@ -521,7 +602,7 @@ references reject, including alias-hidden
 (`type Hidden = RefCell<u64>`) and foreign-struct storage.
 Ratchet runtime types are checked by payload arguments only;
 `Vec` is allowed only as the frozen
-`Vec<Pending|Next|Caller<...>>` shape. (2) **behavior, MIR-level**
+`Vec<Pending|PendingBatch|Next|Caller<...>>` shape. (2) **behavior, MIR-level**
 — MIR of every marked action/pure fn is walked, recursing through
 the local call graph with trait impls resolved to concrete
 instances, so impure `Add`/`==`/index/`Drop`/`Clone` impls and
@@ -574,6 +655,9 @@ rdy(method) = (every #[pending] slot in the method's derived
                *set-write* set (§4) is currently invalid or
                consumed, excluding slots the body consumes
                before setting)
+              ∧ (every batch the body pushes to has room for the
+               body's pushes — `len() < N` for the usual one-push
+               callee (§1 ruling A))
               ∧ (the method's explicit guard, if any)
 ```
 
@@ -603,14 +687,44 @@ method per target.
 
 The derived half — the half PyMTL3 modelers write by hand, and get
 wrong (R20: a guard that forgets to check pending-slot availability
-silently loses requests) — is never written again. The explicit
-guard, written with `#[callee(rdy = ...)]`, ranges over `#[state]`
-**and pending tests** (`slot.valid()` and `slot.consumed()` —
-never payload values): readiness that is a disjunction over state
-and pending exists and must be expressible, e.g. a bypass queue's
-`deq`, ready when `count > 0 || push_req.valid()`. Pending tests
-in the guard join `rdy`'s read set (§4) with their read kinds,
-so §5 orders them against sets and consumes like any other read.
+silently loses requests) — is never written again. For a batch the
+derived conjunct counts the body's push sites: room for that many
+entries (`len() + pushes <= N`), minus the freed-on-every-path
+analogue — pushes after a dominating `drain()`/`clear()` (top-level,
+including a `for req in self.batch.drain()` header, which executes
+once before the body) need only capacity, the drain having emptied
+the batch on every path; pushes before the first dominating drain
+still need room as found. A conditional drain dominates nothing.
+Push sites are counted, not executions (§4's loop rule): a push in
+a loop is one site, and the full-batch fault polices executions.
+The explicit guard, written with `#[callee(rdy = ...)]`, ranges over
+`#[state]`, **pending tests** (`slot.valid()` and
+`slot.consumed()`), and **batch occupancy** (`batch.len()`,
+`is_empty()`, `is_full()`, `capacity()` — control state, §1 ruling
+A) — never payload values or batch entries. Readiness that is a
+disjunction over state and pending exists and must be expressible,
+e.g. a bypass queue's `deq`, ready when
+`count > 0 || push_req.valid()`; and free-capacity readiness is
+arithmetic over occupancy, e.g. an allocator whose reservations in
+two batches count against free entries:
+
+```rust
+#[callee(rdy = self.free_count
+               > self.alloc_batch.len() + self.insert_batch.len())]
+pub fn alloc(&mut self, req: AllocReq) {
+    self.alloc_batch.push(req);   // derived half adds alloc cap
+}
+```
+
+(spelled with `>` so the guard itself cannot underflow; the
+subtraction form `free_count - alloc.len() - insert.len() > 0` is
+the same test where the invariant `free_count >= reservations` is
+already established). Pending tests and len-tests in the guard join
+`rdy`'s read set (§4) with their read kinds, so §5 orders them
+against sets, pushes, consumes, and drains like any other read.
+`try_call` semantics are unchanged: `rdy` false ⟺ `None`, no side
+effects — now including at a batch cap and at free-capacity
+exhaustion, which is the point of ruling A.
 
 ```rust
 impl QueueCL<T, N> {
@@ -813,11 +927,17 @@ is for bypass-class hand-offs.
   parts: *reads*, *set-writes*, *consume-writes*, *payload-writes*
   (§1), *next-writes*, and *next-takes* (§1); and per pending slot
   it marks *consume-before-set* (§3) — the slot is freed on every
-  path before each set. Reads are split **by kind** —
-  *valid-tests*, *peeks* (payload reads), and *consumed-tests* —
-  because §5's observable pairs are stated over kinds: a
+  path before each set. Batch operations charge the analogues
+  (§1 ruling A): `push` a set-write (plus a per-site push count for
+  the derived-`rdy` capacity conjunct, §3), `drain`/`clear` a
+  consume-write, entry access a payload read. Reads are split
+  **by kind** — *valid-tests*, *peeks* (payload reads),
+  *consumed-tests*, and *len-tests* (batch occupancy, control
+  reads) — because §5's observable pairs are stated over kinds: a
   consumed-test observes the consume, a peek observes a
-  payload-write, a valid-test observes neither. The distinctions matter:
+  payload-write, a valid-test observes neither, and a len-test
+  observes both push and drain (occupancy changes under each,
+  unlike validity under consume). The distinctions matter:
   derived `rdy` (§3) ranges over set-writes minus
   consume-before-set slots, while the schedule (§5) uses all six
   parts. Rules:
@@ -854,10 +974,11 @@ is for bypass-class hand-offs.
     the containing block's schedule slot (§5).
   - The read set of a `rdy` evaluation (`M(x.rdy)`, and the guard
     evaluation inside `try_call`) is the explicit guard's reads
-    (state reads and pending-validity tests, §3) **union the
-    validity and consumed state of every slot in x's set-write
-    set** — the derived pending half of `rdy` (§3) is a real
-    read, and §5 orders other actions against it.
+    (state reads, pending-validity tests, and batch len-tests, §3)
+    **union the validity and consumed state of every slot in x's
+    set-write set, and the occupancy of every batch it pushes to**
+    — the derived pending half of `rdy` (§3) is a real read, and
+    §5 orders other actions against it.
   - A body that reaches `#[pending]`/`#[next]` storage through raw
     pointers or `unsafe`, bypassing the phase view, forfeits
     derivation: it is rejected, unless it carries a declared set
@@ -911,7 +1032,21 @@ dependency edges are:
   vs `rdy` evaluation, and vs a later set** (the claim is
   observed by all three). Valid-tests and peeks are
   unobservable against consume and against each other, and
-  need no witness. Two actions on one slot whose relative
+  need no witness. A batch (§1 ruling A) runs the same machinery
+  with push as set and drain/clear as consume, plus one pair the
+  slot does not have: **len-test vs drain/clear** is observable
+  (draining changes occupancy, where consuming does not change
+  validity), and push vs len-test is observable by the set rule —
+  so a `vis` class sequences the pusher against every `len()`
+  reader (`bypass`: pusher first, reader sees the new occupancy;
+  `pipe`: reader first, carried-over occupancy), and an
+  unwitnessed pusher/len-reader pair is ambiguous and rejected.
+  Push → push is a valid batch lifecycle (no consume-between
+  rule); two pushers still need their order witnessed, by `vis`
+  where it does not cycle or by an `order` assertion — the
+  cross-reading-guards shape (alloc and insert each reading both
+  batches' lengths) cycles under `vis = bypass` on both and is
+  witnessed instead, as in Nova's `declare_schedule`. Two actions on one slot whose relative
   order is observable and witnessed by nothing are an
   elaboration error — the model is ambiguous, and ambiguity is
   rejected, not scheduled. Two sets with no consume sequenced
@@ -1063,7 +1198,10 @@ tick():
   ONCE or in that COMMIT — and otherwise carries to the next
   cycle, exactly as a PyMTL3 pending slot that no block consumed
   this cycle. Validity ends only by a consume taking effect at
-  COMMIT (or reset) — §1.
+  COMMIT (or reset) — §1. A batch's occupancy has no COMMIT
+  clearing at all: entries persist until the unique consumer
+  drains/clears them (§1 ruling A), so a `#[commit]` drain sees
+  everything pushed since the last drain, whenever that was.
 - Synchronous reset only, and it is generated (§1): defaults are
   applied, pendings invalidated, `#[next]` valid bits cleared.
   `#[commit]` never sees reset.
@@ -1289,7 +1427,11 @@ header's end-time is finalized at finish, as the format requires).
 - **Signals per field**: `#[state]` and plain fields dump their
   value; `#[pending]` dumps `<name>.valid`, `<name>.consumed`, and
   `<name>.payload…` (payload held stale when invalid, valid bit
-  alongside; x before the first set and after reset); `#[next]`
+  alongside; x before the first set and after reset); a batch
+  dumps `<name>.len` (occupancy, width enough for the capacity)
+  and `<name>.entries[i]…` per capacity slot (entries held stale
+  beyond `len`, x before the first write to that index and after
+  reset); `#[next]`
   dumps `<name>.valid` and `<name>.value…` (stale likewise);
   `Poison<T>` state dumps `<name>.init` and `<name>.value…` (x while
   uninit). Caller fields dump nothing themselves — the interface
