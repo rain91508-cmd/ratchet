@@ -74,7 +74,16 @@ the clock edge under `` `ifdef RATCHET_SV_ASSERT `` (D3/D5);
 synthesis wraps/truncates. Div/mod sites are collected into the
 mandatory cost report (D4), also printed in the generated header.
 Blackbox components (D8) emit a port-group shell with stub assigns
-so the shell elaborates standalone; the body is external.
+so the shell elaborates standalone; the body is external. Shell
+caller groups are per textual `call`/`try_call`/`rdy` site (per
+caller-array element), site indices in CL schedule + program
+order exactly as synth lowering assigns them, `rdy` sites
+ready-only; a zero-site caller field is a forwarded interface and
+gets no shell group. The shell header lists each caller site's
+form and action, and states the body's obligations (callee
+`ready` = guard conjoined with the derived slot/batch-free
+condition at the callee's schedule point; `ret` meaningful on
+fire).
 
 Every unlowerable shape is a named error, never a silent skip.
 
@@ -103,10 +112,15 @@ printed per run): Bypass/Pipe/Normal queues (N=4, Normal also
 N=2), IncrStage, DelayPipeDeq D=0/1/3, DelayPipeSend D=0/1/3,
 ArbiterCL fixed + round-robin (N=3), SourceCL, FetchCL (demo
 program imem), DecodeCL, ExecuteCL, and fixture components for
-PendingBatch (capped alloc multi-site, len guard + double push),
+PendingBatch (capped alloc multi-site, len guard + double push;
+P3: array of batches + paired array of Next, drain-as-value with
+partial consumption, slice/iter entry reads, freed-before-set +
+drain-segment guard arithmetic — 4 fixtures x 220 cycles),
 pure helpers incl. `&mut` field form, payload enum/struct,
 peek_mut, multi-site callee+caller, Bits<12>, standalone Next
-with take, div/mod cost. Roughly 6,000 component-cycles per tool,
+with take, div/mod cost, consume-before-set / drain-before-push /
+next-peek / tuple-struct-value (HoleStage, 206 cycles), and
+integer `!` + bit-count family (IntStage, 170 cycles). Roughly 7,300 component-cycles per tool,
 each compared cycle-by-cycle under both Verilator and Icarus.
 
 Mutation checks (emitter flags in `EmitConfig.mutations`, mutated
@@ -132,21 +146,25 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | slot-set, slot-consume, slot-peek, slot-valid-test | C+F |
 | slot-peek-mut, slot-payload-write | F (PeekMutStage) |
 | slot-consumed-test, slot-try-consume | Z (fuzzer) |
-| slot-set-sugar | — (emitter lowers it; CL macro rejects assignment sugar, so no CL-valid model exercises it) |
-| consume-before-set (derived-rdy exclusion) | — (lowered; Decode held set is not dominating-try_consume form) |
+| slot-set-sugar | rejected by name (assignment sugar is spec notation; CL elaboration rejects direct assignment to a #[pending] field, emitter now matches) |
+| consume-before-set (derived-rdy exclusion) | F (FreedSegStage guard-implies-valid consume; HoleStage replace) |
 | pending-batch, batch-push, batch-drain, batch-len | F (BatchAlloc, BatchLenGuard) |
-| batch-entry-read, batch-clear | Z (fuzzer; entry read is `batch[i]` index form — `as_slice()[i]` is the named hole below) |
-| drain-before-push | — (lowered; unexercised) |
+| pending-batch-array | F (BatchArrayStage, per-element versioning; `Vec` form emission-only in hierarchy tests, frozen length via `field_len`) |
+| batch-drain-value, batch-slice-value, batch-iter-value | F (BatchDrainValueStage partial-consume writeback; BatchSliceStage slice local entry reads; BatchArrayStage) |
+| batch-drain-next | — (emitter lowers `next()`/`size_hint()` on drain/iter values; CL purity whitelist rejects both, so no CL-valid model exercises it) |
+| batch-entry-read, batch-clear | F+Z (BatchArrayStage `batches[1][0]` + `as_slice()[1]`; BatchSliceStage slice `[i]`/`first`/`last`/`get`/`contains`, clear) |
+| drain-before-push | F (FreedSegStage segment arithmetic; HoleStage flush_push) |
 | derived-rdy-slot | C+F |
-| derived-rdy-batch | F |
+| derived-rdy-batch | F (BatchAlloc, FreedSegStage segment form) |
 | callee-port-group, callee-guard | C+F |
 | callee-family | C (Arbiter recv[i]) |
 | caller-try-call-site | C+F |
 | caller-call-site, caller-rdy-site | Z (fuzzer rdy+call forward variant) |
 | next-auto-commit, next-auto-commit-mux, next-set | C+F |
 | next-standalone, next-valid-test, next-take | F (NextStage) |
-| next-peek | — (lowered; unexercised) |
-| next-set-sugar | — (same CL-macro asymmetry as slot-set-sugar) |
+| next-array | F (BatchArrayStage paired `[Next<u64>; 2]` elementwise auto-commit; `Vec<Next>` standalone emission-only in hierarchy tests) |
+| next-peek | F (HoleStage process) |
+| next-set-sugar | rejected by name (same alignment as slot-set-sugar) |
 | once-block, commit-block | C+F |
 | poison-no-reset, poison-get, poison-set | C (queues data) |
 | pure-helper-inline, helper-mut-field | F (BatchAlloc, HelperStage) |
@@ -157,6 +175,7 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | for-range-unroll, for-array-unroll | F+Z / Z |
 | arithmetic, comparison, bitwise, cast | C+F |
 | overflow-assertion, bounds-assertion, generated-assertion | C+F |
+| fault-assertion-<class> (per-class tag, §Fault assertions) | F (tests/assertions.rs) |
 | shift, shift-assertion | Z |
 | divmod (+ cost report) | C (queues %N, Execute div) F (DivStage, EnumStage %) |
 | wrapping-arithmetic, bits-arithmetic | F (BitsStage) |
@@ -164,7 +183,7 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | struct-value, struct-field | C (pipeline pkts) F (Pair) |
 | tuple-value | C (Execute result tuple) |
 | tuple-field | Z |
-| tuple-struct-value | — (lowered; unexercised) |
+| tuple-struct-value | F (HoleStage Wrap) |
 | enum-value | C (Op, ArbPolicy) F (Msg) |
 | enum-discriminant-cast | Z |
 | option-value, option-test | C+F |
@@ -174,12 +193,15 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | bits-construct, bits-slice, bits-concat, bits-extend, bits-convert | F (BitsStage) |
 | bits-get, bits-set | F (helpers/ECC fixtures) + Z |
 | assert-macro | C (Execute retire/redirect asserts) |
-| blackbox-shell | F (ExtBlackbox, lint-verified) |
+| blackbox-shell | F (ExtBlackbox lint; ExtStage2/BbParent equivalence with hand-written stub body) |
+| blackbox-caller-sites | F (ExtStage2/BbParent rdy+call sites; ExtFam family + caller-array shell) |
+| bit-count | F (IntStage count_ones/zeros, leading/trailing zeros, ilog2) |
+| caller-site-repeated | F (emission-only: shared group + exclusivity assertion + note) |
 | component-alias | C (BufferCL, CRC catalog aliases) |
 | child-instance, bind-wiring, forwarded-interface | C (TopCL, TopPipelineCL) F (FanTop, MixTop) |
 | caller-array, caller-array-len, caller-array-wiring | F (DistStage, FanTop, ParentStage) |
 | callee-family-wiring | F (FanTop arb.recv[i]) |
-| blackbox-child | F (BbTop, lint-verified) |
+| blackbox-child | F (BbTop lint; BbChainTop equivalence, blackbox caller sites bound to synth sink + external aux) |
 | externalized-instance, feedthrough | C (TopPipelineCL sink/status) |
 | shared-instance | F (MixTop child) |
 | glitch-free-port-assign | C+F (every emission) |
@@ -229,8 +251,16 @@ callee is a forwarded interface and becomes a top-level callee
 port group named after the field; unbound callees/callers
 become top groups named `<instance>_<method|field>`; an unbound
 forwarded caller is exposed with `ready` tied low. Blackbox
-children instantiate their shell (one caller group per
-field/element).
+children instantiate their shell with per-site caller groups
+wiring site-by-site like synth callers (a bound callee is
+specialized to the blackbox caller's site count, `rdy` sites
+chaining with `valid` tied low); a blackbox parent holding
+`CompHandle` children emits a `<Component>_core` shell and its
+children instantiate in the wrapper. Wiring under an
+elaboration-constant condition in `construct` (const generic /
+config value / const local) is decided at elaboration, taken
+branch only; `Option<CompHandle<..>>` assigned `Some(handle)`
+unconditionally is an ordinary child.
 
 Externalization: an unmarked child with own logic (the pipeline
 retire sink) is a named D1 error unless its path is in
@@ -275,9 +305,18 @@ family with forwarded status under randomized downstream ready
 (200 cycles), MixTop mixed core+children with shared instance
 and ancestor binds (120 cycles, randomized forwarded drive),
 BbTop blackbox child lint/elaboration only (shell body
-external). Emission-only tests cover explicit binds, duplicate
+external), BbChainTop blackbox child with rdy+call caller sites
+bound to a synth sink and an external aux caller (220 cycles)
+and BbParent blackbox parent holding a synth child (180
+cycles), both equivalence-checked with a hand-written stub SV
+body implementing the CL model semantics substituted for the
+shell. Emission-only: blackbox zero-site forwarded caller,
+const-condition wiring (both branches), unconditional
+`Option<CompHandle>` child, absent-Option named error. Emission-only tests cover explicit binds, duplicate
 and unique-calling-action errors, the unmarked-sink named
-error, and the array-of-PendingBatch / array-of-Next holes.
+error, and array/`Vec` of PendingBatch / array of Next emission
+(per-element versioning; frozen `Vec` length supplied via
+`field_len`, missing length is a named error).
 
 ## Model fuzzer (P1 gate, landed)
 
@@ -319,9 +358,9 @@ Verilator 240 models, Icarus 60 models, 0 rejections, 0
 failures.** Emitter shape tags exercised by fuzzing: 78. Not
 exercised by the fuzzer: pending-slot-array, callee-family,
 poison-*, struct-value, blackbox-shell (corpus/fixtures cover
-these), and consume-before-set, drain-before-push, next-peek,
-tuple-struct-value, slot/next-set-sugar (unexercised anywhere;
-sugar is emitter-only, see ledger rows). Re-run after the
+these). Consume-before-set, drain-before-push, next-peek, and
+tuple-struct-value are fixture-covered (HoleStage);
+slot/next-set-sugar is rejected by name (see ledger rows). Re-run after the
 commit-counter variant landed (seeds 1..73, 220 cycles/model,
 jobs=6, Icarus every 4th): **72/72 models compared, 15,840
 cycles, Verilator 72 models, Icarus 18 models, 0 rejections, 0
@@ -395,11 +434,84 @@ ident turbofish (counters/helpers/ECC); component type-alias
 resolution (`BufferCL`, CRC catalog); `wrapping_shl/shr` with
 Rust shift-amount masking (CRC/helpers/ECC); unary `!` as
 bitwise not on non-bool (was logical not, truncating `!x` on
-`Bits<8>` to one bit — helpers); unsigned range-decided
+`Bits<8>` to one bit — helpers; plain-integer `!u32`/`!i32`/`!u64`
+and const-position `!` verified by the IntStage fixture, P3); unsigned range-decided
 comparison folding (`level < DEPTH` at DEPTH=0 — Verilator
 UNSIGNED warning-as-error); zero-length array element
 select/assign and zero-width poison init (was an emitter panic,
 subtract overflow, at SyncFIFO DEPTH=0).
+
+## Fault assertions (P3 audit)
+
+Naming/grouping: every generated assertion is a bool temp
+`a_<class>_<action>_<n>` holding the pass condition at its
+program point (default pass); the sampling block groups by
+class and the `$fatal` label is `ratchet-sv fault [<class>]:
+<site>`. Each emission also tags `fault-assertion-<class>`
+shapes. `RATCHET_SV_ASSERT` behavior: with the define, temps
+sample at the posedge (`!rst`; reset-phase temps while `rst`
+is held, for initial-COMMIT faults), each `assert` paired with
+`if (!temp) $fatal` — Verilator ignores immediate assertions
+unless built with `--assert`, so the assert-only form was
+inert in simulation (found by the negative tests; the pair
+keeps the formal assertion and makes simulation fire without
+a tool flag). Without the define there is no sampling block:
+temps are dead combinational logic synthesis prunes,
+arithmetic wraps/truncates, and the module lints clean under
+Verilator `-Wall` (internal version/assert decls carry
+`lint_off UNUSEDSIGNAL`; the sampling block carries
+`lint_off SYNCASYNCNET` for the intentional sync sample gate
+on the async `rst`). Negative tests:
+`crates/ratchet-sv/tests/assertions.rs` (42 FaultStage cases
+plus guard and initial-commit components; synthesis lint
+off/on). Zero-length bounds/capacity assertions spell the
+pass condition as constant `1'b0`, not an unsigned
+constant comparison (Verilator UNSIGNED warning-as-error in
+the depth-0 FIFO corpus). Live assertions also catch the
+`break_refill_bubble` emitter mutation by `slot_set` abort
+before observable divergence; `mutation_checks` accepts
+either catch mode.
+
+Audit: every CL fault class (runtime sites in
+`crates/ratchet/src/lib.rs`/`bits.rs`, spec §1/§3 arithmetic
+pinning) vs generated assertion. "Was" is pre-P3 presence.
+
+| Fault class | Was | Now (test case) |
+|---|---|---|
+| `+ - *` overflow, binary + compound | yes | `overflow` (0) |
+| unary `-` signed MIN | yes | `overflow` |
+| unary `-` unsigned nonzero; `usize`/`isize` neg | no / rejected | added `overflow` (14, 40) |
+| shift amount >= width / negative | Int only, amount truncated to 32 bits | `shift_assert` full-width, `usize`/`isize` too (2, 15, 16, 18) |
+| div/mod by zero (binary, compound, wrapping) | yes | `div_zero` (1, 26) |
+| MIN / -1, MIN % -1 | binary only | compound too, `div_overflow` (17) |
+| checked_div/rem MIN/-1, zero | returned wrapped value, valid | returns `None` (25, 41) |
+| OOB index: array/state/plain/caller/Bits get/set | yes | `bounds` (3); compare width now represents `len` (literal truncation false-fire removed, defensive: current callers coerce index to 32-bit `usize`) |
+| OOB index: one-element slot/Poison array, dynamic idx | no (aliased element 0) | `bounds` (33, 39) |
+| Bits::slice dynamic `lo` | named hole | `bounds` assert (24, 36) |
+| batch index >= len | yes but index truncated to count width (alias) | full-width compare, `batch_index` (32, 38) |
+| local PendingBatch index | cap bound only (weaker than len) | named hole (occupancy not carried in a local value) |
+| slot set valid-unconsumed / peek invalid / peek_mut invalid-or-consumed / consume invalid-or-consumed / try_consume consumed | yes | `slot_set`/`slot_peek`/`slot_peek_mut`/`slot_consume`/`slot_try_consume` (28, 4, 30, 5, 29) |
+| batch push full | yes | `batch_push` (31) |
+| batch drain/clear empty or repeated | legal in CL (no-op / explicit drop; unique consumer is elaboration) | no assertion, by design |
+| Next peek/take invalid | yes | `next_peek`/`next_take` (11, 6) |
+| Next double-set in the single writer | legal in CL (program-order last wins; two writers is elaboration) | no assertion, by design |
+| Poison get uninit (scalar, array element) | yes | `poison_init` (12) |
+| Poison direct index `self.data[i]`, whole read `self.seeded` | no (payload read silently) | `poison_init` (22, 23); local `[Poison<T>; N]` index is a named hole (init bits not carried) |
+| call with rdy false | yes | `call_not_ready` (10); try_call/rdy do not fault; unbound-caller rdy is a wiring/top-port shape (ready tied low in hierarchy, call asserts) |
+| caller site evaluated twice in a cycle | yes | `caller_exclusive` (13) |
+| guard faults (div zero, overflow, OOB in guard) | yes, gated by callee `valid` | fires on call attempt, idle valid-low does not (guard component); a pure `rdy()` query of a faulting guard is the stated divergence — ready is combinational and the callee cannot see the query, ungating would fire on cycles nobody calls |
+| assert! / panic! / unreachable! / todo! | yes | `assert_macro`/`panic_macro` (8, 9) |
+| assert_eq! / assert_ne! | named hole | `assert_macro` (20, 27, 37); `debug_assert!` stays a named hole (not whitelisted, spec §1) |
+| Option unwrap None | yes | `unwrap` (7) |
+| Option expect None | named hole | `unwrap` with message (21) |
+| clamp lo > hi | no | `clamp` (19, 35) |
+| match fallthrough (invalid tag) | yes | `match_fallthrough` (34) |
+| initial-COMMIT faults (any class in commit at reset) | yes, sampled under rst | reset component; inert-in-Verilator fix above applies to all classes |
+| wrapping/saturating/checked arithmetic | no fault by construction (wrapping div zero above) | other checked_*/saturating_*/overflowing_* spellings, `abs`/`pow`, Result unwrap remain named holes (emitter rejects, never silent) |
+| Bits arithmetic/shift wrap, cast truncation | legal in CL | no assertion, by design |
+
+D4 cost report now also records compound-assign (`/=`, `%=`)
+and wrapping/checked div/rem sites, not only binary div/mod.
 
 ## Named holes (P1)
 
@@ -419,12 +531,23 @@ subtract overflow, at SyncFIFO DEPTH=0).
   a caller interface used in `#[commit]` (CL phase rule; it
   would also multi-drive the caller port group from the reset
   comb).
-- Hierarchy shapes not lowered: `Option<CompHandle<..>>` optional
-  instances, conditional/data-dependent wiring in `construct`,
+- Hierarchy shapes not lowered: absent optional instances
+  (`Option<CompHandle<..>>` assigned `None` or a non-constant
+  presence — its binds would need absent-instance tie-off
+  semantics the wrapper does not define; unconditional
+  `Some(handle)` is an ordinary child), wiring under a
+  condition that is not an elaboration constant in `construct`
+  (const-condition wiring is decided at elaboration),
   instances created without `sim.add`, and a mixed
   logic+children component that is unmarked (D1) unless
   externalized — all named errors (§Hierarchy).
-- Array/`Vec` of `PendingBatch`, array of `Next`.
+- Array/`Vec` of `PendingBatch` and array/`Vec` of `Next`: CLOSED
+  (P3, per-element versioning like pending-slot-array; paired
+  next arrays auto-commit elementwise). Residual named errors:
+  zero-length batch/next arrays (and frozen `Vec` length 0),
+  whole-array batch `iter`/`as_slice`, a bare batch-array element
+  used as a value, and a method on a batch/next array without an
+  element index.
 - Float/char/str/String/Box/`Vec` storage; `usize`/`isize` in
   storage/payload/ports (D2 ban, enforced).
 - Closures/iterator adapters (spell a bounded `for`), match
@@ -435,17 +558,45 @@ subtract overflow, at SyncFIFO DEPTH=0).
   (static unroll bound required: countdown/countup over a
   const-initialized local, const range, fixed array, batch
   drain/as_slice/iter).
-- Batch `drain`/`as_slice`/`iter` as a value outside `for`.
-- Integer `count_ones`/leading/trailing zeros.
+- Batch `drain`/`as_slice`/`iter` as a value outside `for`:
+  CLOSED (P3, packed snapshot values `{count, entries}`; entry
+  reads, `len`/`count`/`contains`/`first`/`last`/`get`, `for`
+  over the value with partial-consume writeback). Residual named
+  errors: indexing a drain/iter value, iterator adapters on
+  drain/iter values (closures bullet below), and a `&[T]` type
+  annotation on a slice binding (capacity is not in the type;
+  bind unannotated).
+- Integer bit-count family CLOSED: `count_ones`/`count_zeros`/
+  `leading_zeros`/`trailing_zeros`/`ilog2` (plus `rotate_left`/
+  `rotate_right`/`swap_bytes`, same whitelisted family) lower to
+  generated adder/priority trees and byte concat — no
+  `$countones`, whose Icarus support is not universal. On
+  `usize`/`isize` the count family is a named D2 error (32-bit
+  index domain is not width-truthful). `leading_ones`/
+  `trailing_ones` are not in the CL purity whitelist, so they
+  stay named holes like `signum`/`to_be`/`from_be`.
 - Caller textual site evaluated more than once per cycle
   (loop/helper instances of one site must be mutually exclusive;
-  exclusivity is asserted). Arbiter's dynamic send is the
-  intended use.
-- Freed-before-set derived-rdy exclusion recognizes top-level
-  dominating `try_consume`/`drain`/`clear` only, not the
+  exclusivity is asserted, and the emission carries the
+  `caller-site-repeated` shape + a note). Per-instance groups
+  would need the expanded site count in hierarchy
+  `method_sites` sizing, which is textual today; Arbiter's
+  dynamic send is the intended use. A callee writing `#[state]`
+- Freed-before-set derived-rdy exclusion: CLOSED (P3). The
+  emitter mirrors CL derivation exactly: per element, top-level
+  `try_consume`/`drain`/`clear` frees, and top-level `consume`
+  frees when the guard tests that element's `valid()`; batch
+  pushes split into room-before-first-drain + capacity-per-
+  drain-separated segment; helper-expansion pushes/frees are an
+  independent conjunct and never cross the helper boundary.
+  Non-top-level frees (if/match/block) do not free, matching CL.
   dominating-consume-plus-guard-implies-valid form.
-- Blackbox caller port groups are one per caller field (per-site
-  groups need the body).
+- Blackbox caller port groups CLOSED: per-site groups in CL
+  schedule + program order (schedule derivation is only needed
+  when a field has more than one site; if it fails there, the
+  error names the ordering problem and the `order_before`
+  remedy). A caller site inside a callee guard counts as a site
+  for both synth and blackbox naming.
 - Type inference limits: unannotated bindings whose type cannot
   be inferred from the initializer (const items, tuples, struct
   literals, casts, field/slot/caller results are inferred) error
@@ -454,7 +605,9 @@ subtract overflow, at SyncFIFO DEPTH=0).
   beyond that in index/cast positions would diverge (storage is
   banned by D2 regardless).
 - Callee `_ret` when the site does not fire is 0, not a CL return
-  value; compare only on fire.
+  value; compare only on fire. Stated in the generated module
+  header; a blackbox body may drive anything when not firing
+  (the stub drives 0).
 - Plain config ROM/array values are raw SV packed literals
   supplied by the caller (containing `'`), packed per the layout
   rules by the caller (Fetch imem in the harness).
@@ -466,12 +619,17 @@ subtract overflow, at SyncFIFO DEPTH=0).
   the route that works for both the stdlib corpus and a user
   crate today. Layout still follows the P0 API and is
   cross-checkable via `Ty::layout`.
-- Assertions are bool temps assigned at the program point and
-  sampled at the posedge under `RATCHET_SV_ASSERT`, avoiding
-  combinational settling artifacts; synthesis sees clean RTL.
+- Assertions are bool temps (`a_<class>_<action>_<n>`) assigned
+  at the program point and sampled at the posedge under
+  `RATCHET_SV_ASSERT`, avoiding combinational settling
+  artifacts; synthesis sees dead temps to prune (§Fault
+  assertions for the ifdef contract and the Verilator
+  `--assert` inertness fix).
 - Guard fault assertions are gated by the callee `valid` (guard
   faults matter only when a call is attempted); `ready` itself is
-  combinational at the schedule point.
+  combinational at the schedule point. A pure `rdy()` query of
+  a faulting guard therefore does not fire in SV — stated
+  divergence, §Fault assertions.
 - Generated SV carries `` `timescale 1ns/1ps `` so testbench/FST
   time alignment is defined; synthesis ignores it.
 - Summary scan widens dynamic indices to the whole field

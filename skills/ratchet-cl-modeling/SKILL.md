@@ -487,45 +487,20 @@ M` check.
 
 ## 6. Standard library catalog
 
-From `ratchet_stdlib`. All queues expose `enq(msg)`, `deq() -> T`, `peek() -> T`; construct with
-`::construct()`; payload `T: Copy`.
+Component selection lives in the `ratchet-library` skill
+(`skills/ratchet-library/SKILL.md`): decision tables by need, E/P ready-class
+consequences, compose-vs-translate guidance, and the license summary. Per-family
+contracts, quirks, equivalence judges, and SPDX licenses: `docs/library/README.md`
+(index + full license table) and `docs/library/<family>.md`.
 
-| Component | Latency | Choose when |
-|---|---|---|
-| `BypassQueueCL<T, N>` | enq→deq 0 cycles when empty | latency-critical hand-off; combinational path acceptable |
-| `PipeQueueCL<T, N>` | enq→deq 1 cycle | registered boundary; timing closure in the real design |
-| `NormalQueueCL<T, N>` | 1 cycle; full queue accepts if a pop is pending same cycle | maximum throughput at small depth |
-| `DelayPipeDeqCL<T, D>` (D≥1) | exactly D cycles, deq/peek interface | fixed-latency stage, pull downstream |
-| `DelayPipeDeq0CL<T>` | 0 cycles | D=0 case of the above |
-| `DelayPipeSendCL<T, D>` (D≥1) | exactly D cycles, forwards via `send` caller | fixed-latency stage, push downstream |
-| `DelayPipeSend0CL<T>` | 0 cycles | D=0 case of the above |
-| `ArbiterCL<T, N>` | same-cycle select+forward | many requesters, one downstream; `ArbPolicy::FixedPriority` or `RoundRobin` |
-| `IncrStage` | reference stage shape | copy the shape, not the component |
-| `SinkCL` / `SourceCL` | test helpers | record received values; send a counted sequence |
-| `pipeline::TopPipelineCL` | 3-stage pipeline | end-to-end reference model |
-| `elastic::{Spill,Stream,FallThrough}RegisterCL<T>` | cap 2/1/1, latency 1/1/0-empty | translated PULP register contracts; spill = registered ready, stream = refill, fall-through = bypass |
-| `elastic::{PipeValid,PipeReady,Buffer,BufferValidReady,Delay}CL` | elastic stages, Delay N cycles | translated LiteX stream pipes/skid |
-| `sync_fifo::{SyncFifo,SyncFifoBuffered}CL<T,DEPTH>` | write→readable 1 / 2 cycles, `level/writable/readable` queries | translated Amaranth FIFO exact ready semantics (no same-cycle refill) |
-| `counters::{Counter,DeltaCounter}CL<W,STICKY>`, `WrapCounterCL<N>` | step callee + query | PULP counter priority/overflow; Chisel wrap counter |
-| `crc_ecc::CrcProcessorCL<...>` + catalog aliases; `ecc_encode/decode` | 1 word/cycle; comb | Amaranth CRC; PULP SECDED helpers |
-| `helpers::pure::{pop_count,priority_encoder,mux1h,oh_to_uint,uint_to_oh,...}` | combinational | Chisel util helpers in checked bodies via `pure::` |
-| `fifo_flagship::{CcFifo,CcStreamFifo}{,FallThrough}CL<T,DEPTH>` | push readable 1 cycle / 0 fall-through-empty, `usage/full/empty` or `ready/valid` queries, `flush/clr` | translated PULP flagship FIFOs; no push-when-full even with pop |
-| `fifo_flagship::PrimFifoSyncCL<W,DEPTH,PASS,OUTPUT_ZERO,SECURE>` | Pass fall-through or 1 cycle, `wready/rvalid/rdata/full/depth/err` queries, `clr` | translated OpenTitan FIFO; DEPTH>=2 under-reset cycle, Depth0 wire is P-class `PrimFifoPassthroughCL` |
-| `lfsr::PrimLfsrCL<W,FIB,ENTROPY_W,OUT_W,PERM>` | `step(inputs)` + `state_out/full_state` queries | translated OpenTitan LFSR, Galois/Fibonacci widths 3..=168, seed/entropy/lockup-reseed |
-| `arbiters::{ChiselArbiter,ChiselRrArbiter,PrimArbiterFixed}CL<T,N>`, `CcStreamArbiterCL<T,N>` | same-cycle select+forward, `ArbOut{data,idx}` | translated Chisel/PULP/OpenTitan arbiters; P-class masked ready (slot acceptance, not grant) |
-| `arbiters::{ChiselLockingArbiter,ChiselLockingRrArbiter}CL<T,N,COUNT>`, `ChiselLockUntilReleaseRrArbiterCL<T,N>` | locked bursts / release | Chisel locking arbiters; `LockBeat{wants_lock}` / `ReleaseBeat{release}` per-beat attributes |
-| `replacement::{PseudoLru,TrueLru}CL<WAYS>` + `pure::{plru,lru}_{way,next}` | access callee + way query; comb helpers | Rocket Chip PLRU/TrueLRU packed state; embed pure form per set |
-| `replacement::ReorderQueueCamCL<T,N>` | enq tag/data, deq/query by tag | Rocket Chip ReorderQueue CAM; lowest free/matching slot, no-match deq frees slot 0 (upstream quirk) |
-| `packet::{PacketArbiter,PacketDispatcher}CL` | packet-locked RR mux / demux, `PacketBeat{first,last,payload,param}` | translated LiteX packet Arbiter/Dispatcher, P-class (holding slot, ready waveform differs); invalid dispatcher sel sinks |
-| `packet::PacketFifoCL<T,P,PD,PAD,BUFFERED>` | payload+param FIFO, packet readable after last | translated LiteX PacketFIFO, E-class exact ready; phantom-packet gating replicated |
-| `gearbox::GearboxCL<I,O,LCM,MSB>` | arbitrary-ratio bit gearbox, `level()` query | translated LiteX Gearbox, E-class; LCM = `gearbox_lcm(I,O)` |
-| `gearbox::{Pack,UpConverter}CL` | N-beat pack / width up-convert with token count | translated LiteX Pack/Converter up direction, E-class refill ready |
-
-Notes: queue capacity `N` counts stored entries (the push slot is additional buffering) — size
-for the burst. Double-deq cannot take a bypassed value twice and `peek` after a bypass `deq`
-does not return it; derived `rdy` enforces both, add no guard of your own. Delay pipes hold
-values under backpressure, backing up in order. **Queues have no flush** — tag and drop at the
-consumer (§7).
+Quick orientation: queues `Bypass/Pipe/NormalQueueCL` (0/1/1-cycle), delay pipes,
+`ArbiterCL`, elastic registers/skids, `sync_fifo`/`fifo_flagship` FIFOs, translated
+arbiters/packet/gearbox, counters/LFSR/replacement/CRC-ECC, pure helpers
+(`helpers`/`bitmanip`/`saturating`/`crypto_rounds`), RISC-V arithmetic (`m_unit`,
+`fp_foundation`, `fp_addmul`, `fp_divsqrt`). All queues expose `enq(msg)`,
+`deq() -> T`, `peek() -> T`; construct with `::construct()` unless the family doc
+says otherwise. Queues have no flush — tag and drop at the consumer. Capacity
+counts stored entries; the push slot is extra buffering.
 
 ## 7. Modeling patterns
 

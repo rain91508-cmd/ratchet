@@ -111,7 +111,17 @@ ledger §Hierarchy. Model fuzzer landed
 P1 gate items: Nova StorageManager in corpus at next pin bump.
 Translated basic-library blocks are in the SV equivalence corpus
 (`tests/corpus_tranche.rs`, ledger section;
-BufferValidReadyCL via `emit_design` in `tests/hierarchy.rs`). The exploration
+BufferValidReadyCL via `emit_design` in `tests/hierarchy.rs`).
+P3 polish is landed: array/Vec of PendingBatch and Next,
+drain/as_slice/iter as values, freed-before-set exact CL mirror,
+classed fault assertions with negative tests
+(`tests/assertions.rs`; assertions now fire in Verilator sim
+without --assert), blackbox per-site caller groups + stub-body
+equivalence, bit-count family, const-position `!`, sugar
+rejected matching CL. Remaining named holes are ledgered with
+reasons (repeated caller-site per-instance groups, absent
+Option<CompHandle>, non-constant conditional wiring, local
+batch/Poison-array indexing). The exploration
 questions below are kept as the record of what was asked; answers
 are in the report.
 
@@ -198,3 +208,37 @@ Questions to answer when taken up:
   gate for keeping the machinery.
 
 P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named) — DONE (`docs/SV_P1_LEDGER.md`); mutation checks (break vis wiring / refill bubble / slot equation / reset-commit, fixture must catch) — DONE (emitter mutation flags, all four caught; pure-state commit-transform hole closed by reset-phase commit comb, ledger §Named holes); model fuzzer (random in-subset components, CL-vs-SV cycle compare) — DONE (`crates/ratchet-sv/src/fuzz.rs`, campaign 240 models x 220 cycles, 78 shapes, 2 emitter bugs found+fixed; ledger §Model fuzzer); Nova StorageManager in corpus at next pin bump — OPEN; translated basic-library blocks (tranche 1-6) in the SV equivalence corpus — DONE (`tests/corpus_tranche.rs`; BufferValidReadyCL via hierarchy emission).
+
+## 4. KDB generation for WHAT integration (logged 2026-12-22)
+
+Support generating a KDB (design database with driver information,
+KDB-compatible format) from a Ratchet design, to prepare integration
+with the WHAT project: WHAT loads KDB + FST waveforms into its
+existing framework for hierarchy browsing, signal/driver tracing, and
+waveform display. Ratchet already emits FST traces and, via
+ratchet-sv, synthesizable SV with schedule-versioned signals; the
+missing piece is the static design database WHAT consumes alongside
+the waveform.
+
+Questions to answer when taken up:
+
+- KDB format contract: exact schema WHAT expects (hierarchy tree,
+  scopes, signal declarations with widths/types, driver/load
+  relations per net, source locations), versioned against WHATs
+  loader; what the Icarus tgt-kdb target emits as reference.
+- Source of truth: derive from the elaborated CL design (components,
+  fields, pending/batch/next, caller/callee wiring) or from the
+  emitted SV netlist (schedule-versioned wires, port groups) — or
+  both layers with a mapping, so WHAT can show CL-level structure
+  and SV-level drivers.
+- Driver information: per-signal driver identification (which action
+  / callee site / commit block drives each version), fanout/loads,
+  and how pending vis classes and per-site port groups present.
+- Name stability: KDB signal paths must match FST trace paths
+  exactly (same naming pass), across specialization configs.
+- Delivery form: ratchet-kdb crate or ratchet-sv output mode;
+  generation from source text + config like the emitter, or from a
+  live Sim elaboration.
+- Verification: load generated KDB + FST in WHAT, walk hierarchy,
+  trace a driver chain end to end on the pipeline design; checker
+  script in the WHAT style.

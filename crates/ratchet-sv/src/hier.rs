@@ -490,16 +490,20 @@ impl<'w> Elab<'w> {
                 }
             };
             let (head, args, _consts) = type_head(&elem).unwrap_or_default();
-            if head == "Option" {
-                let inner = args.first().map(|t| type_head(t).unwrap_or_default().0);
-                if inner.as_deref() == Some("CompHandle") {
-                    return err(format!(
-                        "hierarchy: child field {}.{} is Option<CompHandle<..>> — optional instances are a named hole (instantiate unconditionally or externalize)",
-                        component, fd.name
-                    ));
+            // Option<CompHandle<..>> assigned Some(handle)
+            // unconditionally in construct is an ordinary child
+            // (late-init spelling). An absent (None) instance is
+            // the named hole, raised where the assignment is
+            // evaluated: its binds would need absent-instance
+            // tie-off semantics the wrapper does not define.
+            let (head, args) = if head == "Option" {
+                match args.first().and_then(|t| type_head(t)) {
+                    Some((inner, iargs, _)) if inner == "CompHandle" => (inner, iargs),
+                    _ => continue,
                 }
-                continue;
-            }
+            } else {
+                (head, args)
+            };
             if head != "CompHandle" {
                 continue;
             }
@@ -695,6 +699,35 @@ impl<'w> Elab<'w> {
         Ok(())
     }
 
+    /// Walk a block, returning the value of its final expression
+    /// statement (for `let x = if cond { .. } else { .. };`).
+    fn walk_block_value(
+        &mut self,
+        block: &syn::Block,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<Val, EmitError> {
+        let mut last = Val::Unknown;
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(local) => {
+                    let v = match &local.init {
+                        Some(init) => self.eval_expr(&init.expr, scope, env)?,
+                        None => Val::Unknown,
+                    };
+                    self.bind_pat(&local.pat, v, env);
+                    last = Val::Unknown;
+                }
+                Stmt::Expr(e, semi) => {
+                    let v = self.eval_expr(e, scope, env)?;
+                    last = if semi.is_none() { v } else { Val::Unknown };
+                }
+                Stmt::Item(_) | Stmt::Macro(_) => {}
+            }
+        }
+        Ok(last)
+    }
+
     fn bind_pat(&self, pat: &Pat, v: Val, env: &mut HashMap<String, Val>) {
         match pat {
             Pat::Ident(id) => {
@@ -730,6 +763,9 @@ impl<'w> Elab<'w> {
                     if let Some(c) = self.const_eval_cfg(e, Some(&cfg)) {
                         return Ok(Val::Const(c));
                     }
+                    if let Some(c) = self.const_generic_value(scope, &name) {
+                        return Ok(Val::Const(c));
+                    }
                 }
                 Ok(Val::Unknown)
             }
@@ -745,6 +781,7 @@ impl<'w> Elab<'w> {
                 let v = self.eval_expr(&u.expr, scope, env)?;
                 match (u.op, v) {
                     (syn::UnOp::Neg(_), Val::Const(c)) => Ok(Val::Const(-c)),
+                    (syn::UnOp::Not(_), Val::Const(c)) => Ok(Val::Const((c == 0) as i128)),
                     _ => Ok(Val::Unknown),
                 }
             }
@@ -758,6 +795,17 @@ impl<'w> Elab<'w> {
                         syn::BinOp::Mul(_) => Some(a * c),
                         syn::BinOp::Div(_) if c != 0 => Some(a / c),
                         syn::BinOp::Rem(_) if c != 0 => Some(a % c),
+                        syn::BinOp::Eq(_) => Some((a == c) as i128),
+                        syn::BinOp::Ne(_) => Some((a != c) as i128),
+                        syn::BinOp::Lt(_) => Some((a < c) as i128),
+                        syn::BinOp::Le(_) => Some((a <= c) as i128),
+                        syn::BinOp::Gt(_) => Some((a > c) as i128),
+                        syn::BinOp::Ge(_) => Some((a >= c) as i128),
+                        syn::BinOp::And(_) => Some(((a != 0) && (c != 0)) as i128),
+                        syn::BinOp::Or(_) => Some(((a != 0) || (c != 0)) as i128),
+                        syn::BinOp::BitAnd(_) => Some(a & c),
+                        syn::BinOp::BitOr(_) => Some(a | c),
+                        syn::BinOp::BitXor(_) => Some(a ^ c),
                         _ => None,
                     };
                     if let Some(v) = v {
@@ -860,14 +908,30 @@ impl<'w> Elab<'w> {
                 self.walk_block(&u.block, scope, env)?;
                 Ok(Val::Unknown)
             }
-            Expr::If(_) => {
-                if expr_contains_wiring(e) {
-                    return err(format!(
-                        "hierarchy: conditional wiring in construct of {} is not lowerable (bind/add inside `if`); wiring must be unconditional elaboration code",
-                        self.insts[scope].component
-                    ));
+            Expr::If(i) => {
+                // Wiring under an elaboration-constant condition
+                // (const generic / config value / const local) is
+                // decided here, exactly as construct execution
+                // decides it; only the taken branch is walked, so
+                // instances created in the untaken branch do not
+                // exist in the design. A condition the elaborator
+                // cannot evaluate stays a named error.
+                match self.eval_const(&i.cond, scope, env) {
+                    Some(c) if c != 0 => self.walk_block_value(&i.then_branch, scope, env),
+                    Some(_) => match &i.else_branch {
+                        Some((_, els)) => self.eval_expr(els, scope, env),
+                        None => Ok(Val::Unknown),
+                    },
+                    None => {
+                        if expr_contains_wiring(e) {
+                            return err(format!(
+                                "hierarchy: conditional wiring in construct of {} is not lowerable (bind/add inside `if` with a condition that is not an elaboration constant); make the condition a const generic/config value, or wire unconditionally",
+                                self.insts[scope].component
+                            ));
+                        }
+                        Ok(Val::Unknown)
+                    }
                 }
-                Ok(Val::Unknown)
             }
             Expr::While(_) | Expr::Loop(_) => {
                 if expr_contains_wiring(e) {
@@ -978,6 +1042,7 @@ impl<'w> Elab<'w> {
             _ => return Ok(Val::Unknown),
         };
         match last.as_str() {
+            "Some" if c.args.len() == 1 => self.eval_expr(&c.args[0], scope, env),
             "bind" | "bind_declared" => {
                 self.eval_bind(c, scope, env)?;
                 Ok(Val::Unknown)
@@ -1327,9 +1392,21 @@ impl<'w> Elab<'w> {
                     Val::Handle(id) => vec![id],
                     Val::Handles(ids) => ids,
                     _ => {
+                        let is_option = self
+                            .def(&component)
+                            .ok()
+                            .and_then(|d| d.fields.iter().find(|f| f.name == field))
+                            .is_some_and(|f| {
+                                type_head(&f.ty).is_some_and(|(h, _, _)| h == "Option")
+                            });
+                        if is_option {
+                            return err(format!(
+                                "hierarchy: child field {component}.{field} is Option<CompHandle<..>> assigned None or a non-constant presence in construct — absent optional instances are a named hole (assign Some(handle) unconditionally, instantiate unconditionally, or externalize)"
+                            ));
+                        }
                         return err(format!(
                             "hierarchy: child field {component}.{field} assigned a value that is not a recognizable component handle in construct; cannot determine instance identity"
-                        ))
+                        ));
                     }
                 };
                 if cf.single && ids.len() != 1 {
@@ -2014,12 +2091,10 @@ impl<'w> Elab<'w> {
         if ep.inst == EXTERNAL_CALLER {
             return 1;
         }
+        // Blackbox shells carry per-site caller groups like synth
+        // modules, so the textual count is the group count; a
+        // zero-site blackbox caller is a forwarded interface.
         let comp = &self.insts[ep.inst].component;
-        if let Ok(def) = self.def(comp) {
-            if def.component == Some(SynthClass::Blackbox) {
-                return 1;
-            }
-        }
         caller_sites_in(self.world, comp, &ep.name)
     }
 
@@ -2404,7 +2479,6 @@ impl<'w> Elab<'w> {
             .into_iter()
             .map(|cf| cf.field)
             .collect();
-        let is_blackbox = self.def(component)?.component == Some(SynthClass::Blackbox);
         // Zero-site caller fields are forwarded interfaces and are
         // removed from the core — unless an action references the
         // field (caller-array len() shape read).
@@ -2423,7 +2497,6 @@ impl<'w> Elab<'w> {
                     return false;
                 }
                 if f.class == FieldClass::Caller
-                    && !is_blackbox
                     && caller_sites_in(self.world, component, &f.name) == 0
                     && !body_text.contains(&format!("self . {}", f.name))
                 {
@@ -2934,9 +3007,6 @@ impl<'w> Elab<'w> {
             // Forwarded caller fields with no bind: external
             // interface to nothing — ready tied low.
             let comp = self.insts[id].component.clone();
-            if self.def(&comp)?.component == Some(SynthClass::Blackbox) {
-                continue;
-            }
             let caller_fields: Vec<String> = self
                 .def(&comp)?
                 .fields

@@ -5,16 +5,23 @@
 use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, TraceValue};
 
 pub mod arbiters;
+pub mod bitmanip;
 pub mod counters;
 pub mod crc_ecc;
+pub mod crypto_rounds;
 pub mod elastic;
 pub mod fifo_flagship;
+pub mod fp_addmul;
+pub mod fp_divsqrt;
+pub mod fp_foundation;
 pub mod gearbox;
 pub mod helpers;
 pub mod lfsr;
+pub mod m_unit;
 pub mod packet;
 pub mod pipeline;
 pub mod replacement;
+pub mod saturating;
 pub mod sync_fifo;
 use ratchet::{cl_component, cl_impl};
 

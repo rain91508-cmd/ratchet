@@ -333,6 +333,32 @@ fn run_verilator_extra(
     probes: &[Probe],
     extra: &[&str],
 ) -> Option<SvRun> {
+    run_verilator_impl(name, emitted, stim, probes, extra, false)
+        .map(|r| r.expect("verilated tb must succeed"))
+}
+
+/// Mutation runs: a fault assertion aborting the mutated RTL is
+/// also a catch (the assertions are live in Verilator since the
+/// P3 audit paired each with an if/$fatal), reported as Err
+/// instead of panicking the harness.
+fn run_verilator_mutation(
+    name: &str,
+    emitted: &Emitted,
+    stim: &Stim,
+    probes: &[Probe],
+    extra: &[&str],
+) -> Option<Result<SvRun, String>> {
+    run_verilator_impl(name, emitted, stim, probes, extra, true)
+}
+
+fn run_verilator_impl(
+    name: &str,
+    emitted: &Emitted,
+    stim: &Stim,
+    probes: &[Probe],
+    extra: &[&str],
+    allow_fault_abort: bool,
+) -> Option<Result<SvRun, String>> {
     let verilator = match find_tool("RATCHET_SV_VERILATOR", "verilator") {
         Some(v) => v,
         None => {
@@ -379,15 +405,20 @@ fn run_verilator_extra(
         .current_dir(&dir)
         .output()
         .expect("run verilated tb");
-    assert!(
-        run.status.success(),
-        "{name}: verilated tb failed (assertion?):\n{}\n{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
+    if !run.status.success() {
+        let msg = format!(
+            "{name}: verilated tb failed (assertion?):\n{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        if allow_fault_abort && msg.contains("ratchet-sv fault") {
+            return Some(Err(msg));
+        }
+        panic!("{msg}");
+    }
     let obs = parse_obs(&String::from_utf8_lossy(&run.stdout));
     assert_eq!(obs.len(), stim.len(), "{name}: SV cycle count");
-    Some(SvRun { obs, dir })
+    Some(Ok(SvRun { obs, dir }))
 }
 
 fn run_icarus(name: &str, emitted: &Emitted, stim: &Stim, probes: &[Probe]) -> Option<Vec<Obs>> {
@@ -2307,9 +2338,287 @@ fn equiv_fixture_next_stage() {
     );
 }
 
+
+// ------------------------- P3 batch/next -------------------------
+
+#[test]
+fn equiv_fixture_batch_array_next_array() {
+    let seed = 0xBA7C_0101;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    let mut next_arg = 3u128;
+    for cycle in 0..220 {
+        let v0 = cycle < 4 || rng.bit(60);
+        let v1 = cycle < 4 || rng.bit(60);
+        stim.push(stim_cycle(&[
+            ("push0_valid", v0 as u128),
+            ("push0_arg", next_arg),
+            ("push1_valid", v1 as u128),
+            ("push1_arg", next_arg + 100),
+        ]));
+        next_arg += 1;
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(BatchArrayStage::construct());
+    let mut p0 = Caller::unbound();
+    let mut p1 = Caller::unbound();
+    bind(&mut p0, &comp, BatchArrayStage::push0_ref());
+    bind(&mut p1, &comp, BatchArrayStage::push1_ref());
+    let p0_id = sim.declare_external(&p0);
+    let p1_id = sim.declare_external(&p1);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o1 = obs.clone();
+        let (v0, a0) = (
+            cyc["push0_valid"] == "1",
+            u64::from_str_radix(&cyc["push0_arg"], 16).unwrap(),
+        );
+        let mut part0 = || {
+            let mut o = o1.borrow_mut();
+            obs_put(&mut o, "push0_ready", p0.rdy() as u128);
+            if v0 {
+                p0.try_call(a0);
+            }
+        };
+        let o2 = obs.clone();
+        let (v1, a1) = (
+            cyc["push1_valid"] == "1",
+            u64::from_str_radix(&cyc["push1_arg"], 16).unwrap(),
+        );
+        let mut part1 = || {
+            let mut o = o2.borrow_mut();
+            obs_put(&mut o, "push1_ready", p1.rdy() as u128);
+            if v1 {
+                p1.try_call(a1);
+            }
+        };
+        sim.tick_parts(&mut [
+            (p0_id, &mut part0 as &mut dyn FnMut()),
+            (p1_id, &mut part1 as &mut dyn FnMut()),
+        ]);
+        let mut o = obs.borrow().clone();
+        let c = comp.borrow();
+        obs_put(&mut o, "total_q", c.total as u128);
+        o.insert(
+            "regs_q".into(),
+            pack_hex(&[(c.regs[1] as u128, 64), (c.regs[0] as u128, 64)]),
+        );
+        o.insert(
+            "batches_count_v".into(),
+            pack_hex(&[
+                (c.batches[1].len() as u128, 3),
+                (c.batches[0].len() as u128, 3),
+            ]),
+        );
+        o.insert(
+            "regs_next_valid_v".into(),
+            pack_hex(&[
+                (c.regs_next[1].valid() as u128, 1),
+                (c.regs_next[0].valid() as u128, 1),
+            ]),
+        );
+        cl.push(o);
+    }
+    let probes = vec![
+        ("total_q".into(), "dut.total_q".into(), 64),
+        ("regs_q".into(), "dut.regs_q".into(), 128),
+        ("batches_count_v".into(), "dut.batches_count_v".into(), 6),
+        (
+            "regs_next_valid_v".into(),
+            "dut.regs_next_valid_v".into(),
+            2,
+        ),
+    ];
+    let emitted = check(
+        "batch_array_next_array",
+        &fixture_sources(),
+        &EmitConfig::new("BatchArrayStage"),
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+    for shape in [
+        "pending-batch-array",
+        "next-array",
+        "batch-drain-value",
+        "batch-slice-value",
+        "batch-iter-value",
+        "batch-entry-read",
+    ] {
+        assert!(emitted.shapes.contains(shape), "shape {shape}");
+    }
+}
+
+#[test]
+fn equiv_fixture_batch_drain_value() {
+    let seed = 0xBA7C_0102;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    for cycle in 0..220u128 {
+        let valid = cycle < 8 || rng.bit(65);
+        let arg = if cycle % 17 == 5 { 99 } else { cycle + 1 };
+        stim.push(stim_cycle(&[
+            ("push_valid", valid as u128),
+            ("push_arg", arg),
+        ]));
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(BatchDrainValueStage::construct());
+    let mut push = Caller::unbound();
+    bind(&mut push, &comp, BatchDrainValueStage::push_ref());
+    let push_id = sim.declare_external(&push);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let valid = cyc["push_valid"] == "1";
+        let arg: u64 = u64::from_str_radix(&cyc["push_arg"], 16).unwrap();
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o = obs.clone();
+        let mut part = || {
+            let mut o = o.borrow_mut();
+            obs_put(&mut o, "push_ready", push.rdy() as u128);
+            if valid {
+                push.try_call(arg);
+            }
+        };
+        sim.tick_parts(&mut [(push_id, &mut part as &mut dyn FnMut())]);
+        let mut o = obs.borrow().clone();
+        obs_put(&mut o, "total_q", comp.borrow().total as u128);
+        obs_put(&mut o, "batch_count_v", comp.borrow().batch.len() as u128);
+        cl.push(o);
+    }
+    let probes = vec![
+        ("total_q".into(), "dut.total_q".into(), 64),
+        ("batch_count_v".into(), "dut.batch_count_v".into(), 4),
+    ];
+    let emitted = check(
+        "batch_drain_value",
+        &fixture_sources(),
+        &EmitConfig::new("BatchDrainValueStage"),
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+    for shape in ["batch-drain-value", "batch-drain"] {
+        assert!(emitted.shapes.contains(shape), "shape {shape}");
+    }
+}
+
+recv_send_equiv!(
+    equiv_fixture_batch_slice,
+    BatchSliceStage,
+    "batch_slice",
+    EmitConfig::new("BatchSliceStage"),
+    0xBA7C_0103,
+    BatchSliceStage::construct()
+);
+
+#[test]
+fn equiv_fixture_freed_seg() {
+    let seed = 0xBA7C_0104;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    let mut next_arg = 1u128;
+    for cycle in 0..220 {
+        let rv = cycle < 6 || rng.bit(60);
+        let sv = cycle < 6 || rng.bit(60);
+        stim.push(stim_cycle(&[
+            ("refill_valid", rv as u128),
+            ("refill_arg", next_arg),
+            ("seg_valid", sv as u128),
+            ("seg_arg", next_arg + 50),
+            ("send_ready", rng.bit(70) as u128),
+        ]));
+        next_arg += 1;
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(FreedSegStage::construct());
+    let sink = sim.add(U64Sink::construct());
+    bind(&mut comp.borrow_mut().send, &sink, U64Sink::recv_ref());
+    let mut refill = Caller::unbound();
+    let mut seg = Caller::unbound();
+    bind(&mut refill, &comp, FreedSegStage::refill_ref());
+    bind(&mut seg, &comp, FreedSegStage::seg_ref());
+    let refill_id = sim.declare_external(&refill);
+    let seg_id = sim.declare_external(&seg);
+    sim.order_before(comp.id(), "seed_once", comp.id(), "refill");
+    sim.order_before(comp.id(), "refill", comp.id(), "process");
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let ready = cyc["send_ready"] == "1";
+        sink.borrow_mut().ready = ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o1 = obs.clone();
+        let (rv, ra) = (
+            cyc["refill_valid"] == "1",
+            u64::from_str_radix(&cyc["refill_arg"], 16).unwrap(),
+        );
+        let mut p_refill = || {
+            let mut o = o1.borrow_mut();
+            obs_put(&mut o, "refill_ready", refill.rdy() as u128);
+            if rv {
+                refill.try_call(ra);
+            }
+        };
+        let o2 = obs.clone();
+        let (sv, sa) = (
+            cyc["seg_valid"] == "1",
+            u64::from_str_radix(&cyc["seg_arg"], 16).unwrap(),
+        );
+        let mut p_seg = || {
+            let mut o = o2.borrow_mut();
+            obs_put(&mut o, "seg_ready", seg.rdy() as u128);
+            if sv {
+                seg.try_call(sa);
+            }
+        };
+        sim.tick_parts(&mut [
+            (refill_id, &mut p_refill as &mut dyn FnMut()),
+            (seg_id, &mut p_seg as &mut dyn FnMut()),
+        ]);
+        let mut o = obs.borrow().clone();
+        if ready {
+            let fired = sink.borrow().req.valid();
+            obs_put(&mut o, "send_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "send_arg", sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "total_q", comp.borrow().total as u128);
+        obs_put(&mut o, "batch_count_v", comp.borrow().batch.len() as u128);
+        obs_put(&mut o, "req_valid_v", comp.borrow().req.valid() as u128);
+        cl.push(o);
+    }
+    let probes = vec![
+        ("total_q".into(), "dut.total_q".into(), 64),
+        ("batch_count_v".into(), "dut.batch_count_v".into(), 3),
+        ("req_valid_v".into(), "dut.req_valid_v".into(), 1),
+    ];
+    let emitted = check(
+        "freed_seg",
+        &fixture_sources(),
+        &EmitConfig::new("FreedSegStage")
+            .order_before("seed_once", "refill")
+            .order_before("refill", "process"),
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+    for shape in ["consume-before-set", "drain-before-push", "derived-rdy-batch"] {
+        assert!(emitted.shapes.contains(shape), "shape {shape}");
+    }
+}
+
 // ------------------------- mutation checks -------------------------
 // Each mutation breaks one named mechanism; the equivalence
-// fixture must catch it (divergence), while the unmutated
+// fixture must catch it (divergence or a live fault
+// assertion abort), while the unmutated
 // emission passes on the same stimulus.
 
 #[test]
@@ -2434,7 +2743,7 @@ fn mutation_checks() {
         );
         // The refill-bubble mutation is deliberately circular
         // combinational logic; allow Verilator to iterate it.
-        let run = run_verilator_extra(
+        let run = run_verilator_mutation(
             &format!("mut-{name}-bad"),
             &bad,
             &stim,
@@ -2442,9 +2751,15 @@ fn mutation_checks() {
             &["-Wno-UNOPTFLAT", "-Wno-ALWCOMBORDER"],
         )
         .expect("verilator present (checked above)");
-        match compare(name, &cl, &run.obs) {
-            Ok(()) => panic!("{name}: mutation was NOT caught by the fixture"),
-            Err(e) => eprintln!("mutation {name}: caught: {e}"),
+        match run {
+            // Caught by a live fault assertion before any
+            // observable divergence (e.g. break_refill_bubble
+            // trips slot_set).
+            Err(e) => eprintln!("mutation {name}: caught by assertion: {e}"),
+            Ok(run) => match compare(name, &cl, &run.obs) {
+                Ok(()) => panic!("{name}: mutation was NOT caught by the fixture"),
+                Err(e) => eprintln!("mutation {name}: caught: {e}"),
+            },
         }
     }
 }
@@ -2976,4 +3291,402 @@ impl CommitCallerStage {
     let emitted = emit(&fixture_sources(), &EmitConfig::new("HelperStage")).unwrap();
     assert!(!emitted.shapes.contains("commit-reset-comb"));
     assert!(!emitted.sv.contains("always_comb begin : reset_phase"));
+}
+
+// ------------------- P3 hole shapes -------------------
+
+#[test]
+fn equiv_fixture_hole_stage() {
+    // consume-before-set + drain-before-push + next-peek +
+    // tuple-struct-value. Directed prefix fills the slot and the
+    // batch, then replaces/flushes against the full structures:
+    // derived ready must stay high (freed-before-set exclusion).
+    let seed = 0x401E_57A6;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    let directed: [(bool, u128, bool, u128, bool, u128, bool); 6] = [
+        (true, 10, true, 100, true, 1, true),
+        (true, 20, true, 200, false, 0, true),
+        (true, 30, true, 300, true, 2, false),
+        (false, 0, false, 0, false, 0, true),
+        (true, 40, true, 400, true, 3, true),
+        (true, 50, false, 0, false, 0, true),
+    ];
+    for (rv, rarg, fv, farg, bv, barg, sr) in directed {
+        stim.push(stim_cycle(&[
+            ("replace_valid", rv as u128),
+            ("replace_arg", rarg),
+            ("flush_push_valid", fv as u128),
+            ("flush_push_arg", farg),
+            ("set_bonus_valid", bv as u128),
+            ("set_bonus_arg", barg),
+            ("send_ready", sr as u128),
+        ]));
+    }
+    for _ in 0..200 {
+        stim.push(stim_cycle(&[
+            ("replace_valid", rng.bit(65) as u128),
+            ("replace_arg", rng.range(1000) as u128),
+            ("flush_push_valid", rng.bit(55) as u128),
+            ("flush_push_arg", rng.range(1000) as u128),
+            ("set_bonus_valid", rng.bit(45) as u128),
+            ("set_bonus_arg", rng.range(50) as u128),
+            ("send_ready", rng.bit(70) as u128),
+        ]));
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(HoleStage::construct());
+    let sink = sim.add(U64Sink::construct());
+    bind(&mut comp.borrow_mut().send, &sink, U64Sink::recv_ref());
+    let mut p_replace = Caller::unbound();
+    let mut p_flush = Caller::unbound();
+    let mut p_bonus = Caller::unbound();
+    bind(&mut p_replace, &comp, HoleStage::replace_ref());
+    bind(&mut p_flush, &comp, HoleStage::flush_push_ref());
+    bind(&mut p_bonus, &comp, HoleStage::set_bonus_ref());
+    let replace_id = sim.declare_external(&p_replace);
+    let flush_id = sim.declare_external(&p_flush);
+    let bonus_id = sim.declare_external(&p_bonus);
+    sim.elaborate().expect("elaborate");
+    let get = |cyc: &BTreeMap<String, String>, k: &str| -> u64 {
+        u64::from_str_radix(&cyc[k], 16).unwrap()
+    };
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let (rv, rarg) = (get(cyc, "replace_valid") == 1, get(cyc, "replace_arg"));
+        let (fv, farg) = (
+            get(cyc, "flush_push_valid") == 1,
+            get(cyc, "flush_push_arg"),
+        );
+        let (bv, barg) = (get(cyc, "set_bonus_valid") == 1, get(cyc, "set_bonus_arg"));
+        let ready = get(cyc, "send_ready") == 1;
+        sink.borrow_mut().ready = ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o1 = obs.clone();
+        let mut f_replace = || {
+            let mut o = o1.borrow_mut();
+            obs_put(&mut o, "replace_ready", p_replace.rdy() as u128);
+            if rv {
+                let old = p_replace.try_call(rarg).expect("replace ready");
+                let packed = match old {
+                    Some(v) => (1u128 << 64) | v as u128,
+                    None => 0,
+                };
+                obs_put(&mut o, "replace_ret", packed);
+            }
+        };
+        let o2 = obs.clone();
+        let mut f_flush = || {
+            let mut o = o2.borrow_mut();
+            obs_put(&mut o, "flush_push_ready", p_flush.rdy() as u128);
+            if fv {
+                let sum = p_flush.try_call(farg).expect("flush ready");
+                obs_put(&mut o, "flush_push_ret", sum as u128);
+            }
+        };
+        let o3 = obs.clone();
+        let mut f_bonus = || {
+            let mut o = o3.borrow_mut();
+            obs_put(&mut o, "set_bonus_ready", p_bonus.rdy() as u128);
+            if bv {
+                p_bonus.try_call(barg);
+            }
+        };
+        sim.tick_parts(&mut [
+            (replace_id, &mut f_replace as &mut dyn FnMut()),
+            (flush_id, &mut f_flush as &mut dyn FnMut()),
+            (bonus_id, &mut f_bonus as &mut dyn FnMut()),
+        ]);
+        let mut o = obs.borrow().clone();
+        if ready {
+            let fired = sink.borrow().req.valid();
+            obs_put(&mut o, "send_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "send_arg", sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "req_valid_v", comp.borrow().req.valid() as u128);
+        if comp.borrow().req.valid() {
+            obs_put(&mut o, "req_payload_v", comp.borrow().req.peek() as u128);
+        }
+        obs_put(&mut o, "batch_count_v", comp.borrow().batch.len() as u128);
+        cl.push(o);
+    }
+    let probes = vec![
+        ("req_valid_v".into(), "dut.req_valid_v".into(), 1),
+        ("req_payload_v".into(), "dut.req_payload_v".into(), 64),
+        ("batch_count_v".into(), "dut.batch_count_v".into(), 4),
+    ];
+    let emitted = check(
+        "hole_stage",
+        &fixture_sources(),
+        &EmitConfig::new("HoleStage"),
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+    for shape in [
+        "consume-before-set",
+        "drain-before-push",
+        "next-peek",
+        "tuple-struct-value",
+    ] {
+        assert!(emitted.shapes.contains(shape), "shape {shape} exercised");
+    }
+}
+
+#[test]
+fn equiv_fixture_int_stage() {
+    // `!` on u32/i32/u64 is bitwise (~), and the bit-count family
+    // returns u32 counts. Directed values carry high bits so a
+    // logical-not lowering (1-bit result) diverges immediately.
+    let seed = 0x1A7_57A6;
+    let mut rng = Rng::new(seed);
+    let directed: [u64; 10] = [
+        0,
+        1,
+        0x8000_0000,
+        0xffff_ffff,
+        0x8000_0000_0000_0000,
+        0xffff_ffff_ffff_ffff,
+        0x0123_4567_89ab_cdef,
+        0x5555_5555_5555_5555,
+        0x0000_0000_ffff_0000,
+        0x8000_0000_0000_0001,
+    ];
+    let mut stim = Vec::new();
+    for v in directed {
+        stim.push(stim_cycle(&[
+            ("eval_valid", 1),
+            ("eval_arg", v as u128),
+            ("send_ready", 1),
+        ]));
+    }
+    for _ in 0..160 {
+        stim.push(stim_cycle(&[
+            ("eval_valid", rng.bit(80) as u128),
+            ("eval_arg", rng.next() as u128),
+            ("send_ready", rng.bit(75) as u128),
+        ]));
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(IntStage::construct());
+    let sink = sim.add(U64Sink::construct());
+    bind(&mut comp.borrow_mut().send, &sink, U64Sink::recv_ref());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &comp, IntStage::eval_ref());
+    let prod_id = sim.declare_external(&prod);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let valid = cyc["eval_valid"] == "1";
+        let arg = u64::from_str_radix(&cyc["eval_arg"], 16).unwrap();
+        let ready = cyc["send_ready"] == "1";
+        sink.borrow_mut().ready = ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o1 = obs.clone();
+        let mut f = || {
+            let mut o = o1.borrow_mut();
+            obs_put(&mut o, "eval_ready", prod.rdy() as u128);
+            if valid {
+                prod.try_call(arg);
+            }
+        };
+        sim.tick_parts(&mut [(prod_id, &mut f as &mut dyn FnMut())]);
+        let mut o = obs.borrow().clone();
+        if ready {
+            let fired = sink.borrow().req.valid();
+            obs_put(&mut o, "send_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "send_arg", sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "acc_q", comp.borrow().acc as u128);
+        cl.push(o);
+    }
+    let probes = vec![("acc_q".into(), "dut.acc_q".into(), 64)];
+    let emitted = check(
+        "int_stage",
+        &fixture_sources(),
+        &EmitConfig::new("IntStage"),
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+    assert!(emitted.shapes.contains("bit-count"));
+    assert!(emitted.shapes.contains("bitwise"));
+    // The lowering itself: bitwise not present, and no logical
+    // not applied to a wide operand (the `!(v == 0)` flag is the
+    // only logical not, on a comparison).
+    assert!(emitted.sv.contains("(~("), "bitwise not lowering");
+}
+
+// ------------------- blackbox shell completeness -------------------
+
+#[test]
+fn blackbox_shell_completeness() {
+    // Family callee with guard + return data, caller array with
+    // two sites (rdy + try_call), and a zero-site forwarded
+    // caller: shell groups must match synth naming/forms.
+    let src = vec![SourceFile::new(
+        "bb.rs",
+        r#"
+use ratchet::{cl_component, cl_impl, Caller, Pending};
+#[cl_component(blackbox)]
+pub struct ExtFam {
+    #[pending(vis = bypass)]
+    pub req: Vec<Pending<u64>>,
+    #[caller]
+    pub send: [Caller<u64, u32>; 2],
+    #[caller]
+    pub fwd: Caller<u64, ()>,
+}
+impl ExtFam {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl ExtFam {
+    #[callee(family, vis = bypass, rdy = self.req[idx].valid())]
+    pub fn recv(&mut self, idx: usize, v: u64) -> u32 {
+        self.req[idx].set(v);
+        idx as u32
+    }
+    #[once]
+    pub fn forward(&mut self) {
+        if self.send[0].rdy() {
+            let _ = self.send[1].try_call(7);
+        }
+    }
+}
+"#,
+    )];
+    let cfg = EmitConfig::new("ExtFam").field_len("req", 3);
+    let emitted = emit(&src, &cfg).expect("blackbox family emission");
+    let groups: Vec<(&str, PortKind, bool)> = emitted
+        .ports
+        .iter()
+        .map(|g| (g.prefix.as_str(), g.kind, g.rdy_only))
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            ("recv_0", PortKind::Callee, false),
+            ("recv_1", PortKind::Callee, false),
+            ("recv_2", PortKind::Callee, false),
+            ("send_0_s0", PortKind::Caller, true),
+            ("send_1_s0", PortKind::Caller, true),
+            ("send_0_s1", PortKind::Caller, false),
+            ("send_1_s1", PortKind::Caller, false),
+        ],
+        "shell groups (zero-site fwd is forwarded: no group)"
+    );
+    assert!(emitted.shapes.contains("blackbox-caller-sites"));
+    assert!(emitted.sv.contains("caller send site s0: rdy in forward"));
+    assert!(emitted
+        .sv
+        .contains("caller send site s1: try_call in forward"));
+    // Return data widths ride the groups.
+    assert!(emitted.ports.iter().all(|g| g.ret_width == 32));
+    // Stub drives callee ready/ret and caller valid/arg, but a
+    // rdy-only site has no valid to stub.
+    assert!(emitted.sv.contains("assign recv_0_ready = 1'b0;"));
+    assert!(emitted.sv.contains("assign send_0_s1_valid = 1'b0;"));
+    assert!(!emitted.sv.contains("send_0_s0_valid"));
+}
+
+#[test]
+fn sugar_rejected_and_repeated_site_noted() {
+    // Assignment sugar: emitter rejects by the CL name.
+    let src = vec![SourceFile::new(
+        "sugar.rs",
+        r#"
+use ratchet::{cl_component, cl_impl, Next, Pending};
+#[cl_component(synth)]
+pub struct SugarSlot {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+}
+impl SugarSlot { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl]
+impl SugarSlot {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) { self.req = v; }
+}
+#[cl_component(synth)]
+pub struct SugarNext {
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+}
+impl SugarNext { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl]
+impl SugarNext {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) { self.req.set(v); }
+    #[once]
+    pub fn up(&mut self) {
+        if self.req.valid() { self.acc_next = self.req.consume(); }
+    }
+}
+"#,
+    )];
+    let e = emit(&src, &EmitConfig::new("SugarSlot")).unwrap_err();
+    assert!(
+        e.0.contains("direct assignment to #[pending] field `req`; use set()"),
+        "{e}"
+    );
+    let e = emit(&src, &EmitConfig::new("SugarNext")).unwrap_err();
+    assert!(
+        e.0.contains("direct assignment to #[next] field `acc_next`; use set()"),
+        "{e}"
+    );
+
+    // Repeated textual caller site (loop instances): one shared
+    // group, exclusivity assertion, shape + note visibility.
+    let src = vec![SourceFile::new(
+        "rep.rs",
+        r#"
+use ratchet::{cl_component, cl_impl, Caller, Pending};
+#[cl_component(synth)]
+pub struct RepStage {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+impl RepStage { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl]
+impl RepStage {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) { self.req.set(v); }
+    #[once]
+    pub fn up(&mut self) {
+        if self.req.valid() {
+            let mut i = 0u32;
+            while i < 2 {
+                if self.send.try_call(self.req.peek() + i as u64).is_some() {
+                    break;
+                }
+                i += 1;
+            }
+            self.req.consume();
+        }
+    }
+}
+"#,
+    )];
+    let emitted = emit(&src, &EmitConfig::new("RepStage")).expect("repeated site emission");
+    assert!(emitted.shapes.contains("caller-site-repeated"));
+    assert!(
+        emitted
+            .notes
+            .iter()
+            .any(|n| n.contains("mutual exclusion is asserted")),
+        "notes: {:?}",
+        emitted.notes
+    );
+    assert!(emitted.sv.contains("evaluated more than once in a cycle"));
 }
