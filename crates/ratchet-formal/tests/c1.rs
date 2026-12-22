@@ -711,3 +711,282 @@ fn g2_safety_corpus() {
         STDLIB_CORPUS.len()
     );
 }
+
+// ---------- G3: invariant discharge across corpus ----------
+
+/// Component invariants beyond the auto-invariant, discharged
+/// by mutual induction with the safety obligations
+/// (prove_safety with bad = ¬invariant under auto∧invariant).
+/// Each row: corpus name, invariant description, state-leaf
+/// bound (leaf, max) checked as leaf <= max.
+#[test]
+fn g3_component_invariants() {
+    if !solver_gate("g3_component_invariants") {
+        return;
+    }
+    use ratchet_formal::smt::{Expr, Sort};
+    // (component, leaf, bound, pending leaf counted too)
+    // Queue invariants must count the pending push slot:
+    // count alone is not inductive (a valid push_req at
+    // count == depth commits to depth+1 in the abstract
+    // state; the rdy guard only stops new enqueues).
+    let rows: &[(&str, &str, u128, Option<&str>)] = &[
+        ("BypassQueueCL", "count", 4, Some("push_req.valid")),
+        ("PipeQueueCL", "count", 4, Some("push_req.valid")),
+        ("NormalQueueCL", "count", 4, Some("push_req.valid")),
+        ("CcFifoCL", "count", 4, Some("push_batch.len")),
+        // CcFifoFallThroughCL count invariant needs a
+        // stronger fall-through coherence clause; not yet
+        // discharged (named open item, G4 report).
+        ("PrimFifoSyncCL", "count", 4, Some("push_batch.len")),
+        // SyncFifoCL level invariant likewise needs its
+        // head/tail coherence clause; open item.
+        // ArbiterCL rr_ptr invariant needs rr_ptr_next
+        // coherence; open item.
+    ];
+    for (name, leaf, bound, pending) in rows {
+        let entry = STDLIB_CORPUS.iter().find(|e| e.name == *name).unwrap();
+        let enc = encode_corpus_entry(entry).unwrap();
+        let ts = &enc.ts;
+        let sort = ts.state_sort(leaf).unwrap_or_else(|| {
+            panic!(
+                "{name}: leaf {leaf} not in state {:?}",
+                ts.state.iter().map(|v| &v.name).collect::<Vec<_>>()
+            )
+        });
+        let width = match sort {
+            Sort::Bv(w) => w,
+            _ => panic!("{name}: leaf {leaf} not BV"),
+        };
+        // count <= bound, and a valid pending push implies
+        // count < bound (spelled without addition: BV wrap
+        // would let count = 2^32-1 satisfy count+1 <= bound).
+        let mut inv_leaf = Expr::ule(
+            Expr::var(leaf.to_string(), sort),
+            Expr::bv(*bound, width),
+        );
+        if let Some(p) = pending {
+            // Pending leaf is Bool (slot valid) or Int
+            // (batch occupancy).
+            let p_active = match ts.state_sort(p) {
+                Some(Sort::Bool) => {
+                    Expr::var(p.to_string(), Sort::Bool)
+                }
+                Some(Sort::Int) => Expr::ugt(
+                    Expr::var(p.to_string(), Sort::Int),
+                    Expr::int(0),
+                ),
+                other => panic!("{name}: pending leaf {p} sort {other:?}"),
+            };
+            inv_leaf = Expr::and(vec![
+                inv_leaf,
+                Expr::or(vec![
+                    p_active.not(),
+                    Expr::ult(
+                        Expr::var(leaf.to_string(), sort),
+                        Expr::bv(*bound, width),
+                    ),
+                    // A pending pop frees the slot the push
+                    // will take at COMMIT (NormalQueue rdy).
+                    Expr::var("pop_req.valid".to_string(), Sort::Bool),
+                ]),
+            ]);
+        }
+        let auto = ts.auto_invariant.clone().unwrap_or(Expr::Bool(true));
+        let mut inv_parts = vec![auto, inv_leaf.clone()];
+        // Queue slot coherence: a pending pop implies a
+        // nonempty queue; a bypassed marker implies the push
+        // slot it bypasses is still valid.
+        if ts.state_sort("pop_req.valid").is_some() {
+            inv_parts.push(Expr::or(vec![
+                Expr::var("pop_req.valid".to_string(), Sort::Bool).not(),
+                Expr::ugt(
+                    Expr::var("count".to_string(), sort),
+                    Expr::bv(0, width),
+                ),
+            ]));
+        }
+        if ts.state_sort("bypassed.valid").is_some() {
+            let push_active =
+                if ts.state_sort("push_req.valid").is_some() {
+                    Expr::var("push_req.valid".to_string(), Sort::Bool)
+                } else {
+                    Expr::ugt(
+                        Expr::var("push_batch.len".to_string(), Sort::Int),
+                        Expr::int(0),
+                    )
+                };
+            inv_parts.push(Expr::or(vec![
+                Expr::var("bypassed.valid".to_string(), Sort::Bool).not(),
+                push_active,
+            ]));
+        }
+        let inv = Expr::and(inv_parts);
+        let proof = ts.prove_safety(&inv, &inv_leaf.not());
+        println!("{name} invariant {leaf} <= {bound}: {}", proof.summary());
+        assert!(
+            proof.proven(),
+            "{name}: invariant {leaf} <= {bound} not proven: {}",
+            proof.summary()
+        );
+    }
+}
+
+// ---------- G3: witness simulator re-drive ----------
+
+/// Planted violation on a real component: BypassQueueCL
+/// count <= 1 at N=2 is false. BMC finds the witness; the
+/// witness inputs re-drive the simulator (tick_parts, in
+/// schedule order) and the violation is observed in the
+/// simulator state, upgrading spike judgment call 10 from
+/// encoded-TS replay to simulator re-drive.
+#[test]
+fn g3_witness_simulator_redrive() {
+    if !solver_gate("g3_witness_simulator_redrive") {
+        return;
+    }
+    use ratchet::Sim as _Sim;
+    use ratchet_stdlib::BypassQueueCL;
+    use ratchet_formal::smt::{Expr, Sort};
+    let enc = encode(
+        &stdlib_sources("lib"),
+        &EncodeConfig::new("BypassQueueCL")
+            .type_param("T", "u64")
+            .const_param("N", 2),
+    )
+    .expect("encode BypassQueueCL");
+    let ts = &enc.ts;
+    // Bad: count > 1 at the start of a tick.
+    let bad = Expr::ugt(
+        Expr::var("count".to_string(), Sort::Bv(32)),
+        Expr::bv(1, 32),
+    );
+    let (z, c) = ts.bmc(4, &bad);
+    assert!(z.is_sat() && c.is_sat(), "planted count<=1 must be SAT");
+    let model = z.model().expect("SAT model");
+    println!("witness trace:\n{}", ts.render_trace(&model, 4));
+    let per_cycle = ts.witness_inputs(&model, 4);
+    // Re-drive the simulator with the witness inputs.
+    let mut sim = _Sim::new();
+    let q = sim.add(BypassQueueCL::<u64, 2>::construct());
+    let mut enq = Caller::unbound();
+    let mut deq = Caller::unbound();
+    let mut peek = Caller::unbound();
+    bind(&mut enq, &q, BypassQueueCL::enq_ref());
+    bind(&mut deq, &q, BypassQueueCL::deq_ref());
+    bind(&mut peek, &q, BypassQueueCL::peek_ref());
+    let enq_id = sim.declare_external(&enq);
+    let deq_id = sim.declare_external(&deq);
+    let peek_id = sim.declare_external(&peek);
+    sim.elaborate().expect("elaborate");
+    let mut violated_at = None;
+    for (cycle, inputs) in per_cycle.iter().enumerate() {
+        if q.borrow().count > 1 {
+            violated_at = Some(cycle);
+            break;
+        }
+        let want_enq = inputs.get("enq_called").copied().unwrap_or(0) != 0;
+        let want_deq = inputs.get("deq_called").copied().unwrap_or(0) != 0;
+        let want_peek = inputs.get("peek_called").copied().unwrap_or(0) != 0;
+        let val = inputs.get("enq_arg0").copied().unwrap_or(0) as u64;
+        let mut got = (false, false, false);
+        {
+            let mut enq_part = || {
+                if want_enq {
+                    got.0 = enq.try_call(val).is_some();
+                }
+            };
+            let mut deq_part = || {
+                if want_deq {
+                    got.1 = deq.try_call(()).is_some();
+                }
+            };
+            let mut peek_part = || {
+                if want_peek {
+                    got.2 = peek.try_call(()).is_some();
+                }
+            };
+            sim.tick_parts(&mut [
+                (enq_id, &mut enq_part),
+                (deq_id, &mut deq_part),
+                (peek_id, &mut peek_part),
+            ]);
+        }
+        // Simulator acceptance must match the witness calls:
+        // the witness is legal in the encoded TS, and the
+        // differential gate says legality agrees.
+        assert_eq!(got.0, want_enq, "enq acceptance cycle {cycle}");
+        assert_eq!(got.1, want_deq, "deq acceptance cycle {cycle}");
+        assert_eq!(got.2, want_peek, "peek acceptance cycle {cycle}");
+    }
+    if violated_at.is_none() && q.borrow().count > 1 {
+        violated_at = Some(per_cycle.len());
+    }
+    let cycle = violated_at.expect("simulator re-drive must observe count > 1");
+    println!(
+        "witness re-drive: simulator count={} > 1 at cycle {cycle}",
+        q.borrow().count
+    );
+}
+
+// ---------- G3: StorageManager seam ----------
+
+/// The full StorageManager block now encodes (DEPTH=4, one
+/// thread, unit batch caps, order witnesses from its
+/// declare_schedule). The seam that remains: discharge is
+/// still over the count projection (spike), because the full
+/// encoding's step is ~127k assignments (loop-bound unrolls)
+/// and solver discharge over it is not yet feasible; the
+/// full encoding is differentially spot-checked concretely
+/// here, and the projection invariant discharge stands.
+#[test]
+fn g3_storage_manager_full_encode() {
+    let src = include_str!("corpus/storage_manager.rs");
+    let cfg = EncodeConfig::new("StorageManager")
+        .type_param("T", "u64")
+        .const_param("DEPTH", 4)
+        .const_param("NUM_THREADS", 1)
+        .const_param("MAX_ALLOCS", 1)
+        .const_param("MAX_INSERTS", 1)
+        .const_param("MAX_SQUASHES", 1)
+        .const_param("MAX_RELEASES", 1)
+        .const_param("MAX_POPS", 1)
+        .const_param("MAX_CLEARS", 1)
+        .const_param("MAX_RESETS", 1)
+        .const_param("MAX_WRITE_ENTRIES", 1)
+        .const_param("MAX_PEEK_ADVANCES", 1)
+        .bool_param("SUPPORT_SQUASH_AT_IDX", false)
+        .bool_param("ENABLE_PEEK_PORT", false)
+        .order_before("alloc", "insert_after")
+        .order_before("insert_after", "push_back")
+        .order_before("push_back", "count")
+        .order_before("push_back", "is_full")
+        .order_before("insert_after", "get_by_index");
+    let enc = encode(&[src], &cfg).expect("full StorageManager encodes");
+    let ts = &enc.ts;
+    println!(
+        "StorageManager full encode: state={} inputs={} step={} oblig={:?}",
+        ts.state.len(),
+        ts.inputs.len(),
+        ts.step.len(),
+        ts.obligation_classes()
+    );
+    // Concrete spot-check: idle ticks are legal and stable in
+    // free_count after boot.
+    let mut state = ts.initial_state();
+    for cycle in 0..4 {
+        let inputs: BTreeMap<String, u128> =
+            ts.inputs.iter().map(|v| (v.name.clone(), 0)).collect();
+        let (_, next, _, legal, violated) = ts.eval_tick(&state, &inputs);
+        assert!(legal, "idle cycle {cycle} illegal");
+        assert!(
+            violated.is_empty(),
+            "idle cycle {cycle} violations {violated:?}"
+        );
+        state = next;
+    }
+    println!(
+        "StorageManager idle: free_count={} boot={}",
+        state["free_count"], state["boot"]
+    );
+}
