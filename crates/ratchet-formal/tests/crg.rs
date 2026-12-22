@@ -368,3 +368,199 @@ fn g2_solver_absent_named_error() {
     }
 }
 
+// ---------- G3: transaction + constraint features ----------
+
+#[test]
+fn g3_transaction_temporal_assume() {
+    if !solver_gate("g3_transaction_temporal_assume") {
+        return;
+    }
+    use ratchet_formal::prop::Prop;
+    let ts = corpus_ts("BypassQueueCL");
+    // enq |=> deq (next cycle), and always: never enq+peek.
+    let assume = vec![
+        Prop::NonOverlap(
+            Box::new(Prop::leaf("enq_called")),
+            Box::new(Prop::leaf("deq_called")),
+        ),
+        Prop::Always(Box::new(Prop::Overlap(
+            Box::new(Prop::leaf("enq_called")),
+            Box::new(Prop::Not(Box::new(Prop::leaf("peek_called")))),
+        ))),
+    ];
+    for seed in [1u64, 2, 3] {
+        let cycles =
+            randomize_transaction(&ts, 10, seed, &assume, &BTreeMap::new()).expect("transaction");
+        assert_eq!(cycles.len(), 10);
+        for t in 0..9 {
+            if cycles[t]["enq_called"] == 1 {
+                assert_eq!(
+                    cycles[t + 1]["deq_called"],
+                    1,
+                    "enq|=>deq seed {seed} t {t}"
+                );
+            }
+            assert!(
+                !(cycles[t]["enq_called"] == 1 && cycles[t]["peek_called"] == 1),
+                "always assume seed {seed} t {t}"
+            );
+        }
+    }
+    // Temporal assume in per-cycle mode: refused by name.
+    let temporal = Prop::Next(Box::new(Prop::leaf("deq_called")));
+    match Campaign::new(ts.clone(), 1, vec![temporal], &BTreeMap::new()) {
+        Err(CrgError::Refused(msg)) => {
+            assert!(msg.contains("transaction"), "named: {msg}");
+            println!("G3 per-cycle temporal assume refused: {msg}");
+        }
+        _ => panic!("expected refusal"),
+    }
+    // Window deeper than unroll: refused by name.
+    let deep = Prop::Delay(20, Box::new(Prop::leaf("deq_called")));
+    match randomize_transaction(&ts, 8, 1, &[deep], &BTreeMap::new()) {
+        Err(CrgError::Refused(msg)) => println!("G3 deep window refused: {msg}"),
+        other => panic!("expected refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn g3_randc_permutation_cycling() {
+    if !solver_gate("g3_randc_permutation_cycling") {
+        return;
+    }
+    let mut r = Randomizer::new(99);
+    r.add_var(RandVar::bv_range("x", 8, 0, 7).randc());
+    let mut values = Vec::new();
+    for _ in 0..24 {
+        values.push(r.randomize().expect("randc")["x"]);
+    }
+    for block in values.chunks(8) {
+        let mut sorted = block.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            (0..=7).collect::<Vec<u128>>(),
+            "permutation block {block:?}"
+        );
+    }
+    for w in values.windows(2) {
+        assert_ne!(w[0], w[1], "no adjacent repeat incl. boundary");
+    }
+    println!("G3 randc sequence: {values:?}");
+    // Oversized randc domain refused by name.
+    let mut r = Randomizer::new(1);
+    r.add_var(RandVar::bv("y", 32).randc());
+    match r.randomize() {
+        Err(CrgError::Refused(msg)) => {
+            assert!(msg.contains("randc"), "named: {msg}");
+            println!("G3 randc cap refused: {msg}");
+        }
+        other => panic!("expected refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn g3_dist_soft_solve_before() {
+    if !solver_gate("g3_dist_soft_solve_before") {
+        return;
+    }
+    // dist: 0:=1, 1:=1, [2:3]:/2  => P(0)=P(1)=1/4, P(2..3)=1/2.
+    let mut r = Randomizer::new(1234);
+    r.add_var(RandVar::bv_range("x", 8, 0, 3));
+    r.add_dist(
+        Dist::new("x")
+            .per_value(0, 0, 1)
+            .per_value(1, 1, 1)
+            .split(2, 3, 2),
+    );
+    let n = 600;
+    let mut counts = [0usize; 4];
+    for _ in 0..n {
+        counts[r.randomize().expect("dist")["x"] as usize] += 1;
+    }
+    let frac: Vec<f64> = counts.iter().map(|c| *c as f64 / n as f64).collect();
+    println!("G3 dist fractions (target .25/.25/.25/.25): {frac:?}");
+    for f in &frac {
+        assert!((0.17..=0.33).contains(f), "dist fidelity {frac:?}");
+    }
+
+    // soft: satisfiable soft always honored; conflicting softs
+    // resolve by weight.
+    let mut r = Randomizer::new(5);
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    r.add_var(a.clone());
+    r.add_hard("cap", cmp(&a, "<=", 10));
+    r.add_soft("want7", cmp(&a, "==", 7), 1);
+    for _ in 0..30 {
+        assert_eq!(r.randomize().expect("soft")["a"], 7);
+    }
+    let mut r = Randomizer::new(5);
+    r.add_var(a.clone());
+    r.add_soft("high", cmp(&a, ">=", 8), 1);
+    r.add_soft("low", cmp(&a, "<=", 2), 10);
+    for _ in 0..30 {
+        assert!(
+            r.randomize().expect("soft conflict")["a"] <= 2,
+            "heavier soft wins"
+        );
+    }
+    println!(
+        "G3 soft: honored when satisfiable, weight resolves conflicts, soft_dropped={}",
+        r.stats.soft_dropped
+    );
+
+    // solve_before: a solved before b under a+b<=15 keeps a's
+    // proposal (uniform mean ~7.5); b adapts downward.
+    let mut r = Randomizer::new(77);
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    let b = RandVar::bv_range("b", 8, 0, 15);
+    r.add_var(a.clone());
+    r.add_var(b.clone());
+    r.add_hard(
+        "sum",
+        Expr::ule(
+            Expr::add(Expr::bv_var("a", 8), Expr::bv_var("b", 8)),
+            Expr::bv(15, 8),
+        ),
+    );
+    r.solve_before("a", "b");
+    let n = 300;
+    let (mut sa, mut sb) = (0f64, 0f64);
+    for _ in 0..n {
+        let s = r.randomize().expect("solve_before");
+        assert!(s["a"] + s["b"] <= 15);
+        sa += s["a"] as f64;
+        sb += s["b"] as f64;
+    }
+    println!(
+        "G3 solve_before means: a {:.2} (uniform 7.5) b {:.2}",
+        sa / n as f64,
+        sb / n as f64
+    );
+    assert!(
+        (6.3..=8.7).contains(&(sa / n as f64)),
+        "a stays near-uniform"
+    );
+    assert!((sb / n as f64) < (sa / n as f64) - 1.0, "b adapts");
+
+    // solve_before cycle + unknown var refused by name.
+    let mut r = Randomizer::new(1);
+    r.add_var(RandVar::bool("a"));
+    r.add_var(RandVar::bool("b"));
+    r.solve_before("a", "b");
+    r.solve_before("b", "a");
+    match r.randomize() {
+        Err(CrgError::Refused(msg)) => assert!(msg.contains("cycle"), "named: {msg}"),
+        other => panic!("expected cycle refusal, got {other:?}"),
+    }
+    // inside + implication vocabulary.
+    let mut r = Randomizer::new(3);
+    let x = RandVar::bv_range("x", 8, 0, 31);
+    r.add_var(x.clone());
+    r.add_hard("inside", inside(&x, &[(2, 4), (10, 12)]));
+    for _ in 0..50 {
+        let v = r.randomize().expect("inside")["x"];
+        assert!((2..=4).contains(&v) || (10..=12).contains(&v));
+    }
+}
+
