@@ -44,6 +44,7 @@ fn progress_seq() -> u64 {
 struct ObjectionState {
     next_id: usize,
     holders: Vec<(usize, String, String, u64)>, // id, path, why, since cycle
+    trace: Vec<String>,
 }
 
 /// RAII objection guard: dropping it drops the objection, so an
@@ -51,15 +52,20 @@ struct ObjectionState {
 pub struct ObjectionGuard {
     inner: Rc<CtxInner>,
     id: usize,
+    path: String,
+    why: String,
 }
 
 impl Drop for ObjectionGuard {
     fn drop(&mut self) {
-        self.inner
-            .objections
-            .borrow_mut()
-            .holders
-            .retain(|(id, _, _, _)| *id != self.id);
+        let cycle = self.inner.cycle.get();
+        let mut obj = self.inner.objections.borrow_mut();
+        obj.holders.retain(|(id, _, _, _)| *id != self.id);
+        let left = obj.holders.len();
+        obj.trace.push(format!(
+            "[{cycle:>8}] drop  [{}] {} ({left} left)",
+            self.path, self.why
+        ));
     }
 }
 
@@ -292,14 +298,29 @@ impl Ctx {
         obj.next_id += 1;
         obj.holders
             .push((id, self.path.clone(), why.to_string(), self.cycle()));
+        let held = obj.holders.len();
+        obj.trace.push(format!(
+            "[{:>8}] raise [{}] {} ({held} held)",
+            self.cycle(),
+            self.path,
+            why
+        ));
         ObjectionGuard {
             inner: self.inner.clone(),
             id,
+            path: self.path.clone(),
+            why: why.to_string(),
         }
     }
 
     pub fn objection_count(&self) -> usize {
         self.inner.objections.borrow().holders.len()
+    }
+
+    /// Raise/drop history, for debugging why a test ended (or
+    /// did not). Also appended to the final report.
+    pub fn objection_trace(&self) -> Vec<String> {
+        self.inner.objections.borrow().trace.clone()
     }
 
     // ----- spawning -----
@@ -720,6 +741,7 @@ pub fn run_test(
         objections: RefCell::new(ObjectionState {
             next_id: 0,
             holders: Vec::new(),
+            trace: Vec::new(),
         }),
         cycle: Cell::new(sim.cycle()),
         tasks: RefCell::new(Vec::new()),
@@ -875,6 +897,14 @@ pub fn run_test(
         inner.knobs.borrow().dump(),
     ));
     text.push_str(&report.render_entries());
+    let trace = inner.objections.borrow().trace.clone();
+    if !trace.is_empty() {
+        text.push_str("objection trace:\n");
+        for line in &trace {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
     if let Some(d) = &deadlock {
         text.push_str(d);
     }

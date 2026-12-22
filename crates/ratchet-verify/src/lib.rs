@@ -23,9 +23,11 @@
 //! template: `ratchet_verify::example::run_arbiter_queue`.
 
 pub mod agent;
+pub mod callbacks;
 pub mod coverage;
 pub mod event;
 pub mod executor;
+pub mod regression;
 pub mod report;
 pub mod scoreboard;
 pub mod seqlib;
@@ -38,14 +40,18 @@ pub mod trlog;
 pub mod example;
 
 pub use agent::{spawn_ready_valid_driver, spawn_tap_monitor, AgentMode};
+pub use callbacks::{shared_callbacks, CallbackList, SharedCallbacks};
 pub use coverage::{CoverageDriven, Coverpoint, Cross};
 pub use event::{Barrier, BarrierWait, Event, EventWait};
 pub use executor::{
     run_test, CatchAction, Children, Component, Ctx, NextCycle, ObjectionGuard, RunConfig,
     TestResult,
 };
+pub use regression::{run_regression, seed_range, RegressionResult};
 pub use report::{KnobValue, Knobs, Report, Severity};
-pub use scoreboard::{ActualSubscriber, ExpectedSubscriber, Scoreboard, TaggedScoreboard};
+pub use scoreboard::{
+    ActualSubscriber, ExpectedSubscriber, LatencyStats, Scoreboard, TaggedScoreboard,
+};
 pub use seqlib::{choice_seq, gen_seq, items_seq, repeat_seq, ChoiceSeq, RepeatSeq};
 pub use stimulus::{
     gen_where, FilterGen, Generator, GeneratorExt, MapGen, PairGen, Randc, Rng, VecGen,
@@ -62,11 +68,13 @@ pub use trlog::TrLog;
 /// Everything a testbench file usually wants in scope.
 pub mod prelude {
     pub use crate::agent::{spawn_ready_valid_driver, spawn_tap_monitor, AgentMode};
+    pub use crate::callbacks::{shared_callbacks, CallbackList};
     pub use crate::coverage::{CoverageDriven, Coverpoint, Cross};
     pub use crate::event::{Barrier, Event};
     pub use crate::executor::{
         run_test, CatchAction, Children, Component, Ctx, ObjectionGuard, RunConfig, TestResult,
     };
+    pub use crate::regression::{run_regression, seed_range};
     pub use crate::report::Knobs;
     pub use crate::scoreboard::{Scoreboard, TaggedScoreboard};
     pub use crate::seqlib::{choice_seq, gen_seq, items_seq, repeat_seq};

@@ -13,14 +13,30 @@ use crate::tlm::Subscriber;
 /// items (from a monitor) in order. Mismatches are error reports
 /// naming cycle, index, expected vs actual; checking continues.
 /// Unmatched items at `check` are errors.
+type MismatchCallback<T> = Box<dyn FnMut(&T, &T)>;
+
 pub struct Scoreboard<T: Debug + PartialEq> {
     name: String,
-    expected: VecDeque<T>,
-    actual: VecDeque<T>,
+    expected: VecDeque<(u64, T)>,
+    actual: VecDeque<(u64, T)>,
     matched: u64,
     mismatched: u64,
     actual_seen: u64,
     expected_seen: u64,
+    latency_min: u64,
+    latency_max: u64,
+    latency_sum: u64,
+    on_match: crate::callbacks::CallbackList<T>,
+    on_mismatch: Vec<MismatchCallback<T>>,
+}
+
+/// Expected-to-actual latency over matched pairs, in cycles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LatencyStats {
+    pub count: u64,
+    pub min: u64,
+    pub max: u64,
+    pub avg: f64,
 }
 
 impl<T: Debug + PartialEq> Scoreboard<T> {
@@ -33,12 +49,40 @@ impl<T: Debug + PartialEq> Scoreboard<T> {
             mismatched: 0,
             actual_seen: 0,
             expected_seen: 0,
+            latency_min: u64::MAX,
+            latency_max: 0,
+            latency_sum: 0,
+            on_match: crate::callbacks::CallbackList::new(),
+            on_mismatch: Vec::new(),
         }
+    }
+
+    /// Callback invoked with each matched actual item.
+    pub fn on_match(&mut self, callback: impl FnMut(&T) + 'static) {
+        self.on_match.add(callback);
+    }
+
+    /// Callback invoked with (expected, actual) on each mismatch,
+    /// after the error report.
+    pub fn on_mismatch(&mut self, callback: impl FnMut(&T, &T) + 'static) {
+        self.on_mismatch.push(Box::new(callback));
+    }
+
+    pub fn latency_stats(&self) -> Option<LatencyStats> {
+        if self.matched == 0 {
+            return None;
+        }
+        Some(LatencyStats {
+            count: self.matched,
+            min: self.latency_min,
+            max: self.latency_max,
+            avg: self.latency_sum as f64 / self.matched as f64,
+        })
     }
 
     pub fn write_expected(&mut self, ctx: &Ctx, item: T) {
         self.expected_seen += 1;
-        self.expected.push_back(item);
+        self.expected.push_back((ctx.cycle(), item));
         note_progress();
         self.try_match(ctx);
     }
@@ -46,7 +90,7 @@ impl<T: Debug + PartialEq> Scoreboard<T> {
     pub fn write_actual(&mut self, ctx: &Ctx, item: T) {
         self.actual_seen += 1;
         ctx.mark_progress();
-        self.actual.push_back(item);
+        self.actual.push_back((ctx.cycle(), item));
         note_progress();
         self.try_match(ctx);
     }
@@ -57,10 +101,15 @@ impl<T: Debug + PartialEq> Scoreboard<T> {
     /// are buffered — UVM analysis-FIFO scoreboard behavior.
     fn try_match(&mut self, ctx: &Ctx) {
         while !self.expected.is_empty() && !self.actual.is_empty() {
-            let exp = self.expected.pop_front().expect("checked non-empty");
-            let act = self.actual.pop_front().expect("checked non-empty");
+            let (exp_cycle, exp) = self.expected.pop_front().expect("checked non-empty");
+            let (act_cycle, act) = self.actual.pop_front().expect("checked non-empty");
             if exp == act {
                 self.matched += 1;
+                let latency = act_cycle.saturating_sub(exp_cycle);
+                self.latency_min = self.latency_min.min(latency);
+                self.latency_max = self.latency_max.max(latency);
+                self.latency_sum += latency;
+                self.on_match.invoke(&act);
             } else {
                 self.mismatched += 1;
                 ctx.error(format!(
@@ -68,6 +117,9 @@ impl<T: Debug + PartialEq> Scoreboard<T> {
                     self.name,
                     self.matched + self.mismatched
                 ));
+                for callback in &mut self.on_mismatch {
+                    callback(&exp, &act);
+                }
             }
         }
     }
@@ -92,16 +144,23 @@ impl<T: Debug + PartialEq> Scoreboard<T> {
                  {} unexpected actual item(s) (first: {:?}); matched {}, mismatched {}",
                 self.name,
                 self.expected.len(),
-                self.expected.front(),
+                self.expected.front().map(|(_, i)| i),
                 self.actual.len(),
-                self.actual.front(),
+                self.actual.front().map(|(_, i)| i),
                 self.matched,
                 self.mismatched
             ));
         } else {
+            let latency = match self.latency_stats() {
+                Some(stats) => format!(
+                    ", latency min {} max {} avg {:.1}",
+                    stats.min, stats.max, stats.avg
+                ),
+                None => String::new(),
+            };
             ctx.info(format!(
-                "scoreboard {}: {} matched, {} mismatched",
-                self.name, self.matched, self.mismatched
+                "scoreboard {}: {} matched, {} mismatched{}",
+                self.name, self.matched, self.mismatched, latency
             ));
         }
     }

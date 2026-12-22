@@ -1066,3 +1066,116 @@ fn blocking_transport_concurrent_callers_varying_latency() {
     );
     assert!(result.passed, "{}", result.report);
 }
+
+// ---------- regression runner ----------
+
+#[test]
+fn regression_runner_collects_failing_seeds() {
+    let result = run_regression("toy", &seed_range(1, 5), |seed| {
+        run_with(
+            "toy",
+            FnComponent {
+                f: Some(move |ctx: &Ctx| {
+                    if seed == 3 {
+                        ctx.error("seed 3 fails");
+                    }
+                }),
+            },
+        )
+    });
+    assert!(!result.passed());
+    assert_eq!(result.seeds_run, 5);
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].0, 3);
+    assert!(result.summary().contains("4/5 seeds passed"));
+    assert!(result.summary().contains("FAIL seed 3"));
+}
+
+#[cfg(feature = "example")]
+#[test]
+fn regression_runner_arbiter_queue_seeds() {
+    let result = run_regression("arbiter_queue", &seed_range(1, 4), |seed| {
+        ratchet_verify::example::run_arbiter_queue(seed, Knobs::new())
+    });
+    assert!(result.passed(), "{}", result.summary());
+}
+
+// ---------- callbacks + scoreboard hooks/latency ----------
+
+#[test]
+fn callbacks_and_scoreboard_hooks_and_latency() {
+    let matched = Rc::new(RefCell::new(Vec::new()));
+    let mismatched = Rc::new(RefCell::new(Vec::new()));
+    let (m1, m2) = (matched.clone(), mismatched.clone());
+    let result = run_with(
+        "hooks",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                // Standalone callback list.
+                let mut list = CallbackList::<u64>::new();
+                let seen = Rc::new(RefCell::new(Vec::new()));
+                let s = seen.clone();
+                list.add(move |v| s.borrow_mut().push(*v));
+                list.invoke(&42);
+                assert_eq!(*seen.borrow(), vec![42]);
+
+                let mut board = Scoreboard::<u64>::new("sb");
+                let m = m1.clone();
+                board.on_match(move |v| m.borrow_mut().push(*v));
+                let mm = m2.clone();
+                board.on_mismatch(move |exp, act| mm.borrow_mut().push((*exp, *act)));
+                board.write_expected(ctx, 1);
+                board.write_expected(ctx, 2);
+                board.write_expected(ctx, 3);
+                // Actuals arrive later via a task: latency > 0.
+                let board = Rc::new(RefCell::new(board));
+                let b = board.clone();
+                let ctx2 = ctx.clone();
+                ctx.clone().spawn("actuals", async move {
+                    let _guard = ctx2.raise_objection("actuals");
+                    ctx2.wait_cycles(4).await;
+                    b.borrow_mut().write_actual(&ctx2, 1);
+                    b.borrow_mut().write_actual(&ctx2, 99); // mismatch
+                    b.borrow_mut().write_actual(&ctx2, 3);
+                    let stats = b.borrow().latency_stats().expect("matches exist");
+                    assert_eq!(stats.count, 2);
+                    assert!(stats.min >= 4, "latency {stats:?}");
+                    assert_eq!(stats.min, stats.max);
+                    b.borrow().check(&ctx2);
+                });
+            }),
+        },
+    );
+    // One mismatch error expected.
+    assert!(!result.passed);
+    assert_eq!(*matched.borrow(), vec![1, 3]);
+    assert_eq!(*mismatched.borrow(), vec![(2, 99)]);
+    assert!(result.report.contains("latency"), "{}", result.report);
+}
+
+// ---------- objection trace ----------
+
+#[test]
+fn objection_trace_in_report() {
+    let result = run_with(
+        "objtrace",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let ctx = ctx.clone();
+                ctx.clone().spawn("worker", async move {
+                    let _guard = ctx.raise_objection("doing work");
+                    ctx.wait_cycles(2).await;
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert!(
+        result.report.contains("objection trace:"),
+        "{}",
+        result.report
+    );
+    assert!(result.report.contains("raise"), "{}", result.report);
+    assert!(result.report.contains("doing work"), "{}", result.report);
+    assert!(result.report.contains("drop"), "{}", result.report);
+}

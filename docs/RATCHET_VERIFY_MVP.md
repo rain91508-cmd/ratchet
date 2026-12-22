@@ -323,7 +323,9 @@ even if later milestones slip.
   per-feature unit tests (`tests/feature_coverage.rs`), then
   transaction log with golden check, sequence library
   (items/gen/repeat/choice), and coverage-driven generation, event/barrier, heartbeat watchdog,
-  report catcher, scoped knobs, blocking transport.
+  report catcher, scoped knobs, blocking transport, regression runner, callbacks,
+  scoreboard latency, objection trace, multi-seed regression runner,
+  callbacks, scoreboard latency stats, objection trace.
 - **P2**: RAL (G6) — entry condition: a register-mapped DUT.
   Seams reserved: tap-fed predictor, sequencer frontdoor,
   `borrow()` backdoor.
