@@ -20,7 +20,7 @@
 //!    (`Pending`/`PendingBatch`/`Next`/`Poison`/`Caller`/handles) are
 //!    checked by their generic arguments only; `Vec` is allowed only
 //!    as the sanctioned frozen shape
-//!    `Vec<Pending|PendingBatch|Next|Caller<...>>`.
+//!    `Vec<Pending|PendingBatch|Next|Caller|CompHandle<...>>`.
 //! 2. **Behavior**: MIR of every marked action/pure fn is walked,
 //!    recursing through the local call graph with trait impls
 //!    resolved to concrete instances. Static/thread-local references,
@@ -45,7 +45,24 @@
 //!    `overflow-checks = true` pin (spec §1) shows up as unchecked
 //!    ops; wrapping arithmetic spelled `wrapping_*`/`Bits` is a
 //!    call and passes, as does float `abs` (IEEE-defined).
-//! 5. **Temporaries**: every MIR local declaration type in those same
+//! 5. **Interface-only access** (spec §3): a component reaches
+//!    subcomponents only through a `#[caller]` interface
+//!    (`call`/`try_call`/`rdy`) in action bodies. Storage rules:
+//!    wiring types (`CompHandle`/`Caller`/`MethodRef`, and component
+//!    types themselves — including foreign-crate components, found
+//!    via their `ClComponent` impls) may live only in plain
+//!    hierarchy-link fields (`CompHandle`/`MethodRef`) or `#[caller]`
+//!    fields (`Caller` with plain-data argument/return types), never
+//!    in state/pending/next payload. Behavior rules: MIR places in
+//!    checked bodies may not project through a handle-containing
+//!    field (alias-hidden and plain-struct-nested included), hold a
+//!    handle/component value, or take/return wiring in a marked
+//!    action/pure signature — the macro layer asserts the spelled
+//!    forms at compile time and elaboration catches alias-hidden
+//!    direct handle fields; this resolved-type walk is the backstop
+//!    for the forms neither can classify. Construct/bind/testbench
+//!    code is unmarked and unchecked here, as ruled.
+//! 6. **Temporaries**: every MIR local declaration type in those same
 //!    bodies (compiler-generated temporaries included) is walked with
 //!    the storage rules, so temporaries are fixed-size plain data
 //!    too. Reference locals are allowed without walking the referent
@@ -75,7 +92,11 @@ use rustc_data_structures::fx::FxHashSet;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_interface::interface::Compiler;
-use rustc_middle::mir::{BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind, UnOp};
+use rustc_middle::mir::visit::{PlaceContext, Visitor};
+use rustc_middle::mir::{
+    BinOp, Body, Location, Operand, Place, ProjectionElem, Rvalue, StatementKind,
+    TerminatorKind, UnOp,
+};
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::Span;
 
@@ -125,6 +146,13 @@ struct Checker<'tcx> {
     /// `CompHandle<T>` generic argument: naming the component type
     /// there is the legitimate hierarchy link, not embedding.
     suppress_embedded: bool,
+    /// ADT defs that are components: local `ratchet_cl::component`
+    /// markers plus every `ClComponent` impl's self type, so a
+    /// foreign-crate component nested in a plain struct is detected
+    /// even though its marker attribute is not in this crate's HIR.
+    component_adts: FxHashSet<DefId>,
+    /// Field class of the storage field currently being checked.
+    cur_field_class: Option<String>,
 }
 
 impl<'tcx> Checker<'tcx> {
@@ -137,6 +165,133 @@ impl<'tcx> Checker<'tcx> {
         self.tcx.crate_name(def.krate).to_string()
     }
 
+    fn is_component_adt(&self, def: DefId) -> bool {
+        if self.component_adts.contains(&def) {
+            return true;
+        }
+        if let Some(local) = def.as_local() {
+            if let Some((kind, _)) = marker(self.tcx, local) {
+                return kind == "component";
+            }
+        }
+        false
+    }
+
+    /// Wiring kinds present in a resolved type (§3): "CompHandle",
+    /// "Caller", "MethodRef", "component". Walks ADT fields and
+    /// generic arguments transitively (plain-struct nesting and
+    /// aliases resolved by the type system), except: a handle's /
+    /// method reference's component argument is the legitimate
+    /// hierarchy link, not wiring-in-data, and a component type's
+    /// own fields are its business — the embedded instance is the
+    /// finding. Generic parameters are the recorded ceiling (checked
+    /// where instantiated into a concrete field/place).
+    fn wiring_kinds(&self, ty: Ty<'tcx>) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        let mut visited: FxHashSet<(DefId, String)> = FxHashSet::default();
+        self.wiring_kinds_inner(ty, &mut visited, &mut out);
+        out
+    }
+
+    fn wiring_kinds_inner(
+        &self,
+        ty: Ty<'tcx>,
+        visited: &mut FxHashSet<(DefId, String)>,
+        out: &mut Vec<&'static str>,
+    ) {
+        let push = |kind: &'static str, out: &mut Vec<&'static str>| {
+            if !out.contains(&kind) {
+                out.push(kind);
+            }
+        };
+        match ty.kind() {
+            ty::Tuple(elems) => {
+                for e in elems.iter() {
+                    self.wiring_kinds_inner(e, visited, out);
+                }
+            }
+            ty::Array(elem, _) | ty::Slice(elem) => {
+                self.wiring_kinds_inner(elem, visited, out)
+            }
+            ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => {
+                self.wiring_kinds_inner(inner, visited, out)
+            }
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let krate = self.crate_name(def);
+                let name = self.tcx.item_name(def).to_string();
+                if krate == "ratchet" {
+                    match name.as_str() {
+                        "CompHandle" => {
+                            push("CompHandle", out);
+                            return;
+                        }
+                        "MethodRef" => {
+                            push("MethodRef", out);
+                            return;
+                        }
+                        "Caller" | "CallerInner" => push("Caller", out),
+                        _ => {}
+                    }
+                    for arg in args.iter() {
+                        if let Some(t) = arg.as_type() {
+                            self.wiring_kinds_inner(t, visited, out);
+                        }
+                    }
+                    return;
+                }
+                if self.is_component_adt(def) {
+                    push("component", out);
+                    return;
+                }
+                for arg in args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        self.wiring_kinds_inner(t, visited, out);
+                    }
+                }
+                if matches!(krate.as_str(), "core" | "std" | "alloc") {
+                    return; // internals are std's contract; args walked
+                }
+                let key = (def, format!("{:?}", args));
+                if !visited.insert(key) {
+                    return;
+                }
+                for field in adt.all_fields() {
+                    let fty = field.ty(self.tcx, args).skip_norm_wip();
+                    self.wiring_kinds_inner(fty, visited, out);
+                }
+            }
+            ty::Alias(_, alias) => {
+                let normalized = self.cur_local.and_then(|owner| {
+                    self.tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::codegen(self.tcx, owner),
+                            ty::Unnormalized::new_wip(ty),
+                        )
+                        .ok()
+                });
+                match normalized {
+                    Some(nty) if nty != ty => {
+                        self.wiring_kinds_inner(nty, visited, out)
+                    }
+                    _ => {
+                        for arg in alias.args.iter() {
+                            if let Some(t) = arg.as_type() {
+                                self.wiring_kinds_inner(t, visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+            ty::Closure(_, args) => {
+                for upvar in args.as_closure().upvar_tys() {
+                    self.wiring_kinds_inner(upvar, visited, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ---------- storage ----------
 
     fn check_field(&mut self, def: LocalDefId, class: &str) {
@@ -146,7 +301,57 @@ impl<'tcx> Checker<'tcx> {
         }
         let span = self.tcx.def_span(def.to_def_id());
         self.root = format!("{} (#[{}] field)", self.tcx.def_path_str(def), class);
+        self.cur_local = Some(def);
+        self.cur_field_class = Some(class.to_string());
         self.check_ty(ty, span, &mut Vec::new());
+        // Interface-only access (§3), storage site, resolved types:
+        // wiring lives only where construct/bind can touch it and
+        // actions cannot — plain hierarchy-link fields hold
+        // CompHandle/MethodRef, #[caller] fields hold Caller with
+        // plain-data argument/return types. State/pending/next
+        // payload carrying wiring is wiring-as-data. (Embedded
+        // component types reject in check_ty above, foreign-crate
+        // components included via their ClComponent impls.)
+        let wiring = self.wiring_kinds(ty);
+        let bad: Vec<&str> = match class {
+            "state" | "pending" | "next" => wiring
+                .iter()
+                .copied()
+                .filter(|k| *k != "component")
+                .collect(),
+            "caller" => wiring
+                .iter()
+                .copied()
+                .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component"))
+                .collect(),
+            // plain: handles/method refs are the hierarchy link;
+            // a Caller here is never registered, so it can never be
+            // a legal interface.
+            _ => wiring
+                .iter()
+                .copied()
+                .filter(|k| *k == "Caller")
+                .collect(),
+        };
+        if !bad.is_empty() {
+            self.err(
+                span,
+                format!(
+                    "ratchet driver: {}: interface-only access (spec §3): wiring \
+                     type `{}` in {} storage; subcomponent handles live in plain \
+                     hierarchy-link fields, caller interfaces in #[caller] fields \
+                     with plain-data argument/return types, and neither is state \
+                     or message payload — reach the child through a #[caller] \
+                     interface (call/try_call/rdy), with a query #[callee] for \
+                     observability",
+                    self.root,
+                    bad.join("/"),
+                    class
+                ),
+            );
+        }
+        self.cur_field_class = None;
+        self.cur_local = None;
     }
 
     fn check_ty(&mut self, ty: Ty<'tcx>, span: Span, path: &mut Vec<String>) {
@@ -264,10 +469,10 @@ impl<'tcx> Checker<'tcx> {
                 // nesting inside plain structs. CompHandle<T>'s
                 // argument is exempt (suppress_embedded): that is
                 // the legitimate hierarchy link.
-                if !self.suppress_embedded {
-                    if let Some(local) = def.as_local() {
-                        if let Some((kind, _)) = marker(self.tcx, local) {
-                            if kind == "component" {
+                if !self.suppress_embedded && self.is_component_adt(def) {
+                    {
+                        {
+                            if true {
                                 self.err(
                                     span,
                                     format!(
@@ -322,8 +527,10 @@ impl<'tcx> Checker<'tcx> {
                 }
 
                 // Vec is sanctioned only as the frozen cfg-sized shape
-                // Vec<Pending|PendingBatch|Next|Caller<...>> (§1); any other heap
-                // container rejects.
+                // Vec<Pending|PendingBatch|Next|Caller|CompHandle<...>>
+                // (§1; a frozen handle array is the hierarchy-link
+                // container, touched only in construct/bind); any other
+                // heap container rejects.
                 if name == "Vec" && matches!(krate.as_str(), "alloc" | "std") {
                     let elem = args.type_at(0);
                     let sanctioned = match elem.kind() {
@@ -332,6 +539,7 @@ impl<'tcx> Checker<'tcx> {
                                 && matches!(
                                     self.tcx.item_name(eadt.did()).to_string().as_str(),
                                     "Pending" | "PendingBatch" | "Next" | "Caller"
+                                        | "CompHandle"
                                 )
                         }
                         _ => false,
@@ -343,7 +551,8 @@ impl<'tcx> Checker<'tcx> {
                             span,
                             format!(
                                 "ratchet driver: {}: heap container `{}` in component storage; \
-                                 only the frozen Vec<Pending|PendingBatch|Next|Caller<...>> \
+                                 only the frozen \
+                                 Vec<Pending|PendingBatch|Next|Caller|CompHandle<...>> \
                                  shape is sanctioned (spec §1/§2)",
                                 self.root, ty
                             ),
@@ -674,7 +883,7 @@ impl<'tcx> Checker<'tcx> {
 
     // ---------- behavior (MIR) ----------
 
-    fn check_fn(&mut self, def: DefId, root_desc: &str) {
+    fn check_fn(&mut self, def: DefId, root_desc: &str, marked: bool) {
         if !self.visited_fns.insert(def) {
             return;
         }
@@ -694,6 +903,83 @@ impl<'tcx> Checker<'tcx> {
         let span = self.tcx.def_span(def);
         let saved_root = std::mem::replace(&mut self.root, root_desc.to_string());
         let saved_cur = std::mem::replace(&mut self.cur_local, def.as_local());
+
+        // Interface-only access (§3), signature site: a marked
+        // action/guard/pure fn never takes or returns wiring — a
+        // helper taking `&CompHandle<..>` / `&Caller<..>` (alias
+        // included) is direct access laundered through a parameter,
+        // and a callee argument/return carrying a handle is
+        // wiring-as-data. The `self` receiver of a component method
+        // is exempt; construct/bind/testbench fns are unmarked.
+        if marked {
+            let sig = self.tcx.fn_sig(def).skip_binder();
+            for (i, ty) in sig.inputs().skip_binder().iter().enumerate() {
+                if i == 0 {
+                    if let ty::Ref(_, inner, _) = ty.kind() {
+                        if let ty::Adt(adt, _) = inner.kind() {
+                            if self.is_component_adt(adt.did()) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let wiring = self.wiring_kinds(*ty);
+                if !wiring.is_empty() {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: interface-only access (spec §3): \
+                             wiring type `{}` in checked signature argument {}; \
+                             helpers and callees take plain values or one own-field \
+                             reference — reach children through a #[caller] \
+                             interface (call/try_call/rdy), with a query #[callee] \
+                             for observability",
+                            self.root,
+                            wiring.join("/"),
+                            i
+                        ),
+                    );
+                }
+            }
+            let wiring = self.wiring_kinds(sig.output().skip_binder());
+            if !wiring.is_empty() {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: interface-only access (spec §3): wiring \
+                         type `{}` in checked signature return type; wiring is \
+                         construct-time only — return plain data, and reach \
+                         children through a #[caller] interface",
+                        self.root,
+                        wiring.join("/")
+                    ),
+                );
+            }
+        }
+
+        // Interface-only access (§3), place site: every MIR place in
+        // the body (recursed local callees and closures included via
+        // check_fn recursion) is checked against the resolved field
+        // types it projects through.
+        {
+            let mut collector = PlaceCollector { places: Vec::new() };
+            collector.visit_body(body);
+            // Field-projection places first: their error names the
+            // field and carries the access span; the whole-place
+            // error for the resulting local is the same channel and
+            // dedups against it (one interface error per fn + kind).
+            collector.places.sort_by_key(|(place, _)| {
+                !place
+                    .projection
+                    .iter()
+                    .any(|p| matches!(p, ProjectionElem::Field(..)))
+            });
+            for (place, location) in collector.places {
+                let pspan = body.source_info(location).span;
+                let pspan = if pspan.is_dummy() { span } else { pspan };
+                self.check_place(body, place, pspan);
+            }
+        }
 
         // Closure/fn-item types appearing in locals or operands are
         // reachable code even when passed to whitelisted adapters
@@ -742,11 +1028,168 @@ impl<'tcx> Checker<'tcx> {
         for d in extra_roots {
             if d.is_local() {
                 let desc = format!("{} (closure reachable from {})", self.tcx.def_path_str(d), root_desc);
-                self.check_fn(d, &desc);
+                self.check_fn(d, &desc, false);
             }
         }
         self.cur_local = saved_cur;
         self.root = saved_root;
+    }
+
+    /// Interface-only access (§3) for one MIR place in checked code.
+    /// A place may not project through a field whose resolved type
+    /// contains wiring (handle/caller/method-ref/component — alias-
+    /// hidden and plain-struct-nested included), except the first
+    /// projection through a `#[caller]` field itself, whose legal
+    /// uses (call/try_call/rdy receiver, caller-array shape) the
+    /// macro touch-form assertion and elaboration call resolution
+    /// govern; deeper projections (`self.send.inner`) still reject.
+    /// A place whose whole type is a handle/method-ref/component
+    /// value (a local holding one, a helper parameter deref, a
+    /// return place) rejects likewise; a bare reference-argument
+    /// copy and the `self` deref are not accesses. A whole `Caller`
+    /// place (a cloned caller local) is left to the macro form
+    /// check at its source field.
+    fn check_place(&mut self, body: &Body<'tcx>, place: Place<'tcx>, span: Span) {
+        let mut base_ty = body.local_decls[place.local].ty;
+        let mut first_field = true;
+        for proj in place.projection.iter() {
+            match proj {
+                ProjectionElem::Deref => {
+                    base_ty = match base_ty.kind() {
+                        ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => inner,
+                        _ => base_ty,
+                    };
+                }
+                ProjectionElem::Field(field_idx, field_ty) => {
+                    let wiring = self.wiring_kinds(field_ty);
+                    if !wiring.is_empty() {
+                        let (field_name, field_class) = match base_ty.kind() {
+                            ty::Adt(adt, _) if !adt.is_enum() => {
+                                // Struct/union field naming is exact;
+                                // enum payload places fall through to
+                                // the index name (the wiring verdict
+                                // is type-based either way).
+                                match adt.non_enum_variant().fields.get(field_idx) {
+                                    Some(f) => {
+                                        let class = f.did.as_local().and_then(|local| {
+                                            match marker(self.tcx, local) {
+                                                Some((kind, class))
+                                                    if kind == "field" =>
+                                                {
+                                                    Some(class)
+                                                }
+                                                _ => None,
+                                            }
+                                        });
+                                        (f.name.to_string(), class)
+                                    }
+                                    None => (format!("{}", field_idx.index()), None),
+                                }
+                            }
+                            _ => (format!("{}", field_idx.index()), None),
+                        };
+                        let caller_exempt = first_field
+                            && field_class.as_deref() == Some("caller")
+                            && wiring == ["Caller"];
+                        if !caller_exempt {
+                            let key = format!(
+                                "ifc|{}|{}",
+                                self.root,
+                                wiring.join("/")
+                            );
+                            if self.local_err_seen.insert(key) {
+                                self.err(
+                                    span,
+                                    format!(
+                                        "ratchet driver: {}: interface-only access \
+                                         (spec §3): place projects through field \
+                                         `{}` of wiring type `{}` in checked code; \
+                                         a component reaches subcomponents only \
+                                         through a #[caller] interface \
+                                         (call/try_call/rdy) — for observability \
+                                         add a query #[callee] on the child and \
+                                         call it through a caller field, or read \
+                                         the child from testbench code via \
+                                         borrow(); construct/bind code may touch \
+                                         handles",
+                                        self.root,
+                                        field_name,
+                                        wiring.join("/")
+                                    ),
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    base_ty = field_ty;
+                    first_field = false;
+                }
+                ProjectionElem::Index(_) | ProjectionElem::ConstantIndex { .. }
+                | ProjectionElem::Subslice { .. } => {
+                    base_ty = match base_ty.kind() {
+                        ty::Array(elem, _) | ty::Slice(elem) => elem,
+                        _ => base_ty,
+                    };
+                }
+                ProjectionElem::Downcast(..)
+                | ProjectionElem::OpaqueCast(_)
+                | ProjectionElem::UnwrapUnsafeBinder(_)
+                | ProjectionElem::PhantomDeref
+                | ProjectionElem::Wrap(_)
+                | ProjectionElem::View(_) => {}
+            }
+        }
+        // Whole-place wiring value. A reference place is not itself
+        // an access (receiver temporaries copy `&self` / `&field`
+        // freely in generated code): its source field projection,
+        // the marked signature, or the deref place governs it.
+        let place_ty = place.ty(body, self.tcx).ty;
+        if matches!(place_ty.kind(), ty::Ref(..) | ty::RawPtr(..)) {
+            return;
+        }
+        let wiring: Vec<&str> = self
+            .wiring_kinds(place_ty)
+            .into_iter()
+            .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component"))
+            .collect();
+        if wiring.is_empty() {
+            return;
+        }
+        // Bare argument-local copy of a reference (reborrow) and the
+        // self deref are not accesses; the signature check (marked
+        // roots) and the source place (recursed callees) govern them.
+        let local_idx = place.local.index();
+        if place.projection.is_empty()
+            && local_idx >= 1
+            && local_idx <= body.arg_count
+            && matches!(place_ty.kind(), ty::Ref(..))
+        {
+            return;
+        }
+        if local_idx == 1
+            && place.projection.len() == 1
+            && matches!(place.projection[0], ProjectionElem::Deref)
+            && wiring == ["component"]
+        {
+            return;
+        }
+        let key = format!("ifc|{}|{}", self.root, wiring.join("/"));
+        if self.local_err_seen.insert(key) {
+            self.err(
+                span,
+                format!(
+                    "ratchet driver: {}: interface-only access (spec §3): place of \
+                     wiring type `{}` (`{}`) in checked code; handles and \
+                     components are construct-time wiring, not action data — \
+                     reach the child through a #[caller] interface \
+                     (call/try_call/rdy), with a query #[callee] for \
+                     observability, or read it from testbench code via borrow()",
+                    self.root,
+                    wiring.join("/"),
+                    place_ty
+                ),
+            );
+        }
     }
 
     fn check_rvalue(&mut self, body: &Body<'tcx>, rvalue: &Rvalue<'tcx>, span: Span) {
@@ -878,7 +1321,7 @@ impl<'tcx> Checker<'tcx> {
                             self.tcx.def_path_str(def),
                             self.root
                         );
-                        self.check_fn(dtor.did, &desc);
+                        self.check_fn(dtor.did, &desc, false);
                     } else if !matches!(self.crate_name(def).as_str(), "core" | "alloc" | "std" | "ratchet")
                     {
                         self.err(
@@ -978,7 +1421,7 @@ impl<'tcx> Checker<'tcx> {
                 }
             }
             let desc = format!("{} (called from {})", def_path, self.root);
-            self.check_fn(resolved, &desc);
+            self.check_fn(resolved, &desc, false);
             return;
         }
 
@@ -1083,6 +1526,22 @@ fn is_primitive_int_ops_call(def_path: &str) -> bool {
         && OPS.iter().any(|op| def_path.ends_with(op))
 }
 
+struct PlaceCollector<'tcx> {
+    places: Vec<(Place<'tcx>, Location)>,
+}
+
+impl<'tcx> Visitor<'tcx> for PlaceCollector<'tcx> {
+    fn visit_place(
+        &mut self,
+        place: &Place<'tcx>,
+        _context: PlaceContext,
+        location: Location,
+    ) {
+        self.places.push((*place, location));
+        self.super_place(place, _context, location);
+    }
+}
+
 fn collect_code_defs(ty: Ty<'_>, out: &mut Vec<DefId>) {
     match ty.kind() {
         ty::Closure(def, _) | ty::FnDef(def, _) => out.push(def),
@@ -1116,7 +1575,33 @@ fn check_crate(tcx: TyCtxt<'_>) {
         cur_local: None,
         root: String::new(),
         suppress_embedded: false,
+        component_adts: FxHashSet::default(),
+        cur_field_class: None,
     };
+    // Component ADTs, foreign included: every ClComponent impl's
+    // self type. The trait is found among the ratchet crate's root
+    // re-exports; impls are enumerated across the crate graph, so a
+    // component defined in a dependency crate (whose marker
+    // attribute is not in this crate's HIR) is still detected when
+    // nested in a plain struct or touched in an action.
+    for krate in tcx.crates(()) {
+        if tcx.crate_name(*krate).to_string() != "ratchet" {
+            continue;
+        }
+        let root = DefId { krate: *krate, index: rustc_hir::def_id::CRATE_DEF_INDEX };
+        for child in tcx.module_children(root) {
+            if child.ident.to_string() == "ClComponent" {
+                if let Some(trait_def) = child.res.opt_def_id() {
+                    for impl_def in tcx.all_impls(trait_def) {
+                        let self_ty = tcx.type_of(impl_def).skip_binder();
+                        if let ty::Adt(adt, _) = self_ty.kind() {
+                            checker.component_adts.insert(adt.did());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut fields: Vec<(LocalDefId, String)> = Vec::new();
     let mut roots: Vec<(LocalDefId, String)> = Vec::new();
     for def in tcx.hir_crate_items(()).definitions() {
@@ -1158,7 +1643,7 @@ fn check_crate(tcx: TyCtxt<'_>) {
         checker.check_field(*def, class);
     }
     for (def, desc) in &roots {
-        checker.check_fn(def.to_def_id(), desc);
+        checker.check_fn(def.to_def_id(), desc, true);
     }
     if checker.errors > 0 {
         tcx.dcx().abort_if_errors();

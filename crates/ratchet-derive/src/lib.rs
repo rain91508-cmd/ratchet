@@ -269,6 +269,83 @@ impl Derived {
     }
 }
 
+/// How an action body touches a `self` field, for the §3
+/// interface-only check. The impl macro cannot see field classes
+/// (they live in `#[cl_component]`), so `#[cl_component]` emits a
+/// per-field class constant and `#[cl_impl]` emits a const assertion
+/// per touch form; rustc evaluates it at compile time (generic
+/// components: when the method/registration is instantiated, with
+/// the driver and elaboration as backstops).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TouchKind {
+    /// Any non-interface touch: read, write, slot op, helper
+    /// reference, deep path root. Legal only on own fields — never
+    /// on a handle-containing field, never on a `#[caller]` field.
+    Touch,
+    /// Occupancy/shape read (`len`/`is_empty`/`is_full`/`capacity`):
+    /// legal on a `#[caller]` array (elaboration-time shape), never
+    /// on a handle container.
+    Control,
+    /// `call`/`try_call`/`rdy`: legal only through `#[caller]`.
+    Call,
+}
+
+impl TouchKind {
+    fn suffix(&self) -> &'static str {
+        match self {
+            TouchKind::Touch => "touch",
+            TouchKind::Control => "control",
+            TouchKind::Call => "call",
+        }
+    }
+}
+
+impl Derived {
+    fn touches(&self) -> Vec<(String, TouchKind)> {
+        let mut out: Vec<(String, TouchKind)> = Vec::new();
+        let mut push = |field: &str, kind: TouchKind| {
+            let entry = (field.to_string(), kind);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        };
+        for (f, _) in self
+            .valid_tests
+            .iter()
+            .chain(&self.peeks)
+            .chain(&self.consumed_tests)
+            .chain(&self.batch_pushes)
+            .chain(&self.set_writes)
+            .chain(&self.consume_writes)
+            .chain(&self.payload_writes)
+            .chain(&self.takes)
+            .chain(&self.gets)
+            .chain(&self.consume_before_set)
+        {
+            push(f, TouchKind::Touch);
+        }
+        for (f, _) in &self.control_tests {
+            push(f, TouchKind::Control);
+        }
+        for f in self
+            .field_reads
+            .iter()
+            .chain(&self.field_writes)
+            .chain(&self.helper_mut)
+            .chain(&self.helper_ref)
+        {
+            push(f, TouchKind::Touch);
+        }
+        for (f, _, _) in &self.helper_calls {
+            push(f, TouchKind::Touch);
+        }
+        for (f, _, _) in &self.calls {
+            push(f, TouchKind::Call);
+        }
+        out
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MethodKind {
     Callee,
@@ -695,6 +772,51 @@ impl Deriver {
         match expr {
             Expr::MethodCall(mc) => {
                 let op = mc.method.to_string();
+                // Interface-only access (§3): borrowing a subcomponent
+                // (or reading its identity / bound state) inside an
+                // action is a direct cross-component dependency the
+                // derived schedule cannot see. Construct/bind code and
+                // the testbench may borrow(); actions reach children
+                // only through a #[caller] interface.
+                if matches!(op.as_str(), "borrow" | "borrow_mut") {
+                    let where_ = match self.self_field(&mc.receiver) {
+                        Some((field, _)) => format!(" through field `{field}`"),
+                        None => String::new(),
+                    };
+                    self.errors.push(Error::new_spanned(
+                        expr,
+                        format!(
+                            "interface-only access (§3): `.{op}()`{where_} in an action \
+                             body reaches a subcomponent directly; a component reaches \
+                             subcomponents only through a #[caller] interface \
+                             (call/try_call/rdy) — for observability add a query \
+                             #[callee] on the child and call it through a caller \
+                             field, or read the child from testbench code via borrow()"
+                        ),
+                    ));
+                    self.walk_expr(&mc.receiver, false);
+                    for arg in &mc.args {
+                        self.walk_expr(arg, false);
+                    }
+                    return;
+                }
+                if matches!(op.as_str(), "id" | "is_bound" | "rc") {
+                    if let Some((field, _)) = self.self_field(&mc.receiver) {
+                        self.errors.push(Error::new_spanned(
+                            expr,
+                            format!(
+                                "interface-only access (§3): `.{op}()` on field `{field}` \
+                                 in an action body touches a subcomponent handle / caller \
+                                 interface directly; the only legal child interaction in \
+                                 an action is call/try_call/rdy through a #[caller] field"
+                            ),
+                        ));
+                        for arg in &mc.args {
+                            self.walk_expr(arg, false);
+                        }
+                        return;
+                    }
+                }
                 if is_self(&mc.receiver) {
                     match self.method_kinds.get(&op) {
                         Some(MethodKind::Callee)
@@ -1399,6 +1521,38 @@ fn banned_type_in(tokens: &TokenStream2) -> Option<String> {
     scan(tokens)
 }
 
+/// Wiring types (§3 interface-only access): a subcomponent handle, a
+/// caller interface, or a method reference. These are construct-time
+/// wiring, never action data: they may be held in plain hierarchy-link
+/// fields (or a `#[caller]` field, for `Caller`) and touched by
+/// construct/bind/registration code and the testbench, but an action
+/// body, guard, or checked helper may not name, read, pass, or return
+/// one — the only legal child interaction in an action is
+/// `call`/`try_call`/`rdy` through a `#[caller]` field. Exact ident
+/// tokens only; an alias hiding one is the driver/elaboration
+/// backstop's job (resolved types / registration probe).
+const HANDLE_TYPES: &[&str] = &["CompHandle", "Caller", "MethodRef"];
+
+fn handle_types_in(tokens: &TokenStream2) -> Vec<String> {
+    fn scan(ts: &TokenStream2, out: &mut Vec<String>) {
+        for tt in ts.clone() {
+            match tt {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let name = id.to_string();
+                    if HANDLE_TYPES.contains(&name.as_str()) && !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => scan(&g.stream(), out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    scan(tokens, &mut out);
+    out
+}
+
 /// Normalized type text for shape comparison (whitespace-insensitive).
 fn type_key(ty: &Type) -> String {
     ty.to_token_stream()
@@ -1492,6 +1646,93 @@ fn check_default_expr(expr: &Expr) -> Option<Error> {
     }
 }
 
+/// Registration probe expression for one field value (§3/§9
+/// registration identity): embedded components and subcomponent
+/// handles in the field, found by `EmbeddedDispatch` autoref
+/// dispatch at the leaf. Containers are peeled syntactically and
+/// probed elementwise here, in generated code where the element
+/// type is concrete: a generic container impl in the runtime
+/// (`EmbeddedProbe<[T; N]>`) cannot dispatch on the abstract
+/// element type and silently resolves to the empty fallback, which
+/// made container-held handles/embedded components invisible to
+/// elaboration. A handle nested inside a plain struct (or behind a
+/// container type alias) remains the driver storage walk's job.
+fn embedded_probe_tokens(ty: &Type, expr: TokenStream2) -> TokenStream2 {
+    match ty {
+        Type::Array(a) => {
+            let inner = embedded_probe_tokens(&a.elem, quote!(__cl_e));
+            quote!({
+                let mut __cl_v: ::std::vec::Vec<::ratchet::EmbeddedRef> =
+                    ::std::vec::Vec::new();
+                for __cl_e in (#expr).iter() {
+                    __cl_v.extend(#inner);
+                }
+                __cl_v
+            })
+        }
+        Type::Tuple(t) => {
+            let parts: Vec<TokenStream2> = t
+                .elems
+                .iter()
+                .enumerate()
+                .map(|(i, elem)| {
+                    let idx = syn::Index::from(i);
+                    embedded_probe_tokens(elem, quote!(&(#expr).#idx))
+                })
+                .collect();
+            quote!({
+                let mut __cl_v: ::std::vec::Vec<::ratchet::EmbeddedRef> =
+                    ::std::vec::Vec::new();
+                #(__cl_v.extend(#parts);)*
+                __cl_v
+            })
+        }
+        Type::Path(p) => {
+            let seg = p.path.segments.last();
+            let container = seg.and_then(|seg| {
+                if matches!(seg.ident.to_string().as_str(), "Vec" | "Option") {
+                    if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                        for a in &args.args {
+                            if let syn::GenericArgument::Type(t) = a {
+                                return Some((seg.ident.to_string(), t.clone()));
+                            }
+                        }
+                    }
+                }
+                None
+            });
+            match container {
+                Some((kind, elem)) if kind == "Vec" => {
+                    let inner = embedded_probe_tokens(&elem, quote!(__cl_e));
+                    quote!({
+                        let mut __cl_v: ::std::vec::Vec<::ratchet::EmbeddedRef> =
+                            ::std::vec::Vec::new();
+                        for __cl_e in (#expr).iter() {
+                            __cl_v.extend(#inner);
+                        }
+                        __cl_v
+                    })
+                }
+                Some((_, elem)) => {
+                    let inner = embedded_probe_tokens(&elem, quote!(__cl_e));
+                    quote!(match #expr {
+                        ::std::option::Option::Some(__cl_e) => #inner,
+                        ::std::option::Option::None => ::std::vec::Vec::new(),
+                    })
+                }
+                None => quote!({
+                    use ::ratchet::EmbeddedDispatch as _;
+                    ::ratchet::EmbeddedProbe(#expr).__cl_embedded()
+                }),
+            }
+        }
+        _ => quote!({
+            use ::ratchet::EmbeddedDispatch as _;
+            ::ratchet::EmbeddedProbe(#expr).__cl_embedded()
+        }),
+    }
+}
+
 pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     check_attrs(&comp.attrs)?;
     for f in &comp.fields {
@@ -1573,6 +1814,42 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                         "interior-mutability type `{b}` in classified field `{}`: \
                          state/pending/next payloads are plain data (§2 purity ruling)",
                         f.name
+                    ),
+                ));
+            }
+        }
+        // Interface-only access (§3), definition site: wiring types
+        // are construct-time only. A handle/interface may be held in
+        // a plain hierarchy-link field (CompHandle/MethodRef) or a
+        // #[caller] field (Caller); it is never state, pending/next
+        // payload, or a caller interface's argument/return type —
+        // wiring is not data an action can pass around. A plain
+        // Caller field is never registered, so it can never be a
+        // legal interface: spell it #[caller]. (Alias-hidden forms
+        // are caught by the driver storage walk / elaboration.)
+        let wiring = handle_types_in(&f.ty.to_token_stream());
+        if !wiring.is_empty() {
+            let bad = match f.class {
+                FieldClassKind::Caller => wiring
+                    .iter()
+                    .any(|w| w == "CompHandle" || w == "MethodRef"),
+                FieldClassKind::Plain => wiring.iter().any(|w| w == "Caller"),
+                FieldClassKind::State
+                | FieldClassKind::Pending
+                | FieldClassKind::Next => true,
+            };
+            if bad {
+                return Err(Error::new_spanned(
+                    &f.name,
+                    format!(
+                        "interface-only access (§3): field `{}` holds wiring type \
+                         `{}` where it cannot be an interface; subcomponent handles \
+                         live in plain hierarchy-link fields, caller interfaces in \
+                         #[caller] fields, and neither is state or message payload — \
+                         reach the child through a #[caller] interface \
+                         (call/try_call/rdy), with a query #[callee] for observability",
+                        f.name,
+                        wiring.join("/")
                     ),
                 ));
             }
@@ -1851,17 +2128,19 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 quote!(None)
             };
             let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
-            quote!(::ratchet::FieldInfo {
-                name: #fname.to_string(),
-                class: #class,
-                vis: #fvis,
-                shape: #shape,
-                paired_state: #paired,
-                batch: #batch,
-                embedded: {
-                    use ::ratchet::EmbeddedDispatch as _;
-                    ::ratchet::EmbeddedProbe(&rc.borrow().#n).__cl_embedded()
-                },
+            let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
+            quote!({
+                let __cl_embedded = #probe;
+                ::ratchet::FieldInfo {
+                    name: #fname.to_string(),
+                    class: #class,
+                    vis: #fvis,
+                    shape: #shape,
+                    paired_state: #paired,
+                    batch: #batch,
+                    handle: !__cl_embedded.is_empty(),
+                    embedded: __cl_embedded,
+                }
             })
         })
         .collect();
@@ -1904,6 +2183,42 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         .filter_map(|f| field_trace_tokens(f, &trace_bound))
         .collect();
 
+    // Per-field class constants for the §3 interface-only check in
+    // #[cl_impl] (which cannot see this struct): 0 state, 1 pending,
+    // 2 next, 3 caller, 4 plain own field, 5 plain field whose type
+    // spells a subcomponent handle / method reference (directly, in
+    // a container, or nested in a spelled generic argument). Action
+    // touches assert against these at compile time; alias-hidden and
+    // plain-struct-nested handles are the driver/elaboration
+    // backstops' resolved-type checks.
+    let field_class_consts: Vec<TokenStream2> = comp
+        .fields
+        .iter()
+        .map(|f| {
+            let code: u8 = match f.class {
+                FieldClassKind::State => 0,
+                FieldClassKind::Pending => 1,
+                FieldClassKind::Next => 2,
+                FieldClassKind::Caller => 3,
+                FieldClassKind::Plain => {
+                    if handle_types_in(&f.ty.to_token_stream()).is_empty() {
+                        4
+                    } else {
+                        5
+                    }
+                }
+            };
+            let cname = format_ident!(
+                "__CL_FIELD_CLASS_{}",
+                f.name.to_string().trim_start_matches("r#")
+            );
+            quote!(
+                #[doc(hidden)]
+                pub const #cname: u8 = #code;
+            )
+        })
+        .collect();
+
     let comp_name = name.to_string();
     let gen_decl: TokenStream2 = if comp.generics.params.is_empty() {
         quote!()
@@ -1919,6 +2234,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
 
         impl #impl_generics #name #ty_generics #where_clause {
+            #(#field_class_consts)*
+
             /// Construct with classified fields initialized (state =
             /// defaults, pending invalid, next clear, caller unbound);
             /// plain fields are parameters. Bind caller fields and size
@@ -1999,6 +2316,10 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
     let mut out_methods: Vec<TokenStream2> = Vec::new();
     let mut registrations: Vec<TokenStream2> = Vec::new();
     let mut errors: Vec<Error> = Vec::new();
+    // §3 interface-only check constants referenced from registration,
+    // so a generic component's checks evaluate when it is added even
+    // if a callee/pure method is never otherwise instantiated.
+    let mut all_check_refs: Vec<TokenStream2> = Vec::new();
 
     for item in &item_impl.items {
         let m = match item {
@@ -2086,6 +2407,55 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             None
         };
 
+        // Interface-only access (§3): wiring types are never action
+        // data. Naming CompHandle/Caller/MethodRef in a signature,
+        // body, or guard — a handle parameter, a returned interface,
+        // a local handle annotation, Caller::unbound() minted inside
+        // an action — is construct-time wiring leaking into the
+        // schedule. Helpers take plain values or one own-field
+        // reference; children are reached through #[caller] fields.
+        {
+            let mut sig_tokens = TokenStream2::new();
+            for (_, ty) in &args {
+                sig_tokens.extend(ty.to_token_stream());
+            }
+            sig_tokens.extend(ret_ty.to_token_stream());
+            for (what, tokens) in [
+                ("signature", sig_tokens),
+                ("body", m.block.to_token_stream()),
+            ] {
+                let wiring = handle_types_in(&tokens);
+                if !wiring.is_empty() {
+                    errors.push(Error::new_spanned(
+                        &m.sig,
+                        format!(
+                            "interface-only access (§3): wiring type `{}` in {what} of \
+                             `{mname_str}`; subcomponent handles and caller interfaces \
+                             are construct-time wiring, not action data — reach the \
+                             child through a #[caller] interface (call/try_call/rdy), \
+                             with a query #[callee] for observability, and keep \
+                             handle access in construct/bind or testbench code",
+                            wiring.join("/")
+                        ),
+                    ));
+                }
+            }
+            if let Some(g) = &callee_args.guard {
+                let wiring = handle_types_in(&g.to_token_stream());
+                if !wiring.is_empty() {
+                    errors.push(Error::new_spanned(
+                        &m.sig,
+                        format!(
+                            "interface-only access (§3): wiring type `{}` in guard of \
+                             `{mname_str}`; guards range over own state and pending \
+                             tests — reach the child through a #[caller] interface \
+                             in the calling action",
+                            wiring.join("/")
+                        ),
+                    ));
+                }
+            }
+        }
         // Derive guard summary first (needed for consume-before-set).
         let mut guard_derived: Option<Derived> = None;
         if let Some(guard_expr) = &callee_args.guard {
@@ -2107,6 +2477,25 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             method_kinds: method_kinds.clone(),
             errors: Vec::new(),
         };
+        // A guard is a pure test over own state/pending/batch
+        // occupancy (§3): it makes no interface calls, not even
+        // rdy() through a #[caller] field — the downstream guard's
+        // reads would enter no derived summary. Query the child
+        // from the calling #[once] action instead.
+        if let Some(g) = &guard_derived {
+            if let Some((field, _, _)) = g.calls.first() {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "interface-only access (§3): guard of `{mname_str}` calls \
+                         through #[caller] field `{field}`; guards range over own \
+                         #[state], pending validity/consumed, and batch occupancy \
+                         only — query the child from the calling action through \
+                         its #[caller] interface"
+                    ),
+                ));
+            }
+        }
         deriver.walk_block(&m.block, true);
         deriver.finalize(guard_derived.as_ref());
         errors.extend(deriver.errors);
@@ -2160,6 +2549,83 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             ));
         }
 
+        // Interface-only access (§3): one const assertion per field
+        // touch form in body+guard, against the per-field class
+        // constant #[cl_component] emitted (3 = #[caller], 5 =
+        // handle-containing plain field). Referenced from the method
+        // body, the guard function, and registration so rustc
+        // evaluates them at compile time; alias-hidden and
+        // plain-struct-nested handles, which this syntactic layer
+        // cannot classify, are caught by the driver (resolved types)
+        // and elaboration (registration probe) backstops.
+        let mut touches = derived.touches();
+        if let Some(g) = &guard_derived {
+            for t in g.touches() {
+                if !touches.contains(&t) {
+                    touches.push(t);
+                }
+            }
+        }
+        let mut check_consts: Vec<TokenStream2> = Vec::new();
+        let mut check_refs: Vec<TokenStream2> = Vec::new();
+        for (field, touch) in &touches {
+            let cname = format_ident!(
+                "__CL_IFC_{}_{}_{}",
+                mname_str.trim_start_matches("r#"),
+                field.trim_start_matches("r#"),
+                touch.suffix()
+            );
+            let class_const = format_ident!(
+                "__CL_FIELD_CLASS_{}",
+                field.trim_start_matches("r#")
+            );
+            let (cond, msg) = match touch {
+                TouchKind::Touch => (
+                    quote!(Self::#class_const != 5 && Self::#class_const != 3),
+                    format!(
+                        "interface-only access (§3): `{mname_str}` touches field \
+                         `{field}` directly in an action body, but `{field}` is a \
+                         subcomponent handle field or a #[caller] interface field; \
+                         a component reaches subcomponents only through a #[caller] \
+                         interface (call/try_call/rdy) — for observability add a \
+                         query #[callee] on the child and call it through a caller \
+                         field, or read the child from testbench code via borrow(); \
+                         construct/bind code may touch handles"
+                    ),
+                ),
+                TouchKind::Control => (
+                    quote!(Self::#class_const != 5),
+                    format!(
+                        "interface-only access (§3): `{mname_str}` reads the shape \
+                         of handle container field `{field}` in an action body; \
+                         indexing or measuring a subcomponent handle array is \
+                         direct access — keep the count in config, reach children \
+                         through #[caller] interfaces (call/try_call/rdy), and use \
+                         a query #[callee] for observability"
+                    ),
+                ),
+                TouchKind::Call => (
+                    quote!(Self::#class_const == 3),
+                    format!(
+                        "interface-only access (§3): `{mname_str}` calls \
+                         call/try_call/rdy through field `{field}`, which is not a \
+                         #[caller] interface field; the only legal child \
+                         interaction in an action is through a #[caller] field — \
+                         bind one to the child's #[callee] in construct (a query \
+                         #[callee] for observability)"
+                    ),
+                ),
+            };
+            let span = mname.span();
+            check_consts.push(quote::quote_spanned!(span =>
+                #[doc(hidden)]
+                const #cname: () = assert!(#cond, #msg);
+            ));
+            check_refs.push(quote!(let _ = Self::#cname;));
+        }
+        all_check_refs.extend(check_refs.iter().cloned());
+        out_methods.extend(check_consts);
+
         // Emit the method itself with class attrs stripped, with
         // descriptor references prepended (§2: every pure:: call must
         // resolve to a #[cl_pure]-emitted descriptor).
@@ -2173,7 +2639,8 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             MethodKind::Pure => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::pure)]),
         };
         m_out.attrs.push(marker);
-        let ref_stmts = derived.descriptor_ref_stmts();
+        let mut ref_stmts = derived.descriptor_ref_stmts();
+        ref_stmts.extend(check_refs.iter().cloned());
         if !ref_stmts.is_empty() {
             let orig_block = m_out.block.clone();
             m_out.block = syn::parse_quote!({
@@ -2224,10 +2691,11 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                 let guard_fn = format_ident!("__cl_guard_{}", mname_str);
                 let rdy_fn = format_ident!("__cl_rdy_{}", mname_str);
                 let ref_fn = format_ident!("{}_ref", mname_str);
-                let guard_ref_stmts: Vec<TokenStream2> = guard_derived
+                let mut guard_ref_stmts: Vec<TokenStream2> = guard_derived
                     .as_ref()
                     .map(|g| g.descriptor_ref_stmts())
                     .unwrap_or_default();
+                guard_ref_stmts.extend(check_refs.iter().cloned());
                 let guard_expr_tokens: TokenStream2 = match &callee_args.guard {
                     Some(g) => quote!({ #(#guard_ref_stmts)* #g }),
                     None => quote!(true),
@@ -2483,6 +2951,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                 reg: &mut ::ratchet::Registrar,
                 comp: usize,
             ) {
+                #(#all_check_refs)*
                 #(#registrations)*
             }
         }
@@ -2579,7 +3048,14 @@ fn check_pure_use(tree: &syn::UseTree) -> syn::Result<()> {
     match tree {
         syn::UseTree::Path(p) => check_pure_use(&p.tree),
         syn::UseTree::Name(n) => {
-            if is_capitalized(&n.ident.to_string()) {
+            if HANDLE_TYPES.contains(&n.ident.to_string().as_str()) {
+                Err(Error::new_spanned(
+                    n,
+                    "interface-only access (§3): wiring type re-exported into a \
+                     #[cl_pure] module; helpers take plain values or one own-field \
+                     reference, never a subcomponent handle or caller interface",
+                ))
+            } else if is_capitalized(&n.ident.to_string()) {
                 Ok(())
             } else {
                 Err(Error::new_spanned(
@@ -2591,7 +3067,15 @@ fn check_pure_use(tree: &syn::UseTree) -> syn::Result<()> {
             }
         }
         syn::UseTree::Rename(r) => {
-            if is_capitalized(&r.ident.to_string())
+            if HANDLE_TYPES.contains(&r.ident.to_string().as_str()) {
+                Err(Error::new_spanned(
+                    r,
+                    "interface-only access (§3): wiring type re-exported into a \
+                     #[cl_pure] module under an alias; helpers take plain values \
+                     or one own-field reference, never a subcomponent handle or \
+                     caller interface",
+                ))
+            } else if is_capitalized(&r.ident.to_string())
                 && is_capitalized(&r.rename.to_string())
             {
                 Ok(())
@@ -2696,6 +3180,16 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                 out_items.push(item.to_token_stream());
             }
             syn::Item::Type(t) => {
+                if let Some(w) = handle_types_in(&t.ty.to_token_stream()).into_iter().next() {
+                    return Err(Error::new_spanned(
+                        t,
+                        format!(
+                            "interface-only access (§3): wiring type `{w}` in #[cl_pure] \
+                             type alias; helpers take plain values or one own-field \
+                             reference, never a subcomponent handle or caller interface"
+                        ),
+                    ));
+                }
                 if let Some(b) = banned_type_in(&t.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
                         t,
@@ -2713,6 +3207,15 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                 out_items.push(item.to_token_stream());
             }
             syn::Item::Const(c) => {
+                if let Some(w) = handle_types_in(&c.ty.to_token_stream()).into_iter().next() {
+                    return Err(Error::new_spanned(
+                        c,
+                        format!(
+                            "interface-only access (§3): wiring type `{w}` in #[cl_pure] \
+                             const; wiring is construct-time only"
+                        ),
+                    ));
+                }
                 if let Some(b) = banned_type_in(&c.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
                         c,
@@ -2742,6 +3245,18 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
             }
             syn::Item::Struct(s) => {
                 for field in &s.fields {
+                    if let Some(w) =
+                        handle_types_in(&field.ty.to_token_stream()).into_iter().next()
+                    {
+                        return Err(Error::new_spanned(
+                            field,
+                            format!(
+                                "interface-only access (§3): wiring type `{w}` in \
+                                 #[cl_pure] type; helper data types are plain data, \
+                                 never a subcomponent handle or caller interface"
+                            ),
+                        ));
+                    }
                     if let Some(b) = banned_type_in(&field.ty.to_token_stream()) {
                         return Err(Error::new_spanned(
                             field,
@@ -2762,6 +3277,18 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
             syn::Item::Enum(e) => {
                 for variant in &e.variants {
                     for field in &variant.fields {
+                        if let Some(w) =
+                            handle_types_in(&field.ty.to_token_stream()).into_iter().next()
+                        {
+                            return Err(Error::new_spanned(
+                                field,
+                                format!(
+                                    "interface-only access (§3): wiring type `{w}` in \
+                                     #[cl_pure] type; helper data types are plain data, \
+                                     never a subcomponent handle or caller interface"
+                                ),
+                            ));
+                        }
                         if let Some(b) = banned_type_in(&field.ty.to_token_stream()) {
                             return Err(Error::new_spanned(
                                 field,
@@ -2847,6 +3374,15 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
                 out_items.push(descriptor_fn(&m.vis, &m.sig.ident, &info));
             }
             ImplItem::Const(c) => {
+                if let Some(w) = handle_types_in(&c.ty.to_token_stream()).into_iter().next() {
+                    return Err(Error::new_spanned(
+                        c,
+                        format!(
+                            "interface-only access (§3): wiring type `{w}` in #[cl_pure] \
+                             const; wiring is construct-time only"
+                        ),
+                    ));
+                }
                 if let Some(b) = banned_type_in(&c.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
                         c,
@@ -2873,6 +3409,17 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
                 out_items.push(it.to_token_stream());
             }
             ImplItem::Type(t) => {
+                if let Some(w) = handle_types_in(&t.ty.to_token_stream()).into_iter().next() {
+                    return Err(Error::new_spanned(
+                        t,
+                        format!(
+                            "interface-only access (§3): wiring type `{w}` in #[cl_pure] \
+                             associated type; helpers take plain values or one \
+                             own-field reference, never a subcomponent handle or \
+                             caller interface"
+                        ),
+                    ));
+                }
                 if let Some(b) = banned_type_in(&t.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
                         t,
@@ -2919,6 +3466,43 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
 /// still charge that helper's reads).
 fn check_pure_fn(f: &syn::ItemFn, ctx: &PureCtx) -> syn::Result<PureFnInfo> {
     check_attrs(&f.attrs)?;
+    // Interface-only access (§3): a checked helper never takes,
+    // returns, or names a subcomponent handle / caller interface —
+    // `pure::f(&mut self.child)` and `pure::f(&self.send)` are
+    // direct access laundered through a helper. The call-site field
+    // touch is also asserted in #[cl_impl]; this closes the helper
+    // signature itself (alias-hidden forms: driver signature walk).
+    {
+        let mut sig_tokens = TokenStream2::new();
+        for arg in &f.sig.inputs {
+            if let syn::FnArg::Typed(t) = arg {
+                sig_tokens.extend(t.ty.to_token_stream());
+            }
+        }
+        if let syn::ReturnType::Type(_, ty) = &f.sig.output {
+            sig_tokens.extend(ty.to_token_stream());
+        }
+        for (what, tokens) in [
+            ("signature", sig_tokens),
+            ("body", f.block.to_token_stream()),
+        ] {
+            let wiring = handle_types_in(&tokens);
+            if !wiring.is_empty() {
+                return Err(Error::new_spanned(
+                    &f.sig,
+                    format!(
+                        "interface-only access (§3): wiring type `{}` in {what} of \
+                         #[cl_pure] helper `{}`; helpers take plain values or one \
+                         own-field reference — reach children through a #[caller] \
+                         interface in the calling action, or read them from \
+                         testbench code via borrow()",
+                        wiring.join("/"),
+                        f.sig.ident
+                    ),
+                ));
+            }
+        }
+    }
     if f.sig.unsafety.is_some() {
         return Err(Error::new_spanned(
             &f.sig,
@@ -3160,6 +3744,18 @@ impl PureWalk<'_> {
             Expr::Call(c) => self.call(c, top),
             Expr::MethodCall(mc) => {
                 let method = mc.method.to_string();
+                if matches!(method.as_str(), "borrow" | "borrow_mut") {
+                    return Err(Error::new_spanned(
+                        expr,
+                        format!(
+                            "interface-only access (§3): `.{method}()` in a #[cl_pure] \
+                             helper reaches a subcomponent directly; helpers take \
+                             plain values or a single own-field reference — reach \
+                             children through a #[caller] interface in the calling \
+                             action, or read them from testbench code via borrow()"
+                        ),
+                    ));
+                }
                 if self.is_tracked(&mc.receiver) {
                     let op = match method.as_str() {
                         "set" => Some("Set"),
@@ -4214,6 +4810,346 @@ mod tests {
             }
         ));
         assert!(msg.contains("dyn/fn-pointer"), "{msg}");
+    }
+
+    // ---- interface-only subcomponent access (§3) ----
+
+    fn impl_out(ts: TokenStream2) -> String {
+        let item: ItemImpl = syn::parse2(ts).expect("parse impl");
+        expand_impl(&item).expect("expansion ok").to_string()
+    }
+
+    #[test]
+    fn wiring_in_classified_storage_rejected() {
+        // Handle as state, caller as pending payload, plain Caller
+        // (never registered), handle in a caller interface's
+        // argument type: wiring is not data.
+        for ts in [
+            quote!(
+                pub struct C {
+                    #[state(default = 0)]
+                    pub child: CompHandle<Child>,
+                }
+            ),
+            quote!(
+                pub struct C {
+                    #[pending]
+                    pub req: Pending<Caller<u64, ()>>,
+                }
+            ),
+            quote!(
+                pub struct C {
+                    pub send: Caller<u64, ()>,
+                }
+            ),
+            quote!(
+                pub struct C {
+                    #[caller]
+                    pub send: Caller<CompHandle<Child>, ()>,
+                }
+            ),
+        ] {
+            let msg = component_err(ts);
+            assert!(msg.contains("interface-only access"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn hierarchy_link_and_caller_fields_classified() {
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct Top {
+                #[caller]
+                pub send: Caller<u64, ()>,
+                pub child: CompHandle<Child>,
+                pub children: [CompHandle<Child>; 2],
+                pub maybe: Option<CompHandle<Child>>,
+                pub cfg: Config,
+                #[state(default = 0)]
+                pub n: u64,
+            }
+        ))
+        .expect("parse");
+        let out = expand_component(&comp).expect("expansion ok").to_string();
+        for name in [
+            "__CL_FIELD_CLASS_send",
+            "__CL_FIELD_CLASS_child",
+            "__CL_FIELD_CLASS_children",
+            "__CL_FIELD_CLASS_maybe",
+            "__CL_FIELD_CLASS_cfg",
+            "__CL_FIELD_CLASS_n",
+        ] {
+            assert!(out.contains(name), "{name} missing: {out}");
+        }
+    }
+
+    #[test]
+    fn action_touch_forms_emit_interface_assertions() {
+        // Each banned channel becomes a const assertion against the
+        // field-class constant: direct handle read/clone, handle
+        // array shape, caller clone, call through a non-caller
+        // field, helper reference to a handle field, deep path
+        // through a handle-containing root, guard touch.
+        let cases: Vec<(TokenStream2, &str)> = vec![
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            let _h = self.child.clone();
+                            self.seen_next.set(1);
+                        }
+                    }
+                ),
+                "__CL_IFC_up_child_touch",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            self.seen_next.set(self.children.len() as u64);
+                        }
+                    }
+                ),
+                "__CL_IFC_up_children_control",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            let _c = self.send.clone();
+                        }
+                    }
+                ),
+                "__CL_IFC_up_send_touch",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            let _ = self.child.try_call(1);
+                        }
+                    }
+                ),
+                "__CL_IFC_up_child_call",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            pure::poke(&mut self.child);
+                        }
+                    }
+                ),
+                "__CL_IFC_up_child_touch",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            pure::peek(&self.send);
+                        }
+                    }
+                ),
+                "__CL_IFC_up_send_touch",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[once]
+                        pub fn up(&mut self) {
+                            let _h = self.wrap.child.clone();
+                        }
+                    }
+                ),
+                "__CL_IFC_up_wrap_touch",
+            ),
+            (
+                quote!(
+                    impl C {
+                        #[callee(rdy = self.child_count > 0)]
+                        pub fn recv(&mut self, v: u64) {
+                            self.req.set(v);
+                        }
+                    }
+                ),
+                "__CL_IFC_recv_child_count_touch",
+            ),
+        ];
+        for (ts, needle) in cases {
+            let out = impl_out(ts);
+            assert!(out.contains(needle), "{needle} missing: {out}");
+            assert!(out.contains("interface-only access"), "{out}");
+            assert!(out.contains("query"), "{out}");
+        }
+    }
+
+    #[test]
+    fn legal_caller_forms_emit_call_and_control_assertions() {
+        // Caller call/try_call/rdy, caller-array shape read, plain
+        // config deep path, and own-state struct field stay legal:
+        // expansion succeeds and asserts the caller class for the
+        // call form only.
+        let out = impl_out(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    if self.send.len() == 2 && self.send[0].rdy() {
+                        let _ = self.send[0].try_call(self.cfg.depth);
+                        self.send[1].call(self.held.payload);
+                    }
+                }
+            }
+        ));
+        assert!(out.contains("__CL_IFC_up_send_call"), "{out}");
+        assert!(out.contains("__CL_IFC_up_send_control"), "{out}");
+        assert!(out.contains("__CL_IFC_up_cfg_touch"), "{out}");
+        assert!(out.contains("__CL_IFC_up_held_touch"), "{out}");
+    }
+
+    #[test]
+    fn borrow_and_handle_methods_in_action_rejected() {
+        for ts in [
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        self.seen_next.set(self.child.borrow().n);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        self.child.borrow_mut().n = 1;
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        self.seen_next.set(self.child.id() as u64);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        if self.send.is_bound() {
+                            let _ = self.send.try_call(1);
+                        }
+                    }
+                }
+            ),
+        ] {
+            let msg = impl_err(ts);
+            assert!(msg.contains("interface-only access"), "{msg}");
+            assert!(
+                msg.contains("borrow()") || msg.contains("call/try_call/rdy"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn wiring_named_in_action_signature_or_body_rejected() {
+        for ts in [
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn recv(&mut self, h: CompHandle<Child>) {
+                        self.req.set(1);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn give(&mut self) -> Caller<u64, ()> {
+                        self.req.set(1);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Caller::<u64, ()>::unbound();
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    pub fn helper(&self, h: &CompHandle<Child>) -> u64 {
+                        self.n
+                    }
+                }
+            ),
+        ] {
+            let msg = impl_err(ts);
+            assert!(msg.contains("interface-only access"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn guard_caller_call_rejected() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[callee(rdy = self.send.rdy())]
+                pub fn recv(&mut self, v: u64) {
+                    self.req.set(v);
+                }
+            }
+        ));
+        assert!(msg.contains("interface-only access"), "{msg}");
+        assert!(msg.contains("guard"), "{msg}");
+    }
+
+    #[test]
+    fn pure_helper_wiring_rejected() {
+        for ts in [
+            quote!(
+                pub mod pure {
+                    pub fn f(h: &CompHandle<Child>) -> u64 { 1 }
+                }
+            ),
+            quote!(
+                pub mod pure {
+                    pub fn f(c: &mut Caller<u64, ()>) { }
+                }
+            ),
+            quote!(
+                pub mod pure {
+                    pub fn f(x: u64) -> Caller<u64, ()> { x }
+                }
+            ),
+            quote!(
+                pub mod pure {
+                    pub struct Wrap { pub child: CompHandle<Child> }
+                }
+            ),
+            quote!(
+                pub mod pure {
+                    pub use super::CompHandle;
+                    pub fn f(x: u64) -> u64 { x }
+                }
+            ),
+            quote!(
+                pub mod pure {
+                    pub fn f(h: Hidden) -> u64 { h.borrow().n }
+                }
+            ),
+        ] {
+            let msg = pure_err(ts);
+            assert!(msg.contains("interface-only access"), "{msg}");
+        }
     }
 }
 

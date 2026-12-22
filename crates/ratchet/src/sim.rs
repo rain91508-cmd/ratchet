@@ -396,6 +396,89 @@ fn resolve(
     };
     let key = |r: &SlotRef| resolve_ref(reg, comp, r, family_index);
 
+    // Interface-only access (§3), elaboration backstop: an action,
+    // callee, or guard summary may not touch a handle-containing
+    // field at all (read, write, slot op, helper reference, shape
+    // read), and may touch a #[caller] field only through the call
+    // forms resolved separately — plus occupancy/shape reads of a
+    // caller array, which are elaboration-time shape. The macro
+    // layer asserts the spelled forms at compile time; this catches
+    // alias-hidden handle fields (the registration probe sees the
+    // handle value whatever its type spelling) and any summary that
+    // reaches elaboration without the assertion evaluating (generic
+    // component never instantiated). Nested-in-plain-struct handles
+    // are the driver's resolved-type walk.
+    {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Form {
+            Touch,
+            Control,
+        }
+        let mut touches: Vec<(String, Form)> = Vec::new();
+        macro_rules! push {
+            ($field:expr, $form:expr) => {
+                if !touches.iter().any(|(f, k)| f == $field && *k == $form) {
+                    touches.push(($field.to_string(), $form));
+                }
+            };
+        }
+        for r in s
+            .valid_tests
+            .iter()
+            .chain(&s.peeks)
+            .chain(&s.consumed_tests)
+            .chain(&s.batch_pushes)
+            .chain(&s.set_writes)
+            .chain(&s.consume_writes)
+            .chain(&s.payload_writes)
+            .chain(&s.takes)
+            .chain(&s.gets)
+            .chain(&s.helper_writes)
+            .chain(&s.helper_mut_fields)
+            .chain(&s.consume_before_set)
+        {
+            push!(&r.field, Form::Touch);
+        }
+        for r in &s.control_tests {
+            push!(&r.field, Form::Control);
+        }
+        for f in s
+            .field_reads
+            .iter()
+            .chain(&s.field_writes)
+            .chain(&s.helper_mut)
+            .chain(&s.helper_ref)
+        {
+            push!(f, Form::Touch);
+        }
+        for (field, form) in &touches {
+            let Some(info) = reg.comps[comp].fields.iter().find(|f| &f.name == field)
+            else {
+                continue; // unknown field: class_of below names it
+            };
+            if info.handle {
+                return err(format!(
+                    "{ctx}: interface-only access (§3): action touches subcomponent \
+                     handle field `{field}` of {} directly; a component reaches \
+                     subcomponents only through a #[caller] interface \
+                     (call/try_call/rdy) — for observability add a query #[callee] \
+                     on the child and call it through a caller field, or read the \
+                     child from testbench code via borrow()",
+                    reg.comps[comp].name
+                ));
+            }
+            if info.class == FieldClass::Caller && *form == Form::Touch {
+                return err(format!(
+                    "{ctx}: interface-only access (§3): action touches #[caller] \
+                     field `{field}` of {} other than through call/try_call/rdy \
+                     (or a caller-array shape read); the caller interface itself \
+                     is construct-time wiring, not action data",
+                    reg.comps[comp].name
+                ));
+            }
+        }
+    }
+
     for r in &s.set_writes {
         match class_of(&r.field)? {
             FieldClass::Pending => out.set_writes.push(key(r)),
@@ -1148,6 +1231,11 @@ impl Sim {
                 return err(format!(
                     "{display}: explicit guard may test pending validity/consumed and batch occupancy (len()/is_empty()/is_full()) but never payload values or batch entries (§3); guard peeks {}",
                     k.display(reg)
+                ));
+            }
+            if !def.guard.calls.is_empty() {
+                return err(format!(
+                    "{display}: explicit guard must be a pure test over #[state], pending validity/consumed, and batch occupancy (§3); guards make no interface calls, not even rdy() through a #[caller] field"
                 ));
             }
             if !guard_rsum.set_writes.is_empty()

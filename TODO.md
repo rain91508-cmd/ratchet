@@ -4,7 +4,7 @@ Open items, in the order they were logged. Each item states the goal,
 the boundary, and what is known about its size. Nothing here is
 scheduled; items are taken up on the maintainer's word.
 
-## 1. Interface-only access to subcomponents
+## 1. Interface-only access to subcomponents — DONE (2026-12-22)
 
 Remove direct access to subcomponent member variables. A component
 reaches its subcomponents only through interfaces (callee/caller
@@ -16,36 +16,70 @@ undeclared cross-component dependency the derived schedule cannot see.
 Interface calls carry derived summaries, so every dependency is in
 the schedule DAG.
 
-Known size (census against a66fefb): zero existing model rewrites.
-Only the top-level compositions hold child handles, both with empty
-`#[cl_impl]`; no action body reads a child field today, and every
-direct `borrow()` read is testbench. `self.child.borrow()` inside a
-CL body is already a compile error via the purity whitelist. What
-remains to close:
+Landed with the ruled defaults (spec §3 "Interface-only
+subcomponent access", skill §8): in action bodies
+(callee/once/commit/guard, component pure methods) the only legal
+child interaction is `call`/`try_call`/`rdy` through a `#[caller]`
+field (caller-array `len()` shape read included). Banned: handle
+field/container read/write/clone/index/measure, `.borrow()` family,
+path access through plain structs containing handles or embedded
+components, non-interface touches of `#[caller]` fields, calls
+through non-caller fields, helper-laundered access
+(`pure::f(&mut self.child)`, helpers/callees taking or returning
+wiring), wiring named in action signatures/bodies/guards, and
+wiring in classified storage or caller argument/return types (a
+plain `Caller` field included). Exempt: construct/bind (including
+forwarding a child's callee upward), registration, trace naming,
+testbench `borrow()`, and merely holding handles (empty-`#[cl_impl]`
+top shape). No observability exemption: parent reads child counters
+via a query callee; FST trace covers dump. Census confirmed zero
+existing model rewrites.
 
-- Plain-field reads that conflate construct-time config with child
-  handles (a handle stored in a plain field, read in an action).
-- Embedded plain-struct children whose fields are reached by path.
-- A construct-wiring exemption: binding and registration code may
-  touch child handles; action bodies may not.
+Enforcement, three layers. Macro: `#[cl_component]` emits a
+per-field class constant, `#[cl_impl]` a const assertion per
+field-touch form (touch / shape-read / call) in body and guard —
+compile error naming method, field, rule, and legal alternative
+(generic components: evaluates on method/registration
+instantiation) — plus syntactic wiring-name and borrow-family
+rejection in actions, guards, and `#[cl_pure]` helpers, and
+definition-site storage rejection. Elaboration: action/callee/guard
+summaries touching a handle-containing field (registration probe,
+containers probed elementwise — fixing a pre-existing hole where
+generic container probe impls resolved element dispatch to the
+empty fallback, making container handles/embedded components
+invisible) or a `#[caller]` field other than through call forms /
+shape reads reject; guards make no interface calls. Driver
+(resolved-type backstop): storage class rules, MIR place walk
+(alias-hidden and plain-struct-nested handles/components,
+foreign-crate components detected via `ClComponent` impls), and
+marked-signature wiring rejection; frozen `Vec<CompHandle<T>>`
+sanctioned as a hierarchy-link container (skill pattern).
 
-Landing shape: macro-layer check (field-path grammar already
-distinguishes own fields) with the rustc driver as backstop, plus
-negative tests for each remaining channel. Spec and skill updates:
-state the rule where hierarchy is described.
+Evidence: derive macro-error tests
+`wiring_in_classified_storage_rejected`,
+`hierarchy_link_and_caller_fields_classified`,
+`action_touch_forms_emit_interface_assertions`,
+`legal_caller_forms_emit_call_and_control_assertions`,
+`borrow_and_handle_methods_in_action_rejected`,
+`wiring_named_in_action_signature_or_body_rejected`,
+`guard_caller_call_rejected`, `pure_helper_wiring_rejected`;
+stdlib tests `query_callee_observability_ok`,
+`alias_handle_read_in_action_rejected_at_elaboration`,
+`alias_handle_array_shape_read_rejected_at_elaboration`,
+`caller_array_shape_and_indexed_calls_ok`; driver fixtures
+`direct-handle-read`, `alias-handle-read`, `nested-handle-struct`,
+`foreign-embedded-component` (reject) and `clean-hierarchy`
+(accept: forwarded caller, query call, caller-array shape, frozen
+handle vec, empty top impl). Suite green both profiles, driver
+clean, fixtures all as expected (counts in the landing report).
 
 Audit evidence (Codon-restrictions audit, 2026-12-21, rows
 30/32/37/38): the Codon translator retired exactly these forms
 model-side at real cost — wiring-as-data (interface/component
 elements never values), back-references (carry via method
 interface), attach handles/callback fields/dynamic children, and
-component-list elements as values. Ratchet can close the channel
-before models grow on it. Adjacent channels closed since
-(2026-12-22, registration identity): embedded-by-value
-subcomponents, foreign-`Sim` bound targets and handle fields, and
-constructed-and-bound-but-never-added owners are elaboration
-errors; what remains for this item is direct *reads* through
-handles/plain fields in action bodies.
+component-list elements as values. Ratchet closed the channel
+before models grew on it.
 
 ## 2. SystemVerilog generation from CL code
 
@@ -102,3 +136,41 @@ Questions the exploration must answer:
 Properties already in Ratchet's favor: elaboration-time fixed-size
 storage, no dynamic allocation, derived schedule with ambiguity
 rejected, purity enforced, single clock with synchronous reset.
+
+## 3. Automatic multithreaded execution of independent methods
+
+Execute independent methods/actions in parallel across threads to
+speed up simulation, automatically — no model annotations, no
+parallelism constructs in model code.
+
+Why Ratchet is positioned for it: the derived schedule DAG already
+computes action independence, and ambiguity rejection means any
+linear extension of that DAG is result-invariant, so parallel
+execution of incomparable actions is semantics-preserving by
+construction. The scheduler already knows what may run concurrently;
+today it just runs it sequentially.
+
+Questions to answer when taken up:
+
+- Thread pool vs level-synchronous execution: a persistent pool fed
+  from the DAG ready set, or barrier-synchronized levels (all
+  actions at one DAG depth, then commit) — which fits the
+  once/commit cycle structure and the interface-call mechanism.
+- Granularity threshold so small models do not pay synchronization:
+  per-action work estimate or action-count cutoff below which
+  execution stays single-threaded.
+- Component storage is Rc<RefCell>, which is not Send: interior
+  mutability redesign (Send-safe storage, unsafe partitioning
+  proofs) or per-thread partitioning of the component tree, and
+  what each does to the borrow discipline and the driver checks.
+- Deterministic result and trace ordering: results must not depend
+  on thread timing; trace/FST records emitted in schedule order,
+  not completion order.
+- Fault/panic propagation across threads: a faulting action on a
+  worker thread surfaces identically to the single-threaded fault,
+  with no partial cycle committed.
+- FST sampling unchanged: sample points and values identical to
+  single-threaded execution.
+- Measurement on a large model before/after: speedup and
+  synchronization overhead on a model big enough to matter, as the
+  gate for keeping the machinery.

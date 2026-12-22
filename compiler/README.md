@@ -52,7 +52,8 @@ containing markers are checked; other crates pass through.
    pointers, references, slices. Ratchet runtime types
    (`Pending`/`PendingBatch`/`Next`/`Poison`/`Caller`/`CompHandle`/`MethodRef`)
    are checked by payload arguments only. `Vec` is allowed only
-   as the sanctioned frozen shape `Vec<Pending|PendingBatch|Next|Caller<...>>`.
+   as the sanctioned frozen shape
+   `Vec<Pending|PendingBatch|Next|Caller|CompHandle<...>>`.
 2. **Behavior, MIR-level.** MIR (`mir_drops_elaborated_and_const_checked`,
    pre-inlining) of every marked action/pure fn is walked,
    recursing through the local call graph with trait impls
@@ -73,8 +74,11 @@ containing markers are checked; other crates pass through.
    component's storage — embedded by value, including nested
    inside a plain struct — rejects: registration is explicit
    (`Sim::add`), so an embedded instance would never tick.
-   Elaboration catches the direct/container forms and foreign-`Sim`
-   bindings/handles/owners; this walk catches nesting.
+   Elaboration catches the direct/container forms (containers
+   probed elementwise at registration) and foreign-`Sim`
+   bindings/handles/owners; this walk catches nesting, including
+   foreign-crate components, detected via their `ClComponent`
+   impls (their marker attribute is not in this crate's HIR).
    `CompHandle<T>`'s argument is exempt (the hierarchy link).
 4. **Overflow.** Unchecked plain-integer MIR arithmetic
    (`Add`/`Sub`/`Mul`/`Shl`/`Shr`/`Neg` as opposed to the
@@ -89,7 +93,22 @@ containing markers are checked; other crates pass through.
    `overflow-checks = true` pin (spec §1) shows up as unchecked
    ops; `wrapping_*`/`Bits` arithmetic is a call and passes, as
    does float `abs` (IEEE-defined).
-5. **Temporaries, fixed-size.** Every MIR local declaration type in
+5. **Interface-only access** (spec §3). A component reaches
+   subcomponents only through a `#[caller]` interface
+   (`call`/`try_call`/`rdy`) in action bodies. Storage: wiring
+   types (`CompHandle`/`Caller`/`MethodRef`, component types)
+   live only in plain hierarchy-link fields (`CompHandle`/
+   `MethodRef`) or `#[caller]` fields (`Caller` with plain-data
+   argument/return types), never in state/pending/next payload.
+   Behavior: MIR places in checked bodies may not project through
+   a handle-containing field (alias-hidden and plain-struct-nested
+   included), hold a handle/component value, or take/return
+   wiring in a marked action/pure signature. The macro layer
+   asserts the spelled forms at compile time (field-class const
+   assertions per touch form) and elaboration catches alias-hidden
+   direct handle fields; this resolved-type walk is the backstop.
+   Construct/bind/testbench code is unmarked and unchecked.
+6. **Temporaries, fixed-size.** Every MIR local declaration type in
    the same bodies (marked actions/helpers, recursed local callees,
    closure bodies; compiler-generated temporaries included) is
    walked with the storage rules, so temporaries are fixed-size
@@ -165,7 +184,11 @@ descriptor), `alias-refcell-local`, `local-struct-vec`,
 `overflow-calls` (`abs`/`pow`/`sum`/`product`/trait-call
 arithmetic in a local `Add` impl),
 `embedded-component` (component nested in a plain struct field),
-`clean-model`, `clean-temporaries` (accumulators, temporary
+`direct-handle-read` (spelled handle read in an action — macro
+const assertion), `alias-handle-read`, `nested-handle-struct`,
+`foreign-embedded-component` (interface-only access backstops),
+`clean-model`, `clean-batch`, `clean-helper`, `clean-hierarchy`,
+`clean-temporaries` (accumulators, temporary
 structs, iterator chain over a fixed array, reference
 temporaries).
 

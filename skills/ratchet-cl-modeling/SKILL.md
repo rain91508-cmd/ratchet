@@ -60,7 +60,7 @@ Field classes — choose by lifetime:
 | `#[pending]` | one in-flight hand-off, `Pending<T: Copy>`; or a capped request batch, `PendingBatch<T: Copy, N>` | callee / `#[once]` set/push | peek/consume, drain; batch `len()` is control state |
 | `#[next]` | this cycle's next value, `Next<T: Copy>` | one `#[once]` block | `#[once]`, `#[commit]` |
 | `#[caller]` | downstream interface handle | `bind` at construct | `#[once]` calls only |
-| plain (no attribute) | config, tables, subcomponent handles | construct only | all phases (read-only) |
+| plain (no attribute) | config, tables, subcomponent handles | construct only | config: all phases (read-only); handles: construct/bind/testbench only, never actions (§8) |
 
 Rules:
 
@@ -77,14 +77,16 @@ pointers, raw pointers, interior mutability (`RefCell`/`Cell`/`Rc`/`Mutex`/atomi
 fields. A bounded collection is a fixed array plus an explicit `#[state]` count; associative
 lookup is a fixed array searched explicitly.
 - The one sanctioned dynamic shape: `Vec<Pending<T>>` / `Vec<PendingBatch<T, N>>` /
-`Vec<Next<T>>` / `Vec<Caller<A, R>>`
+`Vec<Next<T>>` / `Vec<Caller<A, R>>` / `Vec<CompHandle<T>>`
 sized in `construct` and frozen before registration (slot/caller arrays); never resize after.
 Sizes come from const generics or construct arguments; structure cannot change during simulation
 — model occupancy with counts and valid bits.
 - Message/payload types are plain structs/enums deriving `Clone, Copy` (pending payloads must be
 `Copy`), `Debug`, `PartialEq` as needed. Generic payload types need `T: Copy + 'static`.
 - Subcomponents are `CompHandle<T>` plain fields, registered with `sim.add` and bound in the
-top's construct (see §8). Arrays of components: `Vec<CompHandle<T>>`, one `sim.add` per element.
+top's construct (see §8). Arrays of components: `[CompHandle<T>; N]` or frozen
+`Vec<CompHandle<T>>`, one `sim.add` per element. Holding handles is legal; touching them in
+an action body is not — interface-only access, §8.
 - One `#[cl_impl]` per component. Methods inside carry `#[callee]`, `#[once]`, or `#[commit]`;
 unannotated methods are pure helpers (must not write fields — enforced).
 
@@ -597,6 +599,42 @@ never a silent absence from tick. Do not: embed a component by value in a field 
 from a different `Sim`; store a handle from a different `Sim`; construct a component, bind its
 caller fields, and forget `sim.add`. Each is an elaboration error naming the field/interface.
 
+**Interface-only access.** In an action body (`#[callee]`/`#[once]`/`#[commit]`/guard, or a
+pure method called from one) the only legal child interaction is `call`/`try_call`/`rdy`
+through a `#[caller]` field (indexed caller arrays and their `len()` shape read included).
+Never in an action: read/write/clone/index/measure a `CompHandle` field or handle container,
+`self.child.borrow()` / `.id()`, reach through a plain struct containing a handle
+(`self.wrap.child.…`), clone or pass a `#[caller]` field itself, call through a non-caller
+field, or launder access through a helper (`pure::f(&mut self.child)`, a helper taking
+`&CompHandle<..>`/`&Caller<..>`, a callee argument/return carrying wiring). Wiring types are
+never state or message payload, and a plain `Caller` field is never registered — spell it
+`#[caller]`. Construct/bind code (including forwarding a child's callee upward through the
+parent's own `#[caller]` field), registration/trace naming, and testbench `borrow()` are
+exempt; holding handles in a top with empty `#[cl_impl]` is legal. Enforcement: macro
+compile error for spelled forms, elaboration error for alias-hidden handle fields, driver
+error for alias/nested/foreign forms — all naming the field and the legal alternative.
+
+Observability inside an action is a **query callee**, never a handle read:
+
+```rust
+#[cl_impl]
+impl Child {
+    #[callee]
+    pub fn count(&self) -> u64 { self.n }   // sets no pending; rdy derived true
+}
+// Parent: #[caller] query: Caller<(), u64>, plus the child handle for construct naming.
+#[cl_impl]
+impl Parent {
+    #[once]
+    pub fn up(&mut self) {
+        self.seen_next.set(self.query.call(()));  // scheduled interface read
+    }
+}
+// construct: bind(&mut parent.borrow_mut().query, &child, Child::count_ref());
+```
+
+For dump-style observability use the FST trace (§10); for testbench checks, `borrow()`.
+
 ```rust
 let mut sim = Sim::new();
 let top = Top::construct(&mut sim);
@@ -683,7 +721,8 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
 - `cargo test` catches macro/purity violations, elaboration rejections, hard-error panics, wrong
 traces/cycles. `compiler/check.sh` (rustc driver, pinned nightly) catches what macros cannot:
 alias-hidden interior-mutability/heap storage in fields and temporaries, impure trait impls
-behind operators/`Drop`/ `Clone`/indexing, whitelisted-name methods, unchecked static access.
+behind operators/`Drop`/ `Clone`/indexing, whitelisted-name methods, unchecked static access,
+and alias-hidden / plain-struct-nested / foreign-component direct subcomponent access (§8).
 Run both; passing `cargo test` but failing the driver is not done.
 - Model crates outside the workspace need, in their workspace root `Cargo.toml`, the check-cfg
 lines (stable builds warning-free) and the overflow pin. Plain-integer overflow and
@@ -731,6 +770,9 @@ Common errors — cause and fix:
 | method/macro not whitelisted | unchecked operation in body | use whitelisted form or a checked helper |
 | driver: interior-mutability storage | alias/foreign struct hides `RefCell` etc. | plain-data type; fixed array + count |
 | driver: static accessed from action | impure impl/helper reached | make the impl pure; move effect into a slot/state |
+| interface-only access: action touches handle/caller field X | direct subcomponent access in an action body (read/clone/index/len/borrow, helper reference, caller clone) | call through a `#[caller]` field; query callee for observability; `borrow()` only in construct/testbench (§8) |
+| interface-only access: call through field X, not `#[caller]` | `call`/`try_call`/`rdy` on a handle/plain field | add a `#[caller]` field and `bind` it to the child's callee in construct |
+| interface-only access: wiring type in storage/signature | handle/caller in state/pending/next payload, plain `Caller` field, helper/callee argument or return | handles in plain hierarchy-link fields, interfaces in `#[caller]` fields, plain data everywhere else |
 
 ## 10. Waveform tracing (FST)
 
@@ -794,7 +836,9 @@ maintained in `#[commit]` or by a single `#[next]` writer.
 data.
 - [ ] Testbench: exact trace and cycle count asserted with latency derivation; loop bounded;
 schedule-seed invariance checked; reset-and-rerun checked if reset matters.
-- [ ] Subcomponents named with `add_named` in construct; payload structs/enums carry
+- [ ] Subcomponents reached only through `#[caller]` interfaces in actions (query callee for
+observability; handles touched only in construct/bind/testbench); named with `add_named` in
+construct; payload structs/enums carry
 `#[derive(ClTrace)]` so waveforms flatten (§10).
 - [ ] `cargo test` green, zero warnings; `compiler/check.sh` clean on the model crate, and
 wired into CI (`templates/model-ci.yml`) so it cannot be skipped; overflow pin present.

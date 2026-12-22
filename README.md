@@ -264,7 +264,8 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   `--cfg ratchet_driver`; the driver (a `RUSTC_WORKSPACE_WRAPPER`,
   run via `compiler/check.sh`) walks resolved field types
   transitively (rejecting `UnsafeCell` anywhere, heap containers
-  except frozen `Vec<Pending|PendingBatch|Next|Caller<...>>`, `dyn`/fn/raw
+  except frozen `Vec<Pending|PendingBatch|Next|Caller|CompHandle<...>>`,
+  `dyn`/fn/raw
   pointers, references) and walks MIR of marked actions/helpers
   through the local call graph with trait impls resolved
   (rejecting static/thread-local access, interior-mutability ops,
@@ -282,8 +283,17 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   `Vec` temporary, unchecked plain-integer arithmetic without the
   overflow pin, overflow-flipping `abs`/`pow`/`sum`/`product` calls
   in a local trait impl, embedded component nested in a plain
-  struct) plus
-  clean models. The check runs the release profile so a missing
+  struct, direct/alias/nested handle reads in actions,
+  foreign-crate embedded component) plus clean models (including a
+  clean hierarchy: forwarded caller, query-callee observability,
+  frozen handle vec, empty top impl). Interface-only subcomponent
+  access (§3, ruled 2026-12-22) is enforced in three layers: macro
+  field-class const assertions per action touch form plus wiring
+  type-name rejection in signatures/bodies/helpers, elaboration
+  rejection of alias-hidden handle-field touches in summaries, and
+  this driver's resolved-type storage/place/signature walk.
+  Construct/bind/testbench handle access stays legal; observability
+  in actions is a query callee through a caller field. The check runs the release profile so a missing
   `overflow-checks` pin is visible as unchecked MIR arithmetic.
   Model crates: see "Using Ratchet from a model crate" above and
   `templates/model-ci.yml`.

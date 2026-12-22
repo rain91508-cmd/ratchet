@@ -262,13 +262,17 @@ pub enum EmbeddedRef {
 /// Autoref dispatch detecting embedded components / handles in a
 /// field value, mirroring the trace dispatch. The wrapper type
 /// distinguishes the specific impls (`EmbeddedProbe<T>` for a
-/// component / handle / container of them) from the fallback one
-/// autoref level deeper (`&EmbeddedProbe<T>`), which plain `&T`
-/// impls cannot express without coherence conflicts. Macro-generated
-/// registration code calls this per field; elaboration rejects
-/// `Component` refs and foreign-`Sim` handles. A component nested
-/// inside a plain struct field is not seen here — the rustc driver
-/// storage walk rejects that form for same-crate components.
+/// component / handle) from the fallback one autoref level deeper
+/// (`&EmbeddedProbe<T>`), which plain `&T` impls cannot express
+/// without coherence conflicts. Macro-generated registration code
+/// calls this per field, peeling array/`Vec`/`Option`/tuple
+/// containers syntactically and probing elementwise where the
+/// element type is concrete (a generic container impl here would
+/// resolve element dispatch to the empty fallback); elaboration
+/// rejects `Component` refs and foreign-`Sim` handles. A component
+/// or handle nested inside a plain struct field is not seen here —
+/// the rustc driver storage/place walk rejects that form,
+/// foreign-crate components included.
 #[doc(hidden)]
 pub struct EmbeddedProbe<'a, T>(pub &'a T);
 
@@ -300,33 +304,6 @@ impl<T> EmbeddedDispatch for EmbeddedProbe<'_, CompHandle<T>> {
     }
 }
 
-impl<T, const N: usize> EmbeddedDispatch for EmbeddedProbe<'_, [T; N]> {
-    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
-        self.0
-            .iter()
-            .flat_map(|e| EmbeddedProbe(e).__cl_embedded())
-            .collect()
-    }
-}
-
-impl<T> EmbeddedDispatch for EmbeddedProbe<'_, Vec<T>> {
-    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
-        self.0
-            .iter()
-            .flat_map(|e| EmbeddedProbe(e).__cl_embedded())
-            .collect()
-    }
-}
-
-impl<T> EmbeddedDispatch for EmbeddedProbe<'_, Option<T>> {
-    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
-        match self.0 {
-            Some(e) => EmbeddedProbe(e).__cl_embedded(),
-            None => Vec::new(),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct FieldInfo {
     pub name: String,
@@ -347,6 +324,16 @@ pub struct FieldInfo {
     /// are elaboration errors: the component would be absent from
     /// tick).
     pub embedded: Vec<EmbeddedRef>,
+    /// This field holds a subcomponent handle / embedded component
+    /// reference (directly or in a container), per the registration
+    /// probe — including behind a type alias, which the macro layer
+    /// cannot classify. Interface-only access (§3): an action
+    /// summary touching such a field is an elaboration error; the
+    /// child is reached through a `#[caller]` interface. A handle
+    /// nested inside a plain struct, or absent at registration
+    /// (`Option`/`Vec` empty), is not seen here — the macro class
+    /// assertion and the driver resolved-type walk cover those.
+    pub handle: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

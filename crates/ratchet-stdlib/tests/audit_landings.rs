@@ -125,6 +125,13 @@ impl Child {
             self.n_next.set(v.wrapping_add(1));
         }
     }
+    /// Query callee: the observability pattern (§3 interface-only
+    /// access). A parent reads this counter only by calling here
+    /// through a #[caller] field, never through the handle.
+    #[callee]
+    pub fn count(&self) -> u64 {
+        self.n
+    }
 }
 
 #[cl_component]
@@ -211,4 +218,172 @@ fn same_sim_handle_field_ok() {
     let _parent = sim.add(HandleParent::construct(child));
     sim.elaborate().unwrap();
     sim.tick();
+}
+
+// ---- interface-only subcomponent access (§3) ----
+
+/// Parent holding the child handle for construct/bind naming, but
+/// reading the child's counter only through a query caller.
+#[cl_component]
+pub struct QueryParent {
+    #[caller]
+    pub query: Caller<(), u64>,
+    pub child: CompHandle<Child>,
+    #[state(default = 0)]
+    pub seen: u64,
+    #[next]
+    pub seen_next: Next<u64>,
+}
+
+impl QueryParent {
+    pub fn construct(child: CompHandle<Child>) -> Self {
+        Self::cl_new(child)
+    }
+}
+
+#[cl_impl]
+impl QueryParent {
+    #[once]
+    pub fn up(&mut self) {
+        self.seen_next.set(self.query.call(()));
+    }
+}
+
+#[test]
+fn query_callee_observability_ok() {
+    let mut sim = Sim::new();
+    let child = sim.add_named("child", Child::construct());
+    let parent = sim.add_named("parent", QueryParent::construct(child.clone()));
+    bind(&mut parent.borrow_mut().query, &child, Child::count_ref());
+    let mut drive = Caller::unbound();
+    bind(&mut drive, &child, Child::recv_ref());
+    sim.declare_external(&drive);
+    sim.elaborate().unwrap();
+    sim.tick_with(|| {
+        assert!(drive.try_call(41).is_some());
+    });
+    for _ in 0..4 {
+        sim.tick();
+    }
+    // The parent observed the child's counter through the query
+    // interface; the testbench may still borrow() directly.
+    assert_eq!(parent.borrow().seen, 42);
+    assert_eq!(child.borrow().n, 42);
+}
+
+/// Alias-hidden handle field: the macro layer cannot classify
+/// `ChildHandle`, so elaboration (registration probe) must reject
+/// the action's direct read.
+pub type ChildHandle = CompHandle<Child>;
+
+#[cl_component]
+pub struct AliasParent {
+    pub child: ChildHandle,
+    #[state(default = 0)]
+    pub seen: u64,
+    #[next]
+    pub seen_next: Next<u64>,
+}
+
+impl AliasParent {
+    pub fn construct(child: ChildHandle) -> Self {
+        Self::cl_new(child)
+    }
+}
+
+#[cl_impl]
+impl AliasParent {
+    #[once]
+    pub fn up(&mut self) {
+        let _h = self.child.clone();
+        self.seen_next.set(1);
+    }
+}
+
+#[test]
+fn alias_handle_read_in_action_rejected_at_elaboration() {
+    let mut sim = Sim::new();
+    let child = sim.add(Child::construct());
+    let _parent = sim.add(AliasParent::construct(child));
+    let e = sim.elaborate().expect_err("alias handle read must reject");
+    let msg = e.to_string();
+    assert!(msg.contains("interface-only access"), "{msg}");
+    assert!(msg.contains("AliasParent.up"), "{msg}");
+    assert!(msg.contains("`child`"), "{msg}");
+}
+
+#[cl_component]
+pub struct AliasArrayParent {
+    pub children: [ChildHandle; 1],
+    #[state(default = 0)]
+    pub seen: u64,
+    #[next]
+    pub seen_next: Next<u64>,
+}
+
+impl AliasArrayParent {
+    pub fn construct(child: ChildHandle) -> Self {
+        Self::cl_new([child])
+    }
+}
+
+#[cl_impl]
+impl AliasArrayParent {
+    #[once]
+    pub fn up(&mut self) {
+        self.seen_next.set(self.children.len() as u64);
+    }
+}
+
+#[test]
+fn alias_handle_array_shape_read_rejected_at_elaboration() {
+    let mut sim = Sim::new();
+    let child = sim.add(Child::construct());
+    let _parent = sim.add(AliasArrayParent::construct(child));
+    let e = sim
+        .elaborate()
+        .expect_err("handle array shape read must reject");
+    let msg = e.to_string();
+    assert!(msg.contains("interface-only access"), "{msg}");
+    assert!(msg.contains("`children`"), "{msg}");
+}
+
+/// Caller-array shape reads stay legal (elaboration-time shape),
+/// as do indexed caller calls.
+#[cl_component]
+pub struct CallerArrayParent {
+    #[caller]
+    pub send: [Caller<u64, ()>; 2],
+}
+
+impl CallerArrayParent {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl CallerArrayParent {
+    #[once]
+    pub fn up(&mut self) {
+        if self.send.len() == 2 && self.send[0].rdy() {
+            let _ = self.send[0].try_call(10);
+            let _ = self.send[1].try_call(20);
+        }
+    }
+}
+
+#[test]
+fn caller_array_shape_and_indexed_calls_ok() {
+    let mut sim = Sim::new();
+    let parent = sim.add(CallerArrayParent::construct());
+    let sink0 = sim.add(SinkCL::construct());
+    let sink1 = sim.add(SinkCL::construct());
+    bind(&mut parent.borrow_mut().send[0], &sink0, SinkCL::recv_ref());
+    bind(&mut parent.borrow_mut().send[1], &sink1, SinkCL::recv_ref());
+    sim.elaborate().unwrap();
+    sim.tick();
+    sim.tick();
+    assert_eq!(sink0.borrow().count, 1);
+    assert_eq!(sink1.borrow().count, 1);
 }

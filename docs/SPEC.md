@@ -161,7 +161,9 @@ it). Defaults are const expressions and may use
   configuration — are construct-time only: set in `construct`,
   never written afterwards. Their contents follow their own
   classes (a subcomponent's `#[state]` fields are that component's
-  business).
+  business, reached only through interfaces in action bodies —
+  §3 interface-only access; plain configuration fields remain
+  readable in actions).
 - A field whose power-on value must differ from its reset value
   is deliberately inexpressible **[ruled 2026-12-21: no
   `#[reset = expr]` override in this version]** — power-on is
@@ -631,8 +633,15 @@ interior-mutability/heap types, which reject outright; user ADTs
 (local or foreign) are walked field by field, generic arguments
 included; closure captures are walked; `dyn`, raw pointers, and
 unsized values reject. `Vec` has no sanctioned temporary shape.
-(4) SCREAMING names and `Type::CONST` are resolved: a
-static reference in checked MIR rejects, a const does not. The
+(4) **interface-only access** (§3) — MIR places in checked bodies
+may not project through a handle-containing field (alias-hidden
+and plain-struct-nested included, foreign-crate components
+detected via their `ClComponent` impls), hold a handle/component
+value, or take/return wiring in a marked signature, and wiring
+types in classified storage reject; construct/bind/testbench code
+is unmarked and unchecked. (5) SCREAMING names and `Type::CONST`
+are resolved: a static reference in checked MIR rejects, a const
+does not. The
 stable build is untouched — without the cfg the markers do not
 exist — and the driver is an additional check pass, not a
 replacement for the syntactic layer. Remaining unenforced even
@@ -826,6 +835,81 @@ derived summary (§4) and checks **declared ⊇ derived** — the
 declaration must cover everything the target may do; a target
 whose derived summary exceeds the declaration is a `bind` error.
 Scheduling then uses the derived summary (the tighter one).
+
+### Interface-only subcomponent access **[ruled 2026-12-22]**
+
+A component reaches its subcomponents **only through interfaces**.
+In an action body (`#[callee]`, `#[once]`, `#[commit]`, a guard, or
+a component pure method called from one), the only legal child
+interaction is `call`/`try_call`/`rdy` through a `#[caller]` field
+(indexed caller arrays included; a caller array's `len()` shape
+read is elaboration-time shape, not access). Everything else that
+touches a child is rejected, naming the field and the legal
+alternative:
+
+- reading, writing, cloning, indexing, or measuring a
+  `CompHandle` field or handle container (`[CompHandle<T>; N]`,
+  frozen `Vec<CompHandle<T>>`, `Option<CompHandle<T>>`), including
+  `.borrow()`/`.borrow_mut()`/`.id()` on it;
+- reaching a child by path through a plain struct that contains a
+  handle or an embedded component (`self.wrap.child.…`), or
+  reading an embedded component's fields directly;
+- touching a `#[caller]` field other than through the call forms
+  (clone, `.inner`, `.is_bound()`, passing it to a helper), and
+  calling `call`/`try_call`/`rdy` through any field that is not a
+  `#[caller]` field;
+- laundering access through a helper: `pure::f(&mut self.child)`,
+  `pure::f(&self.send)`, a checked helper taking or returning a
+  handle/caller/method reference, a callee argument or return type
+  carrying wiring, or naming `CompHandle`/`Caller`/`MethodRef`
+  anywhere in an action signature, body, or guard. Wiring is
+  construct-time only, never message payload: a handle/interface
+  type in `#[state]`/`#[pending]`/`#[next]` storage, in a caller
+  interface's argument/return type, or a plain (unregistered)
+  `Caller` field is likewise rejected at the definition.
+
+Why: a parent reading a child's field inside an action is an
+undeclared cross-component dependency the derived schedule (§4, §5)
+cannot see. Interface calls carry derived summaries, so every
+dependency is in the schedule DAG.
+
+Exemptions are exactly the construct-time and testbench forms:
+construct/wiring code (`construct`, `bind` — including forwarding
+a child's callee upward through the parent's own `#[caller]`
+field — registration, trace naming via `sim.add_named`) may touch
+handles; testbench code may `borrow()` component internals
+directly for checking and observability (§9); and merely *holding*
+handles in a component whose `#[cl_impl]` is empty (the top-level
+composition shape) or whose actions never touch them is legal —
+only action-body access is banned. There is no observability
+exemption inside actions: a parent that needs a child's counter
+adds a **query callee** on the child (a `#[callee]` that sets no
+pending and returns the value) and calls it through a `#[caller]`
+field, so the read is a scheduled interface call; the FST trace
+(§9.1) covers dump-style observability.
+
+Enforcement is layered, like purity (§2). The macro layer rejects
+the spelled forms at compile time: `#[cl_component]` emits a
+per-field class constant and `#[cl_impl]` emits a const assertion
+per field-touch form (non-interface touch, shape read, call form)
+in body and guard, plus syntactic rejection of wiring type names
+in signatures/bodies/guards/helpers and of `.borrow()`-family
+methods; for a generic component the assertion evaluates when the
+method or its registration is instantiated. Elaboration is the
+backstop for alias-hidden direct handle fields (the registration
+probe sees the handle value whatever its type spelling, containers
+probed elementwise) and for any summary that reaches elaboration
+without the assertion evaluating: an action/callee/guard summary
+touching a handle-containing field, or a `#[caller]` field other
+than through the call forms or a shape read, is an elaboration
+error. The rustc driver is the resolved-type backstop for what
+neither can classify: alias-hidden handles, handles or components
+nested inside plain structs (foreign-crate components included,
+detected via their `ClComponent` impls), wiring in classified
+storage, and wiring in marked action/pure signatures — checked
+over MIR places in checked bodies, recursed local callees and
+closures included. Construct/bind/testbench code is unmarked and
+unchecked by all three layers, as ruled.
 
 ### Unique call site — arbitration is explicit
 
@@ -1396,8 +1480,10 @@ from tick. Handles and bound targets carry the identity of the
 `Sim` that registered them. Elaboration rejects, naming the
 field or interface: a binding whose target component was
 registered in a different `Sim`; a component embedded by value in
-a field (directly or in a container; nested inside a plain struct
-is rejected by the driver storage walk); a handle field pointing
+a field (directly or in a container — containers are probed
+elementwise at registration; nested inside a plain struct,
+foreign-crate components included, is rejected by the driver
+storage walk); a handle field pointing
 at a component registered in a different `Sim`; and a bound
 caller interface that is neither a `#[caller]` field of a
 registered component nor a declared external — its owning
