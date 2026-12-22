@@ -95,6 +95,18 @@ Details: `docs/library/helpers.md`, `bitmanip.md`, `saturating.md`, `crypto_roun
 | FDIV/FSQRT | `fp_divsqrt::{FpDivSqrt32CL,FpDivSqrt64CL}` | latency 28/57, specials 2, P-class ready |
 
 Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsqrt.md`.
+
+## Arithmetic building blocks
+
+| Need | Use | Contract |
+|---|---|---|
+| Multi-operand sum / compressor tree | `csa_prefix::pure::{compress_3_2,compress_4_2,csa_reduce_wallace,csa_reduce_dadda,multi_operand_add_*}` | exact redundant pair or CPA sum; carry unshifted |
+| Fast adder network | `csa_prefix::pure::prefix_add_{kogge_stone,brent_kung,han_carlson,sklansky}` | any N 1..=512, `(sum, cout)` |
+| Booth multiplier / mulh | `booth::pure::{booth4_mul*,trunc_mulh*}` or `booth::BoothMulCL` | pure comb, or latency 1 throughput 1; approx trunc bound documented |
+| Chunked / digit-serial multiply | `chunked_mul::pure::mul_chunked*` or `chunked_mul::DigitSerialMulCL` | exact trunc slice; component latency `ceil(partials/CPC)` |
+| Execute ALU / AMO datapath | `rocket_alu::pure::{alu,amoalu,load_gen,store_gen}` | rocket fn encoding, dw64 word forms, config switches as inputs |
+
+Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`.
 Reference model: `docs/library/pipeline.md`.
 
 ## RAM, ROM, ECC, banked memory
@@ -138,8 +150,8 @@ overclaim them. Copying a file copies its header obligations. Full table:
 
 | Family | SPDX | Obligation |
 |---|---|---|
-| core, pipeline, fp_divsqrt | MIT OR Apache-2.0 | authored; either license |
-| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there) | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
+| core, pipeline, fp_divsqrt, booth, chunked_mul | MIT OR Apache-2.0 | authored; either license |
+| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there), csa_prefix, rocket_alu | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
 | elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), ram (Amaranth transparency notice), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
 
 Mixed files split per component in their family doc. When in doubt, the file header wins.
