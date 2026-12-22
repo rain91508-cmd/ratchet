@@ -325,7 +325,8 @@ even if later milestones slip.
   (items/gen/repeat/choice), and coverage-driven generation, event/barrier, heartbeat watchdog,
   report catcher, scoped knobs, blocking transport, regression runner, callbacks,
   scoreboard latency, objection trace, multi-seed regression runner,
-  callbacks, scoreboard latency stats, objection trace.
+  callbacks, scoreboard latency stats, objection trace, predictor seam, config builders,
+  traced runs (FST artifact).
 - **P2**: RAL (G6) — entry condition: a register-mapped DUT.
   Seams reserved: tap-fed predictor, sequencer frontdoor,
   `borrow()` backdoor.

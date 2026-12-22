@@ -153,6 +153,22 @@ impl Knobs {
         self.set(name, KnobValue::Str(value.to_string()));
     }
 
+    /// Builder-style chaining.
+    pub fn with_int(mut self, name: &str, value: i64) -> Self {
+        self.set_int(name, value);
+        self
+    }
+
+    pub fn with_bool(mut self, name: &str, value: bool) -> Self {
+        self.set_bool(name, value);
+        self
+    }
+
+    pub fn with_str(mut self, name: &str, value: &str) -> Self {
+        self.set_str(name, value);
+        self
+    }
+
     /// Parse `--knob name=value` pairs from an argument list.
     /// Returns the remaining (non-knob) arguments.
     pub fn parse_cli(&mut self, args: &[String]) -> Result<Vec<String>, String> {

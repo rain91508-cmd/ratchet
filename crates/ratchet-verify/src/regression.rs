@@ -60,3 +60,36 @@ pub fn run_regression(
 pub fn seed_range(first: u64, count: u64) -> Vec<u64> {
     (first..first + count).collect()
 }
+
+/// Result of a traced run: test outcome plus the FST artifact.
+pub struct TracedResult {
+    pub result: crate::executor::TestResult,
+    pub trace_path: std::path::PathBuf,
+    pub trace_bytes: u64,
+    pub trace_signals: Option<usize>,
+}
+
+/// Run a test with FST tracing enabled, finishing the trace
+/// afterwards. Correlates the report (cycles, tap events,
+/// objection trace) with a waveform artifact for debug: same
+/// seed + knobs reproduce both.
+pub fn run_test_traced(
+    name: &str,
+    sim: &mut ratchet::Sim,
+    env: impl crate::executor::Component + 'static,
+    config: crate::executor::RunConfig,
+    trace_path: impl AsRef<std::path::Path>,
+) -> std::io::Result<TracedResult> {
+    let trace_path = trace_path.as_ref().to_path_buf();
+    sim.trace_fst(&trace_path)?;
+    let signals = sim.trace_signal_count();
+    let result = crate::executor::run_test(name, sim, env, config);
+    sim.trace_finish()?;
+    let trace_bytes = std::fs::metadata(&trace_path)?.len();
+    Ok(TracedResult {
+        result,
+        trace_path,
+        trace_bytes,
+        trace_signals: signals,
+    })
+}

@@ -39,7 +39,8 @@ What you get:
   event/barrier, heartbeat, report catcher, scoped knobs,
   blocking transport, regression runner, callbacks,
   scoreboard latency, objection trace, multi-seed regression runner,
-  callbacks, scoreboard latency stats, objection trace.
+  callbacks, scoreboard latency stats, objection trace, predictor seam, config builders,
+  traced runs (FST artifact).
 
 Worked examples (arbiter→queue hierarchy, the template to copy;
 `example::run_pipeline` for TopPipelineCL retire-tap checking):

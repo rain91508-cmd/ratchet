@@ -554,6 +554,53 @@ impl Default for RunConfig {
     }
 }
 
+impl RunConfig {
+    /// Builder-style config (typed builder, G2).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    pub fn timeout_cycles(mut self, cycles: u64) -> Self {
+        self.timeout_cycles = cycles;
+        self
+    }
+
+    pub fn drain_cycles(mut self, cycles: u64) -> Self {
+        self.drain_cycles = cycles;
+        self
+    }
+
+    pub fn verbosity(mut self, verbosity: u8) -> Self {
+        self.verbosity = verbosity;
+        self
+    }
+
+    pub fn reset_first(mut self, reset_first: bool) -> Self {
+        self.reset_first = reset_first;
+        self
+    }
+
+    pub fn knob_int(mut self, name: &str, value: i64) -> Self {
+        self.knobs.set_int(name, value);
+        self
+    }
+
+    pub fn knob_bool(mut self, name: &str, value: bool) -> Self {
+        self.knobs.set_bool(name, value);
+        self
+    }
+
+    pub fn knob_str(mut self, name: &str, value: &str) -> Self {
+        self.knobs.set_str(name, value);
+        self
+    }
+}
+
 pub struct TestResult {
     pub passed: bool,
     pub cycles: u64,

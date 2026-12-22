@@ -27,6 +27,7 @@ pub mod callbacks;
 pub mod coverage;
 pub mod event;
 pub mod executor;
+pub mod predictor;
 pub mod regression;
 pub mod report;
 pub mod scoreboard;
@@ -47,7 +48,8 @@ pub use executor::{
     run_test, CatchAction, Children, Component, Ctx, NextCycle, ObjectionGuard, RunConfig,
     TestResult,
 };
-pub use regression::{run_regression, seed_range, RegressionResult};
+pub use predictor::Predictor;
+pub use regression::{run_regression, run_test_traced, seed_range, RegressionResult, TracedResult};
 pub use report::{KnobValue, Knobs, Report, Severity};
 pub use scoreboard::{
     ActualSubscriber, ExpectedSubscriber, LatencyStats, Scoreboard, TaggedScoreboard,
@@ -74,7 +76,8 @@ pub mod prelude {
     pub use crate::executor::{
         run_test, CatchAction, Children, Component, Ctx, ObjectionGuard, RunConfig, TestResult,
     };
-    pub use crate::regression::{run_regression, seed_range};
+    pub use crate::predictor::Predictor;
+    pub use crate::regression::{run_regression, run_test_traced, seed_range};
     pub use crate::report::Knobs;
     pub use crate::scoreboard::{Scoreboard, TaggedScoreboard};
     pub use crate::seqlib::{choice_seq, gen_seq, items_seq, repeat_seq};

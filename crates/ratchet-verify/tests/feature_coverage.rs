@@ -1179,3 +1179,119 @@ fn objection_trace_in_report() {
     assert!(result.report.contains("doing work"), "{}", result.report);
     assert!(result.report.contains("drop"), "{}", result.report);
 }
+
+// ---------- predictor ----------
+
+#[test]
+fn predictor_feeds_scoreboard_expected() {
+    let result = run_with(
+        "predictor",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                // Toy register model: writes update state, reads
+                // predict current value.
+                let mut regs = [0u64; 4];
+                let predictor = Rc::new(RefCell::new(Predictor::new(
+                    move |item: &(bool, usize, u64)| {
+                        let (write, addr, data) = *item;
+                        if write {
+                            regs[addr] = data;
+                            Vec::new()
+                        } else {
+                            vec![regs[addr]]
+                        }
+                    },
+                )));
+                let board = Rc::new(RefCell::new(Scoreboard::<u64>::new("reads")));
+                let observed = AnalysisPort::<(bool, usize, u64)>::new();
+                Predictor::attach_scoreboard(&predictor, ctx, &observed, &board);
+                observed.write(&(true, 1, 77));
+                observed.write(&(false, 1, 0)); // predicts 77
+                observed.write(&(false, 2, 0)); // predicts 0
+                board.borrow_mut().write_actual(ctx, 77);
+                board.borrow_mut().write_actual(ctx, 0);
+                assert_eq!(predictor.borrow().seen(), 3);
+                assert_eq!(predictor.borrow().produced(), 2);
+                board.borrow().check(ctx);
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}
+
+// ---------- config builders ----------
+
+#[test]
+fn run_config_and_knobs_builders() {
+    let mut sim = empty_sim();
+    let result = run_test(
+        "builders",
+        &mut sim,
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                assert_eq!(ctx.seed(), 99);
+                assert_eq!(ctx.knob_u64("depth", 0), 16);
+                assert!(ctx.knob_bool("fast", false));
+                assert_eq!(ctx.knob_str("mode", ""), "rr");
+            }),
+        },
+        RunConfig::new()
+            .seed(99)
+            .timeout_cycles(500)
+            .drain_cycles(2)
+            .knob_int("depth", 16)
+            .knob_bool("fast", true)
+            .knob_str("mode", "rr"),
+    );
+    assert!(result.passed, "{}", result.report);
+    let knobs = Knobs::new()
+        .with_int("a", 1)
+        .with_bool("b", true)
+        .with_str("c", "x");
+    assert!(knobs.is_set("a") && knobs.is_set("b") && knobs.is_set("c"));
+}
+
+// ---------- traced run ----------
+
+#[test]
+fn traced_run_produces_fst_artifact() {
+    let mut sim = Sim::new();
+    let sink = sim.add_named("sink", Sink::construct());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &sink, Sink::recv_ref());
+    let ext = sim.declare_external(&prod);
+    sim.elaborate().unwrap();
+    struct Env {
+        ext: ratchet::ExternalId,
+        prod: Caller<u64, ()>,
+    }
+    impl Component for Env {
+        fn run(&mut self, ctx: &Ctx) {
+            let prod = self.prod.clone();
+            let ctx = ctx.clone();
+            ctx.clone().spawn_interface("driver", self.ext, async move {
+                let _guard = ctx.raise_objection("driving");
+                for v in [1u64, 2, 3] {
+                    while !prod.rdy() {
+                        ctx.next_cycle().await;
+                    }
+                    prod.call(v);
+                    ctx.next_cycle().await;
+                }
+            });
+        }
+    }
+    let path = std::env::temp_dir().join("ratchet_verify_traced_test.fst");
+    let traced = run_test_traced(
+        "traced",
+        &mut sim,
+        Env { ext, prod },
+        RunConfig::new().drain_cycles(3),
+        &path,
+    )
+    .expect("traced run");
+    assert!(traced.result.passed, "{}", traced.result.report);
+    assert!(traced.trace_bytes > 0, "FST artifact non-empty");
+    assert_eq!(sink.borrow().count, 3);
+    let _ = std::fs::remove_file(&path);
+}
