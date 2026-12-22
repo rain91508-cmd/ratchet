@@ -174,7 +174,127 @@ struct Miter {
     input_map_b: BTreeMap<String, String>,
 }
 
-fn build_miter(a: &Encoded, b: &Encoded) -> Result<Miter, String> {
+/// Structural equality of two expressions under unfolding
+/// of internal step definitions (side-B caller inputs mapped
+/// to side-A names). Sound syntactic discharge: equal
+/// unfolded terms are equal in every model, no solver
+/// search. This is what makes hard-arithmetic actions
+/// (divider obligations) cheap when their observable terms
+/// are order-identical by construction.
+fn structurally_equal(
+    ea: &Expr,
+    eb: &Expr,
+    defs_a: &BTreeMap<&str, &Expr>,
+    defs_b: &BTreeMap<&str, &Expr>,
+    input_map_b: &BTreeMap<String, String>,
+    memo: &mut BTreeMap<(String, String), bool>,
+    depth: usize,
+) -> bool {
+    if depth > 512 {
+        return false;
+    }
+    match (ea, eb) {
+        (Expr::Var(na, sa), Expr::Var(nb, sb)) => {
+            if sa != sb {
+                return false;
+            }
+            match (defs_a.get(na.as_str()), defs_b.get(nb.as_str())) {
+                (Some(da), Some(db)) => {
+                    let key = (na.clone(), nb.clone());
+                    if let Some(v) = memo.get(&key) {
+                        return *v;
+                    }
+                    memo.insert(key.clone(), false);
+                    let v = structurally_equal(
+                        da, db, defs_a, defs_b, input_map_b, memo, depth + 1,
+                    );
+                    memo.insert(key, v);
+                    v
+                }
+                (None, None) => {
+                    input_map_b.get(nb).map(|m| m.as_str()).unwrap_or(nb) == na
+                }
+                _ => false,
+            }
+        }
+        (Expr::Var(na, _), _) => match defs_a.get(na.as_str()) {
+            Some(da) => structurally_equal(
+                da, eb, defs_a, defs_b, input_map_b, memo, depth + 1,
+            ),
+            None => false,
+        },
+        (_, Expr::Var(nb, _)) => match defs_b.get(nb.as_str()) {
+            Some(db) => structurally_equal(
+                ea, db, defs_a, defs_b, input_map_b, memo, depth + 1,
+            ),
+            None => false,
+        },
+        (Expr::Not(x), Expr::Not(y))
+        | (Expr::BvNot(x), Expr::BvNot(y))
+        | (Expr::BvNeg(x), Expr::BvNeg(y)) => structurally_equal(
+            x, y, defs_a, defs_b, input_map_b, memo, depth + 1,
+        ),
+        (Expr::And(xs), Expr::And(ys)) | (Expr::Or(xs), Expr::Or(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(x, y)| {
+                    structurally_equal(
+                        x, y, defs_a, defs_b, input_map_b, memo, depth + 1,
+                    )
+                })
+        }
+        (Expr::Implies(x1, y1), Expr::Implies(x2, y2))
+        | (Expr::Eq(x1, y1), Expr::Eq(x2, y2))
+        | (Expr::Concat(x1, y1), Expr::Concat(x2, y2)) => {
+            structurally_equal(x1, x2, defs_a, defs_b, input_map_b, memo, depth + 1)
+                && structurally_equal(
+                    y1, y2, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+        }
+        (Expr::Ite(c1, x1, y1), Expr::Ite(c2, x2, y2)) => {
+            structurally_equal(c1, c2, defs_a, defs_b, input_map_b, memo, depth + 1)
+                && structurally_equal(
+                    x1, x2, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+                && structurally_equal(
+                    y1, y2, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+        }
+        (Expr::BvBin(o1, x1, y1), Expr::BvBin(o2, x2, y2))
+        | (Expr::BvCmp(o1, x1, y1), Expr::BvCmp(o2, x2, y2)) => {
+            o1 == o2
+                && structurally_equal(
+                    x1, x2, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+                && structurally_equal(
+                    y1, y2, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+        }
+        (Expr::ZExt(x, w1), Expr::ZExt(y, w2))
+        | (Expr::SExt(x, w1), Expr::SExt(y, w2)) => {
+            w1 == w2
+                && structurally_equal(
+                    x, y, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+        }
+        (Expr::Extract(x, h1, l1), Expr::Extract(y, h2, l2)) => {
+            h1 == h2
+                && l1 == l2
+                && structurally_equal(
+                    x, y, defs_a, defs_b, input_map_b, memo, depth + 1,
+                )
+        }
+        _ => ea == eb,
+    }
+}
+
+fn build_miter(
+    a: &Encoded,
+    b: &Encoded,
+    fault_free: bool,
+    assume_inv: bool,
+    include_preservation: bool,
+    slice: bool,
+) -> Result<Miter, String> {
     let state_a: BTreeMap<&str, _> =
         a.ts.state
             .iter()
@@ -268,26 +388,25 @@ fn build_miter(a: &Encoded, b: &Encoded) -> Result<Miter, String> {
     let rb = rename_side(b, "sched_b:", true);
 
     let mut q = Query::new();
-    for (enc, r) in [(a, &ra), (b, &rb)] {
-        for assign in &enc.ts.step {
-            q.assert(Expr::eq(
-                Expr::var(r(&assign.target), assign.sort),
-                assign.expr.rename(r.as_ref()),
-            ));
-        }
-        for c in &enc.ts.constraints {
-            q.assert(c.rename(r.as_ref()));
-        }
-        for (_, bad) in &enc.ts.obligations {
-            q.assert(bad.rename(r.as_ref()).not());
-        }
-        if let Some(inv) = &enc.ts.auto_invariant {
-            q.assert(inv.rename(r.as_ref()));
-        }
-    }
-
+    let defs_a: BTreeMap<&str, &Expr> = a
+        .ts
+        .step
+        .iter()
+        .map(|s| (s.target.as_str(), &s.expr))
+        .collect();
+    let defs_b: BTreeMap<&str, &Expr> = b
+        .ts
+        .step
+        .iter()
+        .map(|s| (s.target.as_str(), &s.expr))
+        .collect();
     let mut divergences: Vec<(String, Expr)> = Vec::new();
     let mut compare = |name: String, ea: &Expr, eb: &Expr| {
+        let mut memo = BTreeMap::new();
+        if structurally_equal(ea, eb, &defs_a, &defs_b, &input_map_b, &mut memo, 0)
+        {
+            return;
+        }
         divergences.push((
             name,
             Expr::eq(ea.rename(ra.as_ref()), eb.rename(rb.as_ref())).not(),
@@ -374,11 +493,96 @@ fn build_miter(a: &Encoded, b: &Encoded) -> Result<Miter, String> {
     // boundary state must still satisfy it. Stated over
     // next-state expressions of side A (equal to side B
     // wherever the miter is UNSAT).
-    if let Some(inv) = &a.ts.auto_invariant {
-        divergences.push((
-            "auto-invariant preservation".to_string(),
-            substitute_state(inv, &next_a, ra.as_ref()).not(),
-        ));
+    if include_preservation {
+        if let Some(inv) = &a.ts.auto_invariant {
+            divergences.push((
+                "auto-invariant preservation".to_string(),
+                substitute_state(inv, &next_a, ra.as_ref()).not(),
+            ));
+        }
+    }
+    // Query assertions, optionally cone-sliced to the
+    // divergence terms. Slicing only drops hypotheses
+    // (step equations outside the cone, legality/fault/
+    // invariant clauses disjoint from it), so UNSAT of the
+    // sliced query implies UNSAT of the full query; SAT of
+    // a sliced query is never reported (callers fall back
+    // to the unsliced query).
+    let cone: Option<BTreeSet<String>> = if slice {
+        let mut vars: BTreeSet<String> = BTreeSet::new();
+        for (_, e) in &divergences {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            vars.extend(fv.keys().cloned());
+        }
+        // Close over step definitions (renamed targets).
+        loop {
+            let mut grew = false;
+            for (enc, r) in [(a, &ra), (b, &rb)] {
+                for assign in &enc.ts.step {
+                    if vars.contains(&r(&assign.target)) {
+                        let mut fv = BTreeMap::new();
+                        assign.expr.rename(r.as_ref()).free_vars(&mut fv);
+                        for v in fv.keys() {
+                            if vars.insert(v.clone()) {
+                                grew = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        Some(vars)
+    } else {
+        None
+    };
+    let in_cone = |e: &Expr| -> bool {
+        match &cone {
+            None => true,
+            Some(vars) => {
+                let mut fv = BTreeMap::new();
+                e.free_vars(&mut fv);
+                fv.keys().any(|v| vars.contains(v))
+            }
+        }
+    };
+    for (enc, r) in [(a, &ra), (b, &rb)] {
+        for assign in &enc.ts.step {
+            if let Some(vars) = &cone {
+                if !vars.contains(&r(&assign.target)) {
+                    continue;
+                }
+            }
+            q.assert(Expr::eq(
+                Expr::var(r(&assign.target), assign.sort),
+                assign.expr.rename(r.as_ref()),
+            ));
+        }
+        for c in &enc.ts.constraints {
+            let c = c.rename(r.as_ref());
+            if in_cone(&c) {
+                q.assert(c);
+            }
+        }
+        if fault_free {
+            for (_, bad) in &enc.ts.obligations {
+                let bad = bad.rename(r.as_ref());
+                if in_cone(&bad) {
+                    q.assert(bad.not());
+                }
+            }
+        }
+        if assume_inv {
+            if let Some(inv) = &enc.ts.auto_invariant {
+                let inv = inv.rename(r.as_ref());
+                if in_cone(&inv) {
+                    q.assert(inv);
+                }
+            }
+        }
     }
     q.assert(Expr::or(
         divergences.iter().map(|(_, e)| e.clone()).collect(),
@@ -470,7 +674,50 @@ pub fn check_miter(
     b: &Encoded,
     solver: &SolverConfig,
 ) -> Result<ScheduleMiterResult, String> {
-    let miter = build_miter(a, b)?;
+    // Proof-strengthening attempt first: encoded equality
+    // without the fault-free hypothesis (obligation terms,
+    // e.g. divider faults, are often the solver-hard part).
+    // UNSAT there implies the fault-free theorem; SAT or
+    // Unknown falls back to the fault-free query, whose
+    // verdict is the reported one.
+    let strong = check_miter_query(a, b, solver, false, false, false, true)?;
+    if strong.verdict.is_proven() {
+        return Ok(strong);
+    }
+    let sliced = check_miter_query(a, b, solver, true, true, true, true)?;
+    if sliced.verdict.is_proven() {
+        return Ok(sliced);
+    }
+    check_miter_query(a, b, solver, true, true, true, false)
+}
+
+fn check_miter_query(
+    a: &Encoded,
+    b: &Encoded,
+    solver: &SolverConfig,
+    fault_free: bool,
+    assume_inv: bool,
+    include_preservation: bool,
+    slice: bool,
+) -> Result<ScheduleMiterResult, String> {
+    let miter = build_miter(
+        a,
+        b,
+        fault_free,
+        assume_inv,
+        include_preservation,
+        slice,
+    )?;
+    if miter.divergences.is_empty() {
+        // Every observable term structurally identical under
+        // unfolding: proven with no solver search.
+        return Ok(ScheduleMiterResult {
+            verdict: ScheduleVerdict::Proven,
+            results: Vec::new(),
+            order_a: a.schedule_dag.order.clone(),
+            order_b: b.schedule_dag.order.clone(),
+        });
+    }
     let results = solver.check(&miter.query)?;
     let verdict = if results.iter().all(|r| r.is_unsat()) {
         ScheduleVerdict::Proven
@@ -626,12 +873,26 @@ pub fn check_schedule_invariance(
     // self-miter, whose only satisfiable divergence is the
     // preservation clause.
     let mut preservation = Vec::new();
-    for i in 0..dag.actions.len() {
+    // Preservation is only needed to discharge the swap
+    // induction; with no incomparable pairs invariance is
+    // vacuous and the check is skipped.
+    let pres_actions: Vec<usize> = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        (0..dag.actions.len()).collect()
+    };
+    for i in pres_actions {
         let mut cfg_i = cfg.clone();
         cfg_i.schedule_order = Some(vec![i]);
         cfg_i.schedule_subset = true;
         let enc_i = encode(sources, &cfg_i)?;
-        let r = check_miter(&enc_i, &enc_i, solver)?;
+        let sliced =
+            check_miter_query(&enc_i, &enc_i, solver, true, true, true, true)?;
+        let r = if sliced.verdict.is_proven() {
+            sliced
+        } else {
+            check_miter_query(&enc_i, &enc_i, solver, true, true, true, false)?
+        };
         preservation.push((i, r));
     }
     let reverse = if include_reverse {
@@ -677,7 +938,7 @@ pub fn replay_divergence(
     b: &Encoded,
     model: &BTreeMap<String, u128>,
 ) -> Result<ScheduleReplay, String> {
-    let miter = build_miter(a, b)?;
+    let miter = build_miter(a, b, true, true, true, false)?;
     let state: BTreeMap<String, u128> =
         a.ts.state
             .iter()

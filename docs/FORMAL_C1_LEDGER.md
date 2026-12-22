@@ -301,3 +301,39 @@ and trusted base as stated in `docs/FORMAL_C3.md` G2.
 - Negative controls: planted SV slot-equation divergence
   and planted CL-side reference mutation both fail BMC
   with counterexamples.
+
+## C4 — schedule-invariance shapes
+
+Per-design schedule invariance (verdict in
+`docs/FORMAL_C4.md`): adjacent incomparable-pair
+commutativity from arbitrary mid-tick leaf state as the
+primary proof, single-action auto-invariant preservation
+discharge, reversed tie-break two-order miter as
+cross-check. Encoder exposes the derived DAG and accepts
+validated explicit orders / action subsets; illegal
+orders refuse by name.
+
+- Corpus sweep (30 s/query/engine timeout, both engines):
+  55/56 proven, 0 Unknown, 1 refused (FpDivSqrtCL,
+  encode refusal above). 433 incomparable pairs total;
+  hierarchy tops included (TopCL, BufferValidReadyCL,
+  TopPipelineCL, PacketDispatcherCL). Timed solver
+  queries: 466, max 0.12 s, sum 12.8 s; most pair terms
+  discharge structurally (unfolded-term equality, no
+  solver search), the rest by cone-sliced miter.
+- Encoder derivation fix found by the sweep: summary
+  scan skipped macro statements and comma-list macro
+  bodies, so caller calls inside `assert!(...)` carried
+  no schedule touches. TopPipelineCL execute→fetch
+  redirect vis edge was missing, leaving a genuinely
+  order-dependent pair incomparable (solver Unknown at
+  30 s, not a divergence of the elaborator schedule).
+  Fixed at the scan; regression test pins the edge.
+- SMT logic selection fix: logic now scanned from every
+  subterm sort, not only free variables (sliced queries
+  with BV literals and no BV free variable were emitted
+  as QF_LIA and rejected by both engines).
+- Negative control is encoder-level (dropped vis edges,
+  recorded in assumptions): no order-dependent component
+  constructible inside the grammar was found; observable
+  unordered pairs are elaboration/encoder refusals.

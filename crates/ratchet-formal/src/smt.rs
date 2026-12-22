@@ -717,12 +717,48 @@ impl Query {
         for a in &self.asserts {
             a.free_vars(&mut vars);
         }
-        let mut vars0 = BTreeMap::new();
-        for a in &self.asserts {
-            a.free_vars(&mut vars0);
+        // Logic from every subterm sort, not only free
+        // variables: a sliced query can carry BV literals
+        // (e.g. (= (_ bv0 64) (_ bv0 64))) with no BV free
+        // variable, and QF_LIA then rejects the query.
+        fn scan(e: &Expr, has_int: &mut bool, has_bv: &mut bool) {
+            match e.sort() {
+                Sort::Int => *has_int = true,
+                Sort::Bv(_) => *has_bv = true,
+                Sort::Bool => {}
+            }
+            match e {
+                Expr::Not(x)
+                | Expr::BvNot(x)
+                | Expr::BvNeg(x)
+                | Expr::ZExt(x, _)
+                | Expr::SExt(x, _)
+                | Expr::Extract(x, _, _) => scan(x, has_int, has_bv),
+                Expr::And(xs) | Expr::Or(xs) => {
+                    for x in xs {
+                        scan(x, has_int, has_bv);
+                    }
+                }
+                Expr::Implies(x, y)
+                | Expr::Eq(x, y)
+                | Expr::BvBin(_, x, y)
+                | Expr::BvCmp(_, x, y)
+                | Expr::Concat(x, y) => {
+                    scan(x, has_int, has_bv);
+                    scan(y, has_int, has_bv);
+                }
+                Expr::Ite(c, x, y) => {
+                    scan(c, has_int, has_bv);
+                    scan(x, has_int, has_bv);
+                    scan(y, has_int, has_bv);
+                }
+                Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
+            }
         }
-        let has_int = vars0.values().any(|s| *s == Sort::Int);
-        let has_bv = vars0.values().any(|s| matches!(s, Sort::Bv(_)));
+        let (mut has_int, mut has_bv) = (false, false);
+        for a in &self.asserts {
+            scan(a, &mut has_int, &mut has_bv);
+        }
         // Batch occupancy is Int-sorted (count-like state) while
         // payload/width state stays BV; mixed queries need the
         // combined logic (both solvers accept it).

@@ -41,6 +41,7 @@ use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
 use crate::ts::{Env, TransitionSystem, Var};
 use std::collections::{BTreeMap, BTreeSet};
+use syn::parse::Parser as _;
 
 #[derive(Clone, Debug, Default)]
 pub struct EncodeConfig {
@@ -2453,6 +2454,16 @@ impl<'a> Scanner<'a> {
                 }
             }
             syn::Stmt::Expr(e, _) => self.scan_expr(e, sum),
+            syn::Stmt::Macro(m) => {
+                // assert!(...) as a statement: scan its
+                // expression list (caller calls inside
+                // assert! carry schedule touches).
+                let e = syn::Expr::Macro(syn::ExprMacro {
+                    attrs: Vec::new(),
+                    mac: m.mac.clone(),
+                });
+                self.scan_expr(&e, sum);
+            }
             _ => {}
         }
     }
@@ -2747,8 +2758,21 @@ impl<'a> Scanner<'a> {
             }
             syn::Expr::Let(l) => self.scan_expr(&l.expr, sum),
             syn::Expr::Macro(m) => {
+                // assert!(expr, "msg") and friends: the token
+                // stream is a comma-separated expression list,
+                // not a single expression. Missing these
+                // touches drops caller-call effects (e.g. a
+                // redirect set inside assert!) from schedule
+                // derivation.
                 if let Ok(e) = syn::parse2::<syn::Expr>(m.mac.tokens.clone()) {
                     self.scan_expr(&e, sum);
+                } else if let Ok(list) =
+                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                        .parse2(m.mac.tokens.clone())
+                {
+                    for e in &list {
+                        self.scan_expr(e, sum);
+                    }
                 }
             }
             _ => {}

@@ -383,7 +383,11 @@ fn c4_g2_corpus_sweep() {
     let mut unknown_names: Vec<String> = Vec::new();
     let mut refused_names: Vec<String> = Vec::new();
     let mut total_pairs = 0usize;
+    let only = std::env::var("RATCHET_FORMAL_C4_ONLY").unwrap_or_default();
     for entry in STDLIB_CORPUS {
+        if !only.is_empty() && !entry.name.contains(&only) {
+            continue;
+        }
         let sources = stdlib_sources(entry.file);
         let cfg = corpus_config(entry.name);
         let base = match encode(&sources, &cfg) {
@@ -411,7 +415,28 @@ fn c4_g2_corpus_sweep() {
         let worst_pair = report
             .pairs
             .iter()
-            .map(|(_, r)| r.times())
+            .map(|(pair, r)| {
+                format!(
+                    "{}~{} {} ({})",
+                    dag.actions[pair.0].display,
+                    dag.actions[pair.1].display,
+                    r.verdict.name(),
+                    r.times()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let preservation = report
+            .preservation
+            .iter()
+            .map(|(i, r)| {
+                format!(
+                    "{} {} ({})",
+                    dag.actions[*i].display,
+                    r.verdict.name(),
+                    r.times()
+                )
+            })
             .collect::<Vec<_>>()
             .join("; ");
         let reverse = report
@@ -420,13 +445,14 @@ fn c4_g2_corpus_sweep() {
             .map(|r| format!("{} ({})", r.verdict.name(), r.times()))
             .unwrap_or_else(|| "same-order".to_string());
         println!(
-            "C4 {} {} actions={} edges={} pairs={} [{}] reverse={}",
+            "C4 {} {} actions={} edges={} pairs={} [{}] preservation=[{}] reverse={}",
             entry.name,
             verdict.name(),
             dag.actions.len(),
             dag.edges.len(),
             report.pairs.len(),
             worst_pair,
+            preservation,
             reverse
         );
         match &verdict {
@@ -447,6 +473,142 @@ fn c4_g2_corpus_sweep() {
         "C4 sweep: proven={proven} unknown={unknown} {unknown_names:?} refused={refused} {refused_names:?} total_pairs={total_pairs} corpus={}",
         STDLIB_CORPUS.len()
     );
-    assert_eq!(proven + unknown + refused, STDLIB_CORPUS.len());
-    assert_eq!(refused_names, vec!["FpDivSqrtCL"]);
+    if only.is_empty() {
+        assert_eq!(proven + unknown + refused, STDLIB_CORPUS.len());
+        assert_eq!(refused_names, vec!["FpDivSqrtCL"]);
+    }
+}
+
+/// Diagnostic probe (env-gated): print DAG and per-pair
+/// syntactic next/output term differences for one corpus
+/// entry named by RATCHET_FORMAL_C4_ONLY.
+#[test]
+fn c4_probe_dag() {
+    let only = std::env::var("RATCHET_FORMAL_C4_ONLY").unwrap_or_default();
+    if only.is_empty() {
+        println!("skip: RATCHET_FORMAL_C4_ONLY unset");
+        return;
+    }
+    for entry in STDLIB_CORPUS {
+        if !entry.name.contains(&only) {
+            continue;
+        }
+        let sources = stdlib_sources(entry.file);
+        let cfg = corpus_config(entry.name);
+        let base = encode(&sources, &cfg).expect("encode");
+        let dag = &base.schedule_dag;
+        println!(
+            "{} actions={:?} edges={:?} order={:?} state={} step={} oblig={:?}",
+            entry.name,
+            dag.actions
+                .iter()
+                .map(|a| a.display.as_str())
+                .collect::<Vec<_>>(),
+            dag.edges,
+            dag.order,
+            base.ts.state.len(),
+            base.ts.step.len(),
+            base.ts.obligation_classes()
+        );
+        for pair in incomparable_pairs(dag) {
+            let a = encode(&sources, &cfg.clone().schedule_subset(vec![pair.0, pair.1]))
+                .expect("subset a");
+            let b = encode(&sources, &cfg.clone().schedule_subset(vec![pair.1, pair.0]))
+                .expect("subset b");
+            let diff_next: Vec<&str> = a
+                .ts
+                .next_state
+                .iter()
+                .zip(&b.ts.next_state)
+                .filter(|((_, ea), (_, eb))| format!("{ea}") != format!("{eb}"))
+                .map(|((n, _), _)| n.as_str())
+                .collect();
+            let diff_out: Vec<&str> = a
+                .ts
+                .outputs
+                .iter()
+                .zip(&b.ts.outputs)
+                .filter(|((_, ea), (_, eb))| format!("{ea}") != format!("{eb}"))
+                .map(|((n, _), _)| n.as_str())
+                .collect();
+            println!(
+                "pair {} ~ {} step={}/{} diff_next={:?} diff_out={:?}",
+                dag.actions[pair.0].display,
+                dag.actions[pair.1].display,
+                a.ts.step.len(),
+                b.ts.step.len(),
+                diff_next,
+                diff_out
+            );
+        }
+    }
+}
+
+/// Regression: caller calls inside assert!(...) carry
+/// schedule touches. TopPipelineCL execute sets fetch's
+/// redirect slot (vis=bypass) from inside assert!; the
+/// derived DAG must sequence execute before fetch, as the
+/// elaborator's does. (Encoder summary scan previously
+/// skipped macro statements and comma-list macro bodies,
+/// dropping the edge and leaving a genuinely
+/// order-dependent pair incomparable.)
+#[test]
+fn c4_g2_top_pipeline_redirect_edge() {
+    let entry = STDLIB_CORPUS
+        .iter()
+        .find(|e| e.name == "TopPipelineCL")
+        .unwrap();
+    let sources = stdlib_sources(entry.file);
+    let cfg = corpus_config(entry.name);
+    let base = encode(&sources, &cfg).expect("encode TopPipelineCL");
+    let dag = &base.schedule_dag;
+    let fetch = dag
+        .actions
+        .iter()
+        .position(|a| a.display == "fetch.up_fetch")
+        .unwrap();
+    let execute = dag
+        .actions
+        .iter()
+        .position(|a| a.display == "execute.up_exec")
+        .unwrap();
+    assert!(
+        dag.edges.contains(&(execute, fetch)),
+        "vis bypass edge execute -> fetch in {:?}",
+        dag.edges
+    );
+    assert!(
+        !incomparable_pairs(dag).contains(&(fetch.min(execute), fetch.max(execute))),
+        "fetch/execute must be comparable"
+    );
+}
+
+/// Diagnostic probe (env-gated): preservation solver
+/// verdicts in detail for RATCHET_FORMAL_C4_ONLY entry.
+#[test]
+fn c4_probe_preservation() {
+    let only = std::env::var("RATCHET_FORMAL_C4_ONLY").unwrap_or_default();
+    if only.is_empty() || !solver_gate("c4_probe_preservation") {
+        println!("skip");
+        return;
+    }
+    for entry in STDLIB_CORPUS {
+        if !entry.name.contains(&only) {
+            continue;
+        }
+        let sources = stdlib_sources(entry.file);
+        let cfg = corpus_config(entry.name);
+        let report = check_schedule_invariance(&sources, &cfg, &solver(), true)
+            .expect("report");
+        for (i, r) in &report.preservation {
+            println!(
+                "preservation action {i} {} results={:?}",
+                r.verdict.name(),
+                r.results
+                    .iter()
+                    .map(|x| format!("{} {:?}", x.solver, x.verdict))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
