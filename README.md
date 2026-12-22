@@ -9,7 +9,8 @@ syntactic summary derivation + elaborator with ambiguity rejection + tick simula
 
 ## Build / test
 
-Stable Rust (`rust-toolchain.toml` pins the stable channel; install it with
+Stable Rust (`rust-toolchain.toml` pins the latest stable release by exact
+version, currently 1.100.1; install it with
 [rustup](https://rustup.rs) if needed):
 
 ```sh
