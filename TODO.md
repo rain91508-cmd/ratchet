@@ -81,17 +81,22 @@ interface), attach handles/callback fields/dynamic children, and
 component-list elements as values. Ratchet closed the channel
 before models grew on it.
 
-## 2. SystemVerilog generation from CL code
+## 2. SystemVerilog generation from CL code — exploration done, D1–D10 ruled, P0 landed (2026-12-22)
 
-Generate SystemVerilog directly from Ratchet CL code. First step is
-an exploration: what restrictions does CL code need so that it lowers
-to synthesizable SystemVerilog — i.e. define the synthesizable
-subset, and how each restriction is enforced (macro layer, driver,
-or elaboration error).
-
-Note: spec §11 records CL→RTL bridging as parked until an RTL spec
-exists. This item amends that ruling: the restriction exploration
-comes first, and its result decides what the RTL level is.
+Generate SystemVerilog directly from Ratchet CL code. The restriction
+exploration is done (`docs/SV_EXPLORATION.md`), decisions D1–D10 are
+ruled (2026-12-22, report §11; D9 async reset), spec §11 item 1 is
+unparked, and P0 — subset checker + layout, no emitter — is landed:
+`#[cl_component(synth)]` / `#[cl_component(blackbox)]` markers,
+macro + driver subset checks, elaboration closure over handle-held
+children, packed-layout API (`ratchet::sv`) + driver layout pass,
+mandatory div/mod cost report; stdlib corpus marked synth 14/17
+(SinkCL/RetireSinkCL testbench-shaped and TopPipelineCL, which holds
+the retire sink, unmarked), ArbiterCL `rr_ptr` fixed to `u32`.
+Next: P1 single-component emitter (report §10) in a new
+`ratchet-sv` crate, with the CL-vs-SV equivalence harness. The
+exploration questions below are kept as the record of what was
+asked; answers are in the report.
 
 Questions the exploration must answer:
 
@@ -174,3 +179,5 @@ Questions to answer when taken up:
 - Measurement on a large model before/after: speedup and
   synchronization overhead on a model big enough to matter, as the
   gate for keeping the machinery.
+
+P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named), mutation checks (break vis wiring / refill bubble / slot equation, fixture must catch), model fuzzer (random in-subset components, CL-vs-SV cycle compare), Nova StorageManager in corpus at next pin bump, translated basic-library blocks (Chisel util / LiteX stream / PULP common_cells census pending) with formal/stimulus equivalence vs originals.

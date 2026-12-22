@@ -81,6 +81,21 @@
 //!    which reject outright. User ADTs (local or foreign) are walked
 //!    field by field.
 //!
+//! 7. **Synth subset + layout + cost report** (SV P0,
+//!    `docs/SV_EXPLORATION.md` §7, D1–D10): for
+//!    `#[cl_component(synth)]` / `#[cl_component(blackbox)]`
+//!    components, a resolved-type walk rejects alias-hidden
+//!    `usize`/`isize` (D2), floats, and `char` in storage, payload,
+//!    config, and callee/caller port types; packed layout facts
+//!    (MSB-first structs, enum tag+payload, `Option`, `Bits<N>`,
+//!    arrays, pending/batch/next/poison wrappers) are computed from
+//!    resolved types in the `ratchet::sv::TypeLayout::describe`
+//!    grammar for the P1 emitter; div/mod sites in synth-rooted
+//!    actions are censused with operand widths and divisor
+//!    constness (D4 mandatory cost report); recursion reachable
+//!    from a synth action rejects. Report lines (`ratchet-sv:`)
+//!    print whenever the crate contains a marked component.
+//!
 //! The stable build is untouched: without `--cfg ratchet_driver` the
 //! markers do not exist.
 
@@ -130,13 +145,93 @@ fn marker(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(String, String)> {
     None
 }
 
+// ---------- SV P0: synth subset, layout, cost report ----------
+//
+// Driver layer of the synthesizable-subset checker
+// (docs/SV_EXPLORATION.md §7, D1–D10): resolved-type subset walk
+// for synth/blackbox components (alias-hidden usize/float/char),
+// packed-layout computation mirroring `ratchet::sv::TypeLayout`
+// (same describe grammar; the driver cannot depend on the runtime
+// crate), div/mod MIR census for the mandatory cost report (D4),
+// and call-graph cycle check for synth-rooted actions (recursion
+// excluded). Report lines are prefixed `ratchet-sv:` and printed
+// whenever the crate contains a marked component.
+
+fn markers(tcx: TyCtxt<'_>, def: LocalDefId) -> Vec<(String, String)> {
+    let hir_id = tcx.local_def_id_to_hir_id(def);
+    let mut out = Vec::new();
+    for attr in tcx.hir_attrs(hir_id) {
+        if let rustc_attr_ir::Attribute::Tool { item, .. } = attr {
+            let segs: Vec<String> =
+                item.path.segments.iter().map(|s| s.to_string()).collect();
+            if segs.len() == 2 && segs[0] == "ratchet_cl" {
+                let name = &segs[1];
+                if let Some(class) = name.strip_prefix("field_") {
+                    out.push(("field".into(), class.to_string()));
+                } else if let Some(kind) = name.strip_prefix("action_") {
+                    out.push(("action".into(), kind.to_string()));
+                } else {
+                    out.push((name.clone(), String::new()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn tag_width(variants: usize) -> u32 {
+    if variants <= 1 {
+        0
+    } else {
+        (usize::BITS - (variants - 1).leading_zeros()) as u32
+    }
+}
+
+fn int_width(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<u32> {
+    match ty.kind() {
+        ty::Bool => Some(1),
+        ty::Int(t) => match t {
+            ty::IntTy::I8 => Some(8),
+            ty::IntTy::I16 => Some(16),
+            ty::IntTy::I32 => Some(32),
+            ty::IntTy::I64 => Some(64),
+            ty::IntTy::I128 => Some(128),
+            ty::IntTy::Isize => None,
+        },
+        ty::Uint(t) => match t {
+            ty::UintTy::U8 => Some(8),
+            ty::UintTy::U16 => Some(16),
+            ty::UintTy::U32 => Some(32),
+            ty::UintTy::U64 => Some(64),
+            ty::UintTy::U128 => Some(128),
+            ty::UintTy::Usize => None,
+        },
+        _ => {
+            let _ = tcx;
+            None
+        }
+    }
+}
+
 struct Checker<'tcx> {
     tcx: TyCtxt<'tcx>,
     errors: usize,
     /// Local fns already MIR-checked (by DefId; generic bodies are
     /// checked once in generic form — statics and banned calls are
     /// visible without monomorphization).
-    visited_fns: FxHashSet<DefId>,
+    visited_fns: FxHashSet<(DefId, bool)>,
+    /// Call stack for synth recursion detection.
+    fn_stack: Vec<DefId>,
+    /// Whether the fn currently being checked is reachable from a
+    /// synth action (subset body rules + div/mod census apply).
+    cur_synth: bool,
+    /// Local component ADTs marked synth / blackbox.
+    synth_comps: FxHashSet<DefId>,
+    blackbox_comps: FxHashSet<DefId>,
+    /// `ratchet-sv:` report lines (layout, then cost at print).
+    sv_layout_lines: Vec<String>,
+    sv_cost_lines: Vec<String>,
+    sv_err_seen: FxHashSet<String>,
     /// (ADT, args) pairs already storage-checked.
     visited_tys: FxHashSet<(DefId, String)>,
     /// (ADT, args) pairs already temporary-checked (separate from
@@ -301,7 +396,434 @@ impl<'tcx> Checker<'tcx> {
 
     // ---------- storage ----------
 
-    fn check_field(&mut self, def: LocalDefId, class: &str) {
+    /// Component ADT owning a method (impl self type), if any.
+    fn parent_comp(&self, def: LocalDefId) -> Option<DefId> {
+        let impl_def = self.tcx.impl_of_assoc(def.to_def_id())?;
+        let self_ty = self.tcx.type_of(impl_def).skip_binder();
+        match self_ty.kind() {
+            ty::Adt(adt, _) => Some(adt.did()),
+            _ => None,
+        }
+    }
+
+    fn synth_err(&mut self, span: Span, msg: String) {
+        let key = format!("{}|{msg}", self.root);
+        if self.sv_err_seen.insert(key) {
+            self.err(span, msg);
+        }
+    }
+
+    /// Resolved-type synth-subset walk (D2 + float/char exclusion):
+    /// alias-hidden banned types in storage/payload/config/ports.
+    /// Wiring handles are exempt (hierarchy link, not data);
+    /// `Caller<A, R>` ports are walked; generic parameters are the
+    /// recorded ceiling (checked where a concrete type is spelled
+    /// into a marked field/signature).
+    fn check_synth_ty(
+        &mut self,
+        ty: Ty<'tcx>,
+        span: Span,
+        stack: &mut Vec<(DefId, String)>,
+    ) {
+        let banned = |what: &str| {
+            format!(
+                "ratchet driver: {}: synth subset (SV P0): `{what}` in resolved \
+                 type `{ty}`; usize/isize have no width truth in \
+                 storage/payload/ports (D2 — sized integer or Bits<N>; usize \
+                 stays legal in index/cast/const positions and as the family \
+                 index), floats have no MVP datapath lowering (Bits<32>/\
+                 Bits<64> plus a blackbox FP unit), char is not a hardware type",
+                self.root
+            )
+        };
+        match ty.kind() {
+            ty::Int(ty::IntTy::Isize) => {
+                let m = banned("isize");
+                self.synth_err(span, m);
+            }
+            ty::Uint(ty::UintTy::Usize) => {
+                let m = banned("usize");
+                self.synth_err(span, m);
+            }
+            ty::Float(_) => {
+                let m = banned("float");
+                self.synth_err(span, m);
+            }
+            ty::Char => {
+                let m = banned("char");
+                self.synth_err(span, m);
+            }
+            ty::Tuple(elems) => {
+                for e in elems.iter() {
+                    self.check_synth_ty(e, span, stack);
+                }
+            }
+            ty::Array(elem, _) | ty::Slice(elem) => {
+                self.check_synth_ty(elem, span, stack)
+            }
+            ty::Ref(_, inner, _) => self.check_synth_ty(inner, span, stack),
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let krate = self.crate_name(def);
+                let name = self.tcx.item_name(def).to_string();
+                if krate == "ratchet"
+                    && matches!(name.as_str(), "CompHandle" | "MethodRef")
+                {
+                    return; // hierarchy link, not data
+                }
+                if self.is_component_adt(def) {
+                    return; // embedded: rejected by the storage walk
+                }
+                // Wrappers / containers: walk generic type arguments
+                // (payload / ports / element), not internals.
+                let peel_args = (krate == "ratchet"
+                    && matches!(
+                        name.as_str(),
+                        "Pending" | "PendingBatch" | "Next" | "Poison" | "Caller"
+                            | "Bits"
+                    ))
+                    || matches!(name.as_str(), "Option" | "Result" | "Vec")
+                        && matches!(krate.as_str(), "core" | "alloc" | "std");
+                if peel_args {
+                    for arg in args.iter() {
+                        if let Some(t) = arg.as_type() {
+                            self.check_synth_ty(t, span, stack);
+                        }
+                    }
+                    return;
+                }
+                let key = (def, format!("{:?}", args));
+                if stack.contains(&key) {
+                    let m = format!(
+                        "ratchet driver: {}: synth subset (SV P0): recursive type \
+                         `{}` has no finite packed layout",
+                        self.root,
+                        self.tcx.def_path_str(def)
+                    );
+                    self.synth_err(span, m);
+                    return;
+                }
+                stack.push(key);
+                for field in adt.all_fields() {
+                    let fty = field.ty(self.tcx, args).skip_norm_wip();
+                    self.check_synth_ty(fty, span, stack);
+                }
+                stack.pop();
+            }
+            ty::Alias(_, alias) => {
+                for arg in alias.args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        self.check_synth_ty(t, span, stack);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn contains_float(&self, ty: Ty<'tcx>, stack: &mut Vec<(DefId, String)>) -> bool {
+        match ty.kind() {
+            ty::Float(_) => true,
+            ty::Tuple(elems) => {
+                elems.iter().any(|e| self.contains_float(e, stack))
+            }
+            ty::Array(elem, _) | ty::Slice(elem) | ty::Ref(_, elem, _) => {
+                self.contains_float(elem, stack)
+            }
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let key = (def, format!("{:?}", args));
+                if stack.contains(&key) {
+                    return false;
+                }
+                // Generic arguments first (Option<f64>, Pending<f64>),
+                // then ADT fields for user structs.
+                for arg in args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        if self.contains_float(t, stack) {
+                            return true;
+                        }
+                    }
+                }
+                if matches!(self.crate_name(def).as_str(), "core" | "alloc" | "std" | "ratchet")
+                {
+                    return false;
+                }
+                stack.push(key);
+                let found = adt.all_fields().any(|field| {
+                    let fty = field.ty(self.tcx, args).skip_norm_wip();
+                    self.contains_float(fty, stack)
+                });
+                stack.pop();
+                found
+            }
+            ty::Alias(_, alias) => alias
+                .args
+                .iter()
+                .filter_map(|a| a.as_type())
+                .any(|t| self.contains_float(t, stack)),
+            _ => false,
+        }
+    }
+
+    /// Packed layout of a resolved type, in the
+    /// `ratchet::sv::TypeLayout::describe` grammar, with total width
+    /// when known (`None` for generic parameters, frozen vecs, and
+    /// banned types). Structs pack MSB-first in declaration order;
+    /// payload enums are tag + max payload, right-aligned.
+    fn layout_of(
+        &self,
+        ty: Ty<'tcx>,
+        stack: &mut Vec<(DefId, String)>,
+    ) -> (String, Option<u32>) {
+        match ty.kind() {
+            ty::Bool => ("bool".into(), Some(1)),
+            ty::Int(_) | ty::Uint(_) => match int_width(self.tcx, ty) {
+                Some(w) => {
+                    let signed = matches!(ty.kind(), ty::Int(_));
+                    (format!("{}{w}", if signed { "i" } else { "u" }), Some(w))
+                }
+                None => (format!("opaque<{ty}>"), None),
+            },
+            ty::Tuple(elems) => {
+                if elems.is_empty() {
+                    return ("()".into(), Some(0));
+                }
+                let parts: Vec<(String, Option<u32>)> =
+                    elems.iter().map(|e| self.layout_of(e, stack)).collect();
+                let width = parts
+                    .iter()
+                    .try_fold(0u32, |acc, (_, w)| w.map(|w| acc + w));
+                let desc = format!(
+                    "({})",
+                    parts.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>().join(",")
+                );
+                (desc, width)
+            }
+            ty::Array(elem, len) => {
+                let (edesc, ew) = self.layout_of(elem, stack);
+                let n = len.try_to_target_usize(self.tcx);
+                (
+                    format!("[{edesc};{}]", n.map(|n| n.to_string()).unwrap_or("?".into())),
+                    match (ew, n) {
+                        (Some(w), Some(n)) => Some(w * n as u32),
+                        _ => None,
+                    },
+                )
+            }
+            ty::Ref(_, inner, _) => self.layout_of(inner, stack),
+            ty::Param(p) => (format!("opaque<{}>", p.name), None),
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let krate = self.crate_name(def);
+                let name = self.tcx.item_name(def).to_string();
+                let type_args: Vec<Ty<'tcx>> =
+                    args.iter().filter_map(|a| a.as_type()).collect();
+                let const_arg = args
+                    .iter()
+                    .filter_map(|a| a.as_const())
+                    .find_map(|c| c.try_to_target_usize(self.tcx));
+                if krate == "ratchet" {
+                    match name.as_str() {
+                        "Bits" => {
+                            return match const_arg {
+                                Some(n) => (format!("bits<{n}>"), Some(n as u32)),
+                                None => ("bits<?>".into(), None),
+                            }
+                        }
+                        "Pending" | "Next" | "Poison" => {
+                            let (edesc, ew) = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack))
+                                .unwrap_or(("opaque<?>".into(), None));
+                            let kind = name.to_lowercase();
+                            let width = ew.map(|w| if name == "Poison" { w } else { w + 1 });
+                            return (
+                                format!(
+                                    "{kind}<{}>({edesc})",
+                                    width.map(|w| w.to_string()).unwrap_or("?".into())
+                                ),
+                                width,
+                            );
+                        }
+                        "PendingBatch" => {
+                            let (edesc, ew) = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack))
+                                .unwrap_or(("opaque<?>".into(), None));
+                            let width = match (ew, const_arg) {
+                                (Some(w), Some(n)) => {
+                                    Some(tag_width(n as usize + 1).max(1) + w * n as u32)
+                                }
+                                _ => None,
+                            };
+                            return (
+                                format!(
+                                    "batch<{}>({edesc},{})",
+                                    width.map(|w| w.to_string()).unwrap_or("?".into()),
+                                    const_arg
+                                        .map(|n| n.to_string())
+                                        .unwrap_or("?".into())
+                                ),
+                                width,
+                            );
+                        }
+                        "Caller" => {
+                            let a = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack).0)
+                                .unwrap_or("?".into());
+                            let r = type_args
+                                .get(1)
+                                .map(|t| self.layout_of(*t, stack).0)
+                                .unwrap_or("?".into());
+                            return (format!("caller<{a},{r}>"), Some(0));
+                        }
+                        "CompHandle" | "MethodRef" => {
+                            let inner = type_args
+                                .first()
+                                .map(|t| format!("{t}"))
+                                .unwrap_or("?".into());
+                            return (format!("handle<{inner}>"), Some(0));
+                        }
+                        _ => {}
+                    }
+                }
+                if name == "Option" && krate == "core" {
+                    let (edesc, ew) = type_args
+                        .first()
+                        .map(|t| self.layout_of(*t, stack))
+                        .unwrap_or(("opaque<?>".into(), None));
+                    let width = ew.map(|w| w + 1);
+                    return (
+                        format!(
+                            "option<{}>({edesc})",
+                            width.map(|w| w.to_string()).unwrap_or("?".into())
+                        ),
+                        width,
+                    );
+                }
+                if name == "Vec" && matches!(krate.as_str(), "alloc" | "std") {
+                    // Frozen vec: length is elaboration-known, not
+                    // type-known; element layout is the fact.
+                    let (edesc, _) = type_args
+                        .first()
+                        .map(|t| self.layout_of(*t, stack))
+                        .unwrap_or(("opaque<?>".into(), None));
+                    return (format!("frozen-vec<{edesc}>"), None);
+                }
+                let key = (def, format!("{:?}", args));
+                if stack.contains(&key) {
+                    return (format!("opaque<{name}>"), None);
+                }
+                stack.push(key);
+                let result = if adt.is_enum() {
+                    let variants: Vec<(String, Option<(String, Option<u32>)>)> = adt
+                        .variants()
+                        .iter()
+                        .map(|v| {
+                            let vname = v.name.to_string();
+                            let fields: Vec<(String, Option<u32>)> = v
+                                .fields
+                                .iter()
+                                .map(|f| {
+                                    let fty =
+                                        f.ty(self.tcx, args).skip_norm_wip();
+                                    self.layout_of(fty, stack)
+                                })
+                                .collect();
+                            let payload = match fields.len() {
+                                0 => None,
+                                1 => Some(fields.into_iter().next().unwrap()),
+                                _ => {
+                                    let w = fields.iter().try_fold(0u32, |acc, (_, w)| {
+                                        w.map(|w| acc + w)
+                                    });
+                                    let d = format!(
+                                        "({})",
+                                        fields
+                                            .iter()
+                                            .map(|(d, _)| d.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    );
+                                    Some((d, w))
+                                }
+                            };
+                            (vname, payload)
+                        })
+                        .collect();
+                    let tag = tag_width(variants.len());
+                    let payload_w = variants
+                        .iter()
+                        .filter_map(|(_, p)| p.as_ref().and_then(|(_, w)| *w))
+                        .max();
+                    let any_payload =
+                        variants.iter().any(|(_, p)| p.is_some());
+                    let width = if any_payload {
+                        payload_w.map(|w| tag + w)
+                    } else {
+                        Some(tag)
+                    };
+                    let inner: Vec<String> = variants
+                        .iter()
+                        .map(|(vname, p)| match p {
+                            Some((d, _)) => format!("{vname}({d})"),
+                            None => vname.clone(),
+                        })
+                        .collect();
+                    (
+                        format!(
+                            "enum {name}<{tag}+{}>{{{}}}",
+                            payload_w
+                                .map(|w| w.to_string())
+                                .unwrap_or_else(|| if any_payload { "?".into() } else { "0".into() }),
+                            inner.join(",")
+                        ),
+                        width,
+                    )
+                } else {
+                    let mut offset = 0u32;
+                    let mut width = Some(0u32);
+                    let mut parts: Vec<String> = Vec::new();
+                    for field in adt.all_fields() {
+                        let fty = field.ty(self.tcx, args).skip_norm_wip();
+                        let (fdesc, fw) = self.layout_of(fty, stack);
+                        parts.push(format!("{}:{fdesc}@{offset}", field.name));
+                        match fw {
+                            Some(w) => {
+                                offset += w;
+                                if let Some(total) = width {
+                                    width = Some(total + w);
+                                }
+                            }
+                            None => width = None,
+                        }
+                    }
+                    (
+                        format!(
+                            "struct {name}<{}>{{{}}}",
+                            width.map(|w| w.to_string()).unwrap_or("?".into()),
+                            parts.join(",")
+                        ),
+                        width,
+                    )
+                };
+                stack.pop();
+                result
+            }
+            ty::Alias(_, alias) => {
+                // Alias/projection: layout of the first type argument
+                // is not the alias layout in general; report opaque
+                // with the alias name (subset walk still checks args).
+                let _ = alias;
+                (format!("opaque<{ty}>"), None)
+            }
+            _ => (format!("opaque<{ty}>"), None),
+        }
+    }
+
+    fn check_field(&mut self, def: LocalDefId, class: &str, synth: &str) {
         let ty = self.tcx.type_of(def).skip_binder();
         if std::env::var_os("RATCHET_DRIVER_DEBUG").is_some() {
             eprintln!("ratchet-driver: field {} ty={} kind={:?}", self.tcx.def_path_str(def), ty, ty.kind());
@@ -311,6 +833,18 @@ impl<'tcx> Checker<'tcx> {
         self.cur_local = Some(def);
         self.cur_field_class = Some(class.to_string());
         self.check_ty(ty, span, &mut Vec::new());
+        if !synth.is_empty() {
+            // SV P0: resolved-type subset walk + layout fact.
+            self.check_synth_ty(ty, span, &mut Vec::new());
+            let (desc, width) = self.layout_of(ty, &mut Vec::new());
+            self.sv_layout_lines.push(format!(
+                "ratchet-sv: layout {} [{}] {} width={}",
+                self.tcx.def_path_str(def),
+                synth,
+                desc,
+                width.map(|w| w.to_string()).unwrap_or_else(|| "?".into())
+            ));
+        }
         // Interface-only access (§3), storage site, resolved types:
         // wiring lives only where construct/bind can touch it and
         // actions cannot — plain hierarchy-link fields hold
@@ -890,8 +1424,22 @@ impl<'tcx> Checker<'tcx> {
 
     // ---------- behavior (MIR) ----------
 
-    fn check_fn(&mut self, def: DefId, root_desc: &str, marked: bool) {
-        if !self.visited_fns.insert(def) {
+    fn check_fn(&mut self, def: DefId, root_desc: &str, marked: bool, synth: bool) {
+        if self.fn_stack.contains(&def) {
+            if synth {
+                let span = self.tcx.def_span(def);
+                self.synth_err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: synth subset (SV P0): recursion                          reachable from a synth action (call graph cycle through                          `{}`); the subset call graph must be acyclic — express                          iteration as a bounded loop or a state machine + counter",
+                        root_desc,
+                        self.tcx.def_path_str(def)
+                    ),
+                );
+            }
+            return;
+        }
+        if !self.visited_fns.insert((def, synth)) {
             return;
         }
         if !def.is_local() {
@@ -910,6 +1458,8 @@ impl<'tcx> Checker<'tcx> {
         let span = self.tcx.def_span(def);
         let saved_root = std::mem::replace(&mut self.root, root_desc.to_string());
         let saved_cur = std::mem::replace(&mut self.cur_local, def.as_local());
+        let saved_synth = std::mem::replace(&mut self.cur_synth, synth);
+        self.fn_stack.push(def);
 
         // Interface-only access (§3), signature site: a marked
         // action/guard/pure fn never takes or returns wiring — a
@@ -1002,6 +1552,15 @@ impl<'tcx> Checker<'tcx> {
                 local.source_info.span
             };
             self.check_local_ty(local.ty, lspan, &mut Vec::new());
+            if synth && self.contains_float(local.ty, &mut Vec::new()) {
+                self.synth_err(
+                    lspan,
+                    format!(
+                        "ratchet driver: {}: synth subset (SV P0): float type                          `{}` in synth-reachable code; floats have no MVP                          datapath lowering (Bits<32>/Bits<64> plus a blackbox                          FP unit)",
+                        self.root, local.ty
+                    ),
+                );
+            }
         }
 
         for block in body.basic_blocks.iter() {
@@ -1022,7 +1581,7 @@ impl<'tcx> Checker<'tcx> {
                         for arg in args {
                             self.check_operand(&arg.node, span, &mut extra_roots);
                         }
-                        self.check_call(&func, span);
+                        self.check_call(body, &func, args, span);
                     }
                     TerminatorKind::Drop { place, .. } => {
                         let ty = place.ty(body, self.tcx).ty;
@@ -1035,9 +1594,11 @@ impl<'tcx> Checker<'tcx> {
         for d in extra_roots {
             if d.is_local() {
                 let desc = format!("{} (closure reachable from {})", self.tcx.def_path_str(d), root_desc);
-                self.check_fn(d, &desc, false);
+                self.check_fn(d, &desc, false, synth);
             }
         }
+        self.fn_stack.pop();
+        self.cur_synth = saved_synth;
         self.cur_local = saved_cur;
         self.root = saved_root;
     }
@@ -1237,6 +1798,32 @@ impl<'tcx> Checker<'tcx> {
                 ),
             );
         }
+        // SV P0 div/mod census (D4): sites in synth-reachable code,
+        // with operand width and divisor constness from MIR.
+        if self.cur_synth {
+            if let Rvalue::BinaryOp(op, pair) = rvalue {
+                let kind = match op {
+                    BinOp::Div => Some("div"),
+                    BinOp::Rem => Some("mod"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    let lhs_ty = pair.0.ty(&body.local_decls, self.tcx);
+                    let width = int_width(self.tcx, lhs_ty)
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "?".into());
+                    let divisor = if matches!(pair.1, Operand::Constant(_)) {
+                        "const-divisor"
+                    } else {
+                        "variable-divisor"
+                    };
+                    self.sv_cost_lines.push(format!(
+                        "ratchet-sv: cost {}: {kind} width={width} {divisor}",
+                        self.root
+                    ));
+                }
+            }
+        }
         match rvalue {
             Rvalue::ThreadLocalRef(def) => {
                 self.err(
@@ -1328,7 +1915,8 @@ impl<'tcx> Checker<'tcx> {
                             self.tcx.def_path_str(def),
                             self.root
                         );
-                        self.check_fn(dtor.did, &desc, false);
+                        let synth = self.cur_synth;
+                        self.check_fn(dtor.did, &desc, false, synth);
                     } else if !matches!(self.crate_name(def).as_str(), "core" | "alloc" | "std" | "ratchet")
                     {
                         self.err(
@@ -1366,7 +1954,13 @@ impl<'tcx> Checker<'tcx> {
         }
     }
 
-    fn check_call(&mut self, func: &Operand<'tcx>, span: Span) {
+    fn check_call(
+        &mut self,
+        body: &Body<'tcx>,
+        func: &Operand<'tcx>,
+        call_args: &[rustc_span::Spanned<Operand<'tcx>>],
+        span: Span,
+    ) {
         let func_ty = match func {
             Operand::Constant(c) => c.const_.ty(),
             _ => {
@@ -1416,6 +2010,49 @@ impl<'tcx> Checker<'tcx> {
         .unwrap_or(def);
         let def_path = self.tcx.def_path_str(resolved);
         let krate = self.crate_name(resolved);
+        // SV P0 div/mod census (D4), call form: wrapping_/checked_/
+        // saturating_ div/rem and primitive trait Div/Rem.
+        if self.cur_synth {
+            let callee = self.tcx.item_name(resolved).to_string();
+            let kind = if matches!(
+                callee.as_str(),
+                "wrapping_div" | "checked_div" | "saturating_div" | "div_euclid"
+                    | "wrapping_div_euclid" | "div" | "div_assign"
+            ) {
+                Some("div")
+            } else if matches!(
+                callee.as_str(),
+                "wrapping_rem" | "checked_rem" | "saturating_rem" | "rem_euclid"
+                    | "wrapping_rem_euclid" | "rem" | "rem_assign"
+            ) {
+                Some("mod")
+            } else {
+                None
+            };
+            // Trait div/rem only counts for primitive ints (an ADT
+            // Div impl is local code, censused at its own ops).
+            let primitive_trait = !matches!(callee.as_str(), "div" | "rem" | "div_assign" | "rem_assign")
+                || is_primitive_div_rem_call(&def_path);
+            if let Some(kind) = kind.filter(|_| primitive_trait) {
+                let width = call_args
+                    .first()
+                    .map(|a| a.node.ty(&body.local_decls, self.tcx))
+                    .and_then(|t| int_width(self.tcx, t))
+                    .map(|w| w.to_string())
+                    .unwrap_or_else(|| "?".into());
+                let divisor = match call_args.get(1) {
+                    Some(a) if matches!(a.node, Operand::Constant(_)) => {
+                        "const-divisor"
+                    }
+                    Some(_) => "variable-divisor",
+                    None => "divisor-constness-unknown",
+                };
+                self.sv_cost_lines.push(format!(
+                    "ratchet-sv: cost {}: {kind} width={width} {divisor} via {callee}",
+                    self.root
+                ));
+            }
+        }
 
         // Constructor spelling backstop (spec §2): the macro layer
         // exempts a capitalized call target as a value constructor
@@ -1477,7 +2114,8 @@ impl<'tcx> Checker<'tcx> {
                 }
             }
             let desc = format!("{} (called from {})", def_path, self.root);
-            self.check_fn(resolved, &desc, false);
+            let synth = self.cur_synth;
+            self.check_fn(resolved, &desc, false, synth);
             return;
         }
 
@@ -1582,6 +2220,24 @@ fn is_primitive_int_ops_call(def_path: &str) -> bool {
         && OPS.iter().any(|op| def_path.ends_with(op))
 }
 
+fn is_primitive_div_rem_call(def_path: &str) -> bool {
+    const INTS: &[&str] = &[
+        "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32",
+        "u64", "u128", "usize",
+    ];
+    let Some(rest) = def_path.strip_prefix('<') else {
+        return false;
+    };
+    let Some((self_ty, _)) = rest.split_once(" as ") else {
+        return false;
+    };
+    INTS.contains(&self_ty)
+        && def_path.contains("::ops::")
+        && [">::div", ">::rem", ">::div_assign", ">::rem_assign"]
+            .iter()
+            .any(|op| def_path.ends_with(op))
+}
+
 struct PlaceCollector<'tcx> {
     places: Vec<(Place<'tcx>, Location)>,
 }
@@ -1633,6 +2289,13 @@ fn check_crate(tcx: TyCtxt<'_>) {
         suppress_embedded: false,
         component_adts: FxHashSet::default(),
         cur_field_class: None,
+        fn_stack: Vec::new(),
+        cur_synth: false,
+        synth_comps: FxHashSet::default(),
+        blackbox_comps: FxHashSet::default(),
+        sv_layout_lines: Vec::new(),
+        sv_cost_lines: Vec::new(),
+        sv_err_seen: FxHashSet::default(),
     };
     // Component ADTs, foreign included: every ClComponent impl's
     // self type. The trait is found among the ratchet crate's root
@@ -1658,30 +2321,48 @@ fn check_crate(tcx: TyCtxt<'_>) {
             }
         }
     }
-    let mut fields: Vec<(LocalDefId, String)> = Vec::new();
-    let mut roots: Vec<(LocalDefId, String)> = Vec::new();
+    // (field def, field class, synth class of owning component)
+    let mut fields: Vec<(LocalDefId, String, String)> = Vec::new();
+    // (fn def, description, action kind or "pure")
+    let mut roots: Vec<(LocalDefId, String, String)> = Vec::new();
     for def in tcx.hir_crate_items(()).definitions() {
-        match marker(tcx, def) {
-            Some((kind, _)) if kind == "component" => {
-                // Field defs are not crate items; walk the ADT.
-                let adt = tcx.adt_def(def);
-                for field in adt.all_fields() {
-                    if let Some(fdef) = field.did.as_local() {
-                        if let Some((fkind, class)) = marker(tcx, fdef) {
-                            if fkind == "field" {
-                                fields.push((fdef, class));
-                            }
+        let ms = markers(tcx, def);
+        if ms.iter().any(|(kind, _)| kind == "component") {
+            let synth = if ms.iter().any(|(kind, _)| kind == "synth") {
+                checker.synth_comps.insert(def.to_def_id());
+                "synth"
+            } else if ms.iter().any(|(kind, _)| kind == "blackbox") {
+                checker.blackbox_comps.insert(def.to_def_id());
+                "blackbox"
+            } else {
+                ""
+            };
+            // Field defs are not crate items; walk the ADT.
+            let adt = tcx.adt_def(def);
+            for field in adt.all_fields() {
+                if let Some(fdef) = field.did.as_local() {
+                    if let Some((fkind, class)) = marker(tcx, fdef) {
+                        if fkind == "field" {
+                            fields.push((fdef, class, synth.to_string()));
                         }
                     }
                 }
             }
-            Some((kind, arg)) if kind == "action" => {
-                roots.push((def, format!("{} (#[{}] action)", tcx.def_path_str(def), arg)))
+        }
+        for (kind, arg) in &ms {
+            match kind.as_str() {
+                "action" => roots.push((
+                    def,
+                    format!("{} (#[{}] action)", tcx.def_path_str(def), arg),
+                    arg.clone(),
+                )),
+                "pure" => roots.push((
+                    def,
+                    format!("{} (#[cl_pure] helper)", tcx.def_path_str(def)),
+                    "pure".to_string(),
+                )),
+                _ => {}
             }
-            Some((kind, _)) if kind == "pure" => {
-                roots.push((def, format!("{} (#[cl_pure] helper)", tcx.def_path_str(def))))
-            }
-            _ => {}
         }
     }
     if std::env::var_os("RATCHET_DRIVER_DEBUG").is_some() {
@@ -1695,11 +2376,75 @@ fn check_crate(tcx: TyCtxt<'_>) {
     if fields.is_empty() && roots.is_empty() {
         return;
     }
-    for (def, class) in &fields {
-        checker.check_field(*def, class);
+    for (def, class, synth) in &fields {
+        checker.check_field(*def, class, synth);
     }
-    for (def, desc) in &roots {
-        checker.check_fn(def.to_def_id(), desc, true);
+    for (def, desc, kind) in &roots {
+        let parent = checker.parent_comp(*def);
+        let synth_root = parent
+            .map(|p| checker.synth_comps.contains(&p))
+            .unwrap_or(false)
+            && kind != "pure";
+        // Callee port subset + layout for marked components
+        // (family index exempt: port identity, not data).
+        let marked_parent = parent
+            .map(|p| {
+                checker.synth_comps.contains(&p)
+                    || checker.blackbox_comps.contains(&p)
+            })
+            .unwrap_or(false);
+        if marked_parent && (kind == "callee" || kind == "callee_family") {
+            let span = tcx.def_span(def.to_def_id());
+            let saved_root = std::mem::replace(&mut checker.root, desc.clone());
+            let sig = tcx.fn_sig(def.to_def_id()).skip_binder();
+            let skip = if kind == "callee_family" { 2 } else { 1 };
+            for (i, ty) in sig.inputs().skip_binder().iter().enumerate().skip(skip) {
+                checker.check_synth_ty(*ty, span, &mut Vec::new());
+                let (ldesc, width) = checker.layout_of(*ty, &mut Vec::new());
+                checker.sv_layout_lines.push(format!(
+                    "ratchet-sv: port {} arg{} {} width={}",
+                    tcx.def_path_str(*def),
+                    i - skip,
+                    ldesc,
+                    width.map(|w| w.to_string()).unwrap_or_else(|| "?".into())
+                ));
+            }
+            let ret = sig.output().skip_binder();
+            checker.check_synth_ty(ret, span, &mut Vec::new());
+            let (ldesc, width) = checker.layout_of(ret, &mut Vec::new());
+            checker.sv_layout_lines.push(format!(
+                "ratchet-sv: port {} ret {} width={}",
+                tcx.def_path_str(*def),
+                ldesc,
+                width.map(|w| w.to_string()).unwrap_or_else(|| "?".into())
+            ));
+            checker.root = saved_root;
+        }
+        checker.check_fn(def.to_def_id(), desc, true, synth_root);
+    }
+    // Mandatory SV report when a marked component is present (D4):
+    // layout facts + div/mod cost census.
+    if !checker.synth_comps.is_empty() || !checker.blackbox_comps.is_empty() {
+        eprintln!(
+            "ratchet-sv: report for crate {} ({} synth, {} blackbox component(s))",
+            tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE),
+            checker.synth_comps.len(),
+            checker.blackbox_comps.len()
+        );
+        let mut layout = checker.sv_layout_lines.clone();
+        layout.sort();
+        layout.dedup();
+        for line in &layout {
+            eprintln!("{line}");
+        }
+        let mut cost = checker.sv_cost_lines.clone();
+        cost.sort();
+        // Sites are per textual occurrence in MIR; identical lines
+        // from one fn are distinct sites, so no dedup here.
+        eprintln!("ratchet-sv: div/mod cost report: {} site(s)", cost.len());
+        for line in &cost {
+            eprintln!("{line}");
+        }
     }
     if checker.errors > 0 {
         tcx.dcx().abort_if_errors();

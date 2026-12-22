@@ -23,8 +23,11 @@ fn run(
 }
 
 #[proc_macro_attribute]
-pub fn cl_component(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    run(item, ratchet_derive::expand_component_item)
+pub fn cl_component(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_component_item(attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
 }
 
 #[proc_macro_attribute]

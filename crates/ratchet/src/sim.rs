@@ -8,6 +8,7 @@ use crate::trace::{
     leaf_bool, leaf_x, trace_excluded, CallCapture, MethodTraceMeta, SharedCapture,
     TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
 };
+use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
 use crate::{Caller, ClActions, ClComponent, Target};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
@@ -885,6 +886,9 @@ pub struct Sim {
     schedule: Option<Vec<SchedNode>>,
     node_names: Vec<String>,
     binding_snapshot: Vec<(usize, String, Option<usize>, Option<Target>)>,
+    /// Rendered SV P0 report (layout + div/mod cost + notes), built
+    /// at elaboration when any component is synth/blackbox.
+    sv_report: Option<String>,
     seed: Option<u64>,
     cycle: u64,
     /// Active FST trace (§9.1); `None` = tracing off, zero cost.
@@ -948,6 +952,7 @@ impl Sim {
             schedule: None,
             node_names: Vec::new(),
             binding_snapshot: Vec::new(),
+            sv_report: None,
             seed: None,
             cycle: 0,
             trace: None,
@@ -1070,6 +1075,85 @@ impl Sim {
         }
     }
 
+    /// Packed-layout facts for every synth/blackbox component
+    /// (P0 layout API for the P1 emitter; generic-payload fields
+    /// whose layout is unresolved at registration carry `None` —
+    /// the driver layout pass resolves those from types).
+    pub fn sv_layouts(&self) -> Vec<ComponentLayout> {
+        self.reg
+            .comps
+            .iter()
+            .filter(|c| c.synth.is_marked())
+            .map(|c| ComponentLayout {
+                component: c.name.clone(),
+                class: c.synth,
+                fields: c
+                    .fields
+                    .iter()
+                    .map(|f| FieldLayout {
+                        name: f.name.clone(),
+                        class: f.class,
+                        layout: f.layout.clone(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Mandatory div/mod cost report (D4) over synth components'
+    /// actions and callee methods, macro-collected at registration.
+    /// Operand widths are filled by the driver census; divisor
+    /// constness here is syntactic.
+    pub fn sv_cost_report(&self) -> CostReport {
+        let mut sites = Vec::new();
+        for a in &self.reg.actions {
+            if self.reg.comps[a.comp].synth == SynthClass::Synth {
+                sites.extend(a.divmod.iter().cloned());
+            }
+        }
+        for m in &self.reg.methods {
+            if self.reg.comps[m.comp].synth == SynthClass::Synth {
+                sites.extend(m.divmod.iter().cloned());
+            }
+        }
+        CostReport { sites }
+    }
+
+    /// Rendered SV P0 report (layout + cost + subset notes), built
+    /// at elaboration. `Some` iff the design contains a
+    /// synth/blackbox component — the report is mandatory when
+    /// synth is present (D4), so its absence means no synth, never
+    /// an unasked question.
+    pub fn sv_report(&self) -> Option<&str> {
+        self.sv_report.as_deref()
+    }
+
+    fn build_sv_report(&self) -> Option<String> {
+        if !self.reg.comps.iter().any(|c| c.synth.is_marked()) {
+            return None;
+        }
+        let mut out = String::from("ratchet SV P0 report (subset + layout, no emitter)\n");
+        for layout in self.sv_layouts() {
+            out.push_str(&layout.to_string());
+        }
+        out.push_str(&self.sv_cost_report().to_string());
+        for a in &self.reg.actions {
+            if self.reg.comps[a.comp].synth == SynthClass::Synth {
+                for note in &a.sv_notes {
+                    out.push_str(&format!("note: {}.{}: {note}\n", self.comp_name(a.comp), a.name));
+                }
+            }
+        }
+        for m in &self.reg.methods {
+            if self.reg.comps[m.comp].synth == SynthClass::Synth {
+                for note in &m.sv_notes {
+                    out.push_str(&format!("note: {}.{}: {note}\n", self.comp_name(m.comp), m.name));
+                }
+            }
+        }
+        Some(out)
+    }
+
     fn comp_name(&self, comp: usize) -> &str {
         &self.reg.comps[comp].name
     }
@@ -1143,6 +1227,75 @@ impl Sim {
         }
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
+
+        // ---- synth closure (D1) ----
+        // A synth component's handle-held children must themselves
+        // be synth or blackbox; a non-synth child is an elaboration
+        // error naming the path. Caller interfaces bound to
+        // non-synth components are external interfaces, not
+        // children, and do not break closure (a synth stage may
+        // retire into a testbench sink). Blackbox children are
+        // leaves: their own children are external SV's business.
+        {
+            let child_of_synth: HashSet<usize> = self
+                .reg
+                .comps
+                .iter()
+                .filter(|c| c.synth == SynthClass::Synth)
+                .flat_map(|c| c.fields.iter())
+                .flat_map(|f| f.embedded.iter())
+                .filter_map(|e| match e {
+                    EmbeddedRef::Handle { comp, .. } => Some(*comp),
+                    EmbeddedRef::Component(_) => None,
+                })
+                .collect();
+            fn walk(
+                sim: &Sim,
+                comp: usize,
+                path: &str,
+                visited: &mut HashSet<usize>,
+            ) -> Result<(), ElabError> {
+                if !visited.insert(comp) {
+                    return Ok(());
+                }
+                for f in &sim.reg.comps[comp].fields {
+                    for e in &f.embedded {
+                        if let EmbeddedRef::Handle { comp: child, .. } = e {
+                            let child_rec = &sim.reg.comps[*child];
+                            let child_path =
+                                format!("{path}.{} -> {}", f.name, child_rec.name);
+                            match child_rec.synth {
+                                SynthClass::Synth => {
+                                    walk(sim, *child, &child_path, visited)?
+                                }
+                                SynthClass::Blackbox => {}
+                                SynthClass::None => {
+                                    return err(format!(
+                                        "synth closure (D1): {child_path} is not marked                                          #[cl_component(synth)] or #[cl_component(blackbox)];                                          a synth component's children must be in the                                          synthesizable subset or declared blackbox — mark                                          {} synth, declare it blackbox, or move it outside                                          the synth hierarchy (a caller interface bound to                                          it would be an external interface, not a child)",
+                                        child_rec.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            let mut visited: HashSet<usize> = HashSet::new();
+            for (ci, comp) in self.reg.comps.iter().enumerate() {
+                if comp.synth == SynthClass::Synth && !child_of_synth.contains(&ci) {
+                    walk(self, ci, &comp.name.clone(), &mut visited)?;
+                }
+            }
+            // Synth components reachable only through a handle cycle
+            // have no root above; check them too.
+            for (ci, comp) in self.reg.comps.iter().enumerate() {
+                if comp.synth == SynthClass::Synth && !visited.contains(&ci) {
+                    walk(self, ci, &comp.name.clone(), &mut visited)?;
+                }
+            }
+        }
+        self.sv_report = self.build_sv_report();
 
         let reg = &self.reg;
 

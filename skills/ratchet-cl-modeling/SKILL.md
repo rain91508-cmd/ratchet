@@ -778,6 +778,8 @@ Common errors — cause and fix:
 | interface-only access: action touches handle/caller field X | direct subcomponent access in an action body (read/clone/index/len/borrow, helper reference, caller clone) | call through a `#[caller]` field; query callee for observability; `borrow()` only in construct/testbench (§8) |
 | interface-only access: call through field X, not `#[caller]` | `call`/`try_call`/`rdy` on a handle/plain field | add a `#[caller]` field and `bind` it to the child's callee in construct |
 | interface-only access: wiring type in storage/signature | handle/caller in state/pending/next payload, plain `Caller` field, helper/callee argument or return | handles in plain hierarchy-link fields, interfaces in `#[caller]` fields, plain data everywhere else |
+| synth subset: `usize`/float in field/signature | synth component storage/payload/port has no width truth (alias-hidden forms caught by driver) | sized integer or `Bits<N>`; floats as `Bits` + blackbox (§11) |
+| synth closure: Top.child -> X not marked | synth parent holds an unmarked child | mark child `synth`, declare `blackbox`, or move it outside the synth hierarchy (§11) |
 
 ## 10. Waveform tracing (FST)
 
@@ -824,7 +826,71 @@ sim.trace_finish().expect("trace finish");
   start. A mid-run write error stops sampling, simulation continues, `trace_finish()` reports
   it.
 
-## 11. Checklist
+## 11. Synthesizable subset (`synth` marker, SV P0)
+
+SystemVerilog generation is unparked (spec §11 item 1, D1–D10 in
+`docs/SV_EXPLORATION.md`); P0 is the subset checker + layout, no
+emitter yet (P1). Mark components intended for synthesis
+`#[cl_component(synth)]`; testbench-shaped components (log sinks)
+stay unmarked and keep full CL. `#[cl_component(blackbox)]` declares
+an external-SV unit (FP, divider, SRAM): ports are checked, the CL
+body remains the simulation model.
+
+```rust
+#[cl_component(synth)]
+pub struct Stage {
+    #[state(default = 0)] pub acc: u64,
+    #[next] pub acc_next: Next<u64>,
+    #[pending(vis = bypass)] pub req: Pending<Pkt>,
+    #[caller] pub send: Caller<u64, ()>,
+}
+```
+
+Subset rules for synth components (macro + driver + elaboration):
+
+- **Closure (D1):** every child a synth component holds a handle to
+  must be `synth` or `blackbox`; elaboration errors naming the path
+  (`Top.child -> Sink`). A caller interface bound to an unmarked
+  component is an external interface, not a child — a synth stage
+  may retire into a testbench sink.
+- **Types (D2):** no `usize`/`isize` in storage, payload, config, or
+  callee/caller port types — sized integers or `Bits<N>` (width
+  truth). `usize` stays legal in index/cast/const positions and as
+  the family index. No floats or `char` in synth storage/ports or
+  synth-reachable code (carry `Bits<32>`/`Bits<64>` + blackbox FP).
+  Payload structs/enums: `#[derive(ClTrace)]` also derives the
+  packed layout (MSB-first fields, enum tag + max payload,
+  `Option` = valid + value).
+- **Control (D7):** early `return` allowed; `?` banned in synth
+  actions (spell the match out; helpers may use `?`). Loops must be
+  statically bounded (fixed-range `for`, comparison-bounded
+  `while`); bare `loop` / data-dependent `while` and match guards
+  are rejected. Recursion reachable from a synth action is rejected
+  (driver call-graph check).
+- **Div/mod (D4):** allowed, but every site lands in the mandatory
+  cost report — operand width + divisor constness. Read it:
+  `sim.sv_report()` after `elaborate()` (layout + cost + notes;
+  `Some` iff synth present), `sim.sv_cost_report()`,
+  `sim.sv_layouts()`; the driver prints the same report
+  (`ratchet-sv:` lines) whenever a marked component is checked.
+  Power-of-two modulus is free; a variable divisor is a divider —
+  model multi-cycle latency explicitly or blackbox it.
+- **Reset (D9):** SV side is async active-high `rst` with state
+  defaults as async reset values; CL reset stays synchronous —
+  equivalence is under edge-aligned reset. Poison/`uninit` fields
+  are no-reset registers with a generated init assertion (D5).
+  Faults (overflow, OOB index, contract) become generated
+  assertions; synthesis wraps (D3). Modules specialize per instance
+  config (D6) — config fields are elaboration-known values.
+- Side-effecting `assert!(try_call(..).is_some())` is legal and
+  flagged in the report: the fire lowers unconditionally, `ready`
+  is asserted separately.
+
+Stdlib corpus: 14/17 components are marked synth; `SinkCL`,
+`RetireSinkCL` (testbench logs) and `TopPipelineCL` (holds the
+retire sink) are deliberately unmarked.
+
+## 12. Checklist
 
 Before declaring a model done:
 
@@ -848,3 +914,5 @@ construct; payload structs/enums carry
 - [ ] `cargo test` green, zero warnings; `compiler/check.sh` clean on the model crate, and
 wired into CI (`templates/model-ci.yml`) so it cannot be skipped; overflow pin present.
 - [ ] No witness assertion that merely silences an ambiguity the design hasn't actually decided.
+- [ ] Synth-intended components marked `#[cl_component(synth)]` (blackbox for external units);
+closure holds; div/mod cost report read (`sim.sv_report()` / driver `ratchet-sv:` lines) (§11).

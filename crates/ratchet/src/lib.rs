@@ -17,6 +17,7 @@ pub use ratchet_macros::{cl_component, cl_impl, cl_pure, ClTrace};
 
 mod bits;
 mod sim;
+pub mod sv;
 mod summary;
 pub mod trace;
 
@@ -28,6 +29,7 @@ pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
     HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
 };
+pub use sv::{CostReport, DivModOp, DivModSite, SynthClass, SvLayout, TypeLayout};
 #[doc(hidden)]
 pub use summary::{EmbeddedDispatch, EmbeddedProbe};
 pub use trace::{

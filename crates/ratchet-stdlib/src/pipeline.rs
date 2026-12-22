@@ -133,7 +133,7 @@ pub struct RetirePkt {
 
 // ============================ fetch ============================
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct FetchCL {
     #[state(default = 0)]
     pub pc: u32,
@@ -211,7 +211,7 @@ impl FetchCL {
 
 // ============================ decode ============================
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct DecodeCL {
     #[pending]
     pub held: Pending<DecPkt>,
@@ -286,7 +286,7 @@ impl DecodeCL {
 
 // ============================ execute ============================
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct ExecuteCL {
     #[state(default = [0; 8])]
     pub regs: [i64; 8],
@@ -407,6 +407,11 @@ impl ExecuteCL {
 
 // ============================ retire sink ============================
 
+// Testbench-shaped (log arrays): deliberately unmarked (not synth,
+// D1). TopPipelineCL below is likewise unmarked: it holds this sink
+// as a child, so synth closure (D1) would reject it; the synth
+// stages retire into it through a caller interface (external, not a
+// child).
 #[cl_component]
 pub struct RetireSinkCL {
     #[pending]

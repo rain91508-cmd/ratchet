@@ -60,6 +60,12 @@ run_fixture foreign-embedded-component reject "embedded component"
 run_fixture clean-hierarchy accept ""
 run_fixture clean-constructors accept ""
 run_fixture capitalized-function reject "not a constructor"
+run_fixture synth-clean       accept ""
+run_fixture synth-blackbox    accept ""
+run_fixture synth-alias-usize reject "synth subset"
+run_fixture synth-float       reject "synth subset"
+run_fixture synth-question    reject "synth subset"
+run_fixture synth-recursion   reject "recursion"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

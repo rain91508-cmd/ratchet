@@ -18,7 +18,7 @@ use ratchet::{cl_component, cl_impl};
 // (state path) or `bypassed` (bypass path), so a second `deq` in the
 // same cycle finds a set-write slot valid-unconsumed and is not ready.
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct BypassQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[state(uninit)]
     pub data: [Poison<T>; N],
@@ -90,7 +90,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     }
 }
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct PipeQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[state(uninit)]
     pub data: [Poison<T>; N],
@@ -158,7 +158,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
 // pending this cycle. rdy is §3's derived formula evaluated at the call
 // point; there is no separately computed rdy.
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct NormalQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[state(uninit)]
     pub data: [Poison<T>; N],
@@ -223,7 +223,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
 
 // ============================ IncrStage (§8) ============================
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct IncrStage {
     #[state(default = 0)]
     pub val: u64,
@@ -283,7 +283,7 @@ impl IncrStage {
 // head pipe / tail bypass gives D-1 by this count; the push_req slot
 // plus D chain slots gives exactly D. See README spec notes.)
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct DelayPipeDeqCL<T: Copy + TraceValue + 'static, const D: usize> {
     #[pending(vis = pipe)]
     pub push_req: Pending<T>,
@@ -344,7 +344,7 @@ impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeDeqCL<T, D> {
 /// D = 0: the bypass read, as BypassQueueCL (§7). Same-cycle enq->deq;
 /// the marker and slot are consumed in #[commit], as in the queue, so
 /// refill is ready the next cycle.
-#[cl_component]
+#[cl_component(synth)]
 pub struct DelayPipeDeq0CL<T: Copy + TraceValue + 'static> {
     #[pending(vis = bypass)]
     pub push_req: Pending<T>,
@@ -385,7 +385,7 @@ impl<T: Copy + TraceValue + 'static> DelayPipeDeq0CL<T> {
     }
 }
 
-#[cl_component]
+#[cl_component(synth)]
 pub struct DelayPipeSendCL<T: Copy + TraceValue + 'static, const D: usize> {
     #[pending(vis = pipe)]
     pub push_req: Pending<T>,
@@ -445,7 +445,7 @@ impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeSendCL<T, D> {
 }
 
 /// D = 0 send pipe: forward in the enq cycle itself.
-#[cl_component]
+#[cl_component(synth)]
 pub struct DelayPipeSend0CL<T: Copy + TraceValue + 'static> {
     #[pending(vis = bypass)]
     pub push_req: Pending<T>,
@@ -498,14 +498,14 @@ pub enum ArbPolicy {
 /// uniquely called by its requester), one `#[once]` block selecting a
 /// requester and making the single downstream call. The policy is
 /// ordinary code; round-robin state is a `#[state]` field.
-#[cl_component]
+#[cl_component(synth)]
 pub struct ArbiterCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[pending]
     pub req: Vec<Pending<T>>,
     #[state(default = 0)]
-    pub rr_ptr: usize,
+    pub rr_ptr: u32,
     #[next]
-    pub rr_ptr_next: Next<usize>,
+    pub rr_ptr_next: Next<u32>,
     #[caller]
     pub send: Caller<T, ()>,
     pub policy: ArbPolicy,
@@ -532,13 +532,13 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
             ArbPolicy::FixedPriority => 0,
             ArbPolicy::RoundRobin => self.rr_ptr,
         };
-        let mut k = 0;
-        while k < N {
-            let i = (start + k) % N;
+        let mut k = 0u32;
+        while (k as usize) < N {
+            let i = ((start + k) as usize) % N;
             if self.req[i].valid() {
                 if self.send.try_call(self.req[i].peek()).is_some() {
                     self.req[i].consume();
-                    self.rr_ptr_next.set((i + 1) % N);
+                    self.rr_ptr_next.set(((i + 1) % N) as u32);
                 }
                 // Selected requester holds until downstream accepts;
                 // rr_ptr does not advance on a failed send.
@@ -553,6 +553,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 
 /// Sink recording received values in order. `ready` is a state field the
 /// testbench may poke to model downstream backpressure.
+/// Testbench-shaped: deliberately unmarked (not synth, D1).
 #[cl_component]
 pub struct SinkCL {
     #[pending]
@@ -599,7 +600,7 @@ impl SinkCL {
 
 /// Source sending `base + 0, base + 1, ...` up to `limit` values,
 /// retrying each until accepted.
-#[cl_component]
+#[cl_component(synth)]
 pub struct SourceCL {
     #[state(default = 0)]
     pub cur: u64,
@@ -635,7 +636,7 @@ impl SourceCL {
 /// exposed to the testbench as `send`. Subcomponents are registered and
 /// bound in `construct`; the exposed caller field is a forwarded
 /// interface (§3 bind alias).
-#[cl_component]
+#[cl_component(synth)]
 pub struct TopCL {
     #[caller]
     pub send: Caller<(), u64>,

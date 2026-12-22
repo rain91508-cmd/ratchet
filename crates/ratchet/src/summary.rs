@@ -7,6 +7,7 @@
 use crate::trace::{
     FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
 };
+use crate::sv::{DivModSite, SynthClass, TypeLayout};
 use crate::{CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -334,6 +335,10 @@ pub struct FieldInfo {
     /// (`Option`/`Vec` empty), is not seen here — the macro class
     /// assertion and the driver resolved-type walk cover those.
     pub handle: bool,
+    /// Packed SV layout of the field type (P0, `ratchet::sv`), when
+    /// computable in the registration context; `None` for generic
+    /// payloads and wiring fields (driver layout pass resolves).
+    pub layout: Option<TypeLayout>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +441,9 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
 pub struct CompRecord {
     /// Component type name (the FST scope's component annotation).
     pub name: String,
+    /// Synthesis class from `#[cl_component(synth|blackbox)]`
+    /// (D1/D8); elaboration checks closure for `Synth`.
+    pub synth: SynthClass,
     /// Instance name for tracing hierarchy, set by
     /// `Sim::add_named` / `Sim::name_comp`; `None` traces under the
     /// type name.
@@ -454,6 +462,10 @@ pub struct ActionRecord {
     pub name: String,
     pub kind: ActionKind,
     pub summary: Summary,
+    /// Div/mod sites in the body (D4 cost report), macro-collected.
+    pub divmod: Vec<DivModSite>,
+    /// Subset notes for the SV report (e.g. side-effecting assert).
+    pub sv_notes: Vec<String>,
     pub exec: Rc<dyn Fn()>,
 }
 
@@ -464,6 +476,10 @@ pub struct MethodRecord {
     pub guard: Summary,
     pub vis: Option<Vis>,
     pub family: bool,
+    /// Div/mod sites in body+guard (D4 cost report), macro-collected.
+    pub divmod: Vec<DivModSite>,
+    /// Subset notes for the SV report (e.g. side-effecting assert).
+    pub sv_notes: Vec<String>,
 }
 
 pub struct CallerFieldRecord {
@@ -495,6 +511,7 @@ impl Registrar {
     pub fn comp(
         &mut self,
         name: &str,
+        synth: SynthClass,
         fields: Vec<FieldInfo>,
         trace_fields: Vec<FieldTrace>,
         reset: Rc<dyn Fn()>,
@@ -504,6 +521,7 @@ impl Registrar {
         let id = self.comps.len();
         self.comps.push(CompRecord {
             name: name.to_string(),
+            synth,
             instance_name: None,
             fields,
             trace_fields,
@@ -520,6 +538,8 @@ impl Registrar {
         name: &str,
         kind: ActionKind,
         summary: Summary,
+        divmod: Vec<DivModSite>,
+        sv_notes: Vec<String>,
         exec: Rc<dyn Fn()>,
     ) {
         self.actions.push(ActionRecord {
@@ -527,6 +547,8 @@ impl Registrar {
             name: name.to_string(),
             kind,
             summary,
+            divmod,
+            sv_notes,
             exec,
         });
     }
@@ -539,6 +561,8 @@ impl Registrar {
         guard: Summary,
         vis: Option<Vis>,
         family: bool,
+        divmod: Vec<DivModSite>,
+        sv_notes: Vec<String>,
     ) {
         self.methods.push(MethodRecord {
             comp,
@@ -547,6 +571,8 @@ impl Registrar {
             guard,
             vis,
             family,
+            divmod,
+            sv_notes,
         });
     }
 

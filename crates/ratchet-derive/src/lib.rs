@@ -1408,6 +1408,9 @@ pub struct CompStruct {
     name: Ident,
     generics: Generics,
     fields: Vec<CompField>,
+    /// From `#[cl_component(synth|blackbox)]` (D1/D8); set by the
+    /// item entry point, which receives the attribute tokens.
+    synth: SynthKind,
 }
 
 impl Parse for CompStruct {
@@ -1515,7 +1518,7 @@ impl Parse for CompStruct {
                 uninit,
             });
         }
-        Ok(CompStruct { attrs, vis, name, generics, fields })
+        Ok(CompStruct { attrs, vis, name, generics, fields, synth: SynthKind::None })
     }
 }
 
@@ -1618,6 +1621,444 @@ fn handle_types_in(tokens: &TokenStream2) -> Vec<String> {
     let mut out = Vec::new();
     scan(tokens, &mut out);
     out
+}
+
+// ============================ synth subset (SV P0) ============================
+//
+// `#[cl_component(synth)]` / `#[cl_component(blackbox)]` (D1/D8,
+// docs/SV_EXPLORATION.md §7/§11): the macro layer of the
+// synthesizable-subset checker. The component macro knows its own
+// marker and checks field types directly; the impl macro cannot see
+// the struct, so action-body findings become const assertions
+// against the `__CL_SYNTH` constant the component macro emits
+// (0 = unmarked, 1 = synth, 2 = blackbox) — the same mechanism as
+// the §3 field-class assertions. Alias-hidden forms are the driver
+// layer's resolved-type walk.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SynthKind {
+    #[default]
+    None,
+    Synth,
+    Blackbox,
+}
+
+impl SynthKind {
+    fn code(&self) -> u8 {
+        match self {
+            SynthKind::None => 0,
+            SynthKind::Synth => 1,
+            SynthKind::Blackbox => 2,
+        }
+    }
+    fn tokens(&self) -> TokenStream2 {
+        match self {
+            SynthKind::None => quote!(::ratchet::SynthClass::None),
+            SynthKind::Synth => quote!(::ratchet::SynthClass::Synth),
+            SynthKind::Blackbox => quote!(::ratchet::SynthClass::Blackbox),
+        }
+    }
+}
+
+/// Type names banned in synth storage/payload/ports: `usize`/`isize`
+/// have no width truth (D2), floats have no MVP datapath lowering,
+/// `char` is not a hardware type. Allowed elsewhere: index/cast/
+/// const positions (`self.data[head as usize]`), const generics, and
+/// the family-index parameter (port identity, not data).
+const SYNTH_BANNED_TYPES: &[&str] = &["usize", "isize", "f32", "f64", "char"];
+
+fn synth_banned_in(tokens: &TokenStream2) -> Option<String> {
+    fn scan(ts: &TokenStream2) -> Option<String> {
+        for tt in ts.clone() {
+            match tt {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let s = id.to_string();
+                    if SYNTH_BANNED_TYPES.contains(&s.as_str()) {
+                        return Some(s);
+                    }
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    if let Some(b) = scan(&g.stream()) {
+                        return Some(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    scan(tokens)
+}
+
+fn synth_type_error(comp: &str, what: &str, banned: &str) -> String {
+    format!(
+        "synth subset (SV P0): `{banned}` in {what} of synth component `{comp}`; \
+         usize/isize have no width truth in storage/payload/ports (D2 — use a \
+         sized integer or Bits<N>; usize stays legal in index/cast/const \
+         positions), floats have no MVP datapath lowering (carry Bits<32>/\
+         Bits<64> plus a blackbox FP unit), and char is not a hardware type"
+    )
+}
+
+/// One div/mod site collected syntactically (D4 cost report).
+struct DivModFound {
+    op: &'static str, // "Div" | "Mod"
+    divisor_const: bool,
+    source: String,
+}
+
+/// Syntactic findings in one action body+guard.
+#[derive(Default)]
+struct SynthScan {
+    /// Subset violations (become const assertions gated on synth).
+    findings: Vec<String>,
+    divmod: Vec<DivModFound>,
+    /// Non-fatal subset notes for the SV report.
+    notes: Vec<String>,
+}
+
+fn divisor_is_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        // Const path / const-generic parameter / associated const:
+        // a path whose last segment is screaming or a single
+        // uppercase letter (const generic `N`).
+        Expr::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| {
+                let n = s.ident.to_string();
+                is_screaming(&n)
+                    || (n.len() == 1 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            })
+            .unwrap_or(false),
+        Expr::Paren(p) => divisor_is_const(&p.expr),
+        Expr::Group(g) => divisor_is_const(&g.expr),
+        Expr::Unary(u) => divisor_is_const(&u.expr),
+        Expr::Binary(b) => divisor_is_const(&b.left) && divisor_is_const(&b.right),
+        Expr::Cast(c) => divisor_is_const(&c.expr),
+        _ => false,
+    }
+}
+
+/// A `while` condition with a statically evident bound: a comparison
+/// (`<`, `<=`, `>`, `>=`, `!=`) — countdown and bounded-scan shapes
+/// (report §5). `while true`, `while !valid`, and bare `loop` are
+/// data-dependent termination and excluded.
+fn while_is_bounded(cond: &Expr) -> bool {
+    match cond {
+        Expr::Binary(b) => matches!(
+            b.op,
+            syn::BinOp::Lt(_) | syn::BinOp::Le(_) | syn::BinOp::Gt(_)
+                | syn::BinOp::Ge(_) | syn::BinOp::Ne(_)
+        ),
+        Expr::Paren(p) => while_is_bounded(&p.expr),
+        Expr::Group(g) => while_is_bounded(&g.expr),
+        _ => false,
+    }
+}
+
+struct SynthWalker<'a> {
+    method: &'a str,
+    scan: SynthScan,
+}
+
+impl SynthWalker<'_> {
+    fn block(&mut self, block: &syn::Block) {
+        for stmt in &block.stmts {
+            match stmt {
+                syn::Stmt::Local(local) => {
+                    if let syn::Pat::Type(pt) = &local.pat {
+                        if let Some(b) = synth_banned_in(&pt.ty.to_token_stream()) {
+                            if b == "f32" || b == "f64" || b == "char" {
+                                self.scan.findings.push(format!(
+                                    "`{b}` local in synth action `{}`; floats/char \
+                                     have no MVP datapath lowering",
+                                    self.method
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(init) = &local.init {
+                        self.expr(&init.expr);
+                        if let Some((_, diverge)) = &init.diverge {
+                            self.expr(diverge);
+                        }
+                    }
+                }
+                syn::Stmt::Item(_) => {}
+                syn::Stmt::Expr(e, _) => self.expr(e),
+                syn::Stmt::Macro(m) => self.macro_call(&m.mac),
+            }
+        }
+    }
+
+    fn macro_call(&mut self, mac: &syn::Macro) {
+        let name = mac
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+        if name == "assert" || name == "debug_assert" {
+            // Side-effecting assert (report §5): the call lowers
+            // unconditionally at its program point and `ready` is
+            // asserted separately; the assertion must never gate
+            // the fire. Flagged as a report note, not banned.
+            let toks = mac.tokens.to_string();
+            if ["try_call", ". call", "consume", ". set", "push"]
+                .iter()
+                .any(|n| toks.contains(n))
+            {
+                self.scan.notes.push(
+                    "side-effecting assert: interface/pending effect inside \
+                     assert! lowers unconditionally at its program point, \
+                     ready asserted separately (assertion never gates fire)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Try(_) => self.scan.findings.push(format!(
+                "`?` in synth action `{}`; `?` is banned in the MVP subset \
+                 (D7 — early `return` is allowed; spell the Option/Result \
+                 match out)",
+                self.method
+            )),
+            Expr::Loop(_) => self.scan.findings.push(format!(
+                "`loop` in synth action `{}`; data-dependent loop termination \
+                 is excluded from the subset — use a bounded `while` \
+                 comparison or a fixed-range `for` so the loop unrolls",
+                self.method
+            )),
+            Expr::While(w) => {
+                if !while_is_bounded(&w.cond) {
+                    self.scan.findings.push(format!(
+                        "unbounded `while` in synth action `{}`; loop \
+                         termination must be statically bounded (comparison \
+                         against a constant/limit) so the loop unrolls — \
+                         data-dependent waiting is a state machine + counter, \
+                         not a loop",
+                        self.method
+                    ));
+                }
+                self.expr(&w.cond);
+                self.block(&w.body);
+            }
+            Expr::ForLoop(f) => {
+                self.expr(&f.expr);
+                self.block(&f.body);
+            }
+            Expr::Match(m) => {
+                self.expr(&m.expr);
+                for arm in &m.arms {
+                    if arm.guard.is_some() {
+                        self.scan.findings.push(format!(
+                            "match guard in synth action `{}`; match guards are \
+                             restricted in the subset — rewrite as a nested `if` \
+                             inside the arm",
+                            self.method
+                        ));
+                    }
+                    if let Some((_, guard)) = &arm.guard {
+                        self.expr(guard);
+                    }
+                    self.expr(&arm.body);
+                }
+            }
+            Expr::Binary(b) => {
+                let op = match b.op {
+                    syn::BinOp::Div(_) | syn::BinOp::DivAssign(_) => Some("Div"),
+                    syn::BinOp::Rem(_) | syn::BinOp::RemAssign(_) => Some("Mod"),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    self.scan.divmod.push(DivModFound {
+                        op,
+                        divisor_const: divisor_is_const(&b.right),
+                        source: expr.to_token_stream().to_string(),
+                    });
+                }
+                self.expr(&b.left);
+                self.expr(&b.right);
+            }
+            Expr::MethodCall(c) => {
+                let name = c.method.to_string();
+                let op = if name.contains("div") {
+                    Some("Div")
+                } else if name.contains("rem") {
+                    Some("Mod")
+                } else {
+                    None
+                };
+                if let Some(op) = op {
+                    if matches!(
+                        name.as_str(),
+                        "wrapping_div" | "wrapping_rem" | "checked_div" | "checked_rem"
+                            | "saturating_div" | "saturating_rem" | "div_euclid"
+                            | "rem_euclid" | "wrapping_div_euclid" | "wrapping_rem_euclid"
+                    ) {
+                        self.scan.divmod.push(DivModFound {
+                            op,
+                            divisor_const: c
+                                .args
+                                .first()
+                                .map(divisor_is_const)
+                                .unwrap_or(false),
+                            source: expr.to_token_stream().to_string(),
+                        });
+                    }
+                }
+                // Direct recursion by name (driver call-graph check
+                // is the backstop for indirect cycles).
+                if name == self.method {
+                    if let Expr::Path(p) = &*c.receiver {
+                        if p.path.is_ident("self") {
+                            self.scan.findings.push(format!(
+                                "recursion in synth action `{}`; the subset call \
+                                 graph must be acyclic",
+                                self.method
+                            ));
+                        }
+                    }
+                }
+                self.expr(&c.receiver);
+                for a in &c.args {
+                    self.expr(a);
+                }
+            }
+            Expr::Call(c) => {
+                if let Expr::Path(p) = &*c.func {
+                    let segs: Vec<String> =
+                        p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                    if segs.len() >= 2
+                        && segs[segs.len() - 2] == "Self"
+                        && segs[segs.len() - 1] == self.method
+                    {
+                        self.scan.findings.push(format!(
+                            "recursion in synth action `{}`; the subset call \
+                             graph must be acyclic",
+                            self.method
+                        ));
+                    }
+                }
+                self.expr(&c.func);
+                for a in &c.args {
+                    self.expr(a);
+                }
+            }
+            Expr::Lit(l) => {
+                if let Lit::Float(_) = l.lit {
+                    self.scan.findings.push(format!(
+                        "float literal in synth action `{}`; floats have no MVP \
+                         datapath lowering (carry Bits<32>/Bits<64> plus a \
+                         blackbox FP unit)",
+                        self.method
+                    ));
+                }
+            }
+            Expr::Macro(m) => self.macro_call(&m.mac),
+            Expr::Array(a) => a.elems.iter().for_each(|e| self.expr(e)),
+            Expr::Assign(a) => {
+                self.expr(&a.left);
+                self.expr(&a.right);
+            }
+            Expr::Await(a) => self.expr(&a.base),
+            Expr::Block(b) => self.block(&b.block),
+            Expr::Cast(c) => self.expr(&c.expr),
+            Expr::Closure(c) => self.expr(&c.body),
+            Expr::Const(c) => self.block(&c.block),
+            Expr::Field(f) => self.expr(&f.base),
+            Expr::Group(g) => self.expr(&g.expr),
+            Expr::If(i) => {
+                self.expr(&i.cond);
+                self.block(&i.then_branch);
+                if let Some((_, e)) = &i.else_branch {
+                    self.expr(e);
+                }
+            }
+            Expr::Index(i) => {
+                self.expr(&i.expr);
+                self.expr(&i.index);
+            }
+            Expr::Let(l) => self.expr(&l.expr),
+            Expr::Paren(p) => self.expr(&p.expr),
+            Expr::Range(r) => {
+                if let Some(e) = &r.start {
+                    self.expr(e);
+                }
+                if let Some(e) = &r.end {
+                    self.expr(e);
+                }
+            }
+            Expr::Reference(r) => self.expr(&r.expr),
+            Expr::Repeat(r) => {
+                self.expr(&r.expr);
+                self.expr(&r.len);
+            }
+            Expr::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.expr(e);
+                }
+            }
+            Expr::Struct(st) => {
+                for f in &st.fields {
+                    self.expr(&f.expr);
+                }
+                if let Some(rest) = &st.rest {
+                    self.expr(rest);
+                }
+            }
+            Expr::TryBlock(t) => self.block(&t.block),
+            Expr::Tuple(t) => t.elems.iter().for_each(|e| self.expr(e)),
+            Expr::Unary(u) => self.expr(&u.expr),
+            Expr::Unsafe(u) => self.block(&u.block),
+            _ => {}
+        }
+    }
+}
+
+/// Scan one action body (and guard) for synth-subset findings,
+/// div/mod sites, and notes.
+fn synth_scan(method: &str, block: &syn::Block, guard: Option<&Expr>) -> SynthScan {
+    let mut walker = SynthWalker { method, scan: SynthScan::default() };
+    if let Some(g) = guard {
+        walker.expr(g);
+    }
+    walker.block(block);
+    walker.scan
+}
+
+/// Registration tokens for collected div/mod sites + notes.
+fn divmod_tokens(
+    component: &str,
+    action: &str,
+    scan: &SynthScan,
+) -> (TokenStream2, TokenStream2) {
+    let sites: Vec<TokenStream2> = scan
+        .divmod
+        .iter()
+        .map(|s| {
+            let op = format_ident!("{}", s.op);
+            let dc = s.divisor_const;
+            let source = &s.source;
+            quote!(::ratchet::DivModSite {
+                component: #component.to_string(),
+                action: #action.to_string(),
+                op: ::ratchet::DivModOp::#op,
+                operand_width: None,
+                divisor_const: Some(#dc),
+                source: #source.to_string(),
+            })
+        })
+        .collect();
+    let notes: Vec<TokenStream2> =
+        scan.notes.iter().map(|n| quote!(#n.to_string())).collect();
+    (quote!(vec![#(#sites),*]), quote!(vec![#(#notes),*]))
 }
 
 /// Normalized type text for shape comparison (whitespace-insensitive).
@@ -1921,6 +2362,28 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 ));
             }
         }
+        // Synth subset (SV P0, D1/D2): banned type names in storage,
+        // payload, config, and caller port types of a synth/blackbox
+        // component. Plain handle fields are hierarchy links, not
+        // data, and are exempt (their generic argument names the
+        // child component). Alias-hidden forms are the driver's
+        // resolved-type walk.
+        if comp.synth != SynthKind::None {
+            let exempt = f.class == FieldClassKind::Plain
+                && !handle_types_in(&f.ty.to_token_stream()).is_empty();
+            if !exempt {
+                if let Some(b) = synth_banned_in(&f.ty.to_token_stream()) {
+                    return Err(Error::new_spanned(
+                        &f.name,
+                        synth_type_error(
+                            &comp.name.to_string(),
+                            &format!("field `{}`", f.name),
+                            &b,
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(d) = &f.default {
             if let Some(e) = check_default_expr(d) {
                 return Err(e);
@@ -2195,6 +2658,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 quote!(None)
             };
             let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
+            let fty = &f.ty;
             let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
             quote!({
                 let __cl_embedded = #probe;
@@ -2207,6 +2671,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     batch: #batch,
                     handle: !__cl_embedded.is_empty(),
                     embedded: __cl_embedded,
+                    layout: { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#fty>::new().__cl_layout() },
                 }
             })
         })
@@ -2287,6 +2752,13 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         .collect();
 
     let comp_name = name.to_string();
+    let synth_code = comp.synth.code();
+    let synth_tokens = comp.synth.tokens();
+    let synth_marker: TokenStream2 = match comp.synth {
+        SynthKind::Synth => quote!(#[cfg_attr(ratchet_driver, ratchet_cl::synth)]),
+        SynthKind::Blackbox => quote!(#[cfg_attr(ratchet_driver, ratchet_cl::blackbox)]),
+        SynthKind::None => quote!(),
+    };
     let gen_decl: TokenStream2 = if comp.generics.params.is_empty() {
         quote!()
     } else {
@@ -2296,12 +2768,19 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     Ok(quote!(
         #(#attrs)*
         #[cfg_attr(ratchet_driver, ratchet_cl::component)]
+        #synth_marker
         #vis struct #name #gen_decl #where_clause {
             #(#field_defs,)*
         }
 
         impl #impl_generics #name #ty_generics #where_clause {
             #(#field_class_consts)*
+
+            /// Synthesis class (SV P0, D1/D8): 0 unmarked, 1 synth,
+            /// 2 blackbox. `#[cl_impl]` subset findings assert
+            /// against this; it cannot see the struct.
+            #[doc(hidden)]
+            pub const __CL_SYNTH: u8 = #synth_code;
 
             /// Construct with classified fields initialized (state =
             /// defaults, pending invalid, next clear, caller unbound);
@@ -2339,6 +2818,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 let rc_clear = rc.clone();
                 let comp = reg.comp(
                     #comp_name,
+                    #synth_tokens,
                     fields,
                     vec![#(#trace_fields),*],
                     ::std::rc::Rc::new(move || rc_reset.borrow_mut().__cl_reset()),
@@ -2690,6 +3170,69 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             ));
             check_refs.push(quote!(let _ = Self::#cname;));
         }
+        // Synth subset (SV P0): scan the body+guard for subset
+        // findings, div/mod sites (D4 cost report), and notes.
+        // Findings become const assertions against `__CL_SYNTH`
+        // (this macro cannot see the struct marker): body rules
+        // gate on synth only (blackbox bodies are external SV,
+        // D8), callee port-type rules gate on synth-or-blackbox.
+        // Pure methods in the impl are helpers: `?`/return/loops
+        // are free there (SV function), so only callee/once/commit
+        // bodies are scanned for findings; div/mod sites are
+        // collected from all three action kinds.
+        let synth_scan = if kind == MethodKind::Pure {
+            SynthScan::default()
+        } else {
+            synth_scan(&mname_str, &m.block, callee_args.guard.as_ref())
+        };
+        if kind != MethodKind::Pure {
+            for (i, finding) in synth_scan.findings.iter().enumerate() {
+                let cname = format_ident!(
+                    "__CL_SYNTH_{}_{}",
+                    mname_str.trim_start_matches("r#"),
+                    i
+                );
+                let msg = format!("synth subset (SV P0): {finding}");
+                let span = mname.span();
+                check_consts.push(quote::quote_spanned!(span =>
+                    #[doc(hidden)]
+                    const #cname: () = assert!(Self::__CL_SYNTH != 1, #msg);
+                ));
+                check_refs.push(quote!(let _ = Self::#cname;));
+            }
+            // Callee port types (family index exempt: port identity,
+            // not data). Once/commit take no arguments; their return
+            // is unit by construction of the schedule.
+            if kind == MethodKind::Callee {
+                let port_args: &[(Ident, Type)] = if callee_args.family {
+                    &args[1.min(args.len())..]
+                } else {
+                    &args[..]
+                };
+                let mut sig_tokens = TokenStream2::new();
+                for (_, ty) in port_args {
+                    sig_tokens.extend(ty.to_token_stream());
+                }
+                sig_tokens.extend(ret_ty.to_token_stream());
+                if let Some(b) = synth_banned_in(&sig_tokens) {
+                    let cname = format_ident!(
+                        "__CL_SYNTH_PORT_{}",
+                        mname_str.trim_start_matches("r#")
+                    );
+                    let msg = synth_type_error(
+                        &mname_str,
+                        &format!("callee signature of `{mname_str}`"),
+                        &b,
+                    );
+                    let span = mname.span();
+                    check_consts.push(quote::quote_spanned!(span =>
+                        #[doc(hidden)]
+                        const #cname: () = assert!(Self::__CL_SYNTH == 0, #msg);
+                    ));
+                    check_refs.push(quote!(let _ = Self::#cname;));
+                }
+            }
+        }
         all_check_refs.extend(check_refs.iter().cloned());
         out_methods.extend(check_consts);
 
@@ -2700,6 +3243,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
         m_out.attrs = kept_attrs;
         // Driver marker (see field markers in expand_component).
         let marker: syn::Attribute = match kind {
+            MethodKind::Callee if callee_args.family => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_callee_family)]),
             MethodKind::Callee => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_callee)]),
             MethodKind::Once => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_once)]),
             MethodKind::Commit => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_commit)]),
@@ -2717,6 +3261,17 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
         }
         out_methods.push(m_out.to_token_stream());
 
+        let comp_display = match &*item_impl.self_ty {
+            Type::Path(p) => p
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_else(|| "component".to_string()),
+            _ => "component".to_string(),
+        };
+        let (divmod_toks, notes_toks) =
+            divmod_tokens(&comp_display, &mname_str, &synth_scan);
         match kind {
             MethodKind::Once | MethodKind::Commit => {
                 let summary = derived.summary_tokens();
@@ -2732,6 +3287,8 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                         #mname_str,
                         #kind_tokens,
                         #summary,
+                        #divmod_toks,
+                        #notes_toks,
                         ::std::rc::Rc::new(move || rc2.borrow_mut().#mname()),
                     );
                 }));
@@ -2751,7 +3308,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                 };
                 let family_bool = callee_args.family;
                 registrations.push(quote!(
-                    reg.method(comp, #mname_str, #summary, #guard_summary, #vis_tokens, #family_bool);
+                    reg.method(comp, #mname_str, #summary, #guard_summary, #vis_tokens, #family_bool, #divmod_toks, #notes_toks);
                 ));
 
                 // Guard + derived-rdy functions and method_ref constructor.
@@ -5383,6 +5940,193 @@ mod tests {
             assert!(msg.contains("interface-only access"), "{msg}");
         }
     }
+
+    // ---- SV P0 synth subset (macro layer) ----
+
+    fn synth_component_err(attr: TokenStream2, ts: TokenStream2) -> String {
+        expand_component_item(attr, ts)
+            .err()
+            .expect("expansion must fail")
+            .to_string()
+    }
+
+    #[test]
+    fn synth_usize_and_float_storage_rejected() {
+        for (ty, needle) in [(quote!(usize), "usize"), (quote!(f64), "f64")] {
+            let msg = synth_component_err(
+                quote!(synth),
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub x: #ty,
+                    }
+                ),
+            );
+            assert!(msg.contains("synth subset") && msg.contains(needle), "{msg}");
+        }
+        // Pending payload and caller port types are checked too.
+        let msg = synth_component_err(
+            quote!(synth),
+            quote!(
+                pub struct C {
+                    #[pending]
+                    pub req: Pending<usize>,
+                }
+            ),
+        );
+        assert!(msg.contains("usize"), "{msg}");
+        let msg = synth_component_err(
+            quote!(blackbox),
+            quote!(
+                pub struct C {
+                    #[caller]
+                    pub send: Caller<f32, ()>,
+                }
+            ),
+        );
+        assert!(msg.contains("f32"), "{msg}");
+        // Unmarked: the same fields are legal CL.
+        expand_component_item(
+            quote!(),
+            quote!(
+                pub struct C {
+                    #[state(default = 0)]
+                    pub x: usize,
+                    #[state(default = 0.0)]
+                    pub y: f64,
+                }
+            ),
+        )
+        .expect("unmarked component expands");
+        // Handle fields are hierarchy links, exempt from the scan.
+        expand_component_item(
+            quote!(synth),
+            quote!(
+                pub struct C {
+                    pub child: CompHandle<Child>,
+                    #[state(default = 0)]
+                    pub x: u32,
+                }
+            ),
+        )
+        .expect("synth top with handle field expands");
+    }
+
+    #[test]
+    fn synth_marker_recorded_and_unknown_arg_rejected() {
+        let out = expand_component_item(
+            quote!(synth),
+            quote!(
+                pub struct C {
+                    #[state(default = 0)]
+                    pub x: u32,
+                }
+            ),
+        )
+        .expect("synth expands")
+        .to_string();
+        assert!(out.contains("__CL_SYNTH : u8 = 1"), "{out}");
+        assert!(out.contains("ratchet_cl :: synth"), "{out}");
+        assert!(out.contains("SynthClass :: Synth"), "{out}");
+        let msg = synth_component_err(
+            quote!(fast),
+            quote!(pub struct C { #[state(default = 0)] pub x: u32 }),
+        );
+        assert!(msg.contains("unknown #[cl_component] argument"), "{msg}");
+        let msg = synth_component_err(
+            quote!(synth, blackbox),
+            quote!(pub struct C { #[state(default = 0)] pub x: u32 }),
+        );
+        assert!(msg.contains("at most one"), "{msg}");
+    }
+
+    #[test]
+    fn synth_body_findings_emit_const_assertions() {
+        // `?`, unbounded while, match guard, float
+        // literal: each becomes a const assertion gated on
+        // __CL_SYNTH == 1 (the impl macro cannot see the marker).
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[callee]
+                pub fn f(&mut self, v: Option<u64>) -> Option<u64> {
+                    let x = v?;
+                    Some(x)
+                }
+                #[once]
+                pub fn up(&mut self) {
+                    while self.x > 0 {
+                        self.x -= 1;
+                    }
+                    while self.flag {
+                        self.x -= 1;
+                    }
+                    let y = match self.x {
+                        0 => 1,
+                        n if n > 3 => 2,
+                        _ => 3,
+                    };
+                    let z = 1.5;
+                }
+            }
+        ))
+        .expect("parse impl");
+        let out = expand_impl(&item).expect("expansion ok").to_string();
+        for needle in [
+            "__CL_SYNTH_f_0",
+            "__CL_SYNTH_up_0",
+            "unbounded `while`",
+            "match guard",
+            "float literal",
+        ] {
+            assert!(out.contains(needle), "missing {needle}: {out}");
+        }
+        // Bounded while produced no finding: exactly the findings
+        // above (while-unbounded, guard, float = 3). Direct action
+        // recursion is already banned by the §2 call restriction;
+        // helper recursion reachable from synth is the driver's
+        // call-graph check (fixture synth-recursion).
+        assert!(out.contains("__CL_SYNTH_up_2"), "{out}");
+        assert!(!out.contains("__CL_SYNTH_up_3"), "{out}");
+    }
+
+    #[test]
+    fn synth_callee_port_type_assertion_and_family_exempt() {
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[callee]
+                pub fn f(&mut self, v: usize) { self.x = v as u32; }
+                #[callee(family)]
+                pub fn g(&mut self, idx: usize, v: u64) { self.req[idx].set(v); }
+            }
+        ))
+        .expect("parse impl");
+        let out = expand_impl(&item).expect("expansion ok").to_string();
+        assert!(out.contains("__CL_SYNTH_PORT_f"), "{out}");
+        assert!(!out.contains("__CL_SYNTH_PORT_g"), "{out}");
+        assert!(out.contains("action_callee_family"), "{out}");
+    }
+
+    #[test]
+    fn divmod_sites_and_assert_note_collected() {
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let q = self.x / 3;
+                    let r = self.x % self.d;
+                    assert!(self.send.try_call(q).is_some());
+                    self.y = q + r;
+                }
+            }
+        ))
+        .expect("parse impl");
+        let out = expand_impl(&item).expect("expansion ok").to_string();
+        assert!(out.contains("DivModOp :: Div"), "{out}");
+        assert!(out.contains("DivModOp :: Mod"), "{out}");
+        assert!(out.contains("divisor_const : Some (true)"), "{out}");
+        assert!(out.contains("divisor_const : Some (false)"), "{out}");
+        assert!(out.contains("side-effecting assert"), "{out}");
+    }
 }
 
 // ============================ waveform tracing (§9.1) ============================
@@ -6070,7 +6814,80 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
         }
     };
 
+    // SV packed layout (P0): the same derive that flattens a payload
+    // for tracing also derives its `SvLayout`, so synth payload
+    // structs/enums have layout facts without a second derive.
+    // `None` when any field layout is unknown (usize/float field,
+    // foreign type) — the subset checks reject those in synth
+    // storage; unmarked payloads are unaffected.
+    let mut sv_generics = input.generics.clone();
+    for param in &mut sv_generics.params {
+        if let syn::GenericParam::Type(t) = param {
+            let already = t.bounds.iter().any(|b| {
+                matches!(b, syn::TypeParamBound::Trait(tr)
+                    if tr.path.segments.last().is_some_and(|s| s.ident == "SvLayout"))
+            });
+            if !already {
+                t.bounds.push(syn::parse_quote!(::ratchet::SvLayout));
+            }
+        }
+    }
+    let (sv_impl_generics, sv_ty_generics, sv_where_clause) =
+        sv_generics.split_for_impl();
+    let name_str = name.to_string();
+    let sv_layout_body: TokenStream2 = match &input.data {
+        syn::Data::Struct(data) => {
+            let fields = fields_of(&data.fields);
+            let parts: Vec<TokenStream2> = fields
+                .iter()
+                .map(|(seg, ty, _, _)| {
+                    quote!((#seg.to_string(), { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#ty>::new().__cl_layout()? }))
+                })
+                .collect();
+            quote!(::std::option::Option::Some(
+                ::ratchet::TypeLayout::struct_of(#name_str, vec![#(#parts),*])
+            ))
+        }
+        syn::Data::Enum(data) => {
+            let parts: Vec<TokenStream2> = data
+                .variants
+                .iter()
+                .map(|v| {
+                    let vname = v.ident.to_string();
+                    let fields = fields_of(&v.fields);
+                    if fields.is_empty() {
+                        quote!((#vname.to_string(), ::std::option::Option::None))
+                    } else if fields.len() == 1 {
+                        let ty = &fields[0].1;
+                        quote!((#vname.to_string(), ::std::option::Option::Some(
+                            { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#ty>::new().__cl_layout()? }
+                        )))
+                    } else {
+                        let tys: Vec<&Type> =
+                            fields.iter().map(|f| &f.1).collect();
+                        let elems: Vec<TokenStream2> = tys
+                            .iter()
+                            .map(|ty| quote!({ use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#ty>::new().__cl_layout()? }))
+                            .collect();
+                        quote!((#vname.to_string(), ::std::option::Option::Some(
+                            ::ratchet::TypeLayout::tuple_of(vec![#(#elems),*])
+                        )))
+                    }
+                })
+                .collect();
+            quote!(::std::option::Option::Some(
+                ::ratchet::TypeLayout::enum_of(#name_str, vec![#(#parts),*])
+            ))
+        }
+        syn::Data::Union(_) => quote!(::std::option::Option::None),
+    };
+
     Ok(quote!(
+        impl #sv_impl_generics ::ratchet::SvLayout for #name #sv_ty_generics #sv_where_clause {
+            fn sv_layout() -> ::std::option::Option<::ratchet::TypeLayout> {
+                #sv_layout_body
+            }
+        }
         impl #impl_generics ::ratchet::TraceValue for #name #ty_generics #where_clause {
             fn trace_describe(
                 path: &mut ::std::vec::Vec<::std::string::String>,
@@ -6111,9 +6928,43 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
 // shell (`ratchet-macros`). A future compiler driver would call the
 // `expand_*` functions above on already-parsed items instead.
 
-/// Expand a `#[cl_component]` struct item.
-pub fn expand_component_item(item: TokenStream2) -> syn::Result<TokenStream2> {
-    let comp: CompStruct = syn::parse2(item)?;
+/// Expand a `#[cl_component]` struct item. `attr` carries the
+/// optional `synth` / `blackbox` marker (D1/D8).
+pub fn expand_component_item(
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    let mut comp: CompStruct = syn::parse2(item)?;
+    if !attr.is_empty() {
+        let idents: Vec<Ident> = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<Ident, Token![,]>::parse_terminated,
+            attr,
+        )?
+        .into_iter()
+        .collect();
+        for ident in &idents {
+            match ident.to_string().as_str() {
+                "synth" if comp.synth == SynthKind::None => comp.synth = SynthKind::Synth,
+                "blackbox" if comp.synth == SynthKind::None => {
+                    comp.synth = SynthKind::Blackbox
+                }
+                "synth" | "blackbox" => {
+                    return Err(Error::new_spanned(
+                        ident,
+                        "#[cl_component] takes at most one of `synth` / `blackbox`",
+                    ));
+                }
+                other => {
+                    return Err(Error::new_spanned(
+                        ident,
+                        format!(
+                            "unknown #[cl_component] argument `{other}` (expected                              `synth` or `blackbox`, D1/D8)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     expand_component(&comp)
 }
 

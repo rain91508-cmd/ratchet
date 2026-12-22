@@ -1,5 +1,12 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.11)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.12)
 
+v0.12 (2026-12-22): CL→RTL generation unparked (§11 item 1, ruling
+2026-12-22, D1–D10 in `docs/SV_EXPLORATION.md` §11): synthesizable
+subset defined in that report, to be folded into a future §13; P0
+(subset checker + layout) landed — `#[cl_component(synth)]` /
+`#[cl_component(blackbox)]` markers, macro + driver subset checks,
+elaboration closure, packed-layout API, mandatory div/mod cost
+report. No emitter yet (P1).
 v0.11 (2026-12-22): batch occupancy as control state **[ruling A]** —
 `PendingBatch<T, N>` (§1): `len()` is guard-readable, derived `rdy`
 includes capacity, entries stay payload (§3); push/drain/len-test
@@ -1616,13 +1623,33 @@ header's end-time is finalized at finish, as the format requires).
 
 ## 11. Open issues
 
-1. CL→RTL bridging (PyMTL3's manual adapter components): out of
-   scope until the RTL spec exists. **Parked by ruling
-   (2026-12-21)** — nothing in this spec is written for bridging's
-   sake. Expected mappings, noted as expectations and not
-   commitments: callee interface ↔ ready/valid; `vis = bypass` ↔
-   combinational path, `vis = pipe` ↔ registered path; method
-   return value ↔ output data; pending slot ↔ skid buffer.
+1. CL→RTL generation: **unparked by ruling 2026-12-22** for the
+   restriction exploration (TODO item 2); the synthesizable subset
+   and lowering are defined in `docs/SV_EXPLORATION.md` and, once
+   the emitter lands, in a future §13. Decisions D1–D10 are ruled
+   there (§11): per-component `#[cl_component(synth)]` marker with
+   elaboration closure and a declared-blackbox escape;
+   `usize`/`isize` banned in storage/payload/ports; faults become
+   generated assertions; div/mod allowed with a mandatory cost
+   report; Poison is a no-reset register with an init assertion;
+   modules specialize per instance config; early `return` allowed,
+   `?` banned in the MVP; **asynchronous active-high reset**
+   (`clk` + async `rst`, state defaults are the async reset
+   values, equivalence under edge-aligned reset — CL reset stays
+   synchronous and consumes the cycle); syn-AST emitter in a new
+   `ratchet-sv` crate plus a driver layout pass. P0 (subset
+   checker + layout, no emitter) is landed. The expected mappings
+   recorded here in 2026-12-21 — callee interface ↔ ready/valid,
+   `vis = bypass` ↔ combinational path, `vis = pipe` ↔ registered
+   path, method return ↔ output data, pending slot ↔ skid buffer —
+   are confirmed by the exploration with two corrections: `ready`
+   is versioned at the unique calling action's schedule point, so
+   a bypass slot's same-cycle refill bubble is preserved rather
+   than optimized away, and each textual `call`/`try_call`/`rdy`
+   evaluation site gets its own port group (ready/return are
+   versioned per site; the callee chains sites in program order).
+   Manual adapter components (PyMTL3 bridging) remain out of
+   scope; generation replaces them.
 
 Closed in v0.4, previously listed here: `Next<T>` semantics (§1);
 BypassQueueCL same-cycle visibility (bypass read, §7); `M == M`

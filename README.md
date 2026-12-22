@@ -96,7 +96,8 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   (rustc_private, pinned nightly-2026-12-22 in
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
-  `docs/SPEC.md` — the language spec (v0.11).
+  `docs/SPEC.md` — the language spec (v0.12). `docs/SV_EXPLORATION.md` —
+  SystemVerilog generation: synthesizable subset, lowering, D1–D10 rulings.
 - `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
   CL models with Ratchet.
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
@@ -115,6 +116,25 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   signal names, retire sequence from call strobes, filter, trace windows,
   opaque fallback). Example: `cargo run --example trace_pipeline --
   pipeline.fst` dumps the pipeline waveform for GTKWave/Surfer.
+
+## SystemVerilog generation (SV P0)
+
+CL→RTL generation is unparked (spec §11 item 1; exploration and
+D1–D10 rulings in `docs/SV_EXPLORATION.md`). P0 — subset checker +
+layout, no emitter yet — is landed: `#[cl_component(synth)]` /
+`#[cl_component(blackbox)]` markers, macro + driver subset checks
+(no `usize`/`isize`/float/`char` in synth storage/payload/ports,
+no `?`/unbounded loops/match guards/recursion in synth actions),
+elaboration closure over handle-held children, packed-layout API
+(`ratchet::sv`: MSB-first structs, enum tag+payload, `Option`,
+`Bits<N>`, arrays, pending/batch/next/poison; `#[derive(ClTrace)]`
+also derives `SvLayout`) plus the driver layout pass, and the
+mandatory div/mod cost report (`sim.sv_report()` after elaborate;
+the driver prints `ratchet-sv:` layout/cost lines whenever a marked
+component is checked). Stdlib corpus is marked synth 14/17
+(testbench sinks and the pipeline top unmarked). P1 is the
+single-component emitter in a new `ratchet-sv` crate with a
+CL-vs-SV equivalence harness.
 
 ## How it works
 
@@ -337,7 +357,8 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
 
 ## Deliberately left out
 
-Formal contracts / semantics (§12 noted-not-committed), RTL emission,
+Formal contracts / semantics (§12 noted-not-committed), the SV
+emitter itself (P1; P0 subset checker + layout landed, below),
 performance work, `line_trace` (FST tracing §9.1 covers waveform
 observability), FL level, per-index `vis` (deferred a′),
 index-aware summaries (widening stays, per ruling), multi-`#[cl_impl]`
