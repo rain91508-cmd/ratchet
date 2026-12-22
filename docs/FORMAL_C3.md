@@ -217,9 +217,11 @@ held). Prove times under load: pipe/register shapes
 <1 s, queues 6–30 s, CcFifo 27–63 s, TopCL 10–41 s.
 
 Corpus sweep (56 entries, 60 s/engine timeout; full
-table in the ledger): 21 proven both engines + BMC
-(20 in-sweep plus CcFifoCL, whose z3/BMC runs exceeded
-60 s under load but prove in the core test at 180 s),
+table in the ledger): 20 proven both engines + BMC
+(19 in-sweep plus CcFifoCL, whose z3/BMC runs exceeded
+60 s under load but prove in the core test at 180 s;
+four more proven post-sweep with family invariants,
+24 total),
 5 induction-FAIL without a component invariant
 (CcFifo variants, SyncFifo pair — BMC-clean where
 checked; four since proven with the family invariant,
@@ -232,3 +234,94 @@ plain-config specialization), 1 encode-refused
 (FpDivSqrtCL, pre-existing). No systematic query
 explosion: the Unknown set is three named shapes, not a
 class-wide blowup.
+
+## G3 — verdict
+
+C3 is complete: assertion emission and CL↔SV refinement
+both land on the G1 leaf-binding substrate, with the
+equivalence harness untouched as coverage for refused
+shapes. No kill criterion triggered:
+
+- Leaf binding needed only the additive
+  `expose_versions` option (default off); schedule
+  derivation and the D10 shape are unchanged, existing
+  SV verdicts unaffected.
+- Refinement queries did not explode systematically:
+  24 of 56 corpus components prove (both engines), the
+  Unknown set is three named shapes (GearboxCL,
+  PseudoLruCL, TrueLruCL) at a 60 s/engine timeout, and
+  every other non-proof is a named refusal or a named
+  invariant gap (SyncFifoBufferedCL), not solver blowup.
+- yosys/SymbiYosys are present and dialect-compatible
+  with the emitted monitor/miter RTL (two yosys limits
+  found and routed around: hierarchical references
+  misbind silently, part-select on compound operands is
+  rejected — observation ports and mask-form truncation
+  respectively).
+
+Coverage summary (56 corpus entries; per-shape table in
+`docs/FORMAL_C1_LEDGER.md` C3 section):
+
+| class | count |
+|---|---|
+| refinement proven (z3+cvc5 prove, BMC base) | 24 |
+| harness-only (induction invariant gap) | 1 |
+| Unknown, tabled (60 s/engine) | 3 |
+| refused by name at miter build (packed-slice / site-count) | 17 |
+| refused by name at SV emission (emitter limits) | 10 |
+| encode-refused (pre-existing) | 1 |
+
+Numbers: monitor differential 17 property traces,
+40–80 attempts each, per-cycle agreement; sby BMC true
+properties clean / planted fails (G1). Refinement prove
+times (loaded machine): pipe/register <1 s, queues
+6–30 s, CcFifo family 25–66 s, TopCL 10–41 s per
+engine; BMC base depth 6 comparable or faster except
+queues (~24 s). Formal tests 67/67 both profiles;
+ratchet-sv 97 passed with 2 pre-existing
+verilator-version failures reproduced on the pristine
+tree (`fst_leaf_diff_incr` FST hierarchy prefix,
+`p4_drain_top_equivalence` UNOPTFLAT-as-error).
+
+Judgment calls (accumulated): observation ports over
+hierarchical references/`bind`; registered state-leaf
+binding over `q` binding; monitor RTL + immediate
+assertions as the portable form, native SVA deferred
+(+0.5–1 pw, no consumer); `always(p)` per-attempt
+monitor semantics named against the evaluator;
+ret/arg equality under fire/attempt only (0-driven
+otherwise); component invariants supplied per family as
+induction strengthening rather than weakening the
+correspondence; unbound child callees tied valid=0 with
+a named note, matching the encoder assumption;
+tool-absent = skip-with-lines everywhere (failure only
+under `RATCHET_FORMAL_REQUIRE_TOOLS=1`).
+
+Open items, separable: packed-slice binding for
+composite arg/ret/caller-arg (16 shapes — the largest
+single unlock); ArbiterCL caller site-count
+correspondence (encoder textual sites vs emitter
+expanded instances); SyncFifoBufferedCL invariant;
+Gearbox/LRU Unknowns at longer timeout or with
+invariants; emission-refused shapes are emitter-side
+(synth opt-in, type inference, turbofish, plain-config
+specialization incl. TopPipelineCL `imem`); native-SVA
+emission if an external consumer appears. The
+StorageManager seam was not absorbed (out of scope, as
+briefed); SM refinement would first need packed-slice
+binding and its invariant-step Unknown resolved.
+
+C4 repricing (schedule invariance; fresh ruling
+required, not started): per-design SMT check 2–4 pw
+vs general elaborator theorem (AnTT/Lean) 10–25 pw, as
+briefed. C3 evidence moves the per-design price down,
+not up: the miter substrate (reference generation,
+correspondence clauses, two-engine sby discharge,
+invariant strengthening pattern) is exactly the
+machinery a per-design schedule-invariance check would
+reuse, and query costs on queue/FIFO/hierarchy shapes
+are tens of seconds, not timeouts. The general theorem
+price is unchanged by C3 — nothing here mechanizes the
+elaborator. Recommendation if C4 is ruled in: per-design
+check first (2–4 pw), theorem only if per-design
+verdicts need to transfer across parameterizations.
