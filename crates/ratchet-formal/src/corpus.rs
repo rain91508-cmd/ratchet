@@ -258,6 +258,14 @@ pub fn stdlib_sources(file: &str) -> Vec<&'static str> {
     };
     if file == "packet" {
         vec![main, helpers]
+    } else if file == "pipeline" {
+        // TopPipelineCL subcomponents include the lib queues.
+        vec![
+            main,
+            include_str!("../../ratchet-stdlib/src/lib.rs"),
+            packet,
+            helpers,
+        ]
     } else {
         // PacketBeat payload definitions live in packet.rs;
         // gearbox/packet-shaped payloads resolve from there.
