@@ -87,6 +87,35 @@ fn parse_attr_args(
     Ok(out)
 }
 
+/// Attributes allowed on checked items (§2): inert compiler
+/// attributes only. An unknown attribute could be a proc-macro that
+/// rewrites the item after Ratchet's expansion, replacing a checked
+/// body with unchecked code; `cfg_attr` is excluded for the same
+/// reason (it can inject such an attribute conditionally).
+const ATTR_WHITELIST: &[&str] = &[
+    "doc", "cfg", "allow", "derive", "inline", "cold", "must_use",
+    "deprecated", "non_exhaustive", "repr",
+];
+
+fn check_attrs(attrs: &[Attribute]) -> syn::Result<()> {
+    for attr in attrs {
+        match attr_ident(attr).as_deref() {
+            Some(name) if ATTR_WHITELIST.contains(&name) => {}
+            other => {
+                return Err(Error::new_spanned(
+                    attr,
+                    format!(
+                        "purity (§2): attribute `#[{}]` on a checked item is not                          whitelisted; an attribute macro could rewrite the item                          after checking. Allowed: {}",
+                        other.unwrap_or("?"),
+                        ATTR_WHITELIST.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn attr_ident(attr: &Attribute) -> Option<String> {
     // Last segment, so #[ratchet::pending] and #[pending] both work.
     attr.path().segments.last().map(|seg| seg.ident.to_string())
@@ -130,6 +159,11 @@ struct Derived {
     // (field, elem, summary-descriptor path). Generated summary code
     // invokes the descriptor to charge the helper's derived ops.
     helper_calls: Vec<(String, ElemKind, TokenStream2)>,
+    // Summary-descriptor paths of every checked-helper call in the
+    // body, value-returning included. Generated code references each
+    // descriptor as a function pointer, so a call into an unannotated
+    // `mod pure` fails to compile for every form, not only `&mut`.
+    descriptor_refs: Vec<TokenStream2>,
     consume_before_set: Vec<(String, ElemKind)>,
     // (field, elem, op, top_level, order) for dominance approximation
     op_seq: Vec<(String, ElemKind, &'static str, bool, usize)>,
@@ -194,6 +228,20 @@ impl Derived {
             #(#parts)*
             s
         })
+    }
+
+    /// Statements referencing every checked-helper descriptor the
+    /// body called, as function pointers. Prepended to the emitted
+    /// method/guard body so an unannotated `mod pure` fails to
+    /// compile for value-returning helpers too (§2).
+    fn descriptor_ref_stmts(&self) -> Vec<TokenStream2> {
+        self.descriptor_refs
+            .iter()
+            .map(|desc| {
+                quote!(let _ = #desc
+                    as fn(&mut ::ratchet::Summary, &str, ::ratchet::Elem);)
+            })
+            .collect()
     }
 
     fn has_slot_ops(&self) -> bool {
@@ -296,6 +344,9 @@ fn check_call_target(func: &Expr) -> Option<Error> {
             if segs.len() == 1 && matches!(segs[0].as_str(), "Some" | "Ok" | "Err") {
                 return None; // language value constructors
             }
+            if segs.len() == 2 && segs[0] == "Bits" {
+                return None; // Bits<N> constructors: plain-data value construction (§1)
+            }
             err(format!(
                 "purity (§2): call `{}` in a CL body must be spelled \
                  `pure::foo(...)` or `pure::Msg::decode(...)` (helper in a \
@@ -313,6 +364,206 @@ fn check_call_target(func: &Expr) -> Option<Error> {
         ),
     }
 }
+
+/// Method names a CL body or checked helper may call on a plain value
+/// (§2, fully-enforced purity): known-pure operations only. A method
+/// call is otherwise an unchecked body behind a receiver — the
+/// payload-type method that mutates a global is exactly the PyMTL3
+/// bite. Slot/interface operations on `self` fields and on the
+/// tracked `&mut` parameter are handled separately; anything else
+/// must be a `pure::` free function or a component pure method.
+const READ_METHODS: &[&str] = &[
+    // arithmetic / numeric queries
+    "min", "max", "clamp", "abs", "signum", "is_positive", "is_negative",
+    "pow", "ilog2", "count_ones", "count_zeros", "leading_zeros",
+    "trailing_zeros", "rotate_left", "rotate_right", "swap_bytes",
+    "to_be", "to_le", "from_be", "from_le",
+    // container / slice queries
+    "len", "is_empty", "contains", "starts_with", "ends_with", "first",
+    "last", "get", "as_slice", "iter",
+    // Option / Result queries
+    "is_some", "is_none", "is_ok", "is_err", "unwrap", "expect",
+    "unwrap_or", "unwrap_or_default", "copied", "cloned",
+    // value copies / conversions
+    "clone", "into_iter",
+    // Bits<N> operations (§1): plain-data value methods
+    "to_u64", "to_u128", "to_i128", "to_bool", "is_zero", "width",
+    "slice", "concat", "zext", "sext", "sign_extend",
+    // iterator adapters (inline closures are walked by the same rules)
+    "map", "filter", "filter_map", "fold", "scan", "for_each", "count",
+    "sum", "product", "collect", "enumerate", "zip", "chain", "rev",
+    "take", "skip", "take_while", "skip_while", "any", "all", "find",
+    "position",
+];
+
+/// Mutating container methods allowed only on a plain local value
+/// (never on a `self` field or the tracked parameter, where the
+/// mutation would be invisible to the derived summary).
+const LOCAL_MUT_METHODS: &[&str] = &[
+    "push", "pop", "insert", "remove", "clear", "truncate", "extend",
+    "append", "sort", "sort_by_key", "reverse", "swap", "fill", "resize",
+    "retain", "dedup", "set", // Bits<N>::set on a plain local (§1)
+];
+
+fn is_read_method(name: &str) -> bool {
+    READ_METHODS.contains(&name)
+        || name.starts_with("wrapping_")
+        || name.starts_with("saturating_")
+        || name.starts_with("checked_")
+        || name.starts_with("overflowing_")
+}
+
+fn is_local_mut_method(name: &str) -> bool {
+    LOCAL_MUT_METHODS.contains(&name)
+}
+
+/// Macros allowed in CL bodies and checked helpers (§2): the macro
+/// name is whitelisted and its arguments are parsed and walked as
+/// expressions by the same rules. Any other macro invocation can
+/// expand to arbitrary unchecked code and is rejected.
+const MACRO_WHITELIST: &[&str] = &[
+    "assert", "debug_assert", "assert_eq", "debug_assert_eq", "assert_ne",
+    "debug_assert_ne", "panic", "unreachable", "todo", "unimplemented",
+    // No `format!` / `vec!`: both materialize a heap temporary
+    // (String / Vec), and temporaries are fixed-size plain data
+    // (§2) — the driver rejects the local type; this is the
+    // friendly compile-time error for the same rule.
+];
+
+fn check_macro(mac: &syn::Macro) -> Result<Vec<Expr>, Error> {
+    let segs: Vec<String> = mac
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if segs.len() != 1 || !MACRO_WHITELIST.contains(&segs[0].as_str()) {
+        return Err(Error::new_spanned(
+            mac,
+            format!(
+                "purity (§2): macro `{}!` in a CL body or #[cl_pure] function \
+                 is not whitelisted; a macro expansion is unchecked code. \
+                 Allowed: {}",
+                segs.join("::"),
+                MACRO_WHITELIST.join(", ")
+            ),
+        ));
+    }
+    let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
+    if let Ok(exprs) = parser.parse2(mac.tokens.clone()) {
+        return Ok(exprs.into_iter().collect());
+    }
+    Err(Error::new_spanned(
+        mac,
+        "purity (§2): macro arguments must be comma-separated expressions \
+         so they can be checked by the same rules as the body",
+    ))
+}
+
+/// Root path of a place/receiver expression, following field, index,
+/// deref, paren, and group steps: `COUNTER` in `COUNTER.fetch_add(..)`,
+/// `self` in `self.buf.len()`. `None` if the root is not a path
+/// (a call result, a literal, a range, ...).
+fn root_path(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Path(p) => Some(
+            p.path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect(),
+        ),
+        Expr::Field(f) => root_path(&f.base),
+        Expr::Index(i) => root_path(&i.expr),
+        Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => root_path(&u.expr),
+        Expr::Paren(p) => root_path(&p.expr),
+        Expr::Group(g) => root_path(&g.expr),
+        Expr::MethodCall(mc) => root_path(&mc.receiver),
+        _ => None,
+    }
+}
+
+fn is_screaming(name: &str) -> bool {
+    name.len() > 1
+        && name.chars().any(|c| c.is_ascii_uppercase())
+        && !name.chars().any(|c| c.is_ascii_lowercase())
+}
+
+fn is_capitalized(name: &str) -> bool {
+    name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+}
+
+/// Path-expression rule (§2): a value path in a body or checked helper
+/// is a local, a single-segment const, or `Type::Variant` /
+/// `Type::CONST` (both segments capitalized). A longer path
+/// (`std::f64::consts::PI`, `crate::config::MAX`) or a module path
+/// (`config::MAX`) reads a static/const from unchecked code and is
+/// rejected. Syntactic ceiling, recorded in §2: a single-segment
+/// SCREAMING name and `Type::CONST` cannot be distinguished from a
+/// const/enum variant without type resolution; they are value reads
+/// only — mutation through them is closed by the method whitelist,
+/// the reference-escape rule, and the `unsafe` ban.
+fn check_path_expr(expr: &Expr) -> Option<Error> {
+    let Expr::Path(p) = expr else { return None };
+    if p.qself.is_some() {
+        return Some(Error::new_spanned(
+            expr,
+            "purity (§2): qualified path `<T as Trait>::...` in a CL body \
+             or #[cl_pure] function reads through a trait impl that is \
+             not macro-visible",
+        ));
+    }
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    let ok = segs.len() == 1
+        || (segs.len() == 2 && is_capitalized(&segs[0]) && is_capitalized(&segs[1]));
+    if ok {
+        None
+    } else {
+        Some(Error::new_spanned(
+            expr,
+            format!(
+                "purity (§2): path `{}` in a CL body or #[cl_pure] function \
+                 reads a static/const from unchecked code; only locals, \
+                 single-segment consts, and `Type::Variant` are allowed",
+                segs.join("::")
+            ),
+        ))
+    }
+}
+
+/// Does this type mention `dyn`, a bare fn pointer, `impl Trait`, or a
+/// raw pointer anywhere inside it? Those are dispatch/function-value
+/// channels a syntactic checker cannot see through.
+fn type_has_dispatch(ty: &Type) -> bool {
+    match ty {
+        Type::TraitObject(_) | Type::BareFn(_) | Type::ImplTrait(_) | Type::Ptr(_) => true,
+        Type::Paren(p) => type_has_dispatch(&p.elem),
+        Type::Group(g) => type_has_dispatch(&g.elem),
+        Type::Reference(r) => type_has_dispatch(&r.elem),
+        Type::Slice(s) => type_has_dispatch(&s.elem),
+        Type::Array(a) => type_has_dispatch(&a.elem),
+        Type::Tuple(t) => t.elems.iter().any(type_has_dispatch),
+        Type::Path(p) => p.path.segments.iter().any(|seg| match &seg.arguments {
+            syn::PathArguments::AngleBracketed(args) => args.args.iter().any(|a| match a {
+                syn::GenericArgument::Type(t) => type_has_dispatch(t),
+                syn::GenericArgument::AssocType(at) => type_has_dispatch(&at.ty),
+                _ => false,
+            }),
+            syn::PathArguments::Parenthesized(args) => {
+                args.inputs.iter().any(type_has_dispatch)
+                    || matches!(&args.output, syn::ReturnType::Type(_, t) if type_has_dispatch(t))
+            }
+            syn::PathArguments::None => false,
+        }),
+        _ => false,
+    }
+}
+
 
 impl Deriver {
     fn elem_of_index(&self, expr: &Expr) -> ElemKind {
@@ -385,20 +636,34 @@ impl Deriver {
                 }
             }
             syn::Stmt::Expr(expr, _) => self.walk_expr(expr, top),
-            syn::Stmt::Macro(m) => self.walk_macro_tokens(&m.mac.tokens),
-            syn::Stmt::Item(_) => {}
+            syn::Stmt::Macro(m) => self.walk_macro(&m.mac),
+            syn::Stmt::Item(item) => {
+                self.errors.push(Error::new_spanned(
+                    item,
+                    "purity (§2): item declarations (fn/static/mod/use/type/const)                      inside a CL body are not macro-visible; helpers belong in a                      #[cl_pure] module or as component pure methods",
+                ));
+            }
         }
     }
 
-    fn walk_macro_tokens(&mut self, tokens: &TokenStream2) {
-        // Best effort: parse macro arguments as comma-separated
-        // expressions (covers assert!(...), debug_assert!(...)).
-        let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
-        if let Ok(exprs) = parser.parse2(tokens.clone()) {
-            for e in &exprs {
-                self.walk_expr(e, false);
+    fn walk_macro(&mut self, mac: &syn::Macro) {
+        match check_macro(mac) {
+            Ok(exprs) => {
+                for e in &exprs {
+                    self.walk_expr(e, false);
+                }
             }
+            Err(e) => self.errors.push(e),
         }
+    }
+
+    fn method_err(&mut self, expr: &Expr, op: &str) {
+        self.errors.push(Error::new_spanned(
+            expr,
+            format!(
+                "purity (§2): method `.{op}()` in a CL body is not a slot/interface                  operation or a whitelisted pure method; a method body is unchecked                  code behind a receiver. Use a `pure::` helper or a component                  pure method (whitelist in README/spec §2)"
+            ),
+        ));
     }
 
     fn walk_expr(&mut self, expr: &Expr, top: bool) {
@@ -417,7 +682,12 @@ impl Deriver {
                                 ),
                             ));
                         }
-                        _ => {}
+                        Some(MethodKind::Pure) => {}
+                        None => {
+                            if !is_read_method(&op) {
+                                self.method_err(expr, &op);
+                            }
+                        }
                     }
                     for arg in &mc.args {
                         self.walk_expr(arg, false);
@@ -474,7 +744,12 @@ impl Deriver {
                             }
                         }
                         _ => {
-                            Derived::push_unique(&mut self.d.field_reads, field);
+                            if is_read_method(&op) {
+                                Derived::push_unique(&mut self.d.field_reads, field);
+                            } else {
+                                self.method_err(expr, &op);
+                                Derived::push_unique(&mut self.d.field_reads, field);
+                            }
                         }
                     }
                     // Index expression inside receiver may itself read fields.
@@ -486,12 +761,37 @@ impl Deriver {
                     }
                     return;
                 }
+                // Plain-value receiver: whitelisted pure methods only.
+                // A receiver rooted at `self` (sub-field chain) or at a
+                // SCREAMING path (static) gets the read tier only, and
+                // a static receiver is rejected outright.
+                let root = root_path(&mc.receiver);
+                let static_root = matches!(&root, Some(segs) if segs.len() == 1 && is_screaming(&segs[0]));
+                let self_root = matches!(&root, Some(segs) if segs.first().map(|s| s.as_str()) == Some("self"));
+                if static_root {
+                    self.errors.push(Error::new_spanned(
+                        expr,
+                        "purity (§2): method call on a static/global in a CL body;                          globals are unchecked state",
+                    ));
+                } else if !(is_read_method(&op)
+                    || (!self_root && is_local_mut_method(&op)))
+                {
+                    self.method_err(expr, &op);
+                }
                 self.walk_expr(&mc.receiver, false);
                 for arg in &mc.args {
                     self.walk_expr(arg, false);
                 }
             }
             Expr::Field(f) => {
+                if let Some(segs) = root_path(expr) {
+                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                        self.errors.push(Error::new_spanned(
+                            expr,
+                            "purity (§2): field access rooted at a static/global                              path in a CL body; globals are unchecked state",
+                        ));
+                    }
+                }
                 if let Some((field, _)) = self.self_field(expr) {
                     Derived::push_unique(&mut self.d.field_reads, field);
                 } else {
@@ -499,6 +799,14 @@ impl Deriver {
                 }
             }
             Expr::Index(idx) => {
+                if let Some(segs) = root_path(expr) {
+                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                        self.errors.push(Error::new_spanned(
+                            expr,
+                            "purity (§2): index access rooted at a static/global                              path in a CL body; globals are unchecked state",
+                        ));
+                    }
+                }
                 if let Some((field, _)) = self.self_field(expr) {
                     Derived::push_unique(&mut self.d.field_reads, field);
                 } else {
@@ -545,6 +853,14 @@ impl Deriver {
                 }
             }
             Expr::Reference(r) => {
+                if let Some(segs) = root_path(&r.expr) {
+                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                        self.errors.push(Error::new_spanned(
+                            expr,
+                            "purity (§2): reference to a static/global in a CL body;                              the reference would escape the checked body",
+                        ));
+                    }
+                }
                 if let Some((field, _)) = self.self_field(&r.expr) {
                     if r.mutability.is_some() {
                         // §2 single-field form: `&mut self.field` is
@@ -575,6 +891,18 @@ impl Deriver {
                     self.errors.push(e);
                 }
                 let pure_call = is_pure_path(&c.func);
+                if pure_call {
+                    if let Some(desc) = descriptor_path(&c.func) {
+                        if !self
+                            .d
+                            .descriptor_refs
+                            .iter()
+                            .any(|d| d.to_string() == desc.to_string())
+                        {
+                            self.d.descriptor_refs.push(desc);
+                        }
+                    }
+                }
                 for arg in &c.args {
                     // `pure::f(&mut self.field, ...)`: record the
                     // checked-helper call; the descriptor charges the
@@ -672,7 +1000,34 @@ impl Deriver {
             Expr::Group(g) => self.walk_expr(&g.expr, top),
             Expr::Unary(u) => self.walk_expr(&u.expr, false),
             Expr::Try(t) => self.walk_expr(&t.expr, false),
-            Expr::Await(a) => self.walk_expr(&a.base, false),
+            Expr::Await(a) => {
+                self.errors.push(Error::new_spanned(
+                    expr,
+                    "purity (§2): `.await` in a CL body; async suspension is                      not cycle semantics",
+                ));
+                self.walk_expr(&a.base, false);
+            }
+            Expr::Async(a) => {
+                self.errors.push(Error::new_spanned(
+                    expr,
+                    "purity (§2): async block in a CL body; async suspension                      is not cycle semantics",
+                ));
+                self.walk_block(&a.block, false);
+            }
+            Expr::Yield(y) => {
+                self.errors.push(Error::new_spanned(
+                    expr,
+                    "purity (§2): `yield` in a CL body",
+                ));
+                if let Some(e) = &y.expr {
+                    self.walk_expr(e, false);
+                }
+            }
+            Expr::Path(_) => {
+                if let Some(e) = check_path_expr(expr) {
+                    self.errors.push(e);
+                }
+            }
             Expr::Closure(c) => self.walk_expr(&c.body, false),
             Expr::Range(r) => {
                 if let Some(e) = &r.start {
@@ -682,7 +1037,7 @@ impl Deriver {
                     self.walk_expr(e, false);
                 }
             }
-            Expr::Macro(m) => self.walk_macro_tokens(&m.mac.tokens),
+            Expr::Macro(m) => self.walk_macro(&m.mac),
             _ => {}
         }
     }
@@ -967,7 +1322,55 @@ fn next_inner(ty: &Type) -> Option<Type> {
 }
 
 
+/// A `#[state(default = ...)]` expression is evaluated in generated
+/// construct/reset code, outside any checked body. Restrict it to
+/// value construction: literals, arrays/tuples/struct literals,
+/// arithmetic over those, field access on a plain root (`cfg.x`),
+/// casts, and const/enum paths. No calls, no macros, no references.
+fn check_default_expr(expr: &Expr) -> Option<Error> {
+    let err = |msg: &str| Some(Error::new_spanned(expr, msg.to_string()));
+    match expr {
+        Expr::Lit(_) => None,
+        Expr::Path(_) => check_path_expr(expr),
+        Expr::Array(a) => a.elems.iter().find_map(check_default_expr),
+        Expr::Repeat(r) => {
+            check_default_expr(&r.expr).or_else(|| check_default_expr(&r.len))
+        }
+        Expr::Tuple(t) => t.elems.iter().find_map(check_default_expr),
+        Expr::Struct(st) => st
+            .fields
+            .iter()
+            .find_map(|f| check_default_expr(&f.expr))
+            .or_else(|| st.rest.as_deref().and_then(check_default_expr)),
+        Expr::Field(f) => match root_path(expr) {
+            Some(segs)
+                if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) =>
+            {
+                err("purity (§2): state default reads a static/global path")
+            }
+            _ => check_default_expr(&f.base),
+        },
+        Expr::Index(i) => {
+            check_default_expr(&i.expr).or_else(|| check_default_expr(&i.index))
+        }
+        Expr::Unary(u) => check_default_expr(&u.expr),
+        Expr::Binary(b) => {
+            check_default_expr(&b.left).or_else(|| check_default_expr(&b.right))
+        }
+        Expr::Cast(c) => check_default_expr(&c.expr),
+        Expr::Paren(p) => check_default_expr(&p.expr),
+        Expr::Group(g) => check_default_expr(&g.expr),
+        _ => err(
+            "purity (§2): state default must be value construction (literal,              array, tuple, struct literal, arithmetic); calls and macros in              defaults run unchecked in generated construct/reset code",
+        ),
+    }
+}
+
 pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
+    check_attrs(&comp.attrs)?;
+    for f in &comp.fields {
+        check_attrs(&f.attrs)?;
+    }
     let name = &comp.name;
     let vis = &comp.vis;
     let attrs = &comp.attrs;
@@ -1020,8 +1423,19 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         next_pair.insert(fname, base);
     }
 
-    // Interior-mutability ban on classified payloads (§2).
+    // Interior-mutability ban on classified payloads (§2), dispatch /
+    // function-value / raw-pointer ban on every field, and checked
+    // default expressions.
     for f in &comp.fields {
+        if type_has_dispatch(&f.ty) {
+            return Err(Error::new_spanned(
+                &f.name,
+                format!(
+                    "purity (§2): field `{}` has a dyn/fn-pointer/impl-Trait/raw-pointer                      type; dispatch and function values are unchecked code channels",
+                    f.name
+                ),
+            ));
+        }
         if matches!(
             f.class,
             FieldClassKind::State | FieldClassKind::Pending | FieldClassKind::Next
@@ -1032,6 +1446,20 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     format!(
                         "interior-mutability type `{b}` in classified field `{}`: \
                          state/pending/next payloads are plain data (§2 purity ruling)",
+                        f.name
+                    ),
+                ));
+            }
+        }
+        if let Some(d) = &f.default {
+            if let Some(e) = check_default_expr(d) {
+                return Err(e);
+            }
+            if let Some(b) = banned_type_in(&d.to_token_stream()) {
+                return Err(Error::new_spanned(
+                    &f.name,
+                    format!(
+                        "purity (§2): interior-mutability type `{b}` in default of field `{}`",
                         f.name
                     ),
                 ));
@@ -1075,7 +1503,23 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             let f_vis = &f.vis;
             let f_name = &f.name;
             let f_ty = &f.ty;
-            quote!(#(#f_attrs)* #f_vis #f_name: #f_ty)
+            // Driver markers (compiler/ratchet-driver): inert unless
+            // the crate is compiled with `--cfg ratchet_driver`, in
+            // which case the rustc driver identifies components and
+            // field classes by these tool attributes after expansion.
+            let class_name = match f.class {
+                FieldClassKind::State => "state",
+                FieldClassKind::Pending => "pending",
+                FieldClassKind::Next => "next",
+                FieldClassKind::Caller => "caller",
+                FieldClassKind::Plain => "plain",
+            };
+            let marker = format_ident!("field_{}", class_name);
+            quote!(
+                #(#f_attrs)*
+                #[cfg_attr(ratchet_driver, ratchet_cl::#marker)]
+                #f_vis #f_name: #f_ty
+            )
         })
         .collect();
 
@@ -1316,6 +1760,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     };
     Ok(quote!(
         #(#attrs)*
+        #[cfg_attr(ratchet_driver, ratchet_cl::component)]
         #vis struct #name #gen_decl #where_clause {
             #(#field_defs,)*
         }
@@ -1379,6 +1824,7 @@ struct CalleeArgs {
 
 
 pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
+    check_attrs(&item_impl.attrs)?;
     // First pass: method kinds.
     let mut method_kinds: HashMap<String, MethodKind> = HashMap::new();
     for item in &item_impl.items {
@@ -1448,6 +1894,10 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             }
         }
 
+        if let Err(e) = check_attrs(&kept_attrs) {
+            errors.push(e);
+        }
+
         // Signature analysis.
         let mut inputs = m.sig.inputs.iter();
         let _self_arg = inputs.next();
@@ -1508,6 +1958,39 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
         errors.extend(deriver.errors);
         let derived = deriver.d;
 
+        // Interior-mutability type names anywhere in the body or guard
+        // (constructors, casts, turbofish, local annotations):
+        // `RefCell::new(..)`, `AtomicU64::new(..)`, `Rc::new(..)` are
+        // mutation channels no summary can see (§2).
+        if let Some(b) = banned_type_in(&m.block.to_token_stream()) {
+            errors.push(Error::new_spanned(
+                &m.sig,
+                format!(
+                    "purity (§2): interior-mutability type `{b}` in CL body `{mname_str}`"
+                ),
+            ));
+        }
+        if let Some(g) = &callee_args.guard {
+            if let Some(b) = banned_type_in(&g.to_token_stream()) {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "purity (§2): interior-mutability type `{b}` in guard of `{mname_str}`"
+                    ),
+                ));
+            }
+        }
+        if kind == MethodKind::Pure
+            && (!derived.field_writes.is_empty() || !derived.helper_mut.is_empty())
+        {
+            errors.push(Error::new_spanned(
+                &m.sig,
+                format!(
+                    "pure helper `{mname_str}` writes component fields; helpers may                      only read #[state] (§2) — the write would be invisible to the                      calling action's derived summary"
+                ),
+            ));
+        }
+
         if kind == MethodKind::Pure && derived.has_slot_ops() {
             errors.push(Error::new_spanned(
                 &m.sig,
@@ -1523,9 +2006,27 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             ));
         }
 
-        // Emit the method itself with class attrs stripped.
+        // Emit the method itself with class attrs stripped, with
+        // descriptor references prepended (§2: every pure:: call must
+        // resolve to a #[cl_pure]-emitted descriptor).
         let mut m_out = m.clone();
         m_out.attrs = kept_attrs;
+        // Driver marker (see field markers in expand_component).
+        let marker: syn::Attribute = match kind {
+            MethodKind::Callee => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_callee)]),
+            MethodKind::Once => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_once)]),
+            MethodKind::Commit => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_commit)]),
+            MethodKind::Pure => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::pure)]),
+        };
+        m_out.attrs.push(marker);
+        let ref_stmts = derived.descriptor_ref_stmts();
+        if !ref_stmts.is_empty() {
+            let orig_block = m_out.block.clone();
+            m_out.block = syn::parse_quote!({
+                #(#ref_stmts)*
+                #orig_block
+            });
+        }
         out_methods.push(m_out.to_token_stream());
 
         match kind {
@@ -1569,8 +2070,12 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                 let guard_fn = format_ident!("__cl_guard_{}", mname_str);
                 let rdy_fn = format_ident!("__cl_rdy_{}", mname_str);
                 let ref_fn = format_ident!("{}_ref", mname_str);
+                let guard_ref_stmts: Vec<TokenStream2> = guard_derived
+                    .as_ref()
+                    .map(|g| g.descriptor_ref_stmts())
+                    .unwrap_or_default();
                 let guard_expr_tokens: TokenStream2 = match &callee_args.guard {
-                    Some(g) => quote!(#g),
+                    Some(g) => quote!({ #(#guard_ref_stmts)* #g }),
                     None => quote!(true),
                 };
                 // Derived-rdy slot checks: set-writes minus consume-before-set.
@@ -1673,10 +2178,12 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                     let idx_ident = format_ident!("{}", family_param.as_ref().unwrap());
                     out_methods.push(quote!(
                         #[doc(hidden)]
+                        #[cfg_attr(ratchet_driver, ratchet_cl::action_guard)]
                         pub fn #guard_fn(&self, #idx_ident: usize) -> bool {
                             #guard_expr_tokens
                         }
                         #[doc(hidden)]
+                        #[cfg_attr(ratchet_driver, ratchet_cl::action_rdy)]
                         pub fn #rdy_fn(&self, #idx_ident: usize) -> bool {
                             self.#guard_fn(#idx_ident) && #derived_check
                         }
@@ -1701,10 +2208,12 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                 } else {
                     out_methods.push(quote!(
                         #[doc(hidden)]
+                        #[cfg_attr(ratchet_driver, ratchet_cl::action_guard)]
                         pub fn #guard_fn(&self) -> bool {
                             #guard_expr_tokens
                         }
                         #[doc(hidden)]
+                        #[cfg_attr(ratchet_driver, ratchet_cl::action_rdy)]
                         pub fn #rdy_fn(&self) -> bool {
                             self.#guard_fn() && #derived_check
                         }
@@ -1789,6 +2298,10 @@ pub struct PureCtx {
 struct PureFnInfo {
     ops: Vec<&'static str>,
     nested: Vec<TokenStream2>,
+    // Descriptor paths of every checked-helper call in the body
+    // (value-returning included), referenced from this function's
+    // descriptor so the checked-ness chain is transitive (§2).
+    refs: Vec<TokenStream2>,
 }
 
 fn descriptor_fn(vis: &Visibility, name: &Ident, info: &PureFnInfo) -> TokenStream2 {
@@ -1805,17 +2318,69 @@ fn descriptor_fn(vis: &Visibility, name: &Ident, info: &PureFnInfo) -> TokenStre
         })
         .collect();
     let nested = &info.nested;
+    let refs = &info.refs;
     quote!(
         #[doc(hidden)]
+        #[cfg_attr(ratchet_driver, ratchet_cl::descriptor)]
         #vis fn #desc_name(
             __cl_s: &mut ::ratchet::Summary,
             __cl_field: &str,
             __cl_elem: ::ratchet::Elem,
         ) {
+            #(let _ = #refs
+                as fn(&mut ::ratchet::Summary, &str, ::ratchet::Elem);)*
             __cl_s.charge_helper(__cl_field, __cl_elem, &[#(#ops),*]);
             #(#nested(__cl_s, __cl_field, __cl_elem);)*
         }
     )
+}
+
+/// `use` inside a #[cl_pure] module: type re-exports only
+/// (`pub use super::Token;`, `use ratchet::{Next, Pending};`).
+/// Re-exporting a function (`pub use std::fs::read;`) would let an
+/// unchecked body answer to a `pure::` spelling; glob imports hide
+/// what is imported. Both are rejected. A lowercase leaf is a
+/// function/const/module, a capitalized leaf is a type — the same
+/// syntactic convention as call paths.
+fn check_pure_use(tree: &syn::UseTree) -> syn::Result<()> {
+    match tree {
+        syn::UseTree::Path(p) => check_pure_use(&p.tree),
+        syn::UseTree::Name(n) => {
+            if is_capitalized(&n.ident.to_string()) {
+                Ok(())
+            } else {
+                Err(Error::new_spanned(
+                    n,
+                    "purity (§2): re-exporting a function/const/module from a \
+                     #[cl_pure] module would let unchecked code answer to a \
+                     `pure::` spelling; only type re-exports are allowed",
+                ))
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            if is_capitalized(&r.ident.to_string())
+                && is_capitalized(&r.rename.to_string())
+            {
+                Ok(())
+            } else {
+                Err(Error::new_spanned(
+                    r,
+                    "purity (§2): renamed re-export in a #[cl_pure] module must \
+                     rename a type to a type name",
+                ))
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                check_pure_use(t)?;
+            }
+            Ok(())
+        }
+        syn::UseTree::Glob(g) => Err(Error::new_spanned(
+            g,
+            "purity (§2): glob import in a #[cl_pure] module hides what is imported",
+        )),
+    }
 }
 
 pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
@@ -1825,6 +2390,7 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
             "#[cl_pure] requires an inline module body so every function is macro-visible (§2)",
         ));
     };
+    check_attrs(&module.attrs)?;
     let mut ctx = PureCtx::default();
     for item in items {
         match item {
@@ -1841,10 +2407,26 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
     }
     let mut out_items: Vec<TokenStream2> = Vec::new();
     for item in items {
+        let item_attrs: &[Attribute] = match item {
+            syn::Item::Fn(f) => &f.attrs,
+            syn::Item::Mod(m) => &m.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            syn::Item::Use(u) => &u.attrs,
+            syn::Item::Type(t) => &t.attrs,
+            syn::Item::Const(c) => &c.attrs,
+            syn::Item::Struct(st) => &st.attrs,
+            syn::Item::Enum(e) => &e.attrs,
+            _ => &[],
+        };
+        check_attrs(item_attrs)?;
         match item {
             syn::Item::Fn(f) => {
                 let info = check_pure_fn(f, &ctx)?;
-                out_items.push(f.to_token_stream());
+                let mut f_out = f.clone();
+                f_out
+                    .attrs
+                    .push(syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::pure)]));
+                out_items.push(f_out.to_token_stream());
                 out_items.push(descriptor_fn(&f.vis, &f.sig.ident, &info));
             }
             syn::Item::Mod(m) => {
@@ -1870,18 +2452,29 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                 ));
             }
             syn::Item::Macro(m) => {
-                let path: Vec<String> = m
-                    .mac
-                    .path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.to_string())
-                    .collect();
-                if path.iter().any(|s| s == "thread_local") {
+                return Err(Error::new_spanned(
+                    m,
+                    "purity (§2): macro invocation/definition in a #[cl_pure] module; \
+                     a macro expansion is unchecked code (thread-local state included)",
+                ));
+            }
+            syn::Item::Use(u) => {
+                check_pure_use(&u.tree)?;
+                out_items.push(item.to_token_stream());
+            }
+            syn::Item::Type(t) => {
+                if let Some(b) = banned_type_in(&t.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
-                        m,
-                        "purity (§2): thread-local state in a #[cl_pure] module is a \
-                         mutable global; pure helpers have no state",
+                        t,
+                        format!(
+                            "purity (§2): interior-mutability type `{b}` in #[cl_pure] type alias"
+                        ),
+                    ));
+                }
+                if type_has_dispatch(&t.ty) {
+                    return Err(Error::new_spanned(
+                        t,
+                        "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer type alias                          in #[cl_pure] module",
                     ));
                 }
                 out_items.push(item.to_token_stream());
@@ -1895,6 +2488,23 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                         ),
                     ));
                 }
+                if type_has_dispatch(&c.ty) {
+                    return Err(Error::new_spanned(
+                        c,
+                        "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer const                          in #[cl_pure] module",
+                    ));
+                }
+                // The initializer runs unchecked unless walked: only
+                // sibling/pure:: calls and value construction survive
+                // the same walk as a function body.
+                let mut walk = PureWalk {
+                    ctx: &ctx,
+                    tracked: Vec::new(),
+                    info: PureFnInfo::default(),
+                    op_seq: Vec::new(),
+                    order: 0,
+                };
+                walk.expr(&c.expr, false)?;
                 out_items.push(item.to_token_stream());
             }
             syn::Item::Struct(s) => {
@@ -1905,6 +2515,12 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                             format!(
                                 "purity (§2): interior-mutability type `{b}` in #[cl_pure] type"
                             ),
+                        ));
+                    }
+                    if type_has_dispatch(&field.ty) {
+                        return Err(Error::new_spanned(
+                            field,
+                            "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer field                              in #[cl_pure] type",
                         ));
                     }
                 }
@@ -1921,11 +2537,25 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                                 ),
                             ));
                         }
+                        if type_has_dispatch(&field.ty) {
+                            return Err(Error::new_spanned(
+                                field,
+                                "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer field \
+                                 in #[cl_pure] type",
+                            ));
+                        }
                     }
                 }
                 out_items.push(item.to_token_stream());
             }
-            _ => out_items.push(item.to_token_stream()),
+            other => {
+                return Err(Error::new_spanned(
+                    other,
+                    "purity (§2): this item kind is not allowed in a #[cl_pure] module; \
+                     only checked fns/impls, plain-data types, consts, type aliases, \
+                     nested inline modules, and type re-exports are macro-visible",
+                ));
+            }
         }
     }
     let attrs = &module.attrs;
@@ -1945,6 +2575,7 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
 /// body can call `pure::Msg::decode(...)` with `Msg` re-exported
 /// through a `#[cl_pure]` module.
 pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStream2> {
+    check_attrs(&imp.attrs)?;
     if imp.trait_.is_some() {
         return Err(Error::new_spanned(
             imp,
@@ -1975,7 +2606,11 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
                     block: Box::new(m.block.clone()),
                 };
                 let info = check_pure_fn(&fake, &ctx)?;
-                out_items.push(it.to_token_stream());
+                let mut m_out = m.clone();
+                m_out
+                    .attrs
+                    .push(syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::pure)]));
+                out_items.push(syn::ImplItem::Fn(m_out).to_token_stream());
                 out_items.push(descriptor_fn(&m.vis, &m.sig.ident, &info));
             }
             ImplItem::Const(c) => {
@@ -1987,9 +2622,48 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
                         ),
                     ));
                 }
+                if type_has_dispatch(&c.ty) {
+                    return Err(Error::new_spanned(
+                        c,
+                        "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer const \
+                         in #[cl_pure] impl",
+                    ));
+                }
+                let mut walk = PureWalk {
+                    ctx: &ctx,
+                    tracked: Vec::new(),
+                    info: PureFnInfo::default(),
+                    op_seq: Vec::new(),
+                    order: 0,
+                };
+                walk.expr(&c.expr, false)?;
                 out_items.push(it.to_token_stream());
             }
-            _ => out_items.push(it.to_token_stream()),
+            ImplItem::Type(t) => {
+                if let Some(b) = banned_type_in(&t.ty.to_token_stream()) {
+                    return Err(Error::new_spanned(
+                        t,
+                        format!(
+                            "purity (§2): interior-mutability type `{b}` in #[cl_pure] associated type"
+                        ),
+                    ));
+                }
+                if type_has_dispatch(&t.ty) {
+                    return Err(Error::new_spanned(
+                        t,
+                        "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer associated \
+                         type in #[cl_pure] impl",
+                    ));
+                }
+                out_items.push(it.to_token_stream());
+            }
+            other => {
+                return Err(Error::new_spanned(
+                    other,
+                    "purity (§2): this item kind is not allowed in a #[cl_pure] impl; \
+                     only checked methods, consts, and associated types are macro-visible",
+                ));
+            }
         }
     }
     let attrs = &imp.attrs;
@@ -2011,6 +2685,7 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
 /// its `&mut` parameter onward to a shared-reference helper must
 /// still charge that helper's reads).
 fn check_pure_fn(f: &syn::ItemFn, ctx: &PureCtx) -> syn::Result<PureFnInfo> {
+    check_attrs(&f.attrs)?;
     if f.sig.unsafety.is_some() {
         return Err(Error::new_spanned(
             &f.sig,
@@ -2032,6 +2707,13 @@ fn check_pure_fn(f: &syn::ItemFn, ctx: &PureCtx) -> syn::Result<PureFnInfo> {
                 }
             }
             syn::FnArg::Typed(t) => {
+                if type_has_dispatch(&t.ty) {
+                    return Err(Error::new_spanned(
+                        t,
+                        "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer parameter \
+                         in #[cl_pure] signature",
+                    ));
+                }
                 if let Some(b) = banned_type_in(&t.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
                         t,
@@ -2062,6 +2744,13 @@ fn check_pure_fn(f: &syn::ItemFn, ctx: &PureCtx) -> syn::Result<PureFnInfo> {
         ));
     }
     if let syn::ReturnType::Type(_, ty) = &f.sig.output {
+        if type_has_dispatch(ty) {
+            return Err(Error::new_spanned(
+                ty,
+                "purity (§2): dyn/fn-pointer/impl-Trait/raw-pointer return type \
+                 in #[cl_pure] signature",
+            ));
+        }
         if let Some(b) = banned_type_in(&ty.to_token_stream()) {
             return Err(Error::new_spanned(
                 ty,
@@ -2181,18 +2870,12 @@ impl PureWalk<'_> {
                          global; pure helpers have no state",
                     ));
                 }
-                syn::Stmt::Item(syn::Item::Macro(m)) => {
-                    if m.mac
-                        .path
-                        .segments
-                        .iter()
-                        .any(|s| s.ident == "thread_local")
-                    {
-                        return Err(Error::new_spanned(
-                            m,
-                            "purity (§2): thread-local state inside a #[cl_pure] function",
-                        ));
-                    }
+                syn::Stmt::Item(item) => {
+                    return Err(Error::new_spanned(
+                        item,
+                        "purity (§2): item declarations (fn/static/mod/use/type/const) \
+                         inside a #[cl_pure] function are not macro-visible",
+                    ));
                 }
                 syn::Stmt::Local(local) => {
                     if let syn::Pat::Type(pt) = &local.pat {
@@ -2214,34 +2897,10 @@ impl PureWalk<'_> {
                 }
                 syn::Stmt::Expr(e, _) => self.expr(e, top)?,
                 syn::Stmt::Macro(m) => {
-                    if m.mac
-                        .path
-                        .segments
-                        .iter()
-                        .any(|s| s.ident == "thread_local")
-                    {
-                        return Err(Error::new_spanned(
-                            m,
-                            "purity (§2): thread-local state inside a #[cl_pure] function",
-                        ));
-                    }
-                    // Macro arguments are token soup; still scan for
-                    // banned type names so RefCell::new(..) cannot hide
-                    // in a macro, and charge conservatively if the
-                    // tracked parameter is mentioned.
-                    if let Some(b) = banned_type_in(&m.mac.tokens) {
-                        return Err(Error::new_spanned(
-                            m,
-                            format!(
-                                "purity (§2): interior-mutability type `{b}` inside a macro in #[cl_pure] code"
-                            ),
-                        ));
-                    }
-                    if self.mentions_tracked(&m.mac.tokens) {
-                        self.push_op("All", false);
+                    for e in check_macro(&m.mac)? {
+                        self.expr(&e, false)?;
                     }
                 }
-                _ => {}
             }
         }
         Ok(())
@@ -2263,28 +2922,59 @@ impl PureWalk<'_> {
             )),
             Expr::Call(c) => self.call(c, top),
             Expr::MethodCall(mc) => {
+                let method = mc.method.to_string();
                 if self.is_tracked(&mc.receiver) {
-                    let op = match mc.method.to_string().as_str() {
-                        "set" => "Set",
-                        "consume" => "Consume",
-                        "try_consume" => "TryConsume",
-                        "peek" => "Peek",
-                        "valid" => "ValidTest",
-                        "consumed" => "ConsumedTest",
-                        "peek_mut" => "PayloadWrite",
-                        "take" => "Take",
-                        "get" => "Get",
-                        _ => "All",
+                    let op = match method.as_str() {
+                        "set" => Some("Set"),
+                        "consume" => Some("Consume"),
+                        "try_consume" => Some("TryConsume"),
+                        "peek" => Some("Peek"),
+                        "valid" => Some("ValidTest"),
+                        "consumed" => Some("ConsumedTest"),
+                        "peek_mut" => Some("PayloadWrite"),
+                        "take" => Some("Take"),
+                        "get" => Some("Get"),
+                        _ if is_read_method(&method) => Some("Read"),
+                        _ => None,
                     };
-                    // try_consume charges as a consume write, plus its
-                    // own mark for consume-before-set derivation.
-                    if op == "TryConsume" {
-                        self.push_op("Consume", top);
-                        self.push_op("TryConsume", top);
-                    } else {
-                        self.push_op(op, top);
+                    match op {
+                        Some("TryConsume") => {
+                            // Charges as a consume write, plus its own
+                            // mark for consume-before-set derivation.
+                            self.push_op("Consume", top);
+                            self.push_op("TryConsume", top);
+                        }
+                        Some(op) => self.push_op(op, top),
+                        None => {
+                            return Err(Error::new_spanned(
+                                expr,
+                                format!(
+                                    "purity (§2): method `.{method}()` on the tracked \
+                                     parameter in #[cl_pure] code is not a slot operation \
+                                     or a whitelisted pure method"
+                                ),
+                            ));
+                        }
                     }
                 } else {
+                    let root = root_path(&mc.receiver);
+                    let static_root = matches!(&root, Some(segs) if segs.len() == 1 && is_screaming(&segs[0]));
+                    if static_root {
+                        return Err(Error::new_spanned(
+                            expr,
+                            "purity (§2): method call on a static/global in #[cl_pure] code",
+                        ));
+                    }
+                    if !(is_read_method(&method) || is_local_mut_method(&method)) {
+                        return Err(Error::new_spanned(
+                            expr,
+                            format!(
+                                "purity (§2): method `.{method}()` in #[cl_pure] code is not \
+                                 a whitelisted pure method; a method body is unchecked \
+                                 code behind a receiver"
+                            ),
+                        ));
+                    }
                     self.expr(&mc.receiver, false)?;
                 }
                 for a in &mc.args {
@@ -2326,6 +3016,14 @@ impl PureWalk<'_> {
                 self.expr(&b.right, false)
             }
             Expr::Reference(r) => {
+                if let Some(segs) = root_path(&r.expr) {
+                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                        return Err(Error::new_spanned(
+                            expr,
+                            "purity (§2): reference to a static/global in #[cl_pure] code",
+                        ));
+                    }
+                }
                 if self.tracked_root(&r.expr) {
                     // A reference to the tracked parameter escaping
                     // into a local / return / data structure: its
@@ -2342,6 +3040,9 @@ impl PureWalk<'_> {
                 }
             }
             Expr::Path(_) => {
+                if let Some(e) = check_path_expr(expr) {
+                    return Err(e);
+                }
                 if self.is_tracked(expr) {
                     // Bare parameter value (aliasing / moving the
                     // reborrow): later uses through the alias are
@@ -2417,6 +3118,15 @@ impl PureWalk<'_> {
                 Ok(())
             }
             Expr::Field(f) => {
+                if let Some(segs) = root_path(expr) {
+                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                        return Err(Error::new_spanned(
+                            expr,
+                            "purity (§2): field access rooted at a static/global \
+                             path in #[cl_pure] code",
+                        ));
+                    }
+                }
                 if self.tracked_root(expr) {
                     self.push_op("Read", top);
                     Ok(())
@@ -2425,6 +3135,15 @@ impl PureWalk<'_> {
                 }
             }
             Expr::Index(i) => {
+                if let Some(segs) = root_path(expr) {
+                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                        return Err(Error::new_spanned(
+                            expr,
+                            "purity (§2): index access rooted at a static/global \
+                             path in #[cl_pure] code",
+                        ));
+                    }
+                }
                 if self.tracked_root(expr) {
                     self.push_op("Read", top);
                 } else {
@@ -2455,22 +3174,26 @@ impl PureWalk<'_> {
                 Ok(())
             }
             Expr::Macro(m) => {
-                if m.mac
-                    .path
-                    .segments
-                    .iter()
-                    .any(|s| s.ident == "thread_local")
-                {
-                    return Err(Error::new_spanned(
-                        m,
-                        "purity (§2): thread-local state inside a #[cl_pure] function",
-                    ));
-                }
-                if self.mentions_tracked(&m.mac.tokens) {
-                    self.push_op("All", false);
+                for e in check_macro(&m.mac)? {
+                    self.expr(&e, false)?;
                 }
                 Ok(())
             }
+            Expr::Async(a) => {
+                let _ = a;
+                Err(Error::new_spanned(
+                    expr,
+                    "purity (§2): async block in a #[cl_pure] function",
+                ))
+            }
+            Expr::Await(_) => Err(Error::new_spanned(
+                expr,
+                "purity (§2): `.await` in a #[cl_pure] function",
+            )),
+            Expr::Yield(_) => Err(Error::new_spanned(
+                expr,
+                "purity (§2): `yield` in a #[cl_pure] function",
+            )),
             _ => Ok(()),
         }
     }
@@ -2535,6 +3258,11 @@ impl PureWalk<'_> {
                 None
             }
         };
+        if let Some(d) = &desc {
+            if !self.info.refs.iter().any(|r| r.to_string() == d.to_string()) {
+                self.info.refs.push(d.clone());
+            }
+        }
         for a in &c.args {
             self.call_arg(a, desc.clone())?;
         }
@@ -2893,6 +3621,306 @@ mod tests {
         ))
         .expect("parse");
         expand_pure(&m).expect("expansion ok");
+    }
+
+    // ---- fully-enforced purity: residual-hole closures ----
+
+    #[test]
+    fn value_pure_call_references_descriptor() {
+        // Descriptor for every pure:: call: an unannotated `mod pure`
+        // has no __cl_summary_inc, so the emitted body fails to
+        // compile for value-returning helpers too.
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    self.x_next.set(pure::inc(self.x));
+                    let _ = pure::Msg::decode(self.x);
+                }
+            }
+        ))
+        .expect("parse");
+        let out = expand_impl(&item).expect("expansion ok").to_string();
+        assert!(out.contains("__cl_summary_inc"), "{out}");
+        assert!(out.contains("__cl_summary_decode"), "{out}");
+    }
+
+    #[test]
+    fn pure_reexport_fn_rejected_type_accepted() {
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub use std::fs::read;
+            }
+        ));
+        assert!(msg.contains("re-exporting a function"), "{msg}");
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub use std::fs::*;
+            }
+        ));
+        assert!(msg.contains("glob"), "{msg}");
+        let m: syn::ItemMod = syn::parse2(quote!(
+            pub mod pure {
+                use ratchet::{Next, Pending};
+                pub use super::Token;
+                pub fn inc(x: u64) -> u64 { x + 1 }
+            }
+        ))
+        .expect("parse");
+        expand_pure(&m).expect("type re-exports ok");
+    }
+
+    #[test]
+    fn macro_in_body_rejected_assert_accepted() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let _ = evil!();
+                }
+            }
+        ));
+        assert!(msg.contains("not whitelisted"), "{msg}");
+        // vec! / format! materialize heap temporaries: rejected
+        // with the same friendly error (driver rejects the local).
+        for body in [quote!(let _ = vec![1u64];), quote!(let _ = format!("x"); )] {
+            let msg = impl_err(quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        #body
+                    }
+                }
+            ));
+            assert!(msg.contains("not whitelisted"), "{msg}");
+        }
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    assert!(self.x > 0);
+                    assert_eq!(self.x, 1);
+                    self.x_next.set(self.x);
+                }
+            }
+        ))
+        .expect("parse");
+        expand_impl(&item).expect("whitelisted macros ok");
+    }
+
+    #[test]
+    fn macro_in_pure_fn_rejected() {
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub fn inc(x: u64) -> u64 { evil!(x) }
+            }
+        ));
+        assert!(msg.contains("not whitelisted"), "{msg}");
+    }
+
+    #[test]
+    fn static_and_unchecked_path_in_body_rejected() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    self.x_next.set(COUNTER.fetch_add(1, Ordering::SeqCst));
+                }
+            }
+        ));
+        assert!(msg.contains("static/global"), "{msg}");
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let _ = config::MAX;
+                }
+            }
+        ));
+        assert!(msg.contains("unchecked code"), "{msg}");
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let _ = std::f64::consts::PI;
+                }
+            }
+        ));
+        assert!(msg.contains("unchecked code"), "{msg}");
+    }
+
+    #[test]
+    fn payload_method_in_body_rejected_whitelist_accepted() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let m = Msg { v: 3 };
+                    self.x_next.set(m.evil());
+                }
+            }
+        ));
+        assert!(msg.contains("not a slot/interface"), "{msg}");
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let a = self.x.wrapping_add(1).min(10).max(0);
+                    let b: u64 = (0..3).map(|i| i + a).sum();
+                    let c = Some(b).unwrap_or(0);
+                    let mut v = [a, b, c];
+                    v.reverse();
+                    self.x_next.set(v.len() as u64);
+                }
+            }
+        ))
+        .expect("parse");
+        expand_impl(&item).expect("whitelisted methods ok");
+    }
+
+    #[test]
+    fn impure_closure_rejected() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let d: u64 = (0..3)
+                        .map(|_| COUNTER.fetch_add(1, Ordering::SeqCst))
+                        .sum();
+                    self.x_next.set(d);
+                }
+            }
+        ));
+        assert!(msg.contains("static/global"), "{msg}");
+    }
+
+    #[test]
+    fn pure_fn_payload_method_and_static_rejected() {
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub fn f(m: Msg) -> u64 { m.evil() }
+            }
+        ));
+        assert!(msg.contains("not a whitelisted pure method"), "{msg}");
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub fn f(x: u64) -> u64 {
+                    x + COUNTER.fetch_add(1, Ordering::SeqCst)
+                }
+            }
+        ));
+        assert!(msg.contains("static/global"), "{msg}");
+    }
+
+    #[test]
+    fn dyn_and_fn_pointer_fields_rejected() {
+        let msg = component_err(quote!(
+            pub struct C {
+                pub d: Box<dyn Trait>,
+            }
+        ));
+        assert!(msg.contains("dyn/fn-pointer"), "{msg}");
+        let msg = component_err(quote!(
+            pub struct C {
+                pub f: fn() -> u64,
+            }
+        ));
+        assert!(msg.contains("dyn/fn-pointer"), "{msg}");
+    }
+
+    #[test]
+    fn default_call_rejected() {
+        let msg = component_err(quote!(
+            pub struct C {
+                #[state(default = Hidden::new(0))]
+                pub x: Hidden,
+            }
+        ));
+        assert!(msg.contains("value construction"), "{msg}");
+    }
+
+    #[test]
+    fn pure_helper_writes_state_rejected() {
+        let msg = impl_err(quote!(
+            impl C {
+                pub fn helper(&mut self) {
+                    self.x = 1;
+                }
+                #[once]
+                pub fn up(&mut self) {
+                    self.helper();
+                }
+            }
+        ));
+        assert!(msg.contains("writes component fields"), "{msg}");
+    }
+
+    #[test]
+    fn item_and_banned_type_in_body_rejected() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    static COUNTER: u64 = 0;
+                    self.x_next.set(COUNTER);
+                }
+            }
+        ));
+        assert!(msg.contains("item declarations"), "{msg}");
+        let msg = impl_err(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let c = std::cell::RefCell::new(self.x);
+                    self.x_next.set(*c.borrow());
+                }
+            }
+        ));
+        assert!(msg.contains("RefCell"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_attribute_on_checked_item_rejected() {
+        let msg = impl_err(quote!(
+            impl C {
+                #[evil_attr]
+                #[once]
+                pub fn up(&mut self) {
+                    self.x_next.set(self.x);
+                }
+            }
+        ));
+        assert!(msg.contains("whitelisted"), "{msg}");
+        let msg = component_err(quote!(
+            #[evil_attr]
+            pub struct C {
+                #[state(default = 0)]
+                pub x: u64,
+            }
+        ));
+        assert!(msg.contains("whitelisted"), "{msg}");
+    }
+
+    #[test]
+    fn pure_const_and_alias_holes_rejected() {
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub const X: u64 = evil();
+            }
+        ));
+        assert!(msg.contains("pure::foo"), "{msg}");
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub type Hidden = std::cell::RefCell<u64>;
+            }
+        ));
+        assert!(msg.contains("RefCell"), "{msg}");
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub type F = fn() -> u64;
+            }
+        ));
+        assert!(msg.contains("dyn/fn-pointer"), "{msg}");
     }
 }
 

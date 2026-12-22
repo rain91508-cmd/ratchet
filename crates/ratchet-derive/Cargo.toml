@@ -9,3 +9,6 @@ description = "Syntactic summary derivation, body analysis, and code generation 
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full", "parsing", "printing"] }
+
+[lints]
+workspace = true

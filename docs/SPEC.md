@@ -308,6 +308,39 @@ named fields, fixed layout (PyMTL3's `@dataclass` rule R28);
 a Python dataclass is the right mental model, a Python dict is
 not a type here.
 
+### Arbitrary-width bit vectors — `Bits<N>`
+
+`Bits<const N: usize>` is the PyMTL3 `BitsN` equivalent: an
+unsigned N-bit value, plain fixed-size data (`Copy`, inline
+storage, no heap), usable as a `#[state]` field, a
+`Pending<Bits<N>>` payload, a `Next<Bits<N>>` value, or a
+temporary. Width is capped at 512 (`1 <= N <= 512`, const-asserted
+in every constructor — a compile error beyond): stable Rust
+cannot size backing storage by `N.div_ceil(64)` without
+`generic_const_exprs`, so storage is a fixed `[u64; 8]`. Bits
+above N in the backing words are always zero (masked after every
+operation); equality, unsigned ordering, and hashing rely on it.
+
+Semantics: arithmetic (`+`, `-`, `*`, unary `-`, and the
+`wrapping_*` spellings) wraps modulo 2^N; bitwise `&`/`|`/`^`/`!`;
+logical shifts, with shift `>= N` yielding zero; `get(i)` /
+`set(i, v)` panic out of range, like array indexing;
+`slice::<M>(lo)` extracts bits `[lo+M-1:lo]` (panics if
+`lo+M > N`); `zext::<M>()` / `sext::<M>()` extend to `M >= N`
+(compile error if `M < N`); `from_u64`/`from_u128` zero-extend
+then mask, `to_u64`/`to_u128` truncate to the low bits,
+`to_i128` sign-extends from bit N-1. Concatenation is
+`hi.concat(lo)`: stable Rust cannot write the result type as
+`Bits<{N+M}>`, so the result width `R` is a parameter inferred
+from the target type (`let c: Bits<74> = a.concat(b);`) and
+checked at compile time (`R == N + M` or a compile error).
+State defaults use the associated constants —
+`#[state(default = Bits::<37>::ZERO)]` — a path, not a call, so
+the value-construction default rule (§2) is satisfied. `Bits`
+constructors and methods are whitelisted in checked bodies (§2);
+the driver storage walk passes `Bits<N>` in field, payload, and
+temporary positions.
+
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
 PyMTL3 enforces the layer discipline with an AST checker
@@ -393,11 +426,106 @@ with the `pure` path segment like any other checked helper
 (`Some`, `Ok`) are exempt. Any other call target is rejected.
 Payload and state types are plain data — no interior-mutability
 fields — so a helper receiving values has no mutation channel
-except the globals the module check forbids. The residual hole
-is deliberate circumvention (an unannotated `mod pure` with an
-impure function), which is the `unsafe` boundary: visible in
-review, not an accident of refactoring. The `#[sched_seed]`
-permutation hook (§5) remains the runtime net.
+except the globals the module check forbids.
+
+**Fully enforced, syntactically [ruled 2026-12-21: "I want the
+pure functionality fully enforced"].** Every `pure::` call —
+value-returning included — references the helper's summary
+descriptor in generated code, and descriptors reference their own
+callees' descriptors transitively, so an unannotated `mod pure`
+fails to compile for every form; deliberate circumvention is
+closed, not merely visible. The same body rules apply in CL
+bodies, guards, component pure methods, and `#[cl_pure]` code:
+method calls on plain values are restricted to a documented
+whitelist of known-pure operations (arithmetic
+`wrapping_*`/`saturating_*`/`checked_*`/`overflowing_*`,
+`min`/`max`/`clamp`/`abs`, `len`/`is_empty`, `Option`/`Result`
+queries, iterator adapters whose inline closures are checked by
+the same rules; mutating container methods only on plain locals,
+never on fields) — a payload-type method is an unchecked body
+behind a receiver and is rejected. Macro invocations are
+whitelisted by name (`assert!` family, `panic!` family — no
+`format!`/`vec!`, which materialize heap temporaries, and
+temporaries are fixed-size plain data, below) with arguments
+checked as expressions; any other macro
+can expand to arbitrary code and is rejected. Static/global
+access is rejected: method, field, index, and reference access
+rooted at a SCREAMING path, and value paths longer than
+`Type::Variant` (`std::f64::consts::PI`, `config::MAX`).
+`#[cl_pure]` modules reject function re-exports
+(`pub use std::fs::read;`) and glob imports — only type
+re-exports — and reject macro definitions, trait/union/extern
+items, and unchecked const initializers. Component fields reject
+`dyn`/fn-pointer/`impl Trait`/raw-pointer types, state defaults
+are restricted to value construction (no calls or macros in
+generated construct/reset code), item declarations inside bodies
+are rejected, interior-mutability type names are rejected
+anywhere in a body, and unknown attributes on checked items are
+rejected (an attribute macro could rewrite the item after
+checking; `derive`/`doc`/`cfg`/`allow` and other inert attributes
+are whitelisted). Async blocks, `.await`, and `yield` are
+rejected. The `#[sched_seed]` permutation hook (§5) remains the
+runtime net.
+
+The **syntactic ceiling** — what no syntactic checker can close —
+is closed by the rustc driver (`compiler/ratchet-driver`, Route 2
+[ruled 2026-12-21: "I prefer route 2"], pinned
+nightly-2026-12-22). The macros emit inert markers under
+`--cfg ratchet_driver` (`ratchet_cl::component`,
+`ratchet_cl::field_state` and siblings, `ratchet_cl::action_once`
+and siblings, `ratchet_cl::pure`, `ratchet_cl::descriptor`); the
+driver, run as a `RUSTC_WORKSPACE_WRAPPER`
+(`compiler/check.sh`), checks after analysis: (1) **storage,
+type-resolved** — every marked field's resolved type is walked
+transitively (ADT fields, generic arguments, arrays, tuples);
+`UnsafeCell` anywhere (the root of RefCell/Cell/Mutex/atomics),
+heap-owning alloc types, `dyn`, fn pointers, raw pointers, and
+references reject, including alias-hidden
+(`type Hidden = RefCell<u64>`) and foreign-struct storage.
+Ratchet runtime types are checked by payload arguments only;
+`Vec` is allowed only as the frozen
+`Vec<Pending|Next|Caller<...>>` shape. (2) **behavior, MIR-level**
+— MIR of every marked action/pure fn is walked, recursing through
+the local call graph with trait impls resolved to concrete
+instances, so impure `Add`/`==`/index/`Drop`/`Clone` impls and
+inherent methods sharing a whitelisted name reject, naming the
+impl; static and thread-local references, interior-mutability
+operations, indirect calls, and calls to unmarked foreign
+functions reject (`core`/`std`/`alloc` whitelisted except
+cell/atomic/sync/fs/io/thread/env/process/net/transmute/
+raw-pointer writes; Ratchet runtime operations whitelisted by
+crate). (3) **temporaries, fixed-size** — every MIR local
+declaration type in those same bodies (recursed callees and
+closure bodies included, compiler-generated temporaries included)
+is walked with the storage rules: an alias-hidden `RefCell` local,
+a local struct containing a `Vec`, and a `Vec`/`String` temporary
+reject naming the root action and the local type. Reference
+locals are allowed without walking the referent — a reference is
+itself fixed-size, field access compiles to reference
+temporaries, and the referent is checked where it is
+materialized (field, value local, or static, the last rejected
+by (2)), so a reference cannot launder storage past the checks.
+`core`/`std`/`alloc` ADTs (iterator adapters, `Option`/`Result`,
+ranges) are checked by generic arguments only — their internals
+contain raw pointers and are std's contract — except named
+interior-mutability/heap types, which reject outright; user ADTs
+(local or foreign) are walked field by field, generic arguments
+included; closure captures are walked; `dyn`, raw pointers, and
+unsized values reject. `Vec` has no sanctioned temporary shape.
+(4) SCREAMING names and `Type::CONST` are resolved: a
+static reference in checked MIR rejects, a const does not. The
+stable build is untouched — without the cfg the markers do not
+exist — and the driver is an additional check pass, not a
+replacement for the syntactic layer. Remaining unenforced even
+with the driver: generic type parameters are checked where they
+are instantiated into concrete component fields, not at every
+monomorphization (likewise a generic helper's `T`-typed
+temporaries are checked in generic form; the concrete type is
+checked where materialized as a field or value local); unmarked foreign functions reject rather than
+being checked in their own crate (run the driver on that crate
+too, where its `#[cl_pure]` helpers are marked); `unsafe` code
+inside whitelisted `core`/`std` functions is trusted as std's
+contract.
 
 ## 3. Interfaces — `#[callee]` and caller fields
 
@@ -1159,27 +1287,4 @@ body is a syntactic field path or an interface call, so
 derivation is a syntactic computation over a restricted body
 grammar, no type-directed analysis needed.
 
-The formal direction is **noted, not committed**: the constructs
-are designed so a semantics can be given later (two-bit slots,
-derived summaries, and the schedule are finitary, checkable
-objects), and interface contracts — `requires`/`ensures` over
-abstract state on `#[callee]` methods — are the intended first
-formal artifact if that direction is taken. No model in this
-version carries a proof obligation, and elaboration is justified
-uniformly if and when a semantics is defined (§11), not
-piecemeal.
-
-**MVP built [ordered and landed 2026-12-21]**: a Rust prototype
-at `~/ratchet/` on dev host — attribute proc
-macros, syntactic summary derivation, schedule construction with
-ambiguity rejection, tick simulator; no rustc fork needed.
-Acceptance was this spec's own examples (§7 stdlib queues and
-delay pipes, §8 `IncrStage`, `ArbiterCL` over an indexed family)
-plus negative tests for every promised rejection, and a 3-stage
-pipeline model end to end (exact retire trace, exact cycle
-count, flush, backpressure, schedule-seed invariance). Surface
-forms stable Rust cannot carry are recorded in the workspace
-README (`#[state(default = 0)]`, `set()`/`peek()`,
-`Caller<A,R>`, phase discipline elaboration-checked rather than
-phase-typed `self`). No formal contracts, no RTL emission, no
-performance work.
+The formal direction is **noted, not com

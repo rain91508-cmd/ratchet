@@ -1,54 +1,159 @@
-# Compiler integration (reserved)
+# Compiler integration — the Ratchet rustc driver (Route 2)
 
-This directory is reserved for a future rustc-based front end. Nothing
-here is built today; the workspace builds on stable Rust with proc
-macros. The layout is arranged so that work can land without
-restructuring:
+`ratchet-driver/` is a `rustc_private` driver on a pinned nightly
+that enforces what syntactic checking cannot (spec §2, ruled
+2026-12-21: "I prefer route 2"). The stable build is untouched:
+models build and test on stable with proc macros exactly as before;
+the driver is an additional check pass.
 
-- `crates/ratchet-derive` — summary derivation, body analysis, purity
-  checks, and code generation as pure `syn` syntax-tree work, with no
-  proc-macro dependency. A compiler driver depends on this crate
-  directly.
-- `crates/ratchet-macros` — the thin proc-macro shell
-  (`#[cl_component]` / `#[cl_impl]` / `#[cl_pure]`) that feeds token
-  streams into `ratchet-derive`. A driver replaces this shell, not the
-  analysis.
-- `crates/ratchet` — runtime, elaborator, and tick simulator. It
-  consumes summaries and registration data and makes no
-  compiler-internal assumptions, so it should not need changes if
-  derivation moves into a driver.
+## Pinned nightly
 
-## What a driver would replace
+**nightly-2026-12-22** (rustc 1.103.0-nightly, bd0fb336e
+2026-12-21), pinned in `rust-toolchain.toml` with the `rustc-dev`
+component. Why this version: it was the current nightly when the
+driver was built, and `rustc_private` APIs (attribute IR, MIR
+shapes, `TypingEnv`, driver entrypoint) change between nightlies —
+the driver is developed and tested against exactly this one. Bump
+deliberately, fixing API drift in the same change, and re-run
+`check-fixtures.sh`.
 
-1. **Syntactic derivation → typed derivation.** Today summaries are
-   derived from syntax under the §2 call restriction (every effect a
-   syntactic field path or interface call); anything unclassifiable is
-   rejected. With typed bodies (HIR/MIR), derivation could resolve
-   trait methods, generics, and helper calls by type, relaxing the
-   canonical-spelling requirement.
-2. **Elaboration-time errors → compile-time errors.** Bind checks,
-   unique call site, schedule construction, and ambiguity rejection
-   currently run when the design is constructed, before the first
-   tick. A driver with whole-crate visibility could report them at
-   compile time.
-3. **Syntactic purity → MIR-level purity.** `#[cl_pure]` checks are
-   syntactic (no statics, no interior-mutability types, path-shape
-   call targets). A driver could check purity transitively over MIR:
-   no writes to statics, no `&mut` escapes, across the whole crate —
-   closing the deliberate-circumvention hole (an unannotated
-   `mod pure`) that the syntactic version names as its `unsafe`
-   boundary (spec §2).
+## How it works
 
-## Options, when the time comes
+The proc macros emit inert marker attributes only under
+`--cfg ratchet_driver`:
 
-- **`rustc_private` driver on a pinned nightly** (the Clippy / Prusti
-  / Creusot shape): a binary linking rustc internals, no fork to
-  maintain, but pinned to one nightly and fragile across upgrades.
-  Sufficient for typed derivation and MIR purity.
-- **Fork of rustc**: full control (new attributes as language items,
-  phase-typed `self` as real types, CL semantics in the compiler),
-  at the cost of maintaining patches against upstream. Only worth it
-  if the formal direction (spec §12) is taken up in earnest.
+- `ratchet_cl::component` on component structs
+- `ratchet_cl::field_state` / `field_pending` / `field_next` /
+  `field_caller` / `field_plain` on fields
+- `ratchet_cl::action_callee` / `action_once` / `action_commit` /
+  `action_guard` / `action_rdy` on action and guard/rdy methods
+- `ratchet_cl::pure` on checked helpers, `ratchet_cl::descriptor`
+  on summary descriptors (exempt)
 
-Decision deferred until the syntactic version shows where it actually
-bites on real models.
+(The tool is `ratchet_cl`, not `ratchet`: the latter collides with
+the extern crate of the same name in attribute resolution.)
+
+The driver runs as a `RUSTC_WORKSPACE_WRAPPER`: every crate
+compiles normally, with `--cfg ratchet_driver`, the cfg declared
+via `--check-cfg`, and the tool registered via
+`-Zcrate-attr=feature(register_tool)` +
+`-Zcrate-attr=register_tool(ratchet_cl)`. After analysis, crates
+containing markers are checked; other crates pass through.
+
+## Checks
+
+1. **Storage, type-resolved.** Every marked field's resolved type
+   is walked transitively (ADT fields, generic arguments, arrays,
+   tuples). Rejected: `UnsafeCell` anywhere (the root of
+   RefCell/Cell/Mutex/RwLock/atomics/OnceCell — this catches
+   alias-hidden `type Hidden = RefCell<u64>` and foreign structs
+   with a `RefCell` inside), heap-owning alloc types
+   (String/Box/Rc/Arc/Cow/collections), `dyn`, fn pointers, raw
+   pointers, references, slices. Ratchet runtime types
+   (`Pending`/`Next`/`Poison`/`Caller`/`CompHandle`/`MethodRef`)
+   are checked by payload arguments only. `Vec` is allowed only
+   as the sanctioned frozen shape `Vec<Pending|Next|Caller<...>>`.
+2. **Behavior, MIR-level.** MIR (`mir_drops_elaborated_and_const_checked`,
+   pre-inlining) of every marked action/pure fn is walked,
+   recursing through the local call graph with trait impls
+   resolved to concrete instances (`Instance::try_resolve`), so
+   impure `Add`/`==`/index/`Drop`/`Clone` impls and inherent
+   methods sharing a whitelisted name reject, naming the impl and
+   the root action, with spans. Rejected: static and thread-local
+   references (resolved, so consts pass), interior-mutability
+   operations, indirect calls, calls to unmarked foreign
+   functions. `core`/`std`/`alloc` calls are whitelisted except a
+   banned list (cell/atomic/sync/fs/io/thread/env/process/net/os,
+   `mem::transmute`, raw-pointer writes, `UnsafeCell`). Ratchet
+   runtime operations are whitelisted by crate. Closure/fn-item
+   types reachable from checked bodies (e.g. passed to iterator
+   adapters) are recursed into. Drop terminators resolve user
+   `Drop` impls in the dropped type and check them.
+3. **Temporaries, fixed-size.** Every MIR local declaration type in
+   the same bodies (marked actions/helpers, recursed local callees,
+   closure bodies; compiler-generated temporaries included) is
+   walked with the storage rules, so temporaries are fixed-size
+   plain data too — an alias-hidden `RefCell` local, a local struct
+   containing a `Vec`, and a `Vec`/`String` temporary reject naming
+   the root action and the local type. Rules that differ from
+   storage, and why:
+   - **Reference locals are allowed, referent not walked.** A
+     reference is itself fixed-size, and field access compiles to
+     reference temporaries (`&self.req`, `&table[i]`). The referent
+     is checked where it is materialized: component field (check
+     1), value local (this check), or static (check 2 rejects
+     static access). A reference therefore cannot launder storage
+     past the checks.
+   - **`core`/`std`/`alloc` ADTs are checked by generic arguments
+     only** (iterator adapters, `Option`/`Result`, ranges): their
+     internals contain raw pointers (`slice::Iter`) and are std's
+     contract, while the arguments are where model types hide
+     (`Option<RefCell<_>>` still rejects). Named
+     interior-mutability/heap types (`RefCell`/`Cell`/`Mutex`/
+     atomics/`Vec`/`String`/`Box`/`Rc`/`Arc`/collections,
+     `NonNull`) reject outright — arguments alone would not reveal
+     the `UnsafeCell` inside `RefCell<u64>`. `Vec` has no
+     sanctioned temporary shape (the frozen-field shape is storage
+     only).
+   - **User ADTs (local or foreign) are walked field by field**,
+     generic arguments included (phantom parameters hide types).
+   - **Closure locals**: captures are walked (value capture of a
+     `RefCell`/`Vec` rejects; reference captures follow the
+     reference rule). Fn-item/fn-pointer locals are allowed — the
+     code channel is the call, and indirect calls reject in
+     check 2 (macro-generated descriptor references materialize as
+     fn-pointer locals). `dyn`, raw pointers, unsized values, and
+     coroutine state reject.
+
+## Invocation
+
+```sh
+compiler/check.sh                 # ratchet-stdlib + pipeline
+compiler/check.sh -p my-model     # a workspace package
+compiler/check.sh --manifest-path path/to/model/Cargo.toml
+compiler/check-fixtures.sh        # rejection fixtures + clean model
+```
+
+`check.sh` builds the driver on the pinned nightly, exports
+`RATCHET_SYSROOT`/`LD_LIBRARY_PATH`, and runs `cargo check` with
+the driver as workspace wrapper (separate target dir
+`compiler/target-check/`, so stable artifacts are untouched).
+Model crates outside this workspace should carry the
+`unexpected_cfgs` check-cfg lines from the root `Cargo.toml` so
+stable builds stay warning-free. `RATCHET_DRIVER_DEBUG=1` prints
+marker/field discovery per crate. Note cargo does not track
+wrapper-binary changes: after rebuilding the driver, touch the
+model crate (the fixtures script does this) or clean its package.
+
+## Fixtures
+
+`fixtures/` — each is a model the syntactic layer accepts; the
+driver must reject the impure ones and accept the clean ones:
+`alias-refcell`, `foreign-struct`, `impure-add`, `impure-drop`,
+`impure-clone`, `impure-index`, `whitelisted-name`,
+`pure-static-bypass` (unannotated `mod pure` with forged
+descriptor), `alias-refcell-local`, `local-struct-vec`,
+`vec-local` (heap/interior-mutability temporaries),
+`clean-model`, `clean-temporaries` (accumulators, temporary
+structs, iterator chain over a fixed array, reference
+temporaries).
+
+## What remains unenforced
+
+- Generic type parameters are storage-checked where instantiated
+  into concrete component fields (including through
+  `CompHandle<Queue<T, N>>`), not at every monomorphization.
+  Likewise a generic helper's `T`-typed temporaries are checked in
+  generic form (`T` itself passes); the concrete type is checked
+  where it is materialized as a field or value local in a checked
+  body.
+- Unmarked foreign functions reject rather than being checked in
+  their own crate; run the driver on that crate too, where its
+  `#[cl_pure]` helpers carry markers.
+- `unsafe` inside whitelisted `core`/`std` functions is trusted
+  as std's contract.
+- Typed derivation and compile-time elaboration errors (the other
+  two items this directory originally reserved) are not
+  implemented; derivation remains syntactic and elaboration
+  remains at construction time. A rustc fork remains the option
+  only if the formal direction (spec §12) is taken up in earnest.

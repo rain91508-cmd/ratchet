@@ -14,9 +14,11 @@
 
 pub use ratchet_macros::{cl_component, cl_impl, cl_pure};
 
+mod bits;
 mod sim;
 mod summary;
 
+pub use bits::{Bits, MAX_BITS};
 pub use sim::{
     bind, bind_declared, CompHandle, DeclaredSummary, ElabError, ExternalId, MethodRef, Sim,
 };

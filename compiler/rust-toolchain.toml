@@ -1,0 +1,8 @@
+# Pinned nightly for the rustc_private driver. rustc_private APIs
+# change between nightlies; the driver is developed and tested
+# against exactly this version. Bump deliberately, fixing API
+# drift in the same change.
+[toolchain]
+channel = "nightly-2026-12-22"
+components = ["rustc-dev"]
+profile = "minimal"

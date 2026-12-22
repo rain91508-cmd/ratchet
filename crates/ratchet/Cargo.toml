@@ -7,3 +7,6 @@ description = "CL (cycle-level) hardware modeling library: Pending/Next slots, d
 
 [dependencies]
 ratchet-macros = { path = "../ratchet-macros" }
+
+[lints]
+workspace = true

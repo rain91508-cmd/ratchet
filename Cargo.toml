@@ -5,3 +5,10 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
+
+# The proc macros emit inert driver markers under this cfg
+# (compiler/ratchet-driver); declare it so stable builds stay
+# warning-free. Model crates outside this workspace should carry
+# the same two lines.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }

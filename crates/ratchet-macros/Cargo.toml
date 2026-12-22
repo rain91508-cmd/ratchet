@@ -12,3 +12,6 @@ proc-macro = true
 proc-macro2 = "1"
 ratchet-derive = { path = "../ratchet-derive" }
 syn = "2"
+
+[lints]
+workspace = true

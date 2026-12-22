@@ -7,3 +7,6 @@ description = "Standard CL components (queues, delay pipes, arbiter, IncrStage) 
 
 [dependencies]
 ratchet = { path = "../ratchet" }
+
+[lints]
+workspace = true

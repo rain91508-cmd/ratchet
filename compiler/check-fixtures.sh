@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Driver fixtures: each crate under compiler/fixtures/ is a model the
+# syntactic layer accepts (or a clean model); the driver must reject
+# the impure ones with a named error and accept the clean one.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+fail=0
+run_fixture() {
+    local name="$1" expect="$2" needle="$3"
+    # Cargo does not track wrapper-binary changes; force a recheck.
+    touch "compiler/fixtures/$name/src/lib.rs"
+    local out
+    out="$(compiler/check.sh --manifest-path "compiler/fixtures/$name/Cargo.toml" 2>&1)"
+    local code=$?
+    if [ "$expect" = "reject" ]; then
+        if [ $code -eq 0 ]; then
+            echo "FAIL $name: driver accepted, expected rejection"
+            fail=1
+        elif ! grep -qF "$needle" <<<"$out"; then
+            echo "FAIL $name: rejected but message lacks '$needle'"
+            echo "$out" | grep -E "^error" | head -5
+            fail=1
+        else
+            echo "ok   $name: rejected ($needle)"
+        fi
+    else
+        if [ $code -ne 0 ]; then
+            echo "FAIL $name: driver rejected a clean model"
+            echo "$out" | tail -20
+            fail=1
+        else
+            echo "ok   $name: accepted"
+        fi
+    fi
+}
+
+run_fixture clean-model       accept ""
+run_fixture alias-refcell     reject "interior-mutability storage"
+run_fixture foreign-struct    reject "interior-mutability storage"
+run_fixture impure-add        reject "static"
+run_fixture impure-drop       reject "static"
+run_fixture impure-clone      reject "static"
+run_fixture whitelisted-name  reject "static"
+run_fixture impure-index      reject "static"
+run_fixture pure-static-bypass reject "static"
+run_fixture alias-refcell-local reject "temporary of type"
+run_fixture local-struct-vec  reject "temporary of type"
+run_fixture vec-local         reject "temporary of type"
+run_fixture clean-temporaries accept ""
+
+if [ $fail -ne 0 ]; then
+    echo "driver fixtures: FAILURES"
+    exit 1
+fi
+echo "driver fixtures: all as expected"

@@ -22,7 +22,9 @@ proc-macro2 only (Cargo.lock pinned).
 
 ## Layout
 
-- `crates/ratchet` — library: `Pending<T>` (two-bit slots), `Next<T>`, `Poison<T>`
+- `crates/ratchet` — library: `Bits<N>` (arbitrary-width bit vectors,
+  1..=512 bits, wrapping arithmetic, slice/concat/zext/sext, §1),
+  `Pending<T>` (two-bit slots), `Next<T>`, `Poison<T>`
   (uninit state), `Caller<A,R>`, `bind`/`bind_declared`, `Sim` (elaborator +
   COMMIT→ONCE tick simulator, reset tick, schedule listing, `#[sched_seed]`
   permutation hook via `set_sched_seed`).
@@ -40,8 +42,11 @@ proc-macro2 only (Cargo.lock pinned).
   driver can depend on it directly — see `compiler/README.md`.
 - `crates/ratchet-macros` — thin proc-macro shell over `ratchet-derive`:
   `#[cl_component]`, `#[cl_impl]`, `#[cl_pure]` entry points only.
-- `compiler/` — reserved for a future rustc driver/fork; README only,
-  nothing built. `docs/SPEC.md` — the language spec (v0.9).
+- `compiler/` — the rustc driver (Route 2, §2): `ratchet-driver/`
+  (rustc_private, pinned nightly-2026-12-22 in
+  `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
+  crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
+  `docs/SPEC.md` — the language spec (v0.9).
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
   `DelayPipeDeqCL<D>`/`DelayPipeDeq0CL`, `DelayPipeSendCL<D>`/`DelayPipeSend0CL`,
   `ArbiterCL<N>` (fixed-priority + round-robin over indexed family `recv[i]`),
@@ -51,6 +56,7 @@ proc-macro2 only (Cargo.lock pinned).
   branch redirect + flush) as an end-to-end modeling exercise.
 - Tests: `crates/ratchet/tests/unit.rs` (slot semantics),
   `crates/ratchet-stdlib/tests/acceptance.rs`, `crates/ratchet-stdlib/tests/negative.rs`,
+  `crates/ratchet-stdlib/tests/bits.rs` (`Bits<N>` model end to end),
   `crates/ratchet-stdlib/tests/pipeline.rs` (exact retire trace + cycle count,
   flush correctness, sched-seed invariance, reset mid-run).
 
@@ -153,6 +159,64 @@ proc-macro2 only (Cargo.lock pinned).
   compile error. Because the descriptor must exist, the `&mut` form does
   not even have the deliberate-circumvention hole: an unannotated
   `mod pure` fails to compile at summary generation.
+- **Purity fully enforced (ruled 2026-12-21)**: every `pure::` call —
+  value-returning and associated-function forms included — references
+  the helper's descriptor in generated code, and descriptors reference
+  their callees' descriptors transitively, so an unannotated `mod pure`
+  fails to compile for every form. In CL bodies, guards, component pure
+  methods, and `#[cl_pure]` code alike: plain-value method calls are
+  restricted to a whitelist of known-pure operations (arithmetic
+  `wrapping_*`/`saturating_*`/`checked_*`/`overflowing_*`,
+  `min`/`max`/`clamp`/`abs`/`signum`, bit queries, `len`/`is_empty`/
+  `contains`/`first`/`last`/`get`/`iter`, `Option`/`Result` queries and
+  `unwrap*`, `clone`/`copied`/`cloned`, iterator
+  adapters with inline closures checked by the same rules, and
+  `Bits<N>` operations (`slice`/`concat`/`zext`/`sext`/`get`/`set`
+  on locals, `to_u64`/`to_u128`/`to_i128`, constructors
+  `Bits::from_u64` etc.); mutating
+  container methods `push`/`pop`/`insert`/... only on plain locals,
+  never on fields); macro invocations are whitelisted by name
+  (`assert!`/`debug_assert!`/`assert_eq!`/`assert_ne!` and debug forms,
+  `panic!`/`unreachable!`/`todo!`/`unimplemented!` — no `format!`/
+  `vec!`, which materialize heap temporaries) with arguments checked
+  as expressions; static/global access (method,
+  field, index, or reference rooted at a SCREAMING path; value paths
+  longer than `Type::Variant`) is rejected; `#[cl_pure]` modules reject
+  function re-exports and glob imports (type re-exports only), macro
+  definitions, trait/union/extern items, and unchecked const
+  initializers; component fields reject `dyn`/fn-pointer/`impl Trait`/
+  raw-pointer types; state defaults are value construction only; item
+  declarations inside bodies, interior-mutability type names anywhere in
+  a body, unknown attributes on checked items (inert `derive`/`doc`/
+  `cfg`/`allow`/... whitelisted), async/await/yield, and pure component
+  helpers that write fields are all compile errors.
+- **Compiler driver (Route 2, ruled 2026-12-21)**: the syntactic
+  ceiling — alias-hidden interior-mutability storage, trait impls
+  behind operators/`==`/indexing/`Drop`/`Clone`, inherent methods
+  sharing a whitelisted name, SCREAMING-name statics — is closed by
+  `compiler/ratchet-driver`, a `rustc_private` driver on pinned
+  nightly-2026-12-22. Macros emit inert `ratchet_cl::` markers under
+  `--cfg ratchet_driver`; the driver (a `RUSTC_WORKSPACE_WRAPPER`,
+  run via `compiler/check.sh`) walks resolved field types
+  transitively (rejecting `UnsafeCell` anywhere, heap containers
+  except frozen `Vec<Pending|Next|Caller<...>>`, `dyn`/fn/raw
+  pointers, references) and walks MIR of marked actions/helpers
+  through the local call graph with trait impls resolved
+  (rejecting static/thread-local access, interior-mutability ops,
+  indirect calls, unmarked foreign calls; core/std whitelisted
+  except cell/atomic/sync/fs/io/thread/env/process/net/transmute).
+  It also walks every MIR local type in those bodies — temporaries
+  are fixed-size plain data, compiler-generated ones included
+  (reference locals allowed, referent checked where materialized;
+  std ADTs by generic arguments only, named interior-mutability/
+  heap types rejected; user ADTs field by field). Stable build
+  untouched. `compiler/check-fixtures.sh` runs the rejection
+  fixtures (alias-RefCell storage and local, foreign struct,
+  impure Add/Drop/Clone/Index, whitelisted-name method,
+  forged-descriptor pure bypass, local struct containing `Vec`,
+  `Vec` temporary) plus clean models. Model crates outside this
+  workspace need the `unexpected_cfgs` check-cfg lines from the
+  root `Cargo.toml` to keep stable builds warning-free.
 - Generic message/state types need `T: Copy + 'static` (registration
   closures). Components must not call their own callee methods through a
   caller field bound to themselves (RefCell reentrancy panic).

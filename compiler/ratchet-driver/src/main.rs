@@ -1,0 +1,1021 @@
+//! Ratchet compiler driver (Route 2, spec §2): a `rustc_private`
+//! driver on a pinned nightly that enforces what syntactic checking
+//! cannot — type-resolved component storage and MIR-level behavior
+//! purity.
+//!
+//! Used as a `RUSTC_WORKSPACE_WRAPPER`: every crate is compiled
+//! normally, with `--cfg ratchet_driver` and the `ratchet` tool
+//! attribute registered, so the proc macros emit inert markers
+//! (`ratchet_cl::component`, `ratchet_cl::field_state` (etc.),
+//! `ratchet_cl::action_once` (etc.), `ratchet_cl::pure`,
+//! `ratchet_cl::descriptor`). After analysis, crates containing markers
+//! are checked:
+//!
+//! 1. **Storage**: every marked field's resolved type is walked
+//!    transitively (ADT fields, generic arguments, arrays, tuples).
+//!    `UnsafeCell` anywhere (the root of RefCell/Cell/Mutex/atomics),
+//!    heap-owning alloc types, `dyn`, fn pointers, raw pointers, and
+//!    references reject — including alias-hidden and foreign-struct
+//!    storage the macro name-scan cannot see. Ratchet runtime types
+//!    (`Pending`/`Next`/`Poison`/`Caller`/handles) are checked by
+//!    their generic arguments only; `Vec` is allowed only as the
+//!    sanctioned frozen shape `Vec<Pending|Next|Caller<...>>`.
+//! 2. **Behavior**: MIR of every marked action/pure fn is walked,
+//!    recursing through the local call graph with trait impls
+//!    resolved to concrete instances. Static/thread-local references,
+//!    interior-mutability operations, indirect calls, and calls to
+//!    unmarked foreign functions reject. `core`/`std`/`alloc` calls
+//!    are whitelisted except a banned list (cell/atomic/sync/fs/io/
+//!    thread/env/process/net/transmute/raw-pointer writes). Ratchet
+//!    runtime operations are whitelisted by crate.
+//! 3. **Temporaries**: every MIR local declaration type in those same
+//!    bodies (compiler-generated temporaries included) is walked with
+//!    the storage rules, so temporaries are fixed-size plain data
+//!    too. Reference locals are allowed without walking the referent
+//!    (a reference is itself fixed-size, and the referent's storage
+//!    is checked where it is materialized: field, value local, or
+//!    static — the last already rejected by the behavior walk);
+//!    `core`/`std`/`alloc` ADTs (iterator adapters, `Option`, ranges)
+//!    are checked by generic arguments only, their internals being
+//!    std's contract, except named interior-mutability/heap types
+//!    which reject outright. User ADTs (local or foreign) are walked
+//!    field by field.
+//!
+//! The stable build is untouched: without `--cfg ratchet_driver` the
+//! markers do not exist.
+
+#![feature(rustc_private)]
+
+extern crate rustc_attr_ir;
+extern crate rustc_data_structures;
+extern crate rustc_driver;
+extern crate rustc_hir;
+extern crate rustc_interface;
+extern crate rustc_middle;
+extern crate rustc_span;
+
+use rustc_data_structures::fx::FxHashSet;
+use rustc_driver::{Callbacks, Compilation};
+use rustc_hir::def_id::{DefId, LocalDefId};
+use rustc_interface::interface::Compiler;
+use rustc_middle::mir::{Body, Operand, Rvalue, StatementKind, TerminatorKind};
+use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_span::Span;
+
+/// Marker attribute on a local def, e.g. `ratchet::field(state)`
+/// returns `Some(("field", "state"))`.
+fn marker(tcx: TyCtxt<'_>, def: LocalDefId) -> Option<(String, String)> {
+    let hir_id = tcx.local_def_id_to_hir_id(def);
+    for attr in tcx.hir_attrs(hir_id) {
+        if let rustc_attr_ir::Attribute::Tool { item, .. } = attr {
+            let segs: Vec<String> =
+                item.path.segments.iter().map(|s| s.to_string()).collect();
+            if segs.len() == 2 && segs[0] == "ratchet_cl" {
+                let name = &segs[1];
+                if let Some(class) = name.strip_prefix("field_") {
+                    return Some(("field".into(), class.to_string()));
+                }
+                if let Some(kind) = name.strip_prefix("action_") {
+                    return Some(("action".into(), kind.to_string()));
+                }
+                return Some((name.clone(), String::new()));
+            }
+        }
+    }
+    None
+}
+
+struct Checker<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    errors: usize,
+    /// Local fns already MIR-checked (by DefId; generic bodies are
+    /// checked once in generic form — statics and banned calls are
+    /// visible without monomorphization).
+    visited_fns: FxHashSet<DefId>,
+    /// (ADT, args) pairs already storage-checked.
+    visited_tys: FxHashSet<(DefId, String)>,
+    /// (ADT, args) pairs already temporary-checked (separate from
+    /// storage: the verdicts differ, e.g. references).
+    visited_local_tys: FxHashSet<(DefId, String)>,
+    /// Dedup for temporary errors: "root|type|what".
+    local_err_seen: FxHashSet<String>,
+    /// Body owner currently being MIR-checked (for alias
+    /// normalization in the temporary walk).
+    cur_local: Option<LocalDefId>,
+    /// Root description for error messages (component.field / action).
+    root: String,
+}
+
+impl<'tcx> Checker<'tcx> {
+    fn err(&mut self, span: Span, msg: String) {
+        self.errors += 1;
+        self.tcx.dcx().span_err(span, msg);
+    }
+
+    fn crate_name(&self, def: DefId) -> String {
+        self.tcx.crate_name(def.krate).to_string()
+    }
+
+    // ---------- storage ----------
+
+    fn check_field(&mut self, def: LocalDefId, class: &str) {
+        let ty = self.tcx.type_of(def).skip_binder();
+        if std::env::var_os("RATCHET_DRIVER_DEBUG").is_some() {
+            eprintln!("ratchet-driver: field {} ty={} kind={:?}", self.tcx.def_path_str(def), ty, ty.kind());
+        }
+        let span = self.tcx.def_span(def.to_def_id());
+        self.root = format!("{} (#[{}] field)", self.tcx.def_path_str(def), class);
+        self.check_ty(ty, span, &mut Vec::new());
+    }
+
+    fn check_ty(&mut self, ty: Ty<'tcx>, span: Span, path: &mut Vec<String>) {
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Never
+            | ty::Param(_)
+            | ty::Bound(..)
+            | ty::Placeholder(..)
+            | ty::Infer(_) => {}
+            ty::Tuple(elems) => {
+                for e in elems.iter() {
+                    self.check_ty(e, span, path);
+                }
+            }
+            ty::Array(elem, _) => self.check_ty(elem, span, path),
+            ty::Slice(elem) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: unsized slice type `{}` in component storage; \
+                         storage is elaboration-time fixed-size (spec §1/§2)",
+                        self.root, ty
+                    ),
+                );
+                self.check_ty(elem, span, path);
+            }
+            ty::Ref(_, inner, _) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: reference type `{}` in component storage; \
+                         a component owns its state outright (spec §2)",
+                        self.root, ty
+                    ),
+                );
+                self.check_ty(inner, span, path);
+            }
+            ty::RawPtr(..) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: raw pointer type `{}` in component storage (spec §2)",
+                        self.root, ty
+                    ),
+                );
+            }
+            ty::FnDef(..) | ty::FnPtr(..) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: function type `{}` in component storage; \
+                         function values are unchecked code channels (spec §2)",
+                        self.root, ty
+                    ),
+                );
+            }
+            ty::Dynamic(..) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: `dyn` trait object `{}` in component storage; \
+                         dispatch is an unchecked code channel (spec §2)",
+                        self.root, ty
+                    ),
+                );
+            }
+            ty::Closure(_, args) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: closure type `{}` in component storage (spec §2)",
+                        self.root, ty
+                    ),
+                );
+                let _ = args;
+            }
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let def_path = self.tcx.def_path_str(def);
+                let krate = self.crate_name(def);
+                let name = self.tcx.item_name(def).to_string();
+
+                // UnsafeCell is the root of every interior-mutability
+                // type; catching it transitively catches RefCell,
+                // Cell, Mutex, RwLock, atomics, OnceCell, ...
+                if name == "UnsafeCell" && matches!(krate.as_str(), "core" | "std") {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: interior-mutability storage via `{}`{}; \
+                             component storage is plain fixed-size data (spec §2)",
+                            self.root,
+                            path.join(" -> "),
+                            if path.is_empty() {
+                                String::new()
+                            } else {
+                                " -> UnsafeCell".to_string()
+                            }
+                        ),
+                    );
+                    return;
+                }
+
+                // Ratchet runtime types: check payload arguments only;
+                // their internals (Caller holds Rc<dyn Fn>) are the
+                // runtime's own machinery, not model storage.
+                if krate == "ratchet"
+                    && matches!(
+                        name.as_str(),
+                        "Pending" | "Next" | "Poison" | "Caller" | "CompHandle" | "MethodRef"
+                    )
+                {
+                    for arg in args.iter() {
+                        if let Some(t) = arg.as_type() {
+                            self.check_ty(t, span, path);
+                        }
+                    }
+                    return;
+                }
+
+                // Vec is sanctioned only as the frozen cfg-sized shape
+                // Vec<Pending|Next|Caller<...>> (§1); any other heap
+                // container rejects.
+                if name == "Vec" && matches!(krate.as_str(), "alloc" | "std") {
+                    let elem = args.type_at(0);
+                    let sanctioned = match elem.kind() {
+                        ty::Adt(eadt, _) => {
+                            self.crate_name(eadt.did()) == "ratchet"
+                                && matches!(
+                                    self.tcx.item_name(eadt.did()).to_string().as_str(),
+                                    "Pending" | "Next" | "Caller"
+                                )
+                        }
+                        _ => false,
+                    };
+                    if sanctioned {
+                        self.check_ty(elem, span, path);
+                    } else {
+                        self.err(
+                            span,
+                            format!(
+                                "ratchet driver: {}: heap container `{}` in component storage; \
+                                 only the frozen Vec<Pending|Next|Caller<...>> shape is \
+                                 sanctioned (spec §1/§2)",
+                                self.root, ty
+                            ),
+                        );
+                    }
+                    return;
+                }
+
+                const HEAP: &[&str] = &[
+                    "::string::String",
+                    "::boxed::Box",
+                    "::rc::Rc",
+                    "::rc::Weak",
+                    "::sync::Arc",
+                    "::sync::Weak",
+                    "::borrow::Cow",
+                    "::vec_deque::VecDeque",
+                    "::linked_list::LinkedList",
+                    "::binary_heap::BinaryHeap",
+                    "::btree_map::BTreeMap",
+                    "::btree_set::BTreeSet",
+                    "::hash_map::HashMap",
+                    "::hash_set::HashSet",
+                ];
+                if HEAP.iter().any(|h| def_path.ends_with(h)) {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: heap-owning type `{}` in component storage; \
+                             storage is elaboration-time fixed-size (spec §1/§2)",
+                            self.root, ty
+                        ),
+                    );
+                    return;
+                }
+
+                let key = (def, format!("{:?}", args));
+                if !self.visited_tys.insert(key) {
+                    return;
+                }
+                if std::env::var_os("RATCHET_DRIVER_DEBUG").is_some() {
+                    eprintln!("ratchet-driver: walk ADT {} fields={}", def_path, adt.all_fields().count());
+                }
+                path.push(def_path.clone());
+                for field in adt.all_fields() {
+                    let fty = field.ty(self.tcx, args).skip_norm_wip();
+                    self.check_ty(fty, span, path);
+                }
+                path.pop();
+            }
+            ty::Alias(_, alias) => {
+                // Type alias / projection: check generic arguments;
+                // the normalized form is what fields resolve to.
+                for arg in alias.args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        self.check_ty(t, span, path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- temporaries (MIR locals) ----------
+
+    fn err_local(&mut self, span: Span, ty: Ty<'tcx>, what: &str, path: &[String]) {
+        let key = format!("{}|{}|{}", self.root, ty, what);
+        if !self.local_err_seen.insert(key) {
+            return;
+        }
+        self.err(
+            span,
+            format!(
+                "ratchet driver: {}: temporary of type `{}`{}: {}; \
+                 temporaries in checked code are fixed-size plain data (spec §2)",
+                self.root,
+                ty,
+                if path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (via {})", path.join(" -> "))
+                },
+                what
+            ),
+        );
+    }
+
+    /// Storage walk for MIR local types. Same verdicts as `check_ty`
+    /// except: references are allowed (fixed-size themselves; the
+    /// referent is checked where materialized — field, value local,
+    /// or static, the last rejected by the behavior walk), closure
+    /// and fn-item types are allowed (their code is behavior-checked;
+    /// captures are walked), `Vec` has no sanctioned temporary shape,
+    /// and `core`/`std`/`alloc` ADTs are checked by generic arguments
+    /// only (iterator-adapter internals contain raw pointers and are
+    /// std's contract) except named interior-mutability/heap types.
+    fn check_local_ty(&mut self, ty: Ty<'tcx>, span: Span, path: &mut Vec<String>) {
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Never
+            | ty::Param(_)
+            | ty::Bound(..)
+            | ty::Placeholder(..)
+            | ty::Infer(_) => {}
+            // Reference temporary: allowed, referent not walked (see
+            // above). `&str` / `&[T]` slice references included.
+            ty::Ref(..) => {}
+            // Fn-item / fn-pointer temporary: fixed-size; the code
+            // channel is the *call*, and indirect calls reject in
+            // check_call. (Macro-generated descriptor references
+            // materialize as fn-pointer locals in action bodies.)
+            ty::FnDef(..) | ty::FnPtr(..) => {}
+            ty::Tuple(elems) => {
+                for e in elems.iter() {
+                    self.check_local_ty(e, span, path);
+                }
+            }
+            ty::Array(elem, _) => self.check_local_ty(elem, span, path),
+            ty::Slice(_) | ty::Str => {
+                self.err_local(span, ty, "unsized type materialized as a value", path)
+            }
+            ty::RawPtr(..) => {
+                self.err_local(span, ty, "raw pointer temporary", path)
+            }
+            ty::Dynamic(..) => {
+                self.err_local(
+                    span,
+                    ty,
+                    "`dyn` trait object temporary; dispatch is an unchecked code channel",
+                    path,
+                )
+            }
+            ty::Closure(_, args) => {
+                // Captures are temporaries too: a value capture of a
+                // RefCell/Vec must reject; reference captures follow
+                // the reference rule.
+                for upvar in args.as_closure().upvar_tys() {
+                    self.check_local_ty(upvar, span, path);
+                }
+            }
+            ty::Coroutine(..) | ty::CoroutineWitness(..) => {
+                self.err_local(
+                    span,
+                    ty,
+                    "coroutine/async state temporary; async is rejected in checked code",
+                    path,
+                )
+            }
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                let def_path = self.tcx.def_path_str(def);
+                let krate = self.crate_name(def);
+                let name = self.tcx.item_name(def).to_string();
+
+                // Interior-mutability roots and wrappers, by name:
+                // their generic arguments alone would not reveal the
+                // UnsafeCell inside (RefCell<u64> args are just u64).
+                const INTERIOR: &[&str] = &[
+                    "UnsafeCell",
+                    "RefCell",
+                    "Cell",
+                    "OnceCell",
+                    "LazyCell",
+                    "Mutex",
+                    "RwLock",
+                    "OnceLock",
+                    "LazyLock",
+                    "Condvar",
+                    "Barrier",
+                ];
+                if matches!(krate.as_str(), "core" | "std" | "alloc")
+                    && (INTERIOR.contains(&name.as_str())
+                        || def_path.contains("sync::atomic")
+                        || name.starts_with("Atomic"))
+                {
+                    self.err_local(
+                        span,
+                        ty,
+                        "interior-mutability temporary",
+                        path,
+                    );
+                    return;
+                }
+                if matches!(krate.as_str(), "core" | "std")
+                    && (def_path.ends_with("::ptr::NonNull")
+                        || def_path.ends_with("::ptr::Unique"))
+                {
+                    self.err_local(span, ty, "raw-pointer wrapper temporary", path);
+                    return;
+                }
+
+                // Ratchet runtime types: payload arguments only, as
+                // in storage.
+                if krate == "ratchet"
+                    && matches!(
+                        name.as_str(),
+                        "Pending" | "Next" | "Poison" | "Caller" | "CompHandle" | "MethodRef"
+                    )
+                {
+                    for arg in args.iter() {
+                        if let Some(t) = arg.as_type() {
+                            self.check_local_ty(t, span, path);
+                        }
+                    }
+                    return;
+                }
+
+                // No sanctioned heap temporary: Vec/String/Box/...
+                // reject even where the frozen field shape allows Vec.
+                if name == "Vec" && matches!(krate.as_str(), "alloc" | "std") {
+                    self.err_local(
+                        span,
+                        ty,
+                        "heap container temporary; temporaries are fixed-size",
+                        path,
+                    );
+                    return;
+                }
+                const HEAP: &[&str] = &[
+                    "::string::String",
+                    "::boxed::Box",
+                    "::rc::Rc",
+                    "::rc::Weak",
+                    "::sync::Arc",
+                    "::sync::Weak",
+                    "::borrow::Cow",
+                    "::vec_deque::VecDeque",
+                    "::linked_list::LinkedList",
+                    "::binary_heap::BinaryHeap",
+                    "::btree_map::BTreeMap",
+                    "::btree_set::BTreeSet",
+                    "::hash_map::HashMap",
+                    "::hash_set::HashSet",
+                ];
+                if HEAP.iter().any(|h| def_path.ends_with(h)) {
+                    self.err_local(
+                        span,
+                        ty,
+                        "heap-owning temporary; temporaries are fixed-size",
+                        path,
+                    );
+                    return;
+                }
+
+                // core/std/alloc ADTs (iterator adapters, Option,
+                // Result, ranges, ...): generic arguments only.
+                // Their internals (raw pointers inside slice::Iter)
+                // are std's contract; the arguments are where model
+                // types hide (Option<RefCell<_>> still rejects).
+                if matches!(krate.as_str(), "core" | "std" | "alloc") {
+                    for arg in args.iter() {
+                        if let Some(t) = arg.as_type() {
+                            self.check_local_ty(t, span, path);
+                        }
+                    }
+                    return;
+                }
+
+                // User ADT (local or foreign): walk generic arguments
+                // (phantom parameters hide types too) and fields.
+                for arg in args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        self.check_local_ty(t, span, path);
+                    }
+                }
+                let key = (def, format!("{:?}", args));
+                if !self.visited_local_tys.insert(key) {
+                    return;
+                }
+                path.push(def_path.clone());
+                for field in adt.all_fields() {
+                    let fty = field.ty(self.tcx, args).skip_norm_wip();
+                    self.check_local_ty(fty, span, path);
+                }
+                path.pop();
+            }
+            ty::Alias(_, alias) => {
+                // Projection/opaque alias: normalize if possible and
+                // walk the result; otherwise walk generic arguments.
+                let normalized = self.cur_local.and_then(|owner| {
+                    self.tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::codegen(self.tcx, owner),
+                            ty::Unnormalized::new_wip(ty),
+                        )
+                        .ok()
+                });
+                match normalized {
+                    Some(nty) if nty != ty => self.check_local_ty(nty, span, path),
+                    _ => {
+                        for arg in alias.args.iter() {
+                            if let Some(t) = arg.as_type() {
+                                self.check_local_ty(t, span, path);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- behavior (MIR) ----------
+
+    fn check_fn(&mut self, def: DefId, root_desc: &str) {
+        if !self.visited_fns.insert(def) {
+            return;
+        }
+        if !def.is_local() {
+            return;
+        }
+        // Only fns with bodies have MIR; trait declarations etc. are
+        // resolved to impls at call sites before recursing.
+        if !self.tcx.is_mir_available(def) {
+            return;
+        }
+        let body_guard = self
+            .tcx
+            .mir_drops_elaborated_and_const_checked(def.as_local().unwrap())
+            .borrow();
+        let body: &Body<'tcx> = &body_guard;
+        let span = self.tcx.def_span(def);
+        let saved_root = std::mem::replace(&mut self.root, root_desc.to_string());
+        let saved_cur = std::mem::replace(&mut self.cur_local, def.as_local());
+
+        // Closure/fn-item types appearing in locals or operands are
+        // reachable code even when passed to whitelisted adapters
+        // (e.g. Iterator::map): recurse into them. Every local type
+        // is also storage-walked: temporaries (compiler-generated
+        // included) are fixed-size plain data (spec §2).
+        let mut extra_roots: Vec<DefId> = Vec::new();
+        for local in body.local_decls.iter() {
+            collect_code_defs(local.ty, &mut extra_roots);
+            let lspan = if local.source_info.span.is_dummy() {
+                span
+            } else {
+                local.source_info.span
+            };
+            self.check_local_ty(local.ty, lspan, &mut Vec::new());
+        }
+
+        for block in body.basic_blocks.iter() {
+            for stmt in &block.statements {
+                if let StatementKind::Assign(boxed) = &stmt.kind {
+                    self.check_rvalue(&boxed.1, span);
+                }
+            }
+            {
+                let term = &block.terminator;
+                match &term.kind {
+                    TerminatorKind::Call { func, args, .. } => {
+                        for arg in args {
+                            self.check_operand(&arg.node, span, &mut extra_roots);
+                        }
+                        self.check_call(&func, span);
+                    }
+                    TerminatorKind::Drop { place, .. } => {
+                        let ty = place.ty(body, self.tcx).ty;
+                        self.check_drop_ty(ty, span);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for d in extra_roots {
+            if d.is_local() {
+                let desc = format!("{} (closure reachable from {})", self.tcx.def_path_str(d), root_desc);
+                self.check_fn(d, &desc);
+            }
+        }
+        self.cur_local = saved_cur;
+        self.root = saved_root;
+    }
+
+    fn check_rvalue(&mut self, rvalue: &Rvalue<'tcx>, span: Span) {
+        match rvalue {
+            Rvalue::ThreadLocalRef(def) => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: thread-local `{}` accessed in checked code; \
+                         pure helpers and actions have no hidden state (spec §2)",
+                        self.root,
+                        self.tcx.def_path_str(*def)
+                    ),
+                );
+            }
+            Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
+                let _ = place;
+            }
+            _ => {}
+        }
+        // Static references appear as constant operands holding a
+        // pointer into a static allocation, wherever they occur.
+        let mut operands: Vec<&Operand<'tcx>> = Vec::new();
+        match rvalue {
+            Rvalue::Use(op, _) | Rvalue::Repeat(op, _) | Rvalue::Cast(_, op, _) => {
+                operands.push(op)
+            }
+            Rvalue::BinaryOp(_, pair) => {
+                operands.push(&pair.0);
+                operands.push(&pair.1);
+            }
+            Rvalue::UnaryOp(_, op) => operands.push(op),
+            Rvalue::Aggregate(_, ops) => operands.extend(ops.iter()),
+            _ => {}
+        }
+        let mut sink = Vec::new();
+        for op in operands {
+            self.check_operand(op, span, &mut sink);
+        }
+    }
+
+    fn check_operand(&mut self, op: &Operand<'tcx>, span: Span, code_defs: &mut Vec<DefId>) {
+        if let Operand::Constant(c) = op {
+            collect_code_defs(c.const_.ty(), code_defs);
+            if let rustc_middle::mir::Const::Val(val, _) = c.const_ {
+                let alloc_id = match val {
+                    rustc_middle::mir::ConstValue::Indirect { alloc_id, .. } => Some(alloc_id),
+                    rustc_middle::mir::ConstValue::Scalar(
+                        rustc_middle::mir::interpret::Scalar::Ptr(ptr, _),
+                    ) => Some(ptr.provenance.alloc_id()),
+                    _ => None,
+                };
+                if let Some(alloc_id) = alloc_id {
+                    if let rustc_middle::mir::interpret::GlobalAlloc::Static(def) =
+                        self.tcx.global_alloc(alloc_id)
+                    {
+                        self.err(
+                            span,
+                            format!(
+                                "ratchet driver: {}: static `{}` accessed in checked code; \
+                                 actions and pure helpers have no hidden state (spec §2)",
+                                self.root,
+                                self.tcx.def_path_str(def)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_drop_ty(&mut self, ty: Ty<'tcx>, span: Span) {
+        // Find user Drop impls reachable in the dropped type and
+        // check their bodies like any other reachable code.
+        let mut seen = FxHashSet::default();
+        self.check_drop_ty_inner(ty, span, &mut seen);
+    }
+
+    fn check_drop_ty_inner(
+        &mut self,
+        ty: Ty<'tcx>,
+        span: Span,
+        seen: &mut FxHashSet<(DefId, String)>,
+    ) {
+        match ty.kind() {
+            ty::Adt(adt, args) => {
+                let def = adt.did();
+                if let Some(dtor) = self.tcx.adt_destructor(def) {
+                    if dtor.did.is_local() {
+                        let desc = format!(
+                            "Drop impl for {} (reachable from {})",
+                            self.tcx.def_path_str(def),
+                            self.root
+                        );
+                        self.check_fn(dtor.did, &desc);
+                    } else if !matches!(self.crate_name(def).as_str(), "core" | "alloc" | "std" | "ratchet")
+                    {
+                        self.err(
+                            span,
+                            format!(
+                                "ratchet driver: {}: Drop impl of foreign type `{}` runs in \
+                                 checked code and is not marked pure (spec §2)",
+                                self.root,
+                                self.tcx.def_path_str(def)
+                            ),
+                        );
+                    }
+                }
+                let key = (def, format!("{:?}", args));
+                if !seen.insert(key) {
+                    return;
+                }
+                for field in adt.all_fields() {
+                    let fty = field.ty(self.tcx, args).skip_norm_wip();
+                    self.check_drop_ty_inner(fty, span, seen);
+                }
+                for arg in args.iter() {
+                    if let Some(t) = arg.as_type() {
+                        self.check_drop_ty_inner(t, span, seen);
+                    }
+                }
+            }
+            ty::Array(elem, _) | ty::Slice(elem) => self.check_drop_ty_inner(elem, span, seen),
+            ty::Tuple(elems) => {
+                for e in elems.iter() {
+                    self.check_drop_ty_inner(e, span, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_call(&mut self, func: &Operand<'tcx>, span: Span) {
+        let func_ty = match func {
+            Operand::Constant(c) => c.const_.ty(),
+            _ => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: indirect call in checked code; \
+                         dispatch is an unchecked code channel (spec §2)",
+                        self.root
+                    ),
+                );
+                return;
+            }
+        };
+        let (def, args) = match func_ty.kind() {
+            ty::FnDef(def, args) => (def, args.skip_binder()),
+            _ => {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: indirect call through `{}` in checked code; \
+                         dispatch is an unchecked code channel (spec §2)",
+                        self.root, func_ty
+                    ),
+                );
+                return;
+            }
+        };
+        // Resolve trait methods to the concrete impl where possible
+        // (impure Add/Clone/Index impls are local defs after this).
+        let resolved = ty::Instance::try_resolve(
+            self.tcx,
+            ty::TypingEnv::codegen(self.tcx, def),
+            def,
+            args,
+        )
+        .ok()
+        .flatten()
+        .map(|inst| inst.def_id())
+        .unwrap_or(def);
+        let def_path = self.tcx.def_path_str(resolved);
+        let krate = self.crate_name(resolved);
+
+        if resolved.is_local() {
+            // Marked or not, local code is checked transitively.
+            // Descriptors are summary machinery, exempt.
+            if let Some(local) = resolved.as_local() {
+                if let Some((kind, _)) = marker(self.tcx, local) {
+                    if kind == "descriptor" {
+                        return;
+                    }
+                }
+            }
+            let desc = format!("{} (called from {})", def_path, self.root);
+            self.check_fn(resolved, &desc);
+            return;
+        }
+
+        if krate == "ratchet" {
+            return; // runtime slot/caller operations
+        }
+
+        if matches!(krate.as_str(), "core" | "alloc" | "std") {
+            const BANNED: &[&str] = &[
+                "::cell::",
+                "sync::atomic",
+                "std::sync::",
+                "std::fs::",
+                "std::io::",
+                "std::thread::",
+                "std::env::",
+                "std::process::",
+                "std::net::",
+                "std::os::",
+                "mem::transmute",
+                "core::ptr::write",
+                "core::ptr::copy",
+                "core::ptr::drop_in_place",
+                "intrinsics::atomic",
+                "UnsafeCell",
+            ];
+            if BANNED.iter().any(|b| def_path.contains(b)) {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: call to `{}` in checked code; \
+                         interior-mutability / environment access is not pure (spec §2)",
+                        self.root, def_path
+                    ),
+                );
+            }
+            return;
+        }
+
+        self.err(
+            span,
+            format!(
+                "ratchet driver: {}: call to unmarked foreign function `{}` (crate `{}`) \
+                 in checked code; only #[cl_pure]-checked helpers, Ratchet runtime \
+                 operations, and whitelisted core/std functions may be called (spec §2)",
+                self.root, def_path, krate
+            ),
+        );
+    }
+}
+
+fn collect_code_defs(ty: Ty<'_>, out: &mut Vec<DefId>) {
+    match ty.kind() {
+        ty::Closure(def, _) | ty::FnDef(def, _) => out.push(def),
+        ty::Adt(_, args) => {
+            for arg in args.iter() {
+                if let Some(t) = arg.as_type() {
+                    collect_code_defs(t, out);
+                }
+            }
+        }
+        ty::Array(elem, _) | ty::Slice(elem) | ty::Ref(_, elem, _) | ty::RawPtr(elem, _) => {
+            collect_code_defs(elem, out)
+        }
+        ty::Tuple(elems) => {
+            for e in elems.iter() {
+                collect_code_defs(e, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_crate(tcx: TyCtxt<'_>) {
+    let mut checker = Checker {
+        tcx,
+        errors: 0,
+        visited_fns: FxHashSet::default(),
+        visited_tys: FxHashSet::default(),
+        visited_local_tys: FxHashSet::default(),
+        local_err_seen: FxHashSet::default(),
+        cur_local: None,
+        root: String::new(),
+    };
+    let mut fields: Vec<(LocalDefId, String)> = Vec::new();
+    let mut roots: Vec<(LocalDefId, String)> = Vec::new();
+    for def in tcx.hir_crate_items(()).definitions() {
+        match marker(tcx, def) {
+            Some((kind, _)) if kind == "component" => {
+                // Field defs are not crate items; walk the ADT.
+                let adt = tcx.adt_def(def);
+                for field in adt.all_fields() {
+                    if let Some(fdef) = field.did.as_local() {
+                        if let Some((fkind, class)) = marker(tcx, fdef) {
+                            if fkind == "field" {
+                                fields.push((fdef, class));
+                            }
+                        }
+                    }
+                }
+            }
+            Some((kind, arg)) if kind == "action" => {
+                roots.push((def, format!("{} (#[{}] action)", tcx.def_path_str(def), arg)))
+            }
+            Some((kind, _)) if kind == "pure" => {
+                roots.push((def, format!("{} (#[cl_pure] helper)", tcx.def_path_str(def))))
+            }
+            _ => {}
+        }
+    }
+    if std::env::var_os("RATCHET_DRIVER_DEBUG").is_some() {
+        eprintln!(
+            "ratchet-driver: crate {} fields={} roots={}",
+            tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE),
+            fields.len(),
+            roots.len()
+        );
+    }
+    if fields.is_empty() && roots.is_empty() {
+        return;
+    }
+    for (def, class) in &fields {
+        checker.check_field(*def, class);
+    }
+    for (def, desc) in &roots {
+        checker.check_fn(def.to_def_id(), desc);
+    }
+    if checker.errors > 0 {
+        tcx.dcx().abort_if_errors();
+    }
+}
+
+struct CallbacksImpl;
+
+impl Callbacks for CallbacksImpl {
+    fn after_analysis<'tcx>(
+        &mut self,
+        _compiler: &Compiler,
+        tcx: TyCtxt<'tcx>,
+    ) -> Compilation {
+        check_crate(tcx);
+        Compilation::Continue
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let mut args: Vec<String> = std::env::args().collect();
+    // RUSTC_WORKSPACE_WRAPPER invocation: argv[1] is the rustc path.
+    if args.len() > 1 && args[1].ends_with("rustc") {
+        args.remove(1);
+    }
+    // Sysroot: the driver binary does not live in the sysroot, so
+    // rustc cannot infer it from argv[0]. The check script exports
+    // RATCHET_SYSROOT; fall back to the pinned toolchain location
+    // relative to RUSTUP_HOME.
+    if !args.iter().any(|a| a == "--sysroot") {
+        let sysroot = std::env::var("RATCHET_SYSROOT").unwrap_or_else(|_| {
+            let home = std::env::var("RUSTUP_HOME")
+                .unwrap_or_else(|_| format!("{}/.rustup", std::env::var("HOME").unwrap_or_default()));
+            format!(
+                "{}/toolchains/nightly-2026-12-22-x86_64-unknown-linux-gnu",
+                home
+            )
+        });
+        args.push("--sysroot".into());
+        args.push(sysroot);
+    }
+    // Markers on, tool attribute registered, cfg declared.
+    args.push("--cfg".into());
+    args.push("ratchet_driver".into());
+    args.push("--check-cfg".into());
+    args.push("cfg(ratchet_driver)".into());
+    args.push("-Zcrate-attr=feature(register_tool)".into());
+    args.push("-Zcrate-attr=register_tool(ratchet_cl)".into());
+
+    let exit = rustc_driver::catch_with_exit_code(|| {
+        rustc_driver::compiler_entrypoint(&args, &mut CallbacksImpl)
+    });
+    exit
+}

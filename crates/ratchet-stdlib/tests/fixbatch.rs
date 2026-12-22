@@ -308,3 +308,57 @@ fn helper_payload_write_witnessed_orders_and_simulates() {
     sim.tick();
     assert_eq!(stage.borrow().val, 11);
 }
+
+// ---- fully-enforced purity: whitelisted methods + checked closures ----
+
+#[ratchet::cl_component]
+pub struct WhitelistStage {
+    #[ratchet::state(default = 0)]
+    pub val: u64,
+    #[ratchet::next]
+    pub val_next: Next<u64>,
+    #[ratchet::pending(vis = bypass)]
+    pub req: Pending<u64>,
+}
+
+impl WhitelistStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[ratchet::cl_impl]
+impl WhitelistStage {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, msg: u64) {
+        self.req.set(msg);
+    }
+
+    #[once]
+    pub fn up_compute(&mut self) {
+        if self.req.valid() {
+            let v = self.req.consume();
+            let a = v.wrapping_add(1).min(100).max(0);
+            let b: u64 = (0..3).map(|i| i + a).sum();
+            let c = Some(b).unwrap_or(0);
+            let mut local = [a, b, c, a];
+            local.reverse();
+            assert!(local.len() == 4);
+            self.val_next.set(c + local.len() as u64);
+        }
+    }
+}
+
+#[test]
+fn whitelisted_methods_and_checked_closure_usable() {
+    let mut sim = Sim::new();
+    let stage = sim.add(WhitelistStage::construct());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &stage, WhitelistStage::recv_ref());
+    sim.declare_external(&prod);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| assert!(prod.try_call(10).is_some()));
+    sim.tick();
+    // a = 11, b = 11+12+13 = 36, c = 36, + len 4 = 40.
+    assert_eq!(stage.borrow().val, 40);
+}

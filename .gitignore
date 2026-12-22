@@ -4,3 +4,7 @@
 *~
 .idea/
 .vscode/
+/compiler/target-check/
+/compiler/ratchet-driver/target/
+/compiler/fixtures/*/target/
+/compiler/fixtures/*/Cargo.lock
