@@ -43,6 +43,14 @@ equivalence. Pure helpers are combinational (zero latency); stage with pending s
 | fir | FIR sequential-MAC + parallel-tap | [fir.md](fir.md) |
 | keccak | Keccak-f1600 round/permutation, SHA3-256/SHAKE128 | [keccak.md](keccak.md) |
 | const_arith | CSD const-multiply, magic const-divide | [const_arith.md](const_arith.md) |
+| lowprec_fp | FP16/BF16/E5M2/E4M3-OCP/FNUZ classifier, noncomp, cast funnel, widening FMA, stochastic rounding | [lowprec_fp.md](lowprec_fp.md) |
+| dotprod | int dot4/dot2 ss/uu/su, fused E4M3->FP32 dot | [dotprod.md](dotprod.md) |
+| systolic | weight-stationary int8 systolic tile, valid-only | [systolic.md](systolic.md) |
+| gf | GF(2^m) mul/inv, AES S-box, GHASH | [gf.md](gf.md) |
+| ntt | Kyber/Dilithium NTT, Montgomery/Barrett | [ntt.md](ntt.md) |
+| rs | Reed-Solomon encode/decode, erasure matrix codec | [rs.md](rs.md) |
+| bcd_complex | BCD double-dabble/add/sub, complex Q arithmetic | [bcd_complex.md](bcd_complex.md) |
+| posit | posit8/16/32 + quire | [posit.md](posit.md) |
 
 ## License table
 
@@ -80,6 +88,14 @@ copies its header obligations. The file header wins over this table.
 | `src/fir.rs` | authored textbook FIR | MIT OR Apache-2.0 |
 | `src/keccak.rs` | authored from FIPS 202 | MIT OR Apache-2.0 |
 | `src/const_arith.rs` | authored textbook CSD/magic division, clean-room | MIT OR Apache-2.0 |
+| `src/lowprec_fp.rs` | FPnew structure SHL-0.51 Apache election; E4M3/FNUZ policy + stochastic authored | Apache-2.0, no MIT |
+| `src/dotprod.rs` | PULP CV32E40P dotp, pulp-cvfpu sdotp shape, SHL-0.51 Apache election | Apache-2.0, no MIT |
+| `src/systolic.rs` | Gemmini WS dataflow re-derived | BSD-3-Clause |
+| `src/gf.rs` | authored FIPS-197/SP 800-38D | MIT OR Apache-2.0 |
+| `src/ntt.rs` | pq-crystals kyber/dilithium ref, CC0-or-Apache | Apache-2.0 elected, no MIT |
+| `src/rs.rs` | ISA-L erasure form BSD-3; decoder textbook | MIT OR Apache-2.0 |
+| `src/bcd_complex.rs` | clean-room textbook | Apache-2.0 |
+| `src/posit.rs` | posit standard / SoftPosit reference | BSD-3-Clause |
 | `src/ram_banked.rs` | authored compositions after PULP axi/common_cells banking, prim tiling, CVA6 FPGA regfile, OpenRAM/sky130 macro shape | no explicit SPDX line in header; SHL-0.51 Apache-2.0-election / Apache-2.0 / BSD-3-Clause sources listed there, no MIT claimed |
 
 Obligations when copying: Apache-2.0 — retain license/attribution notices, state
