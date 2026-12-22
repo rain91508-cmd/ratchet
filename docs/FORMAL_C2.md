@@ -208,3 +208,78 @@ step sizes: TopCL 30/52, BufferValidReadyCL 6/15,
 TopPipelineCL 283/556. Caller-environment inputs are
 gone inside the tops: the only inputs are the forwarded
 interfaces (`send_called`; `enq/deq/peek`; `status_called`).
+
+## G3 — seams retired / re-named
+
+Caller-environment seam. Contracts now annotate SinkCL.recv
+and RetireSinkCL.recv (`requires(count < 64) ensures(ok)`),
+FetchCL.redirect (`requires(true) ensures(ok)`, under the
+inductive redir-coherence invariant
+`redir.valid ⇒ redir.consumed`, base+step proven), and the
+generic readiness contracts NormalQueueCL.enq/deq and
+PipeQueueCL.deq (`ok` characterizations). All discharge
+proven + non-vacuous, both solvers, ensures legs
+0.02–0.09 s per solver. (Cover depth is adaptive
+1/2/4 ticks: log-array sinks timed out on the 4-tick
+cover under load while the 1-tick cover is immediate.)
+
+Packet provenance (the Execute oob chain): the generic
+queue cannot state payload-field predicates in the
+attribute surface, so the DecPkt specialization carries
+combinator contracts — enq `requires` register fields
+< 8 ∧ latency ≥ 1, deq `ensures(!ok ∨ ret in range)` —
+discharged under a provenance invariant (count/head/tail
+bounds, ring relation, occupied entries initialized and
+in range, push/pop/bypass slot coherence) whose base and
+step (conditional on the enq site requires) both prove
+UNSAT/UNSAT. ExecuteCL re-discharged per obligation class
+under the deq/retire/redirect site contracts plus its
+cur-slot provenance invariant:
+
+| class | caller-env | under contracts |
+|---|---|---|
+| assert | SAT | **proven** |
+| oob | SAT | **proven** |
+| slot-lifecycle | — | **proven** |
+| div-zero | SAT | SAT (genuine: no contract bounds register values) |
+| overflow | SAT | SAT (genuine, same reason) |
+
+Named residues: retire site `pre:count < 64` (sink log
+capacity, below); the enq packet-range requires is
+Decode's site obligation, whose own provenance chain
+(Fetch imem → fd_queue → Decode) is not yet formalized as
+contracts — the flattened TopPipeline encoding (G2,
+BMC-6 clean + demo differential) is the exact-composition
+evidence covering it concretely. Div-zero/overflow are
+program-level properties, not interface properties.
+
+Sink log capacity, precisely: BMC-6 clean both solvers;
+`count ≤ 64` base+step prove but safety is SAT (the 65th
+receive writes `log[64]`), so the seam is exactly the
+recv `requires(count < 64)` caller obligation. In the
+flattened pipeline the program retires ≤ 16, but no
+inductive count bound is claimed.
+
+StorageManager: loop-bound tightening landed — counter
+loops whose limit is a cap-bounded drain count
+(`0 ≤ count ≤ batch cap`, from SSA bounds analysis over
+ite/add structure + batch occupancy caps; limit mutated
+in body falls back to the unproven cap) unroll to real
+trip counts instead of the generic 64. Full step
+126,936 → 2,679 assignments; the `loop-bound` obligation
+class is retired; remaining classes
+assert/batch-full/guard-overflow/oob/option-unwrap/overflow. Simulation
+relation to the count projection: `free = free_count`,
+`cnt = count[0]`, pending batch occupancies =
+pa/pp/ppop/prel/pclear/preset; projection invariant
+counterpart `free_count + count[0] = 4 ∧ both ≤ 4` has
+proven base, but its step and BMC-3 over all obligations
+are **Unknown on both solvers at 30 s timeout** under
+load — tabled with measured evidence, not green. The
+seam is re-named, not retired: discharge over the full
+encoding is now query-feasible in size (2,679-step) but
+not yet solver-feasible at these timeouts; the projection
+proofs stand as projection proofs. This reprices the SM
+seam (invariant strengthening / longer timeouts / Int
+count abstraction inside the full encoding), it does not
+kill C2.

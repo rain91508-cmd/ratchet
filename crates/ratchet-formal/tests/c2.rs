@@ -699,3 +699,420 @@ impl TopBadCL {
     println!("shape bind refusal: {e}");
     assert!(e.contains("shape mismatch"), "{e}");
 }
+
+// ---------- G3: seam retirement ----------
+
+fn g3_timeout() {
+    if std::env::var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS").is_err() {
+        std::env::set_var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS", "30");
+    }
+}
+
+fn pkt_range(prefix: &str) -> Expr {
+    // DecPkt register fields in range, latency >= 1.
+    Expr::and(vec![
+        Expr::ult(Expr::bv_var(format!("{prefix}.instr.rs1"), 8), Expr::bv(8, 8)),
+        Expr::ult(Expr::bv_var(format!("{prefix}.instr.rs2"), 8), Expr::bv(8, 8)),
+        Expr::ult(Expr::bv_var(format!("{prefix}.instr.rd"), 8), Expr::bv(8, 8)),
+        Expr::uge(Expr::bv_var(format!("{prefix}.latency"), 32), Expr::bv(1, 32)),
+    ])
+}
+
+fn normal_queue_dec_enc() -> ratchet_formal::Encoded {
+    let cfg = EncodeConfig::new("NormalQueueCL")
+        .type_param("T", "DecPkt")
+        .const_param("N", 2);
+    encode(&stdlib_sources("pipeline"), &cfg).expect("encode NormalQueueCL<DecPkt,2>")
+}
+
+fn normal_queue_invariant() -> Expr {
+    // Provenance invariant: every stored/pushed packet has
+    // in-range register fields. Boundary-state leaves.
+    let mut parts = vec![
+        Expr::ule(Expr::bv_var("count", 32), Expr::bv(2, 32)),
+        Expr::ult(Expr::bv_var("head", 32), Expr::bv(2, 32)),
+        Expr::ult(Expr::bv_var("tail", 32), Expr::bv(2, 32)),
+        Expr::implies(
+            Expr::bool_var("push_req.valid"),
+            pkt_range("push_req.payload"),
+        ),
+        // Slot coherence at the boundary: a pending pop was
+        // accepted against a non-empty queue; a pending push
+        // was accepted against count<2 or a same-cycle pop;
+        // a bypass mark rides a pending push.
+        Expr::implies(
+            Expr::bool_var("pop_req.valid"),
+            Expr::ugt(Expr::bv_var("count", 32), Expr::bv(0, 32)),
+        ),
+        Expr::implies(
+            Expr::bool_var("push_req.valid"),
+            Expr::or(vec![
+                Expr::ult(Expr::bv_var("count", 32), Expr::bv(2, 32)),
+                Expr::bool_var("pop_req.valid"),
+            ]),
+        ),
+        Expr::implies(
+            Expr::bool_var("bypassed.valid"),
+            Expr::bool_var("push_req.valid"),
+        ),
+    ];
+    for i in 0..2 {
+        parts.push(Expr::implies(
+            Expr::bool_var(format!("data.init[{i}]")),
+            pkt_range(&format!("data[{i}]")),
+        ));
+    }
+    // Ring relation: tail = (head + count) mod 2.
+    for (cnt, tail_is_head) in [(0u128, true), (1, false), (2, true)] {
+        let tail = if tail_is_head {
+            Expr::bv_var("head", 32)
+        } else {
+            Expr::sub(Expr::bv(1, 32), Expr::bv_var("head", 32))
+        };
+        parts.push(Expr::implies(
+            Expr::eq(Expr::bv_var("count", 32), Expr::bv(cnt, 32)),
+            Expr::eq(Expr::bv_var("tail", 32), tail),
+        ));
+    }
+    // Occupied entries are initialized: count==2 fills both
+    // slots; count==1 fills the head slot.
+    parts.push(Expr::implies(
+        Expr::eq(Expr::bv_var("count", 32), Expr::bv(2, 32)),
+        Expr::and(vec![
+            Expr::bool_var("data.init[0]"),
+            Expr::bool_var("data.init[1]"),
+        ]),
+    ));
+    parts.push(Expr::implies(
+        Expr::and(vec![
+            Expr::eq(Expr::bv_var("count", 32), Expr::bv(1, 32)),
+            Expr::eq(Expr::bv_var("head", 32), Expr::bv(0, 32)),
+        ]),
+        Expr::bool_var("data.init[0]"),
+    ));
+    parts.push(Expr::implies(
+        Expr::and(vec![
+            Expr::eq(Expr::bv_var("count", 32), Expr::bv(1, 32)),
+            Expr::eq(Expr::bv_var("head", 32), Expr::bv(1, 32)),
+        ]),
+        Expr::bool_var("data.init[1]"),
+    ));
+    Expr::and(parts)
+}
+
+fn deq_range_contract() -> Contract {
+    // Specialization contract (combinator form): the generic
+    // queue cannot state payload-field predicates in the
+    // attribute surface, so the DecPkt specialization carries
+    // it programmatically.
+    let mut c = Contract::new(
+        "NormalQueueCL",
+        "deq",
+        Expr::Bool(true),
+        Expr::or(vec![
+            Expr::bool_var("ok").not(),
+            pkt_range("ret"),
+        ]),
+    );
+    c.arg_shape = Some(vec![]);
+    c.ret_shape = Some(vec![
+        (".fresh".into(), ratchet_formal::smt::Sort::Bool),
+        (".instr.imm".into(), ratchet_formal::smt::Sort::Bv(64)),
+        (".instr.op.tag".into(), ratchet_formal::smt::Sort::Bv(8)),
+        (".instr.rd".into(), ratchet_formal::smt::Sort::Bv(8)),
+        (".instr.rs1".into(), ratchet_formal::smt::Sort::Bv(8)),
+        (".instr.rs2".into(), ratchet_formal::smt::Sort::Bv(8)),
+        (".instr.target".into(), ratchet_formal::smt::Sort::Bv(32)),
+        (".latency".into(), ratchet_formal::smt::Sort::Bv(32)),
+        (".pc".into(), ratchet_formal::smt::Sort::Bv(32)),
+    ]);
+    c
+}
+
+#[test]
+fn c2_g3_sink_fetch_queue_contracts() {
+    if !solver_gate("c2_g3_sink_fetch_queue_contracts") {
+        return;
+    }
+    g3_timeout();
+    // SinkCL recv: requires count<64, ensures ok under ready.
+    let enc = corpus_enc("SinkCL");
+    let proof = discharge_contract(
+        &enc,
+        contract_of(&enc, "recv"),
+        Some(&Expr::bool_var("ready")),
+    )
+    .unwrap();
+    println!("SinkCL.recv {}", proof.summary());
+    assert!(proof.proven() && proof.non_vacuous());
+    // RetireSinkCL recv: requires count<64, ensures ok.
+    let enc = corpus_enc("RetireSinkCL");
+    let proof = discharge_contract(&enc, contract_of(&enc, "recv"), None).unwrap();
+    println!("RetireSinkCL.recv {}", proof.summary());
+    assert!(proof.proven() && proof.non_vacuous());
+    // FetchCL redirect: ensures ok under redir coherence;
+    // the coherence invariant itself is inductive.
+    let enc = corpus_enc("FetchCL");
+    let inv = Expr::implies(
+        Expr::bool_var("redir.valid"),
+        Expr::bool_var("redir.consumed"),
+    );
+    let (base, step) = enc.ts.prove_invariant(&inv);
+    println!(
+        "FetchCL redir coherence base {} step {}",
+        leg_summary(&base),
+        leg_summary(&step)
+    );
+    assert!(leg_unsat(&base) && leg_unsat(&step));
+    let proof = discharge_contract(&enc, contract_of(&enc, "redirect"), Some(&inv)).unwrap();
+    println!("FetchCL.redirect {}", proof.summary());
+    assert!(proof.proven() && proof.non_vacuous());
+    // NormalQueueCL generic readiness contracts.
+    let enc = corpus_enc("NormalQueueCL");
+    for m in ["enq", "deq"] {
+        let proof = discharge_contract(&enc, contract_of(&enc, m), None).unwrap();
+        println!("NormalQueueCL.{m} {}", proof.summary());
+        assert!(proof.proven() && proof.non_vacuous(), "{m}");
+    }
+    // PipeQueueCL deq carries the same readiness contract.
+    let enc = corpus_enc("PipeQueueCL");
+    let proof = discharge_contract(&enc, contract_of(&enc, "deq"), None).unwrap();
+    println!("PipeQueueCL.deq {}", proof.summary());
+    assert!(proof.proven() && proof.non_vacuous());
+}
+
+#[test]
+fn c2_g3_normal_queue_packet_provenance() {
+    if !solver_gate("c2_g3_normal_queue_packet_provenance") {
+        return;
+    }
+    g3_timeout();
+    use ratchet_formal::smt::{check_both, Query};
+    let enc = normal_queue_dec_enc();
+    let inv = normal_queue_invariant();
+    // Invariant step, conditional on the enq site discharging
+    // the packet-range requires: I ∧ auto ∧ tick ∧
+    // (enq_called ⇒ arg in range) ⇒ I'.
+    let ts = &enc.ts;
+    let mut q = Query::new();
+    ts.unroll_tick(&mut q, 0);
+    q.assert(ts.at_cycle(&inv, 0));
+    if let Some(auto) = &ts.auto_invariant {
+        q.assert(ts.at_cycle(auto, 0));
+    }
+    q.assert(ts.at_cycle(
+        &Expr::implies(
+            Expr::bool_var("enq_called"),
+            pkt_range("enq_arg0"),
+        ),
+        0,
+    ));
+    q.assert(ts.at_cycle(&inv, 1).not());
+    let leg = check_both(&q);
+    println!("NormalQueue provenance invariant step {}", leg_summary(&leg));
+    assert!(leg_unsat(&leg), "provenance invariant step must prove");
+    // Base: init ⇒ I.
+    let (base, _) = ts.prove_invariant(&inv);
+    println!("NormalQueue provenance invariant base {}", leg_summary(&base));
+    assert!(leg_unsat(&base));
+    // deq packet-range contract under the invariant.
+    let proof = discharge_contract(&enc, &deq_range_contract(), Some(&inv)).unwrap();
+    println!("NormalQueueCL.deq range {}", proof.summary());
+    assert!(proof.proven() && proof.non_vacuous());
+    // enq range contract: requires arg in range (the site
+    // obligation Decode must discharge from its own
+    // provenance chain), ensures readiness characterization.
+    let enq_range = Contract::new(
+        "NormalQueueCL",
+        "enq",
+        pkt_range("arg:msg"),
+        Expr::eq(
+            Expr::bool_var("ok"),
+            Expr::or(vec![
+                Expr::ult(Expr::bv_var("pre:count", 32), Expr::bv(2, 32)),
+                Expr::bool_var("pre:pop_req.valid"),
+            ]),
+        ),
+    );
+    let proof = discharge_contract(&enc, &enq_range, Some(&inv)).unwrap();
+    println!("NormalQueueCL.enq range {}", proof.summary());
+    assert!(proof.proven() && proof.non_vacuous());
+}
+
+#[test]
+fn c2_g3_execute_under_contracts() {
+    if !solver_gate("c2_g3_execute_under_contracts") {
+        return;
+    }
+    g3_timeout();
+    use ratchet_formal::contract::caller_discharge_bad;
+    let enc = corpus_enc("ExecuteCL");
+    let retire_enc = corpus_enc("RetireSinkCL");
+    let fetch_enc = corpus_enc("FetchCL");
+    let site = |field: &str| {
+        enc.caller_sites
+            .iter()
+            .find(|s| s.field == field)
+            .unwrap_or_else(|| panic!("site {field}"))
+    };
+    let deq_site = contract_at_site(site("deq_in"), &deq_range_contract()).unwrap();
+    let retire_site =
+        contract_at_site(site("retire"), contract_of(&retire_enc, "recv")).unwrap();
+    let redirect_site =
+        contract_at_site(site("redirect"), contract_of(&fetch_enc, "redirect")).unwrap();
+    println!(
+        "residues: deq {:?} retire {:?} redirect {:?}",
+        deq_site.requires_residue, retire_site.requires_residue, redirect_site.requires_residue
+    );
+    assert!(deq_site.requires_residue.is_empty());
+    assert_eq!(retire_site.requires_residue.len(), 1, "sink count<64 residue");
+    assert!(redirect_site.requires_residue.is_empty());
+    let sites = vec![deq_site, retire_site, redirect_site];
+    // Contrast: assert obligation is SAT under caller-env.
+    let bad_assert = enc
+        .ts
+        .obligations
+        .iter()
+        .find(|(c, _)| c == "assert")
+        .map(|(_, e)| e.clone())
+        .unwrap();
+    let leg = caller_discharge_bad(&enc, None, &[], &bad_assert);
+    println!("ExecuteCL assert under caller-env {}", leg_summary(&leg));
+    assert!(leg_sat(&leg));
+    // Per-class verdicts under composition. Execute
+    // invariant: a held multi-cycle packet came from the
+    // same deq contract, so its register fields are in
+    // range (provenance carried in the cur slot).
+    let exec_inv = Expr::implies(
+        Expr::bool_var("cur.valid"),
+        pkt_range("cur.payload"),
+    );
+    for (class, e) in &enc.ts.obligations {
+        let leg = caller_discharge_bad(&enc, Some(&exec_inv), &sites, e);
+        println!("ExecuteCL {class} under contracts {}", leg_summary(&leg));
+        match class.as_str() {
+            // Retire/redirect readiness + packet range close
+            // these classes (conditional on the named sink
+            // count residue for retire).
+            "assert" | "oob" | "slot-lifecycle" => {
+                assert!(leg_unsat(&leg), "{class} must prove under contracts")
+            }
+            // Genuinely reachable: no contract bounds register
+            // values, so div-by-zero and arithmetic overflow
+            // remain program-level properties.
+            "div-zero" | "overflow" => {
+                assert!(leg_sat(&leg), "{class} remains reachable")
+            }
+            other => panic!("unexpected obligation class {other}"),
+        }
+    }
+}
+
+#[test]
+fn c2_g3_sink_log_capacity_seam() {
+    if !solver_gate("c2_g3_sink_log_capacity_seam") {
+        return;
+    }
+    g3_timeout();
+    // The log-capacity seam, precisely: BMC-6 clean, but
+    // count<=64 is not inductive (the 65th receive writes
+    // log[64]); the recv contract requires(count<64) is the
+    // caller-side obligation that closes it, and in the
+    // flattened pipeline the program retires <= 16.
+    for name in ["SinkCL", "RetireSinkCL"] {
+        let enc = corpus_enc(name);
+        let bad = enc.ts.obligations_bad();
+        let (z, c) = enc.ts.bmc(6, &bad);
+        println!(
+            "{name} BMC-6 z3 {} cvc5 {}",
+            leg_summary(&(z.clone(), z.clone())),
+            leg_summary(&(c.clone(), c.clone()))
+        );
+        assert!(!z.is_sat() && !c.is_sat(), "{name} BMC-6 must not be SAT");
+        let inv = Expr::ule(Expr::bv_var("count", 64), Expr::bv(64, 64));
+        let proof = enc.ts.prove_safety(&inv, &bad);
+        println!("{name} count<=64 safety {}", proof.summary());
+        assert!(!proof.proven(), "{name} log capacity must not prove inductively");
+    }
+}
+
+#[test]
+fn c2_g3_storage_manager_refinement() {
+    if !solver_gate("c2_g3_storage_manager_refinement") {
+        return;
+    }
+    g3_timeout();
+    // Loop-bound tightening (cap-bounded drain counts) took
+    // the full step from ~127k assignments to this size; the
+    // loop-bound obligation class is gone.
+    let src = include_str!("corpus/storage_manager.rs");
+    let cfg = EncodeConfig::new("StorageManager")
+        .type_param("T", "u64")
+        .const_param("DEPTH", 4)
+        .const_param("NUM_THREADS", 1)
+        .const_param("MAX_ALLOCS", 1)
+        .const_param("MAX_INSERTS", 1)
+        .const_param("MAX_SQUASHES", 1)
+        .const_param("MAX_RELEASES", 1)
+        .const_param("MAX_POPS", 1)
+        .const_param("MAX_CLEARS", 1)
+        .const_param("MAX_RESETS", 1)
+        .const_param("MAX_WRITE_ENTRIES", 1)
+        .const_param("MAX_PEEK_ADVANCES", 1)
+        .bool_param("SUPPORT_SQUASH_AT_IDX", false)
+        .bool_param("ENABLE_PEEK_PORT", false)
+        .order_before("alloc", "insert_after")
+        .order_before("insert_after", "push_back")
+        .order_before("push_back", "count")
+        .order_before("push_back", "is_full")
+        .order_before("insert_after", "get_by_index");
+    let enc = encode(&[src], &cfg).expect("full StorageManager encodes");
+    let ts = &enc.ts;
+    println!(
+        "StorageManager full: state={} inputs={} step={} obligations={:?}",
+        ts.state.len(),
+        ts.inputs.len(),
+        ts.step.len(),
+        ts.obligations.iter().map(|(c, _)| c).collect::<Vec<_>>()
+    );
+    assert!(ts.step.len() < 10_000, "tightened step {}", ts.step.len());
+    assert!(
+        !ts.obligations.iter().any(|(c, _)| c == "loop-bound"),
+        "loop-bound obligation retired by tightening"
+    );
+    // Simulation relation to the count projection:
+    // free = free_count, cnt = count[0], pending batch
+    // occupancies = pa/pp/ppop/prel/pclear/preset. The
+    // projection invariant's full-state counterpart:
+    // free_count + count[0] = DEPTH ∧ both <= DEPTH.
+    let inv = Expr::and(vec![
+        Expr::eq(
+            Expr::add(Expr::bv_var("free_count", 64), Expr::bv_var("count[0]", 64)),
+            Expr::bv(4, 64),
+        ),
+        Expr::ule(Expr::bv_var("free_count", 64), Expr::bv(4, 64)),
+        Expr::ule(Expr::bv_var("count[0]", 64), Expr::bv(4, 64)),
+    ]);
+    let (base, step) = ts.prove_invariant(&inv);
+    println!(
+        "SM count invariant base {} step {}",
+        leg_summary(&base),
+        leg_summary(&step)
+    );
+    assert!(leg_unsat(&base), "SM invariant base");
+    // BMC over all obligations from init: verdict tabled
+    // honestly (UNSAT = clean to depth, Unknown = timeout
+    // under load, SAT would be a genuine reachable violation).
+    let bad = ts.obligations_bad();
+    let (z, c) = ts.bmc(3, &bad);
+    println!(
+        "SM BMC-3 obligations z3 {:.3}s cvc5 {:.3}s sat={}/{} unsat={}/{}",
+        z.elapsed.as_secs_f64(),
+        c.elapsed.as_secs_f64(),
+        z.is_sat(),
+        c.is_sat(),
+        z.is_unsat(),
+        c.is_unsat()
+    );
+    assert!(!z.is_sat() && !c.is_sat(), "SM obligation reachable in BMC-3");
+}

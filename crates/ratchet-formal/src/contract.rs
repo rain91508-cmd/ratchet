@@ -339,18 +339,31 @@ pub fn discharge_contract(
     // at some tick (first summary; family index 0).
     let summary = summaries[0];
     let subst = callee_subst(summary, contract)?;
-    let depth = 4;
-    let mut q = Query::new();
-    ts.unroll(&mut q, depth);
-    let mut covers = Vec::new();
-    for t in 0..depth {
-        covers.push(Expr::and(vec![
-            Expr::bool_var(format!("{}@{t}", summary.called_input)),
-            ts.at_cycle(&contract.requires.subst(&subst), t),
-        ]));
+    // Adaptive cover depth: most preconditions are reachable
+    // in 1-2 ticks; the full 4-tick unroll is only needed
+    // when shallower covers are definitely UNSAT. (Log-array
+    // sinks time out on the 4-tick cover under load while
+    // the 1-tick cover is immediate.)
+    let mut cover = None;
+    for depth in [1usize, 2, 4] {
+        let mut q = Query::new();
+        ts.unroll(&mut q, depth);
+        let mut covers = Vec::new();
+        for t in 0..depth {
+            covers.push(Expr::and(vec![
+                Expr::bool_var(format!("{}@{t}", summary.called_input)),
+                ts.at_cycle(&contract.requires.subst(&subst), t),
+            ]));
+        }
+        q.assert(Expr::or(covers));
+        let leg = check_both(&q);
+        let definite_unsat = leg_unsat(&leg);
+        cover = Some(leg);
+        if !definite_unsat {
+            break;
+        }
     }
-    q.assert(Expr::or(covers));
-    let cover = check_both(&q);
+    let cover = cover.unwrap();
     // Requires violable + ensures nontrivial over abstract
     // leaves, with the invariant read over pre: leaves.
     let abstract_inv = invariant.map(|inv| {
@@ -479,16 +492,25 @@ fn site_subst(site: &CallerSite, contract: &Contract) -> Result<BTreeMap<String,
 /// Build the caller-side contract instance at one site.
 pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteContract, String> {
     if let (Some(arg_shape), Some(ret_shape)) = (&contract.arg_shape, &contract.ret_shape) {
-        let site_arg: Vec<(String, Sort)> = site
+        // Leaf order differs by construction (declaration
+        // order vs sorted map order); compare as sets.
+        let mut site_arg: Vec<(String, Sort)> = site
             .arg_leaves
             .iter()
             .map(|(suffix, e)| (suffix.clone(), e.sort()))
             .collect();
-        let site_ret: Vec<(String, Sort)> = site
+        site_arg.sort_by(|a,b| a.0.cmp(&b.0));
+        let mut site_ret: Vec<(String, Sort)> = site
             .ret_inputs
             .iter()
             .map(|(suffix, _, sort)| (suffix.clone(), *sort))
             .collect();
+        site_ret.sort_by(|a,b| a.0.cmp(&b.0));
+        let mut arg_shape = arg_shape.clone();
+        arg_shape.sort_by(|a,b| a.0.cmp(&b.0));
+        let mut ret_shape = ret_shape.clone();
+        ret_shape.sort_by(|a,b| a.0.cmp(&b.0));
+        let (arg_shape, ret_shape) = (&arg_shape, &ret_shape);
         if &site_arg != arg_shape || &site_ret != ret_shape {
             return Err(format!(
                 "contract {} at site {}.{}: argument/return shape mismatch (contract arg {arg_shape:?} ret {ret_shape:?} vs site arg {site_arg:?} ret {site_ret:?}; wrong contract at site, named refusal)",
@@ -551,6 +573,17 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
 /// ensures assumptions; bad = obligations ∨ ¬requires
 /// obligations. UNSAT = proven under the named residues.
 pub fn caller_discharge(enc: &Encoded, invariant: Option<&Expr>, sites: &[SiteContract]) -> Leg {
+    caller_discharge_bad(enc, invariant, sites, &enc.ts.obligations_bad())
+}
+
+/// Caller discharge for one named bad predicate (e.g. one
+/// obligation class) under the same site assumptions.
+pub fn caller_discharge_bad(
+    enc: &Encoded,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+    bad_pred: &Expr,
+) -> Leg {
     let ts = &enc.ts;
     let mut q = Query::new();
     ts.unroll_tick(&mut q, 0);
@@ -563,7 +596,7 @@ pub fn caller_discharge(enc: &Encoded, invariant: Option<&Expr>, sites: &[SiteCo
     for s in sites {
         q.assert(ts.at_cycle(&s.ensures_assumption, 0));
     }
-    let mut bad = vec![ts.obligations_bad()];
+    let mut bad = vec![bad_pred.clone()];
     for s in sites {
         bad.push(s.requires_obligation.clone().not());
     }

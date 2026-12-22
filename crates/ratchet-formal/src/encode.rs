@@ -7647,6 +7647,96 @@ impl<'a> Lower<'a> {
         fold_const(&sub).map(|v| v != 0)
     }
 
+    /// Sound (lower, upper) bounds for an SSA expression, when
+    /// derivable from literals, ite/add/sub/mul structure, and
+    /// batch occupancy caps (auto-invariant: 0 <= len <= cap).
+    /// Used only to tighten counter-loop unroll bounds; a
+    /// wrong bound would be unsound, so unknown forms return
+    /// None.
+    fn expr_bounds(&self, e: &Expr, depth: usize) -> Option<(i128, i128)> {
+        if depth > 96 {
+            return None;
+        }
+        match e {
+            Expr::Bool(v) => Some((*v as i128, *v as i128)),
+            Expr::Bv(v, 0) => {
+                let v = *v as i128;
+                if v.abs() > 1_000_000 { None } else { Some((v, v)) }
+            }
+            Expr::Bv(v, _) => {
+                if *v > 1_000_000 {
+                    None
+                } else {
+                    Some((*v as i128, *v as i128))
+                }
+            }
+            Expr::Var(name, sort) => {
+                if *sort == Sort::Bool {
+                    return Some((0, 1));
+                }
+                if let Some(a) =
+                    self.env.assigns.iter().rev().find(|a| &a.target == name)
+                {
+                    let ae = a.expr.clone();
+                    return self.expr_bounds(&ae, depth + 1);
+                }
+                // Batch occupancy state leaf: cap-bounded.
+                if let Some(prefix) = name.strip_suffix(".len") {
+                    let field_name = prefix.split('[').next().unwrap_or(prefix);
+                    if let Ok(f) = self.field(field_name) {
+                        if let FieldKind::Batch { cap, .. } = f.kind {
+                            return Some((0, cap as i128));
+                        }
+                    }
+                }
+                None
+            }
+            Expr::Ite(_, a, b) => {
+                let (al, au) = self.expr_bounds(a, depth + 1)?;
+                let (bl, bu) = self.expr_bounds(b, depth + 1)?;
+                Some((al.min(bl), au.max(bu)))
+            }
+            Expr::BvBin(op, a, b) => {
+                let (al, au) = self.expr_bounds(a, depth + 1)?;
+                let (bl, bu) = self.expr_bounds(b, depth + 1)?;
+                match *op {
+                    "bvadd" | "+" => Some((al + bl, au + bu)),
+                    "bvsub" | "-" => Some((al - bu, au - bl)),
+                    "bvmul" | "*" if al >= 0 && bl >= 0 => Some((al * bl, au * bu)),
+                    "bvand" if al >= 0 && bl >= 0 => Some((0, au.min(bu))),
+                    "bvor" | "bvxor" if al >= 0 && bl >= 0 => Some((0, au + bu)),
+                    "bvudiv" | "bvurem" if al >= 0 => Some((0, au)),
+                    _ => None,
+                }
+            }
+            Expr::ZExt(a, _) => self.expr_bounds(a, depth + 1),
+            Expr::SExt(a, _) => {
+                let (l, u) = self.expr_bounds(a, depth + 1)?;
+                if l >= 0 { Some((l, u)) } else { None }
+            }
+            Expr::Extract(_, hi, lo) => {
+                let w = hi - lo + 1;
+                if w >= 21 {
+                    None
+                } else {
+                    Some((0, (1i128 << w) - 1))
+                }
+            }
+            Expr::Not(_)
+            | Expr::And(_)
+            | Expr::Or(_)
+            | Expr::Implies(..)
+            | Expr::Eq(..)
+            | Expr::BvCmp(..) => Some((0, 1)),
+            _ => None,
+        }
+    }
+
+    fn local_bounds(&self, mangled: &str) -> Option<(i128, i128)> {
+        let cur = self.env.cur.get(mangled)?.clone();
+        self.expr_bounds(&cur, 0)
+    }
+
     /// Trip-count bound for the counter-loop pattern:
     /// `while k < B { ...; k += step; }` (or mirrored
     /// decrement), k concrete at entry, the increment a
@@ -7690,22 +7780,62 @@ impl<'a> Lower<'a> {
             }
             _ => return None,
         };
+        let limit_name = match strip(limit_e) {
+            syn::Expr::Path(p) => {
+                Some(p.path.segments.last()?.ident.to_string())
+            }
+            _ => None,
+        };
         let limit = match const_eval_int(limit_e, self.cfg, &self.subst, self.world) {
             Ok(v) => Some(v as i128),
-            Err(_) => {
-                // Limit is a concrete local (helper parameter
-                // bound to a constant at the call site), or
-                // non-concrete: bound unproven.
-                match strip(limit_e) {
-                    syn::Expr::Path(p) => {
-                        let name = p.path.segments.last()?.ident.to_string();
-                        self.concrete_get_loose(&self.mangle(&name), cond)
+            Err(_) => match &limit_name {
+                Some(name) => {
+                    self.concrete_get_loose(&self.mangle(name), cond)
+                }
+                None => None,
+            },
+        };
+        // Tightened bounds: limit/init need not be concrete if
+        // their SSA expressions are cap-bounded (e.g. a drain
+        // count over a unit-cap batch: 0 <= count <= 1). This
+        // collapses the StorageManager commit loops from the
+        // generic 64-iteration cap to their real trip counts.
+        let limit_bounds = match limit {
+            Some(v) => Some((v, v)),
+            None => match &limit_name {
+                Some(name) => self.local_bounds(&self.mangle(name)),
+                None => match strip(limit_e) {
+                    // self.<batch>.len() limit: occupancy cap.
+                    syn::Expr::MethodCall(mc)
+                        if mc.method == "len" && mc.args.is_empty() =>
+                    {
+                        match &*mc.receiver {
+                            syn::Expr::Field(f) => match &f.member {
+                                syn::Member::Named(id) => {
+                                    match self.field(&id.to_string()) {
+                                        Ok(fld) => match fld.kind {
+                                            FieldKind::Batch { cap, .. } => {
+                                                Some((0, cap as i128))
+                                            }
+                                            _ => None,
+                                        },
+                                        Err(_) => None,
+                                    }
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
                     }
                     _ => None,
-                }
-            }
+                },
+            },
         };
         let init = self.concrete_get_loose(&self.mangle(&kname), cond);
+        let init_bounds = match init {
+            Some(v) => Some((v, v)),
+            None => self.local_bounds(&self.mangle(&kname)),
+        };
         // Direct top-level increment statement, exactly one:
         // `k += step`, `k = k + step`, `k = k.wrapping_add(step)`
         // (and mirrored subtraction forms).
@@ -7842,13 +7972,23 @@ impl<'a> Lower<'a> {
         } else if increments != 1 || assigns != 0 {
             return None;
         }
-        match (limit, init) {
-            (Some(limit), Some(init)) => {
-                let span = if increasing {
-                    limit - init
-                } else {
-                    init - limit
-                };
+        // A limit local written in the body invalidates any
+        // entry bound: fall back to the unproven cap.
+        let limit_mutated = match &limit_name {
+            Some(lname) if lname != &kname => toks.iter().enumerate().any(|(i, t)| {
+                t == lname
+                    && matches!(
+                        toks.get(i + 1).map(|x| x.as_str()),
+                        Some("=") | Some("+") | Some("-")
+                    )
+                    && (toks.get(i + 1).map(|x| x.as_str()) == Some("=")
+                        || toks.get(i + 2).map(|x| x.as_str()) == Some("="))
+            }),
+            _ => false,
+        };
+        match (limit_bounds, init_bounds) {
+            (Some((ll, lu)), Some((il, iu))) if !limit_mutated => {
+                let span = if increasing { lu - il } else { iu - ll };
                 if span < 0 {
                     return Some((1, true));
                 }

@@ -147,6 +147,8 @@ impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     }
 
     #[callee(rdy = self.count > 0)]
+    #[requires(true)]
+    #[ensures(ok == (self.count > 0))]
     pub fn deq(&mut self) -> T {
         self.pop_req.set(());
         self.data[self.head as usize].get()
@@ -210,11 +212,15 @@ impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32 || self.pop_req.valid(), vis = pipe)]
+    #[requires(true)]
+    #[ensures(ok == (self.count < N as u32 || self.pop_req.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
     }
 
     #[callee(rdy = self.count > 0)]
+    #[requires(true)]
+    #[ensures(ok == (self.count > 0))]
     pub fn deq(&mut self) -> T {
         self.pop_req.set(());
         self.data[self.head as usize].get()
@@ -611,6 +617,8 @@ impl SinkCL {
 #[cl_impl]
 impl SinkCL {
     #[callee(rdy = self.ready)]
+    #[requires(self.count < 64)]
+    #[ensures(ok)]
     pub fn recv(&mut self, msg: u64) {
         self.req.set(msg);
     }
