@@ -35,7 +35,9 @@ What you get:
   `assert_implies_within`), generator combinators, ready/valid
   driver + tap-monitor helpers, active/passive agents,
   transaction log + golden check, sequence library
-  (items/gen/repeat/choice), coverage-driven generation.
+  (items/gen/repeat/choice), coverage-driven generation,
+  event/barrier, heartbeat, report catcher, scoped knobs,
+  blocking transport.
 
 Worked examples (arbiter→queue hierarchy, the template to copy;
 `example::run_pipeline` for TopPipelineCL retire-tap checking):

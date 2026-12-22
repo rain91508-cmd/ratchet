@@ -98,3 +98,39 @@ pub fn assert_implies_within(
         }
     });
 }
+
+/// Heartbeat watchdog (uvm_heartbeat): error if the progress
+/// counter sampled by `progress` does not change for `window`
+/// consecutive cycles. Catches a hung-but-objecting test long
+/// before the global timeout, naming the stall. Holds no
+/// objection; fires once per stall, then re-arms.
+pub fn spawn_heartbeat(
+    ctx: &Ctx,
+    name: &str,
+    window: u64,
+    mut progress: impl FnMut() -> u64 + 'static,
+) {
+    let task_ctx = ctx.clone();
+    let name = name.to_string();
+    ctx.clone().spawn(&format!("heartbeat_{name}"), async move {
+        let mut last_value = progress();
+        let mut last_change = task_ctx.cycle();
+        let mut fired = false;
+        loop {
+            task_ctx.next_cycle().await;
+            let value = progress();
+            let cycle = task_ctx.cycle();
+            if value != last_value {
+                last_value = value;
+                last_change = cycle;
+                fired = false;
+            } else if !fired && cycle >= last_change + window {
+                task_ctx.error(format!(
+                    "heartbeat {name}: no progress for {window} cycles \
+                     (last progress cycle {last_change}, counter {last_value})"
+                ));
+                fired = true;
+            }
+        }
+    });
+}

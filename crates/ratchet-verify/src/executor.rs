@@ -79,8 +79,19 @@ struct Task {
     done: bool,
 }
 
+/// Report catcher action (uvm_report_catcher): applied to the
+/// first registered pattern matching the message substring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatchAction {
+    Suppress,
+    Downgrade,
+    Upgrade,
+    SetSeverity(Severity),
+}
+
 pub(crate) struct CtxInner {
     report: RefCell<Report>,
+    catchers: RefCell<Vec<(String, CatchAction)>>,
     knobs: RefCell<Knobs>,
     objections: RefCell<ObjectionState>,
     cycle: Cell<u64>,
@@ -140,7 +151,45 @@ impl Ctx {
 
     // ----- reporting -----
 
+    /// Register a report catcher: messages containing `pattern`
+    /// get `action` applied (first matching catcher wins).
+    /// Downgrading a known-benign error to a warning is the
+    /// classic use; suppressions are counted in the report.
+    pub fn catch_report(&self, pattern: &str, action: CatchAction) {
+        self.inner
+            .catchers
+            .borrow_mut()
+            .push((pattern.to_string(), action));
+    }
+
     fn record(&self, severity: Severity, level: u8, msg: String) {
+        let action = self
+            .inner
+            .catchers
+            .borrow()
+            .iter()
+            .find(|(pattern, _)| msg.contains(pattern.as_str()))
+            .map(|(_, action)| *action);
+        let severity = match action {
+            None => severity,
+            Some(CatchAction::Suppress) => {
+                self.inner.report.borrow_mut().note_suppressed();
+                return;
+            }
+            Some(CatchAction::Downgrade) => match severity {
+                Severity::Fatal => Severity::Error,
+                Severity::Error => Severity::Warning,
+                Severity::Warning => Severity::Info,
+                Severity::Info => Severity::Info,
+            },
+            Some(CatchAction::Upgrade) => match severity {
+                Severity::Info => Severity::Warning,
+                Severity::Warning => Severity::Error,
+                Severity::Error => Severity::Fatal,
+                Severity::Fatal => Severity::Fatal,
+            },
+            Some(CatchAction::SetSeverity(s)) => s,
+        };
         self.inner
             .report
             .borrow_mut()
@@ -207,6 +256,32 @@ impl Ctx {
                 default.to_string()
             }
         }
+    }
+
+    fn scoped_name(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            return name.to_string();
+        }
+        let scoped = format!("{}.{}", self.path, name);
+        if self.inner.knobs.borrow().is_set(&scoped) {
+            scoped
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// Knob lookup preferring `<component.path>.<name>` over the
+    /// flat `<name>`: per-instance override without config_db.
+    pub fn knob_u64_scoped(&self, name: &str, default: u64) -> u64 {
+        self.knob_u64(&self.scoped_name(name), default)
+    }
+
+    pub fn knob_bool_scoped(&self, name: &str, default: bool) -> bool {
+        self.knob_bool(&self.scoped_name(name), default)
+    }
+
+    pub fn knob_str_scoped(&self, name: &str, default: &str) -> String {
+        self.knob_str(&self.scoped_name(name), default)
     }
 
     // ----- objections -----
@@ -640,6 +715,7 @@ pub fn run_test(
 ) -> TestResult {
     let inner = Rc::new(CtxInner {
         report: RefCell::new(Report::new(config.verbosity)),
+        catchers: RefCell::new(Vec::new()),
         knobs: RefCell::new(config.knobs.clone()),
         objections: RefCell::new(ObjectionState {
             next_id: 0,
@@ -789,12 +865,13 @@ pub fn run_test(
     let passed = report.errors == 0 && deadlock.is_none();
     let mut text = String::new();
     text.push_str(&format!(
-        "=== test {name}: {} ===\nseed {}\ncycles {}\nerrors {} warnings {}\n{}\n",
+        "=== test {name}: {} ===\nseed {}\ncycles {}\nerrors {} warnings {} suppressed {}\n{}\n",
         if passed { "PASS" } else { "FAIL" },
         config.seed,
         sim.cycle(),
         report.errors,
         report.warnings,
+        report.suppressed,
         inner.knobs.borrow().dump(),
     ));
     text.push_str(&report.render_entries());

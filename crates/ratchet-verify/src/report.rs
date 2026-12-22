@@ -41,6 +41,7 @@ pub struct Report {
     pub entries: Vec<ReportEntry>,
     pub errors: usize,
     pub warnings: usize,
+    pub suppressed: usize,
     pub verbosity: u8,
 }
 
@@ -50,6 +51,7 @@ impl Report {
             entries: Vec::new(),
             errors: 0,
             warnings: 0,
+            suppressed: 0,
             verbosity,
         }
     }
@@ -70,6 +72,10 @@ impl Report {
             path: path.to_string(),
             message: msg,
         });
+    }
+
+    pub fn note_suppressed(&mut self) {
+        self.suppressed += 1;
     }
 
     pub fn render_entries(&self) -> String {
@@ -178,6 +184,10 @@ impl Knobs {
             }
         }
         Ok(rest)
+    }
+
+    pub fn is_set(&self, name: &str) -> bool {
+        self.values.contains_key(name)
     }
 
     fn lookup(&mut self, name: &str, default: KnobValue) -> Result<KnobValue, String> {

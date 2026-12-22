@@ -810,3 +810,259 @@ fn coverage_driven_closes_holes_by_construction() {
         4
     );
 }
+
+// ---------- event / barrier ----------
+
+#[test]
+fn event_trigger_wait_reset() {
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let order2 = order.clone();
+    let result = run_with(
+        "event",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let ev = Event::new("go");
+                let order = order2.clone();
+                let ev2 = ev.clone();
+                let ctx2 = ctx.clone();
+                ctx.clone().spawn("waiter", async move {
+                    let _guard = ctx2.raise_objection("waiting");
+                    ev2.wait().await;
+                    order.borrow_mut().push("woke");
+                });
+                let ctx3 = ctx.clone();
+                ctx.clone().spawn("trigger", async move {
+                    let _guard = ctx3.raise_objection("triggering");
+                    ctx3.wait_cycles(3).await;
+                    assert!(!ev.is_set());
+                    ev.trigger();
+                    assert!(ev.is_set());
+                    assert_eq!(ev.triggers(), 1);
+                    ctx3.next_cycle().await; // let waiter observe
+                    ev.reset();
+                    assert!(!ev.is_set());
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert_eq!(*order.borrow(), vec!["woke"]);
+}
+
+#[test]
+fn barrier_releases_all_parties_and_rearms() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let log2 = log.clone();
+    let result = run_with(
+        "barrier",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let barrier = Barrier::new("sync", 3);
+                for i in 0..3u64 {
+                    let barrier = barrier.clone();
+                    let log = log2.clone();
+                    let ctx = ctx.clone();
+                    ctx.clone().spawn(&format!("p{i}"), async move {
+                        let _guard = ctx.raise_objection("party");
+                        ctx.wait_cycles(i).await; // stagger arrival
+                        log.borrow_mut().push(format!("arrive{i}"));
+                        barrier.wait().await;
+                        log.borrow_mut().push(format!("leave{i}"));
+                        // Second round re-arms.
+                        barrier.wait().await;
+                        log.borrow_mut().push(format!("round2-{i}"));
+                    });
+                }
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    let log = log.borrow();
+    let first_leave = log.iter().position(|s| s.starts_with("leave")).unwrap();
+    assert_eq!(
+        log[..first_leave]
+            .iter()
+            .filter(|s| s.starts_with("arrive"))
+            .count(),
+        3,
+        "all arrive before any leaves: {log:?}"
+    );
+    assert_eq!(log.iter().filter(|s| s.starts_with("round2")).count(), 3);
+}
+
+// ---------- heartbeat ----------
+
+#[test]
+fn heartbeat_fires_on_stall_and_stays_quiet_on_progress() {
+    let result = run_with(
+        "heartbeat_stall",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let counter = Rc::new(RefCell::new(0u64));
+                let c = counter.clone();
+                spawn_heartbeat(ctx, "dut", 5, move || *c.borrow());
+                let ctx = ctx.clone();
+                ctx.clone().spawn("holder", async move {
+                    let _guard = ctx.raise_objection("holding");
+                    ctx.wait_cycles(12).await;
+                });
+            }),
+        },
+    );
+    assert!(!result.passed);
+    assert!(result.report.contains("heartbeat dut"), "{}", result.report);
+
+    let result = run_with(
+        "heartbeat_ok",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let counter = Rc::new(RefCell::new(0u64));
+                let c = counter.clone();
+                spawn_heartbeat(ctx, "dut", 5, move || *c.borrow());
+                let ctx = ctx.clone();
+                ctx.clone().spawn("worker", async move {
+                    let _guard = ctx.raise_objection("working");
+                    for _ in 0..10 {
+                        *counter.borrow_mut() += 1;
+                        ctx.next_cycle().await;
+                    }
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}
+
+// ---------- report catcher ----------
+
+#[test]
+fn report_catcher_downgrade_suppress_upgrade() {
+    let result = run_with(
+        "catcher",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                ctx.catch_report("known benign", CatchAction::Downgrade);
+                ctx.catch_report("noise", CatchAction::Suppress);
+                ctx.error("known benign glitch");
+                ctx.error("noise burst");
+                ctx.info("real info");
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert!(result.report.contains("warnings 1"), "{}", result.report);
+    assert!(result.report.contains("suppressed 1"), "{}", result.report);
+    assert!(!result.report.contains("noise burst"), "{}", result.report);
+
+    let result = run_with(
+        "catcher_upgrade",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                ctx.catch_report("suspicious", CatchAction::Upgrade);
+                ctx.warning("suspicious behavior");
+            }),
+        },
+    );
+    assert!(!result.passed);
+}
+
+// ---------- scoped knobs ----------
+
+#[test]
+fn scoped_knobs_prefer_component_path() {
+    struct Parent;
+    impl Component for Parent {
+        fn build(&mut self, _ctx: &Ctx, children: &mut Children) {
+            children.add("agent0", Agent);
+            children.add("agent1", Agent);
+        }
+    }
+    struct Agent;
+    impl Component for Agent {
+        fn run(&mut self, ctx: &Ctx) {
+            let depth = ctx.knob_u64_scoped("depth", 4);
+            match ctx.path() {
+                "scoped.agent0" => assert_eq!(depth, 16),
+                "scoped.agent1" => assert_eq!(depth, 8),
+                other => panic!("unexpected path {other}"),
+            }
+        }
+    }
+    let mut sim = empty_sim();
+    let mut knobs = Knobs::new();
+    knobs.set_int("depth", 8);
+    knobs.set_int("scoped.agent0.depth", 16);
+    let result = run_test(
+        "scoped",
+        &mut sim,
+        Parent,
+        RunConfig {
+            knobs,
+            ..Default::default()
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}
+
+// ---------- blocking transport ----------
+
+#[test]
+fn blocking_transport_request_response() {
+    let result = run_with(
+        "transport",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let port = TransportPort::<u64, u64>::new("reg");
+                let provider_ctx = ctx.clone();
+                spawn_transport_provider(ctx, "provider", port.clone(), move |req| {
+                    let ctx = provider_ctx.clone();
+                    async move {
+                        ctx.wait_cycles(2).await; // modeled latency
+                        req * 10
+                    }
+                });
+                let ctx = ctx.clone();
+                ctx.clone().spawn("requester", async move {
+                    let _guard = ctx.raise_objection("requesting");
+                    assert_eq!(port.transport(3).await, 30);
+                    assert_eq!(port.transport(4).await, 40);
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}
+
+#[test]
+fn blocking_transport_concurrent_callers_varying_latency() {
+    // Regression: provider takes request A (2-cycle handler), caller
+    // B queues meanwhile (instant handler); B's response must not
+    // overwrite A's before A polls.
+    let result = run_with(
+        "transport_concurrent",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let port = TransportPort::<u64, u64>::new("reg");
+                let provider_ctx = ctx.clone();
+                spawn_transport_provider(ctx, "provider", port.clone(), move |req| {
+                    let ctx = provider_ctx.clone();
+                    async move {
+                        if req == 3 {
+                            ctx.wait_cycles(2).await;
+                        }
+                        req * 10
+                    }
+                });
+                for (name, req, expected) in [("caller_a", 3u64, 30u64), ("caller_b", 4, 40)] {
+                    let port = port.clone();
+                    let ctx = ctx.clone();
+                    ctx.clone().spawn(name, async move {
+                        let _guard = ctx.raise_objection("requesting");
+                        assert_eq!(port.transport(req).await, expected);
+                    });
+                }
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}

@@ -633,3 +633,133 @@ impl Ctx {
         });
     }
 }
+
+// ---------- blocking transport ----------
+
+struct TransportInner<Req, Rsp> {
+    request: Option<(u64, Req)>,
+    response: Option<(u64, Rsp)>,
+    next_id: u64,
+    /// A request has been issued and its response not yet taken.
+    /// Gates issuing so one transport is in flight at a time;
+    /// without it, a second caller queues while the first handler
+    /// runs and its (possibly instant) response can overwrite the
+    /// first caller's response slot before that caller polls.
+    in_flight: bool,
+}
+
+/// Blocking transport port (TLM1 `transport`): one request at a
+/// time, caller suspends until the provider responds. For
+/// register-style frontdoors and other request/response protocols
+/// where a sequencer is overkill.
+pub struct TransportPort<Req, Rsp> {
+    inner: Rc<RefCell<TransportInner<Req, Rsp>>>,
+    name: String,
+}
+
+impl<Req, Rsp> Clone for TransportPort<Req, Rsp> {
+    fn clone(&self) -> Self {
+        TransportPort {
+            inner: self.inner.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+impl<Req, Rsp> TransportPort<Req, Rsp> {
+    pub fn new(name: &str) -> Self {
+        TransportPort {
+            inner: Rc::new(RefCell::new(TransportInner {
+                request: None,
+                response: None,
+                next_id: 0,
+                in_flight: false,
+            })),
+            name: name.to_string(),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Issue a request and suspend until the provider responds.
+    pub fn transport(&self, req: Req) -> TransportFuture<Req, Rsp> {
+        TransportFuture {
+            port: self.clone(),
+            req: Some(req),
+            id: None,
+        }
+    }
+}
+
+pub struct TransportFuture<Req, Rsp> {
+    port: TransportPort<Req, Rsp>,
+    req: Option<Req>,
+    id: Option<u64>,
+}
+
+impl<Req, Rsp> Future for TransportFuture<Req, Rsp> {
+    type Output = Rsp;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Rsp> {
+        // SAFETY: fields are taken/replaced in place, never moved
+        // out while pinned in a way that invalidates the future.
+        let this = unsafe { self.get_unchecked_mut() };
+        let mut inner = this.port.inner.borrow_mut();
+        if let Some(id) = this.id {
+            if let Some((rid, _)) = &inner.response {
+                if *rid == id {
+                    let (_, rsp) = inner.response.take().expect("response present");
+                    inner.in_flight = false;
+                    note_progress();
+                    return Poll::Ready(rsp);
+                }
+            }
+            return Poll::Pending;
+        }
+        if inner.in_flight {
+            // Another transport in flight: wait our turn.
+            return Poll::Pending;
+        }
+        inner.in_flight = true;
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.request = Some((id, this.req.take().expect("request present")));
+        this.id = Some(id);
+        note_progress();
+        Poll::Pending
+    }
+}
+
+/// Spawn the provider side of a transport port: repeatedly take a
+/// request, run the async handler, deliver the response.
+pub fn spawn_transport_provider<Req, Rsp, F, Fut>(
+    ctx: &Ctx,
+    name: &str,
+    port: TransportPort<Req, Rsp>,
+    mut handler: F,
+) where
+    Req: 'static,
+    Rsp: 'static,
+    F: FnMut(Req) -> Fut + 'static,
+    Fut: Future<Output = Rsp> + 'static,
+{
+    let task_ctx = ctx.clone();
+    ctx.clone().spawn(name, async move {
+        loop {
+            // Wait for a request.
+            let (id, req) = loop {
+                let taken = port.inner.borrow_mut().request.take();
+                match taken {
+                    Some(pair) => break pair,
+                    None => task_ctx.next_cycle().await,
+                }
+            };
+            task_ctx.mark_progress();
+            let rsp = handler(req).await;
+            port.inner.borrow_mut().response = Some((id, rsp));
+            note_progress();
+        }
+    });
+}
