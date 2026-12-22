@@ -95,3 +95,25 @@ pub fn sva(input: TokenStream) -> TokenStream {
         Err(e) => e.to_compile_error().into(),
     }
 }
+
+/// Formal-layer contract attributes (C2): `#[requires(pred)]` /
+/// `#[ensures(pred)]` on `#[callee]` methods. Inside
+/// `#[cl_impl]` the derive expander census-validates and
+/// strips them; the formal crate reads them from source
+/// text. Outside `#[cl_impl]` they are inert pass-throughs
+/// (validation happens in the derive expander / encoder).
+#[proc_macro_attribute]
+pub fn requires(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_contract_attr_item("requires", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_contract_attr_item("ensures", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}

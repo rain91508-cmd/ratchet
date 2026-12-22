@@ -66,11 +66,15 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
+    #[requires(self.count < N as u32)]
+    #[ensures(ok && post(self.push_req.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
     }
 
     #[callee(rdy = self.count > 0 || (self.push_req.valid() && !self.bypassed.valid()))]
+    #[requires(self.count > 0)]
+    #[ensures(ok && post(self.pop_req.valid()))]
     pub fn deq(&mut self) -> T {
         if self.count == 0 {
             self.bypassed.set(());
@@ -269,6 +273,8 @@ impl IncrStage {
     // rdy derived: req invalid-or-consumed (§3). vis = bypass sequences
     // the producer before up_process: processed this cycle.
     #[callee(vis = bypass)]
+    #[requires(true)]
+    #[ensures(ok == (!self.req.valid() || self.req.consumed()))]
     pub fn recv_req(&mut self, msg: u64) {
         self.req.set(msg);
     }
@@ -543,6 +549,8 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
+    #[requires(idx < N as usize && (!self.req[idx].valid() || self.req[idx].consumed()))]
+    #[ensures(ok && post(self.req[idx].valid()))]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);
     }

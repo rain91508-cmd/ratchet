@@ -2912,6 +2912,25 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                     }
                 }
                 Some("once") | Some("commit") => {}
+                Some("requires") | Some("ensures") => {
+                    // Formal contract attribute (C2): census-
+                    // validated here, stripped from the emitted
+                    // item; the formal crate reads it from
+                    // source text and re-validates against the
+                    // encoded leaf census.
+                    let ckind = attr_ident(attr).unwrap();
+                    if kind != MethodKind::Callee {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            format!(
+                                "#[{ckind}] contracts apply to #[callee] methods only (named refusal)"
+                            ),
+                        ));
+                    }
+                    if let Err(e) = validate_contract_attr(&ckind, attr, m) {
+                        errors.push(e);
+                    }
+                }
                 _ => kept_attrs.push(attr.clone()),
             }
         }
@@ -7693,4 +7712,129 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         }));
     }
     Ok(quote!(vec![#(#out),*]))
+}
+
+
+// ============================ contract attributes ============================
+// `#[requires(pred)]` / `#[ensures(pred)]` on #[callee] methods
+// inside #[cl_impl] (C2 interface contracts). Census at macro
+// time: every leaf root in the predicate must be a method
+// argument, `ret`/`result`, `ok` (ensures only), `self`
+// (field leaves re-validated against the encoded census by
+// the formal crate), `old(..)`/`post(..)`, or an ALL_CAPS
+// const parameter. Anything else is a hard compile error
+// naming the leaf, never silently dropped.
+
+pub fn expand_contract_attr_item(
+    kind: &str,
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    // Outside #[cl_impl] the attribute is inert: validate the
+    // predicate parses, emit the item unchanged. Inside
+    // #[cl_impl], expand_impl strips and census-validates it
+    // before this macro would ever run.
+    let _: syn::Expr = syn::parse2(attr).map_err(|e| {
+        Error::new(
+            proc_macro2::Span::call_site(),
+            format!("#[{kind}] predicate does not parse: {e}"),
+        )
+    })?;
+    Ok(item)
+}
+
+fn validate_contract_attr(
+    kind: &str,
+    attr: &Attribute,
+    m: &syn::ImplItemFn,
+) -> syn::Result<()> {
+    let toks = match &attr.meta {
+        syn::Meta::List(l) => l.tokens.clone(),
+        _ => {
+            return Err(Error::new_spanned(
+                attr,
+                format!("#[{kind}] needs a predicate"),
+            ))
+        }
+    };
+    let expr: syn::Expr = syn::parse2(toks).map_err(|e| {
+        Error::new_spanned(attr, format!("#[{kind}] predicate does not parse: {e}"))
+    })?;
+    let mut census: Vec<String> = vec!["self".into(), "ret".into(), "result".into()];
+    if kind == "ensures" {
+        census.push("ok".into());
+    }
+    for input in &m.sig.inputs {
+        if let syn::FnArg::Typed(t) = input {
+            if let syn::Pat::Ident(p) = &*t.pat {
+                census.push(p.ident.to_string());
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    collect_contract_roots(&expr, &mut roots);
+    for root in roots {
+        let is_const = root.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && root
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !census.contains(&root) && !is_const {
+            return Err(Error::new_spanned(
+                attr,
+                format!(
+                    "#[{kind}] leaf `{root}` is not a method argument, ret, ok, self field, or const parameter (census: {}; named refusal)",
+                    census.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>) {
+    match e {
+        syn::Expr::Path(p) => {
+            if let Some(seg) = p.path.segments.first() {
+                out.push(seg.ident.to_string());
+            }
+        }
+        syn::Expr::Field(f) => collect_contract_roots(&f.base, out),
+        syn::Expr::Index(ix) => {
+            collect_contract_roots(&ix.expr, out);
+            collect_contract_roots(&ix.index, out);
+        }
+        syn::Expr::MethodCall(mc) => {
+            collect_contract_roots(&mc.receiver, out);
+            for a in &mc.args {
+                collect_contract_roots(a, out);
+            }
+        }
+        syn::Expr::Call(c) => {
+            // old(..) / post(..) are phase wrappers, not leaves.
+            let is_phase = match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| matches!(s.ident.to_string().as_str(), "old" | "post"))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !is_phase {
+                collect_contract_roots(&c.func, out);
+            }
+            for a in &c.args {
+                collect_contract_roots(a, out);
+            }
+        }
+        syn::Expr::Binary(b) => {
+            collect_contract_roots(&b.left, out);
+            collect_contract_roots(&b.right, out);
+        }
+        syn::Expr::Unary(u) => collect_contract_roots(&u.expr, out),
+        syn::Expr::Paren(p) => collect_contract_roots(&p.expr, out),
+        syn::Expr::Group(g) => collect_contract_roots(&g.expr, out),
+        syn::Expr::Cast(c) => collect_contract_roots(&c.expr, out),
+        _ => {}
+    }
 }
