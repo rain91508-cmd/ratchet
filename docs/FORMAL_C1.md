@@ -1,0 +1,211 @@
+# Formal layer C1 — verdict report
+
+C1 = safety + invariants per component across the stdlib
+corpus, on the spike machinery (`docs/FORMAL_SPIKE.md`).
+Shape ledger: `docs/FORMAL_C1_LEDGER.md`. All proofs are
+about the corpus specialization in
+`crates/ratchet-formal/src/corpus.rs` (payload `u64`, depths
+2–4, widths 8 except M-unit 64/32, bool parameters false,
+plain config fields specialized by value), under the named
+environment assumptions recorded per transition system
+(external calls at derived-schedule points, at most one per
+site per tick; caller-field downstream readiness/returns are
+environment inputs; no reset tick modeled).
+
+## Coverage
+
+56 stdlib components in the corpus table (extended at G1 to
+the tranche-13 components after merging main):
+
+- **52 encode.** Refused by name: `TopCL`,
+  `BufferValidReadyCL`, `TopPipelineCL` (subcomponent
+  handles — hierarchy/composition is C2), `FpDivSqrtCL`
+  (data-dependent normalization loop).
+- Encoder subset: batch/PendingBatch occupancy (Int-sorted),
+  slot families, caller environment abstraction, Next forms,
+  helper/plain-method inlining, struct/tuple/enum/Option
+  payloads, `Bits`, counter-loop bounds (proven, or capped
+  with a `loop-bound` obligation), associated consts, enum
+  struct-variant patterns, Option `?`, batch `as_slice`.
+- Schedule-exact readiness replaces the spike approximation
+  (spike judgment call 6, removed): derived rdy from
+  set-writes minus dominating consume-before-set,
+  `try_consume`/`consume` freeing rules, batch segment-max
+  pushes; callee and once actions interleave in the derived
+  schedule; ambiguous observable ordering refuses by name,
+  mirroring the elaborator.
+- Differential gate before proof: BypassQueueCL (spike),
+  CcFifoCL batch, DelayPipeDeqCL family, CounterCL
+  Bits/struct/helper, IncrStage caller-environment — 3,200
+  cycles each against the simulator (`tick_parts`, schedule
+  order); generic legal-input stepping over all 52 encoded
+  components.
+
+## Safety verdicts (G2)
+
+Obligations collected by class during lowering: `overflow`,
+`div-zero`, `shift`, `oob`, `slot-lifecycle`, `batch-full`,
+`poison`, `next-invalid`, `assert`, `option-unwrap`,
+guard-prefixed variants, `loop-bound`. Discharge is mutual
+induction: auto-invariant (consumed ⇒ valid per slot,
+`0 <= batch.len <= cap`) plus obligations, two-solver
+agreement (z3 + cvc5) on every verdict; timeouts are
+`Unknown`, tabled, never green.
+
+| Verdict | Count | Components |
+|---|---|---|
+| Proven inductive | 10 | ArbiterCL, SourceCL, StreamRegisterCL, FallThroughRegisterCL, PipeValidCL, PipeReadyCL, ChiselArbiterCL, ChiselRrArbiterCL, ChiselLockUntilReleaseRrArbiterCL, PrimArbiterFixedCL |
+| BMC-6 clean | 31–35 | obligations SAT only under the weak auto-invariant, unreachable within 6 ticks from init, both solvers (count varies with load-sensitive timeouts below) |
+| BMC SAT (genuine) | 1 | IncrStage: `req + 1` overflows at `u64::MAX`, reachable |
+| Unknown (timeout) | 5–10 | SinkCL + ExecuteCL BMC-6, PseudoLruCL + TrueLruCL safety (large unrolled helper bodies, ~4k/8k step assignments), SerDivCL/MultiplierCL BMC on one solver; GearboxCL, ChiselLockingArbiterCL, ChiselLockingRrArbiterCL, CcStreamArbiterCL BMC under CPU load |
+| Refused by name | 4 | above |
+
+Solver times: most safety queries 0.02–0.2 s per solver;
+arbiters up to ~1.4 s (cvc5); MultiplierCL safety 0.05/1.1 s,
+SerDivCL 1.2/3.3 s; BMC-6 typically 0.03–0.7 s, CcFifo
+family ~0.15/0.6 s, ChiselLockingArbiterCL BMC cvc5 ~30 s
+(timeout at the 30 s table cap). Batch occupancy with
+Int-sorted counts did not explode: CcFifoCL safety
+0.04/0.04 s, BMC-6 0.14/0.53 s — the spike's BV-count
+explosion does not recur.
+
+Negative controls: planted violations for 10 obligation
+classes (overflow, div-zero, shift, oob, slot-lifecycle,
+batch-full, poison, next-invalid, assert, option-unwrap) —
+SAT on both solvers, witness replay violates the class.
+
+Known genuine/expected obligation reachability beyond
+BMC-6: SinkCL/RetireSinkCL log-array `oob` after >64
+receives; ExecuteCL `assert`/`div-zero`/`oob` under
+unconstrained caller-environment `_ok` inputs (composition
+contract is C2). These are tabled, not weakened.
+
+## Invariants (G3)
+
+- Auto-invariant discharged for every encoded component as
+  part of G2 (base + mutual-induction step).
+- Component invariants proven (both solvers, ~0.02–0.06 s
+  per leg): BypassQueueCL, PipeQueueCL, NormalQueueCL,
+  CcFifoCL, PrimFifoSyncCL `count <= 4` with pending-push
+  and slot-coherence clauses. The coherence clauses are the
+  content: `count <= depth` alone is not inductive.
+- Not yet discharged (named): CcFifoFallThroughCL and
+  SyncFifoCL count/level invariants (need fall-through /
+  head-tail coherence), ArbiterCL `rr_ptr` (needs
+  `rr_ptr_next` coherence).
+- Assertion discharge widened from BypassQueueCL to the
+  corpus obligation classes above; `assert` class present
+  in CrcProcessorCL (UNSAT under auto-invariant) and
+  ExecuteCL (SAT under caller-environment assumption).
+
+## StorageManager seam (spike judgment call 2, narrowed)
+
+The full block now **encodes**: DEPTH=4, one thread, unit
+batch caps, order witnesses from its `declare_schedule`;
+state 60 leaves, 57 inputs, step ~127k assignments
+(loop-bound unrolls), obligations
+assert/batch-full/guard-overflow/loop-bound/oob/
+option-unwrap/overflow. Idle-tick concrete spot-check
+passes (boot installs free list, `free_count = 4`).
+
+The seam that remains, precisely: **discharge is still over
+the count projection** (free/count/pending occupancies,
+Int-sorted, differentially gated, free-count invariant
+proven in the spike). Proofs are about the projection, not
+the full block. Solver discharge over the full encoding is
+not yet feasible at ~127k step assignments; narrowing that
+(loop-bound caps are the blowup) and contract refinement of
+the projection are C2 work, not silently absorbed here.
+
+## Witnesses (spike judgment call 10, upgraded)
+
+Counterexample witnesses replay by **simulator re-drive**:
+planted BypassQueueCL `count <= 1` at N=2, BMC witness
+inputs re-driven through `tick_parts` in schedule order,
+simulator acceptance matches the witness calls, violation
+observed in simulator state (`count = 2` at cycle 3).
+Trace rendering kept.
+
+## Spike judgment calls, disposition
+
+1. Source-text encoder (not shared ratchet-sv lowering):
+   **kept**. The widened subset covers the corpus; sharing
+   lowering remains a C3 question (SV emission needs the
+   same summary/schedule facts).
+2. StorageManager count projection: **narrowed** (above).
+3. SMT-LIB subprocess, two-solver agreement: kept; definite
+   disagreement is a hard failure.
+4. SVA-style surface primary: kept (spike P1/P2 stand).
+5. Int-sort count state: kept and extended — batch
+   occupancy Int, scalar count/head/tail BV (overflow is a
+   width property). No solver explosion observed.
+6. Derived-readiness approximation: **removed** (above).
+7. Zero new dependencies: kept.
+8. Unsupported forms refuse by name: kept; census asserts
+   the refusal set exactly.
+9. Differential gate before proof: kept at every layer.
+10. Witness replay in encoded TS: **upgraded** to simulator
+    re-drive (above).
+
+## Judgment calls made in C1
+
+- Caller fields are environment inputs, not composition
+  (C2 boundary); hierarchy handles refuse by name.
+- Plain config fields specialized by corpus value; proofs
+  are about that specialization.
+- External calls at schedule points, one per site per tick
+  unless `method_sites` configured; no reset tick.
+- Counter loops with non-concrete limits cap unrolling at
+  64 and leave a `loop-bound` obligation (discharged or
+  tabled, never assumed).
+- Type-parameter associated const (`T::FRESH`) is the zero
+  value of the resolved payload type.
+- Solver-absent behavior: explicit skip-with-lines,
+  `RATCHET_FORMAL_REQUIRE_SOLVERS=1` makes absence a
+  failure; never panic-on-spawn, never silent green.
+- Mutual induction for safety: the invariant step assumes
+  no obligation violation that tick (obligation-violating
+  transitions may leave the invariant; the safety leg
+  excludes exactly those states).
+
+## Kill criteria assessment
+
+- Solver explosion on batch occupancy with Int counts:
+  **not triggered** (CcFifo family sub-second).
+- Subset widening breaking summary derivation: **not
+  triggered**; summary derivation extended (batch
+  segment-max, helper expansion) without grammar breakage.
+- Schedule-exact readiness needing elaborator changes:
+  **not triggered**; no existing-crate changes at all —
+  every change is inside `ratchet-formal` plus docs.
+
+## Repricings
+
+- **C2 interface contracts/composition**: the encoder now
+  refuses exactly the hierarchy boundary and models caller
+  fields as environment inputs with named assumptions, so
+  C2 starts from a precise seam: replace caller-env inputs
+  with callee contracts, encode subcomponent handles,
+  discharge ExecuteCL-class obligations under composition,
+  and refine the StorageManager projection against the full
+  encoding (which now exists). Estimate unchanged at the
+  low end of the original C2 band; the full-encode step
+  size (~127k) is the main risk, priced as loop-bound
+  tightening work inside C2.
+- **SV-emission backend (C3)**: the property AST, monitor
+  synthesis, obligation classes, and shape ledger are the
+  shared substrate; emission is a second backend over the
+  same transition semantics. Estimate unchanged; the
+  assertion-class discipline (fault assertions in generated
+  SV) aligns with the obligation vocabulary here.
+
+## Open items
+
+- Invariant coherence clauses for CcFifoFallThroughCL,
+  SyncFifoCL, ArbiterCL (above).
+- LRU safety discharge (helper-body unroll size) and
+  Sink/Execute BMC unknowns.
+- StorageManager full-encoding discharge (step size).
+- FpDivSqrtCL data-dependent loop encoding.
+- Stronger auto-invariant (slot coherence) to move
+  BMC-clean components to proven-inductive.

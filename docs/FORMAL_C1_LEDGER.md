@@ -86,17 +86,22 @@ Bodies:
 
 - `if-expr`, `if-let`, `let-else`, `match`, `early-return`,
   `short-circuit`
-- `while-unroll`, `for-unroll`, `counter-loop-bound` — bounded
-  unrolling; counter loops (`while k < B` etc. with a direct
-  top-level increment) get a proven trip bound by token scan;
-  the loop condition is still encoded per iteration
+- `while-unroll`, `for-unroll`, `counter-loop-bound`,
+  `counter-loop-bound-obligation` — bounded unrolling;
+  counter loops (`while k < B` etc. with a direct top-level
+  increment) get a proven trip bound by token scan when the
+  limit/init are concrete; otherwise unrolling caps at 64
+  and the remainder is a `loop-bound` obligation. The loop
+  condition is still encoded per iteration
 - `struct-value`, `struct-field`, `tuple-value`, `tuple-field`,
   `tuple-struct-value`, `enum-value`, `option-value`,
-  `option-test`, `option-unwrap`, `array-literal`, `array-index`
+  `option-test`, `option-unwrap`, `option-try`, `array-literal`,
+  `array-index`
 - `slot-set`, `slot-peek`, `slot-peek-mut`, `slot-consume`,
   `slot-try-consume`, `slot-valid-test`, `slot-consumed-test`,
   `slot-payload-write`, `batch-push`, `batch-drain`,
-  `batch-clear`, `batch-entry-read`, `batch-len`, `next-set`,
+  `batch-clear`, `batch-as-slice`, `batch-entry-read`,
+  `batch-len`, `next-set`,
   `next-peek`, `next-take`, `next-valid-test`,
   `poison-get`, `poison-set`, `state-read`, `state-write`
 - `bits-construct`, `bits-convert`, `bits-get`, `bits-set`,
@@ -114,7 +119,8 @@ Bodies:
 Safety obligations collected during lowering, by class:
 `overflow`, `div-zero`, `shift`, `oob`, `slot-lifecycle`,
 `batch-full`, `poison`, `next-invalid`, `assert`,
-`option-unwrap`, and guard-prefixed variants (`guard-oob`,
+`option-unwrap`, `loop-bound`, and guard-prefixed variants
+(`guard-oob`,
 `guard-overflow`, …). A class with no sites in a component
 is absent from its obligation list — discharged vacuously,
 not silently.
