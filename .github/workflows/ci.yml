@@ -1,0 +1,26 @@
+# CI proves the README's fresh-clone claim: rustup only, pinned
+# stable for the workspace, pinned nightly + rustc-dev for the driver.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  stable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins stable 1.100.1 exactly; rustup on the
+      # runner installs it on first cargo invocation.
+      - name: Test (pinned stable)
+        run: cargo test --locked
+  driver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned nightly + rustc-dev
+        run: rustup toolchain install nightly-2026-12-22 --component rustc-dev --profile minimal
+      - name: Driver check (stdlib + pipeline)
+        run: compiler/check.sh
+      - name: Driver fixtures
+        run: compiler/check-fixtures.sh
