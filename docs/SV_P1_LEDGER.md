@@ -196,7 +196,10 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | blackbox-shell | F (ExtBlackbox lint; ExtStage2/BbParent equivalence with hand-written stub body) |
 | blackbox-caller-sites | F (ExtStage2/BbParent rdy+call sites; ExtFam family + caller-array shell) |
 | bit-count | F (IntStage count_ones/zeros, leading/trailing zeros, ilog2) |
-| caller-site-repeated | F (emission-only: shared group + exclusivity assertion + note) |
+| caller-site-repeated | F (P4: per-instance port groups, chained in program order; tests/p4_caller.rs equivalence + emission) |
+| iter-adapter-* (map/filter/filter_map/fold/any/all/find/position/count/last/enumerate/zip/chain/rev/take/skip/take_while/skip_while/copied/cloned) | F (P4 AdapterStage, tests/p4_batch.rs) |
+| local-batch, local Poison metadata | F (P4 LocalStage: packed count/init bits cross port/helper boundary) |
+| zero-length degenerate (batch/next arrays, frozen Vec 0, cap-0 batch) | F (P4 ZeroStage + negative fault stages) |
 | component-alias | C (BufferCL, CRC catalog aliases) |
 | child-instance, bind-wiring, forwarded-interface | C (TopCL, TopPipelineCL) F (FanTop, MixTop) |
 | caller-array, caller-array-len, caller-array-wiring | F (DistStage, FanTop, ParentStage) |
@@ -259,8 +262,17 @@ chaining with `valid` tied low); a blackbox parent holding
 children instantiate in the wrapper. Wiring under an
 elaboration-constant condition in `construct` (const generic /
 config value / const local) is decided at elaboration, taken
-branch only; `Option<CompHandle<..>>` assigned `Some(handle)`
-unconditionally is an ordinary child.
+branch only. `Option<CompHandle<..>>` is design-time
+specialization (topology is config, ruled (a) 2026-12-22, spec
+v0.13 §3): `Some(handle)` is an ordinary child; `None` / a
+const-false presence means the child does not exist in this
+config — no instance, module, ports, or tied-off stub is
+emitted, two configs (present/absent) are two designs, and a
+bind/caller (construct `unwrap()` spelling or explicit bind
+spec) targeting the absent child is an emission error naming
+the child field. Conditional wiring under a condition that is
+not an elaboration constant is a spec-stated named error
+(ruled spec, not a hole).
 
 Externalization: an unmarked child with own logic (the pipeline
 retire sink) is a named D1 error unless its path is in
@@ -311,8 +323,10 @@ and BbParent blackbox parent holding a synth child (180
 cycles), both equivalence-checked with a hand-written stub SV
 body implementing the CL model semantics substituted for the
 shell. Emission-only: blackbox zero-site forwarded caller,
-const-condition wiring (both branches), unconditional
-`Option<CompHandle>` child, absent-Option named error. Emission-only tests cover explicit binds, duplicate
+const-condition wiring (both branches), `Option<CompHandle>`
+child present/absent/two-config and caller-to-absent named
+error (tests/p4_rulings.rs, topology-is-config ruling (a)
+2026-12-22). Emission-only tests cover explicit binds, duplicate
 and unique-calling-action errors, the unmarked-sink named
 error, and array/`Vec` of PendingBatch / array of Next emission
 (per-element versioning; frozen `Vec` length supplied via
@@ -412,12 +426,22 @@ misclassifying `pv_deq` as forwarded; fixed in
 `count_caller_sites_expr` with the equivalence test as regression.
 
 The helpers/ECC fixtures call stdlib `#[cl_pure]` helpers across
-the crate boundary; the driver does not yet recognize foreign
-cl_pure markers and rejects those calls under
-`compiler/check.sh -p ratchet-sv --tests` (which also carries
-pre-existing equivalence-fixture rejections). The default driver
-check over the stdlib is clean; cross-crate pure-helper
-recognition is a driver hole, not an emitter one.
+the crate boundary. Cross-crate `cl_pure` recognition is CLOSED
+(P4): the `ratchet_cl::pure` tool attribute does not survive
+into crate metadata, so the driver recognizes a foreign helper
+by its macro-emitted sibling summary descriptor
+`__cl_summary_<name>` with the exact descriptor signature
+`fn(&mut Summary, &str, Elem)` in the same module/impl (the
+helper body was macro-checked at its own crate's compile and is
+MIR-checked when that crate runs under the driver). The 36
+rejections `compiler/check.sh -p ratchet-sv --tests` previously
+carried are dispositioned: foreign-pure calls accept via
+descriptor recognition (fixtures `clean-foreign-pure` accept /
+`foreign-unmarked` reject, check-fixtures), a constant shift
+amount below the operand width no longer reads as a missing
+overflow pin (rustc elides the check), and a closure's capture
+environment self-reference no longer reads as recursion;
+`check.sh -p ratchet-sv --tests` is clean.
 
 Emitter fixes found by this corpus, all in `lower.rs`, each
 regressed by the corpus test named in parentheses: bare
@@ -489,16 +513,16 @@ pinning) vs generated assertion. "Was" is pre-P3 presence.
 | OOB index: one-element slot/Poison array, dynamic idx | no (aliased element 0) | `bounds` (33, 39) |
 | Bits::slice dynamic `lo` | named hole | `bounds` assert (24, 36) |
 | batch index >= len | yes but index truncated to count width (alias) | full-width compare, `batch_index` (32, 38) |
-| local PendingBatch index | cap bound only (weaker than len) | named hole (occupancy not carried in a local value) |
+| local PendingBatch index | cap bound only (weaker than len) | P4 CLOSED: local batch values carry packed occupancy, full `batch_index` len compare (tests/p4_batch.rs negative cases) |
 | slot set valid-unconsumed / peek invalid / peek_mut invalid-or-consumed / consume invalid-or-consumed / try_consume consumed | yes | `slot_set`/`slot_peek`/`slot_peek_mut`/`slot_consume`/`slot_try_consume` (28, 4, 30, 5, 29) |
 | batch push full | yes | `batch_push` (31) |
 | batch drain/clear empty or repeated | legal in CL (no-op / explicit drop; unique consumer is elaboration) | no assertion, by design |
 | Next peek/take invalid | yes | `next_peek`/`next_take` (11, 6) |
 | Next double-set in the single writer | legal in CL (program-order last wins; two writers is elaboration) | no assertion, by design |
-| Poison get uninit (scalar, array element) | yes | `poison_init` (12) |
-| Poison direct index `self.data[i]`, whole read `self.seeded` | no (payload read silently) | `poison_init` (22, 23); local `[Poison<T>; N]` index is a named hole (init bits not carried) |
+| Poison get uninit (scalar, array element) | yes | `poison_init` (12); P4 local scalar/array Poison carries packed init bits, same class |
+| Poison direct index `self.data[i]`, whole read `self.seeded` | no (payload read silently) | `poison_init` (22, 23); P4 CLOSED for locals: local `[Poison<T>; N]` index carries per-element init bits and asserts `poison_init` |
 | call with rdy false | yes | `call_not_ready` (10); try_call/rdy do not fault; unbound-caller rdy is a wiring/top-port shape (ready tied low in hierarchy, call asserts) |
-| caller site evaluated twice in a cycle | yes | `caller_exclusive` (13) |
+| caller site evaluated twice in a cycle | yes | P4 RETIRED for synth bodies: each static instance gets its own port group chained in program order, case 13 completes (assertions.rs); blackbox shell keeps textual groups with a named mutual-exclusion obligation on the external body |
 | guard faults (div zero, overflow, OOB in guard) | yes, gated by callee `valid` | fires on call attempt, idle valid-low does not (guard component); a pure `rdy()` query of a faulting guard is the stated divergence — ready is combinational and the callee cannot see the query, ungating would fire on cycles nobody calls |
 | assert! / panic! / unreachable! / todo! | yes | `assert_macro`/`panic_macro` (8, 9) |
 | assert_eq! / assert_ne! | named hole | `assert_macro` (20, 27, 37); `debug_assert!` stays a named hole (not whitelisted, spec §1) |
@@ -531,29 +555,37 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   a caller interface used in `#[commit]` (CL phase rule; it
   would also multi-drive the caller port group from the reset
   comb).
-- Hierarchy shapes not lowered: absent optional instances
-  (`Option<CompHandle<..>>` assigned `None` or a non-constant
-  presence — its binds would need absent-instance tie-off
-  semantics the wrapper does not define; unconditional
-  `Some(handle)` is an ordinary child), wiring under a
-  condition that is not an elaboration constant in `construct`
-  (const-condition wiring is decided at elaboration),
-  instances created without `sim.add`, and a mixed
-  logic+children component that is unmarked (D1) unless
-  externalized — all named errors (§Hierarchy).
+- Hierarchy shapes: Option/conditional wiring RULED (a)
+  topology-is-config 2026-12-22 (spec v0.13 §3) and CLOSED in
+  the emitter (P4): absent `Option<CompHandle<..>>` (`None` /
+  const-false presence, no binds) emits without child
+  instance/module/ports/stub; present vs absent configs are
+  two designs; a bind/caller targeting the absent child
+  (construct `unwrap()` or explicit bind spec) errors naming
+  the child field, and a present `unwrap()` bind target
+  resolves. Wiring under a non-elaboration-constant condition
+  is a spec-stated named error (ruled spec, not a hole).
+  Remaining named errors: instances created without `sim.add`,
+  an optional presence not decided by an elaboration constant,
+  and a mixed logic+children component that is unmarked (D1)
+  unless externalized (§Hierarchy).
 - Array/`Vec` of `PendingBatch` and array/`Vec` of `Next`: CLOSED
   (P3, per-element versioning like pending-slot-array; paired
-  next arrays auto-commit elementwise). Residual named errors:
-  zero-length batch/next arrays (and frozen `Vec` length 0),
-  whole-array batch `iter`/`as_slice`, a bare batch-array element
-  used as a value, and a method on a batch/next array without an
-  element index.
+  next arrays auto-commit elementwise). Zero-length degenerate
+  CLOSED (P4): zero-length batch/next arrays, frozen `Vec`
+  length 0, and capacity-0 batches emit and fault by class on
+  element access / push (ZeroStage + negative stages); a
+  zero-length caller array remains a named residual. Other
+  residual named errors: whole-array batch `iter`/`as_slice`, a
+  bare batch-array element used as a value, and a method on a
+  batch/next array without an element index.
 - Float/char/str/String/Box/`Vec` storage; `usize`/`isize` in
   storage/payload/ports (D2 ban, enforced).
-- Closures/iterator adapters (spell a bounded `for`), match
-  guards (rewrite as nested `if`), range/slice patterns,
-  let-else, `?` in actions (D7 ban), recursion, indirect calls,
-  helper parameter patterns.
+- Closures outside bounded sequence adapters (spell a bounded
+  `for`), match guards (rewrite as nested `if`), range/slice
+  patterns, let-else, `?` in actions (D7 ban), recursion,
+  indirect calls, helper parameter patterns. Iterator adapters
+  over bounded snapshots are CLOSED (P4, next bullet).
 - Data-dependent `while`/`for` bounds and unbounded `loop`
   (static unroll bound required: countdown/countup over a
   const-initialized local, const range, fixed array, batch
@@ -561,11 +593,36 @@ and wrapping/checked div/rem sites, not only binary div/mod.
 - Batch `drain`/`as_slice`/`iter` as a value outside `for`:
   CLOSED (P3, packed snapshot values `{count, entries}`; entry
   reads, `len`/`count`/`contains`/`first`/`last`/`get`, `for`
-  over the value with partial-consume writeback). Residual named
-  errors: indexing a drain/iter value, iterator adapters on
-  drain/iter values (closures bullet below), and a `&[T]` type
-  annotation on a slice binding (capacity is not in the type;
-  bind unannotated).
+  over the value with partial-consume writeback). Iterator
+  adapters + indexing CLOSED (P4): `map`/`filter`/`filter_map`/
+  `fold`/`any`/`all`/`find`/`position`/`count`/`last`/
+  `enumerate`/`zip`/`chain`/`rev`/`take`/`skip`/`take_while`/
+  `skip_while`/`copied`/`cloned` over drain/slice/iter/array/
+  const-range snapshots, each step guarded on the live count
+  (and short-circuit flag), plus drain/iter indexing with
+  `batch_index` faults; a `&[T]` let annotation and a `&[T]`
+  helper parameter lower as bounded snapshots (capacity from
+  the argument). Stated divergence: evaluation is eager at
+  adapter construction — a closure bound into an adapter value
+  only partially consumed has still been evaluated for every
+  live entry, where Rust's lazy iterator evaluates only the
+  consumed prefix (terminal chains in one expression are
+  exact; fault negative controls cover beyond-live-count and
+  short-circuit cases). Residual named errors: `collect`/
+  `sum`/`product` terminals (named, never silent), an adapter
+  closure touching component state, adapters over a
+  non-constant range, and a `&[T]` storage field (capacity is
+  not in the type).
+- Local batch/Poison metadata CLOSED (P4): local
+  `PendingBatch` values and scalar/`[Poison<T>; N]` locals
+  carry packed occupancy / per-element init bits across port
+  and helper boundaries, so local indexing asserts the full
+  `batch_index` len compare and `poison_init` (fault table).
+  Note: CL purity whitelist widening is pending — constructing
+  these values inside a body is not yet CL-admitted, so the
+  equivalence fixture receives them as callee arguments; the
+  emitter side is closed, the whitelist admission is the
+  remaining step.
 - Integer bit-count family CLOSED: `count_ones`/`count_zeros`/
   `leading_zeros`/`trailing_zeros`/`ilog2` (plus `rotate_left`/
   `rotate_right`/`swap_bytes`, same whitelisted family) lower to
@@ -575,13 +632,18 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   index domain is not width-truthful). `leading_ones`/
   `trailing_ones` are not in the CL purity whitelist, so they
   stay named holes like `signum`/`to_be`/`from_be`.
-- Caller textual site evaluated more than once per cycle
-  (loop/helper instances of one site must be mutually exclusive;
-  exclusivity is asserted, and the emission carries the
-  `caller-site-repeated` shape + a note). Per-instance groups
-  would need the expanded site count in hierarchy
-  `method_sites` sizing, which is textual today; Arbiter's
-  dynamic send is the intended use. A callee writing `#[state]`
+- Caller textual site evaluated more than once per cycle:
+  CLOSED for synth bodies (P4). Each static instance (bounded
+  loop unroll, helper inline instance, callee family/site
+  instance, caller-array element) gets its own port group,
+  chained in program order inside the bound callee; hierarchy
+  `method_sites` sizing derives from the expanded instance
+  count (fixpoint across hops). The emission carries the
+  `caller-site-repeated` shape + a note, and the
+  `caller_exclusive` fault class is retired for synth bodies.
+  Retained obligation: a blackbox external body keeps textual
+  shell groups with a named mutual-exclusion obligation (its
+  repetition is not statically bounded).
 - Freed-before-set derived-rdy exclusion: CLOSED (P3). The
   emitter mirrors CL derivation exactly: per element, top-level
   `try_consume`/`drain`/`clear` frees, and top-level `consume`
@@ -591,6 +653,13 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   independent conjunct and never cross the helper boundary.
   Non-top-level frees (if/match/block) do not free, matching CL.
   dominating-consume-plus-guard-implies-valid form.
+- Cross-crate `cl_pure` CLOSED (P4, driver): foreign helpers
+  recognized by sibling summary-descriptor presence + exact
+  signature; the 36 prior `check.sh -p ratchet-sv --tests`
+  rejections dispositioned (descriptor recognition, const-shift
+  overflow-pin false positive, closure-env self-reference);
+  fixtures `clean-foreign-pure` / `foreign-unmarked` pin both
+  sides (see §Translated basic-library corpus).
 - Blackbox caller port groups CLOSED: per-site groups in CL
   schedule + program order (schedule derivation is only needed
   when a field has more than one site; if it fails there, the

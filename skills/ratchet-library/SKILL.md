@@ -1,6 +1,6 @@
 ---
 name: ratchet-library
-description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
+description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic, RAM/ROM/ECC/banked memory. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
 ---
 
 # Ratchet Library Selection
@@ -97,6 +97,29 @@ Details: `docs/library/helpers.md`, `bitmanip.md`, `saturating.md`, `crypto_roun
 Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsqrt.md`.
 Reference model: `docs/library/pipeline.md`.
 
+## RAM, ROM, ECC, banked memory
+
+Three modules, three different request types — not interchangeable; only
+the arbiter composes directly onto the ECC/parity RAM. Full contracts,
+quirks, judges, SPDX: `docs/library/ram.md`.
+
+| Need | Choose | Contract |
+|---|---|---|
+| Async-read RAM / regfile | `ram::{AsyncRamCL,RegFile2r1wCL,RegFile3r2wCL}` | combinational read, always-accept write claim; `Rdw::Old` default / `New` forwarding; `ZERO_REG` on regfiles |
+| Sync RAM 1RW / 1R1W / 2RW | `ram::{SyncRam1rwCL,Ram1r1wCL,Ram2rwCL}<W,DEPTH,LANES,LATENCY>` | response `LATENCY` cycles after read, one-cycle pulse, `rdata()` holds; per-port `Rdw` incl. `NoChange`, `Ww` priority/`AssertNever`; `RamInit` incl. per-lane `Poison` |
+| ROM | `ram_rom_ecc::{RomAsyncCL,RomSyncCL}` | contents fixed at construct; async combinational, or sync req→pulse next cycle with `rdata` hold |
+| SECDED / parity RAM | `ram_rom_ecc::{EccRam16CL,EccRam32CL,ParityRam32CL}` | latency `1+IN_PIPE+OUT_PIPE`, expiring response pulse, `rerror` bit1 uncorrectable / bit0 correctable; ECC W=16/32 only, full-word writes; parity byte-granular |
+| N requesters → 1 SRAM port | `ram_rom_ecc::SramArbiterCL` / `SramArbiterPrimCL` | PPC round-robin, response steering; P-class masked ready; downstream must expose `RamReq<W>`/`RamRsp<W>` caller pair (ECC/parity RAM do) |
+| 2 ports, bank-parallel | `ram_banked::BankedRamCL<BANKS,DEPTH>` | req/gnt bool, retry on same-bank conflict (port 0 priority) or occupied response slot; latency 1, response holds until `rsp_take` |
+| Width-split / depth-tiled | `ram_banked::{WidthSplitRamCL,TiledRamCL}` | same req/gnt + held-response contract, fixed 64-bit word; lane banks resp. flopped tile select (`rsp_tile()`) |
+| Multi-write-port regfile | `ram_banked::ReplicatedRamCL<DEPTH,ZERO_REG>` | LVT replicated copies, async reads (old data in write cycle), full-word writes, port B wins same-address WW |
+| SRAM macro mapping | `ram_banked::{MacroRam1rwCL,MacroRam1rw1rCL}` + `*TwinCL` | blackbox shell with opaque `impl_key`, 1RW / 1RW+1R only, byte enables, read-first; synth twin = identical contract for formal/synth |
+
+Traps: items 1–6 panic on out-of-range address, `ram_banked` wraps modulo
+`DEPTH`; response lifetime differs (one-cycle pulse vs expiring pulse vs
+hold-until-take); ECC stored encoding is the `cc_ecc` form, not prim Hsiao
+(no stored-word/init-file compatibility).
+
 ## Compose vs translate vs author
 
 - Compose library blocks first: hierarchy bind wiring is free, contracts are judged.
@@ -116,7 +139,7 @@ overclaim them. Copying a file copies its header obligations. Full table:
 | Family | SPDX | Obligation |
 |---|---|---|
 | core, pipeline, fp_divsqrt | MIT OR Apache-2.0 | authored; either license |
-| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
-| elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
+| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there) | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
+| elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), ram (Amaranth transparency notice), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
 
 Mixed files split per component in their family doc. When in doubt, the file header wins.

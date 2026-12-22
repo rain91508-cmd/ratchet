@@ -81,7 +81,7 @@ interface), attach handles/callback fields/dynamic children, and
 component-list elements as values. Ratchet closed the channel
 before models grew on it.
 
-## 2. SystemVerilog generation from CL code — exploration done, D1–D10 ruled, P0 landed (2026-12-22)
+## 2. SystemVerilog generation from CL code — exploration done, D1–D10 ruled, P0–P3 landed, P4 topology rulings landed in spec/tests (2026-12-22)
 
 Generate SystemVerilog directly from Ratchet CL code. The restriction
 exploration is done (`docs/SV_EXPLORATION.md`), decisions D1–D10 are
@@ -119,9 +119,31 @@ classed fault assertions with negative tests
 without --assert), blackbox per-site caller groups + stub-body
 equivalence, bit-count family, const-position `!`, sugar
 rejected matching CL. Remaining named holes are ledgered with
-reasons (repeated caller-site per-instance groups, absent
-Option<CompHandle>, non-constant conditional wiring, local
-batch/Poison-array indexing). The exploration
+reasons. P4 topology rulings (user,
+2026-12-22, both option (a) — topology is config) are landed in
+spec v0.13 (§1, §3 "Topology is config", §11 item 1) with ruling
+behavior tests in `crates/ratchet-sv/tests/p4_rulings.rs`:
+`Option<CompHandle<T>>` is design-time specialization (absent
+child + its binds do not exist, no tied-off semantics, two
+configs are two designs; a caller site/bind targeting the absent
+child is an elaboration/emission error naming it), and
+conditional wiring takes an elaboration-constant condition only
+(non-constant = spec-stated named error, ruled spec, no longer
+ledgered as a hole). Emitter status against the rulings:
+integrated (P4) — absent-Option emission (no instance/module/
+ports/stub), two-config specialization, caller/bind-to-absent
+error naming the child field, present `unwrap()` bind target,
+const-condition wiring both branches, and the non-constant
+named error all behave as ruled (p4_rulings 5/5; the superseded
+absent-Option assertion in `tests/hierarchy.rs` updated).
+P4 mechanical holes status (2026-12-22): batch drain/iter
+adapters + indexing, local batch/Poison metadata, zero-length
+degenerate, cross-crate `cl_pure` descriptor recognition, and
+repeated caller-site per-instance groups are closed in the
+emitter/driver (ledger §Named holes); residuals stay named
+there (collect/sum/product, zero-length caller array, blackbox
+mutual-exclusion obligation, CL purity whitelist widening for
+local batch/Poison construction). The exploration
 questions below are kept as the record of what was asked; answers
 are in the report.
 

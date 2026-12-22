@@ -32,6 +32,9 @@ equivalence. Pure helpers are combinational (zero latency); stage with pending s
 | fp_foundation | FP classify/sgnj/min/max/cmp/fmv/fcvt | [fp_foundation.md](fp_foundation.md) |
 | fp_addmul | FP add/sub/mul/FMA | [fp_addmul.md](fp_addmul.md) |
 | fp_divsqrt | FP div/sqrt components | [fp_divsqrt.md](fp_divsqrt.md) |
+| ram | async/sync RAM, regfiles, 1R1W/2RW transparency | [ram.md](ram.md) |
+| ram_rom_ecc | ROM, SECDED/parity ECC RAM, N:1 SRAM arbiter (P-class) | [ram.md](ram.md) |
+| ram_banked | banked/width-split/tiled/LVT-replicated RAM, macro blackbox shells + synth twins | [ram.md](ram.md) |
 
 ## License table
 
@@ -59,6 +62,9 @@ copies its header obligations. The file header wins over this table.
 | `src/m_unit.rs` | CVA6 multiplier/serdiv | SHL-0.51 with Apache-2.0 election; redistributed Apache-2.0, no MIT |
 | `src/fp_foundation.rs`, `src/fp_addmul.rs` | FPnew | Apache-2.0 via SHL-0.51 election, no MIT |
 | `src/fp_divsqrt.rs` | authored recurrence, FPnew wrapper contract shape | MIT OR Apache-2.0 |
+| `src/ram.rs` | prim_ram / tc_sram contracts; Amaranth transparency; cv32e40p/Ibex regfile | Apache-2.0 (SHL-0.51 election / SPDX) + BSD-2-Clause notice |
+| `src/ram_rom_ecc.rs` | OpenTitan prim_rom / prim_ram_1p_adv / prim_sram_arbiter (PPC); SECDED reused from crc_ecc | Apache-2.0, no MIT |
+| `src/ram_banked.rs` | authored compositions after PULP axi/common_cells banking, prim tiling, CVA6 FPGA regfile, OpenRAM/sky130 macro shape | no explicit SPDX line in header; SHL-0.51 Apache-2.0-election / Apache-2.0 / BSD-3-Clause sources listed there, no MIT claimed |
 
 Obligations when copying: Apache-2.0 — retain license/attribution notices, state
 changes; BSD-2/3-Clause — retain copyright, conditions, disclaimer (BSD-3 also
