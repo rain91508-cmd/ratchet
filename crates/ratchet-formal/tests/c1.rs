@@ -49,8 +49,12 @@ fn g1_corpus_census() {
         }
     }
     println!("census: {ok}/{} encoded, refused {refused:?}", STDLIB_CORPUS.len());
-    // The only refusals are hierarchy/composition (C2 scope).
-    assert_eq!(refused, vec!["TopCL", "BufferValidReadyCL", "TopPipelineCL"]);
+    // Refusals: hierarchy/composition (C2 scope) plus
+    // FpDivSqrtCL's data-dependent normalization loop.
+    assert_eq!(
+        refused,
+        vec!["TopCL", "BufferValidReadyCL", "TopPipelineCL", "FpDivSqrtCL"]
+    );
 }
 
 // ---------- G1: generic legal-input stepping ----------
@@ -458,3 +462,4 @@ fn g1_incr_stage_caller_differential() {
     println!("IncrStage caller-env differential: {cycles} cycles agree");
     let _ = solver_gate;
 }
+

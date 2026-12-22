@@ -252,6 +252,8 @@ pub fn stdlib_sources(file: &str) -> Vec<&'static str> {
         "pipeline" => include_str!("../../ratchet-stdlib/src/pipeline.rs"),
         "replacement" => include_str!("../../ratchet-stdlib/src/replacement.rs"),
         "sync_fifo" => include_str!("../../ratchet-stdlib/src/sync_fifo.rs"),
+        "m_unit" => include_str!("../../ratchet-stdlib/src/m_unit.rs"),
+        "fp_divsqrt" => include_str!("../../ratchet-stdlib/src/fp_divsqrt.rs"),
         other => panic!("unknown corpus file {other}"),
     };
     if file == "packet" {
@@ -269,13 +271,22 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     let mut c = EncodeConfig::new(name)
         .type_param("T", "u64")
         .type_param("P", "u64");
+    // M-unit components assume 32/64-bit datapaths in their
+    // slice forms; specialize at those widths (proofs are
+    // about exactly this specialization).
+    let (xlen, width) = match name {
+        "MultiplierCL" => (64, 32),
+        "SerDivCL" => (8, 32),
+        _ => (8, 8),
+    };
     for (k, v) in [
         ("N", 4), ("DEPTH", 4), ("D", 2), ("W", 8), ("COUNT", 2),
         ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16),
         ("LCM", 16), ("FROM", 8), ("TO", 16), ("RATIO", 2),
         ("PAYLOAD_DEPTH", 4), ("PARAM_DEPTH", 2), ("WAYS", 4),
         ("POLY", 0x07), ("INIT", 0), ("XOROUT", 0), ("XOR_OUT", 0),
-        ("RESIDUE", 0),
+        ("RESIDUE", 0), ("XLEN", xlen), ("WIDTH", width), ("IDW", 2),
+        ("EXP", 4), ("MAN", 3),
     ] {
         c = c.const_param(k, v);
     }
@@ -357,6 +368,9 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "ReorderQueueCamCL", file: "replacement" },
     CorpusEntry { name: "SyncFifoCL", file: "sync_fifo" },
     CorpusEntry { name: "SyncFifoBufferedCL", file: "sync_fifo" },
+    CorpusEntry { name: "MultiplierCL", file: "m_unit" },
+    CorpusEntry { name: "SerDivCL", file: "m_unit" },
+    CorpusEntry { name: "FpDivSqrtCL", file: "fp_divsqrt" },
 ];
 
 pub fn encode_corpus_entry(entry: &CorpusEntry) -> Result<Encoded, String> {

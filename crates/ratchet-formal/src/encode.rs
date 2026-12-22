@@ -456,7 +456,24 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                 // Plain methods are collected per-component in
                 // parse_component; helper impls on payload
                 // structs are collected here by method name.
+                // Associated consts: `Type::NAME` key.
+                let self_ty = match &*imp.self_ty {
+                    syn::Type::Path(tp) => tp
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| seg.ident.to_string()),
+                    _ => None,
+                };
                 for it in &imp.items {
+                    if let syn::ImplItem::Const(c) = it {
+                        if let Some(st) = &self_ty {
+                            world
+                                .consts
+                                .entry(format!("{st}::{}", c.ident))
+                                .or_insert(c.expr.clone());
+                        }
+                    }
                     if let syn::ImplItem::Fn(m) = it {
                         let kind = m
                             .attrs
@@ -3826,6 +3843,14 @@ impl<'a> Lower<'a> {
                 "unknown identifier `{last}` in formal subset (named refusal)"
             ));
         }
+        // Qualified associated const: Type::NAME.
+        if segs.len() >= 2 {
+            let key = format!("{}::{}", segs[segs.len() - 2], last);
+            if let Some(ce) = self.world.consts.get(&key).cloned() {
+                self.shape("associated-const");
+                return self.expr(&ce, cond);
+            }
+        }
         // Qualified: Enum::Variant unit form.
         if segs.len() >= 2 {
             let ename = &segs[segs.len() - 2];
@@ -5083,6 +5108,11 @@ impl<'a> Lower<'a> {
                 match mname {
                     "slice" => {
                         let m = turbo.first().copied().unwrap_or(1) as u32;
+                        if m == 0 || m > w {
+                            return err(format!(
+                                "Bits slice::<{m}> of Bits<{w}> outside formal subset (named refusal)"
+                            ));
+                        }
                         let lo_v = arg(self, 0)?;
                         let lo = const_of_expr(&lo_v.expr()).unwrap_or(0) as u32;
                         self.oblig(

@@ -12,14 +12,16 @@ says so wherever that matters.
 
 ## Corpus census (G1)
 
-53 stdlib components in the corpus table; **50 encode**, 3
-refuse by name, all hierarchy/composition (C2 scope):
+56 stdlib components in the corpus table; **52 encode**, 4
+refuse by name (three hierarchy/composition, C2 scope; one
+data-dependent loop):
 
 | Component | Verdict |
 |---|---|
 | TopCL | refused: `field source: subcomponent handle (hierarchy/composition is C2; named refusal)` |
 | BufferValidReadyCL | refused: `field pipe_valid: subcomponent handle (hierarchy/composition is C2; named refusal)` |
 | TopPipelineCL | refused: `field fetch: subcomponent handle (hierarchy/composition is C2; named refusal)` |
+| FpDivSqrtCL | refused: data-dependent normalization `while` loop unroll bound exceeded (named refusal) |
 
 The census is a test (`g1_corpus_census`): the refusal set is
 asserted exactly, so a new refusal or a newly-encoding
@@ -101,7 +103,8 @@ Bodies:
   `bits-slice`, `bits-concat`, `bits-extend`, `bits-arithmetic`,
   `arithmetic`, `wrapping-arithmetic`, `saturating-arithmetic`,
   `checked-arithmetic`, `cast`, `shift`, `divmod`, `assert-macro`,
-  `callee-call`, `callee-guard`, `once-block`, `commit-block`
+  `callee-call`, `callee-guard`, `once-block`, `commit-block`,
+  `associated-const`
 - wrapping / saturating / checked arithmetic; sign-aware casts;
   generic type/const substitution with inference from helper
   arguments (including struct-field inference, e.g.
@@ -133,6 +136,8 @@ per slot; `0 <= batch.len <= cap` per batch.
   with out-of-subset signatures when actually called
   (constructors returning `Self`, `Sim`-taking methods are
   marked unusable at parse; calling one refuses).
+- Data-dependent loops whose trip count is not a counter
+  bound (FpDivSqrtCL normalization loop).
 - Unbounded liveness / temporal properties beyond the bounded
   fragment — refused at the property surface, not encoded.
 
@@ -149,7 +154,7 @@ any proof at every layer:
   (q/ext/sticky, step/q returns).
 - IncrStage caller-environment: 3,200 cycles agree, with the
   caller `_ok` input observed from the wired sink.
-- Generic legal-input stepping over all 50 encoded
+- Generic legal-input stepping over all 52 encoded
   components: 200 cycles each, legality holds with external
   calls zeroed; obligation violations only where named
   (log-array sinks `oob`; ExecuteCL caller-environment
