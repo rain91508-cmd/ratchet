@@ -1,0 +1,19 @@
+[package]
+name = "ratchet-formal"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Formal layer for Ratchet CL components: transition-semantics encoding to SMT-LIB, invariant/property discharge via solver subprocesses, SVA-style assertion surface"
+
+[dependencies]
+syn = { version = "2", features = ["full", "parsing", "printing"] }
+proc-macro2 = "1"
+quote = "1"
+
+[dev-dependencies]
+ratchet = { path = "../ratchet" }
+ratchet-stdlib = { path = "../ratchet-stdlib" }
+ratchet-derive = { path = "../ratchet-derive" }
+
+[lints]
+workspace = true

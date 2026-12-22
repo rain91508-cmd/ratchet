@@ -13,7 +13,7 @@
 //! Summaries are derived syntactically by the macros (§2 call restriction
 //! makes every effect a syntactic field path or an interface call).
 
-pub use ratchet_macros::{cl_component, cl_impl, cl_pure, ClTrace};
+pub use ratchet_macros::{assert_prop, assume_prop, cl_component, cl_impl, cl_pure, cover_prop, invariant, sva, ClTrace};
 
 mod bits;
 mod sim;
