@@ -1,6 +1,6 @@
 ---
 name: ratchet-library
-description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic, RAM/ROM/ECC/banked memory. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
+description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic, RAM/ROM/ECC/banked memory, DSP (CORDIC/FIR), Keccak, const-mult/div. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
 ---
 
 # Ratchet Library Selection
@@ -105,8 +105,12 @@ Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsq
 | Booth multiplier / mulh | `booth::pure::{booth4_mul*,trunc_mulh*}` or `booth::BoothMulCL` | pure comb, or latency 1 throughput 1; approx trunc bound documented |
 | Chunked / digit-serial multiply | `chunked_mul::pure::mul_chunked*` or `chunked_mul::DigitSerialMulCL` | exact trunc slice; component latency `ceil(partials/CPC)` |
 | Execute ALU / AMO datapath | `rocket_alu::pure::{alu,amoalu,load_gen,store_gen}` | rocket fn encoding, dw64 word forms, config switches as inputs |
+| Rotate/vector, sin/cos, magnitude/angle | `cordic::pure::{cordic_rotate_compensated,cordic_sincos,cordic_vector}` or `cordic::{CordicIterCL,CordicPipeCL}` | Q2.30 angle, gain-compensated, range 1.7433 rad, error <2^-18 @20 iters; iter latency ITERS, pipe throughput 1 |
+| FIR filter | `fir::pure::{fir_dot,fir_round_sat}` or `fir::{FirSeqCL,FirParallelCL}` | exact i64 acc (bound asserted), round-half-away+saturate; seq latency/II K, parallel latency 1 throughput 1 |
+| Keccak / SHA3 / SHAKE | `keccak::pure::{keccak_round,keccak_f1600}`, `keccak::{sha3_256,shake128,KeccakF1600CL}` | [u64;25] lanes; component latency 24, throughput 1/24 |
+| Multiply/divide by constant | `const_arith::pure::{const_mul_csd,div_const_u32,div_const_u64,div_const_s32,div_const_s64}` | CSD shift-add network; magic-number division, params exposed, D=0 asserts |
 
-Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`.
+Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`, `cordic.md`, `fir.md`, `keccak.md`, `const_arith.md`.
 Reference model: `docs/library/pipeline.md`.
 
 ## RAM, ROM, ECC, banked memory
@@ -150,7 +154,7 @@ overclaim them. Copying a file copies its header obligations. Full table:
 
 | Family | SPDX | Obligation |
 |---|---|---|
-| core, pipeline, fp_divsqrt, booth, chunked_mul | MIT OR Apache-2.0 | authored; either license |
+| core, pipeline, fp_divsqrt, booth, chunked_mul, cordic, fir, keccak, const_arith | MIT OR Apache-2.0 | authored; either license |
 | elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there), csa_prefix, rocket_alu | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
 | elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), ram (Amaranth transparency notice), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
 

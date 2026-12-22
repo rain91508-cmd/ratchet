@@ -39,6 +39,10 @@ equivalence. Pure helpers are combinational (zero latency); stage with pending s
 | booth | Booth-4 recoding/partials/product, exact+approx truncated mulh, BoothMulCL | [booth.md](booth.md) |
 | chunked_mul | chunked/truncated multiply helpers, DigitSerialMulCL | [chunked_mul.md](chunked_mul.md) |
 | rocket_alu | Rocket ALU + AMOALU + LoadGen/StoreGen pure helpers | [rocket_alu.md](rocket_alu.md) |
+| cordic | CORDIC rotation/vectoring, iterative + pipelined | [cordic.md](cordic.md) |
+| fir | FIR sequential-MAC + parallel-tap | [fir.md](fir.md) |
+| keccak | Keccak-f1600 round/permutation, SHA3-256/SHAKE128 | [keccak.md](keccak.md) |
+| const_arith | CSD const-multiply, magic const-divide | [const_arith.md](const_arith.md) |
 
 ## License table
 
@@ -72,6 +76,10 @@ copies its header obligations. The file header wins over this table.
 | `src/booth.rs` | authored textbook Booth-4 | MIT OR Apache-2.0 |
 | `src/chunked_mul.rs` | clean-room authored, Spinal chunked shapes only | MIT OR Apache-2.0 |
 | `src/rocket_alu.rs` | Rocket Chip ALU/AMOALU | Apache-2.0 (SiFive Apache / Berkeley BSD-3 dual upstream), no MIT |
+| `src/cordic.rs` | authored textbook CORDIC | MIT OR Apache-2.0 |
+| `src/fir.rs` | authored textbook FIR | MIT OR Apache-2.0 |
+| `src/keccak.rs` | authored from FIPS 202 | MIT OR Apache-2.0 |
+| `src/const_arith.rs` | authored textbook CSD/magic division, clean-room | MIT OR Apache-2.0 |
 | `src/ram_banked.rs` | authored compositions after PULP axi/common_cells banking, prim tiling, CVA6 FPGA regfile, OpenRAM/sky130 macro shape | no explicit SPDX line in header; SHL-0.51 Apache-2.0-election / Apache-2.0 / BSD-3-Clause sources listed there, no MIT claimed |
 
 Obligations when copying: Apache-2.0 — retain license/attribution notices, state
