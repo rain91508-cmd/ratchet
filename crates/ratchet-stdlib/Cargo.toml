@@ -10,3 +10,7 @@ ratchet = { path = "../ratchet" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Independent FST reader for trace tests (Surfer ecosystem).
+wellen = "=0.25.7"

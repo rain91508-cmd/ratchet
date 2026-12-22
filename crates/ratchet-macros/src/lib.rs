@@ -36,3 +36,12 @@ pub fn cl_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn cl_pure(_attr: TokenStream, item: TokenStream) -> TokenStream {
     run(item, ratchet_derive::expand_pure_item)
 }
+
+/// Derive waveform-trace flattening for a payload/state struct or
+/// enum (spec §9.1): fields become leaf signals, enums a tag plus
+/// per-variant payload sections. Without it, the type still traces
+/// as one opaque raw-image signal.
+#[proc_macro_derive(ClTrace)]
+pub fn cl_trace_derive(item: TokenStream) -> TokenStream {
+    run(item, ratchet_derive::expand_trace_derive_item)
+}

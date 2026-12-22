@@ -2,7 +2,7 @@
 //! the `cl` macros. Users write no `order` blocks for them: orderings
 //! come from derived edges and `vis` classes.
 
-use ratchet::{bind, Caller, CompHandle, Next, Pending, Poison, Sim};
+use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, TraceValue};
 
 pub mod pipeline;
 use ratchet::{cl_component, cl_impl};
@@ -19,7 +19,7 @@ use ratchet::{cl_component, cl_impl};
 // same cycle finds a set-write slot valid-unconsumed and is not ready.
 
 #[cl_component]
-pub struct BypassQueueCL<T: Copy + 'static, const N: usize> {
+pub struct BypassQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[state(uninit)]
     pub data: [Poison<T>; N],
     #[state(default = 0)]
@@ -36,14 +36,14 @@ pub struct BypassQueueCL<T: Copy + 'static, const N: usize> {
     pub bypassed: Pending<()>,
 }
 
-impl<T: Copy + 'static, const N: usize> BypassQueueCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     pub fn construct() -> Self {
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl<T: Copy + 'static, const N: usize> BypassQueueCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -91,7 +91,7 @@ impl<T: Copy + 'static, const N: usize> BypassQueueCL<T, N> {
 }
 
 #[cl_component]
-pub struct PipeQueueCL<T: Copy + 'static, const N: usize> {
+pub struct PipeQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[state(uninit)]
     pub data: [Poison<T>; N],
     #[state(default = 0)]
@@ -108,14 +108,14 @@ pub struct PipeQueueCL<T: Copy + 'static, const N: usize> {
     pub bypassed: Pending<()>,
 }
 
-impl<T: Copy + 'static, const N: usize> PipeQueueCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     pub fn construct() -> Self {
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl<T: Copy + 'static, const N: usize> PipeQueueCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = pipe)]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -159,7 +159,7 @@ impl<T: Copy + 'static, const N: usize> PipeQueueCL<T, N> {
 // point; there is no separately computed rdy.
 
 #[cl_component]
-pub struct NormalQueueCL<T: Copy + 'static, const N: usize> {
+pub struct NormalQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[state(uninit)]
     pub data: [Poison<T>; N],
     #[state(default = 0)]
@@ -176,14 +176,14 @@ pub struct NormalQueueCL<T: Copy + 'static, const N: usize> {
     pub bypassed: Pending<()>,
 }
 
-impl<T: Copy + 'static, const N: usize> NormalQueueCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
     pub fn construct() -> Self {
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl<T: Copy + 'static, const N: usize> NormalQueueCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32 || self.pop_req.valid(), vis = pipe)]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -284,7 +284,7 @@ impl IncrStage {
 // plus D chain slots gives exactly D. See README spec notes.)
 
 #[cl_component]
-pub struct DelayPipeDeqCL<T: Copy + 'static, const D: usize> {
+pub struct DelayPipeDeqCL<T: Copy + TraceValue + 'static, const D: usize> {
     #[pending(vis = pipe)]
     pub push_req: Pending<T>,
     #[pending(vis = bypass)]
@@ -293,7 +293,7 @@ pub struct DelayPipeDeqCL<T: Copy + 'static, const D: usize> {
     pub taken: Pending<()>,
 }
 
-impl<T: Copy + 'static, const D: usize> DelayPipeDeqCL<T, D> {
+impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeDeqCL<T, D> {
     pub fn construct() -> Self {
         assert!(D >= 1, "DelayPipeDeqCL requires D >= 1; use DelayPipeDeq0CL for D = 0");
         let mut s = Self::cl_new();
@@ -303,7 +303,7 @@ impl<T: Copy + 'static, const D: usize> DelayPipeDeqCL<T, D> {
 }
 
 #[cl_impl]
-impl<T: Copy + 'static, const D: usize> DelayPipeDeqCL<T, D> {
+impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeDeqCL<T, D> {
     #[callee]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -345,21 +345,21 @@ impl<T: Copy + 'static, const D: usize> DelayPipeDeqCL<T, D> {
 /// the marker and slot are consumed in #[commit], as in the queue, so
 /// refill is ready the next cycle.
 #[cl_component]
-pub struct DelayPipeDeq0CL<T: Copy + 'static> {
+pub struct DelayPipeDeq0CL<T: Copy + TraceValue + 'static> {
     #[pending(vis = bypass)]
     pub push_req: Pending<T>,
     #[pending(vis = pipe)]
     pub taken: Pending<()>,
 }
 
-impl<T: Copy + 'static> DelayPipeDeq0CL<T> {
+impl<T: Copy + TraceValue + 'static> DelayPipeDeq0CL<T> {
     pub fn construct() -> Self {
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl<T: Copy + 'static> DelayPipeDeq0CL<T> {
+impl<T: Copy + TraceValue + 'static> DelayPipeDeq0CL<T> {
     #[callee]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -386,7 +386,7 @@ impl<T: Copy + 'static> DelayPipeDeq0CL<T> {
 }
 
 #[cl_component]
-pub struct DelayPipeSendCL<T: Copy + 'static, const D: usize> {
+pub struct DelayPipeSendCL<T: Copy + TraceValue + 'static, const D: usize> {
     #[pending(vis = pipe)]
     pub push_req: Pending<T>,
     #[pending(vis = bypass)]
@@ -397,7 +397,7 @@ pub struct DelayPipeSendCL<T: Copy + 'static, const D: usize> {
     pub send: Caller<T, ()>,
 }
 
-impl<T: Copy + 'static, const D: usize> DelayPipeSendCL<T, D> {
+impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeSendCL<T, D> {
     pub fn construct() -> Self {
         assert!(D >= 1, "DelayPipeSendCL requires D >= 1; use DelayPipeSend0CL for D = 0");
         let mut s = Self::cl_new();
@@ -407,7 +407,7 @@ impl<T: Copy + 'static, const D: usize> DelayPipeSendCL<T, D> {
 }
 
 #[cl_impl]
-impl<T: Copy + 'static, const D: usize> DelayPipeSendCL<T, D> {
+impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeSendCL<T, D> {
     #[callee]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -446,7 +446,7 @@ impl<T: Copy + 'static, const D: usize> DelayPipeSendCL<T, D> {
 
 /// D = 0 send pipe: forward in the enq cycle itself.
 #[cl_component]
-pub struct DelayPipeSend0CL<T: Copy + 'static> {
+pub struct DelayPipeSend0CL<T: Copy + TraceValue + 'static> {
     #[pending(vis = bypass)]
     pub push_req: Pending<T>,
     #[pending(vis = pipe)]
@@ -455,14 +455,14 @@ pub struct DelayPipeSend0CL<T: Copy + 'static> {
     pub send: Caller<T, ()>,
 }
 
-impl<T: Copy + 'static> DelayPipeSend0CL<T> {
+impl<T: Copy + TraceValue + 'static> DelayPipeSend0CL<T> {
     pub fn construct() -> Self {
         Self::cl_new()
     }
 }
 
 #[cl_impl]
-impl<T: Copy + 'static> DelayPipeSend0CL<T> {
+impl<T: Copy + TraceValue + 'static> DelayPipeSend0CL<T> {
     #[callee]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
@@ -488,7 +488,7 @@ impl<T: Copy + 'static> DelayPipeSend0CL<T> {
 
 // ============================ ArbiterCL (§3) ============================
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ClTrace)]
 pub enum ArbPolicy {
     FixedPriority,
     RoundRobin,
@@ -499,7 +499,7 @@ pub enum ArbPolicy {
 /// requester and making the single downstream call. The policy is
 /// ordinary code; round-robin state is a `#[state]` field.
 #[cl_component]
-pub struct ArbiterCL<T: Copy + 'static, const N: usize> {
+pub struct ArbiterCL<T: Copy + TraceValue + 'static, const N: usize> {
     #[pending]
     pub req: Vec<Pending<T>>,
     #[state(default = 0)]
@@ -511,7 +511,7 @@ pub struct ArbiterCL<T: Copy + 'static, const N: usize> {
     pub policy: ArbPolicy,
 }
 
-impl<T: Copy + 'static, const N: usize> ArbiterCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     pub fn construct(policy: ArbPolicy) -> Self {
         let mut s = Self::cl_new(policy);
         s.req = (0..N).map(|_| Pending::new()).collect();
@@ -520,7 +520,7 @@ impl<T: Copy + 'static, const N: usize> ArbiterCL<T, N> {
 }
 
 #[cl_impl]
-impl<T: Copy + 'static, const N: usize> ArbiterCL<T, N> {
+impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);
@@ -646,12 +646,15 @@ pub struct TopCL {
 
 impl TopCL {
     pub fn construct(sim: &mut Sim, base: u64, limit: u64) -> CompHandle<TopCL> {
-        let source = sim.add(SourceCL::construct(base, limit));
-        let stage = sim.add(IncrStage::construct());
-        let queue = sim.add(BypassQueueCL::<u64, 4>::construct());
+        let source = sim.add_named("source", SourceCL::construct(base, limit));
+        let stage = sim.add_named("stage", IncrStage::construct());
+        let queue = sim.add_named("queue", BypassQueueCL::<u64, 4>::construct());
         bind(&mut source.borrow_mut().out, &stage, IncrStage::recv_req_ref());
         bind(&mut stage.borrow_mut().send, &queue, BypassQueueCL::enq_ref());
-        let top = sim.add(TopCL::cl_new(source.clone(), stage.clone(), queue.clone()));
+        let top = sim.add_named(
+            "top",
+            TopCL::cl_new(source.clone(), stage.clone(), queue.clone()),
+        );
         bind(&mut top.borrow_mut().send, &queue, BypassQueueCL::deq_ref());
         top
     }

@@ -2,7 +2,7 @@
 //! and delay pipes, ArbiterCL over an indexed family, hierarchy ticked
 //! from a testbench closure (§9).
 
-use ratchet::{bind, Caller, Sim};
+use ratchet::{bind, Caller, Sim, TraceValue};
 use ratchet_stdlib::{
     ArbPolicy, ArbiterCL, BypassQueueCL, DelayPipeDeq0CL, DelayPipeDeqCL, DelayPipeSend0CL,
     DelayPipeSendCL, IncrStage, NormalQueueCL, PipeQueueCL, SinkCL, SourceCL, TopCL,
@@ -10,7 +10,7 @@ use ratchet_stdlib::{
 
 /// External caller handles for a queue's enq/deq/peek, declared as
 /// testbench interfaces.
-fn queue_handles<T: Copy + 'static, const N: usize>(
+fn queue_handles<T: Copy + TraceValue + 'static, const N: usize>(
     sim: &mut Sim,
     q: &ratchet::CompHandle<BypassQueueCL<T, N>>,
 ) -> (Caller<T, ()>, Caller<(), T>, Caller<(), T>) {

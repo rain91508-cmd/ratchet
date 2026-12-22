@@ -641,7 +641,51 @@ Common errors — cause and fix:
 | driver: interior-mutability storage | alias/foreign struct hides `RefCell` etc. | plain-data type; fixed array + count |
 | driver: static accessed from action | impure impl/helper reached | make the impl pure; move effect into a slot/state |
 
-## 10. Checklist
+## 10. Waveform tracing (FST)
+
+`sim.trace_fst("out.fst")` after `elaborate()`, before ticking: dumps **everything** — every
+component, field, and bound interface — one sample per cycle at end of tick, timestamp = cycle
+at 1 ns/cycle, reset tick as cycle 0 with defaults. Off by default, zero cost while off; no
+model changes needed. `sim.trace_finish()` closes cleanly (drop also closes).
+`cargo run --example trace_pipeline -- pipeline.fst` in the stdlib dumps the pipeline model.
+
+```rust
+sim.elaborate().expect("elaborate");
+sim.trace_fst("out.fst").expect("trace");       // or trace_fst_filtered(path, &["fetch.imem", "*.log_*"])
+sim.tick_reset();                               // cycle 0: defaults, payloads x
+// ... tick ...
+sim.trace_enable(false);                        // gate a window: no samples, timestamps jump
+// ... tick ...
+sim.trace_enable(true);
+sim.trace_finish().expect("trace finish");
+```
+
+- Hierarchy = instance names: name subcomponents in construct with
+  `sim.add_named("fetch", ..)` (dots nest: `"top.fetch"`); unnamed components trace under
+  their type name. Do this in every construct — it is the waveform scope path.
+- Signals: state/plain = value; pending = `<name>.valid` / `.consumed` / `.payload…` (payload
+  stale when invalid); next = `<name>.valid` / `.value…`; poison = `<name>.init` / `.value…`
+  (x while uninit). Interfaces live at the callee: `<comp>.<method>.rdy` (end-of-tick
+  readiness), `.call` strobe (1 in firing cycles), argument under its parameter name
+  (`enq.msg.pc`), `.ret…`. Family methods per index: `recv[0].call`.
+- Reading a waveform: a sample is post-ONCE state. `x_next.valid/value` shows what commits at
+  the next tick's COMMIT beside the current `x`; a pending slot set and consumed in the same
+  cycle shows valid=1, consumed=1 that cycle and valid=0 with stale payload the next. Retire
+  sequences read off the sink's `recv.call` strobe + `recv.pkt.*` argument.
+- Flattening: primitives/`Bits<N>`/arrays/tuples/`Option` flatten automatically; structs and
+  enums need one line, `#[derive(ClTrace)]`, on the payload type (enums: tag + per-variant
+  sections). Without it the value traces as one opaque raw-image signal — it never breaks
+  compilation, it just reads badly. Stdlib queues/delay pipes/arbiter require
+  `T: TraceValue`, so their struct/enum payloads need the derive. Generic components of your
+  own: add a `TraceValue` bound to the payload parameter to flatten, else opaque.
+- Filter: `trace_fst_filtered(path, exclude)` — glob if the pattern contains `*`, else
+  scope/element prefix (`"fetch.imem"` drops `fetch.imem[3].op`). Use it for instruction
+  memories and log arrays. Sampling still evaluates all fields; the filter cuts file size.
+- Errors are returned (`io::Result`), not panics: bad path, trace before elaborate, double
+  start. A mid-run write error stops sampling, simulation continues, `trace_finish()` reports
+  it.
+
+## 11. Checklist
 
 Before declaring a model done:
 
@@ -658,5 +702,7 @@ maintained in `#[commit]` or by a single `#[next]` writer.
 data.
 - [ ] Testbench: exact trace and cycle count asserted with latency derivation; loop bounded;
 schedule-seed invariance checked; reset-and-rerun checked if reset matters.
+- [ ] Subcomponents named with `add_named` in construct; payload structs/enums carry
+`#[derive(ClTrace)]` so waveforms flatten (§10).
 - [ ] `cargo test` green, zero warnings; `compiler/check.sh` clean on the model crate.
 - [ ] No witness assertion that merely silences an ambiguity the design hasn't actually decided.

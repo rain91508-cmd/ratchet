@@ -31,14 +31,14 @@
 //!   the next cycle reads the updated value after COMMIT.
 
 use ratchet::{bind, Caller, CompHandle, Next, Pending, Sim};
-use ratchet::{cl_component, cl_impl};
+use ratchet::{cl_component, cl_impl, ClTrace};
 
 use crate::{BypassQueueCL, NormalQueueCL};
 
 pub const PROG_LEN: usize = 16;
 pub const DIV_LATENCY: u32 = 6;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ClTrace)]
 pub enum Op {
     Addi,
     Add,
@@ -49,7 +49,7 @@ pub enum Op {
     Halt,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct Instr {
     pub op: Op,
     pub rd: u8,
@@ -108,7 +108,7 @@ pub fn demo_program() -> [Instr; PROG_LEN] {
     ]
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct FetchPkt {
     pub pc: u32,
     pub instr: Instr,
@@ -116,7 +116,7 @@ pub struct FetchPkt {
     pub fresh: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct DecPkt {
     pub pc: u32,
     pub instr: Instr,
@@ -124,7 +124,7 @@ pub struct DecPkt {
     pub latency: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, ClTrace)]
 pub struct RetirePkt {
     pub pc: u32,
     pub result: i64,
@@ -479,12 +479,13 @@ pub struct TopPipelineCL {
 
 impl TopPipelineCL {
     pub fn construct(sim: &mut Sim, imem: [Instr; PROG_LEN]) -> CompHandle<TopPipelineCL> {
-        let fetch = sim.add(FetchCL::construct(imem));
-        let fd_queue = sim.add(BypassQueueCL::<FetchPkt, 2>::construct());
-        let decode = sim.add(DecodeCL::construct());
-        let de_queue = sim.add(NormalQueueCL::<DecPkt, 2>::construct());
-        let execute = sim.add(ExecuteCL::construct());
-        let sink = sim.add(RetireSinkCL::construct());
+        // Instance names are the waveform scope paths (§9.1).
+        let fetch = sim.add_named("fetch", FetchCL::construct(imem));
+        let fd_queue = sim.add_named("fd_queue", BypassQueueCL::<FetchPkt, 2>::construct());
+        let decode = sim.add_named("decode", DecodeCL::construct());
+        let de_queue = sim.add_named("de_queue", NormalQueueCL::<DecPkt, 2>::construct());
+        let execute = sim.add_named("execute", ExecuteCL::construct());
+        let sink = sim.add_named("sink", RetireSinkCL::construct());
 
         bind(&mut fetch.borrow_mut().send, &fd_queue, BypassQueueCL::enq_ref());
         bind(&mut decode.borrow_mut().deq_in, &fd_queue, BypassQueueCL::deq_ref());
@@ -493,9 +494,10 @@ impl TopPipelineCL {
         bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
         bind(&mut execute.borrow_mut().redirect, &fetch, FetchCL::redirect_ref());
 
-        let top = sim.add(TopPipelineCL::cl_new(
-            fetch, fd_queue, decode, de_queue, execute, sink.clone(),
-        ));
+        let top = sim.add_named(
+            "top",
+            TopPipelineCL::cl_new(fetch, fd_queue, decode, de_queue, execute, sink.clone()),
+        );
         bind(&mut top.borrow_mut().status, &sink, RetireSinkCL::retired_count_ref());
         top
     }

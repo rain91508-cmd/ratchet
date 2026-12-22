@@ -112,6 +112,11 @@ impl<const N: usize> Bits<N> {
         N
     }
 
+    /// Backing words for waveform tracing (spec §9.1).
+    pub(crate) fn __cl_trace_words(&self) -> [u64; WORDS] {
+        self.words
+    }
+
     pub fn is_zero(&self) -> bool {
         self.words.iter().all(|&w| w == 0)
     }

@@ -1,12 +1,18 @@
 //! Elaborator (§3–§5 checks + schedule construction) and tick simulator (§6).
 
 use crate::summary::{
-    ActionKind, CallForm, Elem, FieldClass, Registrar, SlotRef, Summary, Vis,
+    ActionKind, CallForm, CallerState, Elem, FieldClass, Registrar, SlotRef, Summary, Vis,
+};
+use crate::trace::{
+    leaf_bool, leaf_x, trace_excluded, CallCapture, MethodTraceMeta, SharedCapture,
+    TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
 };
 use crate::{Caller, ClActions, ClComponent, Target};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -64,10 +70,13 @@ pub struct MethodRef<T, A, R> {
     pub vis: Option<Vis>,
     pub rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
     pub call_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A) -> R>,
+    /// Argument/return waveform-trace metadata (§9.1).
+    pub trace_meta: MethodTraceMeta<A, R>,
 }
 
 impl<T, A, R> MethodRef<T, A, R> {
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: &str,
         index: Option<usize>,
@@ -75,6 +84,7 @@ impl<T, A, R> MethodRef<T, A, R> {
         vis: Option<Vis>,
         rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
         call_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A) -> R>,
+        trace_meta: MethodTraceMeta<A, R>,
     ) -> Self {
         MethodRef {
             name: name.to_string(),
@@ -83,6 +93,7 @@ impl<T, A, R> MethodRef<T, A, R> {
             vis,
             rdy_fn,
             call_fn,
+            trace_meta,
         }
     }
 }
@@ -150,6 +161,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     inner.rdy_fn = Some(Rc::new(move || rdy_fn(&rc1)));
     inner.call_fn = Some(Rc::new(move |a| call_fn(&rc2, a)));
     inner.declared = declared;
+    inner.trace_meta = Some(m.trace_meta);
 }
 
 // ---------- resolved summaries ----------
@@ -699,6 +711,40 @@ pub struct Sim {
     binding_snapshot: Vec<(usize, String, Option<usize>, Option<Target>)>,
     seed: Option<u64>,
     cycle: u64,
+    /// Active FST trace (§9.1); `None` = tracing off, zero cost.
+    trace: Option<TraceState>,
+    /// Gate applied to a trace started later / mirrored into the
+    /// active trace's call-capture gate.
+    trace_gate: bool,
+}
+
+/// One bound callee method instance's trace signals:
+/// `<comp>.<method>.rdy`, `.call`, argument leaves, `ret` leaves.
+struct IfaceTrace {
+    capture: SharedCapture,
+    rdy_fn: Option<Rc<dyn Fn() -> bool>>,
+    arg_widths: Vec<u32>,
+    ret_widths: Vec<u32>,
+}
+
+struct TraceState {
+    writer: fst_writer::FstBodyWriter<std::io::BufWriter<std::fs::File>>,
+    path: PathBuf,
+    /// All signal definitions in sample order (fields, then
+    /// interfaces), before filtering.
+    defs: Vec<TraceSignalDef>,
+    /// Per-def FST signal id; `None` = excluded by the filter.
+    ids: Vec<Option<fst_writer::FstSignalId>>,
+    field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>>,
+    interfaces: Vec<IfaceTrace>,
+    /// Caller cells with an installed trace wrapper (uninstall at
+    /// finish, restoring the original call functions).
+    installed: Vec<Rc<dyn CallerState>>,
+    gate: TraceGate,
+    samples_since_flush: u64,
+    /// First sampling/write error, surfaced by `trace_finish`.
+    /// Sampling stops after an error; simulation continues.
+    error: Option<String>,
 }
 
 enum TickClosure<'a> {
@@ -725,6 +771,8 @@ impl Sim {
             binding_snapshot: Vec::new(),
             seed: None,
             cycle: 0,
+            trace: None,
+            trace_gate: true,
         }
     }
 
@@ -740,6 +788,31 @@ impl Sim {
         let id = T::cl_register(rc.clone(), &mut self.reg);
         T::cl_register_actions(rc.clone(), &mut self.reg, id);
         CompHandle { id, rc }
+    }
+
+    /// Register a component instance under an instance name. The
+    /// name is the component's scope path in waveform traces (§9.1);
+    /// dots nest scopes (`"top.fetch"` traces under `top` > `fetch`).
+    /// Unnamed components trace under their type name.
+    pub fn add_named<T: ClComponent + ClActions>(
+        &mut self,
+        name: &str,
+        comp: T,
+    ) -> CompHandle<T> {
+        let handle = self.add(comp);
+        self.name_comp(handle.id(), name);
+        handle
+    }
+
+    /// Name (or rename) a registered component for tracing. Must be
+    /// called before `trace_fst`.
+    pub fn name_comp(&mut self, comp: usize, name: &str) {
+        assert!(self.trace.is_none(), "name_comp after trace_fst()");
+        assert!(
+            comp < self.reg.comps.len(),
+            "name_comp: component id {comp} out of range"
+        );
+        self.reg.comps[comp].instance_name = Some(name.to_string());
     }
 
     /// Declare that the testbench calls through this (bound) caller
@@ -788,6 +861,7 @@ impl Sim {
     /// Schedule-permutation test hook (§5.4): select another linear
     /// extension of the schedule DAG. Conforming models are invariant.
     pub fn set_sched_seed(&mut self, seed: u64) {
+        assert!(self.trace.is_none(), "set_sched_seed while tracing; trace_finish() first");
         self.seed = Some(seed);
         self.schedule = None;
     }
@@ -819,6 +893,11 @@ impl Sim {
     }
 
     pub fn elaborate(&mut self) -> Result<(), ElabError> {
+        if self.trace.is_some() {
+            return err(
+                "elaborate() while an FST trace is active; trace_finish() first".to_string(),
+            );
+        }
         let reg = &self.reg;
 
         // ---- bindings ----
@@ -1772,18 +1851,437 @@ impl Sim {
                 },
             }
         }
+        // End-of-tick trace sample (§9.1): after COMMIT + ONCE settle.
+        let cycle = self.cycle;
+        self.trace_sample(cycle);
         self.cycle += 1;
     }
 
     /// Reset tick (§1, §6): generated reset runs instead of COMMIT/ONCE;
-    /// reset consumes the cycle.
+    /// reset consumes the cycle. Traced as that cycle with default
+    /// values (payloads x) when tracing is on (§9.1).
     pub fn tick_reset(&mut self) {
         assert!(self.schedule.is_some(), "Sim::tick_reset before elaborate()");
         self.check_bindings_unchanged();
         for comp in &self.reg.comps {
             (comp.reset)();
         }
+        let cycle = self.cycle;
+        self.trace_sample(cycle);
         self.cycle += 1;
+    }
+
+    // ---------- FST waveform tracing (§9.1) ----------
+
+    /// Start dumping an FST waveform to `path`: every registered
+    /// component, every field, and every bound callee interface
+    /// (`rdy` / `call` strobe / argument / return), sampled once per
+    /// tick at end of tick with timestamp = cycle (1 ns timescale).
+    ///
+    /// Call after `elaborate()` and before ticking (a following
+    /// `tick_reset()` dumps as cycle 0 with default values). Tracing
+    /// is off until this is called and costs nothing while off; the
+    /// file is written incrementally and flushed periodically, and
+    /// closed cleanly by [`Sim::trace_finish`] or on drop.
+    pub fn trace_fst(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        self.trace_fst_filtered(path, &[])
+    }
+
+    /// [`Sim::trace_fst`] with an exclude filter: each pattern is a
+    /// glob over the dotted signal path if it contains `*`
+    /// (`"*.imem*"`), otherwise a scope/element prefix
+    /// (`"fetch.imem"` excludes `fetch.imem[3].op`).
+    pub fn trace_fst_filtered(
+        &mut self,
+        path: impl AsRef<Path>,
+        exclude: &[&str],
+    ) -> std::io::Result<()> {
+        use fst_writer::{
+            FstFileType, FstInfo, FstScopeType, FstSignalType, FstVarDirection, FstVarType,
+        };
+        let path = path.as_ref().to_path_buf();
+        if self.trace.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "trace_fst: a trace is already active; trace_finish() first",
+            ));
+        }
+        if self.schedule.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "trace_fst before elaborate(); elaborate first so bindings are known",
+            ));
+        }
+        let patterns: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
+
+        // Component scope paths: instance name (dots nest) or type
+        // name; duplicate paths are disambiguated with _0/_1 suffixes.
+        let base_paths: Vec<Vec<String>> = self
+            .reg
+            .comps
+            .iter()
+            .map(|c| {
+                let name = c.instance_name.as_deref().unwrap_or(&c.name);
+                name.split('.').map(|s| s.to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        let mut path_counts: HashMap<Vec<String>, usize> = HashMap::new();
+        for p in &base_paths {
+            *path_counts.entry(p.clone()).or_default() += 1;
+        }
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+        let comp_paths: Vec<Vec<String>> = base_paths
+            .iter()
+            .map(|p| {
+                if path_counts[p] > 1 {
+                    let i = seen.entry(p.clone()).or_default();
+                    let mut q = p.clone();
+                    if let Some(last) = q.last_mut() {
+                        *last = format!("{last}_{i}");
+                    }
+                    *i += 1;
+                    q
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        // Scope-path -> component type annotation for the header.
+        let mut scope_component: HashMap<Vec<String>, String> = HashMap::new();
+        for (c, p) in self.reg.comps.iter().zip(&comp_paths) {
+            scope_component.insert(p.clone(), c.name.clone());
+        }
+
+        // Signal definitions in sample order: fields, then interfaces.
+        let mut defs: Vec<TraceSignalDef> = Vec::new();
+        let mut field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>> = Vec::new();
+        for (ci, comp) in self.reg.comps.iter().enumerate() {
+            for f in &comp.trace_fields {
+                let mut p = comp_paths[ci].clone();
+                (f.describe)(&mut p, &mut defs);
+                field_samples.push(f.sample.clone());
+            }
+        }
+
+        // Bound callee method instances: distinct targets reached
+        // through registered caller fields or declared externals.
+        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
+        let mut cell_ids: HashSet<usize> = HashSet::new();
+        for cf in &self.reg.caller_fields {
+            if cell_ids.insert(cf.state.cell_id()) {
+                cells.push(cf.state.clone());
+            }
+        }
+        for st in &self.external_states {
+            if cell_ids.insert(st.cell_id()) {
+                cells.push(st.clone());
+            }
+        }
+        let mut targets: Vec<Target> = Vec::new();
+        for cell in &cells {
+            if let Some(t) = cell.target() {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+        targets.sort_by(|a, b| {
+            (a.comp, &a.method, a.index).cmp(&(b.comp, &b.method, b.index))
+        });
+
+        let gate: TraceGate = Rc::new(Cell::new(self.trace_gate));
+        let mut interfaces: Vec<IfaceTrace> = Vec::new();
+        let mut installed: Vec<Rc<dyn CallerState>> = Vec::new();
+        for t in &targets {
+            let mut p = comp_paths[t.comp].clone();
+            p.push(match t.index {
+                Some(i) => format!("{}[{}]", t.method, i),
+                None => t.method.clone(),
+            });
+            let mut rdy_def = TraceSignalDef::new(
+                [p.clone(), vec!["rdy".to_string()]].concat(),
+                1,
+            );
+            rdy_def.kind = TraceKind::Bit;
+            defs.push(rdy_def);
+            let mut call_def = TraceSignalDef::new(
+                [p.clone(), vec!["call".to_string()]].concat(),
+                1,
+            );
+            call_def.kind = TraceKind::Bit;
+            defs.push(call_def);
+            let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
+            let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
+                Some((arg_describe, ret_describe)) => {
+                    let mut arg_defs = Vec::new();
+                    let mut ap = p.clone();
+                    arg_describe(&mut ap, &mut arg_defs);
+                    let arg_widths: Vec<u32> =
+                        arg_defs.iter().map(|d| d.width).collect();
+                    defs.extend(arg_defs);
+                    let mut ret_defs = Vec::new();
+                    let mut rp = p.clone();
+                    ret_describe(&mut rp, &mut ret_defs);
+                    let ret_widths: Vec<u32> =
+                        ret_defs.iter().map(|d| d.width).collect();
+                    defs.extend(ret_defs);
+                    (arg_widths, ret_widths)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            let capture: SharedCapture = Rc::new(RefCell::new(CallCapture {
+                arg: arg_widths.iter().map(|w| leaf_x(*w)).collect(),
+                ret: ret_widths.iter().map(|w| leaf_x(*w)).collect(),
+                fired: false,
+            }));
+            for cell in cells.iter().filter(|c| c.target().as_ref() == Some(t)) {
+                cell.install_trace(capture.clone(), gate.clone());
+                installed.push(cell.clone());
+            }
+            interfaces.push(IfaceTrace {
+                capture,
+                rdy_fn: cell.and_then(|c| c.rdy_fn()),
+                arg_widths,
+                ret_widths,
+            });
+        }
+
+        // Open the file and write the header: selected signals in
+        // scope-sorted order so scopes nest properly.
+        let date = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| format!("{}s since epoch", d.as_secs()))
+            .unwrap_or_default();
+        let info = FstInfo {
+            start_time: self.cycle,
+            timescale_exponent: -9, // 1 ns per cycle
+            version: concat!("ratchet ", env!("CARGO_PKG_VERSION")).to_string(),
+            date,
+            file_type: FstFileType::Verilog,
+        };
+        let to_io = |e: fst_writer::FstWriteError| {
+            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+        };
+        let mut header = fst_writer::open_fst(&path, &info).map_err(to_io)?;
+        let mut selected: Vec<usize> = (0..defs.len())
+            .filter(|&i| !trace_excluded(&patterns, &defs[i].dotted()))
+            .collect();
+        selected.sort_by(|&a, &b| defs[a].path.cmp(&defs[b].path));
+        let mut ids: Vec<Option<fst_writer::FstSignalId>> = vec![None; defs.len()];
+        let mut scope_stack: Vec<String> = Vec::new();
+        for &i in &selected {
+            let def = &defs[i];
+            let (var_name, scope_path) = def.path.split_last().expect("signal path non-empty");
+            let mut common = 0;
+            while common < scope_stack.len()
+                && common < scope_path.len()
+                && scope_stack[common] == scope_path[common]
+            {
+                common += 1;
+            }
+            while scope_stack.len() > common {
+                header.up_scope().map_err(to_io)?;
+                scope_stack.pop();
+            }
+            while scope_stack.len() < scope_path.len() {
+                let seg = scope_path[scope_stack.len()].clone();
+                scope_stack.push(seg.clone());
+                let component = scope_component
+                    .get(&scope_stack)
+                    .cloned()
+                    .unwrap_or_default();
+                let scope_type = if component.is_empty() {
+                    FstScopeType::Struct
+                } else {
+                    FstScopeType::Module
+                };
+                header.scope(&seg, &component, scope_type).map_err(to_io)?;
+            }
+            let var_type = match def.kind {
+                TraceKind::Bit => FstVarType::Bit,
+                TraceKind::Signed => FstVarType::LongInt,
+                TraceKind::Enum => FstVarType::Enum,
+                TraceKind::Logic => FstVarType::Logic,
+            };
+            let id = header
+                .var(
+                    var_name,
+                    FstSignalType::bit_vec(def.width),
+                    var_type,
+                    FstVarDirection::Implicit,
+                    None,
+                )
+                .map_err(to_io)?;
+            ids[i] = Some(id);
+        }
+        while !scope_stack.is_empty() {
+            header.up_scope().map_err(to_io)?;
+            scope_stack.pop();
+        }
+        let writer = header.finish().map_err(to_io)?;
+        self.trace = Some(TraceState {
+            writer,
+            path,
+            defs,
+            ids,
+            field_samples,
+            interfaces,
+            installed,
+            gate,
+            samples_since_flush: 0,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Gate trace sampling for a window mid-run: while off, ticks
+    /// produce no samples (timestamps jump; signals hold their last
+    /// dumped values across the gap in a viewer) and call strobes
+    /// are not captured. May be called before `trace_fst` to start
+    /// gated off.
+    pub fn trace_enable(&mut self, on: bool) {
+        self.trace_gate = on;
+        if let Some(ts) = &self.trace {
+            ts.gate.set(on);
+        }
+    }
+
+    /// Number of signals in the active trace (after filtering), if
+    /// a trace is active.
+    pub fn trace_signal_count(&self) -> Option<usize> {
+        self.trace
+            .as_ref()
+            .map(|ts| ts.ids.iter().filter(|i| i.is_some()).count())
+    }
+
+    /// Path of the active trace file, if any.
+    pub fn trace_path(&self) -> Option<&Path> {
+        self.trace.as_ref().map(|ts| ts.path.as_path())
+    }
+
+    /// Finish the active trace: flush and close the file cleanly,
+    /// restore original call functions. Returns the first sampling
+    /// or write error encountered, if any. Also runs on drop
+    /// (best-effort, errors ignored there).
+    pub fn trace_finish(&mut self) -> std::io::Result<()> {
+        let Some(mut ts) = self.trace.take() else {
+            return Ok(());
+        };
+        ts.gate.set(false);
+        for cell in &ts.installed {
+            cell.uninstall_trace();
+        }
+        let stored = ts.error.take();
+        let finish_result = ts
+            .writer
+            .finish()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))
+            .and_then(|mut out| out.flush());
+        match stored {
+            Some(msg) => Err(std::io::Error::new(std::io::ErrorKind::Other, msg)),
+            None => finish_result,
+        }
+    }
+
+    /// End-of-tick sample. No-op when tracing is off or gated off
+    /// (call strobes are still cleared so they cannot leak into a
+    /// later enabled sample).
+    fn trace_sample(&mut self, cycle: u64) {
+        let Some(ts) = &mut self.trace else {
+            return;
+        };
+        if ts.error.is_some() || !ts.gate.get() {
+            for iface in &ts.interfaces {
+                iface.capture.borrow_mut().fired = false;
+            }
+            return;
+        }
+        let mut leaves: Vec<TraceLeaf> = Vec::with_capacity(ts.defs.len());
+        for sample in &ts.field_samples {
+            sample(&mut leaves);
+        }
+        for iface in &ts.interfaces {
+            // rdy sampled at end of tick (post-ONCE readiness). A
+            // guard that faults here (e.g. poison state) dumps x
+            // rather than disturbing the simulation.
+            let rdy_leaf = match &iface.rdy_fn {
+                Some(f) => {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f())) {
+                        Ok(v) => leaf_bool(v),
+                        Err(_) => leaf_x(1),
+                    }
+                }
+                None => leaf_x(1),
+            };
+            leaves.push(rdy_leaf);
+            let mut capture = iface.capture.borrow_mut();
+            leaves.push(leaf_bool(capture.fired));
+            capture.fired = false;
+            for (i, w) in iface.arg_widths.iter().enumerate() {
+                leaves.push(
+                    capture
+                        .arg
+                        .get(i)
+                        .filter(|l| l.len() == *w as usize)
+                        .cloned()
+                        .unwrap_or_else(|| leaf_x(*w)),
+                );
+            }
+            for (i, w) in iface.ret_widths.iter().enumerate() {
+                leaves.push(
+                    capture
+                        .ret
+                        .get(i)
+                        .filter(|l| l.len() == *w as usize)
+                        .cloned()
+                        .unwrap_or_else(|| leaf_x(*w)),
+                );
+            }
+        }
+        if leaves.len() != ts.defs.len() {
+            ts.error = Some(format!(
+                "trace: sampled {} leaves for {} signals (a frozen vec field changed length?)",
+                leaves.len(),
+                ts.defs.len()
+            ));
+            ts.gate.set(false);
+            return;
+        }
+        let write_result = (|| -> Result<(), fst_writer::FstWriteError> {
+            ts.writer.time_change(cycle)?;
+            for (leaf, id) in leaves.iter().zip(ts.ids.iter()) {
+                if let Some(id) = id {
+                    ts.writer.signal_change(*id, leaf)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            ts.error = Some(format!("trace: FST write failed at cycle {cycle}: {e}"));
+            ts.gate.set(false);
+            return;
+        }
+        ts.samples_since_flush += 1;
+        // Incremental flush: bounded memory, and value-change
+        // sections reach disk periodically (crash safety). Flush
+        // only ever happens right before the next sample's
+        // time_change, as fst-writer requires.
+        if ts.samples_since_flush >= 1024 || ts.writer.size() > 8 * 1024 * 1024 {
+            match ts.writer.flush() {
+                Ok(()) => ts.samples_since_flush = 0,
+                Err(e) => {
+                    ts.error =
+                        Some(format!("trace: FST flush failed at cycle {cycle}: {e}"));
+                    ts.gate.set(false);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        let _ = self.trace_finish();
     }
 }
 

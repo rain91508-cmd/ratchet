@@ -4,6 +4,9 @@
 //! names. The elaborator resolves them against each component's field
 //! table (field classes are known there, not in the impl macro).
 
+use crate::trace::{
+    FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
+};
 use crate::{CallerInner, DeclaredSummary, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -228,24 +231,108 @@ pub enum ActionKind {
     Commit,
 }
 
-/// Type-erased view of a caller field's binding state, for elaboration.
+/// Type-erased view of a caller field's binding state, for
+/// elaboration and for waveform tracing (§9.1).
 pub trait CallerState {
     fn target(&self) -> Option<Target>;
     fn declared(&self) -> Option<DeclaredSummary>;
+    /// Argument/return describe closures from the bound method's
+    /// trace metadata, if bound.
+    fn trace_describe(
+        &self,
+    ) -> Option<(
+        Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+        Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    )>;
+    /// The bound callee's derived-`rdy` function, if bound.
+    fn rdy_fn(&self) -> Option<Rc<dyn Fn() -> bool>>;
+    /// Install the trace call wrapper: captures argument/return
+    /// leaves and the fired strobe into `capture` whenever `gate`
+    /// is on. The original call function is restored by
+    /// `uninstall_trace`.
+    fn install_trace(&self, capture: SharedCapture, gate: TraceGate);
+    fn uninstall_trace(&self);
+    /// Identity of the underlying caller cell, for deduplication
+    /// (forwarding aliases share one cell).
+    fn cell_id(&self) -> usize;
 }
 
-impl<A, R> CallerState for RefCell<CallerInner<A, R>> {
+impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
     fn target(&self) -> Option<Target> {
         self.borrow().target.clone()
     }
     fn declared(&self) -> Option<DeclaredSummary> {
         self.borrow().declared.clone()
     }
+    fn trace_describe(
+        &self,
+    ) -> Option<(
+        Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+        Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    )> {
+        self.borrow()
+            .trace_meta
+            .as_ref()
+            .map(|m| (m.arg_describe.clone(), m.ret_describe.clone()))
+    }
+    fn rdy_fn(&self) -> Option<Rc<dyn Fn() -> bool>> {
+        self.borrow().rdy_fn.clone()
+    }
+    fn install_trace(&self, capture: SharedCapture, gate: TraceGate) {
+        let mut inner = self.borrow_mut();
+        if inner.trace_orig_call_fn.is_some() {
+            return; // already installed (alias reached twice)
+        }
+        let Some(orig) = inner.call_fn.clone() else {
+            return;
+        };
+        let meta = inner.trace_meta.as_ref().map(|m| {
+            (m.arg_sample.clone(), m.ret_sample.clone())
+        });
+        inner.trace_orig_call_fn = Some(orig.clone());
+        inner.call_fn = Some(Rc::new(move |a: A| {
+            if gate.get() {
+                if let Some((arg_sample, _)) = &meta {
+                    let mut leaves: Vec<TraceLeaf> = Vec::new();
+                    arg_sample(&a, &mut leaves);
+                    capture.borrow_mut().arg = leaves;
+                }
+            }
+            let r = orig(a);
+            if gate.get() {
+                let mut c = capture.borrow_mut();
+                if let Some((_, ret_sample)) = &meta {
+                    let mut leaves: Vec<TraceLeaf> = Vec::new();
+                    ret_sample(&r, &mut leaves);
+                    c.ret = leaves;
+                }
+                c.fired = true;
+            }
+            r
+        }));
+    }
+    fn uninstall_trace(&self) {
+        let mut inner = self.borrow_mut();
+        if let Some(orig) = inner.trace_orig_call_fn.take() {
+            inner.call_fn = Some(orig);
+        }
+    }
+    fn cell_id(&self) -> usize {
+        self as *const Self as usize
+    }
 }
 
 pub struct CompRecord {
+    /// Component type name (the FST scope's component annotation).
     pub name: String,
+    /// Instance name for tracing hierarchy, set by
+    /// `Sim::add_named` / `Sim::name_comp`; `None` traces under the
+    /// type name.
+    pub instance_name: Option<String>,
     pub fields: Vec<FieldInfo>,
+    /// Per-field trace metadata (§9.1), in field order; caller
+    /// fields and `CompHandle` plain fields contribute none.
+    pub trace_fields: Vec<FieldTrace>,
     pub reset: Rc<dyn Fn()>,
     pub auto_commit: Rc<dyn Fn()>,
     pub clear: Rc<dyn Fn()>,
@@ -298,6 +385,7 @@ impl Registrar {
         &mut self,
         name: &str,
         fields: Vec<FieldInfo>,
+        trace_fields: Vec<FieldTrace>,
         reset: Rc<dyn Fn()>,
         auto_commit: Rc<dyn Fn()>,
         clear: Rc<dyn Fn()>,
@@ -305,7 +393,9 @@ impl Registrar {
         let id = self.comps.len();
         self.comps.push(CompRecord {
             name: name.to_string(),
+            instance_name: None,
             fields,
+            trace_fields,
             reset,
             auto_commit,
             clear,

@@ -1,6 +1,6 @@
 //! CL (cycle-level) hardware modeling in plain Rust.
 //!
-//! Implements the Ratchet CL spec (docs/SPEC.md v0.9, §12 Rust base):
+//! Implements the Ratchet CL spec (docs/SPEC.md v0.10, §12 Rust base):
 //! phase discipline checked at elaboration, `Pending<T>` two-bit slots,
 //! `Next<T>` valid-bit fields with auto-commit, derived callee `rdy`,
 //! unique call site, derived schedule (RAW + `vis`-generated + witness
@@ -12,11 +12,12 @@
 //! Summaries are derived syntactically by the macros (§2 call restriction
 //! makes every effect a syntactic field path or an interface call).
 
-pub use ratchet_macros::{cl_component, cl_impl, cl_pure};
+pub use ratchet_macros::{cl_component, cl_impl, cl_pure, ClTrace};
 
 mod bits;
 mod sim;
 mod summary;
+pub mod trace;
 
 pub use bits::{Bits, MAX_BITS};
 pub use sim::{
@@ -26,37 +27,48 @@ pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, FieldClass, FieldInfo, HelperOp,
     Registrar, Shape, SlotRef, Summary, Vis,
 };
+pub use trace::{
+    leaf_bool, leaf_x, FieldTrace, MethodTraceMeta, TraceKind, TraceLeaf, TraceSignalDef,
+    TraceValue,
+};
+#[doc(hidden)]
+pub use trace::{TraceDescribeDispatch, TraceSampleDispatch};
 
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 /// A pending slot (§1): two independent bits, *valid* and *consumed*.
 /// Consume is a claim, not a clear; invalidation happens at end of COMMIT.
+/// The payload of the last set is retained after invalidation (stale)
+/// so waveform tracing can show it alongside the valid bit (§9.1);
+/// only reset drops it.
 pub struct Pending<T: Copy> {
-    val: Option<T>,
+    payload: Option<T>,
+    valid: bool,
     consumed: bool,
 }
 
 impl<T: Copy> Pending<T> {
     pub fn new() -> Self {
-        Pending { val: None, consumed: false }
+        Pending { payload: None, valid: false, consumed: false }
     }
 
     /// Requires `!valid() || consumed()`. Set on a valid unconsumed slot
     /// is a hard error (the R20 lost-request class).
     pub fn set(&mut self, v: T) {
-        if self.val.is_some() && !self.consumed {
+        if self.valid && !self.consumed {
             panic!(
                 "CL hard error: set() on a valid unconsumed Pending slot \
                  (request would be silently overwritten)"
             );
         }
-        self.val = Some(v);
+        self.payload = Some(v);
+        self.valid = true;
         self.consumed = false;
     }
 
     pub fn valid(&self) -> bool {
-        self.val.is_some()
+        self.valid
     }
 
     pub fn consumed(&self) -> bool {
@@ -66,74 +78,81 @@ impl<T: Copy> Pending<T> {
     /// Read the value. Any number of readers, before or after consume.
     /// Peek on an invalid slot is a hard error.
     pub fn peek(&self) -> T {
-        match self.val {
-            Some(v) => v,
-            None => panic!("CL hard error: peek() on an invalid Pending slot"),
+        if self.valid {
+            self.payload.unwrap()
+        } else {
+            panic!("CL hard error: peek() on an invalid Pending slot")
         }
     }
 
     /// Payload update: requires valid and not consumed; preserves both bits.
     pub fn peek_mut(&mut self) -> &mut T {
-        if self.val.is_none() {
+        if !self.valid {
             panic!("CL hard error: peek_mut() on an invalid Pending slot");
         }
         if self.consumed {
             panic!("CL hard error: peek_mut() on a consumed Pending slot");
         }
-        self.val.as_mut().unwrap()
+        self.payload.as_mut().unwrap()
     }
 
     /// Claim the value; sets consumed, does NOT clear valid.
     /// A second consume of the same lifecycle, or consume on invalid,
     /// is a hard error.
     pub fn consume(&mut self) -> T {
-        match self.val {
-            None => panic!("CL hard error: consume() on an invalid Pending slot"),
-            Some(v) => {
-                if self.consumed {
-                    panic!(
-                        "CL hard error: second consume() of the same Pending \
-                         lifecycle (exactly one consume per set)"
-                    );
-                }
-                self.consumed = true;
-                v
-            }
+        if !self.valid {
+            panic!("CL hard error: consume() on an invalid Pending slot");
         }
+        if self.consumed {
+            panic!(
+                "CL hard error: second consume() of the same Pending \
+                 lifecycle (exactly one consume per set)"
+            );
+        }
+        self.consumed = true;
+        self.payload.unwrap()
     }
 
     /// Consume iff valid; on an invalid slot, no-op returning `None`.
     /// After it, the slot is invalid-or-consumed on every path (§3).
     pub fn try_consume(&mut self) -> Option<T> {
-        match self.val {
-            None => None,
-            Some(v) => {
-                if self.consumed {
-                    panic!(
-                        "CL hard error: try_consume() on an already-consumed \
-                         Pending slot (second consume of one lifecycle)"
-                    );
-                }
-                self.consumed = true;
-                Some(v)
-            }
+        if !self.valid {
+            None
+        } else if self.consumed {
+            panic!(
+                "CL hard error: try_consume() on an already-consumed \
+                 Pending slot (second consume of one lifecycle)"
+            );
+        } else {
+            self.consumed = true;
+            self.payload
         }
     }
 
-    /// End-of-COMMIT clearing: a consumed slot is invalidated.
+    /// End-of-COMMIT clearing: a consumed slot is invalidated. The
+    /// payload is retained stale for tracing (§9.1).
     #[doc(hidden)]
     pub fn __cl_clear_consumed(&mut self) {
         if self.consumed {
-            self.val = None;
+            self.valid = false;
             self.consumed = false;
         }
     }
 
-    /// Generated-reset invalidation (§1). Model code never calls this.
+    /// Generated-reset invalidation (§1): payload dropped, so the
+    /// reset cycle traces payload as x. Model code never calls this.
     #[doc(hidden)]
     pub fn __cl_invalidate(&mut self) {
-        self.val = None;
+        self.payload = None;
+        self.valid = false;
         self.consumed = false;
+    }
+
+    /// Raw payload for tracing: the last set value, stale when
+    /// invalid; `None` only before the first set / after reset.
+    #[doc(hidden)]
+    pub fn __cl_trace_payload(&self) -> Option<&T> {
+        self.payload.as_ref()
     }
 }
 
@@ -144,45 +163,66 @@ impl<T: Copy> Default for Pending<T> {
 }
 
 /// A `#[next]` field (§1): value plus valid bit. Auto-commits into the
-/// paired `#[state]` field at the edge iff valid.
+/// paired `#[state]` field at the edge iff valid. The last written
+/// value is retained after the valid bit clears (stale, for tracing
+/// §9.1); only reset drops it.
 pub struct Next<T: Copy> {
-    val: Option<T>,
+    payload: Option<T>,
+    valid: bool,
 }
 
 impl<T: Copy> Next<T> {
     pub fn new() -> Self {
-        Next { val: None }
+        Next { payload: None, valid: false }
     }
 
     /// Write: sets the value and the valid bit. (Spec sugar `x_next = v`
     /// is not expressible in Rust; `set` is the encoding.)
     pub fn set(&mut self, v: T) {
-        self.val = Some(v);
+        self.payload = Some(v);
+        self.valid = true;
     }
 
     pub fn valid(&self) -> bool {
-        self.val.is_some()
+        self.valid
     }
 
     pub fn peek(&self) -> T {
-        match self.val {
-            Some(v) => v,
-            None => panic!("CL hard error: peek() on an invalid Next field"),
+        if self.valid {
+            self.payload.unwrap()
+        } else {
+            panic!("CL hard error: peek() on an invalid Next field")
         }
     }
 
     /// The value, and clear the valid bit (suppresses auto-commit).
     /// On an invalid field it is a hard error, as peek() is.
     pub fn take(&mut self) -> T {
-        match self.val.take() {
-            Some(v) => v,
-            None => panic!("CL hard error: take() on an invalid Next field"),
+        if self.valid {
+            self.valid = false;
+            self.payload.unwrap()
+        } else {
+            panic!("CL hard error: take() on an invalid Next field")
         }
     }
 
+    /// End-of-COMMIT valid-bit clearing; value retained stale.
     #[doc(hidden)]
     pub fn __cl_clear(&mut self) {
-        self.val = None;
+        self.valid = false;
+    }
+
+    /// Generated-reset clearing: value dropped (traces as x).
+    #[doc(hidden)]
+    pub fn __cl_invalidate(&mut self) {
+        self.payload = None;
+        self.valid = false;
+    }
+
+    /// Raw value for tracing: last written, stale when invalid.
+    #[doc(hidden)]
+    pub fn __cl_trace_payload(&self) -> Option<&T> {
+        self.payload.as_ref()
     }
 }
 
@@ -196,34 +236,47 @@ impl<T: Copy> Default for Next<T> {
 /// write is a simulation error. The value domain stays two-valued
 /// (ruled: poison, not X-propagation).
 pub struct Poison<T: Copy> {
-    val: Option<T>,
+    payload: Option<T>,
+    init: bool,
 }
 
 impl<T: Copy> Poison<T> {
     pub fn uninit() -> Self {
-        Poison { val: None }
+        Poison { payload: None, init: false }
     }
 
     pub fn set(&mut self, v: T) {
-        self.val = Some(v);
+        self.payload = Some(v);
+        self.init = true;
     }
 
     pub fn get(&self) -> T {
-        match self.val {
-            Some(v) => v,
-            None => panic!(
-                "CL hard error: read of uninit state before any write (poison)"
-            ),
+        if self.init {
+            self.payload.unwrap()
+        } else {
+            panic!("CL hard error: read of uninit state before any write (poison)")
         }
     }
 
     pub fn is_init(&self) -> bool {
-        self.val.is_some()
+        self.init
     }
 
     #[doc(hidden)]
     pub fn __cl_clear(&mut self) {
-        self.val = None;
+        self.payload = None;
+        self.init = false;
+    }
+
+    /// Raw value for tracing: `None` while uninit (traces as x with
+    /// the init bit alongside, §9.1).
+    #[doc(hidden)]
+    pub fn __cl_trace_payload(&self) -> Option<&T> {
+        if self.init {
+            self.payload.as_ref()
+        } else {
+            None
+        }
     }
 }
 
@@ -304,6 +357,13 @@ pub struct CallerInner<A, R> {
     pub rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     pub call_fn: Option<Rc<dyn Fn(A) -> R>>,
     pub declared: Option<DeclaredSummary>,
+    /// Argument/return trace metadata from the bound `MethodRef`
+    /// (§9.1); `None` until bound.
+    pub trace_meta: Option<MethodTraceMeta<A, R>>,
+    /// Original `call_fn` while a trace wrapper is installed;
+    /// restored by `trace_finish`, so the untraced call path is
+    /// literally the pre-tracing one.
+    pub trace_orig_call_fn: Option<Rc<dyn Fn(A) -> R>>,
 }
 
 /// A caller interface field (§3): holds the callee interface of another
@@ -329,6 +389,8 @@ impl<A, R> Caller<A, R> {
                 rdy_fn: None,
                 call_fn: None,
                 declared: None,
+                trace_meta: None,
+                trace_orig_call_fn: None,
             })),
         }
     }

@@ -1,5 +1,8 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.9)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.10)
 
+v0.10 (2026-12-21): FST waveform tracing ruled and built (§9.1):
+dump-everything by default, end-of-tick sampling, pending/next/
+interface signal conventions, exclude filter, trace windows.
 v0.9 (2026-12-21): the nine-item sweep ruled and landed (single
 clock/sync reset §6; poison `uninit` §1; single-writer `#[next]`
 §1; one `vis` class per family §3; no `#[reset = expr]` §1;
@@ -1206,6 +1209,89 @@ the same tick. No reset tick is needed: construction
 applies the §1 defaults. `line_trace` is
 `pub fn line_trace(&self) -> String` on the component, as in
 PyMTL3.
+
+### 9.1 Waveform tracing — FST dump **[ruled 2026-12-21]**
+
+Tracing is off unless requested and costs nothing while off: no
+sampling, no capture, the call path is the untraced one. When on, it
+dumps **everything by default** — every registered component, every
+field, every bound callee interface — with no model changes required
+to trace. `sim.trace_fst(path)` after `elaborate()` and before
+ticking starts the dump; `sim.trace_finish()` (or dropping the
+`Sim`) closes it cleanly. The file is FST (GTKWave/Surfer), written
+incrementally and flushed periodically, so a long run neither holds
+the trace in memory nor loses flushed sections to a crash (the FST
+header's end-time is finalized at finish, as the format requires).
+
+- **Sampling point**: one sample per cycle at **end of tick**, after
+  COMMIT + ONCE settle; timestamp = cycle number at a 1 ns timescale
+  (cycle N at N ns). A reset tick dumps as its cycle with default
+  values (payloads x). So a sample shows post-ONCE state: a
+  `#[next]` value written this cycle with its valid bit, the
+  `#[state]` value it will replace at the next COMMIT, pending slots
+  as they stand entering the next cycle. `sim.trace_enable(bool)`
+  gates windows mid-run: gated-off ticks produce no samples
+  (timestamps jump; signals hold across the gap in a viewer) and no
+  call capture.
+- **Hierarchy**: component instance path is the FST scope hierarchy.
+  `sim.add_named("fetch", ..)` / `sim.name_comp(id, "top.fetch")`
+  name instances (dots nest scopes); unnamed components trace under
+  their type name, duplicates disambiguated with `_0`/`_1` suffixes.
+  Field structure nests below the component scope.
+- **Signals per field**: `#[state]` and plain fields dump their
+  value; `#[pending]` dumps `<name>.valid`, `<name>.consumed`, and
+  `<name>.payload…` (payload held stale when invalid, valid bit
+  alongside; x before the first set and after reset); `#[next]`
+  dumps `<name>.valid` and `<name>.value…` (stale likewise);
+  `Poison<T>` state dumps `<name>.init` and `<name>.value…` (x while
+  uninit). Caller fields dump nothing themselves — the interface
+  signals live at the callee (below). `CompHandle` plain fields are
+  hierarchy links and dump nothing; the target component traces as
+  its own scope.
+- **Interface signals**: per bound callee method instance (indexed
+  families per index, `recv[0]`, `recv[1]`, …), under the callee
+  component: `<method>.rdy` (derived readiness sampled at end of
+  tick — post-ONCE readiness entering the next cycle),
+  `<method>.call` (strobe: 1 in cycles where the call fired),
+  argument values under their parameter names (`enq.msg.pc`), and
+  `<method>.ret…` for non-unit returns. Argument/return values hold
+  their last-call values between calls, with the strobe alongside.
+  Unbound methods have no interface signals (they cannot be called);
+  testbench interfaces trace when declared external (§9), as usual.
+- **Value flattening**: structs flatten to leaf fields with dotted
+  hierarchy (`held.payload.instr.op`); arrays index as `regs[3]`
+  (some readers render a leaf element as `regs.[3]`); enums dump a
+  tag value (variant index in declaration order; variant names are
+  recorded in the trace metadata but the FST writer has no
+  enum-table support yet, so viewers show the number) plus
+  per-variant payload sections, inactive sections x-filled;
+  `Bits<N>` at native width N; bool 1 bit; integers at native width
+  (signed types declared signed); floats as raw bits; `Option<T>` as
+  `.valid` + `.value…`; unit payloads contribute no signal (valid /
+  consumed only). Flattening is by `TraceValue`: primitives,
+  `Bits<N>`, arrays, tuples, and `Option<T>` flatten automatically;
+  a user struct/enum flattens with `#[derive(ClTrace)]` (one line on
+  the type). Without the derive — or for a generic parameter without
+  a `TraceValue` bound — the value still traces, as one opaque
+  signal of `size_of::<T>() * 8` bits holding the raw memory image:
+  tracing never breaks a model that compiled before. The stdlib
+  generic components (queues, delay pipes, arbiter) carry a
+  `T: TraceValue` bound so their payloads flatten; struct/enum
+  payloads for them need the derive.
+- **Filter**: `sim.trace_fst_filtered(path, exclude)` takes exclude
+  patterns over the dotted signal path: a pattern containing `*` is
+  a glob (`"*.imem*"`), otherwise a scope/element prefix
+  (`"fetch.imem"` excludes `fetch.imem[3].op`; `"execute.regs"`
+  excludes `execute.regs[3]` but not `execute.regs_next…`).
+- **Non-disturbance**: value extraction reads raw slot state — no
+  consumes, no `rdy` evaluation in the model (the sampled `rdy` is
+  evaluated once at end of tick; a guard that faults there dumps x
+  rather than disturbing the run). Errors (bad path, tracing before
+  `elaborate()`, double start) are returned, not panics; a write
+  error mid-run stops sampling, lets simulation continue, and is
+  surfaced by `trace_finish()`.
+- `line_trace` (§9) remains the per-cycle text form; the FST dump is
+  the waveform form of the same observability.
 
 ## 10. What is deliberately not carried over
 

@@ -4,8 +4,9 @@ Ratchet advances one tooth per cycle and cannot slip backward. The design
 began from an investigation of Anthropic's Rattle and is built on plain Rust.
 
 Prototype implementation of the Ratchet CL spec (docs/SPEC.md in this repo,
-v0.9, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
-syntactic summary derivation + elaborator with ambiguity rejection + tick simulator.
+v0.10, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
+syntactic summary derivation + elaborator with ambiguity rejection + tick simulator
++ FST waveform tracing (§9.1).
 
 ## Build / test
 
@@ -17,7 +18,9 @@ version, currently 1.100.1; install it with
 cargo test
 ```
 
-Dependencies: syn/quote/proc-macro2 only (Cargo.lock pinned).
+Dependencies: syn/quote/proc-macro2, plus `fst-writer` =0.3.2 (BSD-3-Clause;
+the Surfer/wellen ecosystem's writer) for waveform tracing; `wellen` =0.25.7 is a
+dev-dependency for trace read-back tests (Cargo.lock pinned).
 
 The rustc driver check additionally needs the pinned nightly (see
 `compiler/rust-toolchain.toml`):
@@ -37,7 +40,10 @@ Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
   `Pending<T>` (two-bit slots), `Next<T>`, `Poison<T>`
   (uninit state), `Caller<A,R>`, `bind`/`bind_declared`, `Sim` (elaborator +
   COMMIT→ONCE tick simulator, reset tick, schedule listing, `#[sched_seed]`
-  permutation hook via `set_sched_seed`).
+  permutation hook via `set_sched_seed`, FST waveform tracing §9.1:
+  `sim.trace_fst(path)` dumps every component/field/interface, end-of-tick
+  samples at 1 ns/cycle, exclude filter + `trace_enable` windows, off and
+  zero-cost by default).
 - `crates/ratchet-derive` — summary derivation, body analysis, purity
   checks, and code generation as pure `syn` syntax-tree work, with no
   proc-macro dependency: `#[cl_component]` expansion (field classes,
@@ -56,7 +62,7 @@ Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
   (rustc_private, pinned nightly-2026-12-22 in
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
-  `docs/SPEC.md` — the language spec (v0.9).
+  `docs/SPEC.md` — the language spec (v0.10).
 - `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
   CL models with Ratchet.
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
@@ -70,7 +76,11 @@ Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
   `crates/ratchet-stdlib/tests/acceptance.rs`, `crates/ratchet-stdlib/tests/negative.rs`,
   `crates/ratchet-stdlib/tests/bits.rs` (`Bits<N>` model end to end),
   `crates/ratchet-stdlib/tests/pipeline.rs` (exact retire trace + cycle count,
-  flush correctness, sched-seed invariance, reset mid-run).
+  flush correctness, sched-seed invariance, reset mid-run),
+  `crates/ratchet-stdlib/tests/trace.rs` (FST dump read back with wellen:
+  signal names, retire sequence from call strobes, filter, trace windows,
+  opaque fallback). Example: `cargo run --example trace_pipeline --
+  pipeline.fst` dumps the pipeline waveform for GTKWave/Surfer.
 
 ## How it works
 
@@ -268,7 +278,8 @@ Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
 ## Deliberately left out
 
 Formal contracts / semantics (§12 noted-not-committed), RTL emission,
-performance work, `line_trace`, FL level, per-index `vis` (deferred a′),
+performance work, `line_trace` (FST tracing §9.1 covers waveform
+observability), FL level, per-index `vis` (deferred a′),
 index-aware summaries (widening stays, per ruling), multi-`#[cl_impl]`
 components, `reads=`/`writes=` assertions.
 
@@ -291,9 +302,10 @@ components, `reads=`/`writes=` assertions.
    consumer story for `push_req` (unique-consumer rule).
 4. **Observability lag.** State counters read after a tick reflect
    `#[next]` values committed at that tick's COMMIT, i.e. the
-   previous cycle's actions; there is no `line_trace` equivalent to
-   see per-action activity. Bring-up needed a hand-rolled per-cycle
-   print and care about the one-cycle lag.
+   previous cycle's actions. Bring-up needed a hand-rolled per-cycle
+   print and care about the one-cycle lag. FST tracing (§9.1) now
+   covers this: end-of-tick samples show `#[next]` valid+value beside
+   the state it replaces, plus per-method `rdy`/`call` strobes.
 5. **Always-ready sinks are asserted, not typed.** Execute asserts
    the retire/redirect `try_call`s succeed (true by construction:
    slots consumed in COMMIT / same cycle). A model that must handle

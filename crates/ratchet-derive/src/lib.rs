@@ -1618,9 +1618,9 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     .push(quote!(for e in self.#n.iter_mut() { e.__cl_invalidate(); })),
             },
             FieldClassKind::Next => match shape {
-                ShapeKind::Single => reset_stmts.push(quote!(self.#n.__cl_clear();)),
+                ShapeKind::Single => reset_stmts.push(quote!(self.#n.__cl_invalidate();)),
                 ShapeKind::Array | ShapeKind::Vec => {
-                    reset_stmts.push(quote!(for e in self.#n.iter_mut() { e.__cl_clear(); }))
+                    reset_stmts.push(quote!(for e in self.#n.iter_mut() { e.__cl_invalidate(); }))
                 }
             },
             _ => {}
@@ -1751,6 +1751,14 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
     }
 
+    // Waveform-trace metadata per field (§9.1).
+    let trace_bound = trace_bound_params(&comp.generics);
+    let trace_fields: Vec<TokenStream2> = comp
+        .fields
+        .iter()
+        .filter_map(|f| field_trace_tokens(f, &trace_bound))
+        .collect();
+
     let comp_name = name.to_string();
     let gen_decl: TokenStream2 = if comp.generics.params.is_empty() {
         quote!()
@@ -1803,6 +1811,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 let comp = reg.comp(
                     #comp_name,
                     fields,
+                    vec![#(#trace_fields),*],
                     ::std::rc::Rc::new(move || rc_reset.borrow_mut().__cl_reset()),
                     ::std::rc::Rc::new(move || rc_ac.borrow_mut().__cl_auto_commit()),
                     ::std::rc::Rc::new(move || rc_clear.borrow_mut().__cl_clear()),
@@ -2174,6 +2183,12 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                         .collect(),
                 };
 
+                let trace_meta = method_trace_meta_tokens(
+                    call_args,
+                    &arg_ty,
+                    &ret_ty,
+                    &trace_bound_params(&item_impl.generics),
+                );
                 if callee_args.family {
                     let idx_ident = format_ident!("{}", family_param.as_ref().unwrap());
                     out_methods.push(quote!(
@@ -2202,6 +2217,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                                 ::std::rc::Rc::new(move |rc, __args| {
                                     rc.borrow_mut().#mname(idx_call, #(#call_arg_exprs),*)
                                 }),
+                                #trace_meta,
                             )
                         }
                     ));
@@ -2228,6 +2244,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                                 ::std::rc::Rc::new(|rc, __args| {
                                     rc.borrow_mut().#mname(#(#call_arg_exprs),*)
                                 }),
+                                #trace_meta,
                             )
                         }
                     ));
@@ -3924,6 +3941,670 @@ mod tests {
     }
 }
 
+// ============================ waveform tracing (§9.1) ============================
+//
+// Code generation for FST trace metadata: per-field describe/sample
+// closures (from `#[cl_component]`), per-callee argument/return
+// metadata (from `#[cl_impl]`), and the `#[derive(ClTrace)]`
+// expansion for payload structs/enums.
+//
+// Dispatch rule (see `ratchet::trace` module docs): a type that
+// implements `TraceValue` flattens to leaves; anything else is one
+// opaque raw-image signal. The macros emit wrapper dispatch
+// (`TraceWrap<T>`), which resolves to the specific impl when one
+// exists and to the opaque fallback otherwise — except for a generic
+// parameter carrying a syntactic `TraceValue` bound, which the macro
+// can see and dispatches directly.
+
+/// Generic parameter names carrying a `TraceValue` bound (in the
+/// parameter list or the where clause).
+fn trace_bound_params(generics: &Generics) -> Vec<String> {
+    let mut out = Vec::new();
+    let has_bound = |bounds: &Punctuated<syn::TypeParamBound, Token![+]>| {
+        bounds.iter().any(|b| {
+            matches!(b, syn::TypeParamBound::Trait(t)
+                if t.path.segments.last().is_some_and(|s| s.ident == "TraceValue"))
+        })
+    };
+    for p in &generics.params {
+        if let syn::GenericParam::Type(t) = p {
+            if has_bound(&t.bounds) {
+                out.push(t.ident.to_string());
+            }
+        }
+    }
+    if let Some(w) = &generics.where_clause {
+        for pred in &w.predicates {
+            if let syn::WherePredicate::Type(pt) = pred {
+                if has_bound(&pt.bounds) {
+                    if let Type::Path(p) = &pt.bounded_ty {
+                        if let Some(id) = p.path.get_ident() {
+                            out.push(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// If `ty` is `Name<U>` (any path ending in `Name`), return U.
+fn inner_of(ty: &Type, name: &str) -> Option<Type> {
+    if let Type::Path(p) = ty {
+        if let Some(seg) = p.path.segments.last() {
+            if seg.ident == name {
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for a in &args.args {
+                        if let syn::GenericArgument::Type(t) = a {
+                            return Some(t.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Element type of an array / vec field type.
+fn elem_of(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Array(a) => Some((*a.elem).clone()),
+        _ => inner_of(ty, "Vec"),
+    }
+}
+
+fn is_bound_param(ty: &Type, bound: &[String]) -> bool {
+    matches!(ty, Type::Path(p) if p.path.get_ident()
+        .is_some_and(|id| bound.iter().any(|b| b == &id.to_string())))
+}
+
+/// Describe-dispatch statement for type `ty` at `path` into `out`.
+fn describe_dispatch(
+    ty: &Type,
+    bound: &[String],
+    path: &TokenStream2,
+    out: &TokenStream2,
+) -> TokenStream2 {
+    if is_bound_param(ty, bound) {
+        quote!(<#ty as ::ratchet::TraceValue>::trace_describe(#path, #out);)
+    } else {
+        quote!({
+            use ::ratchet::TraceDescribeDispatch as _;
+            // Describe dispatch is type-level: the receiver is a
+            // fabricated reference to uninitialized storage and
+            // describe impls must not dereference it (see
+            // ratchet::trace). This is what lets a payload type
+            // with no #[derive(ClTrace)] fall back to one opaque
+            // signal instead of failing to compile.
+            let __cl_buf =
+                ::std::boxed::Box::new(::std::mem::MaybeUninit::<#ty>::uninit());
+            let __cl_r: &#ty = unsafe { &*__cl_buf.as_ptr() };
+            __cl_r.trace_describe_dispatch(#path, #out);
+        })
+    }
+}
+
+/// Sample-dispatch statement; `value` is an expression of type `&ty`.
+fn sample_dispatch(
+    ty: &Type,
+    bound: &[String],
+    value: &TokenStream2,
+    out: &TokenStream2,
+) -> TokenStream2 {
+    if is_bound_param(ty, bound) {
+        quote!(<#ty as ::ratchet::TraceValue>::trace_sample(#value, #out);)
+    } else {
+        quote!({
+            use ::ratchet::TraceSampleDispatch as _;
+            (#value).trace_sample_dispatch(#out);
+        })
+    }
+}
+
+/// Sample an `Option<&ty>` (stale payload): the value if present,
+/// x-filled leaves otherwise.
+fn sample_opt_dispatch(
+    ty: &Type,
+    bound: &[String],
+    opt: &TokenStream2,
+    out: &TokenStream2,
+) -> TokenStream2 {
+    let describe = describe_dispatch(
+        ty,
+        bound,
+        &quote!(&mut __cl_p),
+        &quote!(&mut __cl_defs),
+    );
+    let sample = sample_dispatch(ty, bound, &quote!(__cl_v), out);
+    quote!(
+        match #opt {
+            ::std::option::Option::Some(__cl_v) => { #sample }
+            ::std::option::Option::None => {
+                let mut __cl_defs: ::std::vec::Vec<::ratchet::TraceSignalDef> =
+                    ::std::vec::Vec::new();
+                let mut __cl_p: ::std::vec::Vec<::std::string::String> =
+                    ::std::vec![::std::string::String::from("x")];
+                #describe
+                for __cl_d in __cl_defs {
+                    #out.push(::ratchet::leaf_x(__cl_d.width));
+                }
+            }
+        }
+    )
+}
+
+/// One-bit leaf definition at the current path (valid/consumed/init).
+fn bit_def(path: &TokenStream2, out: &TokenStream2) -> TokenStream2 {
+    quote!(
+        #out.push(::ratchet::TraceSignalDef {
+            path: #path.clone(),
+            width: 1,
+            kind: ::ratchet::TraceKind::Bit,
+            enum_names: ::std::option::Option::None,
+        });
+    )
+}
+
+/// Describe/sample bodies for one slot-like element (pending / next /
+/// poison) whose path segment is already pushed, or for a plain
+/// value element. `elem` is the element type; `access` is an
+/// expression for the element place (sample side).
+fn slot_describe(
+    class: FieldClassKind,
+    elem: &Type,
+    bound: &[String],
+    path: &TokenStream2,
+    out: &TokenStream2,
+) -> TokenStream2 {
+    match class {
+        FieldClassKind::Pending => {
+            let inner = inner_of(elem, "Pending").unwrap_or_else(|| elem.clone());
+            let payload = describe_dispatch(&inner, bound, path, out);
+            let valid = bit_def(path, out);
+            let consumed = bit_def(path, out);
+            quote!(
+                #path.push(::std::string::String::from("valid"));
+                #valid
+                #path.pop();
+                #path.push(::std::string::String::from("consumed"));
+                #consumed
+                #path.pop();
+                #path.push(::std::string::String::from("payload"));
+                #payload
+                #path.pop();
+            )
+        }
+        FieldClassKind::Next => {
+            let inner = inner_of(elem, "Next").unwrap_or_else(|| elem.clone());
+            let value = describe_dispatch(&inner, bound, path, out);
+            let valid = bit_def(path, out);
+            quote!(
+                #path.push(::std::string::String::from("valid"));
+                #valid
+                #path.pop();
+                #path.push(::std::string::String::from("value"));
+                #value
+                #path.pop();
+            )
+        }
+        _ => {
+            // State/plain: Poison<T> gets init + value; anything else
+            // dispatches as a plain value.
+            if let Some(inner) = inner_of(elem, "Poison") {
+                let value = describe_dispatch(&inner, bound, path, out);
+                let init = bit_def(path, out);
+                quote!(
+                    #path.push(::std::string::String::from("init"));
+                    #init
+                    #path.pop();
+                    #path.push(::std::string::String::from("value"));
+                    #value
+                    #path.pop();
+                )
+            } else {
+                describe_dispatch(elem, bound, path, out)
+            }
+        }
+    }
+}
+
+fn slot_sample(
+    class: FieldClassKind,
+    elem: &Type,
+    bound: &[String],
+    access: &TokenStream2,
+    out: &TokenStream2,
+) -> TokenStream2 {
+    match class {
+        FieldClassKind::Pending => {
+            let inner = inner_of(elem, "Pending").unwrap_or_else(|| elem.clone());
+            let payload =
+                sample_opt_dispatch(&inner, bound, &quote!((#access).__cl_trace_payload()), out);
+            quote!(
+                #out.push(::ratchet::leaf_bool((#access).valid()));
+                #out.push(::ratchet::leaf_bool((#access).consumed()));
+                #payload
+            )
+        }
+        FieldClassKind::Next => {
+            let inner = inner_of(elem, "Next").unwrap_or_else(|| elem.clone());
+            let value =
+                sample_opt_dispatch(&inner, bound, &quote!((#access).__cl_trace_payload()), out);
+            quote!(
+                #out.push(::ratchet::leaf_bool((#access).valid()));
+                #value
+            )
+        }
+        _ => {
+            if let Some(inner) = inner_of(elem, "Poison") {
+                let value = sample_opt_dispatch(
+                    &inner,
+                    bound,
+                    &quote!((#access).__cl_trace_payload()),
+                    out,
+                );
+                quote!(
+                    #out.push(::ratchet::leaf_bool((#access).is_init()));
+                    #value
+                )
+            } else {
+                sample_dispatch(elem, bound, &quote!(&(#access)), out)
+            }
+        }
+    }
+}
+
+/// Per-field trace metadata tokens for `#[cl_component]` registration.
+/// `None` for caller fields (traced as interface signals at the
+/// callee) and `CompHandle` plain fields (hierarchy links; the
+/// target component traces as its own scope).
+fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
+    if f.class == FieldClassKind::Caller {
+        return None;
+    }
+    if f.class == FieldClassKind::Plain && type_contains(&f.ty, "CompHandle") {
+        return None;
+    }
+    let n = &f.name;
+    let fname = f.name.to_string();
+    let path = quote!(path);
+    let out = quote!(out);
+    let shape = shape_of(&f.ty);
+    // Array state/plain values dispatch whole (array TraceValue /
+    // opaque fallback), except arrays of slots/poison, which are
+    // per-element. Vec fields are always per-element (length is a
+    // registration-time value).
+    let per_element = match shape {
+        ShapeKind::Single => false,
+        ShapeKind::Vec => true,
+        ShapeKind::Array => {
+            matches!(f.class, FieldClassKind::Pending | FieldClassKind::Next)
+                || elem_of(&f.ty).is_some_and(|e| inner_of(&e, "Poison").is_some())
+        }
+    };
+    let (describe_body, sample_body) = if per_element {
+        let elem = elem_of(&f.ty).unwrap_or_else(|| f.ty.clone());
+        let d = slot_describe(f.class, &elem, bound, &path, &out);
+        let s = slot_sample(f.class, &elem, bound, &quote!(__cl_elem), &out);
+        (
+            quote!(
+                let __cl_len = rc.borrow().#n.len();
+                for __cl_i in 0..__cl_len {
+                    path.push(::std::format!("{}[{}]", #fname, __cl_i));
+                    #d
+                    path.pop();
+                }
+            ),
+            quote!(
+                let __cl_comp = rc.borrow();
+                for __cl_elem in __cl_comp.#n.iter() {
+                    #s
+                }
+            ),
+        )
+    } else {
+        let d = slot_describe(f.class, &f.ty, bound, &path, &out);
+        let s = slot_sample(f.class, &f.ty, bound, &quote!(__cl_comp.#n), &out);
+        (
+            quote!(
+                path.push(::std::string::String::from(#fname));
+                #d
+                path.pop();
+            ),
+            quote!(
+                let __cl_comp = rc.borrow();
+                #s
+            ),
+        )
+    };
+    Some(quote!(::ratchet::FieldTrace {
+        describe: ::std::rc::Rc::new({
+            let rc = rc.clone();
+            move |path: &mut ::std::vec::Vec<::std::string::String>,
+                  out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                #describe_body
+            }
+        }),
+        sample: ::std::rc::Rc::new({
+            let rc = rc.clone();
+            move |out: &mut ::std::vec::Vec<::ratchet::TraceLeaf>| {
+                #sample_body
+            }
+        }),
+    }))
+}
+
+/// Argument/return trace metadata tokens for one callee method.
+/// `call_args` excludes the family index; `arg_ty` is the caller
+/// argument type (`()`, the single type, or a tuple).
+fn method_trace_meta_tokens(
+    call_args: &[(Ident, Type)],
+    arg_ty: &TokenStream2,
+    ret_ty: &Type,
+    bound: &[String],
+) -> TokenStream2 {
+    let path = quote!(path);
+    let out = quote!(out);
+    let mut arg_describe = TokenStream2::new();
+    for (aname, aty) in call_args {
+        let aname_s = aname.to_string();
+        let d = describe_dispatch(aty, bound, &path, &out);
+        arg_describe.extend(quote!(
+            path.push(::std::string::String::from(#aname_s));
+            #d
+            path.pop();
+        ));
+    }
+    let ret_is_unit = type_key(ret_ty) == "()";
+    let ret_describe = if ret_is_unit {
+        TokenStream2::new()
+    } else {
+        let d = describe_dispatch(ret_ty, bound, &path, &out);
+        quote!(
+            path.push(::std::string::String::from("ret"));
+            #d
+            path.pop();
+        )
+    };
+    let mut arg_sample = TokenStream2::new();
+    match call_args.len() {
+        0 => {}
+        1 => {
+            arg_sample = sample_dispatch(&call_args[0].1, bound, &quote!(__cl_args), &out);
+        }
+        _ => {
+            for (i, (_, aty)) in call_args.iter().enumerate() {
+                let idx = syn::Index::from(i);
+                let s = sample_dispatch(aty, bound, &quote!(&__cl_args.#idx), &out);
+                arg_sample.extend(s);
+            }
+        }
+    }
+    let ret_sample = if ret_is_unit {
+        TokenStream2::new()
+    } else {
+        sample_dispatch(ret_ty, bound, &quote!(__cl_ret), &out)
+    };
+    quote!(::ratchet::MethodTraceMeta {
+        arg_describe: ::std::rc::Rc::new(
+            move |path: &mut ::std::vec::Vec<::std::string::String>,
+                  out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                #arg_describe
+            },
+        ),
+        ret_describe: ::std::rc::Rc::new(
+            move |path: &mut ::std::vec::Vec<::std::string::String>,
+                  out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                #ret_describe
+            },
+        ),
+        arg_sample: ::std::rc::Rc::new(
+            move |__cl_args: &#arg_ty,
+                  out: &mut ::std::vec::Vec<::ratchet::TraceLeaf>| {
+                #arg_sample
+            },
+        ),
+        ret_sample: ::std::rc::Rc::new(
+            move |__cl_ret: &#ret_ty,
+                  out: &mut ::std::vec::Vec<::ratchet::TraceLeaf>| {
+                #ret_sample
+            },
+        ),
+    })
+}
+
+// ---------- #[derive(ClTrace)] ----------
+
+/// Expand `#[derive(ClTrace)]` on a struct or enum: `TraceValue`
+/// impl flattening fields to leaves (enums: tag leaf plus per-variant
+/// payload sections, inactive sections x-filled), plus the dispatch
+/// impls that make wrapper dispatch find it. Generic type parameters
+/// gain a `TraceValue` bound in the generated impls.
+pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2> {
+    let name = &input.ident;
+    let bound: Vec<String> = input
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut generics = input.generics.clone();
+    for p in &mut generics.params {
+        if let syn::GenericParam::Type(t) = p {
+            let already = t.bounds.iter().any(|b| {
+                matches!(b, syn::TypeParamBound::Trait(tr)
+                    if tr.path.segments.last().is_some_and(|s| s.ident == "TraceValue"))
+            });
+            if !already {
+                t.bounds.push(syn::parse_quote!(::ratchet::TraceValue));
+            }
+        }
+    }
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let path = quote!(path);
+    let out = quote!(out);
+
+    // Field list helper: (segment, type, sample access on `self`,
+    // pattern binding name) for named/tuple fields.
+    let fields_of = |fields: &syn::Fields| -> Vec<(String, Type, TokenStream2, Ident)> {
+        match fields {
+            syn::Fields::Named(named) => named
+                .named
+                .iter()
+                .map(|f| {
+                    let id = f.ident.clone().unwrap();
+                    (id.to_string(), f.ty.clone(), quote!(&self.#id), id)
+                })
+                .collect(),
+            syn::Fields::Unnamed(unnamed) => unnamed
+                .unnamed
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let idx = syn::Index::from(i);
+                    (
+                        i.to_string(),
+                        f.ty.clone(),
+                        quote!(&self.#idx),
+                        format_ident!("__cl_f{}", i),
+                    )
+                })
+                .collect(),
+            syn::Fields::Unit => Vec::new(),
+        }
+    };
+    let describe_fields = |fields: &[(String, Type, TokenStream2, Ident)]| {
+        let mut body = TokenStream2::new();
+        for (seg, ty, _, _) in fields {
+            let d = describe_dispatch(ty, &bound, &path, &out);
+            body.extend(quote!(
+                path.push(::std::string::String::from(#seg));
+                #d
+                path.pop();
+            ));
+        }
+        body
+    };
+
+    let (describe_body, sample_body) = match &input.data {
+        syn::Data::Struct(data) => {
+            let fields = fields_of(&data.fields);
+            let describe = describe_fields(&fields);
+            let mut sample = TokenStream2::new();
+            for (_, ty, access, _) in &fields {
+                sample.extend(sample_dispatch(ty, &bound, access, &out));
+            }
+            (describe, sample)
+        }
+        syn::Data::Enum(data) => {
+            let variants: Vec<&syn::Variant> = data.variants.iter().collect();
+            let tag_width = {
+                let n = variants.len().max(1);
+                let mut w = 1u32;
+                while (1usize << w) < n {
+                    w += 1;
+                }
+                w
+            };
+            let names: Vec<String> =
+                variants.iter().map(|v| v.ident.to_string()).collect();
+            let mut describe = quote!(
+                out.push(::ratchet::TraceSignalDef {
+                    path: path.clone(),
+                    width: #tag_width,
+                    kind: ::ratchet::TraceKind::Enum,
+                    enum_names: ::std::option::Option::Some(
+                        ::std::vec![#(::std::string::String::from(#names)),*],
+                    ),
+                });
+            );
+            for v in &variants {
+                let fields = fields_of(&v.fields);
+                if fields.is_empty() {
+                    continue;
+                }
+                let vname = v.ident.to_string();
+                let d = describe_fields(&fields);
+                describe.extend(quote!(
+                    path.push(::std::string::String::from(#vname));
+                    #d
+                    path.pop();
+                ));
+            }
+            // Tag sample: variant index in declaration order.
+            let mut tag_arms = TokenStream2::new();
+            for (i, v) in variants.iter().enumerate() {
+                let vname = &v.ident;
+                let pat = match &v.fields {
+                    syn::Fields::Named(_) => quote!(Self::#vname { .. }),
+                    syn::Fields::Unnamed(_) => quote!(Self::#vname(..)),
+                    syn::Fields::Unit => quote!(Self::#vname),
+                };
+                let idx = i as u128;
+                tag_arms.extend(quote!(#pat => #idx,));
+            }
+            let mut sample = quote!(
+                out.push(::ratchet::trace::leaf_bits(
+                    match self { #tag_arms },
+                    #tag_width,
+                ));
+            );
+            for v in &variants {
+                let fields = fields_of(&v.fields);
+                if fields.is_empty() {
+                    continue;
+                }
+                let vname = &v.ident;
+                let vname_s = vname.to_string();
+                let pat = match &v.fields {
+                    syn::Fields::Named(_) => {
+                        let ids: Vec<&Ident> =
+                            fields.iter().map(|f| &f.3).collect();
+                        quote!(Self::#vname { #(#ids),* })
+                    }
+                    syn::Fields::Unnamed(_) => {
+                        let ids: Vec<&Ident> =
+                            fields.iter().map(|f| &f.3).collect();
+                        quote!(Self::#vname(#(#ids),*))
+                    }
+                    syn::Fields::Unit => quote!(Self::#vname),
+                };
+                let mut active = TokenStream2::new();
+                for (_, ty, _, binding) in &fields {
+                    // Match ergonomics: bindings are &field-type.
+                    active.extend(sample_dispatch(ty, &bound, &quote!(#binding), &out));
+                }
+                let d = describe_fields(&fields);
+                sample.extend(quote!(
+                    if let #pat = self {
+                        #active
+                    } else {
+                        let mut __cl_defs: ::std::vec::Vec<::ratchet::TraceSignalDef> =
+                            ::std::vec::Vec::new();
+                        let mut __cl_path: ::std::vec::Vec<::std::string::String> =
+                            ::std::vec![::std::string::String::from(#vname_s)];
+                        let path = &mut __cl_path;
+                        {
+                            let out = &mut __cl_defs;
+                            #d
+                        }
+                        for __cl_d in __cl_defs {
+                            out.push(::ratchet::leaf_x(__cl_d.width));
+                        }
+                    }
+                ));
+            }
+            (describe, sample)
+        }
+        syn::Data::Union(_) => {
+            return Err(Error::new_spanned(
+                name,
+                "#[derive(ClTrace)] does not support unions; trace the value as opaque or wrap it in a struct",
+            ));
+        }
+    };
+
+    Ok(quote!(
+        impl #impl_generics ::ratchet::TraceValue for #name #ty_generics #where_clause {
+            fn trace_describe(
+                path: &mut ::std::vec::Vec<::std::string::String>,
+                out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>,
+            ) {
+                #describe_body
+            }
+            fn trace_sample(&self, out: &mut ::std::vec::Vec<::ratchet::TraceLeaf>) {
+                #sample_body
+            }
+        }
+        impl #impl_generics ::ratchet::TraceDescribeDispatch
+            for &#name #ty_generics #where_clause
+        {
+            fn trace_describe_dispatch(
+                self,
+                path: &mut ::std::vec::Vec<::std::string::String>,
+                out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>,
+            ) {
+                <#name #ty_generics as ::ratchet::TraceValue>::trace_describe(path, out);
+            }
+        }
+        impl #impl_generics ::ratchet::TraceSampleDispatch
+            for &#name #ty_generics #where_clause
+        {
+            fn trace_sample_dispatch(
+                self,
+                out: &mut ::std::vec::Vec<::ratchet::TraceLeaf>,
+            ) {
+                <#name #ty_generics as ::ratchet::TraceValue>::trace_sample(self, out);
+            }
+        }
+    ))
+}
+
 // ============================ item entry points ============================
 // Token-stream-in / token-stream-out wrappers used by the proc-macro
 // shell (`ratchet-macros`). A future compiler driver would call the
@@ -3939,6 +4620,12 @@ pub fn expand_component_item(item: TokenStream2) -> syn::Result<TokenStream2> {
 pub fn expand_impl_item(item: TokenStream2) -> syn::Result<TokenStream2> {
     let item_impl: ItemImpl = syn::parse2(item)?;
     expand_impl(&item_impl)
+}
+
+/// Expand a `#[derive(ClTrace)]` struct/enum item.
+pub fn expand_trace_derive_item(item: TokenStream2) -> syn::Result<TokenStream2> {
+    let input: syn::DeriveInput = syn::parse2(item)?;
+    expand_trace_derive(&input)
 }
 
 /// Expand a `#[cl_pure]` module or impl-block item.
