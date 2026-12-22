@@ -978,6 +978,19 @@ struct Component {
     props: Vec<(String, Prop)>,
     assumes: Vec<(String, Prop)>,
     covers: Vec<(String, Prop)>,
+    /// Hierarchy (C2): internal caller field (owner__field)
+    /// -> callee method (owner__method), resolved exactly
+    /// by inlining at the call site.
+    binds: BTreeMap<String, String>,
+    /// Forwarded top caller field -> callee method: these
+    /// are the hierarchy's external interface.
+    forwarded: BTreeMap<String, String>,
+    /// Subcomponent instance names (field prefixes).
+    instances: Vec<String>,
+    /// Per-instance generic substitution (const/type params
+    /// from the CompHandle type), applied while lowering
+    /// that instance's method bodies.
+    instance_substs: BTreeMap<String, Subst>,
 }
 
 pub struct Encoded {
@@ -1097,6 +1110,27 @@ fn parse_component(
         collect_world(&file.items, &mut world);
         files.push(file);
     }
+    // Hierarchy dispatch: a top with CompHandle fields is
+    // flattened via its construct() bind graph (C2).
+    for file in &files {
+        for item in &file.items {
+            if let syn::Item::Struct(st) = item {
+                if st.ident == cfg.component {
+                    let has_handles = match &st.fields {
+                        syn::Fields::Named(named) => named
+                            .named
+                            .iter()
+                            .any(|f| ty_text(&f.ty).contains("CompHandle")),
+                        _ => false,
+                    };
+                    if has_handles {
+                        let comp = parse_hierarchy(&files, &world, cfg)?;
+                        return Ok((comp, world));
+                    }
+                }
+            }
+        }
+    }
     let subst = Subst::default();
     let mut fields = None;
     let mut methods = Vec::new();
@@ -1160,9 +1194,634 @@ fn parse_component(
     }
     let fields = fields.ok_or_else(|| format!("component {} not found", cfg.component))?;
     Ok((
-        Component { fields, methods, invariant, props, assumes, covers },
+        Component {
+            fields,
+            methods,
+            invariant,
+            props,
+            assumes,
+            covers,
+            binds: BTreeMap::new(),
+            forwarded: BTreeMap::new(),
+            instances: Vec::new(),
+            instance_substs: BTreeMap::new(),
+        },
         world,
     ))
+}
+
+
+// ---------- hierarchy flattening (C2) ----------
+//
+// A wiring top (CompHandle subcomponent fields, caller
+// fields bound in construct()) encodes by flattening: the
+// merged component carries every subcomponent's fields and
+// methods under an `instance__` prefix (renamed to
+// `instance.` in the emitted transition system), internal
+// caller sites inline the bound callee body at the call
+// point under its derived readiness, and forwarded caller
+// fields become the external interface. The schedule is
+// derived over the union exactly as for one component:
+// summary touches expand through bound caller calls, so
+// vis edges order caller actions against callee readers.
+// This is exact composition (no contract abstraction in
+// the encoding); contracts compose at the proof level.
+
+fn find_struct<'a>(
+    files: &'a [syn::File],
+    name: &str,
+) -> Option<&'a syn::ItemStruct> {
+    files.iter().flat_map(|f| &f.items).find_map(|item| match item {
+        syn::Item::Struct(st) if st.ident == name => Some(st),
+        _ => None,
+    })
+}
+
+fn impl_methods<'a>(
+    files: &'a [syn::File],
+    name: &str,
+) -> Vec<&'a syn::ImplItemFn> {
+    let mut out = Vec::new();
+    for file in files {
+        for item in &file.items {
+            if let syn::Item::Impl(imp) = item {
+                let self_name = match &*imp.self_ty {
+                    syn::Type::Path(p) => p
+                        .path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if self_name == name {
+                    for it in &imp.items {
+                        if let syn::ImplItem::Fn(m) = it {
+                            out.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Token-level rename of `self.<name>` for names in `rename`
+/// (fields + plain methods of one subcomponent). Token
+/// rewriting handles macro bodies (assert!(self.x...))
+/// uniformly; string literals are untouched.
+fn rename_self_tokens(
+    toks: proc_macro2::TokenStream,
+    rename: &BTreeMap<String, String>,
+) -> proc_macro2::TokenStream {
+    let flat: Vec<proc_macro2::TokenTree> = toks.into_iter().collect();
+    let mut out: Vec<proc_macro2::TokenTree> = Vec::new();
+    let mut i = 0;
+    while i < flat.len() {
+        let is_self = matches!(&flat[i], proc_macro2::TokenTree::Ident(id) if id == "self");
+        if is_self && i + 2 < flat.len() {
+            let is_dot = matches!(&flat[i + 1], proc_macro2::TokenTree::Punct(p) if p.as_char() == '.');
+            if is_dot {
+                if let proc_macro2::TokenTree::Ident(id) = &flat[i + 2] {
+                    if let Some(new) = rename.get(&id.to_string()) {
+                        out.push(flat[i].clone());
+                        out.push(flat[i + 1].clone());
+                        out.push(proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(new, id.span()),
+                        ));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        match &flat[i] {
+            proc_macro2::TokenTree::Group(g) => {
+                out.push(proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                    g.delimiter(),
+                    rename_self_tokens(g.stream(), rename),
+                )));
+            }
+            other => out.push(other.clone()),
+        }
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+
+fn rename_block(
+    block: &syn::Block,
+    rename: &BTreeMap<String, String>,
+) -> EncResult<syn::Block> {
+    use quote::ToTokens;
+    let toks = rename_self_tokens(block.to_token_stream(), rename);
+    syn::parse2::<syn::Block>(toks)
+        .map_err(|e| format!("hierarchy body rename reparse: {e}"))
+}
+
+fn rename_expr(
+    e: &syn::Expr,
+    rename: &BTreeMap<String, String>,
+) -> EncResult<syn::Expr> {
+    use quote::ToTokens;
+    let toks = rename_self_tokens(e.to_token_stream(), rename);
+    syn::parse2::<syn::Expr>(toks)
+        .map_err(|e| format!("hierarchy expr rename reparse: {e}"))
+}
+
+/// Generic substitution for one subcomponent instance from
+/// its CompHandle<...> inner type.
+fn instance_subst(
+    inner: &syn::Type,
+    files: &[syn::File],
+    cfg: &EncodeConfig,
+    world: &World,
+) -> EncResult<(String, Subst)> {
+    let (type_name, _, _) = generic_parts(inner)
+        .ok_or_else(|| format!("subcomponent handle type `{}`", ty_text(inner)))?;
+    let st = find_struct(files, &type_name).ok_or_else(|| {
+        format!(
+            "subcomponent type {type_name} not in sources (named refusal)"
+        )
+    })?;
+    let args: Vec<syn::GenericArgument> = match inner {
+        syn::Type::Path(p) => match &p.path.segments.last().unwrap().arguments {
+            syn::PathArguments::AngleBracketed(ab) => ab.args.iter().cloned().collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let mut subst = Subst::default();
+    for (i, param) in st.generics.params.iter().enumerate() {
+        let Some(arg) = args.get(i) else { continue };
+        match param {
+            syn::GenericParam::Type(tp) => {
+                if let syn::GenericArgument::Type(t) = arg {
+                    subst.types.insert(
+                        tp.ident.to_string(),
+                        resolve_ty(t, cfg, &Subst::default(), world)?,
+                    );
+                }
+            }
+            syn::GenericParam::Const(cp) => {
+                let v = match arg {
+                    syn::GenericArgument::Const(e) => {
+                        const_eval_int(e, cfg, &Subst::default(), world)?
+                    }
+                    syn::GenericArgument::Type(t) => {
+                        // Named const argument parsed as type path.
+                        let id = ty_text(t);
+                        cfg.const_params.get(&id).copied().ok_or_else(|| {
+                            format!("const generic argument {id} not in encode config (named refusal)")
+                        })?
+                    }
+                    _ => {
+                        return err(
+                            "const generic argument form in subcomponent handle (named refusal)",
+                        )
+                    }
+                };
+                subst.consts.insert(cp.ident.to_string(), v);
+            }
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
+    Ok((type_name, subst))
+}
+
+/// One bind() call extracted from construct().
+struct BindCall {
+    caller_var: String,
+    caller_field: String,
+    target_var: String,
+    method: String,
+}
+
+fn collect_binds(block: &syn::Block, out: &mut Vec<BindCall>) {
+    fn walk_expr(e: &syn::Expr, out: &mut Vec<BindCall>) {
+        match e {
+            syn::Expr::Call(c) => {
+                let fname = match &*c.func {
+                    syn::Expr::Path(p) => p
+                        .path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if fname == "bind" && c.args.len() == 3 {
+                    if let Some(b) = parse_bind(&c.args) {
+                        out.push(b);
+                    }
+                }
+                for a in &c.args {
+                    walk_expr(a, out);
+                }
+            }
+            syn::Expr::MethodCall(mc) => {
+                walk_expr(&mc.receiver, out);
+                for a in &mc.args {
+                    walk_expr(a, out);
+                }
+            }
+            syn::Expr::Block(b) => walk_block(&b.block, out),
+            syn::Expr::If(i) => {
+                walk_expr(&i.cond, out);
+                walk_block(&i.then_branch, out);
+                if let Some((_, els)) = &i.else_branch {
+                    walk_expr(els, out);
+                }
+            }
+            syn::Expr::Reference(r) => walk_expr(&r.expr, out),
+            syn::Expr::Paren(p) => walk_expr(&p.expr, out),
+            syn::Expr::Group(g) => walk_expr(&g.expr, out),
+            _ => {}
+        }
+    }
+    fn walk_block(block: &syn::Block, out: &mut Vec<BindCall>) {
+        for stmt in &block.stmts {
+            match stmt {
+                syn::Stmt::Local(l) => {
+                    if let Some(init) = &l.init {
+                        walk_expr(&init.expr, out);
+                    }
+                }
+                syn::Stmt::Expr(e, _) => walk_expr(e, out),
+                _ => {}
+            }
+        }
+    }
+    walk_block(block, out);
+}
+
+fn parse_bind(
+    args: &syn::punctuated::Punctuated<syn::Expr, syn::token::Comma>,
+) -> Option<BindCall> {
+    // &mut var.borrow_mut().field  (or &mut var.field)
+    fn caller_place(e: &syn::Expr) -> Option<(String, String)> {
+        match e {
+            syn::Expr::Reference(r) => caller_place(&r.expr),
+            syn::Expr::Field(f) => {
+                let field = match &f.member {
+                    syn::Member::Named(id) => id.to_string(),
+                    _ => return None,
+                };
+                let var = match &*f.base {
+                    syn::Expr::MethodCall(mc) => match &*mc.receiver {
+                        syn::Expr::Path(p) => {
+                            p.path.segments.last()?.ident.to_string()
+                        }
+                        _ => return None,
+                    },
+                    syn::Expr::Path(p) => {
+                        p.path.segments.last()?.ident.to_string()
+                    }
+                    _ => return None,
+                };
+                Some((var, field))
+            }
+            syn::Expr::Paren(p) => caller_place(&p.expr),
+            _ => None,
+        }
+    }
+    let (caller_var, caller_field) = caller_place(&args[0])?;
+    let target_var = match &args[1] {
+        syn::Expr::Reference(r) => match &*r.expr {
+            syn::Expr::Path(p) => p.path.segments.last()?.ident.to_string(),
+            _ => return None,
+        },
+        syn::Expr::Path(p) => p.path.segments.last()?.ident.to_string(),
+        _ => return None,
+    };
+    let method_path = match &args[2] {
+        syn::Expr::Call(c) => match &*c.func {
+            syn::Expr::Path(p) => p.clone(),
+            _ => return None,
+        },
+        syn::Expr::Path(p) => p.clone(),
+        _ => return None,
+    };
+    let raw = method_path
+        .path
+        .segments
+        .last()?
+        .ident
+        .to_string();
+    let method = raw.strip_suffix("_ref").unwrap_or(&raw).to_string();
+    Some(BindCall {
+        caller_var,
+        caller_field,
+        target_var,
+        method,
+    })
+}
+
+fn parse_hierarchy(
+    files: &[syn::File],
+    world: &World,
+    cfg: &EncodeConfig,
+) -> EncResult<Component> {
+    let top = find_struct(files, &cfg.component)
+        .ok_or_else(|| format!("component {} not found", cfg.component))?;
+    let mut invariant = None;
+    let mut props = Vec::new();
+    let mut assumes = Vec::new();
+    let mut covers = Vec::new();
+    for a in &top.attrs {
+        match attr_name(a).as_str() {
+            "invariant" => invariant = Some(crate::prop::parse_prop_attr(a)?),
+            "assert_prop" => props.push(crate::prop::parse_named_prop_attr(a)?),
+            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr(a)?),
+            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr(a)?),
+            _ => {}
+        }
+    }
+    let named = match &top.fields {
+        syn::Fields::Named(named) => named,
+        _ => return err("component must have named fields"),
+    };
+    let mut fields: Vec<Field> = Vec::new();
+    let mut instances: Vec<(String, syn::Type)> = Vec::new();
+    for f in &named.named {
+        let name = f.ident.as_ref().unwrap().to_string();
+        if ty_text(&f.ty).contains("CompHandle") {
+            let (outer, tys, _) = generic_parts(&f.ty)
+                .ok_or_else(|| format!("field {name}: subcomponent handle type"))?;
+            if outer != "CompHandle" {
+                return err(format!(
+                    "field {name}: expected CompHandle<T>, got {outer} (named refusal)"
+                ));
+            }
+            let inner = tys
+                .first()
+                .ok_or_else(|| format!("field {name}: CompHandle without type"))?
+                .clone();
+            instances.push((name, inner));
+        } else {
+            fields.push(parse_field(f, cfg, &Subst::default(), world)?);
+        }
+    }
+    // Top methods (once blocks, plain construct).
+    let mut methods: Vec<Method> = Vec::new();
+    for m in impl_methods(files, &cfg.component) {
+        methods.push(parse_method(m, cfg, &Subst::default(), world)?);
+    }
+    // Subcomponents.
+    let mut instance_substs: BTreeMap<String, Subst> = BTreeMap::new();
+    for (inst, inner) in &instances {
+        let (type_name, subst) = instance_subst(inner, files, cfg, world)?;
+        instance_substs.insert(inst.clone(), subst.clone());
+        let st = find_struct(files, &type_name).unwrap();
+        for a in &st.attrs {
+            if matches!(
+                attr_name(a).as_str(),
+                "invariant" | "assert_prop" | "assume_prop" | "cover_prop"
+            ) {
+                return err(format!(
+                    "subcomponent {inst} ({type_name}): formal attribute on subcomponent in hierarchy (named refusal; state it on the top)"
+                ));
+            }
+        }
+        let sub_named = match &st.fields {
+            syn::Fields::Named(named) => named,
+            _ => return err("component must have named fields"),
+        };
+        let mut rename: BTreeMap<String, String> = BTreeMap::new();
+        let mut sub_fields = Vec::new();
+        for f in &sub_named.named {
+            let fname = f.ident.as_ref().unwrap().to_string();
+            if ty_text(&f.ty).contains("CompHandle") {
+                return err(format!(
+                    "subcomponent {inst} field {fname}: nested hierarchy (named refusal; one flattening level in C2)"
+                ));
+            }
+            let mut field = parse_field(f, cfg, &subst, world)?;
+            rename.insert(fname.clone(), format!("{inst}__{fname}"));
+            field.name = format!("{inst}__{fname}");
+            sub_fields.push(field);
+        }
+        let raw_methods = impl_methods(files, &type_name);
+        for m in &raw_methods {
+            let mname = m.sig.ident.to_string();
+            rename.insert(mname.clone(), format!("{inst}__{mname}"));
+        }
+        for m in raw_methods {
+            let mut method = parse_method(m, cfg, &subst, world)?;
+            method.name = format!("{inst}__{}", method.name);
+            method.block = rename_block(&method.block, &rename)?;
+            if let Some(g) = &method.guard {
+                method.guard = Some(rename_expr(g, &rename)?);
+            }
+            if let Some(e) = &method.requires {
+                method.requires = Some(rename_expr(e, &rename)?);
+            }
+            if let Some(e) = &method.ensures {
+                method.ensures = Some(rename_expr(e, &rename)?);
+            }
+            methods.push(method);
+        }
+        fields.extend(sub_fields);
+    }
+    // Bind graph from construct().
+    let construct = impl_methods(files, &cfg.component)
+        .into_iter()
+        .find(|m| m.sig.ident == "construct")
+        .ok_or_else(|| {
+            format!(
+                "hierarchy top {}: no construct() to parse the bind graph from (named refusal)",
+                cfg.component
+            )
+        })?;
+    // Variable -> instance mapping: cl_new positional args
+    // map to handle fields in declaration order; a variable
+    // named as the instance field maps to itself.
+    let mut var_instance: BTreeMap<String, String> = BTreeMap::new();
+    for (inst, _) in &instances {
+        var_instance.insert(inst.clone(), inst.clone());
+    }
+    fn collect_cl_new(
+        block: &syn::Block,
+        instances: &[(String, syn::Type)],
+        var_instance: &mut BTreeMap<String, String>,
+        top_var: &mut Option<String>,
+    ) {
+        fn expr_var(e: &syn::Expr) -> Option<String> {
+            match e {
+                syn::Expr::Path(p) => {
+                    p.path.segments.last().map(|s| s.ident.to_string())
+                }
+                syn::Expr::MethodCall(mc) => expr_var(&mc.receiver),
+                syn::Expr::Reference(r) => expr_var(&r.expr),
+                _ => None,
+            }
+        }
+        fn walk(
+            e: &syn::Expr,
+            instances: &[(String, syn::Type)],
+            var_instance: &mut BTreeMap<String, String>,
+        ) {
+            if let syn::Expr::Call(c) = e {
+                let fname = match &*c.func {
+                    syn::Expr::Path(p) => p
+                        .path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if fname == "cl_new" {
+                    for (i, a) in c.args.iter().enumerate() {
+                        if let (Some((inst, _)), Some(var)) =
+                            (instances.get(i), expr_var(a))
+                        {
+                            var_instance.insert(var, inst.clone());
+                        }
+                    }
+                }
+                for a in &c.args {
+                    walk(a, instances, var_instance);
+                }
+            } else if let syn::Expr::MethodCall(mc) = e {
+                walk(&mc.receiver, instances, var_instance);
+                for a in &mc.args {
+                    walk(a, instances, var_instance);
+                }
+            }
+        }
+        for stmt in &block.stmts {
+            if let syn::Stmt::Local(l) = stmt {
+                if let Some(init) = &l.init {
+                    walk(&init.expr, instances, var_instance);
+                    // let top = sim.add...(cl_new(...))
+                    let text = quote::ToTokens::to_token_stream(&init.expr)
+                        .to_string();
+                    if text.contains("cl_new") {
+                        if let syn::Pat::Ident(p) = &l.pat {
+                            *top_var = Some(p.ident.to_string());
+                        }
+                    }
+                }
+            } else if let syn::Stmt::Expr(e, _) = stmt {
+                walk(e, instances, var_instance);
+            }
+        }
+    }
+    let mut top_var: Option<String> = None;
+    collect_cl_new(&construct.block, &instances, &mut var_instance, &mut top_var);
+    let mut bind_calls = Vec::new();
+    collect_binds(&construct.block, &mut bind_calls);
+    let mut binds: BTreeMap<String, String> = BTreeMap::new();
+    let mut forwarded: BTreeMap<String, String> = BTreeMap::new();
+    // A top caller field used by a top method is an internal
+    // bound site (e.g. BufferValidReadyCL pv_deq/pr_enq in
+    // ); a top caller field no top method touches is
+    // the forwarded external interface.
+    let top_method_text: String = methods
+        .iter()
+        .filter(|m| !m.name.contains("__"))
+        .map(|m| {
+            let guard = m
+                .guard
+                .as_ref()
+                .map(|g| quote::ToTokens::to_token_stream(g).to_string())
+                .unwrap_or_default();
+            format!(
+                "{} {}",
+                guard,
+                quote::ToTokens::to_token_stream(&m.block)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    for b in bind_calls {
+        let target_inst = var_instance.get(&b.target_var).ok_or_else(|| {
+            format!(
+                "bind target `{}` is not a subcomponent instance in {}::construct (named refusal)",
+                b.target_var, cfg.component
+            )
+        })?;
+        let callee_name = format!("{target_inst}__{}", b.method);
+        let callee = methods
+            .iter()
+            .find(|m| m.name == callee_name && m.kind == MethodKind::Callee)
+            .ok_or_else(|| {
+                format!(
+                    "bind to {}.{}: no such callee method (broken bind; named refusal)",
+                    target_inst, b.method
+                )
+            })?;
+        let is_top = top_var.as_deref() == Some(b.caller_var.as_str())
+            || !var_instance.contains_key(&b.caller_var);
+        let caller_field = if is_top {
+            b.caller_field.clone()
+        } else {
+            format!("{}__{}", var_instance[&b.caller_var], b.caller_field)
+        };
+        let field = fields
+            .iter()
+            .find(|f| f.name == caller_field)
+            .ok_or_else(|| {
+                format!(
+                    "bind caller field {caller_field} not found (broken bind; named refusal)"
+                )
+            })?;
+        let (arg_ty, ret_ty, family) = match &field.kind {
+            FieldKind::Caller { arg, ret, family } => (arg, ret, family),
+            _ => {
+                return err(format!(
+                    "bind caller field {caller_field} is not a #[caller] field (broken bind; named refusal)"
+                ))
+            }
+        };
+        // Shape agreement: caller arg/ret vs callee arg/ret.
+        let callee_arg = callee.args.first().map(|(_, t)| t);
+        let arg_ok = match (callee_arg, arg_ty) {
+            (None, Ty::Unit) => true,
+            (Some(t), a) => t.describe() == a.describe(),
+            _ => false,
+        };
+        if !arg_ok || callee.ret.describe() != ret_ty.describe() {
+            return err(format!(
+                "bind {caller_field} -> {callee_name}: argument/return shape mismatch (caller {} -> {}, callee {} -> {}; broken bind, named refusal)",
+                arg_ty.describe(),
+                ret_ty.describe(),
+                callee_arg.map(|t| t.describe()).unwrap_or_else(|| "()".into()),
+                callee.ret.describe()
+            ));
+        }
+        if family.is_some() != callee.family {
+            return err(format!(
+                "bind {caller_field} -> {callee_name}: family mismatch (broken bind; named refusal)"
+            ));
+        }
+        let internal_top = is_top
+            && top_method_text.contains(&format!("self . {caller_field}"));
+        let map = if is_top && !internal_top {
+            &mut forwarded
+        } else {
+            &mut binds
+        };
+        if map.insert(caller_field.clone(), callee_name).is_some() {
+            return err(format!(
+                "caller field {caller_field} bound twice (named refusal)"
+            ));
+        }
+    }
+    Ok(Component {
+        fields,
+        methods,
+        invariant,
+        props,
+        assumes,
+        covers,
+        binds,
+        forwarded,
+        instances: instances.iter().map(|(n, _)| n.clone()).collect(),
+        instance_substs,
+    })
 }
 
 fn parse_field(
@@ -1774,6 +2433,35 @@ impl<'a> Scanner<'a> {
                                     sum.state_writes.insert(field.clone());
                                 } else {
                                     sum.state_reads.insert(field.clone());
+                                }
+                                None
+                            }
+                            FieldKind::Caller { .. } => {
+                                // Bound caller call (hierarchy):
+                                // the action touches whatever the
+                                // callee body touches, so vis
+                                // edges order it correctly.
+                                if self.depth < 8 {
+                                    if let Some(callee_name) =
+                                        self.comp.binds.get(&field).cloned()
+                                    {
+                                        if let Some(m) = self
+                                            .comp
+                                            .methods
+                                            .iter()
+                                            .find(|m| m.name == callee_name)
+                                            .cloned()
+                                        {
+                                            self.depth += 1;
+                                            if let Some(g) = &m.guard {
+                                                let g = g.clone();
+                                                self.scan_expr(&g, sum);
+                                            }
+                                            let block = m.block.clone();
+                                            self.scan_block(&block, sum);
+                                            self.depth -= 1;
+                                        }
+                                    }
                                 }
                                 None
                             }
@@ -2972,6 +3660,205 @@ impl<'a> Lower<'a> {
         }
     }
 
+
+    /// Derived readiness legality of one callee at the
+    /// current schedule point: guard + slot-free checks +
+    /// batch capacity checks. Shared by external callee
+    /// actions and bound caller inlining.
+    fn callee_legality(
+        &mut self,
+        m: &Method,
+        family_idx: Option<usize>,
+    ) -> EncResult<Vec<Expr>> {
+        let mut legality: Vec<Expr> = Vec::new();
+        if let Some(g) = &m.guard {
+            self.shape("callee-guard");
+            let saved_prefix = std::mem::take(&mut self.oblig_prefix);
+            self.oblig_prefix = "guard-".to_string();
+            self.in_guard = true;
+            let gv = self.expr(g, &Expr::Bool(true))?;
+            self.in_guard = false;
+            self.oblig_prefix = saved_prefix;
+            legality.push(gv.expr());
+        }
+        let analysis = rdy_analysis(self.comp, self.world, m);
+        for (field, elem) in &analysis.slot_checks {
+            let elem = elem.resolve(family_idx);
+            let fam = self
+                .comp
+                .fields
+                .iter()
+                .find(|f| &f.name == field)
+                .and_then(|f| self.family_len_of(f));
+            let elems: Vec<Option<usize>> = match (elem, fam) {
+                (Elem::Index(i), _) => vec![Some(i)],
+                (Elem::Family, _) => vec![family_idx],
+                (_, Some(n)) => (0..n).map(Some).collect(),
+                _ => vec![None],
+            };
+            for e in elems {
+                let valid = self.slot_valid(field, e, None);
+                let consumed = self.slot_consumed(field, e, None);
+                legality.push(Expr::or(vec![valid.not(), consumed]));
+            }
+        }
+        for (field, elem, initial, segment_max) in &analysis.batch_checks {
+            let elem = elem.resolve(family_idx);
+            let fam = self
+                .comp
+                .fields
+                .iter()
+                .find(|f| &f.name == field)
+                .and_then(|f| self.family_len_of(f));
+            let elems: Vec<Option<usize>> = match (elem, fam) {
+                (Elem::Index(i), _) => vec![Some(i)],
+                (Elem::Family, _) => vec![family_idx],
+                (_, Some(n)) => (0..n).map(Some).collect(),
+                _ => vec![None],
+            };
+            for e in elems {
+                let cap = match self
+                    .comp
+                    .fields
+                    .iter()
+                    .find(|f| &f.name == field)
+                    .map(|f| &f.kind)
+                {
+                    Some(FieldKind::Batch { cap, .. }) => *cap,
+                    _ => 0,
+                };
+                if *initial > 0 {
+                    let len = self.batch_len(field, e, None);
+                    legality.push(Expr::ule(
+                        Expr::add(len, Expr::int(*initial as i128)),
+                        Expr::int(cap as i128),
+                    ));
+                }
+                if *segment_max > cap {
+                    legality.push(Expr::Bool(false));
+                }
+            }
+        }
+        Ok(legality)
+    }
+
+    /// Bound caller site (hierarchy): inline the callee
+    /// body at the call point under its derived readiness.
+    /// `rdy` reads the readiness formula; `try_call`
+    /// executes under attempt ∧ ok and returns Option(ret);
+    /// `call` constrains attempt ⇒ ok (must-call legality,
+    /// as with the environment abstraction) and executes
+    /// under the attempt.
+    fn caller_op_bound(
+        &mut self,
+        field: &str,
+        callee_name: &str,
+        elem: Option<usize>,
+        idx: Option<&Expr>,
+        op: &str,
+        cond: &Expr,
+        arg: Option<Val>,
+    ) -> EncResult<Val> {
+        self.shape("caller-bound-inline");
+        if idx.is_some() && elem.is_none() {
+            return err(format!(
+                "bound caller field {field} called with dynamic family index (named refusal)"
+            ));
+        }
+        let m = self
+            .comp
+            .methods
+            .iter()
+            .find(|m| m.name == callee_name)
+            .cloned()
+            .ok_or_else(|| format!("bound callee {callee_name} not found"))?;
+        if self.helper_depth >= 16 {
+            return err("bound caller inlining depth exceeded (recursive bind outside formal subset)");
+        }
+        // Save caller lowering state; switch to the callee
+        // instance's substitution and a fresh local prefix.
+        self.call_counter += 1;
+        let saved_prefix = self.prefix.clone();
+        let saved_returned = self.returned.clone();
+        let saved_ret = self.ret_val.take();
+        let saved_ret_ty = self.ret_ty.clone();
+        let saved_subst = self.subst.clone();
+        if let Some((owner, _)) = callee_name.split_once("__") {
+            if let Some(subst) = self.comp.instance_substs.get(owner) {
+                self.subst = subst.clone();
+            }
+        }
+        self.prefix = format!("__bind{}_", self.call_counter);
+        if let Some(fp) = &m.family_param {
+            let v = Val::scalar(
+                Ty::Int { width: 64, signed: false, bits: false },
+                Expr::bv(elem.unwrap_or(0) as u128, 64),
+            );
+            self.params.insert(self.mangle(fp));
+            self.define_local(fp, v, cond);
+        }
+        let result = (|| -> EncResult<Val> {
+            let legality = self.callee_legality(&m, elem)?;
+            let ok = if legality.is_empty() {
+                Expr::Bool(true)
+            } else {
+                Expr::and(legality)
+            };
+            match op {
+                "rdy" => {
+                    self.shape("caller-bound-rdy");
+                    Ok(Val::bool_v(ok))
+                }
+                "try_call" | "call" => {
+                    self.shape(if op == "call" {
+                        "caller-bound-call"
+                    } else {
+                        "caller-bound-try-call"
+                    });
+                    if op == "call" {
+                        self.constraints
+                            .push(Expr::implies(cond.clone(), ok.clone()));
+                    }
+                    let exec_cond = if op == "call" {
+                        cond.clone()
+                    } else {
+                        Expr::and(vec![cond.clone(), ok.clone()])
+                    };
+                    if let (Some((name, _)), Some(v)) = (m.args.first(), arg) {
+                        self.params.insert(self.mangle(name));
+                        self.define_local(name, v, &exec_cond);
+                    }
+                    self.returned = Expr::Bool(false);
+                    self.ret_ty = m.ret.clone();
+                    self.helper_depth += 1;
+                    let tail = self.block_value(&m.block, &exec_cond);
+                    self.helper_depth -= 1;
+                    let ret = self.finish_value(tail?);
+                    if op == "call" {
+                        Ok(ret)
+                    } else {
+                        let mut leaves = BTreeMap::new();
+                        leaves.insert(".is_some".to_string(), ok);
+                        ret.with_prefix(".value", &mut leaves);
+                        Ok(Val {
+                            ty: Ty::Option(Box::new(m.ret.clone())),
+                            leaves,
+                        })
+                    }
+                }
+                other => err(format!(
+                    "caller method {other} outside formal subset (named refusal)"
+                )),
+            }
+        })();
+        self.prefix = saved_prefix;
+        self.returned = saved_returned;
+        self.ret_val = saved_ret;
+        self.ret_ty = saved_ret_ty;
+        self.subst = saved_subst;
+        result
+    }
+
     /// Caller-field environment abstraction: each textual site
     /// gets a nondeterministic success input and return-value
     /// inputs. `call` constrains success (downstream readiness
@@ -2994,6 +3881,17 @@ impl<'a> Lower<'a> {
             _ => return err(format!("field {field} is not a #[caller] field")),
         };
         let _ = arg_ty;
+        if let Some(callee_name) = self.comp.binds.get(field).cloned() {
+            return self.caller_op_bound(
+                field,
+                &callee_name,
+                elem,
+                idx,
+                op,
+                cond,
+                arg,
+            );
+        }
         self.shape("caller-env");
         let site = {
             let n = self.caller_sites.entry(field.to_string()).or_insert(0);
@@ -3364,14 +4262,26 @@ impl<'a> Lower<'a> {
         cond: &Expr,
     ) -> EncResult<Val> {
         use syn::BinOp::*;
-        // Multi-leaf equality.
-        if matches!(op, Eq(_) | Ne(_)) && (a.leaves.len() != 1 || b.leaves.len() != 1) {
+        // Composite equality: any non-scalar leaf key (enum
+        // .tag, struct fields, option payload). A unit-variant
+        // enum has exactly one leaf (.tag); comparing Val::expr
+        // placeholders there would equate every variant.
+        let composite = a.leaves.keys().any(|k| !k.is_empty())
+            || b.leaves.keys().any(|k| !k.is_empty());
+        if matches!(op, Eq(_) | Ne(_)) && composite {
             let mut parts = Vec::new();
-            for (k, av) in &a.leaves {
-                if let Some(bv) = b.leaves.get(k) {
-                    let (x, y) = unify(av.clone(), bv.clone());
-                    parts.push(Expr::eq(x, y));
-                }
+            let keys: std::collections::BTreeSet<&String> =
+                a.leaves.keys().chain(b.leaves.keys()).collect();
+            for k in keys {
+                let av = a.leaves.get(k);
+                let bv = b.leaves.get(k);
+                let (x, y) = match (av, bv) {
+                    (Some(x), Some(y)) => unify(x.clone(), y.clone()),
+                    (Some(x), None) => (x.clone(), zero_expr(x.sort())),
+                    (None, Some(y)) => (zero_expr(y.sort()), y.clone()),
+                    (None, None) => unreachable!(),
+                };
+                parts.push(Expr::eq(x, y));
             }
             let eq = Expr::and(parts);
             return Ok(Val::bool_v(if matches!(op, Ne(_)) {
@@ -4149,6 +5059,13 @@ impl<'a> Lower<'a> {
                             .cfg
                             .config_values
                             .get(&member)
+                            .or_else(|| {
+                                member
+                                    .split_once("__")
+                                    .and_then(|(_, rest)| {
+                                        self.cfg.config_values.get(rest)
+                                    })
+                            })
                             .cloned()
                             .ok_or_else(|| {
                                 format!("plain field {member} without config value")
@@ -7184,6 +8101,31 @@ struct Action {
     family_idx: Option<usize>,
     site: usize,
     sites: usize,
+    /// Input/output base override (forwarded hierarchy
+    /// interface field name).
+    base: Option<String>,
+}
+
+/// Owner-instance substitution for a (possibly prefixed)
+/// method/field name.
+fn owner_subst(comp: &Component, name: &str) -> Subst {
+    if let Some((owner, _)) = name.split_once("__") {
+        if let Some(subst) = comp.instance_substs.get(owner) {
+            return subst.clone();
+        }
+    }
+    Subst::default()
+}
+
+/// Hierarchy display name: instance.method for subcomponent
+/// actions, component.method otherwise.
+fn action_display(comp: &Component, cfg: &EncodeConfig, method: &str) -> String {
+    if let Some((owner, rest)) = method.split_once("__") {
+        if comp.instances.iter().any(|i| i == owner) {
+            return format!("{owner}.{rest}");
+        }
+    }
+    format!("{}.{}", cfg.component, method)
 }
 
 fn leaf_spec(ty: &Ty) -> Vec<(String, Sort)> {
@@ -7357,7 +8299,14 @@ fn build_contracts(
         if m.requires.is_none() && m.ensures.is_none() {
             continue;
         }
-        let census = contract_census(comp, cfg, m);
+        let mut census = contract_census(comp, cfg, m);
+        if let Some((owner, _)) = m.name.split_once("__") {
+            if let Some(subst) = comp.instance_substs.get(owner) {
+                for (k, v) in &subst.consts {
+                    census.consts.insert(k.clone(), *v);
+                }
+            }
+        }
         let ctx = format!("{}.{}", cfg.component, m.name);
         let requires = match &m.requires {
             Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
@@ -7389,6 +8338,105 @@ fn build_contracts(
         });
     }
     Ok(out)
+}
+
+/// Rename internal `instance__leaf` names to the boundary
+/// spelling `instance.leaf` across the emitted artifacts.
+fn rename_hierarchy(
+    instances: &[String],
+    ts: &mut TransitionSystem,
+    summaries: &mut [MethodSummary],
+    contracts: &mut [Contract],
+    caller_sites: &mut [CallerSite],
+) {
+    let rn = |name: &str| -> String {
+        let mut out = name.to_string();
+        for inst in instances {
+            out = out.replace(&format!("{inst}__"), &format!("{inst}."));
+        }
+        out
+    };
+    let re = |e: &Expr| -> Expr { e.rename(&|n| rn(n)) };
+    for v in &mut ts.state {
+        v.name = rn(&v.name);
+    }
+    for v in &mut ts.inputs {
+        v.name = rn(&v.name);
+    }
+    for (n, e) in &mut ts.init {
+        *n = rn(n);
+        *e = re(e);
+    }
+    for a in &mut ts.step {
+        a.target = rn(&a.target);
+        a.expr = re(&a.expr);
+    }
+    for c in &mut ts.constraints {
+        *c = re(c);
+    }
+    for (n, e) in &mut ts.next_state {
+        *n = rn(n);
+        *e = re(e);
+    }
+    for (n, e) in &mut ts.outputs {
+        *n = rn(n);
+        *e = re(e);
+    }
+    ts.leaves = ts
+        .leaves
+        .iter()
+        .map(|(n, e)| (rn(n), re(e)))
+        .collect();
+    for (_, e) in &mut ts.obligations {
+        *e = re(e);
+    }
+    if let Some(inv) = &mut ts.auto_invariant {
+        *inv = re(inv);
+    }
+    for summary in summaries.iter_mut() {
+        summary.name = rn(&summary.name);
+        summary.called_input = rn(&summary.called_input);
+        for (_, leaves) in &mut summary.arg_inputs {
+            for (_, input) in leaves {
+                *input = rn(input);
+            }
+        }
+        summary.input_sorts = summary
+            .input_sorts
+            .iter()
+            .map(|(n, s)| (rn(n), *s))
+            .collect();
+        for (_, e) in &mut summary.ret_exprs {
+            *e = re(e);
+        }
+        summary.rdy = re(&summary.rdy);
+        summary.pre = summary
+            .pre
+            .iter()
+            .map(|(n, e)| (rn(n), re(e)))
+            .collect();
+        summary.post = summary
+            .post
+            .iter()
+            .map(|(n, e)| (rn(n), re(e)))
+            .collect();
+    }
+    for contract in contracts.iter_mut() {
+        contract.method = rn(&contract.method);
+        contract.requires = re(&contract.requires);
+        contract.ensures = re(&contract.ensures);
+    }
+    for site in caller_sites.iter_mut() {
+        site.field = rn(&site.field);
+        site.attempt = re(&site.attempt);
+        for (_, e) in &mut site.arg_leaves {
+            *e = re(e);
+        }
+        site.ok_input = rn(&site.ok_input);
+        for (_, input, _) in &mut site.ret_inputs {
+            *input = rn(input);
+        }
+    }
 }
 
 /// Encode one component from source text to a transition
@@ -7590,9 +8638,15 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     // subcomponent handles refuse by name (hierarchy is C2).
     for f in &comp.fields {
         if let FieldKind::Plain { ty } = &f.kind {
-            match (ty, cfg.config_values.get(&f.name)) {
+            let config_value = cfg.config_values.get(&f.name).or_else(|| {
+                f.name
+                    .split_once("__")
+                    .and_then(|(_, rest)| cfg.config_values.get(rest))
+            });
+            match (ty, config_value) {
                 (Some(ty), Some(text)) => {
                     lower.shape("plain-config-field");
+                    lower.subst = owner_subst(&comp, &f.name);
                     let e: syn::Expr = syn::parse_str(text).map_err(|e| {
                         format!("config value for {}: {e}", f.name)
                     })?;
@@ -7633,6 +8687,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     // State defaults: fold literal defaults into init.
     for f in &comp.fields {
         if let (FieldKind::State { ty, .. }, Some(default)) = (&f.kind, &f.default) {
+            lower.subst = owner_subst(&comp, &f.name);
             lower.suppress_obligations = true;
             if let Ok(v) = lower.expr(default, &Expr::Bool(true)) {
                 for (suffix, sort) in leaf_spec(ty) {
@@ -7664,16 +8719,31 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         match m.kind {
             MethodKind::Once => actions.push(Action {
                 name: m.name.clone(),
-                // Elaborator node display: component.block;
-                // tie-break is smallest display, so this
-                // spelling is schedule-significant.
-                display: format!("{}.{}", cfg.component, m.name),
+                // Elaborator node display: component.block
+                // (instance.block in a hierarchy); tie-break
+                // is smallest display, so this spelling is
+                // schedule-significant.
+                display: action_display(&comp, cfg, &m.name),
                 method: mi,
                 family_idx: None,
                 site: 0,
                 sites: 1,
+                base: None,
             }),
             MethodKind::Callee => {
+                // Hierarchy: internal callees are reached
+                // only through bound caller sites; forwarded
+                // interfaces get actions below. Only the
+                // top's own callees are external here.
+                if !comp.instances.is_empty()
+                    && m.name
+                        .split_once("__")
+                        .is_some_and(|(owner, _)| {
+                            comp.instances.iter().any(|i| i == owner)
+                        })
+                {
+                    continue;
+                }
                 if m.family {
                     let summary = method_summary(&comp, &world, m);
                     let len = summary
@@ -7696,13 +8766,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         actions.push(Action {
                             name: m.name.clone(),
                             display: format!(
-                                "testbench({}.{}[{i}])",
-                                cfg.component, m.name
+                                "testbench({}[{i}])",
+                                action_display(&comp, cfg, &m.name)
                             ),
                             method: mi,
                             family_idx: Some(i),
                             site: 0,
                             sites: 1,
+                            base: None,
                         });
                     }
                 } else {
@@ -7711,19 +8782,43 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         actions.push(Action {
                             name: m.name.clone(),
                             display: format!(
-                                "testbench({}.{})",
-                                cfg.component, m.name
+                                "testbench({})",
+                                action_display(&comp, cfg, &m.name)
                             ),
                             method: mi,
                             family_idx: None,
                             site,
                             sites,
+                            base: None,
                         });
                     }
                 }
             }
             MethodKind::Commit | MethodKind::Plain => {}
         }
+    }
+    // Forwarded hierarchy interfaces are external actions
+    // named by the top caller field.
+    for (field, callee_name) in &comp.forwarded {
+        let mi = comp
+            .methods
+            .iter()
+            .position(|m| &m.name == callee_name)
+            .ok_or_else(|| format!("forwarded callee {callee_name} not found"))?;
+        if comp.methods[mi].family {
+            return err(format!(
+                "forwarded family callee {field} -> {callee_name} (named refusal)"
+            ));
+        }
+        actions.push(Action {
+            name: callee_name.clone(),
+            display: format!("testbench({}.{})", cfg.component, field),
+            method: mi,
+            family_idx: None,
+            site: 0,
+            sites: 1,
+            base: Some(field.clone()),
+        });
     }
     let summaries: Vec<Summary> = actions
         .iter()
@@ -7744,22 +8839,34 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             slot_vis.insert(f.name.clone(), v);
         }
     }
+    // Vis classes from every callee method (bound callees
+    // are not actions but their vis still orders setters
+    // against readers), then from actions.
+    let mut vis_sources: Vec<(Option<Vis>, Summary, String)> = comp
+        .methods
+        .iter()
+        .filter(|m| m.kind == MethodKind::Callee)
+        .map(|m| (m.vis, method_summary(&comp, &world, m), m.name.clone()))
+        .collect();
     for (ai, a) in actions.iter().enumerate() {
         let m = &comp.methods[a.method];
-        if let Some(v) = m.vis {
-            for (field, _, op) in &summaries[ai].touches {
+        vis_sources.push((m.vis, summaries[ai].clone(), m.name.clone()));
+    }
+    for (vis, summary, mname) in &vis_sources {
+        if let Some(v) = vis {
+            for (field, _, op) in &summary.touches {
                 if *op == Op::Set {
                     match slot_vis.get(field) {
-                        Some(existing) if *existing != v => {
+                        Some(existing) if existing != v => {
                             return err(format!(
                                 "conflicting vis classes for slot {field}: {} vs {} (declared on field / setting method {})",
                                 existing.name(),
                                 v.name(),
-                                m.name
+                                mname
                             ));
                         }
                         _ => {
-                            slot_vis.insert(field.clone(), v);
+                            slot_vis.insert(field.clone(), *v);
                         }
                     }
                 }
@@ -7930,11 +9037,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         "external callee calls occur at their derived-schedule points, at most one per site per tick, in schedule order"
             .to_string(),
     );
-    if comp
-        .fields
-        .iter()
-        .any(|f| matches!(f.kind, FieldKind::Caller { .. }))
-    {
+    if !comp.instances.is_empty() {
+        ts.assumptions.push(
+            "hierarchy flattened via construct() bind graph: internal caller sites resolve exactly to callee bodies under derived readiness; only forwarded interfaces are external; unbound subcomponent callees are not callable from the environment"
+                .to_string(),
+        );
+    }
+    let unbound_caller = comp.fields.iter().any(|f| {
+        matches!(f.kind, FieldKind::Caller { .. })
+            && !comp.binds.contains_key(&f.name)
+            && !comp.forwarded.contains_key(&f.name)
+    });
+    if unbound_caller {
         ts.assumptions.push(
             "caller-field downstream readiness and return values are environment inputs per textual site (composition contract is C2)"
                 .to_string(),
@@ -7981,6 +9095,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     // Commit blocks in declaration order.
     let mut commit_idx = 0usize;
     for m in comp.methods.iter().filter(|m| m.kind == MethodKind::Commit) {
+        lower.subst = owner_subst(&comp, &m.name);
         lower.shape("commit-block");
         lower.prefix = format!("__commit{commit_idx}_");
         commit_idx += 1;
@@ -8022,6 +9137,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     for &ai in &order {
         let a = &actions[ai];
         let m = comp.methods[a.method].clone();
+        lower.subst = owner_subst(&comp, &m.name);
         lower.returned = Expr::Bool(false);
         lower.ret_val = None;
         lower.ret_ty = m.ret.clone();
@@ -8033,15 +9149,15 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
             MethodKind::Callee => {
                 lower.shape("callee-call");
-                let base = match (a.family_idx, a.sites) {
-                    (Some(i), _) => format!("{}_{i}", m.name),
-                    (None, 1) => m.name.clone(),
-                    (None, _) => format!("{}_site{}", m.name, a.site),
+                let base = match (&a.base, a.family_idx, a.sites) {
+                    (Some(b), _, _) => b.clone(),
+                    (None, Some(i), _) => format!("{}_{i}", m.name),
+                    (None, None, 1) => m.name.clone(),
+                    (None, None, _) => format!("{}_site{}", m.name, a.site),
                 };
                 let called = lower.add_input(format!("{base}_called"), Sort::Bool);
                 // Guard + exact derived rdy, evaluated at the
                 // call's schedule point.
-                let mut legality: Vec<Expr> = Vec::new();
                 lower.prefix = format!("__callee_{base}_");
                 if let Some(fp) = &m.family_param {
                     let v = Val::scalar(
@@ -8051,70 +9167,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     lower.params.insert(lower.mangle(fp));
                     lower.define_local(fp, v, &called);
                 }
-                if let Some(g) = &m.guard {
-                    lower.shape("callee-guard");
-                    lower.oblig_prefix = "guard-".to_string();
-                    lower.in_guard = true;
-                    let gv = lower.expr(g, &Expr::Bool(true))?;
-                    lower.in_guard = false;
-                    lower.oblig_prefix = String::new();
-                    legality.push(gv.expr());
-                }
-                let analysis = rdy_analysis(&comp, &world, &m);
-                for (field, elem) in &analysis.slot_checks {
-                    let elem = elem.resolve(a.family_idx);
-                    let fam = comp
-                        .fields
-                        .iter()
-                        .find(|f| &f.name == field)
-                        .and_then(|f| lower.family_len_of(f));
-                    let elems: Vec<Option<usize>> = match (elem, fam) {
-                        (Elem::Index(i), _) => vec![Some(i)],
-                        (Elem::Family, _) => vec![a.family_idx],
-                        (_, Some(n)) => (0..n).map(Some).collect(),
-                        _ => vec![None],
-                    };
-                    for e in elems {
-                        let valid = lower.slot_valid(field, e, None);
-                        let consumed = lower.slot_consumed(field, e, None);
-                        legality.push(Expr::or(vec![valid.not(), consumed]));
-                    }
-                }
-                for (field, elem, initial, segment_max) in &analysis.batch_checks {
-                    let elem = elem.resolve(a.family_idx);
-                    let fam = comp
-                        .fields
-                        .iter()
-                        .find(|f| &f.name == field)
-                        .and_then(|f| lower.family_len_of(f));
-                    let elems: Vec<Option<usize>> = match (elem, fam) {
-                        (Elem::Index(i), _) => vec![Some(i)],
-                        (Elem::Family, _) => vec![a.family_idx],
-                        (_, Some(n)) => (0..n).map(Some).collect(),
-                        _ => vec![None],
-                    };
-                    for e in elems {
-                    let cap = match comp
-                        .fields
-                        .iter()
-                        .find(|f| &f.name == field)
-                        .map(|f| &f.kind)
-                    {
-                        Some(FieldKind::Batch { cap, .. }) => *cap,
-                        _ => 0,
-                    };
-                    if *initial > 0 {
-                        let len = lower.batch_len(field, e, None);
-                        legality.push(Expr::ule(
-                            Expr::add(len, Expr::int(*initial as i128)),
-                            Expr::int(cap as i128),
-                        ));
-                    }
-                    if *segment_max > cap {
-                        legality.push(Expr::Bool(false));
-                    }
-                    }
-                }
+                let legality = lower.callee_legality(&m, a.family_idx)?;
                 if !legality.is_empty() {
                     lower.constraints.push(Expr::implies(
                         called.clone(),
@@ -8238,6 +9291,13 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     if !contracts.is_empty() {
         lower.shapes.insert("contract".to_string());
     }
+    if !comp.instances.is_empty() {
+        lower.shapes.insert("hierarchy-flattened".to_string());
+        lower.shapes.insert("bind-graph".to_string());
+        if !comp.forwarded.is_empty() {
+            lower.shapes.insert("forwarded-interface".to_string());
+        }
+    }
     if !lower.caller_site_records.is_empty() {
         lower.shapes.insert("caller-site-record".to_string());
     }
@@ -8259,8 +9319,12 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         ts.leaves.insert(n.clone(), e.clone());
     }
 
-    let caller_sites = lower.caller_site_records.clone();
+    let mut caller_sites = lower.caller_site_records.clone();
     drop(lower);
+    let mut contracts = contracts;
+    if !comp.instances.is_empty() {
+        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites);
+    }
     Ok(Encoded {
         ts,
         invariant: comp.invariant,

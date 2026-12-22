@@ -159,3 +159,52 @@ re-drive (cycle 0 enq accepted, ensures violated);
 vacuous `requires(false)` caught by cover, vacuous
 `ensures(true)` caught by non-triviality; wrong contract
 at a site refused by name.
+
+## G2 — hierarchy encoding (bind-graph flattening)
+
+Choice, recorded: exact flattening, not contract
+abstraction in the encoding. A top with `CompHandle`
+subcomponent fields merges subcomponent fields/methods
+under `instance.` names (per-instance generic
+substitution from the handle type, e.g. queue depth 2 in
+the pipeline vs 4 in the standalone corpus), parses the
+`bind()` graph from `construct()`, and resolves each
+internal caller site exactly to the bound callee body
+under its derived readiness at the call point (`try_call`
+executes under attempt ∧ ok and returns `Some(ret)` iff
+ok; `call` constrains attempt ⇒ ok; `rdy()` is the
+legality formula). Summary touches expand through bound
+calls, so vis edges order caller actions against callee
+readers over the union schedule. A top caller field used
+by a top method is an internal bound site; one no top
+method touches is the forwarded external interface.
+Contracts compose at the proof level (G1/G3); the
+encoding itself loses nothing. One hierarchy level:
+nested hierarchy, formal attributes on a subcomponent
+struct, dynamic-index family bound sites, and forwarded
+family interfaces refuse by name. A broken bind
+(nonexistent callee, arg/ret shape mismatch, family
+mismatch, double bind) refuses by name.
+
+Differential gate before proof, encoded tick vs simulator
+in schedule order: TopCL 1600 cycles (random send
+attempts), BufferValidReadyCL 1600 cycles (random
+enq/deq/peek), TopPipelineCL 40 cycles at the demo
+program (retires 14, final r3 = 9; schedule
+execute → fetch → decode → status). The differential
+caught and fixed a pre-existing encoder defect:
+unit-variant enum equality compared placeholder scalars
+(every variant equal), so fetch halted on the first
+instruction; composite equality now compares all leaves
+including `.tag`.
+
+Census: 55/56 corpus components encode; only
+FpDivSqrtCL refuses (data-dependent loop). Discharge at
+the corpus specialization, BMC-6 over all obligation
+classes, both solvers: TopCL clean (z3 0.17 s, cvc5
+0.61 s), BufferValidReadyCL clean (0.07/0.08 s),
+TopPipelineCL clean (0.18/4.58 s, Halt imem). State /
+step sizes: TopCL 30/52, BufferValidReadyCL 6/15,
+TopPipelineCL 283/556. Caller-environment inputs are
+gone inside the tops: the only inputs are the forwarded
+interfaces (`send_called`; `enq/deq/peek`; `status_called`).

@@ -49,12 +49,10 @@ fn g1_corpus_census() {
         }
     }
     println!("census: {ok}/{} encoded, refused {refused:?}", STDLIB_CORPUS.len());
-    // Refusals: hierarchy/composition (C2 scope) plus
-    // FpDivSqrtCL's data-dependent normalization loop.
-    assert_eq!(
-        refused,
-        vec!["TopCL", "BufferValidReadyCL", "TopPipelineCL", "FpDivSqrtCL"]
-    );
+    // Only refusal: FpDivSqrtCL's data-dependent
+    // normalization loop. Hierarchy tops encode since C2 G2
+    // (bind-graph flattening).
+    assert_eq!(refused, vec!["FpDivSqrtCL"]);
 }
 
 // ---------- G1: generic legal-input stepping ----------
@@ -664,7 +662,7 @@ fn g2_safety_corpus() {
         proven.len(),
         bmc_clean.len()
     );
-    assert_eq!(refused, vec!["TopCL", "BufferValidReadyCL", "TopPipelineCL", "FpDivSqrtCL"]);
+    assert_eq!(refused, vec!["FpDivSqrtCL"]);
     // IncrStage req+1 overflows at u64::MAX: genuine, reachable.
     assert_eq!(bmc_sat, vec!["IncrStage"]);
     assert_eq!(
@@ -697,6 +695,9 @@ fn g2_safety_corpus() {
                 // BMC timeouts are load-sensitive; these
                 // discharge clean on an idle machine (see
                 // verdict table) but may time out under load.
+                "TopCL",
+                "BufferValidReadyCL",
+                "TopPipelineCL",
                 "GearboxCL",
                 "ChiselLockingArbiterCL",
                 "ChiselLockingRrArbiterCL",
