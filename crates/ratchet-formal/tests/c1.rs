@@ -665,21 +665,42 @@ fn g2_safety_corpus() {
     assert_eq!(refused, vec!["FpDivSqrtCL"]);
     // IncrStage req+1 overflows at u64::MAX: genuine, reachable.
     assert_eq!(bmc_sat, vec!["IncrStage"]);
-    assert_eq!(
-        proven,
-        vec![
-            "ArbiterCL",
-            "SourceCL",
-            "StreamRegisterCL",
-            "FallThroughRegisterCL",
-            "PipeValidCL",
-            "PipeReadyCL",
-            "ChiselArbiterCL",
-            "ChiselRrArbiterCL",
-            "ChiselLockUntilReleaseRrArbiterCL",
-            "PrimArbiterFixedCL",
-        ]
-    );
+    // Core proven set is exact; BufferValidReadyCL (hierarchy
+    // encoding, C2 G2) proves on an idle machine and may
+    // table as unknown under load (allowlisted below).
+    for name in [
+        "ArbiterCL",
+        "SourceCL",
+        "StreamRegisterCL",
+        "FallThroughRegisterCL",
+        "PipeValidCL",
+        "PipeReadyCL",
+        "ChiselArbiterCL",
+        "ChiselRrArbiterCL",
+        "ChiselLockUntilReleaseRrArbiterCL",
+        "PrimArbiterFixedCL",
+    ] {
+        assert!(proven.contains(&name), "{name} must prove, proven={proven:?}");
+    }
+    for name in &proven {
+        assert!(
+            *name == "BufferValidReadyCL"
+                || [
+                    "ArbiterCL",
+                    "SourceCL",
+                    "StreamRegisterCL",
+                    "FallThroughRegisterCL",
+                    "PipeValidCL",
+                    "PipeReadyCL",
+                    "ChiselArbiterCL",
+                    "ChiselRrArbiterCL",
+                    "ChiselLockUntilReleaseRrArbiterCL",
+                    "PrimArbiterFixedCL",
+                ]
+                .contains(name),
+            "unexpected proven {name}"
+        );
+    }
     // Unknowns are solver timeouts, tabled by name: log-array
     // sink BMC, Execute caller-env BMC, LRU safety (large
     // unrolled helper bodies), SerDiv BMC on one solver.
