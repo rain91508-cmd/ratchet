@@ -12,17 +12,15 @@ cover-directed generation. Code: `crates/ratchet-formal/src/crg.rs`
 
 Out of scope, named boundary: UVM (classes, sequences, phases,
 factory, TLM), an SV front-end, DPI, testbench concurrency
-(mailbox/semaphore/event/process), SV emission of assertions
-Assume properties are consumed as generation
-constraints, and callee contract requires predicates (C2,
-landed during the G5 gate) are consumed per call site by
-Campaign::from_encoded.
-set/paths, timeout, agreement policy) is owned by the formal
-layer config work; this stream measures per-engine sampling
-behaviour (G1 below) as data for that config and otherwise uses
-the existing `RATCHET_FORMAL_Z3` / `RATCHET_FORMAL_CVC5`
-environment paths (bitwuzla analogously
-`RATCHET_FORMAL_BITWUZLA`, measurement only).
+(mailbox/semaphore/event/process), and SV emission of
+assertions (C3). Assume properties are consumed as
+generation constraints, and callee contract requires
+predicates (C2, landed during the G5 gate) are consumed
+per call site by Campaign::from_encoded. Solver-selection
+configuration (engine set/paths, timeout, agreement
+policy) is owned by the formal layer config work (Gate S,
+consumed at G5); this stream measures per-engine sampling
+behaviour (G1 below) as data for that config.
 
 ## Sampling algorithm
 
