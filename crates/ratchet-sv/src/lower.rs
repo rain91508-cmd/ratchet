@@ -194,6 +194,39 @@ impl<'w> Resolver<'w> {
         }
     }
 
+    /// Width from a `Bits::<W>` turbofish segment in a path, where
+    /// W may be a literal, a const expression, or a bare
+    /// const-generic ident (which syn parses as a type argument).
+    pub fn bits_width(&self, path: &syn::Path, subst: &Subst) -> Option<u32> {
+        for seg in &path.segments {
+            if seg.ident != "Bits" {
+                continue;
+            }
+            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                for a in &ab.args {
+                    let v = match a {
+                        syn::GenericArgument::Const(e) => self.const_eval(e, subst),
+                        syn::GenericArgument::Type(Type::Path(p)) if p.path.segments.len() == 1 => {
+                            let name = p.path.segments[0].ident.to_string();
+                            subst
+                                .consts
+                                .get(&name)
+                                .or_else(|| self.cfg.const_params.get(&name))
+                                .map(|v| *v as i128)
+                        }
+                        _ => None,
+                    };
+                    if let Some(v) = v {
+                        if (1..=512).contains(&v) {
+                            return Some(v as u32);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn generic_args(
         &self,
         seg: &syn::PathSegment,
@@ -204,7 +237,34 @@ impl<'w> Resolver<'w> {
         if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
             for arg in &ab.args {
                 match arg {
-                    syn::GenericArgument::Type(t) => tys.push(self.resolve_type(t, subst)?),
+                    syn::GenericArgument::Type(t) => {
+                        // syn parses a bare const-generic ident
+                        // (`Bits<W>`, `Foo<W>`) as a type argument;
+                        // if it names a const in the specialization
+                        // (and not a type parameter), it is one.
+                        let const_ident = match t {
+                            Type::Path(p) if p.path.segments.len() == 1 => {
+                                let seg = &p.path.segments[0];
+                                let name = seg.ident.to_string();
+                                if matches!(seg.arguments, syn::PathArguments::None)
+                                    && !subst.types.contains_key(&name)
+                                {
+                                    subst
+                                        .consts
+                                        .get(&name)
+                                        .or_else(|| self.cfg.const_params.get(&name))
+                                        .copied()
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        match const_ident {
+                            Some(v) => consts.push(v),
+                            None => tys.push(self.resolve_type(t, subst)?),
+                        }
+                    }
                     syn::GenericArgument::Const(e) => {
                         let v = self.const_eval(e, subst).ok_or_else(|| {
                             EmitError(format!(
@@ -281,7 +341,7 @@ impl<'w> Resolver<'w> {
                     }
                     "CompHandle" => {
                         return err(
-                            "hierarchy: CompHandle subcomponent field — module instances/bind wiring are P2, single-component P1 cannot lower it (named hole)",
+                            "hierarchy: CompHandle subcomponent field — single-component emit() cannot lower it; use emit_design() for hierarchy (P2, instances/bind wiring)",
                         )
                     }
                     _ => {}
@@ -334,10 +394,10 @@ impl<'w> Resolver<'w> {
                         if let Some(sd) = self.world.structs.get(&name) {
                             if sd.component.is_some() {
                                 return err(format!(
-                                    "hierarchy: embedded component {name} by value — module instances are P2 (named hole)"
+                                    "hierarchy: embedded component {name} by value is not lowerable (hold a CompHandle and use emit_design(); named hole)"
                                 ));
                             }
-                            let sub = self.def_subst(&sd.generics, args, consts, &name)?;
+                            let sub = self.def_subst(&sd.generics, args, consts, &name, subst)?;
                             let mut fields = Vec::new();
                             for f in &sd.fields {
                                 fields.push((
@@ -348,7 +408,7 @@ impl<'w> Resolver<'w> {
                             return Ok(Ty::Struct { name, fields });
                         }
                         if let Some(ed) = self.world.enums.get(&name) {
-                            let sub = self.def_subst(&ed.generics, args, consts, &name)?;
+                            let sub = self.def_subst(&ed.generics, args, consts, &name, subst)?;
                             let mut variants = Vec::new();
                             for (vn, payload) in &ed.variants {
                                 let mut ps = Vec::new();
@@ -378,6 +438,7 @@ impl<'w> Resolver<'w> {
         args: Vec<Ty>,
         consts: Vec<i64>,
         name: &str,
+        subst: &Subst,
     ) -> Result<Subst, EmitError> {
         let (tparams, cparams) = generic_params(generics);
         let mut sub = Subst::default();
@@ -386,6 +447,10 @@ impl<'w> Resolver<'w> {
             for (i, p) in tparams.iter().enumerate() {
                 if let Some(a) = args.get(i) {
                     sub.types.insert(p.clone(), a.clone());
+                } else if let Some(t) = subst.types.get(p) {
+                    // Bare generic struct/enum name inside a
+                    // specialized body (`CounterState { .. }`).
+                    sub.types.insert(p.clone(), t.clone());
                 } else if let Some(text) = self.cfg.type_params.get(p) {
                     let t: Type = syn::parse_str(text)
                         .map_err(|e| EmitError(format!("type_params[{p}] = `{text}`: {e}")))?;
@@ -404,6 +469,8 @@ impl<'w> Resolver<'w> {
         }
         for (i, p) in cparams.iter().enumerate() {
             if let Some(c) = consts.get(i) {
+                sub.consts.insert(p.clone(), *c);
+            } else if let Some(c) = subst.consts.get(p) {
                 sub.consts.insert(p.clone(), *c);
             } else if let Some(c) = self.cfg.const_params.get(p) {
                 sub.consts.insert(p.clone(), *c);
@@ -484,6 +551,9 @@ pub enum Shape {
     Caller {
         arg: Ty,
         ret: Ty,
+        /// Caller-array length (1 for a scalar caller field).
+        len: usize,
+        single: bool,
     },
     Plain {
         ty: Ty,
@@ -522,7 +592,7 @@ impl<'w> CompModel<'w> {
 }
 
 /// Syntactic head of a type: last path segment name + generic args.
-fn type_head(ty: &Type) -> Option<(String, Vec<Type>, Vec<Expr>)> {
+pub fn type_head(ty: &Type) -> Option<(String, Vec<Type>, Vec<Expr>)> {
     match ty {
         Type::Paren(p) => type_head(&p.elem),
         Type::Group(g) => type_head(&g.elem),
@@ -605,7 +675,7 @@ pub fn build_model<'w>(
                         }
                     } else if head == "PendingBatch" {
                         return err(format!(
-                            "pending field {}: array of PendingBatch is a named P1 hole (single batch only)",
+                            "pending field {}: array of PendingBatch is a named hole (single batch only)",
                             fd.name
                         ));
                     } else {
@@ -622,11 +692,33 @@ pub fn build_model<'w>(
                             check_no_usize(&elem, &format!("pending field {}", fd.name))?;
                             Shape::Pending { elem, len: 1, single: true }
                         }
-                        "PendingBatch" if args.len() == 1 && consts.len() == 1 => {
+                        "PendingBatch"
+                            if args.len() == 1 && consts.len() == 1
+                                || args.len() == 2 && consts.is_empty() =>
+                        {
                             let elem = resolver.resolve_type(&args[0], &subst)?;
                             check_no_usize(&elem, &format!("batch field {}", fd.name))?;
+                            // `PendingBatch<T, N>`: syn puts the
+                            // bare const ident N in the type args.
+                            let cap_expr = if consts.len() == 1 {
+                                consts[0].clone()
+                            } else {
+                                match &args[1] {
+                                    Type::Path(p) => Expr::Path(syn::ExprPath {
+                                        attrs: Vec::new(),
+                                        qself: None,
+                                        path: p.path.clone(),
+                                    }),
+                                    _ => {
+                                        return err(format!(
+                                            "batch field {}: capacity not constant",
+                                            fd.name
+                                        ))
+                                    }
+                                }
+                            };
                             let cap = resolver
-                                .const_eval(&consts[0], &subst)
+                                .const_eval(&cap_expr, &subst)
                                 .ok_or_else(|| {
                                     EmitError(format!(
                                         "batch field {}: capacity not constant",
@@ -656,7 +748,7 @@ pub fn build_model<'w>(
                                 Shape::Pending { elem, len, single: false }
                             } else if h2 == "PendingBatch" {
                                 return err(format!(
-                                    "pending field {}: Vec<PendingBatch> is a named P1 hole",
+                                    "pending field {}: Vec<PendingBatch> is a named hole",
                                     fd.name
                                 ));
                             } else {
@@ -683,22 +775,61 @@ pub fn build_model<'w>(
                     Shape::Next { elem, paired: None }
                 } else {
                     return err(format!(
-                        "next field {}: type must be Next<T> (array of Next is a named P1 hole)",
+                        "next field {}: type must be Next<T> (array of Next is a named hole)",
                         fd.name
                     ));
                 }
             }
             FieldClass::Caller => {
-                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                // Caller<A, R> | [Caller<A, R>; N] |
+                // Vec<Caller<A, R>> (frozen length from config).
+                let (elem_ty, len, single) = if let Type::Array(a) = &fd.ty {
+                    let len = resolver.const_eval(&a.len, &subst).ok_or_else(|| {
+                        EmitError(format!(
+                            "caller field {}: array length not constant",
+                            fd.name
+                        ))
+                    })? as usize;
+                    ((*a.elem).clone(), len, false)
+                } else {
+                    let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                    if head == "Vec" && args.len() == 1 {
+                        let len = cfg
+                            .field_lengths
+                            .get(&fd.name)
+                            .copied()
+                            .ok_or_else(|| {
+                                EmitError(format!(
+                                    "caller field {}: frozen Vec<Caller<A, R>> needs field_lengths[\"{}\"] in EmitConfig (elaboration length)",
+                                    fd.name, fd.name
+                                ))
+                            })?;
+                        (args[0].clone(), len, false)
+                    } else {
+                        (fd.ty.clone(), 1, true)
+                    }
+                };
+                let (head, args, _) = type_head(&elem_ty).unwrap_or_default();
                 if head == "Caller" && args.len() == 2 {
+                    if len == 0 {
+                        return err(format!(
+                            "caller field {}: caller array length must be >= 1",
+                            fd.name
+                        ));
+                    }
                     let arg = resolver.resolve_type(&args[0], &subst)?;
                     let ret = resolver.resolve_type(&args[1], &subst)?;
                     check_no_usize(&arg, &format!("caller field {} argument", fd.name))?;
                     check_no_usize(&ret, &format!("caller field {} return", fd.name))?;
-                    Shape::Caller { arg, ret }
+                    Shape::Caller {
+                        arg,
+                        ret,
+                        len,
+                        single,
+                    }
                 } else {
                     return err(format!(
-                        "caller field {}: caller arrays / non-Caller caller fields are P2 hierarchy (named hole)",
+                        "caller field {}: type must be Caller<A, R>, [Caller<A, R>; N], or Vec<Caller<A, R>>",
                         fd.name
                     ));
                 }
@@ -726,7 +857,7 @@ pub fn build_model<'w>(
                 let (head, _, _) = type_head(&fd.ty).unwrap_or_default();
                 if head == "CompHandle" {
                     return err(format!(
-                        "hierarchy: plain field {} holds a subcomponent handle — instances/bind/forwarding are P2 (named hole)",
+                        "hierarchy: plain field {} holds a subcomponent handle — single-component emit() cannot lower it; use emit_design() for hierarchy (P2)",
                         fd.name
                     ));
                 }
@@ -1380,6 +1511,12 @@ pub fn class_filter(sum: &mut BodySummary, model: &CompModel) {
 pub enum Phase {
     Once,
     Commit,
+    /// The initial COMMIT re-lowered over reset inputs (state
+    /// defaults, empty slots/batches, invalid next fields): CL
+    /// runs COMMIT before the first ONCE, so the async-reset
+    /// values are the commit transform of the defaults, computed
+    /// by this third combinational block into `*_rd` wires.
+    ResetCommit,
 }
 
 #[derive(Clone, Debug)]
@@ -1463,7 +1600,19 @@ pub enum CallForm {
 
 pub struct CallerSite {
     pub field: String,
-    pub prefix: String,
+    /// One port-group prefix per caller-array element (one entry
+    /// for a scalar caller field).
+    pub prefixes: Vec<String>,
+    /// (valid, arg) version temps per element. Port outputs are
+    /// assigned once at the end of the phase from these temps:
+    /// default-then-set directly on a port glitches 1->0->1 on
+    /// every always_comb re-execution, which oscillates forever
+    /// in event-driven simulation once ready/valid paths form a
+    /// block-level cycle across hierarchy modules. A single
+    /// end-of-phase assignment of an unchanged value is not an
+    /// event, so settling terminates; synthesis sees the same
+    /// combinational function.
+    pub temps: Vec<(String, Option<String>)>,
 }
 
 pub struct Emitter<'w> {
@@ -1476,11 +1625,30 @@ pub struct Emitter<'w> {
     pub cost_seen: HashSet<String>,
     pub ports: Vec<PortGroup>,
     pub caller_sites: HashMap<String, CallerSite>,
+    /// (port, temp, phase) end-of-phase port assignments.
+    pub port_assigns: Vec<(String, String, Phase)>,
     pub caller_site_order: Vec<String>,
     pub decls: Vec<(String, u32)>,
     pub once_defaults: Vec<String>,
     pub commit_defaults: Vec<String>,
+    pub reset_defaults: Vec<String>,
     pub assert_temps: Vec<(String, String)>,
+    /// Assertion temps from the reset-commit lowering, sampled
+    /// while `rst` is asserted (a fault in the initial COMMIT).
+    pub reset_assert_temps: Vec<(String, String)>,
+    /// Whether the reset-commit block is emitted (component has
+    /// commit blocks and the mutation is off).
+    pub reset_comb: bool,
+    /// State fields written by a commit block: their reset value
+    /// is the commit-transformed default (`*_rd`), not the
+    /// default itself. Fields no commit writes keep the plain
+    /// default / no-reset (Poison payload) behavior.
+    pub commit_state_writes: BTreeSet<String>,
+    /// Pending/batch fields whose payload a commit block writes
+    /// (set/push/peek_mut; phase-illegal in CL, lowered anyway):
+    /// only then is the payload register reset-loaded, preserving
+    /// the D5 no-reset payload semantics for legal shapes.
+    pub commit_payload_writes: BTreeSet<String>,
     pub counter: usize,
     pub phase: Phase,
     pub lines: Vec<String>,
@@ -1503,6 +1671,31 @@ pub fn is_simple_expr(e: &str) -> bool {
 impl<'w> Emitter<'w> {
     pub fn shape(&mut self, s: &str) {
         self.shapes.insert(s.to_string());
+    }
+
+    pub fn register_port_assign(&mut self, port: &str, temp: &str) {
+        if !self.port_assigns.iter().any(|(p, _, _)| p == port) {
+            self.port_assigns
+                .push((port.to_string(), temp.to_string(), self.phase));
+            self.shape("glitch-free-port-assign");
+        }
+    }
+
+    /// End-of-phase port assignments from version temps (see
+    /// CallerSite::temps).
+    pub fn emit_port_assigns(&mut self, phase: Phase) {
+        let assigns: Vec<(String, String)> = self
+            .port_assigns
+            .iter()
+            .filter(|(_, _, ph)| *ph == phase)
+            .map(|(p, t, _)| (p.clone(), t.clone()))
+            .collect();
+        if !assigns.is_empty() {
+            self.comment("port outputs from version temps");
+            for (port, temp) in assigns {
+                self.line(format!("{port} = {temp};"));
+            }
+        }
     }
 
     pub fn fresh(&mut self, prefix: &str) -> String {
@@ -1529,6 +1722,7 @@ impl<'w> Emitter<'w> {
         match self.phase {
             Phase::Once => &mut self.once_defaults,
             Phase::Commit => &mut self.commit_defaults,
+            Phase::ResetCommit => &mut self.reset_defaults,
         }
     }
 
@@ -1573,7 +1767,11 @@ impl<'w> Emitter<'w> {
             None => format!("({cond})"),
         };
         self.line(format!("{name} = {gated};"));
-        self.assert_temps.push((name, msg.to_string()));
+        if self.phase == Phase::ResetCommit {
+            self.reset_assert_temps.push((name, msg.to_string()));
+        } else {
+            self.assert_temps.push((name, msg.to_string()));
+        }
         self.shape("generated-assertion");
     }
 
@@ -1660,6 +1858,15 @@ impl<'w> Emitter<'w> {
         if w == 0 {
             return "1'b0".to_string();
         }
+        if len == 0 {
+            // Zero-length storage (e.g. SyncFifoCL<_, 0>): the
+            // select is on a never-taken guarded path (the CL
+            // index would fault); emit a zero literal of element
+            // width so the module still elaborates. The poison
+            // init-bit form (elem bool) reads 0, so the D5
+            // assertion still fires if the path is ever taken.
+            return int_literal(0, w);
+        }
         if len == 1 {
             return var.to_string();
         }
@@ -1693,7 +1900,9 @@ impl<'w> Emitter<'w> {
 
     pub fn elem_assign(&mut self, var: &str, idx: &Value, elem: &Ty, len: usize, rhs: &str) {
         let w = elem.width();
-        if w == 0 {
+        if w == 0 || len == 0 {
+            // Zero-length storage: never-taken guarded path, as
+            // in elem_select; there is no register to assign.
             return;
         }
         if len == 1 {
@@ -2002,6 +2211,7 @@ impl<'w> Emitter<'w> {
         let suf = match self.phase {
             Phase::Once => "v",
             Phase::Commit => "c",
+            Phase::ResetCommit => "rc",
         };
         let payload = match &f.shape {
             Shape::Pending { elem, .. } if elem.width() > 0 => {
@@ -2020,6 +2230,7 @@ impl<'w> Emitter<'w> {
         let suf = match self.phase {
             Phase::Once => "v",
             Phase::Commit => "c",
+            Phase::ResetCommit => "rc",
         };
         let entries = match &f.shape {
             Shape::Batch { elem, .. } if elem.width() > 0 => {
@@ -2034,6 +2245,7 @@ impl<'w> Emitter<'w> {
         let suf = match self.phase {
             Phase::Once => "v",
             Phase::Commit => "c",
+            Phase::ResetCommit => "rc",
         };
         let value = match &f.shape {
             Shape::Next { elem, .. } if elem.width() > 0 => Some(format!("{}_value_{suf}", f.name)),
@@ -2047,6 +2259,7 @@ impl<'w> Emitter<'w> {
         match self.phase {
             Phase::Once => format!("{}_q", f.name),
             Phase::Commit => format!("{}_c", f.name),
+            Phase::ResetCommit => format!("{}_rc", f.name),
         }
     }
 
@@ -2054,6 +2267,7 @@ impl<'w> Emitter<'w> {
         match self.phase {
             Phase::Once => format!("{}_init_q", f.name),
             Phase::Commit => format!("{}_init_c", f.name),
+            Phase::ResetCommit => format!("{}_init_rc", f.name),
         }
     }
 
@@ -2310,6 +2524,25 @@ impl<'w> Emitter<'w> {
                 return err(format!("const {name} is not elaboration-constant"));
             }
         }
+        // Bits::<W>::ZERO / ONES: width from the turbofish when
+        // no expected type carries it (helper bodies).
+        if matches!(segs.last().map(|s| s.as_str()), Some("ZERO") | Some("ONES"))
+            && segs.iter().any(|s| s == "Bits")
+        {
+            let w = match expected {
+                Some(Ty::Bits { w }) => Some(*w),
+                _ => self.resolver.bits_width(&p.path, &env.subst),
+            };
+            if let Some(w) = w {
+                self.shape("bits-construct");
+                let v = if segs.last().map(|s| s.as_str()) == Some("ONES") {
+                    -1
+                } else {
+                    0
+                };
+                return Ok(Value::new(int_literal(v, w), Ty::Bits { w }));
+            }
+        }
         // Enum unit variant / Bits::ZERO / qualified const.
         if let Some(exp) = expected {
             let s = self.const_lower(&Expr::Path(p.clone()), exp, &env.subst.clone())?;
@@ -2553,7 +2786,16 @@ impl<'w> Emitter<'w> {
             UnOp::Not(_) => {
                 let v = self.lower_expr(&u.expr, env, expected)?;
                 let ty = v.ty.clone();
-                Ok(Value::new(format!("(!({}))", v.expr), ty))
+                // Rust `!` is logical not on bool and bitwise
+                // not on Bits/integers (`!x` in pop_count_at_least
+                // complements the word); SV `!` would truncate
+                // to one bit.
+                if ty == Ty::Bool {
+                    Ok(Value::new(format!("(!({}))", v.expr), ty))
+                } else {
+                    self.shape("bitwise");
+                    Ok(Value::new(format!("(~({}))", v.expr), ty))
+                }
             }
             UnOp::Neg(_) => {
                 // Fold negative literals.
@@ -2770,6 +3012,52 @@ impl<'w> Emitter<'w> {
                     lhs.ty.describe(),
                     rhs.ty.describe()
                 ));
+            }
+            // Constant-fold unsigned comparisons that are
+            // decided by the type range (`level < DEPTH` at
+            // DEPTH=0, `x >= 0`): the literal form is a
+            // Verilator UNSIGNED warning-as-error, and the
+            // folded form is the exact semantics. Both-constant
+            // unsigned comparisons fold likewise.
+            if !ty.is_signed() && ty.is_int_like() && w < 128 {
+                let max: i128 = (1i128 << w) - 1;
+                let lc = const_of_expr(&lhs.expr);
+                let rc = const_of_expr(&rhs.expr);
+                let folded = match (lc, rc) {
+                    (Some(l), Some(r)) => Some(match b.op {
+                        BinOp::Eq(_) => l == r,
+                        BinOp::Ne(_) => l != r,
+                        BinOp::Lt(_) => l < r,
+                        BinOp::Le(_) => l <= r,
+                        BinOp::Gt(_) => l > r,
+                        _ => l >= r,
+                    }),
+                    (None, Some(0)) => match b.op {
+                        BinOp::Lt(_) => Some(false),
+                        BinOp::Ge(_) => Some(true),
+                        _ => None,
+                    },
+                    (None, Some(r)) if r == max => match b.op {
+                        BinOp::Le(_) => Some(true),
+                        BinOp::Gt(_) => Some(false),
+                        _ => None,
+                    },
+                    (Some(0), None) => match b.op {
+                        BinOp::Le(_) => Some(true),
+                        BinOp::Gt(_) => Some(false),
+                        _ => None,
+                    },
+                    (Some(l), None) if l == max => match b.op {
+                        BinOp::Ge(_) => Some(true),
+                        BinOp::Lt(_) => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(v) = folded {
+                    self.shape("comparison");
+                    return Ok(Value::bool_lit(v));
+                }
             }
             let expr = if ty.is_signed() && matches!(ty, Ty::Int { .. } | Ty::Isize) {
                 format!("($signed({}) {op_str} $signed({}))", lhs.expr, rhs.expr)
@@ -3593,6 +3881,9 @@ impl<'w> Emitter<'w> {
                         f.name
                     ),
                 );
+                if self.phase != Phase::Once {
+                    self.commit_payload_writes.insert(f.name.clone());
+                }
                 if let Some(pv) = &payload_var {
                     let pv = pv.clone();
                     self.elem_assign(&pv, &idx, &elem, len, &v.expr.clone());
@@ -3657,6 +3948,9 @@ impl<'w> Emitter<'w> {
                     &format!("({count_var} < {})", int_literal(cap as i128, cw)),
                     &format!("push() on full PendingBatch {} (cap {cap})", f.name),
                 );
+                if self.phase != Phase::Once {
+                    self.commit_payload_writes.insert(f.name.clone());
+                }
                 if let Some(ev) = &entries_var {
                     let ev = ev.clone();
                     let idx = Value::new(count_var.clone(), Ty::Int { w: cw, signed: false });
@@ -3724,7 +4018,7 @@ impl<'w> Emitter<'w> {
                 Ok(Value::new(value_var.unwrap_or_else(|| "1'b0".into()), elem))
             }
             "set" => {
-                if self.phase == Phase::Commit {
+                if self.phase != Phase::Once {
                     return err(format!(
                         "Next field {} written in #[commit] (phase rule: next written in ONCE only)",
                         f.name
@@ -3786,7 +4080,7 @@ impl<'w> Emitter<'w> {
             }
             "is_init" => Ok(Value::new(init_bit, Ty::Bool)),
             "set" => {
-                if self.phase != Phase::Commit {
+                if self.phase == Phase::Once {
                     return err(format!(
                         "Poison state {} written outside #[commit] (phase rule)",
                         f.name
@@ -3797,6 +4091,7 @@ impl<'w> Emitter<'w> {
                     .ok_or_else(|| EmitError("poison set() needs a value".into()))?;
                 let v = self.lower_expr(arg, env, Some(&elem))?;
                 let v = self.coerce(v, &elem)?;
+                self.commit_state_writes.insert(f.name.clone());
                 self.elem_assign(&data_var, &idx, &elem, len, &v.expr.clone());
                 self.elem_assign(&init_var, &idx, &Ty::Bool, len, "1'b1");
                 self.shape("poison-set");
@@ -3811,60 +4106,141 @@ impl<'w> Emitter<'w> {
         f: &Field,
         form: CallForm,
         arg_expr: Option<&Expr>,
+        idx: Option<Value>,
         span_key: &str,
         env: &mut Env,
     ) -> Result<Value, EmitError> {
-        let (arg_ty, ret_ty) = match &f.shape {
-            Shape::Caller { arg, ret } => (arg.clone(), ret.clone()),
+        if self.phase != Phase::Once {
+            // CL phase rule: #[commit] has no caller interfaces to
+            // call. Without this the reset-commit lowering would
+            // also drive the caller port group from a second comb
+            // block, so name it rather than emit multi-driven ports.
+            return err(format!(
+                "caller field {} used in #[commit] (phase rule: commit has no caller interfaces to call)",
+                f.name
+            ));
+        }
+        let (arg_ty, ret_ty, len, single) = match &f.shape {
+            Shape::Caller {
+                arg,
+                ret,
+                len,
+                single,
+            } => (arg.clone(), ret.clone(), *len, *single),
             _ => return err(format!("field {} is not a caller field", f.name)),
         };
+        if single && idx.is_some() {
+            return err(format!(
+                "caller field {} is scalar; indexing it is not lowerable",
+                f.name
+            ));
+        }
+        if !single && idx.is_none() {
+            return err(format!(
+                "caller array {} must be indexed at the call site ({}[i].try_call(..))",
+                f.name, f.name
+            ));
+        }
+        if !single {
+            self.shape("caller-array");
+        }
         let key = format!("{}|{span_key}", env.body_id);
         if !self.caller_sites.contains_key(&key) {
             let total = self.caller_site_count(&f.name);
-            let idx = self
+            let site_idx = self
                 .caller_sites
                 .values()
                 .filter(|s| s.field == f.name)
                 .count();
-            let prefix = if total <= 1 {
-                f.name.clone()
-            } else {
-                format!("{}_s{idx}", f.name)
-            };
-            self.ports.push(PortGroup {
-                prefix: prefix.clone(),
-                kind: PortKind::Caller,
-                name: f.name.clone(),
-                family_index: None,
-                site_index: if total <= 1 { None } else { Some(idx) },
-                arg_width: arg_ty.width(),
-                ret_width: ret_ty.width(),
-                arg_type: arg_ty.describe(),
-                ret_type: ret_ty.describe(),
-                rdy_only: form == CallForm::Rdy,
-            });
+            let mut prefixes = Vec::new();
+            for elem in 0..len {
+                let prefix = match (single, total <= 1) {
+                    (true, true) => f.name.clone(),
+                    (true, false) => format!("{}_s{site_idx}", f.name),
+                    (false, true) => format!("{}_{elem}", f.name),
+                    (false, false) => format!("{}_{elem}_s{site_idx}", f.name),
+                };
+                self.ports.push(PortGroup {
+                    prefix: prefix.clone(),
+                    kind: PortKind::Caller,
+                    name: f.name.clone(),
+                    family_index: None,
+                    caller_index: if single { None } else { Some(elem) },
+                    site_index: if total <= 1 { None } else { Some(site_idx) },
+                    arg_width: arg_ty.width(),
+                    ret_width: ret_ty.width(),
+                    arg_type: arg_ty.describe(),
+                    ret_type: ret_ty.describe(),
+                    rdy_only: form == CallForm::Rdy,
+                });
+                prefixes.push(prefix);
+            }
+            let mut temps: Vec<(String, Option<String>)> = Vec::new();
+            if form != CallForm::Rdy {
+                for prefix in &prefixes {
+                    let valid_temp = self.new_var("cvalid", &Ty::Bool);
+                    let arg_temp = if arg_ty.width() > 0 {
+                        Some(self.new_var("carg", &arg_ty))
+                    } else {
+                        None
+                    };
+                    self.register_port_assign(&format!("{prefix}_valid"), &valid_temp);
+                    if let Some(at) = &arg_temp {
+                        self.register_port_assign(&format!("{prefix}_arg"), at);
+                    }
+                    temps.push((valid_temp, arg_temp));
+                }
+            }
+            if !single && form != CallForm::Rdy {
+                // Per-site fired flag: exclusivity for the dynamic
+                // index decode (valid alone cannot witness it, the
+                // selected element varies).
+                let flag = format!("{}_s{site_idx}_fired", f.name);
+                self.decl(&flag, 1);
+                self.once_defaults.push(format!("{flag} = 1'b0;"));
+            }
             self.caller_sites.insert(
                 key.clone(),
                 CallerSite {
                     field: f.name.clone(),
-                    prefix,
+                    prefixes,
+                    temps,
                 },
             );
             self.caller_site_order.push(key.clone());
-            if form != CallForm::Rdy {
-                let prefix = self.caller_sites[&key].prefix.clone();
-                self.once_defaults.push(format!("{prefix}_valid = 1'b0;"));
-                if arg_ty.width() > 0 {
-                    self.once_defaults.push(format!(
-                        "{prefix}_arg = {};",
-                        int_literal(0, arg_ty.width())
-                    ));
-                }
-            }
         }
-        let site = self.caller_sites.get(&key).unwrap();
-        let prefix = site.prefix.clone();
-        let ready_in = format!("{prefix}_ready");
+        let prefixes = self.caller_sites.get(&key).unwrap().prefixes.clone();
+        let temps = self.caller_sites.get(&key).unwrap().temps.clone();
+        let site_idx = self
+            .ports
+            .iter()
+            .find(|g| g.prefix == prefixes[0])
+            .and_then(|g| g.site_index)
+            .unwrap_or(0);
+        // Dynamic index: bounds-assert and materialize once.
+        let idx_expr = match &idx {
+            Some(v) => {
+                self.bounds_assert(env, v, len, &format!("caller array {}", f.name));
+                Some(self.materialize(v.clone()).expr)
+            }
+            None => None,
+        };
+        let mux = |suffix: &str| -> String {
+            if single {
+                return format!("{}_{suffix}", prefixes[0]);
+            }
+            let idx_e = idx_expr.as_deref().unwrap();
+            let mut e = format!("{}_{suffix}", prefixes[len - 1]);
+            for elem in (0..len - 1).rev() {
+                e = format!(
+                    "(({idx_e} == {}) ? {}_{suffix} : {e})",
+                    int_literal(elem as i128, 32),
+                    prefixes[elem]
+                );
+            }
+            e
+        };
+        let ready_in = mux("ready");
         match form {
             CallForm::Rdy => {
                 self.shape("caller-rdy-site");
@@ -3873,7 +4249,9 @@ impl<'w> Emitter<'w> {
             CallForm::Call | CallForm::TryCall => {
                 // Evaluate the argument at the site, assert valid
                 // (aggregating loop/helper instances of this
-                // textual site; exclusivity asserted).
+                // textual site; exclusivity asserted). A caller
+                // array asserts valid only on the indexed element;
+                // arg is broadcast (meaningful only under valid).
                 let arg_val = match arg_expr {
                     Some(e) if arg_ty.width() > 0 => {
                         let v = self.lower_expr(e, env, Some(&arg_ty))?;
@@ -3885,21 +4263,51 @@ impl<'w> Emitter<'w> {
                     }
                     None => None,
                 };
-                self.assert_cond(
-                    env,
-                    &format!("(!{prefix}_valid)"),
-                    &format!(
-                        "caller site {prefix} evaluated more than once in a cycle (loop/helper instances of one textual site must be mutually exclusive in P1)"
-                    ),
-                );
-                self.line(format!("if (!{prefix}_valid) begin"));
-                self.indent += 1;
-                self.line(format!("{prefix}_valid = 1'b1;"));
-                if let Some(v) = &arg_val {
-                    self.line(format!("{prefix}_arg = {};", v.expr));
+                if single {
+                    let prefix = &prefixes[0];
+                    let (valid_temp, arg_temp) = &temps[0];
+                    self.assert_cond(
+                        env,
+                        &format!("(!{valid_temp})"),
+                        &format!(
+                            "caller site {prefix} evaluated more than once in a cycle (loop/helper instances of one textual site must be mutually exclusive)"
+                        ),
+                    );
+                    self.line(format!("if (!{valid_temp}) begin"));
+                    self.indent += 1;
+                    self.line(format!("{valid_temp} = 1'b1;"));
+                    if let (Some(v), Some(at)) = (&arg_val, arg_temp) {
+                        self.line(format!("{at} = {};", v.expr));
+                    }
+                    self.indent -= 1;
+                    self.line("end");
+                } else {
+                    let flag = format!("{}_s{site_idx}_fired", f.name);
+                    self.assert_cond(
+                        env,
+                        &format!("(!{flag})"),
+                        &format!(
+                            "caller array site {}[i] evaluated more than once in a cycle (loop/helper instances of one textual site must be mutually exclusive)",
+                            f.name
+                        ),
+                    );
+                    let idx_e = idx_expr.as_deref().unwrap();
+                    self.line(format!("if (!{flag}) begin"));
+                    self.indent += 1;
+                    self.line(format!("{flag} = 1'b1;"));
+                    for (elem, (valid_temp, arg_temp)) in temps.iter().enumerate() {
+                        self.line(format!(
+                            "if ({idx_e} == {}) {valid_temp} = 1'b1;",
+                            int_literal(elem as i128, 32)
+                        ));
+                        if let (Some(v), Some(at)) = (&arg_val, arg_temp) {
+                            self.line(format!("{at} = {};", v.expr));
+                        }
+                    }
+                    self.indent -= 1;
+                    self.line("end");
                 }
-                self.indent -= 1;
-                self.line("end");
+                let ret_in = mux("ret");
                 if form == CallForm::Call {
                     self.assert_cond(
                         env,
@@ -3911,7 +4319,7 @@ impl<'w> Emitter<'w> {
                     );
                     self.shape("caller-call-site");
                     if ret_ty.width() > 0 {
-                        Ok(Value::new(format!("{prefix}_ret"), ret_ty))
+                        Ok(Value::new(ret_in, ret_ty))
                     } else {
                         Ok(Value::new("1'b0", Ty::Unit))
                     }
@@ -3921,7 +4329,7 @@ impl<'w> Emitter<'w> {
                     if ret_ty.width() > 0 {
                         Ok(Value::new(
                             format!(
-                                "({ready_in} ? {{1'b1, {prefix}_ret}} : {})",
+                                "({ready_in} ? {{1'b1, {ret_in}}} : {})",
                                 int_literal(0, result_ty.width())
                             ),
                             result_ty,
@@ -3937,28 +4345,26 @@ impl<'w> Emitter<'w> {
     /// Textual caller-site count per field across all action and
     /// helper bodies in the supplied sources (for port naming).
     pub fn caller_site_count(&self, field: &str) -> usize {
-        // Counted once per emission via a thread-local-free cache
-        // in notes is overkill; bodies are small.
-        let mut count = 0;
-        let mut bodies: Vec<&syn::Block> = Vec::new();
-        for m in self
-            .model
-            .callees
-            .iter()
-            .chain(self.model.onces.iter())
-            .chain(self.model.commits.iter())
-            .chain(self.model.plains.iter())
-        {
-            bodies.push(&m.block);
-        }
-        for f in &self.world.fns {
-            bodies.push(&f.block);
-        }
-        for b in bodies {
-            count += count_caller_sites_block(b, field);
-        }
-        count.max(1)
+        caller_sites_in(self.world, &self.model.def.name, field).max(1)
     }
+}
+
+/// Textual `call`/`try_call`/`rdy` site count for one caller field
+/// of one component (0 = forwarded/external interface, no site in
+/// the component's own actions). Hierarchy wiring uses this to size
+/// the bound callee's `method_sites`: sites chain in program order
+/// inside the callee, one callee port group per caller site.
+pub fn caller_sites_in(world: &World, component: &str, field: &str) -> usize {
+    let mut count = 0;
+    for m in world.methods_of(component) {
+        if m.name != "construct" {
+            count += count_caller_sites_block(&m.block, field);
+        }
+    }
+    for f in &world.fns {
+        count += count_caller_sites_block(&f.block, field);
+    }
+    count
 }
 
 fn count_caller_sites_block(block: &syn::Block, field: &str) -> usize {
@@ -3977,6 +4383,18 @@ fn count_caller_sites_stmt(stmt: &Stmt, field: &str) -> usize {
             .as_ref()
             .map(|i| count_caller_sites_expr(&i.expr, field))
             .unwrap_or(0),
+        Stmt::Macro(m) => {
+            // assert!(self.retire.try_call(..).is_some(), "..")
+            let mut n = 0;
+            if let Ok(args) = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                .parse2(m.mac.tokens.clone())
+            {
+                for a in &args {
+                    n += count_caller_sites_expr(a, field);
+                }
+            }
+            n
+        }
         _ => 0,
     }
 }
@@ -3987,7 +4405,11 @@ fn count_caller_sites_expr(e: &Expr, field: &str) -> usize {
         Expr::MethodCall(mc) => {
             let m = mc.method.to_string();
             if matches!(m.as_str(), "call" | "try_call" | "rdy") {
-                if let Expr::Field(f) = &*mc.receiver {
+                let recv = match &*mc.receiver {
+                    Expr::Index(ix) => &*ix.expr,
+                    other => other,
+                };
+                if let Expr::Field(f) = recv {
                     if let (Expr::Path(p), syn::Member::Named(id)) = (&*f.base, &f.member) {
                         if p.path.is_ident("self") && id.to_string() == field {
                             n += 1;
@@ -4062,6 +4484,33 @@ fn count_caller_sites_expr(e: &Expr, field: &str) -> usize {
                 n += count_caller_sites_expr(e, field);
             }
         }
+        // `if let Some(v) = self.pv_deq.try_call(..)` (BufferValidReady
+        // forward): the scrutinee is an Expr::Let, not the If cond
+        // directly — missing it misclassifies the caller as forwarded.
+        Expr::Let(l) => n += count_caller_sites_expr(&l.expr, field),
+        Expr::Try(t) => n += count_caller_sites_expr(&t.expr, field),
+        Expr::Reference(r) => n += count_caller_sites_expr(&r.expr, field),
+        Expr::Index(ix) => {
+            n += count_caller_sites_expr(&ix.expr, field);
+            n += count_caller_sites_expr(&ix.index, field);
+        }
+        Expr::Field(f) => n += count_caller_sites_expr(&f.base, field),
+        Expr::Array(a) => {
+            for e in &a.elems {
+                n += count_caller_sites_expr(e, field);
+            }
+        }
+        Expr::Repeat(r) => n += count_caller_sites_expr(&r.expr, field),
+        Expr::Range(r) => {
+            if let Some(e) = &r.start {
+                n += count_caller_sites_expr(e, field);
+            }
+            if let Some(e) = &r.end {
+                n += count_caller_sites_expr(e, field);
+            }
+        }
+        Expr::Closure(c) => n += count_caller_sites_expr(&c.body, field),
+        Expr::Unsafe(u) => n += count_caller_sites_block(&u.block, field),
         _ => {}
     }
     n
@@ -4133,20 +4582,41 @@ impl<'w> Emitter<'w> {
                     }
                     FieldClass::Next => self.next_op(&field, &method, &args, env),
                     FieldClass::Caller => {
+                        if method == "len" {
+                            // Caller-array shape read: elaboration
+                            // constant (spec §3).
+                            if idx.is_some() {
+                                return err(format!(
+                                    "caller field {}: len() on an indexed element is not lowerable",
+                                    field.name
+                                ));
+                            }
+                            let len = match &field.shape {
+                                Shape::Caller { len, single, .. } if !single => *len,
+                                _ => {
+                                    return err(format!(
+                                        "caller field {}: len() needs a caller array",
+                                        field.name
+                                    ))
+                                }
+                            };
+                            self.shape("caller-array-len");
+                            return Ok(Value::new(int_literal(len as i128, 32), Ty::Usize));
+                        }
                         let form = match method.as_str() {
                             "call" => CallForm::Call,
                             "try_call" => CallForm::TryCall,
                             "rdy" => CallForm::Rdy,
                             _ => {
                                 return err(format!(
-                                    "caller field {} method {method} is not call/try_call/rdy",
+                                    "caller field {} method {method} is not call/try_call/rdy/len",
                                     field.name
                                 ))
                             }
                         };
                         let span = mc.method.span().start();
                         let key = format!("{}:{}", span.line, span.column);
-                        self.caller_op(&field, form, args.first(), &key, env)
+                        self.caller_op(&field, form, args.first(), idx, &key, env)
                     }
                     FieldClass::State => {
                         let ty = self.state_ty(&field);
@@ -4179,7 +4649,7 @@ impl<'w> Emitter<'w> {
         if let Expr::Path(p) = &*mc.receiver {
             if p.path.is_ident("self") && !env.locals.contains_key("self") {
                 if let Some(m) = self.model.plains.iter().find(|m| m.name == method).copied() {
-                    return self.inline_method(m, None, &args, env, expected);
+                    return self.inline_method(m, None, &args, env, expected, Some(&p.path));
                 }
                 return err(format!(
                     "self.{method}(...) is not a plain method of {} in the supplied sources",
@@ -4391,6 +4861,32 @@ impl<'w> Emitter<'w> {
                                 base.expr
                             )),
                         );
+                        Ok(t)
+                    }
+                    "wrapping_shl" | "wrapping_shr" => {
+                        // Rust wrapping shifts mask the shift
+                        // amount modulo the bit width; SV shifts
+                        // do not, so mask explicitly. Signed
+                        // wrapping_shr is arithmetic.
+                        let rhs = self.lower_expr(&args[0], env, Some(&Ty::Int { w: 32, signed: false }))?;
+                        let rhs = self.materialize(rhs);
+                        let masked = format!(
+                            "(({}) % {})",
+                            rhs.expr,
+                            int_literal(w as i128, rhs.width().max(1))
+                        );
+                        let expr = match (method, signed) {
+                            ("wrapping_shl", _) => {
+                                format!("(({}) << {masked})", base.expr)
+                            }
+                            (_, true) => {
+                                format!("($signed({}) >>> {masked})", base.expr)
+                            }
+                            _ => format!("(({}) >> {masked})", base.expr),
+                        };
+                        self.shape("wrapping-arithmetic");
+                        self.shape("shift");
+                        let t = self.temp(&ty, Some(&expr));
                         Ok(t)
                     }
                     "saturating_add" | "saturating_sub" | "saturating_mul" => {
@@ -4648,7 +5144,7 @@ impl<'w> Emitter<'w> {
                     .into_iter()
                     .find(|m| m.name == method && matches!(m.kind, MethodKind::Plain));
                 match m {
-                    Some(m) => self.inline_method(m, Some(base), args, env, expected),
+                    Some(m) => self.inline_method(m, Some(base), args, env, expected, None),
                     None => err(format!(
                         "method {method} on {name} not found in supplied sources (helper must be #[cl_pure] and supplied)"
                     )),
@@ -4698,30 +5194,15 @@ impl<'w> Emitter<'w> {
             {
                 let w = match expected {
                     Some(Ty::Bits { w }) => *w,
-                    _ => {
-                        // Turbofish width on the Bits segment.
-                        let mut found = None;
-                        for seg in &p.path.segments {
-                            if seg.ident == "Bits" {
-                                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-                                    for a in &ab.args {
-                                        if let syn::GenericArgument::Const(e) = a {
-                                            found = self
-                                                .resolver
-                                                .const_eval(e, &env.subst)
-                                                .map(|v| v as u32);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        found.ok_or_else(|| {
+                    _ => self
+                        .resolver
+                        .bits_width(&p.path, &env.subst)
+                        .ok_or_else(|| {
                             EmitError(
                                 "Bits constructor needs an expected Bits<N> type or turbofish"
                                     .into(),
                             )
-                        })?
-                    }
+                        })?,
                 };
                 self.shape("bits-construct");
                 return match last.as_str() {
@@ -4791,13 +5272,13 @@ impl<'w> Emitter<'w> {
                     .into_iter()
                     .find(|m| m.name == last && matches!(m.kind, MethodKind::Plain))
                 {
-                    return self.inline_method(m, None, &args, env, expected);
+                    return self.inline_method(m, None, &args, env, expected, Some(&p.path));
                 }
             }
             // Free helper fn.
             let qual = segs.join("::");
             if let Some(f) = self.world.find_fn(&qual).cloned() {
-                return self.inline_fn(&f, &args, env, expected);
+                return self.inline_fn(&f, &args, env, expected, Some(&p.path));
             }
             return err(format!(
                 "call to `{qual}`: no helper/constructor definition in supplied sources (helpers must be #[cl_pure] and supplied; recursion is excluded)"
@@ -4952,12 +5433,68 @@ impl<'w> Emitter<'w> {
 
     // ---- helper inlining ----
 
+    /// Explicit turbofish specialization at a helper call site
+    /// (`pure::ecc_encode::<8, 4, 12>(..)`, `uint_to_oh::<6>(..)`):
+    /// generic arguments in declaration order seed the helper's
+    /// substitution, overriding same-named caller consts. This is
+    /// the only source for const generics that appear solely in
+    /// the return type and are not unified from arguments.
+    fn turbofish_seed(&self, sig: &syn::Signature, path: Option<&syn::Path>, env: &Env) -> Subst {
+        let mut seed = Subst::default();
+        let Some(path) = path else { return seed };
+        let Some(seg) = path.segments.last() else {
+            return seed;
+        };
+        let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+            return seed;
+        };
+        let params: Vec<&syn::GenericParam> = sig
+            .generics
+            .params
+            .iter()
+            .filter(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
+            .collect();
+        for (param, arg) in params.iter().zip(ab.args.iter()) {
+            match (param, arg) {
+                (syn::GenericParam::Const(c), syn::GenericArgument::Const(e)) => {
+                    if let Some(v) = self.resolver.const_eval(e, &env.subst) {
+                        seed.consts.insert(c.ident.to_string(), v as i64);
+                    }
+                }
+                (syn::GenericParam::Const(c), syn::GenericArgument::Type(t)) => {
+                    // Bare const ident spelled as a type argument.
+                    if let Type::Path(p) = t {
+                        if p.path.segments.len() == 1 {
+                            let name = p.path.segments[0].ident.to_string();
+                            if let Some(v) = env
+                                .subst
+                                .consts
+                                .get(&name)
+                                .or_else(|| self.cfg.const_params.get(&name))
+                            {
+                                seed.consts.insert(c.ident.to_string(), *v);
+                            }
+                        }
+                    }
+                }
+                (syn::GenericParam::Type(t), syn::GenericArgument::Type(at)) => {
+                    if let Ok(ty) = self.resolver.resolve_type(at, &env.subst) {
+                        seed.types.insert(t.ident.to_string(), ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        seed
+    }
+
     fn inline_fn(
         &mut self,
         f: &FnDef,
         args: &[Expr],
         env: &mut Env,
         expected: Option<&Ty>,
+        path: Option<&syn::Path>,
     ) -> Result<Value, EmitError> {
         let key = format!("fn:{}", f.qual);
         if self.inline_stack.contains(&key) {
@@ -4967,7 +5504,10 @@ impl<'w> Emitter<'w> {
             ));
         }
         self.inline_stack.push(key);
-        let r = self.inline_body(&f.sig, &f.block, None, args, env, expected, &f.qual, None);
+        let seed = self.turbofish_seed(&f.sig, path, env);
+        let r = self.inline_body(
+            &f.sig, &f.block, None, args, env, expected, &f.qual, None, seed,
+        );
         self.inline_stack.pop();
         self.shape("pure-helper-inline");
         r
@@ -4980,6 +5520,7 @@ impl<'w> Emitter<'w> {
         args: &[Expr],
         env: &mut Env,
         expected: Option<&Ty>,
+        path: Option<&syn::Path>,
     ) -> Result<Value, EmitError> {
         let key = format!("method:{}:{}", env.body_id, m.name);
         // Component plain methods may be called from several
@@ -4997,8 +5538,9 @@ impl<'w> Emitter<'w> {
             Ty::Struct { name, .. } | Ty::Enum { name, .. } => Some(name.clone()),
             _ => None,
         });
+        let seed = self.turbofish_seed(&m.sig, path, env);
         let r = self.inline_body(
-            &m.sig, &m.block, receiver, args, env, expected, &m.name, self_type,
+            &m.sig, &m.block, receiver, args, env, expected, &m.name, self_type, seed,
         );
         self.inline_stack.pop();
         self.shape("pure-helper-inline");
@@ -5016,6 +5558,7 @@ impl<'w> Emitter<'w> {
         expected: Option<&Ty>,
         body_id: &str,
         self_type: Option<String>,
+        seed: Subst,
     ) -> Result<Value, EmitError> {
         // Collect typed params.
         let mut params: Vec<(String, Type, bool)> = Vec::new(); // name, ty, is_mut_ref
@@ -5046,11 +5589,14 @@ impl<'w> Emitter<'w> {
         // Evaluate arguments in caller env first (except &mut
         // aliases, which bind by reference).
         enum Bound {
-            Value(String, Value, Ty),
+            Value(String, Value, Ty, Option<i128>),
             Alias(String, Alias),
         }
         let mut bound: Vec<Bound> = Vec::new();
         let mut subst = env.subst.clone();
+        // Explicit turbofish wins over same-named caller consts.
+        subst.types.extend(seed.types);
+        subst.consts.extend(seed.consts);
         for ((pname, pty, is_mut_ref), arg) in params.iter().zip(args.iter()) {
             if *is_mut_ref {
                 let alias = self.arg_alias(arg, env)?;
@@ -5063,14 +5609,36 @@ impl<'w> Emitter<'w> {
                 }
                 bound.push(Bound::Alias(pname.clone(), alias));
             } else {
+                // A parameter bound to an elaboration constant
+                // (`crc_reflect(word, W as u32)`) keeps that fact:
+                // while-loop unroll bounds inside the helper are
+                // derived from it (`while i < width`).
+                let const_arg = self.resolver.const_eval(arg, &env.subst).or_else(|| {
+                    if let Expr::Path(p) = arg {
+                        if p.path.segments.len() == 1 {
+                            return env
+                                .const_locals
+                                .get(&p.path.segments[0].ident.to_string())
+                                .copied();
+                        }
+                    }
+                    None
+                });
                 let v = self.lower_expr(arg, env, None)?;
                 unify_type(pty, &v.ty, &mut subst, self);
                 let resolved = self
                     .resolver
                     .resolve_type(pty, &subst)
                     .unwrap_or_else(|_| v.ty.clone());
-                bound.push(Bound::Value(pname.clone(), v, resolved));
+                bound.push(Bound::Value(pname.clone(), v, resolved, const_arg));
             }
+        }
+        // Const generics appearing only in the return type
+        // (`ecc_encode -> EccEncoded<CW>`, `uint_to_oh -> Bits<N>`)
+        // unify from the caller's expected type when no turbofish
+        // supplied them.
+        if let (syn::ReturnType::Type(_, t), Some(exp)) = (&sig.output, expected) {
+            unify_type(t, exp, &mut subst, self);
         }
         let ret_ty = match &sig.output {
             syn::ReturnType::Default => Ty::Unit,
@@ -5116,11 +5684,14 @@ impl<'w> Emitter<'w> {
         }
         for b in bound {
             match b {
-                Bound::Value(pname, v, resolved) => {
+                Bound::Value(pname, v, resolved, const_arg) => {
                     let v = self.coerce(v.clone(), &resolved).unwrap_or(v);
                     let sv = self.new_var(&pname, &resolved);
                     if resolved.width() > 0 {
                         self.line(format!("{sv} = {};", v.expr));
+                    }
+                    if let Some(cv) = const_arg {
+                        env.const_locals.insert(pname.clone(), cv);
                     }
                     env.locals.insert(pname, Local { sv, ty: resolved });
                 }
@@ -5246,7 +5817,19 @@ pub fn field_full_ty(f: &Field) -> Ty {
         }
         Shape::Batch { elem, cap } => Ty::Batch(Box::new(elem.clone()), *cap),
         Shape::Next { elem, .. } => Ty::Next(Box::new(elem.clone())),
-        Shape::Caller { arg, ret } => Ty::Caller(Box::new(arg.clone()), Box::new(ret.clone())),
+        Shape::Caller {
+            arg,
+            ret,
+            len,
+            single,
+        } => {
+            let elem = Ty::Caller(Box::new(arg.clone()), Box::new(ret.clone()));
+            if *single {
+                elem
+            } else {
+                Ty::Array(Box::new(elem), *len)
+            }
+        }
         Shape::Plain { ty, .. } => ty.clone(),
     }
 }
@@ -5254,9 +5837,42 @@ pub fn field_full_ty(f: &Field) -> Ty {
 /// Infer generic substitutions from a parameter type pattern and a
 /// concrete argument type (simple structural unification).
 pub fn unify_type(pat: &Type, concrete: &Ty, subst: &mut Subst, em: &Emitter) {
+    // A bare const-generic ident in a generic argument: syn
+    // parses `Bits<N>` / `Foo<N>` with N as a type argument, so
+    // const positions must accept both spellings.
+    fn const_ident_of_type(t: &Type) -> Option<String> {
+        match t {
+            Type::Path(p) if p.path.segments.len() == 1 => {
+                let seg = &p.path.segments[0];
+                if matches!(seg.arguments, syn::PathArguments::None) {
+                    Some(seg.ident.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    fn bind_const(
+        type_args: &[Type],
+        const_args: &[Expr],
+        type_idx: usize,
+        const_idx: usize,
+        value: i64,
+        subst: &mut Subst,
+    ) {
+        if let Some(Expr::Path(cp)) = const_args.get(const_idx) {
+            subst.consts.entry(path_last(&cp.path)).or_insert(value);
+        } else if let Some(t) = type_args.get(type_idx) {
+            if let Some(cn) = const_ident_of_type(t) {
+                subst.consts.entry(cn).or_insert(value);
+            }
+        }
+    }
     match pat {
         Type::Reference(r) => unify_type(&r.elem, concrete, subst, em),
         Type::Paren(p) => unify_type(&p.elem, concrete, subst, em),
+        Type::Group(g) => unify_type(&g.elem, concrete, subst, em),
         Type::Path(p) => {
             let seg = p.path.segments.last().unwrap();
             let name = seg.ident.to_string();
@@ -5284,7 +5900,8 @@ pub fn unify_type(pat: &Type, concrete: &Ty, subst: &mut Subst, em: &Emitter) {
                     | "Caller"
                     | "Vec"
             ) || em.world.structs.contains_key(&name)
-                || em.world.enums.contains_key(&name);
+                || em.world.enums.contains_key(&name)
+                || em.world.aliases.contains_key(&name);
             if !known {
                 subst.types.entry(name).or_insert_with(|| concrete.clone());
                 return;
@@ -5314,23 +5931,63 @@ pub fn unify_type(pat: &Type, concrete: &Ty, subst: &mut Subst, em: &Emitter) {
                     if let Some(t) = type_args.first() {
                         unify_type(t, e, subst, em);
                     }
-                    if let Some(Expr::Path(cp)) = const_args.first() {
-                        let cn = path_last(&cp.path);
-                        subst.consts.entry(cn).or_insert(*cap as i64);
-                    }
+                    bind_const(&type_args, &const_args, 1, 0, *cap as i64, subst);
                 }
                 ("Bits", Ty::Bits { w }) => {
-                    if let Some(Expr::Path(cp)) = const_args.first() {
-                        let cn = path_last(&cp.path);
-                        subst.consts.entry(cn).or_insert(*w as i64);
+                    bind_const(&type_args, &const_args, 0, 0, *w as i64, subst);
+                }
+                _ => {
+                    // Payload struct/enum: unify definition field
+                    // types against the concrete fields, which is
+                    // where const generics live (`CounterState<W>`
+                    // vs a concrete `q: Bits<4>`, `EccEncoded<CW>`
+                    // vs `code_word: Bits<12>`).
+                    if let Ty::Struct {
+                        name: cname,
+                        fields,
+                    } = concrete
+                    {
+                        if *cname == name {
+                            if let Some(sd) = em.world.structs.get(&name).cloned() {
+                                for fd in &sd.fields {
+                                    if let Some((_, fty)) =
+                                        fields.iter().find(|(n, _)| *n == fd.name)
+                                    {
+                                        unify_type(&fd.ty, fty, subst, em);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ty::Enum {
+                        name: cname,
+                        variants,
+                    } = concrete
+                    {
+                        if *cname == name {
+                            if let Some(ed) = em.world.enums.get(&name).cloned() {
+                                for ((_, payload), (_, cpayload)) in
+                                    ed.variants.iter().zip(variants.iter())
+                                {
+                                    for ((_, pt), ct) in payload.iter().zip(cpayload.iter()) {
+                                        unify_type(pt, ct, subst, em);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                _ => {}
             }
         }
         Type::Array(a) => {
-            if let Ty::Array(e, _) = concrete {
+            if let Ty::Array(e, len) = concrete {
                 unify_type(&a.elem, e, subst, em);
+                if let Expr::Path(cp) = &a.len {
+                    subst
+                        .consts
+                        .entry(path_last(&cp.path))
+                        .or_insert(*len as i64);
+                }
             }
         }
         Type::Tuple(t) => {
@@ -5663,6 +6320,9 @@ impl<'w> Emitter<'w> {
             &format!("peek_mut() on invalid/consumed slot {}", f.name),
         );
         let v = self.coerce(value, &elem)?;
+        if self.phase != Phase::Once {
+            self.commit_payload_writes.insert(f.name.clone());
+        }
         if let Some(pv) = payload_var {
             self.elem_assign(&pv, &idx, &elem, len, &v.expr.clone());
         }
@@ -5710,6 +6370,9 @@ impl<'w> Emitter<'w> {
                             &format!("(!{valid_bit} || {consumed_bit})"),
                             &format!("set() on valid unconsumed slot {}", f.name),
                         );
+                        if self.phase != Phase::Once {
+                            self.commit_payload_writes.insert(f.name.clone());
+                        }
                         if let Some(pv) = payload_var {
                             self.elem_assign(&pv, &idx_v, &elem, len, &value.expr.clone());
                         }
@@ -5718,6 +6381,12 @@ impl<'w> Emitter<'w> {
                         Ok(())
                     }
                     FieldClass::Next => {
+                        if self.phase != Phase::Once {
+                            return err(format!(
+                                "Next field {} written in #[commit] (phase rule: next written in ONCE only)",
+                                f.name
+                            ));
+                        }
                         let (valid_var, value_var) = self.next_vars(&f);
                         if let Some(vv) = value_var {
                             self.line(format!("{vv} = {};", value.expr));
@@ -5742,7 +6411,7 @@ impl<'w> Emitter<'w> {
     ) -> Result<(), EmitError> {
         match f.class {
             FieldClass::State => {
-                if self.phase != Phase::Commit {
+                if self.phase == Phase::Once {
                     return err(format!(
                         "state field {} written outside #[commit] (phase rule: state written in COMMIT, next fields in ONCE)",
                         f.name
@@ -5754,6 +6423,7 @@ impl<'w> Emitter<'w> {
                     _ => ty.clone(),
                 };
                 let v = self.coerce(value, &inner)?;
+                self.commit_state_writes.insert(f.name.clone());
                 let var = self.state_var(f);
                 if inner.width() > 0 {
                     self.line(format!("{var} = {};", v.expr));
@@ -5784,7 +6454,7 @@ impl<'w> Emitter<'w> {
         value: Value,
         env: &mut Env,
     ) -> Result<(), EmitError> {
-        if self.phase != Phase::Commit {
+        if self.phase == Phase::Once {
             return err(format!(
                 "state field {} element written outside #[commit] (phase rule)",
                 f.name
@@ -5796,6 +6466,7 @@ impl<'w> Emitter<'w> {
             _ => return err(format!("state field {} is not an array", f.name)),
         };
         self.bounds_assert(env, &idx, len, &format!("state {}", f.name));
+        self.commit_state_writes.insert(f.name.clone());
         let var = self.state_var(f);
         match &elem {
             Ty::Poison(inner) => {
@@ -6210,7 +6881,28 @@ impl<'w> Emitter<'w> {
                 if p.path.segments.len() == 1 {
                     let var = p.path.segments[0].ident.to_string();
                     let init = env.const_locals.get(&var).copied();
-                    let rhs = self.resolver.const_eval(&b.right, &env.subst);
+                    let rhs = self.resolver.const_eval(&b.right, &env.subst).or_else(|| {
+                        // Bound is a const local / const-bound
+                        // helper parameter (`while i < width`).
+                        let mut r = &*b.right;
+                        loop {
+                            match r {
+                                Expr::Cast(c) => r = &c.expr,
+                                Expr::Paren(p) => r = &p.expr,
+                                Expr::Group(g) => r = &g.expr,
+                                _ => break,
+                            }
+                        }
+                        if let Expr::Path(p) = r {
+                            if p.path.segments.len() == 1 {
+                                return env
+                                    .const_locals
+                                    .get(&p.path.segments[0].ident.to_string())
+                                    .copied();
+                            }
+                        }
+                        None
+                    });
                     if let (Some(init), Some(rhs)) = (init, rhs) {
                         let bound = match b.op {
                             BinOp::Gt(_) if rhs == 0 => init,
@@ -6446,6 +7138,14 @@ impl<'w> Emitter<'w> {
                     .iter()
                     .map(|s| s.ident.to_string())
                     .collect();
+                if matches!(segs.last().map(|s| s.as_str()), Some("ZERO") | Some("ONES"))
+                    && segs.iter().any(|s| s == "Bits")
+                {
+                    return self
+                        .resolver
+                        .bits_width(&p.path, &env.subst)
+                        .map(|w| Ty::Bits { w });
+                }
                 if segs.len() == 1 {
                     let name = &segs[0];
                     if let Some(local) = env.locals.get(name) {
@@ -7192,12 +7892,17 @@ impl<'w> Emitter<'w> {
         } else {
             ready_parts.join(" && ")
         };
-        self.line(format!("{prefix}_ready = {ready_expr};"));
+        let ready_temp = self.new_var("rdy", &Ty::Bool);
+        self.line(format!("{ready_temp} = {ready_expr};"));
+        self.register_port_assign(&format!("{prefix}_ready"), &ready_temp);
         let ret_var = self.new_var("ret", &ret_ty);
+        if ret_ty.width() > 0 {
+            self.register_port_assign(&format!("{prefix}_ret"), &ret_var);
+        }
         let done = self.flag("done");
         env.return_var = Some((ret_var.clone(), ret_ty.clone()));
         env.done_flag = Some(done.clone());
-        self.line(format!("if ({prefix}_valid && {prefix}_ready) begin"));
+        self.line(format!("if ({prefix}_valid && {ready_temp}) begin"));
         self.indent += 1;
         self.lower_block_stmts_inner(&m.block, &mut env, false)?;
         if let Some(last) = m.block.stmts.last() {
@@ -7215,9 +7920,6 @@ impl<'w> Emitter<'w> {
         }
         self.indent -= 1;
         self.line("end");
-        if ret_ty.width() > 0 {
-            self.line(format!("{prefix}_ret = {ret_var};"));
-        }
         self.shape("callee-port-group");
         if family {
             self.shape("callee-family");
@@ -7310,7 +8012,11 @@ impl<'w> Emitter<'w> {
 
     fn lower_commit(&mut self, m: &MethodDef) -> Result<(), EmitError> {
         let mut env = Env::new(&m.name, &m.name, self.model.subst.clone());
-        self.comment(&format!("commit {}", m.name));
+        if self.phase == Phase::ResetCommit {
+            self.comment(&format!("commit {} (initial COMMIT, reset inputs)", m.name));
+        } else {
+            self.comment(&format!("commit {}", m.name));
+        }
         let done = self.flag("done");
         env.done_flag = Some(done.clone());
         env.return_var = Some((self.new_var("ret", &Ty::Unit), Ty::Unit));
@@ -7377,11 +8083,19 @@ impl<'w> Emitter<'w> {
                     self.decl(&format!("{}_q", field.name), w);
                     self.decl(&format!("{}_d", field.name), w);
                     self.decl(&format!("{}_c", field.name), w);
+                    if self.reset_comb {
+                        self.decl(&format!("{}_rc", field.name), w);
+                        self.decl(&format!("{}_rd", field.name), w);
+                    }
                     if *poison {
                         let iw = poison_init_width(ty);
                         self.decl(&format!("{}_init_q", field.name), iw);
                         self.decl(&format!("{}_init_d", field.name), iw);
                         self.decl(&format!("{}_init_c", field.name), iw);
+                        if self.reset_comb {
+                            self.decl(&format!("{}_init_rc", field.name), iw);
+                            self.decl(&format!("{}_init_rd", field.name), iw);
+                        }
                         self.shape("poison-no-reset");
                     }
                     self.shape("state-register");
@@ -7400,6 +8114,13 @@ impl<'w> Emitter<'w> {
                     self.decl(&format!("{}_payload_d", field.name), w);
                     self.decl(&format!("{}_payload_v", field.name), w);
                     self.decl(&format!("{}_payload_c", field.name), w);
+                    if self.reset_comb {
+                        self.decl(&format!("{}_valid_rc", field.name), lw);
+                        self.decl(&format!("{}_valid_rd", field.name), lw);
+                        self.decl(&format!("{}_consumed_rc", field.name), lw);
+                        self.decl(&format!("{}_payload_rc", field.name), w);
+                        self.decl(&format!("{}_payload_rd", field.name), w);
+                    }
                     self.shape("pending-slot");
                     if *len > 1 {
                         self.shape("pending-slot-array");
@@ -7416,6 +8137,12 @@ impl<'w> Emitter<'w> {
                     self.decl(&format!("{}_entries_d", field.name), w);
                     self.decl(&format!("{}_entries_v", field.name), w);
                     self.decl(&format!("{}_entries_c", field.name), w);
+                    if self.reset_comb {
+                        self.decl(&format!("{}_count_rc", field.name), cw + 1);
+                        self.decl(&format!("{}_count_rd", field.name), cw);
+                        self.decl(&format!("{}_entries_rc", field.name), w);
+                        self.decl(&format!("{}_entries_rd", field.name), w);
+                    }
                     self.shape("pending-batch");
                 }
                 Shape::Next { elem, paired } => {
@@ -7423,6 +8150,10 @@ impl<'w> Emitter<'w> {
                     self.decl(&format!("{}_valid_c", field.name), 1);
                     self.decl(&format!("{}_value_v", field.name), elem.width());
                     self.decl(&format!("{}_value_c", field.name), elem.width());
+                    if self.reset_comb {
+                        self.decl(&format!("{}_valid_rc", field.name), 1);
+                        self.decl(&format!("{}_value_rc", field.name), elem.width());
+                    }
                     if paired.is_some() {
                         self.shape("next-auto-commit");
                     } else {
@@ -7527,7 +8258,7 @@ impl<'w> Emitter<'w> {
                             }
                         }
                     }
-                    if *poison {
+                    if *poison && poison_init_width(ty) > 0 {
                         self.line(format!("{}_init_c = {}_init_q;", field.name, field.name));
                     }
                 }
@@ -7536,30 +8267,91 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    /// Reset-commit prologue: the `*_rc` versions start at the
+    /// construct/reset values the initial CL COMMIT sees — state
+    /// defaults (auto-commit is a no-op: every next field is
+    /// invalid), empty pending slots and batches, invalid next
+    /// fields. Payload/entry/value versions are tied to zero
+    /// rather than left x: CL has no payload there (peek/consume
+    /// on an empty slot faults, asserted in the reset block), and
+    /// a known-zero input keeps the `*_rd` reset values
+    /// constant-foldable for synthesis.
+    fn reset_prologue(&mut self) -> Result<(), EmitError> {
+        self.comment("initial COMMIT inputs: defaults, empty slots/batches, invalid next");
+        for field in &self.model.fields.clone() {
+            match &field.shape {
+                Shape::State { ty, poison, .. } => {
+                    if ty.width() > 0 {
+                        let lit = self.state_default_literal(field)?;
+                        self.line(format!("{}_rc = {};", field.name, lit));
+                    }
+                    if *poison && poison_init_width(ty) > 0 {
+                        self.line(format!("{}_init_rc = '0;", field.name));
+                    }
+                }
+                Shape::Pending { elem, .. } => {
+                    self.line(format!("{}_valid_rc = '0;", field.name));
+                    self.line(format!("{}_consumed_rc = '0;", field.name));
+                    if elem.width() > 0 {
+                        self.line(format!("{}_payload_rc = '0;", field.name));
+                    }
+                }
+                Shape::Batch { elem, .. } => {
+                    self.line(format!("{}_count_rc = '0;", field.name));
+                    if elem.width() > 0 {
+                        self.line(format!("{}_entries_rc = '0;", field.name));
+                    }
+                }
+                Shape::Next { elem, .. } => {
+                    self.line(format!("{}_valid_rc = 1'b0;", field.name));
+                    if elem.width() > 0 {
+                        self.line(format!("{}_value_rc = '0;", field.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn commit_finalize(&mut self) {
+        // (current version, destination version) suffixes: the
+        // ordinary commit comb finalizes _c -> _d (next register
+        // values); the reset-commit comb finalizes _rc -> _rd
+        // (async-reset values).
+        let (cur, dst) = match self.phase {
+            Phase::ResetCommit => ("rc", "rd"),
+            _ => ("c", "d"),
+        };
         self.comment("finalize next state");
         for field in &self.model.fields.clone() {
             match &field.shape {
                 Shape::State { ty, poison, .. } => {
                     if ty.width() > 0 {
-                        self.line(format!("{}_d = {}_c;", field.name, field.name));
+                        self.line(format!("{}_{dst} = {}_{cur};", field.name, field.name));
                     }
-                    if *poison {
-                        self.line(format!("{}_init_d = {}_init_c;", field.name, field.name));
+                    if *poison && poison_init_width(ty) > 0 {
+                        self.line(format!(
+                            "{}_init_{dst} = {}_init_{cur};",
+                            field.name, field.name
+                        ));
                     }
                 }
                 Shape::Pending { elem, .. } => {
                     if self.cfg.mutations.break_slot_equation {
-                        self.line(format!("{}_valid_d = {}_valid_c;", field.name, field.name));
+                        self.line(format!(
+                            "{}_valid_{dst} = {}_valid_{cur};",
+                            field.name, field.name
+                        ));
                     } else {
                         self.line(format!(
-                            "{}_valid_d = {}_valid_c & ~{}_consumed_c;",
+                            "{}_valid_{dst} = {}_valid_{cur} & ~{}_consumed_{cur};",
                             field.name, field.name, field.name
                         ));
                     }
                     if elem.width() > 0 {
                         self.line(format!(
-                            "{}_payload_d = {}_payload_c;",
+                            "{}_payload_{dst} = {}_payload_{cur};",
                             field.name, field.name
                         ));
                     }
@@ -7567,14 +8359,14 @@ impl<'w> Emitter<'w> {
                 Shape::Batch { elem, cap } => {
                     let cw = Ty::count_width(*cap);
                     self.line(format!(
-                        "{}_count_d = {}_count_c[{}:0];",
+                        "{}_count_{dst} = {}_count_{cur}[{}:0];",
                         field.name,
                         field.name,
                         cw - 1
                     ));
                     if elem.width() > 0 {
                         self.line(format!(
-                            "{}_entries_d = {}_entries_c;",
+                            "{}_entries_{dst} = {}_entries_{cur};",
                             field.name, field.name
                         ));
                     }
@@ -7634,6 +8426,7 @@ impl<'w> Emitter<'w> {
         schedule_names: &[String],
         once_lines: &[String],
         commit_lines: &[String],
+        reset_lines: &[String],
         cost: &CostReport,
     ) -> Result<String, EmitError> {
         let mut out = String::new();
@@ -7646,7 +8439,7 @@ impl<'w> Emitter<'w> {
             schedule_names.join(" -> ")
         ));
         out.push_str(
-            "// Async active-high rst (D9b): state defaults are reset values;\n// pending valid / batch count reset to 0; Poison registers have no reset\n// (D5) and payload registers are not reset. Equivalence is stated under\n// edge-aligned reset. Define RATCHET_SV_ASSERT for simulation fault\n// assertions (D3); synthesis wraps/truncates.\n",
+            "// Async active-high rst (D9b): CL runs COMMIT before the first\n// ONCE, so reset values are the commit transform of the defaults\n// (reset_phase computes *_rd from defaults / empty slots / invalid\n// next; state no commit writes resets to its default, Poison\n// payload and slot payload registers are otherwise not reset, D5).\n// Equivalence is stated under edge-aligned reset. Define\n// RATCHET_SV_ASSERT for simulation fault assertions (D3); synthesis\n// wraps/truncates.\n",
         );
         out.push_str(&cost_comment(cost));
         for note in &self.notes {
@@ -7698,24 +8491,81 @@ impl<'w> Emitter<'w> {
             out.push('\n');
         }
         out.push_str("    end\n\n");
+        if self.reset_comb {
+            out.push_str(
+                "    // Initial COMMIT over reset inputs: *_rd are the async-reset\n    // values (all inputs constant, so *_rd constant-folds).\n",
+            );
+            out.push_str("    always_comb begin : reset_phase\n");
+            for line in &self.reset_defaults {
+                out.push_str("        ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            for line in reset_lines {
+                out.push_str("        ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("    end\n\n");
+        }
         out.push_str("    always_ff @(posedge clk or posedge rst) begin\n        if (rst) begin\n");
         for field in &self.model.fields.clone() {
             match &field.shape {
                 Shape::State {
                     ty, poison, uninit, ..
                 } => {
-                    if *poison {
+                    if self.reset_comb && self.commit_state_writes.contains(&field.name) {
+                        // Commit-transformed default (initial COMMIT).
+                        if ty.width() > 0 {
+                            out.push_str(&format!(
+                                "            {}_q <= {}_rd;\n",
+                                field.name, field.name
+                            ));
+                        }
+                        if *poison && poison_init_width(ty) > 0 {
+                            out.push_str(&format!(
+                                "            {}_init_q <= {}_init_rd;\n",
+                                field.name, field.name
+                            ));
+                        }
+                    } else if *poison && poison_init_width(ty) > 0 {
                         out.push_str(&format!("            {}_init_q <= '0;\n", field.name));
                     } else if !uninit && ty.width() > 0 {
                         let lit = self.state_default_literal(field)?;
                         out.push_str(&format!("            {}_q <= {};\n", field.name, lit));
                     }
                 }
-                Shape::Pending { .. } => {
-                    out.push_str(&format!("            {}_valid_q <= '0;\n", field.name));
+                Shape::Pending { elem, .. } => {
+                    if self.reset_comb {
+                        out.push_str(&format!(
+                            "            {}_valid_q <= {}_valid_rd;\n",
+                            field.name, field.name
+                        ));
+                        if elem.width() > 0 && self.commit_payload_writes.contains(&field.name) {
+                            out.push_str(&format!(
+                                "            {}_payload_q <= {}_payload_rd;\n",
+                                field.name, field.name
+                            ));
+                        }
+                    } else {
+                        out.push_str(&format!("            {}_valid_q <= '0;\n", field.name));
+                    }
                 }
-                Shape::Batch { .. } => {
-                    out.push_str(&format!("            {}_count_q <= '0;\n", field.name));
+                Shape::Batch { elem, .. } => {
+                    if self.reset_comb {
+                        out.push_str(&format!(
+                            "            {}_count_q <= {}_count_rd;\n",
+                            field.name, field.name
+                        ));
+                        if elem.width() > 0 && self.commit_payload_writes.contains(&field.name) {
+                            out.push_str(&format!(
+                                "            {}_entries_q <= {}_entries_rd;\n",
+                                field.name, field.name
+                            ));
+                        }
+                    } else {
+                        out.push_str(&format!("            {}_count_q <= '0;\n", field.name));
+                    }
                 }
                 _ => {}
             }
@@ -7730,7 +8580,7 @@ impl<'w> Emitter<'w> {
                             field.name, field.name
                         ));
                     }
-                    if *poison {
+                    if *poison && poison_init_width(ty) > 0 {
                         out.push_str(&format!(
                             "            {}_init_q <= {}_init_d;\n",
                             field.name, field.name
@@ -7765,16 +8615,33 @@ impl<'w> Emitter<'w> {
             }
         }
         out.push_str("        end\n    end\n");
-        if !self.assert_temps.is_empty() {
+        if !self.assert_temps.is_empty() || !self.reset_assert_temps.is_empty() {
             out.push_str("\n`ifdef RATCHET_SV_ASSERT\n");
-            out.push_str("    always_ff @(posedge clk) begin\n        if (!rst) begin\n");
-            for (name, label) in &self.assert_temps {
-                let label = label.replace('"', "'");
-                out.push_str(&format!(
-                    "            assert ({name}) else $fatal(1, \"ratchet-sv fault: {label}\");\n"
-                ));
+            if !self.assert_temps.is_empty() {
+                out.push_str("    always_ff @(posedge clk) begin\n        if (!rst) begin\n");
+                for (name, label) in &self.assert_temps {
+                    let label = label.replace('"', "'");
+                    out.push_str(&format!(
+                        "            assert ({name}) else $fatal(1, \"ratchet-sv fault: {label}\");\n"
+                    ));
+                }
+                out.push_str("        end\n    end\n");
             }
-            out.push_str("        end\n    end\n`endif\n");
+            if !self.reset_assert_temps.is_empty() {
+                // Initial-COMMIT faults, sampled while rst is held:
+                // the reset comb inputs are the exact values the
+                // first CL COMMIT sees, so these neither fire
+                // spuriously at reset nor repeat after it.
+                out.push_str("    always_ff @(posedge clk) begin\n        if (rst) begin\n");
+                for (name, label) in &self.reset_assert_temps {
+                    let label = label.replace('"', "'");
+                    out.push_str(&format!(
+                        "            assert ({name}) else $fatal(1, \"ratchet-sv fault (initial commit): {label}\");\n"
+                    ));
+                }
+                out.push_str("        end\n    end\n");
+            }
+            out.push_str("`endif\n");
         }
         out.push_str("\nendmodule\n`default_nettype wire\n");
         Ok(out)
@@ -7809,6 +8676,157 @@ fn cost_comment(cost: &CostReport) -> String {
 }
 
 pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitError> {
+    // Component type alias (`BufferCL<T> = PipeValidCL<T>`, the
+    // CRC catalog aliases `Crc32IsoHdlcCL = CrcProcessorCL<..>`):
+    // resolve to the target component, mapping alias arguments
+    // onto the target's generic parameters in declaration order.
+    // Explicit cfg specialization wins over alias-derived values;
+    // the module defaults to the alias name.
+    if !world.structs.contains_key(&cfg.component) {
+        if let Some(alias_ty) = world.aliases.get(&cfg.component).cloned() {
+            let mut effective = cfg.clone();
+            let mut alias_name = cfg.component.clone();
+            let mut target_ty = alias_ty;
+            for _ in 0..8 {
+                let (head, args, consts) = type_head(&target_ty).ok_or_else(|| {
+                    EmitError(format!(
+                        "component alias {alias_name}: target is not a named component type"
+                    ))
+                })?;
+                if world.structs.contains_key(&head) {
+                    let def = &world.structs[&head];
+                    // Interleaved generic arguments in source order.
+                    let mut ordered: Vec<syn::GenericArgument> = Vec::new();
+                    if let Type::Path(p) = &target_ty {
+                        if let syn::PathArguments::AngleBracketed(ab) =
+                            &p.path.segments.last().unwrap().arguments
+                        {
+                            ordered = ab.args.iter().cloned().collect();
+                        }
+                    }
+                    let _ = (args, consts);
+                    let params: Vec<&syn::GenericParam> = def
+                        .generics
+                        .params
+                        .iter()
+                        .filter(|p| !matches!(p, syn::GenericParam::Lifetime(_)))
+                        .collect();
+                    if ordered.len() != params.len() {
+                        return err(format!(
+                            "component alias {alias_name}: {} generic arguments for {} parameters of {head}",
+                            ordered.len(),
+                            params.len()
+                        ));
+                    }
+                    let resolver = Resolver { world, cfg };
+                    let empty = Subst::default();
+                    for (param, arg) in params.iter().zip(ordered.iter()) {
+                        match (param, arg) {
+                            (
+                                syn::GenericParam::Type(t),
+                                syn::GenericArgument::Type(at),
+                            ) => {
+                                // `PipeValidCL<T>`: the alias
+                                // parameter name is the cfg key.
+                                let text = match at {
+                                    Type::Path(p)
+                                        if p.path.segments.len() == 1
+                                            && matches!(
+                                                p.path.segments[0].arguments,
+                                                syn::PathArguments::None
+                                            ) =>
+                                    {
+                                        let name =
+                                            p.path.segments[0].ident.to_string();
+                                        cfg.type_params
+                                            .get(&name)
+                                            .cloned()
+                                            .unwrap_or_else(|| name)
+                                    }
+                                    other => other.to_token_stream().to_string(),
+                                };
+                                effective
+                                    .type_params
+                                    .entry(t.ident.to_string())
+                                    .or_insert(text);
+                            }
+                            (
+                                syn::GenericParam::Const(c),
+                                syn::GenericArgument::Const(e),
+                            ) => {
+                                let v = resolver.const_eval(e, &empty).ok_or_else(|| {
+                                    EmitError(format!(
+                                        "component alias {alias_name}: const argument `{}` is not an elaboration constant",
+                                        e.to_token_stream()
+                                    ))
+                                })?;
+                                effective
+                                    .const_params
+                                    .entry(c.ident.to_string())
+                                    .or_insert(v as i64);
+                            }
+                            (
+                                syn::GenericParam::Const(c),
+                                syn::GenericArgument::Type(at),
+                            ) => {
+                                // Bare const ident as type argument.
+                                let name = match at {
+                                    Type::Path(p) if p.path.segments.len() == 1 => {
+                                        p.path.segments[0].ident.to_string()
+                                    }
+                                    _ => {
+                                        return err(format!(
+                                            "component alias {alias_name}: unsupported const argument form"
+                                        ))
+                                    }
+                                };
+                                let v = cfg.const_params.get(&name).copied().ok_or_else(|| {
+                                    EmitError(format!(
+                                        "component alias {alias_name}: const generic {name} has no specialization (supply const_params, D6)"
+                                    ))
+                                })?;
+                                effective
+                                    .const_params
+                                    .entry(c.ident.to_string())
+                                    .or_insert(v);
+                            }
+                            _ => {
+                                return err(format!(
+                                    "component alias {alias_name}: generic argument kind does not match {head} parameters"
+                                ))
+                            }
+                        }
+                    }
+                    effective.component = head.clone();
+                    if effective.module_name.is_none() {
+                        effective.module_name = Some(alias_name.clone());
+                    }
+                    let mut emitted = emit_component(world, &effective)?;
+                    emitted
+                        .notes
+                        .push(format!("component alias {alias_name} resolved to {head}"));
+                    emitted.shapes.insert("component-alias".to_string());
+                    return Ok(emitted);
+                }
+                // Alias to another alias: follow it.
+                match world.aliases.get(&head).cloned() {
+                    Some(next) => {
+                        alias_name = head;
+                        target_ty = next;
+                    }
+                    None => {
+                        return err(format!(
+                        "component alias {alias_name}: target {head} not found in supplied sources"
+                    ))
+                    }
+                }
+            }
+            return err(format!(
+                "component alias {}: alias chain too deep (cycle?)",
+                cfg.component
+            ));
+        }
+    }
     let (model, resolver) = build_model(world, cfg)?;
     if model.def.component == Some(SynthClass::Blackbox) {
         return emit_blackbox(world, cfg, &model);
@@ -7868,11 +8886,17 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
         cost_seen: HashSet::new(),
         ports: Vec::new(),
         caller_sites: HashMap::new(),
+        port_assigns: Vec::new(),
         caller_site_order: Vec::new(),
         decls: Vec::new(),
         once_defaults: Vec::new(),
         commit_defaults: Vec::new(),
+        reset_defaults: Vec::new(),
         assert_temps: Vec::new(),
+        reset_assert_temps: Vec::new(),
+        reset_comb: !model.commits.is_empty() && !cfg.mutations.break_reset_commit,
+        commit_state_writes: BTreeSet::new(),
+        commit_payload_writes: BTreeSet::new(),
         counter: 0,
         phase: Phase::Once,
         lines: Vec::new(),
@@ -7886,10 +8910,11 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
     if cfg.mutations.break_vis
         || cfg.mutations.break_refill_bubble
         || cfg.mutations.break_slot_equation
+        || cfg.mutations.break_reset_commit
     {
         emitter.notes.push(format!(
-            "MUTATED emission for gate checking: break_vis={} break_refill_bubble={} break_slot_equation={}",
-            cfg.mutations.break_vis, cfg.mutations.break_refill_bubble, cfg.mutations.break_slot_equation
+            "MUTATED emission for gate checking: break_vis={} break_refill_bubble={} break_slot_equation={} break_reset_commit={}",
+            cfg.mutations.break_vis, cfg.mutations.break_refill_bubble, cfg.mutations.break_slot_equation, cfg.mutations.break_reset_commit
         ));
     }
     let mut callee_prefixes: Vec<Vec<String>> = Vec::new();
@@ -7925,6 +8950,7 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
                     kind: PortKind::Callee,
                     name: m.name.clone(),
                     family_index: if family { Some(i) } else { None },
+                    caller_index: None,
                     site_index: if sites > 1 { Some(site) } else { None },
                     arg_width: arg_ty.width(),
                     ret_width: ret_ty.width(),
@@ -7938,18 +8964,6 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
         callee_prefixes.push(prefixes);
     }
     emitter.declare_fields();
-    for group in emitter.ports.clone() {
-        if group.kind == PortKind::Callee {
-            emitter
-                .once_defaults
-                .push(format!("{}_ready = 1'b0;", group.prefix));
-            if group.ret_width > 0 {
-                emitter
-                    .once_defaults
-                    .push(format!("{}_ret = '0;", group.prefix));
-            }
-        }
-    }
     emitter.phase = Phase::Once;
     emitter.once_prologue();
     let mut schedule_names: Vec<String> = Vec::new();
@@ -7984,6 +8998,7 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
             ));
         }
     }
+    emitter.emit_port_assigns(Phase::Once);
     let once_lines = std::mem::take(&mut emitter.lines);
     emitter.phase = Phase::Commit;
     emitter.commit_prologue();
@@ -7991,7 +9006,24 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
         emitter.lower_commit(m)?;
     }
     emitter.commit_finalize();
+    emitter.emit_port_assigns(Phase::Commit);
     let commit_lines = std::mem::take(&mut emitter.lines);
+    // Initial COMMIT: re-lower the commit blocks over reset
+    // inputs so async reset loads commit(defaults), matching CL
+    // tick 0 (COMMIT before the first ONCE). Without this a
+    // pure-state commit transform (e.g. a commit-block counter)
+    // diverges by one initial commit.
+    let mut reset_lines: Vec<String> = Vec::new();
+    if emitter.reset_comb {
+        emitter.phase = Phase::ResetCommit;
+        emitter.reset_prologue()?;
+        for m in &model.commits.clone() {
+            emitter.lower_commit(m)?;
+        }
+        emitter.commit_finalize();
+        reset_lines = std::mem::take(&mut emitter.lines);
+        emitter.shape("commit-reset-comb");
+    }
     let cost = CostReport {
         sites: emitter.cost.clone(),
     };
@@ -8000,6 +9032,7 @@ pub fn emit_component(world: &World, cfg: &EmitConfig) -> Result<Emitted, EmitEr
         &schedule_names,
         &once_lines,
         &commit_lines,
+        &reset_lines,
         &cost,
     )?;
     Ok(Emitted {
@@ -8054,6 +9087,7 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
                     kind: PortKind::Callee,
                     name: m.name.clone(),
                     family_index: if family { Some(i) } else { None },
+                    caller_index: None,
                     site_index: if sites > 1 { Some(site) } else { None },
                     arg_width: arg_ty.width(),
                     ret_width: ret_ty.width(),
@@ -8065,24 +9099,37 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
         }
     }
     for field in &model.fields {
-        if let Shape::Caller { arg, ret } = &field.shape {
-            let prefix = field.name.clone();
-            stub.push(format!("    assign {}_valid = 1'b0;", prefix));
-            if arg.width() > 0 {
-                stub.push(format!("    assign {}_arg = '0;", prefix));
+        if let Shape::Caller {
+            arg,
+            ret,
+            len,
+            single,
+        } = &field.shape
+        {
+            for elem in 0..*len {
+                let prefix = if *single {
+                    field.name.clone()
+                } else {
+                    format!("{}_{elem}", field.name)
+                };
+                stub.push(format!("    assign {prefix}_valid = 1'b0;"));
+                if arg.width() > 0 {
+                    stub.push(format!("    assign {prefix}_arg = '0;"));
+                }
+                port_groups.push(PortGroup {
+                    prefix,
+                    kind: PortKind::Caller,
+                    name: field.name.clone(),
+                    family_index: None,
+                    caller_index: if *single { None } else { Some(elem) },
+                    site_index: None,
+                    arg_width: arg.width(),
+                    ret_width: ret.width(),
+                    arg_type: arg.describe(),
+                    ret_type: ret.describe(),
+                    rdy_only: false,
+                });
             }
-            port_groups.push(PortGroup {
-                prefix,
-                kind: PortKind::Caller,
-                name: field.name.clone(),
-                family_index: None,
-                site_index: None,
-                arg_width: arg.width(),
-                ret_width: ret.width(),
-                arg_type: arg.describe(),
-                ret_type: ret.describe(),
-                rdy_only: false,
-            });
         }
     }
     let mut out = String::new();

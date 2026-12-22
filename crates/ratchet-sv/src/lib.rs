@@ -31,6 +31,14 @@
 //! computing next-state from the final ONCE versions (the edge
 //! ending cycle N is COMMIT of tick N+1), and state/slot/batch
 //! registers update in `always_ff @(posedge clk or posedge rst)`.
+//! CL runs COMMIT before the first ONCE, so when commit blocks
+//! exist they are lowered a third time over reset inputs (state
+//! defaults, empty slots/batches, invalid next fields) into a
+//! reset-phase `always_comb`; the async-reset branch loads those
+//! commit-transformed defaults (`*_rd`) for state a commit block
+//! writes, so a pure-state commit transform (a commit-block
+//! counter) aligns from cycle 0. All reset-comb inputs are
+//! constant, so the reset values constant-fold for synthesis.
 //! Pending slots, batches, and `#[next]` fields are *version
 //! variables* threaded through the procedural blocks in schedule +
 //! program order — that is the §3.1 versioning principle made
@@ -55,14 +63,27 @@
 //! synthesis wraps. Div/mod sites are collected into the mandatory
 //! cost report (D4).
 //!
-//! Scope is single-component (P1 gate): hierarchy (subcomponent
-//! instances, `bind` wiring, forwarded interfaces, caller arrays)
-//! is a named P2 hole and is rejected with an error naming it, as
-//! is every other unlowerable shape — never a silent skip. The
-//! shape-coverage ledger is `docs/SV_P1_LEDGER.md`; each emission
-//! also returns the set of lowering shapes it exercised.
+//! [`emit`] is single-component; [`emit_design`] (P2) elaborates a
+//! hierarchy: `CompHandle` child fields (scalar, array, frozen
+//! `Vec`) become instances in one flattened top wrapper module,
+//! `bind` wiring is parsed from `construct` code (loop-unrolled
+//! where bounds are elaboration constants) or supplied explicitly
+//! as [`BindSpec`]s, forwarded caller interfaces become top-level
+//! callee port groups, caller arrays / callee families wire
+//! element-to-index, and blackbox children instantiate their
+//! shell. CL `bind` is elaboration-time wiring, not module
+//! encapsulation — an ancestor may bind a descendant's caller —
+//! so the wrapper is flattened (instance names keep the field
+//! path) rather than plumbing ports through intermediate
+//! wrappers whose interface would depend on the ancestor. Leaf
+//! and mixed-component core modules are shared per
+//! specialization. Every unlowerable shape is a named error,
+//! never a silent skip. The shape-coverage ledger is
+//! `docs/SV_P1_LEDGER.md`; each emission also returns the set of
+//! lowering shapes it exercised.
 
 pub mod fuzz;
+mod hier;
 mod lower;
 mod parse;
 mod ty;
@@ -105,6 +126,11 @@ pub struct Mutations {
     /// Slot next-state `valid_d = final_valid`, ignoring
     /// `final_consumed`: set-then-consume resurrects the slot.
     pub break_slot_equation: bool,
+    /// Async reset loads the state defaults themselves instead
+    /// of the commit transform of the defaults (no reset-phase
+    /// comb): a pure-state commit transform diverges by the
+    /// initial CL COMMIT.
+    pub break_reset_commit: bool,
 }
 
 /// Per-instance specialization (D6) and emission options.
@@ -196,6 +222,8 @@ pub struct PortGroup {
     pub name: String,
     /// Family index for indexed callee families.
     pub family_index: Option<usize>,
+    /// Caller-array element index for caller port groups.
+    pub caller_index: Option<usize>,
     /// Textual site index when a method/field has several sites.
     pub site_index: Option<usize>,
     pub arg_width: u32,
@@ -243,4 +271,164 @@ pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, EmitError> {
 pub fn emit(sources: &[SourceFile], cfg: &EmitConfig) -> Result<Emitted, EmitError> {
     let world = parse::World::parse(sources)?;
     lower::emit_component(&world, cfg)
+}
+
+/// One explicit `bind` for [`emit_design`], supplementing (or, when
+/// `construct` wiring is not in the supplied sources, replacing)
+/// the binds parsed from `construct` code.
+///
+/// Endpoint syntax: `[instance_path.]name` or
+/// `[instance_path.]name[index]`, where `instance_path` is the
+/// dot-separated child-field path from the top (`fetch`,
+/// `parent.child`, `children[0]`); an empty path denotes the top
+/// component itself. `caller` names a `#[caller]` field (element),
+/// `callee` a callee method (family index).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindSpec {
+    pub caller: String,
+    pub callee: String,
+}
+
+impl BindSpec {
+    pub fn new(caller: &str, callee: &str) -> Self {
+        BindSpec {
+            caller: caller.to_string(),
+            callee: callee.to_string(),
+        }
+    }
+}
+
+/// Hierarchy emission configuration (P2).
+///
+/// Child specializations are inferred from the `CompHandle<..>`
+/// field type (generic arguments, with the parent's specialization
+/// substituted) and frozen-`Vec` lengths from `construct`
+/// assignments where they are elaboration constants;
+/// `instances[path]` overrides merge over the inference
+/// (`config_values` for plain config fields such as Fetch `imem`
+/// or Source `base`/`limit`, `field_lengths`, `order_before`,
+/// `module_name` for that instance's module). The `component`
+/// field of an override is ignored — the field type names it.
+///
+/// A top (or intermediate) component with children but no own
+/// logic needs no synth mark: it is pure wiring. A component with
+/// own logic plus children emits a `<Component>_core` module for
+/// the logic and must be synth-marked (D1); its caller sites wire
+/// to the bound child callees. An unmarked child is a named error
+/// unless its instance path is in `externalize`: an externalized
+/// instance is not instantiated and every bind touching it
+/// becomes top-level port groups (see [`emit_design`]).
+#[derive(Clone, Debug, Default)]
+pub struct DesignConfig {
+    /// Top component specialization; `module_name` names the
+    /// flattened wrapper module.
+    pub top: EmitConfig,
+    /// Per-instance specialization overrides by instance path.
+    pub instances: BTreeMap<String, EmitConfig>,
+    /// Instance paths to externalize (not instantiate).
+    pub externalize: BTreeSet<String>,
+    /// Explicit binds, in addition to `construct`-parsed binds.
+    pub binds: Vec<BindSpec>,
+}
+
+impl DesignConfig {
+    pub fn new(top_component: &str) -> Self {
+        DesignConfig {
+            top: EmitConfig::new(top_component),
+            ..Default::default()
+        }
+    }
+    pub fn module(mut self, name: &str) -> Self {
+        self.top.module_name = Some(name.to_string());
+        self
+    }
+    pub fn instance(mut self, path: &str, cfg: EmitConfig) -> Self {
+        self.instances.insert(path.to_string(), cfg);
+        self
+    }
+    pub fn externalize(mut self, path: &str) -> Self {
+        self.externalize.insert(path.to_string());
+        self
+    }
+    pub fn bind(mut self, caller: &str, callee: &str) -> Self {
+        self.binds.push(BindSpec::new(caller, callee));
+        self
+    }
+}
+
+/// One instantiated child (or core) inside an emitted design.
+#[derive(Clone, Debug)]
+pub struct InstanceInfo {
+    /// Dot-separated field path from the top ("" for the top core).
+    pub path: String,
+    /// SV instance name in the wrapper (path with `_` separators).
+    pub instance_name: String,
+    pub component: String,
+    /// Core/leaf module name; empty for pure-wiring or
+    /// externalized instances (the top reports the wrapper).
+    pub module_name: String,
+    /// Externalized: not instantiated; binds became top ports.
+    pub external: bool,
+}
+
+/// The result of one hierarchy emission: all modules in one SV
+/// text (leaf/core modules first, flattened top wrapper last).
+#[derive(Clone, Debug)]
+pub struct EmittedDesign {
+    pub sv: String,
+    pub top_module: String,
+    pub component: String,
+    /// Top wrapper port groups. Unbound child callees and
+    /// forwarded caller interfaces are `Callee` groups (external
+    /// caller drives valid/arg); unbound caller sites and binds
+    /// into externalized instances are `Caller` groups (the design
+    /// drives valid/arg, external callee returns ready/ret).
+    pub ports: Vec<PortGroup>,
+    pub instances: Vec<InstanceInfo>,
+    /// Leaf/core module names, in emission order.
+    pub modules: Vec<String>,
+    /// Mandatory div/mod cost report (D4), aggregated over modules.
+    pub cost_report: CostReport,
+    pub shapes: BTreeSet<String>,
+    pub notes: Vec<String>,
+}
+
+/// Emit a multi-component design from source text (P2 hierarchy).
+///
+/// Wiring semantics:
+///
+/// - Each `sim.add`/`add_named` instance is instantiated once in
+///   the flattened top wrapper under its field-path name, even
+///   when several handle fields alias it (shared instance).
+/// - A `bind(caller, callee)` wires the caller field's site port
+///   groups to the callee's site port groups in program order:
+///   the callee module is specialized with `method_sites` equal
+///   to the caller field's textual site count, so multi-site
+///   chaining inside the callee evaluates in the caller's program
+///   order. A `rdy`-only site chains as a site with `valid` tied
+///   low, so its `ready` is the callee ready at that chain point.
+///   Caller-array element `i` wires to its bound callee (family
+///   index or distinct instance); a dynamic-index site asserts
+///   `valid` only on the selected element.
+/// - A caller field with no site in its owner's actions, bound to
+///   a child callee, is a forwarded interface: it becomes a
+///   top-level `Callee` port group named after the field (the
+///   external caller is its unique calling action, one site).
+/// - Unbound callee methods (per family index) become top-level
+///   `Callee` groups named `<instance>_<method>`; unbound caller
+///   sites become top-level `Caller` groups named
+///   `<instance>_<field>` (site/element suffixes preserved).
+/// - Binds into an externalized instance become top-level
+///   `Caller` groups named after the caller endpoint
+///   (`<instance>_<field>`); a forwarded interface whose target
+///   is externalized becomes a feedthrough pair
+///   `<field>_req` (`Callee`, external caller side) wired to
+///   `<field>_ext` (`Caller`, external callee side), preserving
+///   exact ready/valid semantics for any callee.
+/// - Two caller endpoints bound to one callee (method, family
+///   index) violate the unique-calling-action rule and are a
+///   named error; use a family or an arbiter component.
+pub fn emit_design(sources: &[SourceFile], cfg: &DesignConfig) -> Result<EmittedDesign, EmitError> {
+    let world = parse::World::parse(sources)?;
+    hier::emit_design(&world, cfg)
 }

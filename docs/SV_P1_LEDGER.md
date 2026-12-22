@@ -4,7 +4,9 @@ Status: P1 landed in `crates/ratchet-sv` (syn-AST emitter, D10) with
 the CL-vs-SV equivalence harness in
 `crates/ratchet-sv/tests/equivalence.rs`. Decisions D1–D10 from
 `docs/SV_EXPLORATION.md` §11 are honored as ruled, including D9(b)
-async reset. Hierarchy/pipeline emission is P2 (named hole below).
+async reset. Hierarchy/pipeline emission (P2) is landed in
+`crates/ratchet-sv/src/hier.rs` with equivalence in
+`crates/ratchet-sv/tests/hierarchy.rs` (§Hierarchy below).
 
 ## How the emitter obtains definitions
 
@@ -25,11 +27,24 @@ needed for P1.
 ## Lowering shape
 
 One component → one module, `clk` + async active-high `rst`
-(D9(b)): `always_ff @(posedge clk or posedge rst)`, state defaults
-are reset values, pending valid / batch count reset to 0, Poison
-registers have no reset (D5, init-bit tracking only, one bit per
-element for `[Poison<T>; N]`), payload registers are not reset.
-Equivalence is stated under edge-aligned reset.
+(D9(b)): `always_ff @(posedge clk or posedge rst)`. CL runs
+COMMIT before the first ONCE, so reset values are the commit
+transform of the defaults: when commit blocks exist they are
+lowered a third time over reset inputs (state defaults, empty
+slots/batches, invalid next fields) into a reset-phase
+`always_comb` computing `*_rd` wires (all inputs constant, so
+`*_rd` constant-folds for synthesis), and the reset branch loads
+`*_rd` for state a commit block writes (including Poison payload
++ init bit), `*_valid_rd` / `*_count_rd` for slots/batches.
+State no commit writes resets to its default; Poison payload and
+slot payload registers are otherwise not reset (D5, init-bit
+tracking only, one bit per element for `[Poison<T>; N]`; a payload
+register is reset-loaded only if a commit block writes it, a
+phase-illegal shape the emitter lowers anyway). Reset-phase
+assertion temps are sampled while `rst` is held, so an
+initial-COMMIT fault (overflow, empty-slot consume, uninit Poison
+read) fires at reset and not after it. Equivalence is stated
+under edge-aligned reset.
 
 The derived schedule (§5) is recomputed from parsed summaries and
 `vis` classes. Callee methods and `#[once]` blocks lower in
@@ -110,6 +125,7 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | Shape | Exercised |
 |---|---|
 | async-reset, schedule-versioned-signals, slot-equation | C+F (every emission) |
+| commit-reset-comb | C+F+Z (every component with a commit block; CommitCounterStage fixture, fuzzer commit-counter variant) |
 | state-register, state-read, state-write | C+F |
 | config-specialized | C (Arbiter policy, Source base/limit, Fetch imem) F (DivStage divisor) |
 | pending-slot, pending-slot-array | C+F |
@@ -156,9 +172,112 @@ exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exerc
 | array-index | C+F |
 | array-literal | Z |
 | bits-construct, bits-slice, bits-concat, bits-extend, bits-convert | F (BitsStage) |
-| bits-get, bits-set | Z |
+| bits-get, bits-set | F (helpers/ECC fixtures) + Z |
 | assert-macro | C (Execute retire/redirect asserts) |
 | blackbox-shell | F (ExtBlackbox, lint-verified) |
+| component-alias | C (BufferCL, CRC catalog aliases) |
+| child-instance, bind-wiring, forwarded-interface | C (TopCL, TopPipelineCL) F (FanTop, MixTop) |
+| caller-array, caller-array-len, caller-array-wiring | F (DistStage, FanTop, ParentStage) |
+| callee-family-wiring | F (FanTop arb.recv[i]) |
+| blackbox-child | F (BbTop, lint-verified) |
+| externalized-instance, feedthrough | C (TopPipelineCL sink/status) |
+| shared-instance | F (MixTop child) |
+| glitch-free-port-assign | C+F (every emission) |
+
+## Hierarchy (P2)
+
+`emit_design(sources, &DesignConfig)` elaborates a
+multi-component design. Child specializations are inferred from
+the `CompHandle<..>` field type (parent specialization
+substituted) and frozen-`Vec` lengths from `construct`
+assignments; `instances[path]` overrides supply plain config
+values (Fetch `imem`, Source `base`/`limit`), lengths, and
+module names. Wiring is parsed from `construct` code —
+`sim.add`/`add_named` creation, `cl_new` plain-field assignment
+identifying child instances, `bind`/`bind_declared` calls,
+`for` loops unrolled over elaboration-constant ranges (caller
+array element to callee family index included) — or supplied
+explicitly as `BindSpec`s when the wiring code is not in the
+supplied sources. Conditional wiring, instances without
+`sim.add`, unassigned child fields, duplicate binds, and two
+callers bound to one callee (unique-calling-action rule) are
+named errors.
+
+The top wrapper is flattened: CL `bind` is elaboration wiring,
+not module encapsulation (an ancestor may bind a descendant's
+caller; one instance may be aliased at several levels), so an
+intermediate wrapper's interface would depend on its ancestors'
+binds. Every instance is instantiated once in the top wrapper
+under its field-path name (`fetch`, `prods_0`, `parent`); a
+component with own logic plus children contributes a
+`<Component>_core` module (handle and forwarded-caller fields
+removed), pure-wiring components contribute no module and need
+no synth mark, and leaf/core modules are shared per
+specialization. SV-keyword instance names gain an `_i` suffix.
+
+Wiring semantics: a bound caller field's site port groups wire
+to the callee's site groups in program order (the callee module
+is specialized with `method_sites` = the caller field's textual
+site count, so multi-site chaining evaluates in caller program
+order; a `rdy`-only site chains with `valid` tied low, so its
+`ready` is the callee ready at that chain point; surplus callee
+sites from family-wide `method_sites` are tied off). Caller
+arrays lower in the leaf emitter too: one port group per
+element per site, dynamic-index `valid` decode, ready/ret mux,
+`len()` shape read. A zero-site caller field bound to a child
+callee is a forwarded interface and becomes a top-level callee
+port group named after the field; unbound callees/callers
+become top groups named `<instance>_<method|field>`; an unbound
+forwarded caller is exposed with `ready` tied low. Blackbox
+children instantiate their shell (one caller group per
+field/element).
+
+Externalization: an unmarked child with own logic (the pipeline
+retire sink) is a named D1 error unless its path is in
+`DesignConfig::externalize`. An externalized instance is not
+instantiated; binds into it become top-level caller port groups
+named after the caller endpoint (`execute_retire`), binds from
+it become top-level callee groups, and a forwarded interface
+whose target is externalized becomes a feedthrough pair
+(`status_req` callee side wired to `status_ext` caller side),
+preserving exact ready/valid semantics for any callee. The
+stdlib sink is not marked synth and the pipeline stages are
+unchanged; the design-level externalization is the honest
+boundary (the sink is testbench-shaped: log arrays).
+
+Port outputs are assigned once at the end of each phase from
+version temps (`glitch-free-port-assign`): default-then-set
+directly on a port glitches 1->0->1 on every `always_comb`
+re-execution, which oscillates forever in event-driven
+simulation once ready/valid paths form a block-level cycle
+across modules (Icarus hung on the pipeline before this). A
+single end-of-phase assignment of an unchanged value is not an
+event, so settling terminates; synthesis sees the same
+combinational function. The wrapper carries
+`verilator lint_off UNOPTFLAT` for the same block-level cycles,
+which are logically acyclic by the CL schedule DAG.
+
+Equivalence (`tests/hierarchy.rs`, Verilator + Icarus,
+`RATCHET_SV_REQUIRE_TOOLS=1` semantics as P1): TopCL forwarded
+deq under randomized valid (160 cycles, source/stage/queue
+probes); TopPipelineCL with externalized sink, directed 16-instr
+demo program (40 cycles: retire transfers compared
+cycle-by-cycle including exact trace, DIV stall and redirect
+flush via fetch/decode/execute/queue probes and register
+probes) plus reset-mid-run during the DIV stall (44 cycles,
+post-reset trace exact). Retire backpressure is not a
+meaningful randomized variant — execute asserts the sink always
+accepts — so `retire_ready` is held high as the CL sink behaves;
+the status feedthrough is checked by driving `status_ext_ret`
+with the CL retired count and comparing `status_req_ret`.
+Fixture designs: FanTop caller-array -> producers -> arbiter
+family with forwarded status under randomized downstream ready
+(200 cycles), MixTop mixed core+children with shared instance
+and ancestor binds (120 cycles, randomized forwarded drive),
+BbTop blackbox child lint/elaboration only (shell body
+external). Emission-only tests cover explicit binds, duplicate
+and unique-calling-action errors, the unmarked-sink named
+error, and the array-of-PendingBatch / array-of-Next holes.
 
 ## Model fuzzer (P1 gate, landed)
 
@@ -178,6 +297,8 @@ recv guard/multi-site, PendingBatch (guard/clear/entry-read),
 peek_mut bump callee, query callee, standalone Next bonus, aux
 caller with return, forward variant (try_call / rdy+call /
 multi-site), hist/flag/mode Next-paired state, config divisor,
+counter form (Next-advanced vs commit-block counter, rotated
+by seed),
 process variant (valid+consume / try_consume / peek), pure
 helpers, random wrapping/saturating/checked/masked-plain
 expression trees, bounded for/while/match/if blocks. The identical
@@ -200,7 +321,11 @@ exercised by the fuzzer: pending-slot-array, callee-family,
 poison-*, struct-value, blackbox-shell (corpus/fixtures cover
 these), and consume-before-set, drain-before-push, next-peek,
 tuple-struct-value, slot/next-set-sugar (unexercised anywhere;
-sugar is emitter-only, see ledger rows).
+sugar is emitter-only, see ledger rows). Re-run after the
+commit-counter variant landed (seeds 1..73, 220 cycles/model,
+jobs=6, Icarus every 4th): **72/72 models compared, 15,840
+cycles, Verilator 72 models, Icarus 18 models, 0 rejections, 0
+failures, 79 shape tags** (36 commit-counter models).
 
 Bugs found by fuzzing, fixed in the emitter, regression fixture
 `CheckedSignedStage` (directed i32 extremes + randomized,
@@ -213,22 +338,92 @@ Verilator UNSIGNED warnings (31/240 campaign models). Both sites
 now use `$signed` literals, matching the overflow assertion.
 The fixture fails pre-fix at cycle 0 and passes post-fix.
 
+## Translated basic-library corpus (tranche 1-6)
+
+`crates/ratchet-sv/tests/corpus_tranche.rs` (fixtures in
+`tests/fixtures/corpus_helpers.rs` / `corpus_ecc.rs`) brings the
+translated stdlib blocks into the same CL-vs-SV equivalence
+contract: directed prefix + seeded randomized stimulus,
+per-cycle callee ready/ret, query-callee returns, and internal
+probes, under both Verilator and Icarus
+(`RATCHET_SV_REQUIRE_TOOLS=1`, explicit SKIP otherwise). The
+harness is duplicated in miniature rather than refactored out of
+`equivalence.rs`, so the corpus lands without touching that file;
+the two must stay semantically identical. Coverage, 4,492
+component-cycles per tool: Spill/Stream/FallThrough, PipeValid/
+PipeReady/Buffer (alias), Delay N=2/3 (190 cycles each);
+SyncFifo DEPTH=5/1/0 and SyncFifoBuffered DEPTH=4/1/0 incl.
+level/writable/readable queries every cycle (190 each);
+DeltaCounter sticky+transient, Counter, WrapCounter N=5/1
+(182-187 each); CRC-32/ISO-HDLC, CRC-16/X-25, CRC-16/XMODEM via
+catalog aliases (186 each); a fixture evaluating all 16
+`helpers::pure` functions per cycle (172) and an ECC fixture
+encode/flip/decode at DW=8 and DW=16 (182). Shape union over
+the tranche emissions: 47 tags, including the new
+`component-alias`.
+
+`BufferValidReadyCL` composes two subcomponents through
+handles/forwarded callers: single-component `emit` rejects it by
+name (`buffer_valid_ready_is_named_hierarchy_hole`), and P2
+`emit_design` emits it with CL-vs-SV equivalence in
+`tests/hierarchy.rs` (190 cycles, Verilator+Icarus). Integration
+found a caller-site counting bug there: `if let Some(v) =
+self.pv_deq.try_call(..)` scrutinee (`Expr::Let`) was not walked,
+misclassifying `pv_deq` as forwarded; fixed in
+`count_caller_sites_expr` with the equivalence test as regression.
+
+The helpers/ECC fixtures call stdlib `#[cl_pure]` helpers across
+the crate boundary; the driver does not yet recognize foreign
+cl_pure markers and rejects those calls under
+`compiler/check.sh -p ratchet-sv --tests` (which also carries
+pre-existing equivalence-fixture rejections). The default driver
+check over the stdlib is clean; cross-crate pure-helper
+recognition is a driver hole, not an emitter one.
+
+Emitter fixes found by this corpus, all in `lower.rs`, each
+regressed by the corpus test named in parentheses: bare
+const-generic idents in type position (`Bits<W>`, `Foo<W>`,
+`PendingBatch<T, N>` — syn parses them as type arguments;
+counters/CRC/helpers/ECC); generic unification through
+struct/enum fields and array lengths, bare-name struct
+specialization from the caller substitution (counters/ECC);
+helper turbofish seeding and return-type unification for
+const generics absent from arguments, const-bound helper
+parameters as while-unroll bounds (ECC, `uint_to_oh`, CRC
+`crc_reflect`); `Bits::<W>::ZERO/ONES/from_*` width from an
+ident turbofish (counters/helpers/ECC); component type-alias
+resolution (`BufferCL`, CRC catalog); `wrapping_shl/shr` with
+Rust shift-amount masking (CRC/helpers/ECC); unary `!` as
+bitwise not on non-bool (was logical not, truncating `!x` on
+`Bits<8>` to one bit — helpers); unsigned range-decided
+comparison folding (`level < DEPTH` at DEPTH=0 — Verilator
+UNSIGNED warning-as-error); zero-length array element
+select/assign and zero-width poison init (was an emitter panic,
+subtract overflow, at SyncFIFO DEPTH=0).
+
 ## Named holes (P1)
 
-- Pure-state commit transforms: a `#[commit]` block that
-  transforms state not driven by pending/next final versions
-  (e.g. a commit-block counter) diverges by the initial CL
-  commit — CL runs COMMIT before the first ONCE, so the first
-  ONCE sees commit(defaults), while async reset (D9(b)) loads
-  the defaults themselves into the SV registers. Commit blocks
-  driven by pending/batch/next final versions (drain/consume
-  forms, the corpus pattern) align exactly. Found by the model
-  fuzzer; generator avoids the shape (counters advance through
-  Next). Fix would need reset values computed through the commit
-  comb; P2 candidate.
-- Hierarchy: subcomponent instances, `bind` wiring, forwarded
-  interfaces, caller arrays — P2. `TopCL`/`TopPipelineCL` are
-  rejected with an error naming P2.
+- Pure-state commit transforms: CLOSED. A `#[commit]` block
+  that transforms state not driven by pending/next final
+  versions (e.g. a commit-block counter) used to diverge by the
+  initial CL commit (first ONCE sees commit(defaults); async
+  reset loaded the defaults). Reset values are now computed
+  through the commit comb (reset-phase lowering, above).
+  Regression fixture `CommitCounterStage` (commit counter +
+  config step, Poison written in commit, pending-drained state;
+  directed + randomized, Verilator+Icarus) passes post-fix and
+  diverges at cycle 0 under the `break_reset_commit` mutation
+  (pre-fix reset behavior). The fuzzer generator's commit-counter
+  variant (half the models) covers the
+  shape in campaigns. One shape is rejected by name instead:
+  a caller interface used in `#[commit]` (CL phase rule; it
+  would also multi-drive the caller port group from the reset
+  comb).
+- Hierarchy shapes not lowered: `Option<CompHandle<..>>` optional
+  instances, conditional/data-dependent wiring in `construct`,
+  instances created without `sim.add`, and a mixed
+  logic+children component that is unmarked (D1) unless
+  externalized — all named errors (§Hierarchy).
 - Array/`Vec` of `PendingBatch`, array of `Next`.
 - Float/char/str/String/Box/`Vec` storage; `usize`/`isize` in
   storage/payload/ports (D2 ban, enforced).
@@ -283,6 +478,7 @@ The fixture fails pre-fix at cycle 0 and passes post-fix.
   (conservative schedule); family instances of one callee are not
   observable against each other (distinct elements).
 - The model fuzzer from the P1 gate criteria landed after P1
-  (section above). Nova StorageManager corpus entry and
-  translated basic-library blocks remain gate items for the next
-  pin bump / library tranche.
+  (section above). Translated basic-library blocks are in the
+  corpus (section above; BufferValidReadyCL via P2
+  hierarchy emission). Nova StorageManager corpus entry remains a gate
+  item for the next pin bump.

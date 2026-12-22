@@ -17,9 +17,10 @@
 //!   ONCE (state fields) and the post-ONCE slot version.
 //!
 //! Reset alignment (D9(b) edge-aligned): the SV testbench holds
-//! `rst` through the first posedge and releases it before cycle 0;
-//! the CL model starts from construct defaults, which are the
-//! reset values. CL tick N is SV cycle N.
+//! `rst` through the first posedge and releases it before cycle 0.
+//! CL runs COMMIT before the first ONCE, so the SV reset values
+//! are the commit transform of the construct defaults (reset-phase
+//! comb), not the defaults themselves. CL tick N is SV cycle N.
 //!
 //! Tool discovery: `RATCHET_SV_VERILATOR` / `VERILATOR_ROOT` /
 //! `PATH` for Verilator, `RATCHET_SV_IVERILOG` / `PATH` for
@@ -2770,4 +2771,209 @@ fn equiv_fixture_checked_signed() {
         &cl,
         seed,
     );
+}
+
+#[test]
+fn equiv_fixture_commit_counter() {
+    // Pure-state commit transform regression: the commit block
+    // advances `cnt` by the config step, writes Poison
+    // `seeded`, and drains `aux_req` into `drained`. CL runs
+    // COMMIT before the first ONCE, so cycle 0 sees cnt = 5 + 3,
+    // seeded = 0x5eed + 8 (init), drained = 7 (aux slot empty at the
+    // initial commit). Async reset must load that commit
+    // transform of the defaults; loading the defaults themselves
+    // (the break_reset_commit mutation) diverges at cycle 0.
+    let seed = 0xC0FF_0021;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    // Directed prefix: fire on cycle 0 (the initial-commit
+    // values are observable immediately), aux drain, stall.
+    let directed: [(u64, u64, u64, u64, u64); 6] = [
+        // (recv_valid, recv_arg, aux_valid, aux_arg, send_ready)
+        (1, 10, 0, 0, 1),
+        (1, 20, 1, 100, 1),
+        (0, 0, 1, 200, 0),
+        (1, 30, 0, 0, 0),
+        (1, 40, 1, 300, 1),
+        (0, 0, 0, 0, 1),
+    ];
+    for (rv, ra, av, aa, sr) in directed {
+        stim.push(stim_cycle(&[
+            ("recv_valid", rv as u128),
+            ("recv_arg", ra as u128),
+            ("aux_recv_valid", av as u128),
+            ("aux_recv_arg", aa as u128),
+            ("send_ready", sr as u128),
+        ]));
+    }
+    for _ in 0..220 {
+        stim.push(stim_cycle(&[
+            ("recv_valid", rng.bit(70) as u128),
+            ("recv_arg", rng.range(1000) as u128),
+            ("aux_recv_valid", rng.bit(50) as u128),
+            ("aux_recv_arg", rng.range(1000) as u128),
+            ("send_ready", rng.bit(70) as u128),
+        ]));
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(CommitCounterStage::construct(3));
+    let sink = sim.add(U64Sink::construct());
+    bind(&mut comp.borrow_mut().send, &sink, U64Sink::recv_ref());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &comp, CommitCounterStage::recv_ref());
+    let prod_id = sim.declare_external(&prod);
+    let mut aux_prod = Caller::unbound();
+    bind(&mut aux_prod, &comp, CommitCounterStage::aux_recv_ref());
+    let aux_id = sim.declare_external(&aux_prod);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let recv_valid = cyc["recv_valid"] == "1";
+        let recv_arg: u64 = u64::from_str_radix(&cyc["recv_arg"], 16).unwrap();
+        let aux_valid = cyc["aux_recv_valid"] == "1";
+        let aux_arg: u64 = u64::from_str_radix(&cyc["aux_recv_arg"], 16).unwrap();
+        let ready = cyc["send_ready"] == "1";
+        sink.borrow_mut().ready = ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o = obs.clone();
+        let mut part = || {
+            let mut o = o.borrow_mut();
+            obs_put(&mut o, "recv_ready", prod.rdy() as u128);
+            if recv_valid {
+                prod.try_call(recv_arg);
+            }
+        };
+        let o2 = obs.clone();
+        let mut aux_part = || {
+            let mut o = o2.borrow_mut();
+            obs_put(&mut o, "aux_recv_ready", aux_prod.rdy() as u128);
+            if aux_valid {
+                aux_prod.try_call(aux_arg);
+            }
+        };
+        sim.tick_parts(&mut [
+            (prod_id, &mut part as &mut dyn FnMut()),
+            (aux_id, &mut aux_part as &mut dyn FnMut()),
+        ]);
+        let mut o = obs.borrow().clone();
+        if ready {
+            let fired = sink.borrow().req.valid();
+            obs_put(&mut o, "send_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "send_arg", sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "cnt_q", comp.borrow().cnt as u128);
+        obs_put(&mut o, "acc_q", comp.borrow().acc as u128);
+        obs_put(&mut o, "drained_q", comp.borrow().drained as u128);
+        obs_put(&mut o, "seeded_q", comp.borrow().seeded.get() as u128);
+        obs_put(
+            &mut o,
+            "seeded_init_q",
+            comp.borrow().seeded.is_init() as u128,
+        );
+        cl.push(o);
+    }
+    // Cycle 0 is the initial-commit observation: cnt already
+    // advanced, seeded already initialized, drained untouched.
+    assert_eq!(cl[0]["cnt_q"], hx(8));
+    assert_eq!(cl[0]["seeded_q"], hx(0x5eed + 8));
+    assert_eq!(cl[0]["seeded_init_q"], hx(1));
+    assert_eq!(cl[0]["drained_q"], hx(7));
+    let probes = vec![
+        ("cnt_q".into(), "dut.cnt_q".into(), 32),
+        ("acc_q".into(), "dut.acc_q".into(), 64),
+        ("drained_q".into(), "dut.drained_q".into(), 64),
+        ("seeded_q".into(), "dut.seeded_q".into(), 64),
+        ("seeded_init_q".into(), "dut.seeded_init_q".into(), 1),
+    ];
+    let cfg = EmitConfig::new("CommitCounterStage").config_value("step", "3");
+    let emitted = check(
+        "commit_counter_stage",
+        &fixture_sources(),
+        &cfg,
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+    assert!(emitted.shapes.contains("commit-reset-comb"));
+    assert!(emitted.sv.contains("always_comb begin : reset_phase"));
+    assert!(emitted.sv.contains("cnt_q <= cnt_rd;"));
+    assert!(emitted.sv.contains("seeded_init_q <= seeded_init_rd;"));
+
+    // Pre-fix behavior (reset loads defaults) must diverge at
+    // cycle 0. Assertions are undefined for the mutated run so
+    // the divergence is observed as values, not as the Poison
+    // init assertion the uninitialized `seeded` would trip.
+    let mut bad_cfg = cfg.clone();
+    bad_cfg.mutations = Mutations {
+        break_reset_commit: true,
+        ..Default::default()
+    };
+    let bad = emit(&fixture_sources(), &bad_cfg).unwrap();
+    assert!(bad.sv.contains("MUTATED"));
+    assert!(!bad.sv.contains("always_comb begin : reset_phase"));
+    if let Some(run) = run_verilator_extra(
+        "commit-counter-mutated",
+        &bad,
+        &stim,
+        &probes,
+        &["-URATCHET_SV_ASSERT"],
+    ) {
+        match compare("commit_counter_stage (break_reset_commit)", &cl, &run.obs) {
+            Ok(()) => panic!("break_reset_commit mutation was NOT caught by the fixture"),
+            Err(e) => {
+                assert!(
+                    e.contains("cycle 0"),
+                    "mutation must diverge at cycle 0: {e}"
+                );
+                eprintln!("mutation break_reset_commit: caught: {e}");
+            }
+        }
+    } else {
+        eprintln!("SKIP break_reset_commit mutation: Verilator absent");
+        assert!(!require_tools());
+    }
+}
+
+#[test]
+fn commit_caller_rejected_and_no_commit_no_reset_comb() {
+    // A caller interface used in #[commit] is a CL phase
+    // violation and cannot be reset-lowered (it would multi-drive
+    // the caller port group from the reset comb): named error.
+    let src = r#"
+use ratchet::{cl_component, cl_impl, Caller, Pending};
+#[cl_component(synth)]
+pub struct CommitCallerStage {
+    #[state(default = 0)]
+    pub cnt: u32,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+impl CommitCallerStage {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl CommitCallerStage {
+    #[commit]
+    pub fn up(&mut self) {
+        self.cnt += 1;
+        let _ = self.send.try_call(1);
+    }
+}
+"#;
+    let err = emit(
+        &[SourceFile::new("commit_caller.rs", src)],
+        &EmitConfig::new("CommitCallerStage"),
+    )
+    .expect_err("caller in #[commit] must be rejected");
+    assert!(
+        err.to_string().contains("phase rule"),
+        "error names the phase rule: {err}"
+    );
+    // No commit blocks: no reset comb, defaults are reset values.
+    let emitted = emit(&fixture_sources(), &EmitConfig::new("HelperStage")).unwrap();
+    assert!(!emitted.shapes.contains("commit-reset-comb"));
+    assert!(!emitted.sv.contains("always_comb begin : reset_phase"));
 }
