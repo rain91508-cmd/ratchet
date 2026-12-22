@@ -223,6 +223,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratchet-sv"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "ratchet",
+ "ratchet-stdlib",
+ "syn 2.0.119",
+ "wellen",
+]
+
+[[package]]
 name = "rayon"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

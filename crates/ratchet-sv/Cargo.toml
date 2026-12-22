@@ -1,0 +1,20 @@
+[package]
+name = "ratchet-sv"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "SystemVerilog emitter for synth-marked Ratchet CL components (SV P1, D10 syn-AST route) with CL-vs-SV equivalence harness support"
+
+[dependencies]
+ratchet = { path = "../ratchet" }
+syn = { version = "2", features = ["full", "parsing", "printing"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+
+[dev-dependencies]
+ratchet-stdlib = { path = "../ratchet-stdlib" }
+# Independent FST reader for the equivalence harness leaf diff.
+wellen = "=0.25.7"
+
+[lints]
+workspace = true

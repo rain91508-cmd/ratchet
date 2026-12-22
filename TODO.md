@@ -93,10 +93,18 @@ children, packed-layout API (`ratchet::sv`) + driver layout pass,
 mandatory div/mod cost report; stdlib corpus marked synth 14/17
 (SinkCL/RetireSinkCL testbench-shaped and TopPipelineCL, which holds
 the retire sink, unmarked), ArbiterCL `rr_ptr` fixed to `u32`.
-Next: P1 single-component emitter (report §10) in a new
-`ratchet-sv` crate, with the CL-vs-SV equivalence harness. The
-exploration questions below are kept as the record of what was
-asked; answers are in the report.
+P1 single-component emitter (report §10) is landed in the
+`ratchet-sv` crate (syn-AST lowering over source text +
+specialization config; schedule-versioned signals, per-site port
+groups, async reset D9(b), generated assertions, div/mod cost
+report, blackbox shell), with the CL-vs-SV equivalence harness
+(Verilator + Icarus, directed + seeded randomized stimulus,
+mutation checks, shape ledger in `docs/SV_P1_LEDGER.md`).
+Hierarchy/pipeline emission is P2. Remaining P1 gate items: model
+fuzzer, Nova StorageManager in corpus at next pin bump,
+translated basic-library blocks (below). The exploration
+questions below are kept as the record of what was asked; answers
+are in the report.
 
 Questions the exploration must answer:
 
@@ -180,4 +188,4 @@ Questions to answer when taken up:
   synchronization overhead on a model big enough to matter, as the
   gate for keeping the machinery.
 
-P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named), mutation checks (break vis wiring / refill bubble / slot equation, fixture must catch), model fuzzer (random in-subset components, CL-vs-SV cycle compare), Nova StorageManager in corpus at next pin bump, translated basic-library blocks (Chisel util / LiteX stream / PULP common_cells census pending) with formal/stimulus equivalence vs originals.
+P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named) — DONE (`docs/SV_P1_LEDGER.md`); mutation checks (break vis wiring / refill bubble / slot equation, fixture must catch) — DONE (emitter mutation flags, all three caught); model fuzzer (random in-subset components, CL-vs-SV cycle compare) — OPEN; Nova StorageManager in corpus at next pin bump — OPEN; translated basic-library blocks (Chisel util / LiteX stream / PULP common_cells census pending) with formal/stimulus equivalence vs originals — OPEN.

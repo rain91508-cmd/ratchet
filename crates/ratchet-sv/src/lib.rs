@@ -1,0 +1,245 @@
+//! SystemVerilog generation from synth-marked Ratchet CL components
+//! (SV P1; `docs/SV_EXPLORATION.md` §3/§10, decisions D1–D10 ruled
+//! 2026-12-22, spec §11 item 1).
+//!
+//! # How the emitter obtains component definitions (D10 route)
+//!
+//! The emitter is a syn-AST lowering over *source text*: the caller
+//! passes the Rust source files that define the component (and any
+//! payload structs/enums, `#[cl_pure]` helpers, and constants it
+//! uses) plus an [`EmitConfig`] specialization. This works for the
+//! stdlib corpus (pass `crates/ratchet-stdlib/src/lib.rs` /
+//! `pipeline.rs` text) and for a user crate (pass that crate's model
+//! source, e.g. `include_str!` of the model file) without a
+//! proc-macro metadata channel or a nightly driver. Specialization
+//! is per instance (D6): generic type parameters, const generics,
+//! frozen-`Vec` field lengths, and plain config-field values are
+//! supplied in the config, because a single-component emitter has no
+//! elaborated design to read them from. Packed type layout follows
+//! `ratchet::sv` exactly (MSB-first struct packing, enum
+//! `{tag, payload}` right-aligned, `Option` `{valid, value}`);
+//! [`Ty::layout`] converts to the P0 [`TypeLayout`] so callers can
+//! cross-check against `Sim::sv_layouts` / the driver layout pass.
+//!
+//! # Lowering shape
+//!
+//! One component becomes one module with `clk` + async active-high
+//! `rst` (D9(b)). The derived schedule (§5) is recomputed from the
+//! parsed summaries and `vis` classes; callee methods and `#[once]`
+//! blocks are lowered in schedule order into one `always_comb`
+//! (the ONCE phase), `#[commit]` blocks into a second `always_comb`
+//! computing next-state from the final ONCE versions (the edge
+//! ending cycle N is COMMIT of tick N+1), and state/slot/batch
+//! registers update in `always_ff @(posedge clk or posedge rst)`.
+//! Pending slots, batches, and `#[next]` fields are *version
+//! variables* threaded through the procedural blocks in schedule +
+//! program order — that is the §3.1 versioning principle made
+//! literal: every reader wires to the version at its schedule
+//! point because it literally reads the variable as of that point.
+//! Consequences that fall out rather than being special-cased:
+//! `vis = bypass` readers see the post-set version, `vis = pipe`
+//! readers the pre-set version, the bypass refill bubble (derived
+//! `ready` evaluated before the consumer's claim exists), pipe
+//! refill (`ready` sees the claim), and the slot next-state
+//! equation `valid_d = final_valid && !final_consumed` over the
+//! end-of-ONCE-plus-COMMIT final version.
+//!
+//! Interfaces are ready/valid port groups: one per callee method
+//! (per family index; per textual call site when the caller has
+//! several sites to one method, via `method_sites` in the config —
+//! sites chain in program order inside the callee), and one per
+//! textual `call`/`try_call`/`rdy` site on each `#[caller]` field.
+//! Faults (overflow, OOB index, shift, div-by-zero, contract
+//! violations, Poison init) become generated assertions sampled at
+//! the clock edge under `` `ifdef RATCHET_SV_ASSERT `` (D3/D5);
+//! synthesis wraps. Div/mod sites are collected into the mandatory
+//! cost report (D4).
+//!
+//! Scope is single-component (P1 gate): hierarchy (subcomponent
+//! instances, `bind` wiring, forwarded interfaces, caller arrays)
+//! is a named P2 hole and is rejected with an error naming it, as
+//! is every other unlowerable shape — never a silent skip. The
+//! shape-coverage ledger is `docs/SV_P1_LEDGER.md`; each emission
+//! also returns the set of lowering shapes it exercised.
+
+mod lower;
+mod parse;
+mod ty;
+
+pub use ty::Ty;
+
+use ratchet::sv::CostReport;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// One Rust source file handed to the emitter.
+#[derive(Clone, Debug)]
+pub struct SourceFile {
+    pub name: String,
+    pub text: String,
+}
+
+impl SourceFile {
+    pub fn new(name: &str, text: &str) -> Self {
+        SourceFile {
+            name: name.to_string(),
+            text: text.to_string(),
+        }
+    }
+}
+
+/// Deliberate emitter mutations for the P1 gate's mutation checks:
+/// each breaks one named mechanism and the equivalence fixture must
+/// catch it. All false in production use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mutations {
+    /// Swap every `vis` class (bypass <-> pipe) in schedule
+    /// derivation: bypass readers wire to the pre-set version.
+    pub break_vis: bool,
+    /// Derived `ready` for a slot set-write uses the end-of-cycle
+    /// consumed claim (`!valid_q || consumed_final`) instead of the
+    /// claim version at the callee's schedule point: invents
+    /// same-cycle refill under bypass (removes the bubble).
+    pub break_refill_bubble: bool,
+    /// Slot next-state `valid_d = final_valid`, ignoring
+    /// `final_consumed`: set-then-consume resurrects the slot.
+    pub break_slot_equation: bool,
+}
+
+/// Per-instance specialization (D6) and emission options.
+#[derive(Clone, Debug, Default)]
+pub struct EmitConfig {
+    /// Component struct name to emit (must be `synth` or `blackbox`
+    /// marked, D1/D8).
+    pub component: String,
+    /// Module name; defaults to the component name.
+    pub module_name: Option<String>,
+    /// Generic type parameter -> concrete type text, e.g.
+    /// `T -> "u64"` or `T -> "FetchPkt"`.
+    pub type_params: BTreeMap<String, String>,
+    /// Const generic / const parameter -> value, e.g. `N -> 4`.
+    pub const_params: BTreeMap<String, i64>,
+    /// Frozen-`Vec` field -> elaborated length, e.g.
+    /// `slots -> 3` for `Vec<Pending<T>>`.
+    pub field_lengths: BTreeMap<String, usize>,
+    /// Plain config field -> value: a Rust constant expression
+    /// (`"ArbPolicy::RoundRobin"`, `"0"`, `"true"`) or a raw SV
+    /// packed literal containing `'` (for ROM/array config such as
+    /// `imem`, packed MSB-first per the layout rules).
+    pub config_values: BTreeMap<String, String>,
+    /// Callee method -> number of textual call sites in its unique
+    /// calling action (default 1). Each site gets its own port
+    /// group, chained in program order.
+    pub method_sites: BTreeMap<String, usize>,
+    /// Schedule witness assertions (`order_before` pairs of action
+    /// names), for observable pairs no `vis` class witnesses
+    /// (e.g. two batch pushers). Mirrors `Sim::order_before`.
+    pub order_before: Vec<(String, String)>,
+    pub mutations: Mutations,
+}
+
+impl EmitConfig {
+    pub fn new(component: &str) -> Self {
+        EmitConfig {
+            component: component.to_string(),
+            ..Default::default()
+        }
+    }
+    pub fn module(mut self, name: &str) -> Self {
+        self.module_name = Some(name.to_string());
+        self
+    }
+    pub fn type_param(mut self, name: &str, ty: &str) -> Self {
+        self.type_params.insert(name.to_string(), ty.to_string());
+        self
+    }
+    pub fn const_param(mut self, name: &str, v: i64) -> Self {
+        self.const_params.insert(name.to_string(), v);
+        self
+    }
+    pub fn field_len(mut self, name: &str, n: usize) -> Self {
+        self.field_lengths.insert(name.to_string(), n);
+        self
+    }
+    pub fn config_value(mut self, name: &str, v: &str) -> Self {
+        self.config_values.insert(name.to_string(), v.to_string());
+        self
+    }
+    pub fn method_sites(mut self, name: &str, n: usize) -> Self {
+        self.method_sites.insert(name.to_string(), n);
+        self
+    }
+    pub fn order_before(mut self, a: &str, b: &str) -> Self {
+        self.order_before.push((a.to_string(), b.to_string()));
+        self
+    }
+}
+
+/// Whether a port group is a callee method (valid/arg in,
+/// ready/ret out) or a caller site (valid/arg out, ready/ret in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortKind {
+    Callee,
+    Caller,
+}
+
+/// One ready/valid port group on the emitted module. Port names are
+/// `<prefix>_valid`, `<prefix>_ready`, and `<prefix>_arg` /
+/// `<prefix>_ret` when the corresponding width is nonzero. A
+/// caller `rdy` site has only `<prefix>_ready` (input).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortGroup {
+    pub prefix: String,
+    pub kind: PortKind,
+    /// Callee method name, or caller field name.
+    pub name: String,
+    /// Family index for indexed callee families.
+    pub family_index: Option<usize>,
+    /// Textual site index when a method/field has several sites.
+    pub site_index: Option<usize>,
+    pub arg_width: u32,
+    pub ret_width: u32,
+    pub arg_type: String,
+    pub ret_type: String,
+    /// Caller `rdy`-only site: only the ready input exists.
+    pub rdy_only: bool,
+}
+
+/// The result of one emission.
+#[derive(Clone, Debug)]
+pub struct Emitted {
+    pub sv: String,
+    pub module_name: String,
+    pub component: String,
+    pub ports: Vec<PortGroup>,
+    /// Mandatory div/mod cost report (D4).
+    pub cost_report: CostReport,
+    /// Lowering shapes exercised by this emission (ledger tags,
+    /// see `docs/SV_P1_LEDGER.md`).
+    pub shapes: BTreeSet<String>,
+    /// Derived schedule order (callee methods and once blocks).
+    pub schedule: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Emission failure. Every unlowerable shape is a named hole in the
+/// message, never a silent skip.
+#[derive(Clone, Debug)]
+pub struct EmitError(pub String);
+
+impl fmt::Display for EmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ratchet-sv: {}", self.0)
+    }
+}
+impl std::error::Error for EmitError {}
+
+pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, EmitError> {
+    Err(EmitError(msg.into()))
+}
+
+/// Emit one synth/blackbox component from source text.
+pub fn emit(sources: &[SourceFile], cfg: &EmitConfig) -> Result<Emitted, EmitError> {
+    let world = parse::World::parse(sources)?;
+    lower::emit_component(&world, cfg)
+}
