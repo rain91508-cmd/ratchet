@@ -465,8 +465,10 @@ fn monitor_differential(
         "{name} iverilog compile failed:\n{}\n{}",
         run.stdout, run.stderr
     );
-    let vvp = tool_gate("c3_g1_monitor_differential", "RATCHET_FORMAL_VVP", "vvp")
-        .expect("vvp beside iverilog");
+    let Some(vvp) = tool_gate("c3_g1_monitor_differential", "RATCHET_FORMAL_VVP", "vvp")
+    else {
+        return (0, None);
+    };
     let run = run_tool(&vvp, &["sim"], &dir, Duration::from_secs(60));
     assert!(run.success, "{name} sim failed: {}", run.stderr);
     let mut sim_rows: Vec<(bool, bool, bool)> = Vec::new();
@@ -540,6 +542,20 @@ fn assert_prop(name: &str, prop: Prop) -> NamedProp {
 
 #[test]
 fn c3_g1_monitor_differential() {
+    // Tool-absent discipline: skip-with-lines, never red for a
+    // missing optional tool. Gate both tools up front so the
+    // work-happened assertions below only run when the
+    // differential actually ran.
+    if tool_gate(
+        "c3_g1_monitor_differential",
+        "RATCHET_FORMAL_IVERILOG",
+        "iverilog",
+    )
+    .is_none()
+        || tool_gate("c3_g1_monitor_differential", "RATCHET_FORMAL_VVP", "vvp").is_none()
+    {
+        return;
+    }
     let enq = |v: u128| -> Vec<(&'static str, u128)> {
         vec![("enq_called", 1), ("enq_arg0", v), ("deq_called", 0), ("peek_called", 0)]
     };
