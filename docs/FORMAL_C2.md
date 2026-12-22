@@ -283,3 +283,70 @@ proofs stand as projection proofs. This reprices the SM
 seam (invariant strengthening / longer timeouts / Int
 count abstraction inside the full encoding), it does not
 kill C2.
+
+## G4 — verdict
+
+C2 is complete at its gates: solver-selection config
+(Gate S), contract surface + assume/guarantee composition
+(G1), hierarchy encoding (G2), seam retirement/re-naming
+(G3). Coverage summary:
+
+| Surface | Verdict |
+|---|---|
+| Corpus census | 55/56 encode; FpDivSqrtCL refused by name (data-dependent loop) |
+| Solver config | pair-required default; single-engine explicit; bitwuzla BV-only, named-unsupported for Int; capability gate at startup |
+| Contracts discharged | BypassQueue/PipeValid/PipeReady enq+deq, CcFifo batch enq, Arbiter family recv (4 legs), IncrStage recv_req, Sink/RetireSink recv, Fetch redirect, NormalQueue/PipeQueue readiness, DecPkt packet provenance enq/deq — all proven + non-vacuous, both solvers |
+| Composition | Producer→Consumer assume/guarantee proven; Execute assert/oob/slot-lifecycle proven under site contracts; residues named exactly |
+| Hierarchy | TopCL/BufferValidReadyCL/TopPipelineCL exact flattening, differentials 1600/1600/40 cycles, BMC-6 clean both solvers |
+| Negative controls | broken contract SAT + simulator re-drive; vacuous requires/ensures caught; wrong contract at site refused; broken bind refused (nonexistent + shape mismatch) |
+
+Solver numbers (per solver, this machine under load):
+contract ensures legs 0.02–0.15 s; hierarchy BMC-6
+TopCL 0.17/0.61 s, BufferValidReady 0.07/0.08 s,
+TopPipeline 0.18/4.58 s (z3/cvc5). Unknowns tabled, never
+green: StorageManager full-encoding invariant step and
+BMC-3 (both solvers, 30 s timeout).
+
+Kill-criteria assessment: none triggered. Composition
+needed no summary/grammar changes breaking derivation
+(contract leaves ride the existing census; call-point
+snapshots are encoder records). Hierarchy composition
+did not explode (largest top step 556, BMC-6 ≤ 4.6 s).
+The SM step was intractable at 126,936 assignments and
+is 2,679 after loop-bound tightening, but discharge
+still times out — that thread stops at the measured
+seam, as priced.
+
+Judgment calls, consolidated: exact flattening over
+contract abstraction in the hierarchy encoding (contracts
+compose at proof level); caller projection drops
+state-mentioning ensures conjuncts and names
+state-mentioning requires conjuncts as residue rather
+than assuming them; non-vacuity = cover + ensures
+non-trivial (requires(true) is not vacuous); one
+hierarchy level, dynamic family bound sites and
+forwarded family interfaces refused; no `sva!` contract
+spelling (method predicates, not temporal properties);
+specialization contracts via combinator form where the
+generic surface cannot state payload fields; adaptive
+cover depth 1/2/4; existing-crate changes named
+(ratchet-macros proc-macros, ratchet-derive census
+validation + strip, ratchet re-export).
+
+Repricing: C3 (SV refinement/emission) now has exact
+hierarchy encodings and interface contracts to refine
+against; the main new cost driver is the forwarded
+interface + bound-site schedule correspondence, not
+composition. C4 (schedule theorem) is unchanged in
+scope; the derived-schedule trusted base is now
+explicitly named in the composition theorem. The SM
+seam reprices separately: invariant strengthening for
+the linked-list state, longer solver timeouts, or an
+Int count abstraction inside the full encoding — each
+cheaper than the pre-tightening 127k-step problem.
+
+Open items: Decode provenance chain as contracts
+(Fetch imem → fd_queue → Decode enq requires); sink log
+capacity inductive bound in the flattened pipeline;
+SM full-encoding discharge; FpDivSqrtCL data-dependent
+loop; nested hierarchy.

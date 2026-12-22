@@ -1,4 +1,4 @@
-# Formal layer C1 — encoder shape ledger
+# Formal layer — encoder shape ledger (C1 + C2)
 
 Supported / refused-by-name shapes for the `ratchet-formal`
 transition-semantics encoder, mirroring the ratchet-sv ledger
@@ -10,17 +10,17 @@ corpus specialization in `crates/ratchet-formal/src/corpus.rs`
 parameters false unless an entry says otherwise); the ledger
 says so wherever that matters.
 
-## Corpus census (G1)
+## Corpus census (C1 G1, updated C2 G2)
 
-56 stdlib components in the corpus table; **52 encode**, 4
-refuse by name (three hierarchy/composition, C2 scope; one
-data-dependent loop):
+56 stdlib components in the corpus table; **55 encode**, 1
+refuses by name (data-dependent loop). The three hierarchy
+tops encode since C2 G2 (bind-graph flattening):
 
 | Component | Verdict |
 |---|---|
-| TopCL | refused: `field source: subcomponent handle (hierarchy/composition is C2; named refusal)` |
-| BufferValidReadyCL | refused: `field pipe_valid: subcomponent handle (hierarchy/composition is C2; named refusal)` |
-| TopPipelineCL | refused: `field fetch: subcomponent handle (hierarchy/composition is C2; named refusal)` |
+| TopCL | encodes (hierarchy-flattened; state 30, step 52) |
+| BufferValidReadyCL | encodes (hierarchy-flattened; state 6, step 15) |
+| TopPipelineCL | encodes (hierarchy-flattened; state 283, step 556) |
 | FpDivSqrtCL | refused: data-dependent normalization `while` loop unroll bound exceeded (named refusal) |
 
 The census is a test (`g1_corpus_census`): the refusal set is
@@ -48,11 +48,28 @@ Fields / boundary state:
 - `next-field` — Next scalar/array/struct: valid + value
   leaves; `next-auto-commit` pairs `x_next` to state `x`
 - `caller-env`, `caller-family`, `caller-call-site`, `caller-try-call-site`,
-  `caller-rdy-site` — caller fields are environment
+  `caller-rdy-site` — unbound caller fields are environment
   abstraction: each textual site gets nondeterministic `_ok`
   and return-value inputs; `call` constrains execution to
-  imply downstream ok. Downstream readiness/returns are a
-  named C2 assumption, recorded in `TransitionSystem.assumptions`.
+  imply downstream ok. Recorded in
+  `TransitionSystem.assumptions`; C2 contracts constrain
+  these sites where contracts exist (docs/FORMAL_C2.md).
+- `hierarchy-flattened`, `bind-graph`, `forwarded-interface`,
+  `caller-bound-inline`, `caller-bound-rdy`,
+  `caller-bound-try-call`, `caller-bound-call` (C2) — a top
+  with `CompHandle` subcomponents merges them under
+  `instance.` names with per-instance generic substitution,
+  parses the `construct()` bind graph, and inlines bound
+  callee bodies at internal caller sites under derived
+  readiness. A top caller field used by a top method is an
+  internal bound site; one no top method touches is the
+  forwarded external interface. Summary touches expand
+  through bound calls for vis ordering.
+- `contract`, `caller-site-record` (C2) — `#[requires]` /
+  `#[ensures]` on callee methods (census-validated leaves:
+  args, ret, ok, pre/post call-point state, batch `len()`
+  Int-sorted, family `[idx]`), plus the combinator
+  `Contract` form for specialization contracts.
 - `plain-config-field`, `config-specialized` — plain fields
   (policy/mode/seed/coeffs/perm/imem) specialized by corpus
   config value; a plain field without a config value refuses
@@ -90,8 +107,11 @@ Bodies:
   `counter-loop-bound-obligation` — bounded unrolling;
   counter loops (`while k < B` etc. with a direct top-level
   increment) get a proven trip bound by token scan when the
-  limit/init are concrete; otherwise unrolling caps at 64
-  and the remainder is a `loop-bound` obligation. The loop
+  limit/init are concrete or cap-bounded (C2 tightening:
+  SSA bounds analysis over ite/add structure + batch
+  occupancy caps, e.g. drain counts; a limit mutated in the
+  body falls back); otherwise unrolling caps at 64 and the
+  remainder is a `loop-bound` obligation. The loop
   condition is still encoded per iteration
 - `struct-value`, `struct-field`, `tuple-value`, `tuple-field`,
   `tuple-struct-value`, `enum-value`, `option-value`,
@@ -130,7 +150,15 @@ per slot; `0 <= batch.len <= cap` per batch.
 
 ## Refused by name
 
-- Subcomponent handles (hierarchy/composition) — C2.
+- Nested hierarchy (subcomponent with its own subcomponents),
+  formal attributes on a subcomponent struct, dynamic-index
+  family bound sites, forwarded family interfaces (C2).
+- Broken hierarchy binds: nonexistent callee, arg/ret shape
+  mismatch, family mismatch, double bind (C2).
+- Contract forms outside the fragment: division/remainder,
+  non-leaf calls, dynamic indices, unknown leaves, `ok` in
+  requires, contract on a non-callee, duplicate attribute;
+  wrong contract at a caller site (shape mismatch) (C2).
 - Plain field without a config specialization value.
 - Ambiguous observable schedule ordering; schedule cycles;
   vis conflicts between field and callee.
@@ -160,11 +188,16 @@ any proof at every layer:
   (q/ext/sticky, step/q returns).
 - IncrStage caller-environment: 3,200 cycles agree, with the
   caller `_ok` input observed from the wired sink.
-- Generic legal-input stepping over all 52 encoded
+- Generic legal-input stepping over all 55 encoded
   components: 200 cycles each, legality holds with external
   calls zeroed; obligation violations only where named
   (log-array sinks `oob`; ExecuteCL caller-environment
   `assert`/`div-zero`/`oob`).
+- Hierarchy tops (C2 G2): TopCL and BufferValidReadyCL
+  1,600 cycles each vs simulator (random external stimulus),
+  TopPipelineCL 40 cycles at the demo program. The gate
+  caught a unit-variant enum-equality encoder defect
+  (composite leaf compare now includes `.tag`).
 
 ## Solver discipline
 
@@ -176,3 +209,16 @@ discharge not run`), never silent green, never panic-on-spawn;
 `RATCHET_FORMAL_REQUIRE_SOLVERS=1` makes absence a failure.
 Per-query timeout via `RATCHET_FORMAL_SOLVER_TIMEOUT_SECS`
 (default 120 s); a timeout is `Unknown`, tabled as such.
+
+C2 Gate S: configurable solver set (`SolverConfig` public
+API: engines + paths, per-query timeout, pair-required vs
+single-engine agreement policy), env selection
+`RATCHET_FORMAL_SOLVERS` / `RATCHET_FORMAL_AGREEMENT` with
+`RATCHET_FORMAL_Z3`/`CVC5`/`BITWUZLA` as path overrides
+only (existing invocations unchanged). Per-engine
+capability probe (QF_LIA + QF_BV + mixed) at startup: a
+present-but-incapable engine is a named config error, never
+an Unknown mid-discharge. Bitwuzla is supported for
+BV-only query sets and named-unsupported for Int-sorted
+discharge (refuses QF_LIA / QF_AUFBVLIA). Malformed config
+refuses by name; no silent policy weakening.
