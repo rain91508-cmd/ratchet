@@ -12,8 +12,8 @@
 # containing markers get storage + MIR purity checks after analysis.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Toolchain/caches on local disk on the dev host; harmless elsewhere if
-# env.sh is absent.
+# Optional untracked local toolchain setup; harmless if absent.
+# A fresh clone needs only rustup with the pinned nightly installed.
 [ -f env.sh ] && source env.sh
 NIGHTLY=nightly-2026-12-22
 SYSROOT="$(rustup run "$NIGHTLY" rustc --print sysroot)"

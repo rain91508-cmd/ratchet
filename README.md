@@ -7,18 +7,27 @@ Prototype implementation of the Ratchet CL spec (docs/SPEC.md in this repo,
 v0.9, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
 syntactic summary derivation + elaborator with ambiguity rejection + tick simulator.
 
-## Build / test (dev host)
+## Build / test
 
-Toolchain lives under `~/` (NFS home file-count quota):
+Stable Rust (`rust-toolchain.toml` pins the stable channel; install it with
+[rustup](https://rustup.rs) if needed):
 
 ```sh
-source ~/ratchet/env.sh   # RUSTUP_HOME/CARGO_HOME/PATH
-cd ~/ratchet
 cargo test
 ```
 
-rustc/cargo 1.100.1 stable (rustup, minimal profile). Dependencies: syn/quote/
-proc-macro2 only (Cargo.lock pinned).
+Dependencies: syn/quote/proc-macro2 only (Cargo.lock pinned).
+
+The rustc driver check additionally needs the pinned nightly (see
+`compiler/rust-toolchain.toml`):
+
+```sh
+rustup toolchain install nightly-2026-12-22 --component rustc-dev --profile minimal
+compiler/check.sh            # driver over the stdlib + pipeline model
+compiler/check-fixtures.sh   # driver rejection/acceptance fixtures
+```
+
+Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
 
 ## Layout
 
@@ -47,6 +56,8 @@ proc-macro2 only (Cargo.lock pinned).
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
   `docs/SPEC.md` — the language spec (v0.9).
+- `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
+  CL models with Ratchet.
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
   `DelayPipeDeqCL<D>`/`DelayPipeDeq0CL`, `DelayPipeSendCL<D>`/`DelayPipeSend0CL`,
   `ArbiterCL<N>` (fixed-priority + round-robin over indexed family `recv[i]`),

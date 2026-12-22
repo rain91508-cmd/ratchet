@@ -1,0 +1,662 @@
+---
+name: ratchet-cl-modeling
+description: Write cycle-level (CL) hardware models in Ratchet, a Rust modeling language with derived scheduling, two-bit pending slots, and enforced purity. Use when creating or modifying Ratchet components, interfaces, queues, pipelines, arbiters, or testbenches.
+---
+
+# Ratchet CL Modeling
+
+Ratchet models hardware one cycle at a time. A component is a Rust struct with classified
+fields; behavior lives in callee methods, `#[once]` blocks, and `#[commit]` blocks. The
+elaborator derives each action's effects from its body, constructs the within-cycle schedule,
+and rejects any model whose result would depend on action order. You never declare read/write
+sets and never write a schedule. Calls never block — a callee accepts now or the caller retries
+next cycle; waiting is state, not control flow. Every hand-off goes through a pending slot or a
+queue; nothing is silently dropped or overwritten. State changes only at the cycle edge
+(COMMIT). An ambiguity rejection means an unstated ordering choice: state it (visibility class
+or witness) or restructure, never reorder code around it.
+
+## 1. Components and fields
+
+```rust
+use ratchet::{bind, Bits, Caller, Next, Pending, Poison, Sim};
+use ratchet::{cl_component, cl_impl};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pkt {
+    pub addr: Bits<37>,
+    pub data: u64,
+}
+
+#[cl_component]
+pub struct Stage {
+    #[state(default = 0)]
+    pub count: u64,                    // register; default IS the reset value
+    #[next]
+    pub count_next: Next<u64>,         // paired next value, auto-commits
+    #[state(uninit)]
+    pub mem: [Poison<u64>; 256],       // SRAM contents; poison until written
+    #[pending(vis = bypass)]
+    pub req: Pending<Pkt>,             // input hand-off slot
+    #[pending(vis = bypass)]
+    pub out: Pending<Pkt>,             // output holding slot
+    #[caller]
+    pub send: Caller<Pkt, ()>,         // downstream interface
+    pub depth: usize,                  // plain field: construct-time config
+}
+
+impl Stage {
+    pub fn construct(depth: usize) -> Self {
+        Self::cl_new(depth)            // plain fields, in declaration order
+    }
+}
+```
+
+Field classes — choose by lifetime:
+
+| Class | Holds | Written by | Read by |
+|---|---|---|---|
+| `#[state(default = e)]` | register / architectural state | `#[commit]`, auto-commit | all phases |
+| `#[state(uninit)]` | memory contents, no reset value | `#[commit]` via `.set(v)` | `.get()`; read-before-write panics (poison) |
+| `#[pending]` | one in-flight hand-off, `Pending<T: Copy>` | callee / `#[once]` set | peek/consume, any phase |
+| `#[next]` | this cycle's next value, `Next<T: Copy>` | one `#[once]` block | `#[once]`, `#[commit]` |
+| `#[caller]` | downstream interface handle | `bind` at construct | `#[once]` calls only |
+| plain (no attribute) | config, tables, subcomponent handles | construct only | all phases (read-only) |
+
+Rules:
+
+- The state default is the reset value; there is no reset branch. Construction starts in the
+default state; generated reset restores defaults, invalidates pending slots, clears next valid
+bits. Power-on ≠ reset is inexpressible — model it with a boot-value field consumed on the first
+cycle. Defaults are value construction only: literals, arrays of literals, `Bits::<37>::ZERO`;
+no calls or macros.
+- `uninit` is for storage with no hardware reset value. Track validity explicitly (valid-bit
+array beside the data) if a read may hit an unwritten location; do not read and hope.
+- Storage is elaboration-time fixed-size only: scalars, `Bits<N>`, `[T; N]`,
+structs/enums/tuples of fixed-size parts. No `Vec`, `HashMap`, `String`, `Box`, `dyn`, fn
+pointers, raw pointers, interior mutability (`RefCell`/`Cell`/`Rc`/`Mutex`/atomics) in component
+fields. A bounded collection is a fixed array plus an explicit `#[state]` count; associative
+lookup is a fixed array searched explicitly.
+- The one sanctioned dynamic shape: `Vec<Pending<T>>` / `Vec<Next<T>>` / `Vec<Caller<A, R>>`
+sized in `construct` and frozen before registration (slot/caller arrays); never resize after.
+Sizes come from const generics or construct arguments; structure cannot change during simulation
+— model occupancy with counts and valid bits.
+- Message/payload types are plain structs/enums deriving `Clone, Copy` (pending payloads must be
+`Copy`), `Debug`, `PartialEq` as needed. Generic payload types need `T: Copy + 'static`.
+- Subcomponents are `CompHandle<T>` plain fields, registered with `sim.add` and bound in the
+top's construct (see §8). Arrays of components: `Vec<CompHandle<T>>`, one `sim.add` per element.
+- One `#[cl_impl]` per component. Methods inside carry `#[callee]`, `#[once]`, or `#[commit]`;
+unannotated methods are pure helpers (must not write fields — enforced).
+
+## 2. Interfaces: callee, caller, bind
+
+A callee method is an input port. A caller field is an output port bound to another component's
+callee method.
+
+```rust
+#[cl_impl]
+impl Stage {
+    // No explicit guard: rdy is derived (req invalid-or-consumed).
+    // vis = bypass: producer sequenced before readers of req,
+    // so the request is processed in the cycle it arrives.
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, pkt: Pkt) {
+        self.req.set(pkt);
+    }
+
+    #[once]
+    pub fn up_process(&mut self) {
+        if self.req.valid() && !self.out.valid() {
+            let pkt = self.req.consume();
+            self.out.set(pkt);
+            self.count_next.set(self.count + 1);
+        }
+        // else: req holds the request; recv's derived rdy falls.
+    }
+
+    #[once]
+    pub fn up_send(&mut self) {
+        if self.out.valid() && self.send.try_call(self.out.peek()).is_some() {
+            self.out.consume();
+        }
+        // else: held in `out` for a later cycle; nothing is lost.
+    }
+    // No #[commit] needed: count := count_next auto-commits.
+}
+```
+
+Derived `rdy` — you do not compute readiness by hand:
+
+```
+rdy(method) = (every pending slot the body set-writes is
+               invalid-or-consumed)
+              ∧ explicit guard
+```
+
+- A slot the body frees on every path before setting (dominating `try_consume()`, or dominating
+`consume()` plus a guard implying entry validity) is excluded — replace-style methods stay
+ready.
+- Explicit guard: `#[callee(rdy = expr)]`. The expression may read `#[state]` fields and test
+pending `valid()`/`consumed()`; never payload values. Example: `rdy = self.count < N as u32 ||
+self.pop_req.valid()`.
+- Return values are synchronous: `deq() -> T` returns in the call cycle. A send-style method
+returns `()`.
+- A callee body may set/peek/consume its own slots and read state. It may not call caller
+interfaces and may not write state.
+
+Visibility class `vis` — the latency contract of a hand-off, declared on the setting callee
+method (or on an internal slot field):
+
+- `vis = bypass`: setter sequenced before every reader. The value is visible the same cycle.
+Combinational path; 0-cycle hand-off.
+- `vis = pipe`: every reader sequenced before the setter. Readers see the previous cycle's
+value. Registered path; 1-cycle hand-off.
+- No class: legal only if no other action's ordering against the slot is observable; otherwise
+elaboration rejects the model as ambiguous. Declare the class — it is a design decision, not an
+optimization.
+- The class is uniform over a slot's readers and a family's entries; a differently-timed port is
+a separate named method. Refill bubble: a bypass slot consumed in cycle N cannot be re-set until
+N+1 unless other edges sequence consumer before setter; same-cycle refill is a `pipe`-direction
+pattern.
+
+Caller fields and binding:
+
+```rust
+let stage = sim.add(Stage::construct(4));
+let sink = sim.add(Sink::construct());
+bind(&mut stage.borrow_mut().send, &sink, Sink::recv_ref());
+```
+
+- `Caller<A, R>`: `A` argument type (`()` for none), `R` return type.
+- Bind with the generated `<method>_ref()` constructor; indexed family entries take the index:
+`ArbiterCL::recv_ref(i)`.
+- Every caller field must be bound before `elaborate()`. Bindings are frozen at elaboration;
+rebinding afterwards is an error.
+- A cloned `Caller` is the same interface (forwarding an inner interface to the top level,
+exposing it to the testbench). Clones collapse to one call site.
+- Never bind a caller field to the component's own callee method (reentrancy panic).
+
+Call forms — pick by what the caller knows:
+
+- `send.try_call(v) -> Option<R>`: atomic test-and-transfer. `Some` means accepted; `None` means
+no side effects occurred. This is the default form in `#[once]` blocks; hold the value and
+retry.
+- `send.call(v) -> R`: requires readiness already established; panics in simulation if `rdy` is
+false. Use only where readiness is structural (e.g. a sink slot consumed every COMMIT).
+- `send.rdy() -> bool`: pure query, no side effects. Use for selection/arbitration decisions; a
+following `call` can still fault if readiness changed between test and call — prefer `try_call`.
+- Unit methods return `Option<()>` from `try_call`; test `.is_some()`.
+
+Unique call site: each callee method instance has exactly one calling action in the whole
+design. Two blocks calling the same method is an elaboration error — arbitration is explicit
+code, never scheduler choice. Many requesters → indexed family plus an arbiter:
+
+```rust
+#[cl_component]
+pub struct Arbiter<const N: usize> {
+    #[pending]
+    pub req: Vec<Pending<u64>>,
+    #[state(default = 0)]
+    pub rr_ptr: usize,
+    #[next]
+    pub rr_ptr_next: Next<usize>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+
+impl<const N: usize> Arbiter<N> {
+    pub fn construct() -> Self {
+        let mut s = Self::cl_new();
+        s.req = (0..N).map(|_| Pending::new()).collect();
+        s
+    }
+}
+
+#[cl_impl]
+impl<const N: usize> Arbiter<N> {
+    #[callee(family, vis = bypass)]
+    pub fn recv(&mut self, idx: usize, msg: u64) {
+        self.req[idx].set(msg);
+    }
+
+    #[once]
+    pub fn arbitrate(&mut self) {
+        let mut k = 0;
+        while k < N {
+            let i = (self.rr_ptr + k) % N;
+            if self.req[i].valid() {
+                if self.send.try_call(self.req[i].peek()).is_some() {
+                    self.req[i].consume();
+                    self.rr_ptr_next.set((i + 1) % N);
+                }
+                break; // selected requester holds until accepted
+            }
+            k += 1;
+        }
+    }
+}
+```
+
+- Family method signature: `fn recv(&mut self, idx: usize, msg: T)` with `#[callee(family,
+...)]`. Each entry `recv[i]` is a distinct method instance with its own unique call site and its
+own slot; bind with `recv_ref(i)`, index fixed at bind time.
+- Caller arrays `Vec<Caller<A, R>>` may be indexed dynamically in a body
+(`self.send[i].try_call(v)`) — every element has the same summary shape.
+- The stdlib `ArbiterCL<T, N>` provides fixed-priority and round-robin policies; write your own
+only for a different policy.
+
+## 3. Pending discipline
+
+A pending slot has two independent bits: **valid** and **consumed**. Consume is a claim, not a
+clear.
+
+- `slot.set(v)`: requires invalid-or-consumed. Set on a valid unconsumed slot panics — a request
+would be silently overwritten. Latest-wins is inexpressible in a slot; that is a register
+(`#[next]`/`#[state]`).
+- `slot.valid()`, `slot.consumed()`: tests, usable in guards and bodies.
+- `slot.peek() -> T`: read without claiming. Any number of readers, before or after consume, in
+any order — readers are order-free against consume. Peek on invalid panics; guard with
+`valid()`.
+- `slot.consume() -> T`: claim the value, exactly once per set. Does not clear valid. Second
+consume of one lifecycle panics.
+- `slot.try_consume() -> Option<T>`: claim iff valid; no-op `None` on invalid. After it the slot
+is invalid-or-consumed on every path.
+- `*slot.peek_mut() = ...`: payload update. Requires valid and not consumed; preserves both
+bits. Must be sequenced before consume and against peeks (visibility class or witness).
+- **Unique consumer**: at most one action per component may consume a given slot, checked at
+elaboration. Consume logic is standalone — put it in one block (often `#[commit]` for queue-
+style state updates, or the forwarding `#[once]` block for pipeline stages). Other actions peek.
+- Clearing is deferred: a consumed slot is invalidated at end of COMMIT, so validity survives
+the cycle boundary until consumed; an unconsumed request waits and derived `rdy` backpressures
+the producer. This is the flow-control mechanism — no credit counters for a single slot.
+- `set` on a valid+consumed slot is legal and starts a new lifecycle (replace). Consume-then-set
+in one body is the replace pattern.
+- Flag slots are `Pending<()>`; combine flag+payload into one `Pending<Payload>` rather than
+parallel slots that must stay in sync.
+- Indexed slot access (`self.req[i]`) widens to the whole field in derived summaries: two
+actions touching provably disjoint elements are still rejected (two sets / two consumers). Per-
+thread or per-port pending state belongs in an array of components, one per thread, each with
+its own slot fields — disjointness by construction. A shared slot array is fine when one action
+owns all elements (arbiter, delay-pipe chain).
+
+## 4. Once, commit, next, and the schedule
+
+Phase rules — what each body may touch:
+
+| Body | Reads | Writes | Interface calls |
+|---|---|---|---|
+| `#[callee]` | state, own slots | own slots (set/consume/payload) | none |
+| `#[once]` | state, slots, next | slots, next | caller interfaces |
+| `#[commit]` | state, slots, next | state, slot consume | none |
+| pure helper | arguments | locals only | none |
+
+- `#[once]` runs exactly once per cycle, in schedule order. All combinational logic and all
+interface calls live here (and in callee bodies executing inline at their call site).
+- `#[commit]` runs at the edge, before ONCE. Use it for state updates that consume slots (queue
+head/tail/count, sink logging, memory writes). Commit blocks write disjoint state fields; a
+commit block may not read a state field another commit block writes (error). Reading a state
+field whose paired next is valid sees the new auto-committed value; read the old value in ONCE
+instead.
+- `Next<T>`: `x_next.set(v)` in `#[once]`; at COMMIT, `x := x_next` iff valid, before commit
+blocks run; explicit commit writes override. Valid bits clear at end of COMMIT; every cycle
+starts clear. `x_next.valid()` / `peek()` read it; `x_next.take()` reads and suppresses auto-
+commit (forwarding).
+- Pairing is by name and shape: `regs_next: Next<[i64; 8]>` pairs with `regs: [i64; 8]`;
+`[Next<T>; N]` pairs elementwise. Mismatched shape is a compile error. `x_next` with no `x` is
+standalone staging read explicitly in `#[commit]`.
+- Single writer: two `#[once]` blocks writing the same `#[next]` field is an elaboration error.
+Override shapes (flush beats normal) are an `if/else` inside the one writer block.
+- Tick order: COMMIT (auto-commit, commit blocks, clear consumed slots + next valid bits) → ONCE
+(blocks and calls in derived schedule order). `tick_reset()` runs generated reset instead and
+consumes the cycle; ONCE does not run. Single clock domain, synchronous reset only; slower/gated
+domains are clock-enable valid bits.
+- First tick's COMMIT is a no-op for well-formed bodies; commit bodies must test `valid()`
+before consume/peek.
+
+Derived schedule: edges come from next-field RAW dependencies, visibility classes, and witness
+assertions. The result is invariant over all linear extensions; tie-breaking is deterministic
+and semantically irrelevant. A cycle is an elaboration error naming the cycle.
+
+Ambiguity rejection: if two actions interact observably on a slot (set vs reader, payload-write
+vs peek/consume, consume vs consumed-test or later set) with no ordering path, elaboration
+rejects the model naming the slot, both actions, and operation kinds. The compiler cannot guess
+bypass-vs-pipe — that is a microarchitectural choice. Three fixes, in order of preference:
+
+1. Declare the slot's visibility class at the setting callee or on the field (§2). This is the
+normal fix. 2. Restructure: merge the two actions, move consume into one block, split the slot,
+or hold the value in a holding slot gated on downstream validity (the `Stage` shape in §2). 3.
+Witness assertion, when the ordering is real but no class expresses it (mixed readers):
+
+```rust
+sim.order_before(stage.id(), "up_bump", stage.id(), "up_read");
+```
+
+Names are `#[once]` block names or callee method names (a callee name denotes its unique calling
+action), with component ids from `handle.id()`. Call before `elaborate()`. A witness is a
+semantic input: it must state the order the design intends, and the schedule must remain correct
+if the witness is the only thing ordering the pair.
+
+Count-maintenance trap: a `#[once]` block reading `push_req.valid()` to maintain a count is
+sequenced before the setter under `vis = pipe` and cannot see the same-cycle push. Maintain
+counts in `#[commit]`, where consumed slots are visible directly.
+
+## 5. Purity and helpers
+
+Every effect in a body must be visible at the call site. Helpers must be macro-visible; purity
+is enforced, not trusted.
+
+```rust
+#[ratchet::cl_pure]
+pub mod pure {
+    use ratchet::Next;
+
+    pub fn inc2(x: u64) -> u64 {
+        double(x) + 2          // sibling calls inside the module are fine
+    }
+    fn double(x: u64) -> u64 {
+        x * 2
+    }
+
+    // Single-field form: exactly one &mut parameter. The set through
+    // it is derived from this checked body and charged to the caller.
+    pub fn accumulate(out: &mut Next<u64>, base: u64, v: u64) {
+        out.set(base + v);
+    }
+}
+
+// In a #[once] body:
+let d = pure::inc2(v);
+pure::accumulate(&mut self.val_next, self.val, d);
+```
+
+- Free-function calls in bodies must carry a `pure` path segment: `pure::foo(...)`. Associated
+functions likewise: `pure::Msg::decode(...)`, where the impl is `#[cl_pure]`-checked (standalone
+`#[cl_pure]` impl, re-exported through the pure module with `pub use super::Msg;`). Bare
+`Msg::decode(...)` is a compile error. `Some`/`Ok`/`Err` and `Bits::` constructors are exempt.
+- `self.` methods: pure helpers on the component; they must not write fields. A helper taking
+`&mut` of a single field is called as `pure::f(&mut self.field, ...)` — the field is named at
+the call site, its summary is charged to the caller, and the field must be writable in the
+caller's phase. `&mut self.field` in any other position (local binding, closure capture) is a
+compile error.
+- `#[cl_pure]` checks every function in the module/impl: no `static`, thread-local, `unsafe`,
+interior-mutability types, `&mut self`, `&mut` return, more than one `&mut` parameter, function
+re-exports, macro definitions, async. Every `pure::` call references a generated summary
+descriptor, so an unannotated `mod pure` fails to compile in every form.
+- Temporaries are free-form locals (accumulators, temporary structs, iterator chains over fixed
+arrays) but fixed-size plain data — the driver checks every temporary's type. No `Vec`/`String`
+locals; `vec!`/`format!` are rejected in bodies.
+- Method calls on plain values are whitelist-only: wrapping/ saturating/checked arithmetic,
+`min`/`max`/`clamp`/`abs`, bit queries, `len`/`is_empty`/`contains`/`get`/`iter`, `Option`/
+`Result` queries and `unwrap*`, `clone`/`copied`, iterator adapters with inline closures
+(checked by the same rules), `Bits` operations. Mutating container methods only on plain locals,
+never on fields. Unknown method on a field is an error.
+- Macro invocations in bodies are whitelist-only: `assert!` family, `panic!` family. Arguments
+are checked as expressions.
+- No static/global access, no item declarations inside bodies, no closures that capture fields
+mutably, no function-value calls. Inline closures are checked by the same rules as bodies.
+
+`Bits<N>` — arbitrary-width bit vectors, `1..=512` bits, `Copy`, wrapping arithmetic modulo 2^N:
+
+```rust
+let v: Bits<37> = Bits::<37>::from_u128((1u128 << 36) | 100);
+let lo: Bits<20> = v.slice::<20>(0);        // bits [19:0]
+let hi: Bits<17> = v.slice::<17>(20);       // bits [36:20]
+let rejoined: Bits<37> = hi.concat(lo);     // result width from target
+let wide: Bits<64> = v.zext::<64>();        // zero-extend
+let signed: Bits<64> = v.sext::<64>();      // sign-extend
+let sum = v + Bits::<37>::from_u64(1);      // wraps at 37 bits
+let bit: bool = v.get(36);                  // panics out of range
+```
+
+- `Bits::<N>::ZERO` / `ONES` for state defaults; `from_u64`/ `from_u128` zero-extend then mask;
+`to_u64`/`to_u128` truncate; `to_i128` sign-extends. Shifts ≥ N yield zero. `get`/`set` panic
+out of range. Concat result width is inferred from the target type with a compile-time `R == N +
+M` check.
+
+## 6. Standard library catalog
+
+From `ratchet_stdlib`. All queues expose `enq(msg)`, `deq() -> T`, `peek() -> T`; construct with
+`::construct()`; payload `T: Copy`.
+
+| Component | Latency | Choose when |
+|---|---|---|
+| `BypassQueueCL<T, N>` | enq→deq 0 cycles when empty | latency-critical hand-off; combinational path acceptable |
+| `PipeQueueCL<T, N>` | enq→deq 1 cycle | registered boundary; timing closure in the real design |
+| `NormalQueueCL<T, N>` | 1 cycle; full queue accepts if a pop is pending same cycle | maximum throughput at small depth |
+| `DelayPipeDeqCL<T, D>` (D≥1) | exactly D cycles, deq/peek interface | fixed-latency stage, pull downstream |
+| `DelayPipeDeq0CL<T>` | 0 cycles | D=0 case of the above |
+| `DelayPipeSendCL<T, D>` (D≥1) | exactly D cycles, forwards via `send` caller | fixed-latency stage, push downstream |
+| `DelayPipeSend0CL<T>` | 0 cycles | D=0 case of the above |
+| `ArbiterCL<T, N>` | same-cycle select+forward | many requesters, one downstream; `ArbPolicy::FixedPriority` or `RoundRobin` |
+| `IncrStage` | reference stage shape | copy the shape, not the component |
+| `SinkCL` / `SourceCL` | test helpers | record received values; send a counted sequence |
+| `pipeline::TopPipelineCL` | 3-stage pipeline | end-to-end reference model |
+
+Notes: queue capacity `N` counts stored entries (the push slot is additional buffering) — size
+for the burst. Double-deq cannot take a bypassed value twice and `peek` after a bypass `deq`
+does not return it; derived `rdy` enforces both, add no guard of your own. Delay pipes hold
+values under backpressure, backing up in order. **Queues have no flush** — tag and drop at the
+consumer (§7).
+
+## 7. Modeling patterns
+
+**Pipeline stage with backpressure** — the canonical shape is `Stage` in §2: bypass input slot,
+process gated on output-slot validity, output holding slot, `try_call` forward, consume only on
+accept. Invariants: a value is consumed from its holding slot only after the downstream accepted
+it; when the output slot is occupied the input slot holds and derived `rdy` backpressures the
+producer. No value is ever dropped to relieve pressure.
+
+**Request/response**: request slot in, response slot out, one outstanding transaction per slot
+pair. For multiple outstanding, use a queue plus a tag in the payload; match responses by tag in
+the consuming block. Do not widen one slot into an array shared by several consumers (§3
+widening).
+
+**Multi-cycle unit holding its input**: dequeue into a `cur` pending slot, count down in a
+state/next pair, do not dequeue while busy — queues upstream fill and backpressure propagates by
+itself:
+
+```rust
+#[once]
+pub fn up_exec(&mut self) {
+    if self.cur.valid() {
+        if self.div_rem > 1 {
+            self.div_rem_next.set(self.div_rem - 1);
+        } else {
+            let pkt = self.cur.consume();
+            self.div_rem_next.set(0);
+            // complete pkt: write regs_next, try_call retire
+        }
+    } else if let Some(pkt) = self.deq_in.try_call(()) {
+        if pkt.latency > 1 {
+            self.cur.set(pkt);
+            self.div_rem_next.set(pkt.latency - 1);
+        } else {
+            // complete pkt this cycle
+        }
+    }
+}
+```
+
+**Flush/redirect**: the redirect callee is `vis = bypass` so the producer sees it the cycle the
+branch resolves and issues nothing wrong-path that cycle. Younger in-flight packets are tagged:
+producer marks the first post-redirect packet `fresh`; consumer drops packets while `flushing &&
+!fresh`, counting drops. Queues have no flush operation — tagging plus drop-at-consumer is the
+mechanism, at one packet per cycle.
+
+**Per-thread / per-port state**: array of components, one per thread, each with its own slots
+and state; bind each element's interfaces separately. Never one shared slot array consumed by
+several actions (§3).
+
+**Always-ready sink**: a sink whose slot is consumed every COMMIT accepts every cycle; assert
+the `try_call` succeeds — the assertion documents the structural guarantee. If it can
+backpressure, give the producer a holding slot instead. **Counters**: `#[state]` count plus
+paired `#[next]`, incremented in the single writer block; read after a tick, a counter reflects
+that tick's COMMIT — the previous cycle's actions (observability lag). Account for the lag in
+cycle assertions.
+
+## 8. Hierarchy and testbench
+
+Registration is explicit. A top component's construct adds subcomponents, binds them, adds
+itself, and forwards testbench interfaces through cloned caller fields:
+
+```rust
+#[cl_component]
+pub struct Top {
+    #[caller]
+    pub send: Caller<(), Pkt>,          // forwarded queue deq
+    pub stage: CompHandle<Stage>,
+    pub queue: CompHandle<BypassQueueCL<Pkt, 4>>,
+}
+
+impl Top {
+    pub fn construct(sim: &mut Sim) -> CompHandle<Top> {
+        let stage = sim.add(Stage::construct(4));
+        let queue = sim.add(BypassQueueCL::<Pkt, 4>::construct());
+        bind(&mut stage.borrow_mut().send, &queue, BypassQueueCL::enq_ref());
+        let top = sim.add(Top::cl_new(stage, queue.clone()));
+        bind(&mut top.borrow_mut().send, &queue, BypassQueueCL::deq_ref());
+        top
+    }
+}
+
+#[cl_impl]
+impl Top {}
+```
+
+Testbench sequence: construct → bind → `declare_external` for each testbench-called interface →
+`elaborate()` → tick. Nothing may be added, bound, or witnessed after `elaborate()`.
+
+```rust
+let mut sim = Sim::new();
+let top = Top::construct(&mut sim);
+let send = top.borrow().send.clone();
+sim.declare_external(&send);
+sim.elaborate().expect("elaborate");
+println!("schedule:\n{}", sim.schedule_listing());
+
+let mut received = Vec::new();
+for _ in 0..20 {
+    sim.tick_with(|| {
+        if let Some(v) = send.try_call(()) {
+            received.push(v);
+        }
+    });
+    if received.len() == 3 { break; }
+}
+```
+
+- External handles: create `Caller::unbound()`, `bind` it to the target method,
+`sim.declare_external(&handle)`. The testbench is the unique calling action for each declared
+interface.
+- `sim.tick()`: one cycle, no testbench calls.
+- `sim.tick_with(closure)`: closure runs contiguously at the first external interface's schedule
+position. Correct for one interface; with several, all calls execute at that one position.
+- `sim.tick_parts(&mut [(id, &mut closure), ...])`: per-interface closures, each at its own
+schedule position. Required when a hierarchy is driven at both ends in one tick (send in, deq
+out). `declare_external` returns the `ExternalId`. An interface with no part makes no call that
+tick.
+- Through one interface, calls are contiguous: a closure cannot enqueue, let internal blocks
+process, and dequeue in the same tick. That takes two ticks — or two interfaces with
+`tick_parts`.
+- A tick closure with no declared external interface panics. A hierarchy with no testbench-
+facing interface cannot use closures; expose a forwarded status/poll interface.
+- `sim.tick_reset()`: generated reset, consumes the cycle. Construction already applies
+defaults; no initial reset tick is needed unless testing reset itself.
+- `sim.cycle()`: ticks elapsed. `sim.schedule_listing()`: derived order, for bring-up.
+- Reading state: `handle.borrow().field` after a tick, with the observability lag (§7): next-
+committed values and COMMIT-written sink logs appear one tick after the action/send that
+produced them.
+- Schedule-seed invariance: a correct model gives identical results under any linear extension.
+Test it:
+
+```rust
+fn run(seed: Option<u64>) -> Vec<Pkt> {
+    let mut sim = Sim::new();
+    if let Some(s) = seed {
+        sim.set_sched_seed(s);   // before elaborate()
+    }
+    let top = Top::construct(&mut sim);
+    let send = top.borrow().send.clone();
+    sim.declare_external(&send);
+    sim.elaborate().expect("elaborate");
+    let mut received = Vec::new();
+    for _ in 0..20 {
+        sim.tick_with(|| {
+            if let Some(v) = send.try_call(()) {
+                received.push(v);
+            }
+        });
+    }
+    received
+}
+assert_eq!(run(None), run(Some(42)));
+assert_eq!(run(None), run(Some(7)));
+```
+
+- Bound every testbench loop with a cycle budget and a failure message carrying the trace so
+far; an unbounded wait is a hang, not a test failure. Assert exact traces and cycle counts with
+the latency derivation in a comment; a surprising count means investigate the model, not record
+the number.
+
+## 9. Verification workflow
+
+```sh
+cargo test               # stable: unit + acceptance + negative tests
+compiler/check.sh        # driver over the stdlib + pipeline
+compiler/check.sh -p my-model   # driver over your model crate
+```
+
+- `cargo test` catches macro/purity violations, elaboration rejections, hard-error panics, wrong
+traces/cycles. `compiler/check.sh` (rustc driver, pinned nightly) catches what macros cannot:
+alias-hidden interior-mutability/heap storage in fields and temporaries, impure trait impls
+behind operators/`Drop`/ `Clone`/indexing, whitelisted-name methods, unchecked static access.
+Run both; passing `cargo test` but failing the driver is not done.
+- Model crates outside the workspace need the check-cfg lines in their `Cargo.toml` to keep
+stable builds warning-free:
+
+```toml
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+```
+
+Common errors — cause and fix:
+
+| Error | Cause | Fix |
+|---|---|---|
+| ambiguous ordering on slot X, actions A/B | observable interaction, no ordering path | declare `vis` class; else restructure; else `order_before` witness (§4) |
+| schedule cycle | visibility classes/witnesses form a loop | one direction is wrong; a same-cycle loop needs a registered (`pipe`) boundary |
+| unique consumer | two actions consume one slot | one consumer block; others peek |
+| unique call site | two actions call one method | arbiter + indexed family (§2) |
+| single-writer | two blocks write one `#[next]` | merge into one block with `if/else` priority |
+| phase violation | body touches a field its phase forbids | move logic to the right phase (§4 table) |
+| bind check failed | declared summary ⊉ derived | fix the declaration or the body; scheduling uses derived |
+| caller field unbound at elaborate | missing `bind` | bind every `#[caller]` field before `elaborate()` |
+| set() on valid unconsumed slot | producer overwrote a waiting request | gate on `!valid()`, hold in a slot, or consume-before-set replace |
+| peek/consume on invalid slot | missing `valid()` guard | guard, or use `try_consume()` |
+| second consume of one lifecycle | two consumes, or consume after consume | unique consumer; peek for additional readers |
+| payload-write on consumed slot | `peek_mut` after claim | payload-write before consume; sequence with class/witness |
+| call() with rdy() == false | readiness assumed, not established | `try_call` and hold/retry, or prove structural readiness |
+| read of uninit state (poison) | memory read before write | valid-bit tracking; initialize in construct |
+| bare `Msg::decode` / unannotated helper rejected | helper not macro-visible | `#[cl_pure]` module/impl, `pure::` path (§5) |
+| method/macro not whitelisted | unchecked operation in body | use whitelisted form or a checked helper |
+| driver: interior-mutability storage | alias/foreign struct hides `RefCell` etc. | plain-data type; fixed array + count |
+| driver: static accessed from action | impure impl/helper reached | make the impl pure; move effect into a slot/state |
+
+## 10. Checklist
+
+Before declaring a model done:
+
+- [ ] Every hand-off is a pending slot or queue; every slot has one consumer; every method has
+one calling action.
+- [ ] Every slot with observable cross-action interaction has a declared `vis` class matching
+the intended latency.
+- [ ] Backpressure path exists end to end: full downstream holds values in slots, producers
+retry, nothing drops silently.
+- [ ] Flush/redirect, if any, is tagging + drop-at-consumer; queues are not assumed to flush.
+- [ ] State defaults are the reset values; `uninit` reads are validity-guarded; counts
+maintained in `#[commit]` or by a single `#[next]` writer.
+- [ ] Helpers are `pure::` / `#[cl_pure]`; temporaries fixed-size; payload types plain `Copy`
+data.
+- [ ] Testbench: exact trace and cycle count asserted with latency derivation; loop bounded;
+schedule-seed invariance checked; reset-and-rerun checked if reset matters.
+- [ ] `cargo test` green, zero warnings; `compiler/check.sh` clean on the model crate.
+- [ ] No witness assertion that merely silences an ambiguity the design hasn't actually decided.

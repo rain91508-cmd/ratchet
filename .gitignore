@@ -8,3 +8,4 @@
 /compiler/ratchet-driver/target/
 /compiler/fixtures/*/target/
 /compiler/fixtures/*/Cargo.lock
+env.sh
