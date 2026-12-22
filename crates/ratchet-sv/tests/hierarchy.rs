@@ -945,8 +945,16 @@ fn hier_fan_caller_array_family_forwarding() {
     let cycles = 200;
     let mut stim = Vec::new();
     for _ in 0..cycles {
+        let ready = rng.bit(65) as u128;
+        // ArbStage's send site sits in its arbitrate loop (N=3
+        // unroll): per-instance top groups arb_send_s0..s2, all
+        // driven with the same downstream ready; at most one
+        // instance attempts per cycle (break on select).
         stim.push(stim_cycle(&[
-            ("arb_send_ready", rng.bit(65) as u128),
+            ("arb_send_ready", ready),
+            ("arb_send_s0_ready", ready),
+            ("arb_send_s1_ready", ready),
+            ("arb_send_s2_ready", ready),
             ("status_valid", 1),
         ]));
     }
@@ -1008,6 +1016,19 @@ fn hier_fan_caller_array_family_forwarding() {
         ("prod0_sent_q".into(), "dut.prods_0.sent_q".into(), 64),
         ("prod1_sent_q".into(), "dut.prods_1.sent_q".into(), 64),
         ("prod2_sent_q".into(), "dut.prods_2.sent_q".into(), 64),
+        // Aggregate the per-instance send groups back to the
+        // single CL attempt for comparison.
+        (
+            "arb_send_valid".into(),
+            "(arb_send_s0_valid | arb_send_s1_valid | arb_send_s2_valid)".into(),
+            1,
+        ),
+        (
+            "arb_send_arg".into(),
+            "(arb_send_s0_valid ? arb_send_s0_arg : (arb_send_s1_valid ? arb_send_s1_arg : arb_send_s2_arg))"
+                .into(),
+            64,
+        ),
     ];
     let (design, _) = check(
         "fan",
@@ -1563,9 +1584,9 @@ fn hier_blackbox_parent_equivalence() {
 fn hier_blackbox_forwarded_caller_and_const_wiring() {
     // Zero-site blackbox caller bound to a synth child is a
     // forwarded interface (top callee group, no shell group);
-    // const-condition wiring and unconditional Option<CompHandle>
-    // elaborate; absent Option and data-dependent wiring stay
-    // named errors.
+    // const-condition wiring and Option<CompHandle> (present and
+    // absent) elaborate per topology-is-config ruling (a)
+    // 2026-12-22; data-dependent wiring stays a named error.
     let src = vec![SourceFile::new(
         "bbfwd.rs",
         r#"
@@ -1688,10 +1709,13 @@ impl OptNoneTop {}
     let d = emit_design(&src, &DesignConfig::new("OptTop")).expect("option some");
     let prefixes: Vec<&str> = d.ports.iter().map(|p| p.prefix.as_str()).collect();
     assert_eq!(prefixes, vec!["sink_recv"]);
-    // Absent optional instance: named hole.
-    let e = emit_design(&src, &DesignConfig::new("OptNoneTop")).unwrap_err();
-    assert!(
-        e.0.contains("absent optional instances are a named hole"),
-        "{e}"
-    );
+    // Absent optional instance (topology is config, ruled (a)
+    // 2026-12-22): emits as a design without the child — no
+    // instance, module, ports, or tied-off stub.
+    let d = emit_design(&src, &DesignConfig::new("OptNoneTop"))
+        .expect("absent Option child emits without the child");
+    assert!(d.instances.iter().all(|i| i.component != "SinkX"));
+    assert!(!d.modules.iter().any(|m| m.contains("SinkX")), "{:?}", d.modules);
+    assert!(d.ports.is_empty(), "{:?}", d.ports.iter().map(|p| &p.prefix).collect::<Vec<_>>());
+    assert!(!d.sv.contains("SinkX") && !d.sv.contains("sink_recv"), "{}", d.sv);
 }

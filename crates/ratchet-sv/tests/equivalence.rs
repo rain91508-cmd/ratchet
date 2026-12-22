@@ -586,7 +586,10 @@ sink_comp!(PairSink, Pair);
 
 /// Cycle-indexed packet source: returns `seq[cycle]` when ready,
 /// advancing the cycle counter every COMMIT regardless of fire, so
-/// the SV ret stimulus is a pure function of cycle.
+/// the SV ret stimulus is a pure function of cycle. The sequence
+/// is frozen into a fixed array at construct (spec §1: no growable
+/// containers in component storage; the driver rejects a plain
+/// `Vec<$ty>` field even in a testbench-shaped component).
 macro_rules! source_comp {
     ($name:ident, $ty:ty) => {
         #[cl_component]
@@ -595,11 +598,18 @@ macro_rules! source_comp {
             pub cycle: u32,
             #[state(default = true)]
             pub ready: bool,
-            pub seq: Vec<$ty>,
+            pub seq: [Option<$ty>; 64],
+            pub seq_len: u32,
         }
         impl $name {
             pub fn construct(seq: Vec<$ty>) -> Self {
-                Self::cl_new(seq)
+                assert!(seq.len() <= 64, "source sequence longer than 64");
+                let seq_len = seq.len() as u32;
+                let mut frozen = [None; 64];
+                for (i, pkt) in seq.into_iter().enumerate() {
+                    frozen[i] = Some(pkt);
+                }
+                Self::cl_new(frozen, seq_len)
             }
         }
         #[cl_impl]
@@ -608,7 +618,8 @@ macro_rules! source_comp {
             pub fn get(&self) -> $ty {
                 // COMMIT of tick N runs before ONCE and increments
                 // cycle to N+1, so ONCE of tick N reads seq[N].
-                self.seq[(self.cycle as usize + self.seq.len() - 1) % self.seq.len()]
+                let len = self.seq_len as usize;
+                self.seq[(self.cycle as usize + len - 1) % len].unwrap()
             }
             #[commit]
             pub fn up(&mut self) {
@@ -1329,6 +1340,13 @@ fn arbiter_equiv(policy: ArbPolicy, policy_name: &str, name: &str, seed: u64) {
         }
         let ready = if cycle < 10 { cycle >= 4 } else { rng.bit(60) };
         cyc.insert("send_ready".to_string(), hx(ready as u128));
+        // The send textual site sits in the arbitrate loop
+        // (N=3 unroll): per-instance groups send_s0..send_s2,
+        // all driven with the same downstream ready. At most
+        // one instance attempts per cycle (break on select).
+        for i in 0..3 {
+            cyc.insert(format!("send_s{i}_ready"), hx(ready as u128));
+        }
         stim.push(cyc);
     }
     let mut sim = Sim::new();
@@ -1392,6 +1410,19 @@ fn arbiter_equiv(policy: ArbPolicy, policy_name: &str, name: &str, seed: u64) {
     let probes = vec![
         ("rr_ptr_q".into(), "dut.rr_ptr_q".into(), 32),
         ("req_valid_v".into(), "dut.req_valid_v".into(), 3),
+        // Aggregate the per-instance send groups back to the
+        // single CL attempt for comparison.
+        (
+            "send_valid".into(),
+            "(send_s0_valid | send_s1_valid | send_s2_valid)".into(),
+            1,
+        ),
+        (
+            "send_arg".into(),
+            "(send_s0_valid ? send_s0_arg : (send_s1_valid ? send_s1_arg : send_s2_arg))"
+                .into(),
+            64,
+        ),
     ];
     check(
         name,
@@ -3644,8 +3675,9 @@ impl SugarNext {
         "{e}"
     );
 
-    // Repeated textual caller site (loop instances): one shared
-    // group, exclusivity assertion, shape + note visibility.
+    // Repeated textual caller site (loop instances): one port
+    // group per instance, shape + note visibility, no
+    // exclusivity assertion.
     let src = vec![SourceFile::new(
         "rep.rs",
         r#"
@@ -3684,9 +3716,16 @@ impl RepStage {
         emitted
             .notes
             .iter()
-            .any(|n| n.contains("mutual exclusion is asserted")),
+            .any(|n| n.contains("each instance has its own port group")),
         "notes: {:?}",
         emitted.notes
     );
-    assert!(emitted.sv.contains("evaluated more than once in a cycle"));
+    assert!(!emitted.sv.contains("caller_exclusive"));
+    let prefixes: Vec<&str> = emitted
+        .ports
+        .iter()
+        .filter(|g| g.kind == PortKind::Caller)
+        .map(|g| g.prefix.as_str())
+        .collect();
+    assert_eq!(prefixes, ["send_s0", "send_s1"]);
 }

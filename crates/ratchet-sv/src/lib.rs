@@ -53,10 +53,16 @@
 //! end-of-ONCE-plus-COMMIT final version.
 //!
 //! Interfaces are ready/valid port groups: one per callee method
-//! (per family index; per textual call site when the caller has
-//! several sites to one method, via `method_sites` in the config —
-//! sites chain in program order inside the callee), and one per
-//! textual `call`/`try_call`/`rdy` site on each `#[caller]` field.
+//! (per family index; per caller instance when the caller
+//! evaluates several instances against one method, via
+//! `method_sites` in the config — instances chain in program
+//! order inside the callee), and one per statically bounded
+//! `call`/`try_call`/`rdy` instance on each `#[caller]` field: a
+//! textual site repeated by a bounded loop unroll, a helper
+//! inline instance, or a callee family/site instance gets one
+//! group per instance. Only a blackbox external body keeps
+//! textual groups, with a mutual-exclusion obligation for
+//! repeated evaluations (its instance count is not static).
 //! Div/mod sites are collected into the mandatory cost report
 //! (D4), including compound-assign and wrapping/checked forms.
 //!
@@ -65,7 +71,7 @@
 //! Every CL fault site (plain-integer overflow including unsigned
 //! negation, shift amount, div/mod by zero and MIN/-1, OOB index,
 //! slot/batch/next contract violations, Poison init, `call` with
-//! `rdy` false, caller-site re-evaluation, `assert!` family,
+//! `rdy` false, `assert!` family,
 //! `panic!` family, `unwrap`/`expect` on `None`, `clamp` with
 //! lo > hi, match fallthrough) drives a bool temp named
 //! `a_<class>_<action>_<n>` holding the pass condition at its
@@ -189,9 +195,12 @@ pub struct EmitConfig {
     /// packed literal containing `'` (for ROM/array config such as
     /// `imem`, packed MSB-first per the layout rules).
     pub config_values: BTreeMap<String, String>,
-    /// Callee method -> number of textual call sites in its unique
-    /// calling action (default 1). Each site gets its own port
-    /// group, chained in program order.
+    /// Callee method -> number of caller instances evaluated
+    /// against it in its unique calling action (default 1):
+    /// textual sites plus bounded-loop/helper repetitions of a
+    /// site. Each instance gets its own port group, chained in
+    /// program order. Hierarchy emission derives this from the
+    /// caller component's expanded instance count.
     pub method_sites: BTreeMap<String, usize>,
     /// Schedule witness assertions (`order_before` pairs of action
     /// names), for observable pairs no `vis` class witnesses
@@ -435,12 +444,16 @@ pub struct EmittedDesign {
 /// - Each `sim.add`/`add_named` instance is instantiated once in
 ///   the flattened top wrapper under its field-path name, even
 ///   when several handle fields alias it (shared instance).
-/// - A `bind(caller, callee)` wires the caller field's site port
-///   groups to the callee's site port groups in program order:
-///   the callee module is specialized with `method_sites` equal
-///   to the caller field's textual site count, so multi-site
-///   chaining inside the callee evaluates in the caller's program
-///   order. A `rdy`-only site chains as a site with `valid` tied
+/// - A `bind(caller, callee)` wires the caller field's instance
+///   port groups to the callee's site port groups in program
+///   order: the callee module is specialized with `method_sites`
+///   equal to the caller field's expanded instance count
+///   (textual sites plus bounded repetitions; derived by
+///   emission, iterated to a fixpoint when a caller's own
+///   callee-site count expands its caller instances), so
+///   multi-instance chaining inside the callee evaluates in the
+///   caller's program order. A blackbox caller keeps textual
+///   groups (external body, mutual-exclusion obligation). A `rdy`-only site chains as a site with `valid` tied
 ///   low, so its `ready` is the callee ready at that chain point.
 ///   Caller-array element `i` wires to its bound callee (family
 ///   index or distinct instance); a dynamic-index site asserts
