@@ -794,23 +794,35 @@ pub struct Solver {
     pub name: String,
     pub program: String,
     pub args: Vec<String>,
+    /// Engine kind when built from a SolverConfig; None for
+    /// ad-hoc solvers. See crate::solver (Gate S).
+    pub kind: Option<crate::solver::EngineKind>,
+    /// Per-query timeout override; None reads
+    /// RATCHET_FORMAL_SOLVER_TIMEOUT_SECS (default 120 s).
+    pub timeout: Option<Duration>,
 }
 
 impl Solver {
     pub fn z3() -> Solver {
-        Solver {
-            name: "z3".into(),
-            program: std::env::var("RATCHET_FORMAL_Z3").unwrap_or_else(|_| "z3".into()),
-            args: vec!["-in".into(), "-smt2".into()],
-        }
+        crate::solver::EngineConfig::new(crate::solver::EngineKind::Z3)
+            .solver(Duration::from_secs(120))
+            .with_env_timeout()
     }
     pub fn cvc5() -> Solver {
-        Solver {
-            name: "cvc5".into(),
-            program: std::env::var("RATCHET_FORMAL_CVC5")
-                .unwrap_or_else(|_| "cvc5".into()),
-            args: vec!["--lang=smt2".into(), "--produce-models".into()],
-        }
+        crate::solver::EngineConfig::new(crate::solver::EngineKind::Cvc5)
+            .solver(Duration::from_secs(120))
+            .with_env_timeout()
+    }
+    pub fn bitwuzla() -> Solver {
+        crate::solver::EngineConfig::new(crate::solver::EngineKind::Bitwuzla)
+            .solver(Duration::from_secs(120))
+            .with_env_timeout()
+    }
+    fn with_env_timeout(mut self) -> Solver {
+        // Legacy constructors keep the env timeout discipline;
+        // SolverConfig-built solvers carry an explicit one.
+        self.timeout = None;
+        self
     }
     pub fn available(&self) -> bool {
         Command::new(&self.program)
@@ -844,10 +856,13 @@ impl Solver {
         // Solver timeout (env, default 120s): a query that
         // explodes is reported Unknown with elapsed time, never
         // an unbounded hang.
-        let timeout_secs: u64 = std::env::var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(120);
+        let timeout_secs: u64 = match self.timeout {
+            Some(d) => d.as_secs().max(1),
+            None => std::env::var("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(120),
+        };
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             match child.try_wait() {
@@ -890,20 +905,13 @@ impl Solver {
 /// `RATCHET_FORMAL_REQUIRE_SOLVERS=1` makes absence a failure
 /// for callers that check `require_solvers()`.
 pub fn solvers_available() -> bool {
-    let z = Solver::z3();
-    let c = Solver::cvc5();
-    let (za, ca) = (z.available(), c.available());
-    if !za {
-        eprintln!(
-            "SKIP: z3 not found (set RATCHET_FORMAL_Z3 or PATH); formal discharge not run"
-        );
+    match crate::solver::SolverConfig::from_env() {
+        Ok(cfg) => cfg.available(),
+        Err(e) => {
+            eprintln!("SKIP: solver configuration invalid: {e}");
+            false
+        }
     }
-    if !ca {
-        eprintln!(
-            "SKIP: cvc5 not found (set RATCHET_FORMAL_CVC5 or PATH); formal discharge not run"
-        );
-    }
-    za && ca
 }
 
 pub fn require_solvers() -> bool {
@@ -925,6 +933,7 @@ pub fn solver_gate(test: &str) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn absent_result(solver: &Solver) -> SolverResult {
     SolverResult {
         solver: solver.name.clone(),
@@ -942,31 +951,22 @@ fn absent_result(solver: &Solver) -> SolverResult {
 /// disagreement between two definite verdicts is an
 /// encoder/solver bug and still panics, naming both.
 pub fn check_both(q: &Query) -> (SolverResult, SolverResult) {
-    let zs = Solver::z3();
-    let cs = Solver::cvc5();
-    let run = |solver: &Solver| -> SolverResult {
-        if solver.available() {
-            solver.check(q).unwrap_or_else(|e| SolverResult {
-                solver: solver.name.clone(),
-                verdict: Verdict::Unknown(e),
-                elapsed: Duration::ZERO,
-            })
-        } else {
-            absent_result(solver)
-        }
-    };
-    let z = run(&zs);
-    let c = run(&cs);
-    if (z.is_sat() || z.is_unsat()) && (c.is_sat() || c.is_unsat()) {
-        assert_eq!(
-            z.is_sat(),
-            c.is_sat(),
-            "solver disagreement: z3={:?} cvc5={:?}",
-            z.verdict,
-            c.verdict
-        );
-    }
-    (z, c)
+    let cfg = crate::solver::SolverConfig::from_env()
+        .unwrap_or_else(|e| panic!("solver configuration: {e}"));
+    let results = cfg
+        .check(q)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut it = results.into_iter();
+    let first = it.next().expect("at least one configured engine");
+    let second = it.next().unwrap_or_else(|| SolverResult {
+        solver: "none (single-engine policy)".into(),
+        verdict: Verdict::Unknown(
+            "single-engine agreement policy: no second engine configured (explicit user configuration, not a pair verdict)"
+                .into(),
+        ),
+        elapsed: Duration::ZERO,
+    });
+    (first, second)
 }
 
 #[allow(dead_code)]
