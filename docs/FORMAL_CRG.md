@@ -65,7 +65,10 @@ with the C1 skip-with-lines discipline
 release profile, corpus specializations (BypassQueueCL N=4,
 StorageManager count projection DEPTH=4, ArbiterCL N=4).
 Kill criterion: >~50 ms/sample incremental on corpus
-constraints.
+constraints. The host was under heavy shared load during
+the ArbiterCL cvc5/bitwuzla cells (load average >50), so
+those absolute times are upper bounds; solves/sample and
+the engine ordering are the durable data.
 
 | Component | Engine | Mode | mean ms/sample | median | p95 | solves/sample |
 |---|---|---|---:|---:|---:|---:|
@@ -83,9 +86,9 @@ constraints.
 | ArbiterCL | z3 | incremental | 5.56 | 5.33 | 7.03 | 2.45 |
 | ArbiterCL | z3 | subprocess | 45.56 | 44.75 | 51.34 | 2.45 |
 | ArbiterCL | cvc5 | incremental | 819.33 | 752.61 | 1799.88 | 9.37 |
-| ArbiterCL | cvc5 | subprocess | PENDING-CVC5-ARB-SUB | | | |
-| ArbiterCL | bitwuzla | incremental | PENDING-BITWUZLA-ARB | | | |
-| ArbiterCL | bitwuzla | subprocess | PENDING-BITWUZLA-ARB-SUB | | | |
+| ArbiterCL | cvc5 | subprocess | 1079.44 | 1068.81 | 2023.06 | 9.37 |
+| ArbiterCL | bitwuzla | incremental | 137.96 | 108.50 | 351.94 | 9.10 |
+| ArbiterCL | bitwuzla | subprocess | 55.88 | 51.78 | 86.23 | 9.17 |
 
 Sampled-value distributions (incremental, n=1000, proposal
 rate 0.5 for control inputs): BypassQueueCL enq/deq/peek
@@ -222,4 +225,14 @@ operators against 0/1.
 
 ## Merge state
 
-MERGE-STATE
+The formal-crg branch merged origin/main (RAM tranche + SV P4)
+cleanly at the G5 gate, re-verified (workspace tests
+510 passed / 0 failed in both debug and release profiles,
+CRG gate tests 12/12 with solvers in both profiles, driver
+check and fixtures green), and fast-forwarded main to the
+branch tip. The solver-selection config API had not landed
+on main at merge time; CRG consumes it via a later gate
+merge, with the per-engine G1 table above as its input
+data. Remaining SV gaps are the named boundary at the top
+of this document (UVM, SV front-end, DPI, TB concurrency,
+C2 contracts, C3 SV emission).
