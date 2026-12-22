@@ -314,9 +314,13 @@ even if later milestones slip.
 ## 13. Later phases and entry conditions
 
 - **P1**: declarative stimulus against the formal support when it
-  lands (G3 slot, §7); out-of-order scoreboard; sequence
-  arbitration/grab/lock; temporal-assertion cycle observers;
-  coverage merge; `TopPipelineCL` as second example.
+  lands (G3 slot, §7) — still pending that work. Landed
+  2026-12-22 on `ratchet-verify-mvp`: out-of-order/tagged
+  scoreboard, sequence priority arbitration + grab/lock,
+  temporal-assertion cycle observers (`always` / `eventually
+  within` / implication), coverage merge, generator combinators,
+  driver/monitor helpers, `TopPipelineCL` as second example, and
+  per-feature unit tests (`tests/feature_coverage.rs`).
 - **P2**: RAL (G6) — entry condition: a register-mapped DUT.
   Seams reserved: tap-fed predictor, sequencer frontdoor,
   `borrow()` backdoor.

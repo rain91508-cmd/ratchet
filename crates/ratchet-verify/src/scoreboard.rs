@@ -136,3 +136,127 @@ impl<T: Debug + PartialEq + Clone> Subscriber<T> for ActualSubscriber<T> {
             .write_actual(&self.ctx, item.clone());
     }
 }
+
+/// Out-of-order scoreboard (P1): actual items match any pending
+/// expected item with an equal key; order across keys is free,
+/// order within a key is FIFO. For tagged protocols (AXI IDs,
+/// reorder buffers, multi-source arbiters checked per source).
+pub struct TaggedScoreboard<K, T>
+where
+    K: std::hash::Hash + Eq + Clone + Debug,
+    T: Debug + PartialEq,
+{
+    name: String,
+    expected: std::collections::HashMap<K, VecDeque<T>>,
+    actual: std::collections::HashMap<K, VecDeque<T>>,
+    matched: u64,
+    mismatched: u64,
+}
+
+impl<K, T> TaggedScoreboard<K, T>
+where
+    K: std::hash::Hash + Eq + Clone + Debug,
+    T: Debug + PartialEq,
+{
+    pub fn new(name: &str) -> Self {
+        TaggedScoreboard {
+            name: name.to_string(),
+            expected: std::collections::HashMap::new(),
+            actual: std::collections::HashMap::new(),
+            matched: 0,
+            mismatched: 0,
+        }
+    }
+
+    pub fn write_expected(&mut self, ctx: &Ctx, key: K, item: T) {
+        self.expected
+            .entry(key.clone())
+            .or_default()
+            .push_back(item);
+        note_progress();
+        self.try_match(ctx, &key);
+    }
+
+    pub fn write_actual(&mut self, ctx: &Ctx, key: K, item: T) {
+        ctx.mark_progress();
+        self.actual.entry(key.clone()).or_default().push_back(item);
+        note_progress();
+        self.try_match(ctx, &key);
+    }
+
+    fn try_match(&mut self, ctx: &Ctx, key: &K) {
+        loop {
+            let exp = self.expected.get_mut(key).and_then(|q| {
+                if q.is_empty() {
+                    None
+                } else {
+                    q.pop_front()
+                }
+            });
+            let act =
+                self.actual
+                    .get_mut(key)
+                    .and_then(|q| if q.is_empty() { None } else { q.pop_front() });
+            match (exp, act) {
+                (Some(exp), Some(act)) => {
+                    if exp == act {
+                        self.matched += 1;
+                    } else {
+                        self.mismatched += 1;
+                        ctx.error(format!(
+                            "tagged scoreboard {}: mismatch for key {key:?}: \
+                             expected {exp:?}, got {act:?}",
+                            self.name
+                        ));
+                    }
+                }
+                (Some(exp), None) => {
+                    self.expected
+                        .get_mut(key)
+                        .expect("queue exists")
+                        .push_front(exp);
+                    break;
+                }
+                (None, Some(act)) => {
+                    self.actual
+                        .get_mut(key)
+                        .expect("queue exists")
+                        .push_front(act);
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+    }
+
+    pub fn matched(&self) -> u64 {
+        self.matched
+    }
+
+    pub fn mismatched(&self) -> u64 {
+        self.mismatched
+    }
+
+    pub fn pending(&self) -> (usize, usize) {
+        (
+            self.expected.values().map(|q| q.len()).sum(),
+            self.actual.values().map(|q| q.len()).sum(),
+        )
+    }
+
+    pub fn check(&self, ctx: &Ctx) {
+        let (exp, act) = self.pending();
+        if exp > 0 || act > 0 {
+            ctx.error(format!(
+                "tagged scoreboard {}: {exp} expected and {act} actual item(s) \
+                 unmatched; matched {}, mismatched {}",
+                self.name, self.matched, self.mismatched
+            ));
+        } else {
+            ctx.info(format!(
+                "tagged scoreboard {}: {} matched, {} mismatched",
+                self.name, self.matched, self.mismatched
+            ));
+        }
+    }
+}

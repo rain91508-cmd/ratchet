@@ -1,0 +1,690 @@
+//! Per-feature unit tests: one (or more) test per public feature
+//! of ratchet-verify, so a feature without a test is visible here
+//! by its absence.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ratchet::{bind, cl_component, cl_impl, Caller, Pending, Sim};
+use ratchet_verify::prelude::*;
+use ratchet_verify::tlm::AnalysisPort;
+use ratchet_verify::{KnobValue, TaggedScoreboard};
+
+fn empty_sim() -> Sim {
+    let mut sim = Sim::new();
+    sim.elaborate().expect("empty sim elaborates");
+    sim
+}
+
+struct FnComponent<F: FnMut(&Ctx)> {
+    f: Option<F>,
+}
+
+impl<F: FnMut(&Ctx)> Component for FnComponent<F> {
+    fn run(&mut self, ctx: &Ctx) {
+        if let Some(mut f) = self.f.take() {
+            f(ctx);
+        }
+    }
+}
+
+fn run_with(name: &str, comp: impl Component + 'static) -> TestResult {
+    let mut sim = empty_sim();
+    run_test(
+        name,
+        &mut sim,
+        comp,
+        RunConfig {
+            timeout_cycles: 1000,
+            ..Default::default()
+        },
+    )
+}
+
+// ---------- executor ----------
+
+#[test]
+fn executor_spawn_order_is_deterministic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let log2 = log.clone();
+    let result = run_with(
+        "spawn_order",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                for i in 0..5 {
+                    let log = log2.clone();
+                    let ctx = ctx.clone();
+                    ctx.clone().spawn(&format!("t{i}"), async move {
+                        let _guard = ctx.raise_objection("order");
+                        log.borrow_mut().push(i);
+                        ctx.next_cycle().await;
+                        log.borrow_mut().push(i + 10);
+                    });
+                }
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert_eq!(*log.borrow(), vec![0, 1, 2, 3, 4, 10, 11, 12, 13, 14]);
+}
+
+#[test]
+fn executor_drain_cycles_extend_run() {
+    let mut sim = empty_sim();
+    let result = run_test(
+        "drain",
+        &mut sim,
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let ctx = ctx.clone();
+                ctx.clone().spawn("short", async move {
+                    let _guard = ctx.raise_objection("short");
+                    ctx.next_cycle().await;
+                });
+            }),
+        },
+        RunConfig {
+            timeout_cycles: 1000,
+            drain_cycles: 10,
+            ..Default::default()
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert!(result.cycles >= 10, "drain respected: {}", result.cycles);
+}
+
+#[test]
+fn executor_task_panic_is_named_error_not_unwind() {
+    let result = run_with(
+        "panic",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let ctx = ctx.clone();
+                ctx.clone().spawn("boom_task", async move {
+                    let _guard = ctx.raise_objection("boom");
+                    panic!("deliberate test panic");
+                });
+            }),
+        },
+    );
+    assert!(!result.passed);
+    assert!(result.report.contains("boom_task"), "{}", result.report);
+    assert!(
+        result.report.contains("deliberate test panic"),
+        "{}",
+        result.report
+    );
+}
+
+#[test]
+fn executor_wait_cycles_and_cycle_stamps() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let seen2 = seen.clone();
+    let result = run_with(
+        "waits",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seen = seen2.clone();
+                let ctx = ctx.clone();
+                ctx.clone().spawn("waiter", async move {
+                    let _guard = ctx.raise_objection("waiting");
+                    seen.borrow_mut().push(ctx.cycle());
+                    ctx.wait_cycles(5).await;
+                    seen.borrow_mut().push(ctx.cycle());
+                    ctx.next_cycle().await;
+                    seen.borrow_mut().push(ctx.cycle());
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    let seen = seen.borrow();
+    assert_eq!(seen[1] - seen[0], 5);
+    assert_eq!(seen[2] - seen[1], 1);
+}
+
+// ---------- knobs & report ----------
+
+#[test]
+fn knobs_typed_access_defaults_and_mismatch() {
+    let mut knobs = Knobs::new();
+    knobs.set_int("depth", 4);
+    knobs.set_bool("fast", true);
+    knobs.set_str("mode", "rr");
+    assert_eq!(knobs.get_u64("depth", 1).unwrap(), 4);
+    assert!(knobs.get_bool("fast", false).unwrap());
+    assert_eq!(knobs.get_str("mode", "x").unwrap(), "rr");
+    assert_eq!(knobs.get_u64("missing", 7).unwrap(), 7);
+    assert!(knobs.get_bool("depth", false).is_err());
+    assert!(knobs.dump().contains("depth"));
+    assert!(knobs.dump().contains("(default)"));
+}
+
+#[test]
+fn report_header_has_seed_knobs_and_verdict() {
+    let mut sim = empty_sim();
+    let mut knobs = Knobs::new();
+    knobs.set("burst", KnobValue::Int(8));
+    let result = run_test(
+        "header",
+        &mut sim,
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                assert_eq!(ctx.knob_u64("burst", 1), 8);
+                ctx.info("hello");
+            }),
+        },
+        RunConfig {
+            seed: 1234,
+            knobs,
+            ..Default::default()
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert!(result.report.contains("seed 1234"));
+    assert!(result.report.contains("burst"));
+    assert!(result.report.contains("PASS"));
+}
+
+// ---------- TLM ----------
+
+#[test]
+fn tlm_fifo_try_peek_full_empty() {
+    let fifo = TlmFifo::<u64>::bounded("f", 2);
+    assert!(fifo.is_empty());
+    assert_eq!(fifo.try_get(), None);
+    fifo.try_put(1).unwrap();
+    fifo.try_put(2).unwrap();
+    assert!(fifo.is_full());
+    assert_eq!(fifo.try_put(3), Err(3));
+    assert_eq!(fifo.peek(), Some(1));
+    assert_eq!(fifo.try_get(), Some(1));
+    assert_eq!(fifo.len(), 1);
+}
+
+#[test]
+fn analysis_port_subscriber_trait_and_order() {
+    struct Sum(Rc<RefCell<u64>>);
+    impl Subscriber<u64> for Sum {
+        fn write(&mut self, item: &u64) {
+            *self.0.borrow_mut() += *item;
+        }
+    }
+    let total = Rc::new(RefCell::new(0u64));
+    let port = AnalysisPort::<u64>::new();
+    port.subscribe_subscriber(Rc::new(RefCell::new(Sum(total.clone()))));
+    assert_eq!(port.subscriber_count(), 1);
+    port.write(&3);
+    port.write(&4);
+    assert_eq!(*total.borrow(), 7);
+}
+
+#[test]
+fn sequencer_priority_arbitration() {
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let order2 = order.clone();
+    let result = run_with(
+        "priority",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seqr = Sequencer::<u64>::new("seqr");
+                ctx.start_sequence(
+                    "low",
+                    seq_fn(|mut sctx| async move {
+                        sctx.set_priority(-1);
+                        sctx.finish_item(1);
+                        sctx.finish_item(2);
+                    }),
+                    seqr.clone(),
+                );
+                ctx.start_sequence(
+                    "high",
+                    seq_fn(|mut sctx| async move {
+                        sctx.set_priority(10);
+                        sctx.finish_item(99);
+                    }),
+                    seqr.clone(),
+                );
+                let port = seqr.port();
+                let order = order2.clone();
+                let ctx = ctx.clone();
+                ctx.clone().spawn("driver", async move {
+                    let _guard = ctx.raise_objection("driving");
+                    // Let both sequences queue before pulling.
+                    ctx.wait_cycles(2).await;
+                    for _ in 0..3 {
+                        let item = port.get_next_item().await;
+                        order.borrow_mut().push(item.req);
+                        port.item_done(item.id, item.req);
+                    }
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert_eq!(*order.borrow(), vec![99, 1, 2]);
+}
+
+#[test]
+fn sequencer_grab_excludes_other_sequences() {
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let order2 = order.clone();
+    let result = run_with(
+        "grab",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seqr = Sequencer::<u64>::new("seqr");
+                ctx.start_sequence(
+                    "grabber",
+                    seq_fn(|mut sctx| async move {
+                        let _guard = sctx.grab().await;
+                        sctx.finish_item(1);
+                        sctx.ctx.wait_cycles(3).await;
+                        let id = sctx.finish_item(2);
+                        // Hold the grab until item 2 is pulled.
+                        let _ = sctx.get_response(id).await;
+                    }),
+                    seqr.clone(),
+                );
+                ctx.start_sequence(
+                    "other",
+                    seq_fn(|mut sctx| async move {
+                        sctx.ctx.wait_cycles(1).await;
+                        sctx.finish_item(99);
+                    }),
+                    seqr.clone(),
+                );
+                let port = seqr.port();
+                let order = order2.clone();
+                let ctx = ctx.clone();
+                ctx.clone().spawn("driver", async move {
+                    let _guard = ctx.raise_objection("driving");
+                    for _ in 0..3 {
+                        let item = port.get_next_item().await;
+                        order.borrow_mut().push(item.req);
+                        port.item_done(item.id, item.req);
+                    }
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    // 99 was queued during the grab but pulled only after release.
+    assert_eq!(*order.borrow(), vec![1, 2, 99]);
+}
+
+#[test]
+fn sequencer_lock_grants_in_request_order_grab_jumps() {
+    let grants = Rc::new(RefCell::new(Vec::new()));
+    let grants2 = grants.clone();
+    let result = run_with(
+        "lock_order",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seqr = Sequencer::<u64>::new("seqr");
+                // Holder first.
+                let g = grants2.clone();
+                ctx.start_sequence(
+                    "holder",
+                    seq_fn(move |sctx| async move {
+                        let _guard = sctx.lock().await;
+                        g.borrow_mut().push("holder");
+                        sctx.ctx.wait_cycles(5).await;
+                    }),
+                    seqr.clone(),
+                );
+                let g = grants2.clone();
+                ctx.start_sequence(
+                    "locker",
+                    seq_fn(move |sctx| async move {
+                        sctx.ctx.wait_cycles(1).await;
+                        let _guard = sctx.lock().await;
+                        g.borrow_mut().push("locker");
+                    }),
+                    seqr.clone(),
+                );
+                let g = grants2.clone();
+                ctx.start_sequence(
+                    "grabber",
+                    seq_fn(move |sctx| async move {
+                        sctx.ctx.wait_cycles(2).await;
+                        let _guard = sctx.grab().await;
+                        g.borrow_mut().push("grabber");
+                    }),
+                    seqr.clone(),
+                );
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    // Grab jumps the queued lock request.
+    assert_eq!(*grants.borrow(), vec!["holder", "grabber", "locker"]);
+}
+
+#[test]
+fn virtual_sequence_drives_multiple_sequencers() {
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let got2 = got.clone();
+    let result = run_with(
+        "vseq",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seqr_a = Sequencer::<u64>::new("a");
+                let seqr_b = Sequencer::<u64>::new("b");
+                // Virtual sequence: a sequence holding both
+                // sequencers, coordinating sub-sequences.
+                let (a, b) = (seqr_a.clone(), seqr_b.clone());
+                let vctx = ctx.clone();
+                ctx.clone().spawn("vseq", async move {
+                    let _guard = vctx.raise_objection("vseq");
+                    vctx.start_sequence(
+                        "sub_a",
+                        seq_fn(|mut sctx| async move {
+                            sctx.finish_item(10);
+                        }),
+                        a,
+                    );
+                    vctx.start_sequence(
+                        "sub_b",
+                        seq_fn(|mut sctx| async move {
+                            sctx.finish_item(20);
+                        }),
+                        b,
+                    );
+                });
+                for (name, seqr) in [("drv_a", seqr_a), ("drv_b", seqr_b)] {
+                    let port = seqr.port();
+                    let got = got2.clone();
+                    let ctx = ctx.clone();
+                    ctx.clone().spawn(name, async move {
+                        let _guard = ctx.raise_objection("driving");
+                        let item = port.get_next_item().await;
+                        got.borrow_mut().push(item.req);
+                        port.item_done(item.id, item.req);
+                    });
+                }
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    let mut got = got.borrow().clone();
+    got.sort_unstable();
+    assert_eq!(got, vec![10, 20]);
+}
+
+// ---------- stimulus ----------
+
+#[test]
+fn stimulus_primitives_bounds() {
+    let mut rng = Rng::new(5);
+    for _ in 0..1000 {
+        assert!((3..=7).contains(&rng.range_u64(3, 7)));
+        assert!((-5..=5).contains(&rng.range_i64(-5, 5)));
+        assert!(rng.below(10) < 10);
+        assert!([10, 20, 30].contains(rng.pick(&[10, 20, 30])));
+        let v = rng.dist_range(&[(1, 0, 9), (1, 100, 109)]);
+        assert!(v <= 9 || (100..=109).contains(&v));
+    }
+    assert!(!rng.bool_pct(0));
+    assert!(rng.bool_pct(100));
+    let mut xs: Vec<u64> = (0..20).collect();
+    rng.shuffle(&mut xs);
+    let mut sorted = xs.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..20).collect::<Vec<_>>());
+}
+
+// ---------- coverage ----------
+
+#[test]
+fn coverage_merge_across_runs_and_shape_errors() {
+    let make = || {
+        Coverpoint::new("op")
+            .bin("a", |v: &u64| *v == 0)
+            .bin("b", |v: &u64| *v == 1)
+    };
+    let mut run1 = make();
+    run1.sample(&0).unwrap();
+    let mut run2 = make();
+    run2.sample(&1).unwrap();
+    run1.merge(&run2).unwrap();
+    assert_eq!(run1.percent(), 100.0);
+    assert_eq!(run1.bin_hits("a"), 1);
+    assert_eq!(run1.bin_hits("b"), 1);
+
+    let other = Coverpoint::new("different").bin("a", |v: &u64| *v == 0);
+    assert!(run1.merge(&other).is_err());
+
+    // Cross merge.
+    let occ = || Coverpoint::new("occ").bin("lo", |v: &u64| *v == 0);
+    let (op1, occ1) = (make(), occ());
+    let mut cross1 = Cross::new("x", &op1, &occ1);
+    cross1.sample(&op1, &0, &occ1, &0);
+    let (op2, occ2) = (make(), occ());
+    let mut cross2 = Cross::new("x", &op2, &occ2);
+    cross2.sample(&op2, &1, &occ2, &0);
+    cross1.merge(&cross2).unwrap();
+    assert_eq!(cross1.percent(), 100.0);
+}
+
+// ---------- scoreboards ----------
+
+#[test]
+fn scoreboard_mismatch_and_unmatched_are_errors() {
+    let result = run_with(
+        "sb_bad",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let mut board = Scoreboard::<u64>::new("sb");
+                board.write_expected(ctx, 1);
+                board.write_actual(ctx, 2); // mismatch
+                board.write_expected(ctx, 3); // never arrives
+                board.check(ctx);
+            }),
+        },
+    );
+    assert!(!result.passed);
+    assert!(result.report.contains("mismatch"), "{}", result.report);
+    assert!(result.report.contains("never arrived"), "{}", result.report);
+}
+
+#[test]
+fn tagged_scoreboard_out_of_order_across_keys() {
+    let result = run_with(
+        "tagged",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let mut board = TaggedScoreboard::<u64, u64>::new("tagged");
+                // Expected per source, actual interleaved reversed.
+                for src in 0..3u64 {
+                    for seq in 0..3u64 {
+                        board.write_expected(ctx, src, seq);
+                    }
+                }
+                for src in (0..3u64).rev() {
+                    for seq in 0..3u64 {
+                        board.write_actual(ctx, src, seq);
+                    }
+                }
+                assert_eq!(board.matched(), 9);
+                board.check(ctx);
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}
+
+#[test]
+fn tagged_scoreboard_wrong_item_for_key_fails() {
+    let result = run_with(
+        "tagged_bad",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let mut board = TaggedScoreboard::<u64, u64>::new("tagged");
+                board.write_expected(ctx, 1, 10);
+                board.write_actual(ctx, 1, 11);
+                board.check(ctx);
+            }),
+        },
+    );
+    assert!(!result.passed);
+    assert!(result.report.contains("key 1"), "{}", result.report);
+}
+
+// ---------- temporal ----------
+
+#[test]
+fn temporal_always_eventually_implies_pass_and_fail() {
+    // Passing forms.
+    let result = run_with(
+        "temporal_pass",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let flag = Rc::new(RefCell::new(false));
+                let f1 = flag.clone();
+                assert_always(ctx, "never_bad", move |_| true);
+                assert_eventually_within(ctx, "flag_sets", 10, move |cycle| {
+                    if cycle >= 3 {
+                        *f1.borrow_mut() = true;
+                    }
+                    *f1.borrow()
+                });
+                assert_implies_within(ctx, "req_ack", 2, |c| c == 2, |c| c >= 3);
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+
+    // Failing forms each name the assertion.
+    let result = run_with(
+        "temporal_fail",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                assert_always(ctx, "bad_always", |c| c < 2);
+                assert_eventually_within(ctx, "never", 3, |_| false);
+                assert_implies_within(ctx, "no_ack", 2, |c| c == 1, |_| false);
+            }),
+        },
+    );
+    assert!(!result.passed);
+    for name in ["bad_always", "never", "no_ack"] {
+        assert!(result.report.contains(name), "{name} in {}", result.report);
+    }
+}
+
+// ---------- agent helpers ----------
+
+#[cl_component]
+pub struct Sink {
+    #[pending]
+    pub req: Pending<u64>,
+    #[state(default = 0)]
+    pub count: u64,
+    #[state(default = [0; 16])]
+    pub log: [u64; 16],
+}
+
+impl Sink {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl Sink {
+    #[callee]
+    pub fn recv(&mut self, msg: u64) {
+        self.req.set(msg);
+    }
+
+    #[commit]
+    pub fn up_log(&mut self) {
+        if self.req.valid() {
+            let v = self.req.consume();
+            self.log[self.count as usize] = v;
+            self.count += 1;
+        }
+    }
+}
+
+#[test]
+fn agent_helpers_driver_and_tap_monitor() {
+    let mut sim = Sim::new();
+    let sink = sim.add_named("sink", Sink::construct());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &sink, Sink::recv_ref());
+    let ext = sim.declare_external(&prod);
+    let tap = sim.tap(&prod, "prod");
+    sim.elaborate().unwrap();
+
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let obs = observed.clone();
+    struct Env {
+        ext: ratchet::ExternalId,
+        prod: Caller<u64, ()>,
+        tap: Option<ratchet::TapReceiver<u64, ()>>,
+        observed: Rc<RefCell<Vec<u64>>>,
+    }
+    impl Component for Env {
+        fn run(&mut self, ctx: &Ctx) {
+            assert!(AgentMode::from_knob(ctx, "mode").is_active());
+            let seqr = Sequencer::<u64>::new("seqr");
+            spawn_ready_valid_driver(
+                ctx,
+                "driver",
+                self.ext,
+                self.prod.clone(),
+                seqr.port(),
+                |req, _ret| *req,
+            );
+            let analysis = AnalysisPort::<u64>::new();
+            let obs = self.observed.clone();
+            analysis.subscribe(move |v: &u64| obs.borrow_mut().push(*v));
+            spawn_tap_monitor(ctx, "monitor", self.tap.take().unwrap(), analysis, |ev| {
+                Some(ev.args)
+            });
+            ctx.start_sequence(
+                "seq",
+                seq_fn(|mut sctx| async move {
+                    for v in [5u64, 6, 7] {
+                        let id = sctx.finish_item(v);
+                        let rsp = sctx.get_response(id).await;
+                        assert_eq!(rsp, v);
+                    }
+                }),
+                seqr,
+            );
+        }
+    }
+    let env = Env {
+        ext,
+        prod,
+        tap: Some(tap),
+        observed: obs,
+    };
+    let result = run_test(
+        "agent_helpers",
+        &mut sim,
+        env,
+        RunConfig {
+            drain_cycles: 5,
+            ..Default::default()
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert_eq!(*observed.borrow(), vec![5, 6, 7]);
+    assert_eq!(sink.borrow().log[..3], [5, 6, 7]);
+}
+
+#[cfg(feature = "example")]
+#[test]
+fn pipeline_example_passes_with_full_opcode_coverage() {
+    let result = ratchet_verify::example::run_pipeline(1, Knobs::new());
+    assert!(result.passed, "{}", result.report);
+    assert!(result.report.contains("opcode: 7/7"), "{}", result.report);
+    assert!(
+        result.report.contains("retire_trace: 14 matched"),
+        "{}",
+        result.report
+    );
+}

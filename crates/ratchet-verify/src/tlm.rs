@@ -213,15 +213,36 @@ impl<T> Future for FifoGet<T> {
 
 // ---------- sequencer / sequence ----------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArbKind {
+    Grab,
+    Lock,
+}
+
+struct QueuedItem<Req> {
+    id: u64,
+    owner: u64,
+    priority: i32,
+    req: Req,
+}
+
 struct SequencerInner<Req, Rsp> {
-    items: VecDeque<(u64, Req)>,
+    items: VecDeque<QueuedItem<Req>>,
     responses: VecDeque<(u64, Rsp)>,
     next_id: u64,
+    next_owner: u64,
     outstanding: Option<u64>,
+    /// Sequence owner currently holding grab/lock, if any. While
+    /// held, only that owner's items are pulled.
+    holder: Option<u64>,
+    arb_queue: VecDeque<(u64, ArbKind)>,
 }
 
 /// Sequencer: sequences push items, the driver pulls them through
-/// a [`SeqItemPort`]. FIFO arbitration (MVP).
+/// a [`SeqItemPort`]. Arbitration: highest priority first, FIFO
+/// within a priority; a grab/lock holder's items are pulled
+/// exclusively until it releases (UVM grab jumps queued lock
+/// requests, lock grants in request order).
 pub struct Sequencer<Req, Rsp = Req> {
     inner: Rc<RefCell<SequencerInner<Req, Rsp>>>,
     name: String,
@@ -243,7 +264,10 @@ impl<Req, Rsp> Sequencer<Req, Rsp> {
                 items: VecDeque::new(),
                 responses: VecDeque::new(),
                 next_id: 0,
+                next_owner: 1,
                 outstanding: None,
+                holder: None,
+                arb_queue: VecDeque::new(),
             })),
             name: name.to_string(),
         }
@@ -261,11 +285,23 @@ impl<Req, Rsp> Sequencer<Req, Rsp> {
         self.inner.borrow().items.len()
     }
 
-    fn push_item(&self, req: Req) -> u64 {
+    fn next_owner(&self) -> u64 {
+        let mut inner = self.inner.borrow_mut();
+        let owner = inner.next_owner;
+        inner.next_owner += 1;
+        owner
+    }
+
+    fn push_item(&self, owner: u64, priority: i32, req: Req) -> u64 {
         let mut inner = self.inner.borrow_mut();
         let id = inner.next_id;
         inner.next_id += 1;
-        inner.items.push_back((id, req));
+        inner.items.push_back(QueuedItem {
+            id,
+            owner,
+            priority,
+            req,
+        });
         note_progress();
         id
     }
@@ -304,10 +340,29 @@ impl<Req, Rsp> SeqItemPort<Req, Rsp> {
                 self.seq.name
             ));
         }
-        match inner.items.pop_front() {
-            Some((id, req)) => {
-                inner.outstanding = Some(id);
-                Ok(Some(Item { id, req }))
+        // Highest priority first, FIFO within priority; a
+        // grab/lock holder's items exclusively.
+        let holder = inner.holder;
+        let mut best: Option<usize> = None;
+        for (idx, item) in inner.items.iter().enumerate() {
+            if let Some(h) = holder {
+                if item.owner != h {
+                    continue;
+                }
+            }
+            match best {
+                None => best = Some(idx),
+                Some(b) if item.priority > inner.items[b].priority => best = Some(idx),
+                _ => {}
+            }
+        }
+        match best.and_then(|idx| inner.items.remove(idx)) {
+            Some(item) => {
+                inner.outstanding = Some(item.id);
+                Ok(Some(Item {
+                    id: item.id,
+                    req: item.req,
+                }))
             }
             None => Ok(None),
         }
@@ -366,6 +421,8 @@ pub struct SeqCtx<Req, Rsp = Req> {
     pub ctx: Ctx,
     sequencer: Sequencer<Req, Rsp>,
     pub rng: Rng,
+    owner: u64,
+    priority: i32,
 }
 
 impl<Req, Rsp> SeqCtx<Req, Rsp> {
@@ -374,7 +431,40 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
     /// choice — generate just before calling this).
     pub fn finish_item(&mut self, req: Req) -> u64 {
         self.ctx.mark_progress();
-        self.sequencer.push_item(req)
+        self.sequencer.push_item(self.owner, self.priority, req)
+    }
+
+    /// Priority for subsequently submitted items (higher pulled
+    /// first, FIFO within a priority). Default 0.
+    pub fn set_priority(&mut self, priority: i32) {
+        self.priority = priority;
+    }
+
+    pub fn priority(&self) -> i32 {
+        self.priority
+    }
+
+    /// Grab the sequencer: granted ahead of queued lock requests.
+    /// While the guard lives, only this sequence's items are
+    /// pulled. Dropping the guard releases.
+    pub fn grab(&self) -> ArbFuture<Req, Rsp> {
+        ArbFuture {
+            seq: self.sequencer.clone(),
+            owner: self.owner,
+            kind: ArbKind::Grab,
+            registered: false,
+        }
+    }
+
+    /// Lock the sequencer: granted in request order among lock
+    /// requests (grab requests jump ahead).
+    pub fn lock(&self) -> ArbFuture<Req, Rsp> {
+        ArbFuture {
+            seq: self.sequencer.clone(),
+            owner: self.owner,
+            kind: ArbKind::Lock,
+            registered: false,
+        }
     }
 
     /// Wait for the driver's response to item `id`.
@@ -405,6 +495,72 @@ impl<Req, Rsp> Future for GetResponse<Req, Rsp> {
             Poll::Ready(rsp)
         } else {
             Poll::Pending
+        }
+    }
+}
+
+/// Future returned by [`SeqCtx::grab`] / [`SeqCtx::lock`].
+pub struct ArbFuture<Req, Rsp> {
+    seq: Sequencer<Req, Rsp>,
+    owner: u64,
+    kind: ArbKind,
+    registered: bool,
+}
+
+impl<Req, Rsp> Future for ArbFuture<Req, Rsp> {
+    type Output = ArbGuard<Req, Rsp>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut inner = this.seq.inner.borrow_mut();
+        if !this.registered {
+            inner.arb_queue.push_back((this.owner, this.kind));
+            this.registered = true;
+            note_progress();
+        }
+        if inner.holder.is_some() {
+            return Poll::Pending;
+        }
+        // Grant rule: first grab request wins; otherwise first
+        // lock request. (UVM: grab jumps the lock queue.)
+        let grant_idx = inner
+            .arb_queue
+            .iter()
+            .position(|(_, k)| *k == ArbKind::Grab)
+            .or_else(|| {
+                if inner.arb_queue.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                }
+            });
+        match grant_idx {
+            Some(idx) if inner.arb_queue[idx].0 == this.owner => {
+                inner.arb_queue.remove(idx);
+                inner.holder = Some(this.owner);
+                note_progress();
+                Poll::Ready(ArbGuard {
+                    seq: this.seq.clone(),
+                    owner: this.owner,
+                })
+            }
+            _ => Poll::Pending,
+        }
+    }
+}
+
+/// Grab/lock guard: dropping it releases the sequencer.
+pub struct ArbGuard<Req, Rsp> {
+    seq: Sequencer<Req, Rsp>,
+    owner: u64,
+}
+
+impl<Req, Rsp> Drop for ArbGuard<Req, Rsp> {
+    fn drop(&mut self) {
+        let mut inner = self.seq.inner.borrow_mut();
+        if inner.holder == Some(self.owner) {
+            inner.holder = None;
+            note_progress();
         }
     }
 }
@@ -450,10 +606,13 @@ impl Ctx {
     ) {
         let ctx = self.clone();
         let rng = self.rng(name);
+        let owner = sequencer.next_owner();
         let seq_ctx = SeqCtx {
             ctx: ctx.clone(),
             sequencer,
             rng,
+            owner,
+            priority: 0,
         };
         let body = Box::new(seq).body(seq_ctx);
         self.spawn(name, async move {

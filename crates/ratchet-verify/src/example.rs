@@ -371,3 +371,160 @@ pub fn run_arbiter_queue_sabotage(seed: u64, mut knobs: Knobs, sabotage: Sabotag
         },
     )
 }
+
+// ---------- second example: TopPipelineCL (P1) ----------
+
+use ratchet_stdlib::pipeline::{demo_program, Op, RetirePkt, TopPipelineCL};
+
+use crate::agent::spawn_tap_monitor;
+use crate::temporal::{assert_eventually_within, assert_implies_within};
+
+/// Expected retire trace of `demo_program` (pc, result).
+pub const PIPELINE_EXPECTED: &[(u32, i64)] = &[
+    (0, 6),
+    (1, 3),
+    (2, 9),
+    (3, 3),
+    (4, 7),
+    (5, 14),
+    (6, 0),
+    (7, 15),
+    (8, 12),
+    (9, 1),
+    (12, 20),
+    (13, 23),
+    (14, 9),
+    (15, 9),
+];
+
+struct PipelineEnv {
+    status_ext: ExternalId,
+    status: Caller<(), u64>,
+    sink: ratchet::CompHandle<ratchet_stdlib::pipeline::RetireSinkCL>,
+    tap: Option<TapReceiver<RetirePkt, ()>>,
+    board: Rc<RefCell<Scoreboard<(u32, i64)>>>,
+    opcode_cov: Rc<RefCell<Coverpoint<String>>>,
+    retired: Rc<RefCell<Vec<(u64, u32)>>>, // (cycle, pc)
+}
+
+impl Component for PipelineEnv {
+    fn run(&mut self, ctx: &Ctx) {
+        // Expected side: reference retire trace.
+        for item in PIPELINE_EXPECTED {
+            self.board.borrow_mut().write_expected(ctx, *item);
+        }
+        // Monitor: internal retire tap -> analysis -> scoreboard.
+        let analysis = AnalysisPort::<(u32, i64)>::new();
+        {
+            let board = self.board.clone();
+            let cov = self.opcode_cov.clone();
+            let retired = self.retired.clone();
+            let prog = demo_program();
+            let sub_ctx = ctx.clone();
+            analysis.subscribe(move |item: &(u32, i64)| {
+                board.borrow_mut().write_actual(&sub_ctx, *item);
+                let op = format!("{:?}", prog[item.0 as usize].op);
+                let _ = cov.borrow_mut().sample(&op);
+                retired.borrow_mut().push((sub_ctx.cycle(), item.0));
+            });
+        }
+        let tap = self.tap.take().expect("pipeline env run once");
+        spawn_tap_monitor(ctx, "retire_monitor", tap, analysis, |ev| {
+            Some((ev.args.pc, ev.args.result))
+        });
+
+        // Temporal assertions: halt eventually; DIV retire (pc 3)
+        // is followed by its dependent (pc 4) within 3 cycles.
+        let sink = self.sink.clone();
+        assert_eventually_within(ctx, "halt_eventually", 100, move |_| sink.borrow().halted);
+        let retired = self.retired.clone();
+        let retired2 = self.retired.clone();
+        assert_implies_within(
+            ctx,
+            "div_dependent_retires",
+            3,
+            move |cycle| {
+                retired
+                    .borrow()
+                    .iter()
+                    .any(|(c, pc)| *c == cycle && *pc == 3)
+            },
+            move |cycle| {
+                retired2
+                    .borrow()
+                    .iter()
+                    .any(|(c, pc)| *c <= cycle && *pc == 4)
+            },
+        );
+
+        // Driver: poll status each cycle until halted.
+        let status = self.status.clone();
+        let sink = self.sink.clone();
+        let task_ctx = ctx.clone();
+        ctx.spawn_interface("status_driver", self.status_ext, async move {
+            let _guard = task_ctx.raise_objection("pipeline running");
+            loop {
+                let _ = status.try_call(());
+                if sink.borrow().halted {
+                    return;
+                }
+                task_ctx.next_cycle().await;
+            }
+        });
+    }
+
+    fn check(&mut self, ctx: &Ctx) {
+        self.board.borrow().check(ctx);
+        let pcs: Vec<u32> = self.retired.borrow().iter().map(|(_, pc)| *pc).collect();
+        if pcs.contains(&10) || pcs.contains(&11) {
+            ctx.error(format!("flushed pc retired: {pcs:?}"));
+        }
+    }
+
+    fn report(&mut self, ctx: &Ctx) {
+        ctx.info(self.opcode_cov.borrow().report_line());
+    }
+}
+
+/// Run the pipeline example: demo program, retire-tap scoreboard
+/// against the reference trace, opcode coverage, temporal checks.
+pub fn run_pipeline(seed: u64, knobs: Knobs) -> TestResult {
+    let mut sim = Sim::new();
+    let top = TopPipelineCL::construct(&mut sim, demo_program());
+    let status = top.borrow().status.clone();
+    let status_ext = sim.declare_external(&status);
+    let retire = top.borrow().execute.borrow().retire.clone();
+    let tap = sim.tap(&retire, "execute.retire");
+    let sink = top.borrow().sink.clone();
+    sim.elaborate().expect("pipeline elaborates");
+
+    let opcode_cov = Coverpoint::new("opcode").bins_for_values(&[
+        format!("{:?}", Op::Addi),
+        format!("{:?}", Op::Add),
+        format!("{:?}", Op::Sub),
+        format!("{:?}", Op::Div),
+        format!("{:?}", Op::Beq),
+        format!("{:?}", Op::Bne),
+        format!("{:?}", Op::Halt),
+    ]);
+    let env = PipelineEnv {
+        status_ext,
+        status,
+        sink,
+        tap: Some(tap),
+        board: Rc::new(RefCell::new(Scoreboard::new("retire_trace"))),
+        opcode_cov: Rc::new(RefCell::new(opcode_cov)),
+        retired: Rc::new(RefCell::new(Vec::new())),
+    };
+    run_test(
+        "pipeline",
+        &mut sim,
+        env,
+        RunConfig {
+            seed,
+            knobs,
+            drain_cycles: 5,
+            ..Default::default()
+        },
+    )
+}

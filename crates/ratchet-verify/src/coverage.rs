@@ -148,6 +148,37 @@ impl<T> Coverpoint<T> {
             .collect()
     }
 
+    /// Merge counts from another run of the same coverpoint
+    /// (same name and bin labels, e.g. across seeds). Mismatched
+    /// shape is an error naming the difference, never a silent
+    /// partial merge.
+    pub fn merge(&mut self, other: &Coverpoint<T>) -> Result<(), String> {
+        if self.name != other.name {
+            return Err(format!(
+                "coverage merge: name mismatch {} vs {}",
+                self.name, other.name
+            ));
+        }
+        let mine: Vec<&str> = self.bins.iter().map(|b| b.label.as_str()).collect();
+        let theirs: Vec<&str> = other.bins.iter().map(|b| b.label.as_str()).collect();
+        if mine != theirs {
+            return Err(format!(
+                "coverage merge {}: bin labels differ {mine:?} vs {theirs:?}",
+                self.name
+            ));
+        }
+        for (a, b) in self.bins.iter_mut().zip(other.bins.iter()) {
+            a.hits += b.hits;
+        }
+        for (a, b) in self.illegal.iter_mut().zip(other.illegal.iter()) {
+            a.hits += b.hits;
+        }
+        self.samples += other.samples;
+        self.ignored += other.ignored;
+        self.unhit_samples += other.unhit_samples;
+        Ok(())
+    }
+
     pub fn report_line(&self) -> String {
         let unhit = self.unhit_labels();
         format!(
@@ -236,6 +267,24 @@ impl<A, B> Cross<A, B> {
         } else {
             100.0 * self.hit_bins() as f64 / total as f64
         }
+    }
+
+    pub fn merge(&mut self, other: &Cross<A, B>) -> Result<(), String> {
+        if self.name != other.name
+            || self.a_labels != other.a_labels
+            || self.b_labels != other.b_labels
+            || self.ignore != other.ignore
+        {
+            return Err(format!(
+                "coverage merge: cross {} shape mismatch",
+                self.name
+            ));
+        }
+        for (k, v) in &other.hits {
+            *self.hits.entry(k.clone()).or_insert(0) += *v;
+        }
+        self.samples += other.samples;
+        Ok(())
     }
 
     pub fn report_line(&self) -> String {

@@ -279,3 +279,127 @@ mod tests {
         assert!(err.contains("impossible"));
     }
 }
+
+// ---------- generator combinators ----------
+
+pub struct MapGen<G, F, T, U> {
+    gen: G,
+    f: F,
+    _marker: std::marker::PhantomData<fn(T) -> U>,
+}
+
+impl<T, U, G: Generator<T>, F: FnMut(T) -> U> Generator<U> for MapGen<G, F, T, U> {
+    fn gen(&mut self, rng: &mut Rng) -> U {
+        let v = self.gen.gen(rng);
+        (self.f)(v)
+    }
+}
+
+pub struct FilterGen<G, P> {
+    gen: G,
+    pred: P,
+    context: String,
+    max_tries: usize,
+}
+
+impl<T, G: Generator<T>, P: Fn(&T) -> bool> Generator<T> for FilterGen<G, P> {
+    fn gen(&mut self, rng: &mut Rng) -> T {
+        for _ in 0..self.max_tries {
+            let v = self.gen.gen(rng);
+            if (self.pred)(&v) {
+                return v;
+            }
+        }
+        panic!(
+            "FilterGen({}): predicate unsatisfied after {} tries",
+            self.context, self.max_tries
+        );
+    }
+}
+
+pub struct VecGen<G> {
+    gen: G,
+    len: usize,
+}
+
+impl<T, G: Generator<T>> Generator<Vec<T>> for VecGen<G> {
+    fn gen(&mut self, rng: &mut Rng) -> Vec<T> {
+        (0..self.len).map(|_| self.gen.gen(rng)).collect()
+    }
+}
+
+pub struct PairGen<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<T, U, A: Generator<T>, B: Generator<U>> Generator<(T, U)> for PairGen<A, B> {
+    fn gen(&mut self, rng: &mut Rng) -> (T, U) {
+        (self.a.gen(rng), self.b.gen(rng))
+    }
+}
+
+/// Combinator surface for any [`Generator`], including a future
+/// solver-backed one (G3 slot).
+pub trait GeneratorExt<T>: Generator<T> + Sized {
+    fn map<U, F: FnMut(T) -> U>(self, f: F) -> MapGen<Self, F, T, U> {
+        MapGen {
+            gen: self,
+            f,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn filter<P: Fn(&T) -> bool>(
+        self,
+        context: &str,
+        max_tries: usize,
+        pred: P,
+    ) -> FilterGen<Self, P> {
+        FilterGen {
+            gen: self,
+            pred,
+            context: context.to_string(),
+            max_tries,
+        }
+    }
+
+    fn vec_of(self, len: usize) -> VecGen<Self> {
+        VecGen { gen: self, len }
+    }
+
+    fn pair<U, B: Generator<U>>(self, other: B) -> PairGen<Self, B> {
+        PairGen { a: self, b: other }
+    }
+}
+
+impl<T, G: Generator<T>> GeneratorExt<T> for G {}
+
+#[cfg(test)]
+mod combinator_tests {
+    use super::*;
+
+    #[test]
+    fn map_filter_vec_pair_compose() {
+        let mut rng = Rng::new(9);
+        let mut g = (|r: &mut Rng| r.below(100))
+            .filter("even", 100, |v: &u64| v.is_multiple_of(2))
+            .map(|v| v + 1)
+            .vec_of(8);
+        let vals = g.gen(&mut rng);
+        assert_eq!(vals.len(), 8);
+        assert!(vals.iter().all(|v| v % 2 == 1 && *v <= 100));
+
+        let mut pair = (|r: &mut Rng| r.below(10)).pair(|r: &mut Rng| r.bool_pct(50));
+        let (a, _b) = pair.gen(&mut rng);
+        assert!(a < 10);
+    }
+
+    #[test]
+    #[should_panic(expected = "FilterGen(impossible)")]
+    fn filter_exhaustion_panics_named() {
+        let mut rng = Rng::new(1);
+        let mut g = (|r: &mut Rng| r.below(10)).filter("impossible", 5, |v: &u64| *v >= 10);
+        let _ = g.gen(&mut rng);
+    }
+}

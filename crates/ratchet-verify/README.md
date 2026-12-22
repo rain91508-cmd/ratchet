@@ -28,9 +28,15 @@ What you get:
   constraints deferred to the formal support via the `Generator`
   trait slot.
 - **Coverage** — coverpoints, ignore/illegal bins, crosses,
-  text report.
+  merge across runs, text report.
+- **P1 additions** — tagged/out-of-order scoreboard, sequencer
+  priority arbitration + grab/lock, temporal assertions
+  (`assert_always` / `assert_eventually_within` /
+  `assert_implies_within`), generator combinators, ready/valid
+  driver + tap-monitor helpers, active/passive agents.
 
-Worked example (arbiter→queue hierarchy, the template to copy):
+Worked examples (arbiter→queue hierarchy, the template to copy;
+`example::run_pipeline` for TopPipelineCL retire-tap checking):
 
 ```sh
 cargo run -p ratchet-verify --features example --example arbiter_queue -- --knob seed=42
