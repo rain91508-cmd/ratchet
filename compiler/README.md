@@ -69,7 +69,20 @@ containing markers are checked; other crates pass through.
    types reachable from checked bodies (e.g. passed to iterator
    adapters) are recursed into. Drop terminators resolve user
    `Drop` impls in the dropped type and check them.
-3. **Temporaries, fixed-size.** Every MIR local declaration type in
+3. **Registration.** A `#[cl_component]` type appearing in another
+   component's storage — embedded by value, including nested
+   inside a plain struct — rejects: registration is explicit
+   (`Sim::add`), so an embedded instance would never tick.
+   Elaboration catches the direct/container forms and foreign-`Sim`
+   bindings/handles/owners; this walk catches nesting.
+   `CompHandle<T>`'s argument is exempt (the hierarchy link).
+4. **Overflow.** Unchecked plain-integer MIR arithmetic
+   (`Add`/`Sub`/`Mul`/`Shl`/`Shr`/`Neg` as opposed to the
+   `*WithOverflow` checked forms) in checked code rejects.
+   `check.sh` runs the release profile, where a missing
+   `overflow-checks = true` pin (spec §1) shows up as unchecked
+   ops; `wrapping_*`/`Bits` arithmetic is a call and passes.
+5. **Temporaries, fixed-size.** Every MIR local declaration type in
    the same bodies (marked actions/helpers, recursed local callees,
    closure bodies; compiler-generated temporaries included) is
    walked with the storage rules, so temporaries are fixed-size
@@ -115,12 +128,19 @@ compiler/check-fixtures.sh        # rejection fixtures + clean model
 ```
 
 `check.sh` builds the driver on the pinned nightly, exports
-`RATCHET_SYSROOT`/`LD_LIBRARY_PATH`, and runs `cargo check` with
-the driver as workspace wrapper (separate target dir
-`compiler/target-check/`, so stable artifacts are untouched).
-Model crates outside this workspace should carry the
-`unexpected_cfgs` check-cfg lines from the root `Cargo.toml` so
-stable builds stay warning-free. `RATCHET_DRIVER_DEBUG=1` prints
+`RATCHET_SYSROOT`/`LD_LIBRARY_PATH`, and runs `cargo check
+--release` with the driver as workspace wrapper (separate target
+dir `compiler/target-check/`, so stable artifacts are untouched;
+release because only release MIR exposes a missing overflow pin,
+check 4). A relative `--manifest-path` resolves against the
+caller's cwd, so an external model crate can be checked from
+anywhere: `path/to/ratchet/compiler/check.sh --manifest-path
+Cargo.toml`. `templates/model-ci.yml` in the repo root is the
+copy-in CI job for downstream model repos, making the check
+unskippable there. Model crates outside this workspace should
+carry the `unexpected_cfgs` check-cfg lines and the
+`overflow-checks` profile pin from the root `Cargo.toml` (README
+"Using Ratchet from a model crate"). `RATCHET_DRIVER_DEBUG=1` prints
 marker/field discovery per crate. Note cargo does not track
 wrapper-binary changes: after rebuilding the driver, touch the
 model crate (the fixtures script does this) or clean its package.
@@ -134,6 +154,8 @@ driver must reject the impure ones and accept the clean ones:
 `pure-static-bypass` (unannotated `mod pure` with forged
 descriptor), `alias-refcell-local`, `local-struct-vec`,
 `vec-local` (heap/interior-mutability temporaries),
+`unchecked-arithmetic` (plain `+` with no overflow pin),
+`embedded-component` (component nested in a plain struct field),
 `clean-model`, `clean-temporaries` (accumulators, temporary
 structs, iterator chain over a fixed array, reference
 temporaries).

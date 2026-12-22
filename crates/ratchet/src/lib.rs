@@ -24,9 +24,11 @@ pub use sim::{
     bind, bind_declared, CompHandle, DeclaredSummary, ElabError, ExternalId, MethodRef, Sim,
 };
 pub use summary::{
-    ActionKind, CallForm, CallSite, CallerState, Elem, FieldClass, FieldInfo, HelperOp,
-    Registrar, Shape, SlotRef, Summary, Vis,
+    ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
+    HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
 };
+#[doc(hidden)]
+pub use summary::{EmbeddedDispatch, EmbeddedProbe};
 pub use trace::{
     leaf_bool, leaf_x, FieldTrace, MethodTraceMeta, TraceKind, TraceLeaf, TraceSignalDef,
     TraceValue,
@@ -346,6 +348,12 @@ impl SlotCheck for usize {
 /// Identity of a bound callee method instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
+    /// Identity token of the `Sim` that registered the target
+    /// component. Elaboration rejects a binding whose target was
+    /// registered in a different `Sim` (or never registered in
+    /// this one): such a component is absent from this tick,
+    /// silently.
+    pub sim: u64,
     pub comp: usize,
     pub method: String,
     pub index: Option<usize>,

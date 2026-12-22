@@ -344,6 +344,23 @@ constructors and methods are whitelisted in checked bodies (§2);
 the driver storage walk passes `Bits<N>` in field, payload, and
 temporary positions.
 
+### Plain-integer arithmetic — overflow is pinned **[ruled 2026-12-22]**
+
+Width is in the type (`u64`, `i32`, `Bits<N>`), and plain-integer
+overflow semantics are pinned: `+`, `-`, `*`, unary `-`, and shift
+overflow **fault** (panic) in every build profile. A model must
+not change meaning between debug and release builds. Wrapping
+arithmetic is spelled explicitly — `wrapping_*`, `saturating_*`,
+`checked_*`, `overflowing_*`, or `Bits<N>` arithmetic (wrapping by
+definition, above). Enforcement: the workspace manifest pins
+`overflow-checks = true` for both profiles, model crates carry the
+same pin in their workspace root manifest, and the rustc driver
+check runs the release profile and rejects unchecked
+plain-integer MIR arithmetic, so a missing pin is caught
+mechanically rather than by convention. Division/remainder by
+zero and `MIN / -1` fault in every profile already; float
+arithmetic is IEEE-defined in every profile.
+
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
 PyMTL3 enforces the layer discipline with an AST checker
@@ -1209,6 +1226,20 @@ the same tick. No reset tick is needed: construction
 applies the §1 defaults. `line_trace` is
 `pub fn line_trace(&self) -> String` on the component, as in
 PyMTL3.
+
+Registration identity **[ruled 2026-12-22]**: a component absent
+from a `Sim` must be an elaboration error, never a silent absence
+from tick. Handles and bound targets carry the identity of the
+`Sim` that registered them. Elaboration rejects, naming the
+field or interface: a binding whose target component was
+registered in a different `Sim`; a component embedded by value in
+a field (directly or in a container; nested inside a plain struct
+is rejected by the driver storage walk); a handle field pointing
+at a component registered in a different `Sim`; and a bound
+caller interface that is neither a `#[caller]` field of a
+registered component nor a declared external — its owning
+component was constructed and bound but never added. A bind after
+elaboration re-triggers the bound-caller check at the next tick.
 
 ### 9.1 Waveform tracing — FST dump **[ruled 2026-12-21]**
 

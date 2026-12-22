@@ -1,0 +1,35 @@
+# Ratchet driver check for a downstream model crate.
+#
+# Copy this file to .github/workflows/ratchet-driver.yml in the
+# model repo. It checks out Ratchet beside the model and runs the
+# rustc driver over the model crate — the mechanical form of the
+# check, so it cannot be skipped by forgetting a local command.
+# Pin the Ratchet ref to the revision the model depends on.
+#
+# The model crate must carry, in its workspace root manifest:
+#   [lints.rust]
+#   unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+#   [profile.dev]
+#   overflow-checks = true
+#   [profile.release]
+#   overflow-checks = true
+# (The driver runs the release profile and rejects unchecked
+# plain-integer arithmetic when the overflow pin is missing.)
+name: ratchet-driver
+on:
+  push:
+  pull_request:
+jobs:
+  driver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: rain91508-cmd/ratchet
+          ref: main # pin to the revision the model depends on
+          path: .ratchet
+      - name: Install pinned nightly with rustc-dev
+        run: rustup toolchain install nightly-2026-12-22 --component rustc-dev --profile minimal
+      - name: Driver check over the model crate
+        run: .ratchet/compiler/check.sh --manifest-path Cargo.toml

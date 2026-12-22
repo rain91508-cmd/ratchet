@@ -525,6 +525,12 @@ impl Top {}
 Testbench sequence: construct → bind → `declare_external` for each testbench-called interface →
 `elaborate()` → tick. Nothing may be added, bound, or witnessed after `elaborate()`.
 
+Registration identity is elaboration-checked — a component absent from the `Sim` is an error,
+never a silent absence from tick. Do not: embed a component by value in a field (add it with
+`sim.add` and store the `CompHandle` if the parent must name it); bind to a handle obtained
+from a different `Sim`; store a handle from a different `Sim`; construct a component, bind its
+caller fields, and forget `sim.add`. Each is an elaboration error naming the field/interface.
+
 ```rust
 let mut sim = Sim::new();
 let top = Top::construct(&mut sim);
@@ -603,6 +609,9 @@ the number.
 cargo test               # stable: unit + acceptance + negative tests
 compiler/check.sh        # driver over the stdlib + pipeline
 compiler/check.sh -p my-model   # driver over your model crate
+path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
+                         # driver over an external model crate
+                         # (relative path resolves against your cwd)
 ```
 
 - `cargo test` catches macro/purity violations, elaboration rejections, hard-error panics, wrong
@@ -610,13 +619,26 @@ traces/cycles. `compiler/check.sh` (rustc driver, pinned nightly) catches what m
 alias-hidden interior-mutability/heap storage in fields and temporaries, impure trait impls
 behind operators/`Drop`/ `Clone`/indexing, whitelisted-name methods, unchecked static access.
 Run both; passing `cargo test` but failing the driver is not done.
-- Model crates outside the workspace need the check-cfg lines in their `Cargo.toml` to keep
-stable builds warning-free:
+- Model crates outside the workspace need, in their workspace root `Cargo.toml`, the check-cfg
+lines (stable builds warning-free) and the overflow pin. Plain-integer overflow and
+shift-overflow fault in every build profile; wrapping arithmetic is spelled `wrapping_*` /
+`saturating_*` / `checked_*` or `Bits<N>`. The driver check runs the release profile and
+rejects unchecked plain-integer arithmetic, so a missing pin fails mechanically:
 
 ```toml
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
 ```
+
+- Make the driver check unskippable in CI: copy `templates/model-ci.yml` from the Ratchet repo
+to `.github/workflows/ratchet-driver.yml` in the model repo (pin the Ratchet ref to the
+revision the model depends on).
 
 Common errors — cause and fix:
 
@@ -630,6 +652,8 @@ Common errors — cause and fix:
 | phase violation | body touches a field its phase forbids | move logic to the right phase (§4 table) |
 | bind check failed | declared summary ⊉ derived | fix the declaration or the body; scheduling uses derived |
 | caller field unbound at elaborate | missing `bind` | bind every `#[caller]` field before `elaborate()` |
+| bound to a component registered in a different Sim / embeds component / never added | target or owner not registered in this `Sim` | `sim.add` every component in the same `Sim`; store handles, never embed by value (§8) |
+| unchecked plain-integer arithmetic (driver) | missing overflow pin in workspace root manifest | add the profile pin above, or spell `wrapping_*` / `Bits<N>` |
 | set() on valid unconsumed slot | producer overwrote a waiting request | gate on `!valid()`, hold in a slot, or consume-before-set replace |
 | peek/consume on invalid slot | missing `valid()` guard | guard, or use `try_consume()` |
 | second consume of one lifecycle | two consumes, or consume after consume | unique consumer; peek for additional readers |
@@ -704,5 +728,6 @@ data.
 schedule-seed invariance checked; reset-and-rerun checked if reset matters.
 - [ ] Subcomponents named with `add_named` in construct; payload structs/enums carry
 `#[derive(ClTrace)]` so waveforms flatten (§10).
-- [ ] `cargo test` green, zero warnings; `compiler/check.sh` clean on the model crate.
+- [ ] `cargo test` green, zero warnings; `compiler/check.sh` clean on the model crate, and
+wired into CI (`templates/model-ci.yml`) so it cannot be skipped; overflow pin present.
 - [ ] No witness assertion that merely silences an ambiguity the design hasn't actually decided.

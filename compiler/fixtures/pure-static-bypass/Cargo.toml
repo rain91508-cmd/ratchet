@@ -11,3 +11,9 @@ ratchet = { path = "../../../crates/ratchet" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true

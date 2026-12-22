@@ -33,6 +33,39 @@ compiler/check-fixtures.sh   # driver rejection/acceptance fixtures
 
 Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
 
+## Using Ratchet from a model crate
+
+A model crate outside this workspace needs three things in its
+workspace root manifest — the check-cfg lint lines (stable builds
+warning-free under the driver's marker cfg) and the overflow pin
+(plain-integer overflow faults in every build profile, spec §1;
+wrapping arithmetic is spelled `wrapping_*`/`saturating_*`/
+`checked_*` or `Bits<N>`):
+
+```toml
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true
+```
+
+The driver check is part of done for a model crate, not an optional
+extra: it closes the syntactic ceiling (alias-hidden storage,
+impure trait impls, heap temporaries) and, running the release
+profile, rejects unchecked plain-integer arithmetic when the
+overflow pin is missing. Run it locally against the model manifest
+(relative paths resolve against your cwd), and copy
+`templates/model-ci.yml` to `.github/workflows/ratchet-driver.yml`
+in the model repo so CI runs it on every push:
+
+```sh
+path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
+```
+
 ## Layout
 
 - `crates/ratchet` — library: `Bits<N>` (arbitrary-width bit vectors,
@@ -106,7 +139,14 @@ Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
 - **Simulation**: components are `Rc<RefCell<T>>` instances registered
   explicitly (`sim.add`), caller fields bound with `bind(&mut field, &comp,
   Type::method_ref())` (family: `method_ref(i)`), testbench interfaces
-  declared with `declare_external`. Tick = COMMIT (auto-commit all, commit
+  declared with `declare_external`. Registration identity is checked
+  at elaboration: a binding whose target was registered in a
+  different `Sim`, a component embedded by value in a field (or
+  nested in a plain struct — driver storage walk), a handle field
+  pointing at another `Sim`, and a bound caller whose owning
+  component was constructed but never `sim.add`-ed are all
+  elaboration errors naming the field/interface — a component
+  absent from tick is never silent. Tick = COMMIT (auto-commit all, commit
   blocks, clear consumed slots + next valid bits) then ONCE in schedule
   order; the testbench closure runs at its pseudo-action position.
   `tick_reset` runs generated reset and consumes the cycle. Hard errors
@@ -236,9 +276,12 @@ Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
   fixtures (alias-RefCell storage and local, foreign struct,
   impure Add/Drop/Clone/Index, whitelisted-name method,
   forged-descriptor pure bypass, local struct containing `Vec`,
-  `Vec` temporary) plus clean models. Model crates outside this
-  workspace need the `unexpected_cfgs` check-cfg lines from the
-  root `Cargo.toml` to keep stable builds warning-free.
+  `Vec` temporary, unchecked plain-integer arithmetic without the
+  overflow pin, embedded component nested in a plain struct) plus
+  clean models. The check runs the release profile so a missing
+  `overflow-checks` pin is visible as unchecked MIR arithmetic.
+  Model crates: see "Using Ratchet from a model crate" above and
+  `templates/model-ci.yml`.
 - Generic message/state types need `T: Copy + 'static` (registration
   closures). Components must not call their own callee methods through a
   caller field bound to themselves (RefCell reentrancy panic).

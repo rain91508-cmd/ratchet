@@ -12,3 +12,15 @@ license = "Apache-2.0"
 # the same two lines.
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+
+# Plain-integer overflow semantics are pinned (spec §1): overflow and
+# shift-overflow fault in every build profile; wrapping arithmetic is
+# spelled wrapping_*/saturating_*/checked_* or Bits<N>. Model crates
+# outside this workspace must carry the same pin in their workspace
+# root manifest; the driver check (compiler/check.sh, release profile)
+# rejects unchecked plain arithmetic when the pin is missing.
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true

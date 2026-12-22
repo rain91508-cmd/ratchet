@@ -7,7 +7,7 @@
 use crate::trace::{
     FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
 };
-use crate::{CallerInner, DeclaredSummary, Target};
+use crate::{CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -214,6 +214,85 @@ impl Shape {
     }
 }
 
+/// A subcomponent reference found in a component field at
+/// registration: either a component embedded by value (its actions
+/// would never tick — registration is explicit, `Sim::add`) or a
+/// handle to a registered component (validated at elaboration to
+/// belong to the same `Sim`).
+#[derive(Clone, Debug)]
+pub enum EmbeddedRef {
+    Component(String),
+    Handle { sim: u64, comp: usize },
+}
+
+/// Autoref dispatch detecting embedded components / handles in a
+/// field value, mirroring the trace dispatch. The wrapper type
+/// distinguishes the specific impls (`EmbeddedProbe<T>` for a
+/// component / handle / container of them) from the fallback one
+/// autoref level deeper (`&EmbeddedProbe<T>`), which plain `&T`
+/// impls cannot express without coherence conflicts. Macro-generated
+/// registration code calls this per field; elaboration rejects
+/// `Component` refs and foreign-`Sim` handles. A component nested
+/// inside a plain struct field is not seen here — the rustc driver
+/// storage walk rejects that form for same-crate components.
+#[doc(hidden)]
+pub struct EmbeddedProbe<'a, T>(pub &'a T);
+
+#[doc(hidden)]
+pub trait EmbeddedDispatch {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef>;
+}
+
+impl<T> EmbeddedDispatch for &EmbeddedProbe<'_, T> {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
+        Vec::new()
+    }
+}
+
+impl<T: ClComponent + ClActions> EmbeddedDispatch for EmbeddedProbe<'_, T> {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
+        vec![EmbeddedRef::Component(
+            std::any::type_name::<T>().to_string(),
+        )]
+    }
+}
+
+impl<T> EmbeddedDispatch for EmbeddedProbe<'_, CompHandle<T>> {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
+        vec![EmbeddedRef::Handle {
+            sim: self.0.__cl_sim_token(),
+            comp: self.0.id(),
+        }]
+    }
+}
+
+impl<T, const N: usize> EmbeddedDispatch for EmbeddedProbe<'_, [T; N]> {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
+        self.0
+            .iter()
+            .flat_map(|e| EmbeddedProbe(e).__cl_embedded())
+            .collect()
+    }
+}
+
+impl<T> EmbeddedDispatch for EmbeddedProbe<'_, Vec<T>> {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
+        self.0
+            .iter()
+            .flat_map(|e| EmbeddedProbe(e).__cl_embedded())
+            .collect()
+    }
+}
+
+impl<T> EmbeddedDispatch for EmbeddedProbe<'_, Option<T>> {
+    fn __cl_embedded(self) -> Vec<EmbeddedRef> {
+        match self.0 {
+            Some(e) => EmbeddedProbe(e).__cl_embedded(),
+            None => Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldInfo {
     pub name: String,
@@ -223,6 +302,12 @@ pub struct FieldInfo {
     /// For a `#[next]` field `x_next`, the paired `#[state]` field `x`
     /// if it exists.
     pub paired_state: Option<String>,
+    /// Embedded component / handle references in this field, found
+    /// by [`EmbeddedDispatch`] at registration; validated at
+    /// elaboration (embedded-by-value and foreign-`Sim` handles
+    /// are elaboration errors: the component would be absent from
+    /// tick).
+    pub embedded: Vec<EmbeddedRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

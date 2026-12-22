@@ -28,7 +28,19 @@
 //!    are whitelisted except a banned list (cell/atomic/sync/fs/io/
 //!    thread/env/process/net/transmute/raw-pointer writes). Ratchet
 //!    runtime operations are whitelisted by crate.
-//! 3. **Temporaries**: every MIR local declaration type in those same
+//! 3. **Registration**: a component type appearing in another
+//!    component's storage (embedded by value, possibly nested in a
+//!    plain struct) rejects — registration is explicit (`Sim::add`),
+//!    so an embedded instance would never tick. Elaboration catches
+//!    the direct/container forms; this walk catches nesting.
+//! 4. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
+//!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
+//!    `*WithOverflow` checked forms) in checked code rejects.
+//!    `compiler/check.sh` runs the release profile, where a missing
+//!    `overflow-checks = true` pin (spec §1) shows up as unchecked
+//!    ops; wrapping arithmetic spelled `wrapping_*`/`Bits` is a
+//!    call and passes.
+//! 5. **Temporaries**: every MIR local declaration type in those same
 //!    bodies (compiler-generated temporaries included) is walked with
 //!    the storage rules, so temporaries are fixed-size plain data
 //!    too. Reference locals are allowed without walking the referent
@@ -58,7 +70,7 @@ use rustc_data_structures::fx::FxHashSet;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_interface::interface::Compiler;
-use rustc_middle::mir::{Body, Operand, Rvalue, StatementKind, TerminatorKind};
+use rustc_middle::mir::{BinOp, Body, Operand, Rvalue, StatementKind, TerminatorKind, UnOp};
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::Span;
 
@@ -104,6 +116,10 @@ struct Checker<'tcx> {
     cur_local: Option<LocalDefId>,
     /// Root description for error messages (component.field / action).
     root: String,
+    /// Suppress the embedded-component check while walking a
+    /// `CompHandle<T>` generic argument: naming the component type
+    /// there is the legitimate hierarchy link, not embedding.
+    suppress_embedded: bool,
 }
 
 impl<'tcx> Checker<'tcx> {
@@ -235,6 +251,41 @@ impl<'tcx> Checker<'tcx> {
                     return;
                 }
 
+                // Embedded component: a #[cl_component] type in
+                // another component's storage. Registration is
+                // explicit (Sim::add), so the embedded instance
+                // would never tick — elaboration rejects the
+                // direct/container forms, this walk also catches
+                // nesting inside plain structs. CompHandle<T>'s
+                // argument is exempt (suppress_embedded): that is
+                // the legitimate hierarchy link.
+                if !self.suppress_embedded {
+                    if let Some(local) = def.as_local() {
+                        if let Some((kind, _)) = marker(self.tcx, local) {
+                            if kind == "component" {
+                                self.err(
+                                    span,
+                                    format!(
+                                        "ratchet driver: {}: embedded component `{}` in \
+                                         component storage{}; registration is explicit \
+                                         (Sim::add), so an embedded instance would never \
+                                         tick — add it separately and reach it through \
+                                         interfaces",
+                                        self.root,
+                                        def_path,
+                                        if path.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" (via {})", path.join(" -> "))
+                                        }
+                                    ),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 // Ratchet runtime types: check payload arguments only;
                 // their internals (Caller holds Rc<dyn Fn>) are the
                 // runtime's own machinery, not model storage.
@@ -244,11 +295,17 @@ impl<'tcx> Checker<'tcx> {
                         "Pending" | "Next" | "Poison" | "Caller" | "CompHandle" | "MethodRef"
                     )
                 {
+                    let suppress = matches!(name.as_str(), "CompHandle" | "MethodRef");
+                    let saved = self.suppress_embedded;
+                    if suppress {
+                        self.suppress_embedded = true;
+                    }
                     for arg in args.iter() {
                         if let Some(t) = arg.as_type() {
                             self.check_ty(t, span, path);
                         }
                     }
+                    self.suppress_embedded = saved;
                     return;
                 }
 
@@ -623,7 +680,12 @@ impl<'tcx> Checker<'tcx> {
         for block in body.basic_blocks.iter() {
             for stmt in &block.statements {
                 if let StatementKind::Assign(boxed) = &stmt.kind {
-                    self.check_rvalue(&boxed.1, span);
+                    let sspan = if stmt.source_info.span.is_dummy() {
+                        span
+                    } else {
+                        stmt.source_info.span
+                    };
+                    self.check_rvalue(body, &boxed.1, sspan);
                 }
             }
             {
@@ -653,7 +715,44 @@ impl<'tcx> Checker<'tcx> {
         self.root = saved_root;
     }
 
-    fn check_rvalue(&mut self, rvalue: &Rvalue<'tcx>, span: Span) {
+    fn check_rvalue(&mut self, body: &Body<'tcx>, rvalue: &Rvalue<'tcx>, span: Span) {
+        // Unchecked plain-integer arithmetic: overflow semantics
+        // must not flip with build profile (spec §1). With the
+        // overflow-checks pin, MIR carries *WithOverflow ops plus an
+        // assert; without it (release default), plain Add/Sub/Mul/
+        // Shl/Shr/Neg wrap silently. check.sh runs the release
+        // profile so a missing pin is visible here. Float ops are
+        // IEEE-defined in every profile and pass; wrapping_* and
+        // Bits arithmetic are calls, not MIR ops, and pass.
+        let unchecked = match rvalue {
+            Rvalue::BinaryOp(op, pair)
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Shr
+                ) =>
+            {
+                let lhs_ty = pair.0.ty(&body.local_decls, self.tcx);
+                matches!(lhs_ty.kind(), ty::Int(_) | ty::Uint(_))
+            }
+            Rvalue::UnaryOp(UnOp::Neg, op) => {
+                let ty = op.ty(&body.local_decls, self.tcx);
+                matches!(ty.kind(), ty::Int(_))
+            }
+            _ => false,
+        };
+        if unchecked {
+            self.err(
+                span,
+                format!(
+                    "ratchet driver: {}: unchecked plain-integer arithmetic in checked \
+                     code; overflow semantics are pinned to fault in every profile \
+                     (spec §1) — add overflow-checks = true to [profile.dev] and \
+                     [profile.release] in the workspace root manifest, or spell \
+                     wrapping arithmetic wrapping_*/saturating_*/checked_* or Bits<N>",
+                    self.root
+                ),
+            );
+        }
         match rvalue {
             Rvalue::ThreadLocalRef(def) => {
                 self.err(
@@ -922,6 +1021,7 @@ fn check_crate(tcx: TyCtxt<'_>) {
         local_err_seen: FxHashSet::default(),
         cur_local: None,
         root: String::new(),
+        suppress_embedded: false,
     };
     let mut fields: Vec<(LocalDefId, String)> = Vec::new();
     let mut roots: Vec<(LocalDefId, String)> = Vec::new();

@@ -1717,6 +1717,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 vis: #fvis,
                 shape: #shape,
                 paired_state: #paired,
+                embedded: {
+                    use ::ratchet::EmbeddedDispatch as _;
+                    ::ratchet::EmbeddedProbe(&rc.borrow().#n).__cl_embedded()
+                },
             })
         })
         .collect();

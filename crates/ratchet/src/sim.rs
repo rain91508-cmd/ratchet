@@ -1,7 +1,8 @@
 //! Elaborator (§3–§5 checks + schedule construction) and tick simulator (§6).
 
 use crate::summary::{
-    ActionKind, CallForm, CallerState, Elem, FieldClass, Registrar, SlotRef, Summary, Vis,
+    ActionKind, CallForm, CallerState, Elem, EmbeddedRef, FieldClass, Registrar, SlotRef,
+    Summary, Vis,
 };
 use crate::trace::{
     leaf_bool, leaf_x, trace_excluded, CallCapture, MethodTraceMeta, SharedCapture,
@@ -13,7 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug)]
 pub struct ElabError(pub String);
@@ -98,21 +100,29 @@ impl<T, A, R> MethodRef<T, A, R> {
     }
 }
 
-/// Handle to a registered component instance.
+/// Handle to a registered component instance. Carries the identity
+/// of the `Sim` that registered it: binding a caller to a handle
+/// from another `Sim` is an elaboration error, not a silent
+/// absence from tick.
 pub struct CompHandle<T> {
+    sim: u64,
     id: usize,
     rc: Rc<RefCell<T>>,
 }
 
 impl<T> Clone for CompHandle<T> {
     fn clone(&self) -> Self {
-        CompHandle { id: self.id, rc: self.rc.clone() }
+        CompHandle { sim: self.sim, id: self.id, rc: self.rc.clone() }
     }
 }
 
 impl<T> CompHandle<T> {
     pub fn id(&self) -> usize {
         self.id
+    }
+    #[doc(hidden)]
+    pub fn __cl_sim_token(&self) -> u64 {
+        self.sim
     }
     pub fn borrow(&self) -> Ref<'_, T> {
         self.rc.borrow()
@@ -142,18 +152,50 @@ pub fn bind_declared<T: 'static, A: 'static, R: 'static>(
     bind_inner(caller, comp, m, Some(declared));
 }
 
+thread_local! {
+    /// Every caller cell ever bound on this thread (weak refs;
+    /// dead cells pruned at check time), plus a generation counter
+    /// bumped on each bind. Elaboration (and tick, when the
+    /// generation moved) verifies that every live bound caller
+    /// targeting this `Sim` is a registered `#[caller]` field or a
+    /// declared external — otherwise its owning component was
+    /// constructed and bound but never `Sim::add`-ed, and would be
+    /// silently absent from tick.
+    static BOUND_CALLERS: RefCell<(u64, Vec<Weak<dyn CallerState>>)> =
+        const { RefCell::new((0, Vec::new())) };
+}
+
+fn register_bound_caller(cell: &Rc<dyn CallerState>) {
+    BOUND_CALLERS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        reg.0 += 1;
+        let weak = Rc::downgrade(cell);
+        if !reg.1.iter().any(|w| Weak::ptr_eq(w, &weak)) {
+            reg.1.push(weak);
+        }
+    });
+}
+
+fn bound_caller_generation() -> u64 {
+    BOUND_CALLERS.with(|reg| reg.borrow().0)
+}
+
 fn bind_inner<T: 'static, A: 'static, R: 'static>(
     caller: &mut Caller<A, R>,
     comp: &CompHandle<T>,
     m: MethodRef<T, A, R>,
     declared: Option<DeclaredSummary>,
 ) {
+    register_bound_caller(
+        &(caller.inner.clone() as Rc<dyn CallerState>),
+    );
     let rc1 = comp.rc.clone();
     let rc2 = comp.rc.clone();
     let rdy_fn = m.rdy_fn.clone();
     let call_fn = m.call_fn.clone();
     let mut inner = caller.inner.borrow_mut();
     inner.target = Some(Target {
+        sim: comp.sim,
         comp: comp.id,
         method: m.name.clone(),
         index: m.index,
@@ -699,9 +741,18 @@ enum SchedNode {
 /// `declare_external`. Used with `tick_parts` to run each interface's
 /// calls at its own pseudo-action position in the schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ExternalId(usize);
+pub struct ExternalId {
+    sim: u64,
+    idx: usize,
+}
 
 pub struct Sim {
+    /// Process-unique identity token; handles and bound targets
+    /// carry it so cross-`Sim` wiring is an elaboration error.
+    id: u64,
+    /// Bound-caller registry generation last verified by
+    /// elaboration/tick.
+    bound_gen_checked: u64,
     reg: Registrar,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
@@ -761,7 +812,10 @@ impl TickClosure<'_> {
 
 impl Sim {
     pub fn new() -> Self {
+        static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
         Sim {
+            id: NEXT_SIM_ID.fetch_add(1, Ordering::Relaxed),
+            bound_gen_checked: 0,
             reg: Registrar::new(),
             externals: Vec::new(),
             external_states: Vec::new(),
@@ -787,7 +841,7 @@ impl Sim {
         let rc = Rc::new(RefCell::new(comp));
         let id = T::cl_register(rc.clone(), &mut self.reg);
         T::cl_register_actions(rc.clone(), &mut self.reg, id);
-        CompHandle { id, rc }
+        CompHandle { sim: self.id, id, rc }
     }
 
     /// Register a component instance under an instance name. The
@@ -833,13 +887,21 @@ impl Sim {
             .target
             .clone()
             .expect("declare_external on an unbound Caller; bind first");
+        assert!(
+            target.sim == self.id,
+            "declare_external: caller is bound to {}.{} on a component \
+             registered in a different Sim; add the component to this \
+             Sim and bind to its handle",
+            target.comp,
+            target.method
+        );
         if let Some(i) = self.externals.iter().position(|t| t == &target) {
-            return ExternalId(i);
+            return ExternalId { sim: self.id, idx: i };
         }
         self.externals.push(target);
         self.external_states
             .push(caller.inner.clone() as Rc<dyn crate::CallerState>);
-        ExternalId(self.externals.len() - 1)
+        ExternalId { sim: self.id, idx: self.externals.len() - 1 }
     }
 
     /// `order` witness assertion (§5): action/method `a` is sequenced
@@ -898,6 +960,65 @@ impl Sim {
                 "elaborate() while an FST trace is active; trace_finish() first".to_string(),
             );
         }
+        // ---- registration identity ----
+        // A component absent from this Sim must be an elaboration
+        // error, never a silent absence from tick: embedded-by-value
+        // subcomponents, handle fields pointing at another Sim, and
+        // bindings whose target was registered in another Sim.
+        for (ci, comp) in self.reg.comps.iter().enumerate() {
+            for f in &comp.fields {
+                for e in &f.embedded {
+                    match e {
+                        EmbeddedRef::Component(ty) => {
+                            return err(format!(
+                                "{}.{} embeds component `{ty}` by value: registration is \
+                                 explicit, so the embedded instance would never tick; \
+                                 add it with sim.add(...) and reach it through interfaces",
+                                comp.name, f.name
+                            ));
+                        }
+                        EmbeddedRef::Handle { sim, comp: hc } => {
+                            if *sim != self.id || *hc >= self.reg.comps.len() {
+                                return err(format!(
+                                    "{}.{} holds a handle to a component registered in a \
+                                     different Sim (not registered in this Sim); add the \
+                                     component to this Sim and store that handle",
+                                    comp.name, f.name
+                                ));
+                            }
+                            let _ = ci;
+                        }
+                    }
+                }
+            }
+        }
+        for cf in &self.reg.caller_fields {
+            if let Some(t) = cf.state.target() {
+                if t.sim != self.id {
+                    return err(format!(
+                        "#[caller] field {}.{} is bound to method `{}` on a component \
+                         registered in a different Sim (not registered in this Sim); \
+                         add the target component to this Sim and bind to its handle",
+                        self.comp_name(cf.comp),
+                        cf.name,
+                        t.method
+                    ));
+                }
+                if t.comp >= self.reg.comps.len() {
+                    return err(format!(
+                        "#[caller] field {}.{} is bound to method `{}` on unregistered \
+                         component id {}",
+                        self.comp_name(cf.comp),
+                        cf.name,
+                        t.method,
+                        t.comp
+                    ));
+                }
+            }
+        }
+        self.check_bound_callers()?;
+        self.bound_gen_checked = bound_caller_generation();
+
         let reg = &self.reg;
 
         // ---- bindings ----
@@ -951,7 +1072,7 @@ impl Sim {
         // Unbound non-family methods still count for phase/unique-consumer.
         for m in &reg.methods {
             if !m.family {
-                let t = Target { comp: m.comp, method: m.name.clone(), index: None };
+                let t = Target { sim: self.id, comp: m.comp, method: m.name.clone(), index: None };
                 if !inst_targets.contains(&t) {
                     inst_targets.push(t);
                 }
@@ -1748,7 +1869,52 @@ impl Sim {
         Ok(())
     }
 
-    fn check_bindings_unchanged(&self) {
+    /// Every live bound caller targeting this `Sim` must be a
+    /// registered `#[caller]` field or a declared external.
+    /// Anything else is a caller whose owning component was
+    /// constructed and bound but never `Sim::add`-ed (or a plain
+    /// `Caller` field): the owner would be silently absent from
+    /// tick.
+    fn check_bound_callers(&self) -> Result<(), ElabError> {
+        let mut known: HashSet<usize> = HashSet::new();
+        for cf in &self.reg.caller_fields {
+            known.insert(cf.state.cell_id());
+        }
+        for st in &self.external_states {
+            known.insert(st.cell_id());
+        }
+        let mut failure: Option<String> = None;
+        BOUND_CALLERS.with(|reg| {
+            let mut reg = reg.borrow_mut();
+            reg.1.retain(|w| w.upgrade().is_some());
+            for w in &reg.1 {
+                let Some(cell) = w.upgrade() else { continue };
+                let Some(t) = cell.target() else { continue };
+                if t.sim != self.id || known.contains(&cell.cell_id()) {
+                    continue;
+                }
+                let target_name = if t.comp < self.reg.comps.len() {
+                    format!("{}.{}", self.comp_name(t.comp), t.method)
+                } else {
+                    format!("component#{}.{}", t.comp, t.method)
+                };
+                failure = Some(format!(
+                    "a bound Caller interface to {target_name} is not a #[caller] field \
+                     of any component registered in this Sim and was not declared \
+                     external: its owning component was constructed and bound but \
+                     never added with sim.add(...), so it would be silently absent \
+                     from tick (or the Caller is a plain field, not #[caller])"
+                ));
+                break;
+            }
+        });
+        match failure {
+            Some(m) => err(m),
+            None => Ok(()),
+        }
+    }
+
+    fn check_bindings_unchanged(&mut self) {
         for (i, cf) in self.reg.caller_fields.iter().enumerate() {
             let (_, _, _, snap) = &self.binding_snapshot[i];
             if &cf.state.target() != snap {
@@ -1758,6 +1924,14 @@ impl Sim {
                     cf.name
                 );
             }
+        }
+        if bound_caller_generation() != self.bound_gen_checked {
+            // A bind happened after elaboration: re-verify that no
+            // bound caller belongs to an unregistered component.
+            if let Err(e) = self.check_bound_callers() {
+                panic!("CL hard error: {e}");
+            }
+            self.bound_gen_checked = bound_caller_generation();
         }
     }
 
@@ -1804,15 +1978,15 @@ impl Sim {
             let mut seen: Vec<usize> = Vec::new();
             for (id, _) in parts.iter() {
                 assert!(
-                    id.0 < self.externals.len(),
-                    "CL hard error: tick_parts ExternalId out of range (not from this Sim's declare_external)"
+                    id.sim == self.id && id.idx < self.externals.len(),
+                    "CL hard error: tick_parts ExternalId not from this Sim's declare_external"
                 );
                 assert!(
-                    !seen.contains(&id.0),
+                    !seen.contains(&id.idx),
                     "CL hard error: tick_parts supplies two closures for one external interface; \
                      calls through one interface are contiguous in one part"
                 );
-                seen.push(id.0);
+                seen.push(id.idx);
             }
         }
         self.check_bindings_unchanged();
@@ -1843,7 +2017,7 @@ impl Sim {
                     }
                     TickClosure::Parts(parts) => {
                         for (id, f) in parts.iter_mut() {
-                            if id.0 == *i {
+                            if id.idx == *i {
                                 f();
                             }
                         }
