@@ -460,3 +460,48 @@ impl ExtBlackbox {
         }
     }
 }
+
+// ---- Signed checked arithmetic (fuzz-found regression): the
+// range comparison in checked_add/sub lowering must use signed
+// literals; bare unsigned literals made it an unsigned compare
+// that misjudged negative in-range results as overflow. ----
+
+#[cl_component(synth)]
+pub struct CheckedSignedStage {
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<i32>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+
+impl CheckedSignedStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl CheckedSignedStage {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: i32) {
+        self.req.set(v);
+    }
+
+    #[once]
+    pub fn process(&mut self) {
+        if !self.req.valid() {
+            return;
+        }
+        let v = self.req.consume();
+        let a = v.checked_sub(2000000000).unwrap_or(v) as i64 as u64;
+        let b = v.checked_add(2000000000).unwrap_or(0) as i64 as u64;
+        let c = v.saturating_sub(2000000000) as i64 as u64;
+        let d = v.saturating_add(2000000000) as i64 as u64;
+        self.acc_next.set(self.acc.wrapping_add(a ^ b ^ c ^ d));
+        let _ = self.send.try_call(a ^ b ^ c ^ d);
+    }
+}

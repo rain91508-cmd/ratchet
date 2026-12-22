@@ -2692,3 +2692,82 @@ fn corpus_emission_and_shapes() {
         all_shapes
     );
 }
+
+#[test]
+fn equiv_fixture_checked_signed() {
+    // Regression for the fuzz-found checked-arithmetic signed
+    // literal bug: negative in-range checked_sub results must
+    // not read as overflow.
+    let seed = 0xC4EC_0020;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    let directed: [i32; 8] = [
+        0,
+        -1,
+        2000000000,
+        -2000000000,
+        i32::MAX,
+        i32::MIN,
+        147483647,
+        -147483648,
+    ];
+    for v in directed {
+        stim.push(stim_cycle(&[
+            ("recv_valid", 1),
+            ("recv_arg", v as u32 as u128),
+            ("send_ready", 1),
+        ]));
+    }
+    for _ in 0..200 {
+        stim.push(stim_cycle(&[
+            ("recv_valid", rng.bit(70) as u128),
+            ("recv_arg", rng.next() as u32 as u128),
+            ("send_ready", rng.bit(70) as u128),
+        ]));
+    }
+    let mut sim = Sim::new();
+    let comp = sim.add(CheckedSignedStage::construct());
+    let sink = sim.add(U64Sink::construct());
+    bind(&mut comp.borrow_mut().send, &sink, U64Sink::recv_ref());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &comp, CheckedSignedStage::recv_ref());
+    let prod_id = sim.declare_external(&prod);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let valid = cyc["recv_valid"] == "1";
+        let arg = u32::from_str_radix(&cyc["recv_arg"], 16).unwrap() as i32;
+        let ready = cyc["send_ready"] == "1";
+        sink.borrow_mut().ready = ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o = obs.clone();
+        let mut part = || {
+            let mut o = o.borrow_mut();
+            obs_put(&mut o, "recv_ready", prod.rdy() as u128);
+            if valid {
+                prod.try_call(arg);
+            }
+        };
+        sim.tick_parts(&mut [(prod_id, &mut part as &mut dyn FnMut())]);
+        let mut o = obs.borrow().clone();
+        if ready {
+            let fired = sink.borrow().req.valid();
+            obs_put(&mut o, "send_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "send_arg", sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "acc_q", comp.borrow().acc as u128);
+        cl.push(o);
+    }
+    let probes = vec![("acc_q".into(), "dut.acc_q".into(), 64)];
+    check(
+        "checked_signed_stage",
+        &fixture_sources(),
+        &EmitConfig::new("CheckedSignedStage"),
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+}

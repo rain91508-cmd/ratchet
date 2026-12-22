@@ -1632,7 +1632,7 @@ impl<'w> Emitter<'w> {
         self.shape("bounds-assertion");
         if idx.ty.is_signed() {
             let cond = format!(
-                "($signed({}) >= 0) && ($signed({}) < {})",
+                "($signed({}) >= 0) && ($signed({}) < $signed({}))",
                 idx.expr,
                 idx.expr,
                 int_literal(len as i128, idx.width().max(1))
@@ -4416,7 +4416,7 @@ impl<'w> Emitter<'w> {
                         };
                         let result = self.temp(&ty, None);
                         self.line(format!(
-                            "if ($signed({}) > {}) begin",
+                            "if ($signed({}) > $signed({})) begin",
                             ext.expr,
                             int_literal(max, ext_w)
                         ));
@@ -4428,7 +4428,7 @@ impl<'w> Emitter<'w> {
                         ));
                         self.indent -= 1;
                         self.line(format!(
-                            "end else if ($signed({}) < {}) begin",
+                            "end else if ($signed({}) < $signed({})) begin",
                             ext.expr,
                             int_literal(min, ext_w)
                         ));
@@ -4499,8 +4499,13 @@ impl<'w> Emitter<'w> {
                             } else {
                                 (0, (1i128 << w) - 1)
                             };
+                            // Signed literals via $signed (as in the
+                            // overflow assertion): bare unsigned
+                            // literals make the comparison unsigned,
+                            // which misjudges negative in-range
+                            // results for signed checked arithmetic.
                             self.line(format!(
-                                "if (($signed({}) >= {}) && ($signed({}) <= {})) begin",
+                                "if (($signed({}) >= $signed({})) && ($signed({}) <= $signed({}))) begin",
                                 ext.expr,
                                 int_literal(min, ext_w),
                                 ext.expr,

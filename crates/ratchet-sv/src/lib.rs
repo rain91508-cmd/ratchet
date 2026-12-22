@@ -62,6 +62,7 @@
 //! shape-coverage ledger is `docs/SV_P1_LEDGER.md`; each emission
 //! also returns the set of lowering shapes it exercised.
 
+pub mod fuzz;
 mod lower;
 mod parse;
 mod ty;

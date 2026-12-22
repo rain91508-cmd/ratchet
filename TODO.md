@@ -100,8 +100,9 @@ groups, async reset D9(b), generated assertions, div/mod cost
 report, blackbox shell), with the CL-vs-SV equivalence harness
 (Verilator + Icarus, directed + seeded randomized stimulus,
 mutation checks, shape ledger in `docs/SV_P1_LEDGER.md`).
-Hierarchy/pipeline emission is P2. Remaining P1 gate items: model
-fuzzer, Nova StorageManager in corpus at next pin bump,
+Hierarchy/pipeline emission is P2. Model fuzzer landed
+(`ratchet_sv::fuzz`, campaign 240/240 in the ledger). Remaining
+P1 gate items: Nova StorageManager in corpus at next pin bump,
 translated basic-library blocks (below). The exploration
 questions below are kept as the record of what was asked; answers
 are in the report.
@@ -188,4 +189,4 @@ Questions to answer when taken up:
   synchronization overhead on a model big enough to matter, as the
   gate for keeping the machinery.
 
-P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named) — DONE (`docs/SV_P1_LEDGER.md`); mutation checks (break vis wiring / refill bubble / slot equation, fixture must catch) — DONE (emitter mutation flags, all three caught); model fuzzer (random in-subset components, CL-vs-SV cycle compare) — OPEN; Nova StorageManager in corpus at next pin bump — OPEN; translated basic-library blocks (Chisel util / LiteX stream / PULP common_cells census pending) with formal/stimulus equivalence vs originals — OPEN.
+P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named) — DONE (`docs/SV_P1_LEDGER.md`); mutation checks (break vis wiring / refill bubble / slot equation, fixture must catch) — DONE (emitter mutation flags, all three caught); model fuzzer (random in-subset components, CL-vs-SV cycle compare) — DONE (`crates/ratchet-sv/src/fuzz.rs`, campaign 240 models x 220 cycles, 78 shapes, 2 emitter bugs found+fixed; ledger §Model fuzzer); Nova StorageManager in corpus at next pin bump — OPEN; translated basic-library blocks (Chisel util / LiteX stream / PULP common_cells census pending) with formal/stimulus equivalence vs originals — OPEN.

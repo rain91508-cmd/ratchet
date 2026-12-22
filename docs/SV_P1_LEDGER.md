@@ -105,7 +105,7 @@ unmutated emission passes on the same stimulus.
 
 Each emission returns the set of lowering shapes it exercised
 (`Emitted.shapes`). Enumerated shapes and where they are
-exercised (C = stdlib corpus, F = fixture, — = not yet exercised):
+exercised (C = stdlib corpus, F = fixture, Z = model fuzzer, — = not yet exercised):
 
 | Shape | Exercised |
 |---|---|
@@ -115,19 +115,22 @@ exercised (C = stdlib corpus, F = fixture, — = not yet exercised):
 | pending-slot, pending-slot-array | C+F |
 | slot-set, slot-consume, slot-peek, slot-valid-test | C+F |
 | slot-peek-mut, slot-payload-write | F (PeekMutStage) |
-| slot-consumed-test, slot-try-consume, slot-set-sugar | — (lowered; no corpus/fixture use yet) |
+| slot-consumed-test, slot-try-consume | Z (fuzzer) |
+| slot-set-sugar | — (emitter lowers it; CL macro rejects assignment sugar, so no CL-valid model exercises it) |
 | consume-before-set (derived-rdy exclusion) | — (lowered; Decode held set is not dominating-try_consume form) |
 | pending-batch, batch-push, batch-drain, batch-len | F (BatchAlloc, BatchLenGuard) |
-| batch-entry-read, batch-clear, drain-before-push | — (lowered; drain-as-value/for forms only) |
+| batch-entry-read, batch-clear | Z (fuzzer; entry read is `batch[i]` index form — `as_slice()[i]` is the named hole below) |
+| drain-before-push | — (lowered; unexercised) |
 | derived-rdy-slot | C+F |
 | derived-rdy-batch | F |
 | callee-port-group, callee-guard | C+F |
 | callee-family | C (Arbiter recv[i]) |
 | caller-try-call-site | C+F |
-| caller-call-site, caller-rdy-site | — (lowered; corpus uses try_call) |
+| caller-call-site, caller-rdy-site | Z (fuzzer rdy+call forward variant) |
 | next-auto-commit, next-auto-commit-mux, next-set | C+F |
 | next-standalone, next-valid-test, next-take | F (NextStage) |
-| next-peek, next-set-sugar | — (lowered) |
+| next-peek | — (lowered; unexercised) |
+| next-set-sugar | — (same CL-macro asymmetry as slot-set-sugar) |
 | once-block, commit-block | C+F |
 | poison-no-reset, poison-get, poison-set | C (queues data) |
 | pure-helper-inline, helper-mut-field | F (BatchAlloc, HelperStage) |
@@ -135,29 +138,94 @@ exercised (C = stdlib corpus, F = fixture, — = not yet exercised):
 | if-stmt, if-expr, match, short-circuit | C+F |
 | if-let | C (Decode) F (EnumStage) |
 | while-unroll | C (Arbiter scan, DelayPipe advance) |
-| for-range-unroll, for-array-unroll | F (batch drain for) / — array form lowered, unexercised |
+| for-range-unroll, for-array-unroll | F+Z / Z |
 | arithmetic, comparison, bitwise, cast | C+F |
 | overflow-assertion, bounds-assertion, generated-assertion | C+F |
-| shift, shift-assertion | — (lowered; no corpus shift) |
+| shift, shift-assertion | Z |
 | divmod (+ cost report) | C (queues %N, Execute div) F (DivStage, EnumStage %) |
 | wrapping-arithmetic, bits-arithmetic | F (BitsStage) |
-| saturating-arithmetic, checked-arithmetic | — (lowered) |
+| saturating-arithmetic, checked-arithmetic | Z+F (CheckedSignedStage regression, below) |
 | struct-value, struct-field | C (pipeline pkts) F (Pair) |
 | tuple-value | C (Execute result tuple) |
-| tuple-field, tuple-struct-value | — (lowered) |
+| tuple-field | Z |
+| tuple-struct-value | — (lowered; unexercised) |
 | enum-value | C (Op, ArbPolicy) F (Msg) |
-| enum-discriminant-cast | — (lowered) |
+| enum-discriminant-cast | Z |
 | option-value, option-test | C+F |
-| option-unwrap | — (lowered) |
+| option-unwrap | Z |
 | array-index | C+F |
-| array-literal | — (lowered; state defaults use repeat form) |
+| array-literal | Z |
 | bits-construct, bits-slice, bits-concat, bits-extend, bits-convert | F (BitsStage) |
-| bits-get, bits-set | — (lowered) |
+| bits-get, bits-set | Z |
 | assert-macro | C (Execute retire/redirect asserts) |
 | blackbox-shell | F (ExtBlackbox, lint-verified) |
 
+## Model fuzzer (P1 gate, landed)
+
+`crates/ratchet-sv/src/fuzz.rs` (`ratchet_sv::fuzz`), campaign CLI
+`examples/fuzz_campaign.rs`, CI-fast smoke test `tests/fuzz.rs`
+(6 models x 90 cycles default; size via `RATCHET_SV_FUZZ_MODELS` /
+`_CYCLES` / `_SEED_START`; absent tools print explicit SKIP,
+`RATCHET_SV_REQUIRE_TOOLS=1` makes absence a failure).
+
+Generator: random synth-subset component as Rust source text from
+a template family ambiguity-free by construction (unique
+consumer/call site, `vis` witnessing observable pairs, one
+`order_before` witness for the payload-write callee). Axes:
+payload type (u64/u32/i32/Bits<12>/struct/enum/Option/array/
+tuple, rotated by seed), req/out `vis` (all four combinations),
+recv guard/multi-site, PendingBatch (guard/clear/entry-read),
+peek_mut bump callee, query callee, standalone Next bonus, aux
+caller with return, forward variant (try_call / rdy+call /
+multi-site), hist/flag/mode Next-paired state, config divisor,
+process variant (valid+consume / try_consume / peek), pure
+helpers, random wrapping/saturating/checked/masked-plain
+expression trees, bounded for/while/match/if blocks. The identical
+source text compiles in a scratch crate against `ratchet` for
+the CL run and feeds the emitter for SV; seeded stimulus
+(directed stall prefix + ready/valid toggling) drives both;
+per-cycle compare covers callee ready/ret, caller fired
+transfers, and internal register/slot-version probes.
+Arithmetic is fault-free by construction, so a CL fault or SV
+assertion is classified generator bug; elaboration/emission
+rejection is recorded with reason; failures save repro artifacts
+(source + SV + stimulus + first mismatch) under
+`target/fuzz-failures/`.
+
+Campaign 2026-12-22 (seeds 1..241, 220 cycles/model, jobs=12,
+Icarus every 4th): **240/240 models compared, 52,800 cycles,
+Verilator 240 models, Icarus 60 models, 0 rejections, 0
+failures.** Emitter shape tags exercised by fuzzing: 78. Not
+exercised by the fuzzer: pending-slot-array, callee-family,
+poison-*, struct-value, blackbox-shell (corpus/fixtures cover
+these), and consume-before-set, drain-before-push, next-peek,
+tuple-struct-value, slot/next-set-sugar (unexercised anywhere;
+sugar is emitter-only, see ledger rows).
+
+Bugs found by fuzzing, fixed in the emitter, regression fixture
+`CheckedSignedStage` (directed i32 extremes + randomized,
+Verilator+Icarus): checked-arithmetic and saturating-arithmetic
+range comparisons used bare unsigned literals against a
+`$signed` extended temp, making the comparison unsigned —
+negative in-range signed results read as overflow (checked) /
+saturated to max (saturating); unsigned forms only tripped
+Verilator UNSIGNED warnings (31/240 campaign models). Both sites
+now use `$signed` literals, matching the overflow assertion.
+The fixture fails pre-fix at cycle 0 and passes post-fix.
+
 ## Named holes (P1)
 
+- Pure-state commit transforms: a `#[commit]` block that
+  transforms state not driven by pending/next final versions
+  (e.g. a commit-block counter) diverges by the initial CL
+  commit — CL runs COMMIT before the first ONCE, so the first
+  ONCE sees commit(defaults), while async reset (D9(b)) loads
+  the defaults themselves into the SV registers. Commit blocks
+  driven by pending/batch/next final versions (drain/consume
+  forms, the corpus pattern) align exactly. Found by the model
+  fuzzer; generator avoids the shape (counters advance through
+  Next). Fix would need reset values computed through the commit
+  comb; P2 candidate.
 - Hierarchy: subcomponent instances, `bind` wiring, forwarded
   interfaces, caller arrays — P2. `TopCL`/`TopPipelineCL` are
   rejected with an error naming P2.
@@ -214,9 +282,7 @@ exercised (C = stdlib corpus, F = fixture, — = not yet exercised):
 - Summary scan widens dynamic indices to the whole field
   (conservative schedule); family instances of one callee are not
   observable against each other (distinct elements).
-- The model fuzzer, Nova StorageManager corpus entry, and
-  translated basic-library blocks from the P1 gate criteria are
-  not in this landing: randomized stimulus here is per-component
-  ready/valid toggling with recorded seeds, not random-component
-  generation. They remain gate items for the next pin bump /
-  library tranche.
+- The model fuzzer from the P1 gate criteria landed after P1
+  (section above). Nova StorageManager corpus entry and
+  translated basic-library blocks remain gate items for the next
+  pin bump / library tranche.
