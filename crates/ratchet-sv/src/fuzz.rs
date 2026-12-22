@@ -216,6 +216,11 @@ struct Feat {
     divisor: Option<u64>,
     process_variant: usize, // 0 valid+consume, 1 try_consume, 2 peek
     accumulate_helper: bool,
+    /// Counter advances in the commit block (pure-state commit
+    /// transform) instead of through a Next field.
+    commit_cnt: bool,
+    cnt_default: u32,
+    cnt_step: u32,
 }
 
 fn expr(rng: &mut Rng, depth: usize, f: &Feat) -> String {
@@ -316,6 +321,12 @@ fn generate(seed: u64, cycles: usize) -> FuzzModel {
         },
         process_variant: rng.range(3) as usize,
         accumulate_helper: rng.bit(40),
+        // Rotate by seed so a campaign covers both counter forms
+        // evenly; the nonzero step (and usually nonzero default)
+        // makes the initial-commit transform observable at cycle 0.
+        commit_cnt: seed % 2 == 0,
+        cnt_default: if seed % 2 == 0 { (seed % 5) as u32 } else { 0 },
+        cnt_step: 1 + (seed % 3) as u32,
     };
 
     let mut features = vec![
@@ -341,6 +352,7 @@ fn generate(seed: u64, cycles: usize) -> FuzzModel {
         (f.mode, "mode_next"),
         (f.divisor.is_some(), "divisor_config"),
         (f.accumulate_helper, "accumulate_helper"),
+        (f.commit_cnt, "commit_counter"),
     ] {
         if on {
             features.push(name.to_string());
@@ -377,8 +389,13 @@ fn generate(seed: u64, cycles: usize) -> FuzzModel {
     s.push_str("#[cl_component(synth)]\npub struct FuzzDut {\n");
     s.push_str("    #[state(default = 0)]\n    pub acc: u64,\n");
     s.push_str("    #[next]\n    pub acc_next: Next<u64>,\n");
-    s.push_str("    #[state(default = 0)]\n    pub cnt: u32,\n");
-    s.push_str("    #[next]\n    pub cnt_next: Next<u32>,\n");
+    s.push_str(&format!(
+        "    #[state(default = {})]\n    pub cnt: u32,\n",
+        f.cnt_default
+    ));
+    if !f.commit_cnt {
+        s.push_str("    #[next]\n    pub cnt_next: Next<u32>,\n");
+    }
     if f.hist {
         s.push_str("    #[state(default = [0u64; 4])]\n    pub hist: [u64; 4],\n");
         s.push_str("    #[next]\n    pub hist_next: Next<[u64; 4]>,\n");
@@ -609,25 +626,33 @@ fn generate(seed: u64, cycles: usize) -> FuzzModel {
     }
     s.push_str("    }\n\n");
 
-    // tick_cnt once: cnt advances through Next so CL ONCE N and
-    // SV cycle N both read cnt == N. (A commit-block counter
-    // would diverge by the initial CL commit; see ledger hole.)
-    s.push_str(
-        "    #[once]\n    pub fn tick_cnt(&mut self) {\n        self.cnt_next.set(self.cnt.wrapping_add(1));\n    }\n\n",
-    );
+    if !f.commit_cnt {
+        // tick_cnt once: cnt advances through Next; CL ONCE N and
+        // SV cycle N both read cnt == N.
+        s.push_str(
+            "    #[once]\n    pub fn tick_cnt(&mut self) {\n        self.cnt_next.set(self.cnt.wrapping_add(1));\n    }\n\n",
+        );
+    }
 
-    // Commit (batch drain only: its input is the final ONCE
-    // version of the previous tick, which is what the SV commit
-    // comb computes from; pure-state commit transforms are a
-    // named equivalence hole).
-    if f.batch.is_some() {
+    // Commit: batch drain (input is the final ONCE version of
+    // the previous tick) and/or the pure-state commit counter
+    // (CL ONCE N reads cnt == default + step * (N + 1) because
+    // COMMIT runs before the first ONCE; the SV reset comb
+    // loads the commit transform of the default).
+    if f.batch.is_some() || f.commit_cnt {
         s.push_str("    #[commit]\n    pub fn up(&mut self) {\n");
+        if f.commit_cnt {
+            s.push_str(&format!(
+                "        self.cnt = self.cnt.wrapping_add({});\n",
+                f.cnt_step
+            ));
+        }
         if f.batch_clear {
             s.push_str(&format!(
                 "        if self.batch.len() >= {} {{\n            self.batch.clear();\n        }} else {{\n            for x in self.batch.drain() {{\n                self.acc = self.acc.wrapping_add(x);\n            }}\n        }}\n",
                 f.batch.unwrap()
             ));
-        } else {
+        } else if f.batch.is_some() {
             s.push_str(
                 "        for x in self.batch.drain() {\n            self.acc = self.acc.wrapping_add(x);\n        }\n",
             );

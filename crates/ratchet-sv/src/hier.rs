@@ -1,0 +1,3167 @@
+//! Hierarchy emission (SV P2): elaborate a multi-component design
+//! from source text into leaf/core modules plus one flattened top
+//! wrapper module.
+//!
+//! # Why flattened
+//!
+//! CL `bind` is elaboration-time wiring, not module encapsulation:
+//! an ancestor's `construct` may bind a descendant's caller field
+//! directly to another descendant's callee (the clean-hierarchy
+//! shape), and one instance may be aliased by handle fields at
+//! several levels. An intermediate wrapper module would therefore
+//! have an interface determined by its ancestors' binds, not by
+//! its own definition. So `emit_design` elaborates the whole
+//! instance tree into the top wrapper: every `sim.add` instance is
+//! instantiated once under its field-path name (`fetch`,
+//! `parent_child`, `children_0`), binds become wires, and only
+//! genuinely unbound/forwarded/externalized interfaces become top
+//! ports. A component with own logic plus children contributes a
+//! `<Component>_core` module (its logic with handle fields
+//! removed); pure-wiring components contribute no module. Leaf and
+//! core modules are shared per specialization.
+//!
+//! Wiring is parsed from `construct` code — `sim.add`/`add_named`
+//! instance creation, `cl_new` plain-field assignment (handle
+//! fields identify child instances), and `bind`/`bind_declared`
+//! calls, with `for` loops unrolled when bounds are elaboration
+//! constants — or supplied explicitly via `DesignConfig::binds`
+//! when the wiring code is not in the supplied sources. Anything
+//! the parser cannot resolve is a named error, never a silent
+//! skip: conditional wiring, instances created without `sim.add`,
+//! unassigned child fields, duplicate binds, and two callers
+//! bound to one callee (unique-calling-action rule) all fail
+//! naming the site.
+
+use crate::lower::{caller_sites_in, emit_component, type_head, Resolver, Subst};
+use crate::parse::{generic_params, FieldClass, MethodKind, StructDef, World};
+use crate::{
+    err, DesignConfig, EmitConfig, EmitError, Emitted, EmittedDesign, InstanceInfo, PortGroup,
+    PortKind,
+};
+use quote::ToTokens;
+use ratchet::sv::{CostReport, SynthClass};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use syn::parse::Parser as _;
+use syn::{Expr, Pat, Stmt, Type};
+
+/// Sentinel instance id for a caller local to a `construct`
+/// (testbench-style external caller bound inside the design).
+const EXTERNAL_CALLER: usize = usize::MAX;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Endpoint {
+    inst: usize,
+    name: String,
+    index: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Bind {
+    caller: Endpoint,
+    callee: Endpoint,
+}
+
+#[derive(Clone)]
+enum ArgVal {
+    Handle(usize),
+    Handles(Vec<usize>),
+    Const(i128),
+    Unknown,
+}
+
+#[derive(Clone)]
+enum Val {
+    Handle(usize),
+    Handles(Vec<usize>),
+    /// Created but not yet `sim.add`-registered.
+    Pending(PendingInst),
+    Const(i128),
+    Unknown,
+}
+
+#[derive(Clone)]
+struct PendingInst {
+    component: String,
+    type_args: Vec<Type>,
+    const_args: Vec<Expr>,
+    args: Vec<ArgVal>,
+    /// `Self::cl_new(..)` inside the component's own construct:
+    /// this is the scope instance itself, not a new instance.
+    is_self: bool,
+}
+
+struct Inst {
+    component: String,
+    /// Canonical field path from the top ("" for the top).
+    path: String,
+    aliases: Vec<String>,
+    /// Owner scope instance id (whose construct created it).
+    owner: Option<usize>,
+    type_args: Vec<Type>,
+    const_args: Vec<Expr>,
+    args: Vec<ArgVal>,
+    child_fields: BTreeMap<String, Vec<usize>>,
+    captured_config: BTreeMap<String, String>,
+    inferred_lengths: BTreeMap<String, usize>,
+    external: bool,
+    expanded: bool,
+    cfg: EmitConfig,
+    module: Option<usize>,
+}
+
+impl Inst {
+    fn new(component: &str, owner: Option<usize>) -> Self {
+        Inst {
+            component: component.to_string(),
+            path: String::new(),
+            aliases: Vec::new(),
+            owner,
+            type_args: Vec::new(),
+            const_args: Vec::new(),
+            args: Vec::new(),
+            child_fields: BTreeMap::new(),
+            captured_config: BTreeMap::new(),
+            inferred_lengths: BTreeMap::new(),
+            external: false,
+            expanded: false,
+            cfg: EmitConfig::new(component),
+            module: None,
+        }
+    }
+    fn display_path(&self) -> String {
+        if self.path.is_empty() {
+            "<top>".to_string()
+        } else {
+            self.path.clone()
+        }
+    }
+    fn instance_name(&self) -> String {
+        sanitize_path(&self.path)
+    }
+}
+
+fn sanitize_path(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        match c {
+            '.' | '[' => out.push('_'),
+            ']' => {}
+            c if c.is_ascii_alphanumeric() || c == '_' => out.push(c),
+            _ => out.push('_'),
+        }
+    }
+    if out.is_empty() {
+        return "core".to_string();
+    }
+    if SV_KEYWORDS.contains(&out.as_str()) {
+        // e.g. a child field named `dist` (SV constraint keyword).
+        return format!("{out}_i");
+    }
+    out
+}
+
+/// SystemVerilog reserved words that cannot be instance names.
+const SV_KEYWORDS: &[&str] = &[
+    "accept_on",
+    "alias",
+    "always",
+    "always_comb",
+    "always_ff",
+    "always_latch",
+    "and",
+    "assert",
+    "assign",
+    "assume",
+    "automatic",
+    "before",
+    "begin",
+    "bind",
+    "bins",
+    "binsof",
+    "bit",
+    "break",
+    "buf",
+    "bufif0",
+    "bufif1",
+    "byte",
+    "case",
+    "casex",
+    "casez",
+    "cell",
+    "chandle",
+    "checker",
+    "class",
+    "clocking",
+    "cmos",
+    "config",
+    "const",
+    "constraint",
+    "context",
+    "continue",
+    "cover",
+    "covergroup",
+    "coverpoint",
+    "cross",
+    "deassign",
+    "default",
+    "defparam",
+    "design",
+    "disable",
+    "dist",
+    "do",
+    "edge",
+    "else",
+    "end",
+    "endcase",
+    "endchecker",
+    "endclass",
+    "endclocking",
+    "endconfig",
+    "endfunction",
+    "endgenerate",
+    "endgroup",
+    "endinterface",
+    "endmodule",
+    "endpackage",
+    "endprimitive",
+    "endprogram",
+    "endproperty",
+    "endspecify",
+    "endsequence",
+    "endtable",
+    "endtask",
+    "enum",
+    "event",
+    "eventually",
+    "expect",
+    "export",
+    "extends",
+    "extern",
+    "final",
+    "first_match",
+    "for",
+    "force",
+    "foreach",
+    "forever",
+    "fork",
+    "forkjoin",
+    "function",
+    "generate",
+    "genvar",
+    "global",
+    "highz0",
+    "highz1",
+    "if",
+    "iff",
+    "ifnone",
+    "ignore_bins",
+    "illegal_bins",
+    "implements",
+    "implies",
+    "import",
+    "incdir",
+    "include",
+    "initial",
+    "inout",
+    "input",
+    "inside",
+    "instance",
+    "int",
+    "integer",
+    "interconnect",
+    "interface",
+    "intersect",
+    "join",
+    "join_any",
+    "join_none",
+    "large",
+    "let",
+    "liblist",
+    "library",
+    "local",
+    "localparam",
+    "logic",
+    "longint",
+    "macromodule",
+    "matches",
+    "medium",
+    "modport",
+    "module",
+    "nand",
+    "negedge",
+    "nettype",
+    "new",
+    "nexttime",
+    "nmos",
+    "nor",
+    "noshowcancelled",
+    "not",
+    "notif0",
+    "notif1",
+    "null",
+    "or",
+    "output",
+    "package",
+    "packed",
+    "parameter",
+    "pmos",
+    "posedge",
+    "primitive",
+    "priority",
+    "program",
+    "property",
+    "protected",
+    "pull0",
+    "pull1",
+    "pulldown",
+    "pullup",
+    "pulsestyle_ondetect",
+    "pulsestyle_onevent",
+    "pure",
+    "rand",
+    "randc",
+    "randcase",
+    "randsequence",
+    "rcmos",
+    "real",
+    "realtime",
+    "ref",
+    "reg",
+    "reject_on",
+    "release",
+    "repeat",
+    "restrict",
+    "return",
+    "rnmos",
+    "rpmos",
+    "rtran",
+    "rtranif0",
+    "rtranif1",
+    "s_always",
+    "s_eventually",
+    "s_nexttime",
+    "s_until",
+    "s_until_with",
+    "scalared",
+    "sequence",
+    "shortint",
+    "shortreal",
+    "showcancelled",
+    "signed",
+    "small",
+    "soft",
+    "solve",
+    "specify",
+    "specparam",
+    "static",
+    "string",
+    "strong",
+    "strong0",
+    "strong1",
+    "struct",
+    "super",
+    "supply0",
+    "supply1",
+    "sync_accept_on",
+    "sync_reject_on",
+    "table",
+    "tagged",
+    "task",
+    "this",
+    "throughout",
+    "time",
+    "timeprecision",
+    "timeunit",
+    "tran",
+    "tranif0",
+    "tranif1",
+    "tri",
+    "tri0",
+    "tri1",
+    "triand",
+    "trior",
+    "trireg",
+    "type",
+    "typedef",
+    "union",
+    "unique",
+    "unique0",
+    "until",
+    "until_with",
+    "untyped",
+    "use",
+    "uwire",
+    "var",
+    "vectored",
+    "virtual",
+    "void",
+    "wait",
+    "wait_order",
+    "wand",
+    "weak",
+    "weak0",
+    "weak1",
+    "while",
+    "wildcard",
+    "wire",
+    "with",
+    "within",
+    "wor",
+    "xnor",
+    "xor",
+];
+
+fn join_path(parent: &str, field: &str) -> String {
+    if parent.is_empty() {
+        field.to_string()
+    } else {
+        format!("{parent}.{field}")
+    }
+}
+
+struct ChildField {
+    field: String,
+    component: String,
+    type_args: Vec<Type>,
+    const_args: Vec<Expr>,
+    len: Option<usize>,
+    single: bool,
+}
+
+struct Elab<'w> {
+    world: &'w World,
+    cfg: &'w DesignConfig,
+    insts: Vec<Inst>,
+    binds: Vec<Bind>,
+    notes: Vec<String>,
+}
+
+pub fn emit_design(world: &World, cfg: &DesignConfig) -> Result<EmittedDesign, EmitError> {
+    let mut elab = Elab {
+        world,
+        cfg,
+        insts: Vec::new(),
+        binds: Vec::new(),
+        notes: Vec::new(),
+    };
+    let mut top = Inst::new(&cfg.top.component, None);
+    top.cfg = cfg.top.clone();
+    elab.insts.push(top);
+    elab.expand(0)?;
+    for spec in &cfg.binds {
+        let caller = elab.resolve_spec_endpoint(&spec.caller)?;
+        let callee = elab.resolve_spec_endpoint(&spec.callee)?;
+        elab.add_bind(caller, callee)?;
+    }
+    elab.apply_externalize()?;
+    elab.resolve_specializations()?;
+    elab.check_binds()?;
+    elab.emit()
+}
+
+impl<'w> Elab<'w> {
+    fn def(&self, component: &str) -> Result<&'w StructDef, EmitError> {
+        self.world.structs.get(component).ok_or_else(|| {
+            EmitError(format!(
+                "component `{component}` not found in supplied sources"
+            ))
+        })
+    }
+
+    fn child_fields(&self, component: &str) -> Result<Vec<ChildField>, EmitError> {
+        let def = self.def(component)?;
+        let mut out = Vec::new();
+        for fd in &def.fields {
+            if fd.class != FieldClass::Plain {
+                continue;
+            }
+            let (elem, len, single) = match &fd.ty {
+                Type::Array(a) => {
+                    let len = self.const_eval_cfg(&a.len, None);
+                    ((*a.elem).clone(), len.map(|v| v as usize), false)
+                }
+                _ => {
+                    let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                    if head == "Vec" && args.len() == 1 {
+                        (args[0].clone(), None, false)
+                    } else {
+                        (fd.ty.clone(), Some(1), true)
+                    }
+                }
+            };
+            let (head, args, _consts) = type_head(&elem).unwrap_or_default();
+            if head == "Option" {
+                let inner = args.first().map(|t| type_head(t).unwrap_or_default().0);
+                if inner.as_deref() == Some("CompHandle") {
+                    return err(format!(
+                        "hierarchy: child field {}.{} is Option<CompHandle<..>> — optional instances are a named hole (instantiate unconditionally or externalize)",
+                        component, fd.name
+                    ));
+                }
+                continue;
+            }
+            if head != "CompHandle" {
+                continue;
+            }
+            if args.len() != 1 {
+                return err(format!(
+                    "hierarchy: child field {}.{}: CompHandle needs one component type argument",
+                    component, fd.name
+                ));
+            }
+            let (comp, targs, cargs) = type_head(&args[0]).ok_or_else(|| {
+                EmitError(format!(
+                    "hierarchy: child field {}.{}: CompHandle argument is not a component type",
+                    component, fd.name
+                ))
+            })?;
+            out.push(ChildField {
+                field: fd.name.clone(),
+                component: comp,
+                type_args: targs,
+                const_args: cargs,
+                len,
+                single,
+            });
+        }
+        Ok(out)
+    }
+
+    fn const_eval_cfg(&self, e: &Expr, cfg: Option<&EmitConfig>) -> Option<i128> {
+        let empty = EmitConfig::default();
+        let resolver = Resolver {
+            world: self.world,
+            cfg: cfg.unwrap_or(&empty),
+        };
+        let mut subst = Subst::default();
+        if let Some(c) = cfg {
+            for (k, v) in &c.const_params {
+                subst.consts.insert(k.clone(), *v);
+            }
+        }
+        resolver.const_eval(e, &subst)
+    }
+
+    fn has_own_logic(&self, component: &str) -> Result<bool, EmitError> {
+        let def = self.def(component)?;
+        if def.fields.iter().any(|f| {
+            matches!(
+                f.class,
+                FieldClass::State | FieldClass::Pending | FieldClass::Next
+            )
+        }) {
+            return Ok(true);
+        }
+        Ok(self.world.methods_of(component).iter().any(|m| {
+            matches!(
+                m.kind,
+                MethodKind::Callee { .. } | MethodKind::Once | MethodKind::Commit
+            )
+        }))
+    }
+
+    fn expand(&mut self, inst_id: usize) -> Result<(), EmitError> {
+        if self.insts[inst_id].expanded {
+            return Ok(());
+        }
+        self.insts[inst_id].expanded = true;
+        let component = self.insts[inst_id].component.clone();
+        let construct = self
+            .world
+            .methods_of(&component)
+            .into_iter()
+            .find(|m| m.name == "construct" && matches!(m.kind, MethodKind::Plain))
+            .cloned();
+        let child_fields = self.child_fields(&component)?;
+        match construct {
+            None => {
+                if !child_fields.is_empty() {
+                    self.notes.push(format!(
+                        "{} ({component}): no construct in supplied sources; child instances synthesized from handle fields, wiring from explicit binds only",
+                        self.insts[inst_id].display_path()
+                    ));
+                }
+                for cf in &child_fields {
+                    let len = match cf.len {
+                        Some(n) => n,
+                        None => {
+                            let path = join_path(&self.insts[inst_id].path, &cf.field);
+                            self.cfg
+                                .instances
+                                .get(&path)
+                                .and_then(|c| c.field_lengths.get(&cf.field).copied())
+                                .ok_or_else(|| {
+                                    EmitError(format!(
+                                        "hierarchy: child field {path} is Vec<CompHandle<{}>> with no construct to size it; supply instances[\"{path}\"].field_lengths[\"{}\"]",
+                                        cf.component, cf.field
+                                    ))
+                                })?
+                        }
+                    };
+                    let mut ids = Vec::new();
+                    for i in 0..len {
+                        let mut child = Inst::new(&cf.component, Some(inst_id));
+                        child.type_args = cf.type_args.clone();
+                        child.const_args = cf.const_args.clone();
+                        let base = join_path(&self.insts[inst_id].path, &cf.field);
+                        child.path = if cf.single {
+                            base
+                        } else {
+                            format!("{base}[{i}]")
+                        };
+                        ids.push(self.insts.len());
+                        self.insts.push(child);
+                    }
+                    self.insts[inst_id]
+                        .child_fields
+                        .insert(cf.field.clone(), ids);
+                }
+            }
+            Some(method) => {
+                let mut env: HashMap<String, Val> = HashMap::new();
+                let params: Vec<String> = method
+                    .sig
+                    .inputs
+                    .iter()
+                    .filter_map(|a| match a {
+                        syn::FnArg::Typed(t) => match &*t.pat {
+                            Pat::Ident(id) => Some(id.ident.to_string()),
+                            _ => None,
+                        },
+                        syn::FnArg::Receiver(_) => None,
+                    })
+                    .collect();
+                let args = self.insts[inst_id].args.clone();
+                for (i, name) in params.iter().enumerate() {
+                    let v = match args.get(i) {
+                        Some(ArgVal::Handle(id)) => Val::Handle(*id),
+                        Some(ArgVal::Handles(ids)) => Val::Handles(ids.clone()),
+                        Some(ArgVal::Const(c)) => Val::Const(*c),
+                        _ => Val::Unknown,
+                    };
+                    env.insert(name.clone(), v);
+                }
+                self.walk_block(&method.block, inst_id, &mut env)?;
+                for cf in &child_fields {
+                    if !self.insts[inst_id].child_fields.contains_key(&cf.field) {
+                        return err(format!(
+                            "hierarchy: child field {}.{} ({}) was not assigned an instance in construct (cl_new argument or struct field); cannot determine instance identity from the supplied sources — supply the construct code or remove the field",
+                            component, cf.field, cf.component
+                        ));
+                    }
+                }
+            }
+        }
+        let mut todo: Vec<usize> = Vec::new();
+        for (id, inst) in self.insts.iter().enumerate() {
+            if inst.owner == Some(inst_id) && !inst.expanded {
+                todo.push(id);
+            }
+        }
+        for ids in self.insts[inst_id].child_fields.values() {
+            for &id in ids {
+                if !self.insts[id].expanded && !todo.contains(&id) {
+                    todo.push(id);
+                }
+            }
+        }
+        for id in todo {
+            self.expand(id)?;
+        }
+        Ok(())
+    }
+
+    fn walk_block(
+        &mut self,
+        block: &syn::Block,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<(), EmitError> {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(local) => {
+                    let v = match &local.init {
+                        Some(init) => self.eval_expr(&init.expr, scope, env)?,
+                        None => Val::Unknown,
+                    };
+                    self.bind_pat(&local.pat, v, env);
+                }
+                Stmt::Expr(e, _) => {
+                    self.eval_expr(e, scope, env)?;
+                }
+                Stmt::Item(_) | Stmt::Macro(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_pat(&self, pat: &Pat, v: Val, env: &mut HashMap<String, Val>) {
+        match pat {
+            Pat::Ident(id) => {
+                env.insert(id.ident.to_string(), v);
+            }
+            Pat::Type(t) => self.bind_pat(&t.pat, v, env),
+            Pat::Tuple(t) => {
+                for p in &t.elems {
+                    self.bind_pat(p, Val::Unknown, env);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn eval_expr(
+        &mut self,
+        e: &Expr,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<Val, EmitError> {
+        match e {
+            Expr::Paren(p) => self.eval_expr(&p.expr, scope, env),
+            Expr::Group(g) => self.eval_expr(&g.expr, scope, env),
+            Expr::Reference(r) => self.eval_expr(&r.expr, scope, env),
+            Expr::Path(p) => {
+                if p.path.segments.len() == 1 {
+                    let name = p.path.segments[0].ident.to_string();
+                    if let Some(v) = env.get(&name) {
+                        return Ok(v.clone());
+                    }
+                    let cfg = self.insts[scope].cfg.clone();
+                    if let Some(c) = self.const_eval_cfg(e, Some(&cfg)) {
+                        return Ok(Val::Const(c));
+                    }
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(i) => Ok(crate::lower::parse_int_lit(i)
+                    .map(Val::Const)
+                    .unwrap_or(Val::Unknown)),
+                syn::Lit::Bool(b) => Ok(Val::Const(b.value as i128)),
+                _ => Ok(Val::Unknown),
+            },
+            Expr::Cast(c) => self.eval_expr(&c.expr, scope, env),
+            Expr::Unary(u) => {
+                let v = self.eval_expr(&u.expr, scope, env)?;
+                match (u.op, v) {
+                    (syn::UnOp::Neg(_), Val::Const(c)) => Ok(Val::Const(-c)),
+                    _ => Ok(Val::Unknown),
+                }
+            }
+            Expr::Binary(b) => {
+                let l = self.eval_expr(&b.left, scope, env)?;
+                let r = self.eval_expr(&b.right, scope, env)?;
+                if let (Val::Const(a), Val::Const(c)) = (l, r) {
+                    let v = match b.op {
+                        syn::BinOp::Add(_) => Some(a + c),
+                        syn::BinOp::Sub(_) => Some(a - c),
+                        syn::BinOp::Mul(_) => Some(a * c),
+                        syn::BinOp::Div(_) if c != 0 => Some(a / c),
+                        syn::BinOp::Rem(_) if c != 0 => Some(a % c),
+                        _ => None,
+                    };
+                    if let Some(v) = v {
+                        return Ok(Val::Const(v));
+                    }
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::Array(a) => {
+                let mut ids = Vec::new();
+                let mut all_handles = true;
+                for elem in &a.elems {
+                    match self.eval_expr(elem, scope, env)? {
+                        Val::Handle(id) => ids.push(id),
+                        _ => all_handles = false,
+                    }
+                }
+                if all_handles && !ids.is_empty() {
+                    Ok(Val::Handles(ids))
+                } else {
+                    Ok(Val::Unknown)
+                }
+            }
+            Expr::Repeat(r) => {
+                let v = self.eval_expr(&r.expr, scope, env)?;
+                let n = self.eval_const(&r.len, scope, env);
+                match (v, n) {
+                    (Val::Handle(id), Some(n)) if n >= 0 => Ok(Val::Handles(vec![id; n as usize])),
+                    _ => Ok(Val::Unknown),
+                }
+            }
+            Expr::Macro(m) => {
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if name == "vec" {
+                    if let Ok(args) =
+                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                            .parse2(m.mac.tokens.clone())
+                    {
+                        let mut ids = Vec::new();
+                        let mut all_handles = true;
+                        for a in &args {
+                            match self.eval_expr(a, scope, env)? {
+                                Val::Handle(id) => ids.push(id),
+                                _ => all_handles = false,
+                            }
+                        }
+                        if all_handles && !ids.is_empty() {
+                            return Ok(Val::Handles(ids));
+                        }
+                    }
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::Index(ix) => {
+                let base = self.eval_expr(&ix.expr, scope, env)?;
+                let idx = self.eval_const(&ix.index, scope, env);
+                match (base, idx) {
+                    (Val::Handles(ids), Some(i)) if i >= 0 && (i as usize) < ids.len() => {
+                        Ok(Val::Handle(ids[i as usize]))
+                    }
+                    _ => Ok(Val::Unknown),
+                }
+            }
+            Expr::Field(f) => {
+                if let Expr::Path(p) = &*f.base {
+                    if p.path.is_ident("self") {
+                        if let syn::Member::Named(id) = &f.member {
+                            if let Some(ids) = self.insts[scope].child_fields.get(&id.to_string()) {
+                                if ids.len() == 1 {
+                                    return Ok(Val::Handle(ids[0]));
+                                }
+                                return Ok(Val::Handles(ids.clone()));
+                            }
+                        }
+                    }
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::Call(c) => self.eval_call(c, scope, env),
+            Expr::MethodCall(mc) => self.eval_method_call(mc, scope, env),
+            Expr::Assign(a) => {
+                self.eval_assign(a, scope, env)?;
+                Ok(Val::Unknown)
+            }
+            Expr::ForLoop(fl) => {
+                self.eval_for(fl, scope, env)?;
+                Ok(Val::Unknown)
+            }
+            Expr::Block(b) => {
+                self.walk_block(&b.block, scope, env)?;
+                Ok(Val::Unknown)
+            }
+            Expr::Unsafe(u) => {
+                self.walk_block(&u.block, scope, env)?;
+                Ok(Val::Unknown)
+            }
+            Expr::If(_) => {
+                if expr_contains_wiring(e) {
+                    return err(format!(
+                        "hierarchy: conditional wiring in construct of {} is not lowerable (bind/add inside `if`); wiring must be unconditional elaboration code",
+                        self.insts[scope].component
+                    ));
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::While(_) | Expr::Loop(_) => {
+                if expr_contains_wiring(e) {
+                    return err(format!(
+                        "hierarchy: wiring inside a data-dependent loop in construct of {} is not lowerable; use a for loop over an elaboration-constant range",
+                        self.insts[scope].component
+                    ));
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::Struct(s) => {
+                let is_self = s
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident == "Self" || seg.ident == self.insts[scope].component)
+                    .unwrap_or(false);
+                if is_self {
+                    for field in &s.fields {
+                        if let syn::Member::Named(id) = &field.member {
+                            let name = id.to_string();
+                            let v = self.eval_expr(&field.expr, scope, env)?;
+                            self.assign_plain_field(scope, &name, v, Some(&field.expr))?;
+                        }
+                    }
+                    return Ok(Val::Pending(PendingInst {
+                        component: self.insts[scope].component.clone(),
+                        type_args: Vec::new(),
+                        const_args: Vec::new(),
+                        args: Vec::new(),
+                        is_self: true,
+                    }));
+                }
+                Ok(Val::Unknown)
+            }
+            Expr::Return(r) => match &r.expr {
+                Some(e) => self.eval_expr(e, scope, env),
+                None => Ok(Val::Unknown),
+            },
+            _ => Ok(Val::Unknown),
+        }
+    }
+
+    fn eval_const(
+        &mut self,
+        e: &Expr,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Option<i128> {
+        match self.eval_expr(e, scope, env) {
+            Ok(Val::Const(c)) => Some(c),
+            _ => {
+                let cfg = self.insts[scope].cfg.clone();
+                if let Some(v) = self.const_eval_cfg(e, Some(&cfg)) {
+                    return Some(v);
+                }
+                // Const generic of the scope component, before
+                // specialization resolution (construct expansion
+                // sizes frozen Vec fields from it).
+                if let Expr::Path(p) = strip_ref(e) {
+                    if p.path.segments.len() == 1 {
+                        let name = p.path.segments[0].ident.to_string();
+                        return self.const_generic_value(scope, &name);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn const_generic_value(&self, inst: usize, name: &str) -> Option<i128> {
+        let comp = &self.insts[inst].component;
+        let def = self.world.structs.get(comp)?;
+        let (_, cparams) = generic_params(&def.generics);
+        let idx = cparams.iter().position(|p| p == name)?;
+        let arg = self.insts[inst].const_args.get(idx)?;
+        if let Some(v) = self.const_eval_cfg(arg, None) {
+            return Some(v);
+        }
+        if let Expr::Path(p) = strip_ref(arg) {
+            if p.path.segments.len() == 1 {
+                let owner = self.insts[inst].owner?;
+                let arg_name = p.path.segments[0].ident.to_string();
+                if let Some(v) = self.insts[owner].cfg.const_params.get(&arg_name) {
+                    return Some(*v as i128);
+                }
+                return self.const_generic_value(owner, &arg_name);
+            }
+        }
+        None
+    }
+
+    fn eval_call(
+        &mut self,
+        c: &syn::ExprCall,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<Val, EmitError> {
+        let (path, last) = match &*c.func {
+            Expr::Path(p) => (
+                p.path.clone(),
+                p.path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default(),
+            ),
+            _ => return Ok(Val::Unknown),
+        };
+        match last.as_str() {
+            "bind" | "bind_declared" => {
+                self.eval_bind(c, scope, env)?;
+                Ok(Val::Unknown)
+            }
+            "construct" | "cl_new" => {
+                let segs: Vec<_> = path.segments.iter().collect();
+                if segs.len() < 2 {
+                    return Ok(Val::Unknown);
+                }
+                let comp_seg = segs[segs.len() - 2];
+                let comp = comp_seg.ident.to_string();
+                let (targs, cargs) = segment_generic_args(comp_seg);
+                let mut args = Vec::new();
+                for a in &c.args {
+                    args.push(arg_val(self.eval_expr(a, scope, env)?));
+                }
+                if comp == "Self" || comp == self.insts[scope].component {
+                    if last == "cl_new" {
+                        self.assign_cl_new(scope, &c.args, env)?;
+                    }
+                    return Ok(Val::Pending(PendingInst {
+                        component: self.insts[scope].component.clone(),
+                        type_args: targs,
+                        const_args: cargs,
+                        args,
+                        is_self: true,
+                    }));
+                }
+                Ok(Val::Pending(PendingInst {
+                    component: comp,
+                    type_args: targs,
+                    const_args: cargs,
+                    args,
+                    is_self: false,
+                }))
+            }
+            _ => {
+                for a in &c.args {
+                    self.eval_expr(a, scope, env)?;
+                }
+                Ok(Val::Unknown)
+            }
+        }
+    }
+
+    fn eval_method_call(
+        &mut self,
+        mc: &syn::ExprMethodCall,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<Val, EmitError> {
+        let method = mc.method.to_string();
+        match method.as_str() {
+            "add" | "add_named" => {
+                let (name, comp_expr) = if method == "add_named" {
+                    let name = match mc.args.first() {
+                        Some(Expr::Lit(l)) => match &l.lit {
+                            syn::Lit::Str(s) => Some(s.value()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    (name, mc.args.get(1))
+                } else {
+                    (None, mc.args.first())
+                };
+                let comp_expr = comp_expr.ok_or_else(|| {
+                    EmitError(format!(
+                        "hierarchy: sim.{method} with no component argument in construct of {}",
+                        self.insts[scope].component
+                    ))
+                })?;
+                let v = self.eval_expr(comp_expr, scope, env)?;
+                match v {
+                    Val::Pending(p) if p.is_self => Ok(Val::Handle(scope)),
+                    Val::Pending(p) => {
+                        let mut inst = Inst::new(&p.component, Some(scope));
+                        inst.type_args = p.type_args;
+                        inst.const_args = p.const_args;
+                        inst.args = p.args;
+                        if let Some(name) = name {
+                            inst.path = join_path(&self.insts[scope].path, &name);
+                        }
+                        let id = self.insts.len();
+                        self.insts.push(inst);
+                        Ok(Val::Handle(id))
+                    }
+                    Val::Handle(id) => Ok(Val::Handle(id)),
+                    _ => err(format!(
+                        "hierarchy: sim.{method} argument in construct of {} is not a recognizable component construction (Comp::construct(..) / Self::cl_new(..)); cannot determine instance identity",
+                        self.insts[scope].component
+                    )),
+                }
+            }
+            "clone" => self.eval_expr(&mc.receiver, scope, env),
+            "push" => {
+                let v = match mc.args.first() {
+                    Some(a) => self.eval_expr(a, scope, env)?,
+                    None => Val::Unknown,
+                };
+                if let (Expr::Path(p), Val::Handle(id)) = (&*mc.receiver, v) {
+                    if p.path.segments.len() == 1 {
+                        let name = p.path.segments[0].ident.to_string();
+                        match env.get_mut(&name) {
+                            Some(Val::Handles(ids)) => ids.push(id),
+                            _ => {
+                                env.insert(name, Val::Handles(vec![id]));
+                            }
+                        }
+                    }
+                }
+                Ok(Val::Unknown)
+            }
+            "collect" => {
+                if let Expr::MethodCall(map) = &*mc.receiver {
+                    if map.method == "map" {
+                        if let Some((lo_e, hi_e)) = range_bounds(&map.receiver) {
+                            let lo = self.eval_const(&lo_e, scope, env);
+                            let hi = self.eval_const(&hi_e, scope, env);
+                            if let (Some(lo), Some(hi), Some(Expr::Closure(cl))) =
+                                (lo, hi, map.args.first())
+                            {
+                                let mut ids = Vec::new();
+                                let mut all_handles = true;
+                                for i in lo..hi {
+                                    let mut inner = env.clone();
+                                    if let Some(Pat::Ident(id)) = cl.inputs.first() {
+                                        inner.insert(id.ident.to_string(), Val::Const(i));
+                                    }
+                                    match self.eval_expr(&cl.body, scope, &mut inner)? {
+                                        Val::Handle(id) => ids.push(id),
+                                        _ => all_handles = false,
+                                    }
+                                }
+                                if all_handles && !ids.is_empty() {
+                                    return Ok(Val::Handles(ids));
+                                }
+                                return Ok(Val::Unknown);
+                            }
+                        }
+                    }
+                }
+                Ok(Val::Unknown)
+            }
+            "borrow" | "borrow_mut" => Ok(Val::Unknown),
+            _ => {
+                self.eval_expr(&mc.receiver, scope, env)?;
+                for a in &mc.args {
+                    self.eval_expr(a, scope, env)?;
+                }
+                Ok(Val::Unknown)
+            }
+        }
+    }
+
+    fn eval_assign(
+        &mut self,
+        a: &syn::ExprAssign,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<(), EmitError> {
+        if let Expr::Field(f) = &*a.left {
+            if let syn::Member::Named(id) = &f.member {
+                let field = id.to_string();
+                if let Some(n) = self.frozen_len_of(&a.right, scope, env) {
+                    self.insts[scope].inferred_lengths.insert(field.clone(), n);
+                }
+                let v = self.eval_expr(&a.right, scope, env)?;
+                let comp = self.insts[scope].component.clone();
+                let is_child = self.child_fields(&comp)?.iter().any(|cf| cf.field == field);
+                if is_child {
+                    self.assign_plain_field(scope, &field, v, Some(&a.right))?;
+                }
+                return Ok(());
+            }
+        }
+        if let Expr::Index(ix) = &*a.left {
+            let v = self.eval_expr(&a.right, scope, env)?;
+            if let (Expr::Path(p), Val::Handle(id)) = (&*ix.expr, v) {
+                if p.path.segments.len() == 1 {
+                    let name = p.path.segments[0].ident.to_string();
+                    let idx = self.eval_const(&ix.index, scope, env);
+                    if let Some(Val::Handles(ids)) = env.get_mut(&name) {
+                        if let Some(i) = idx {
+                            if i >= 0 && (i as usize) < ids.len() {
+                                ids[i as usize] = id;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.eval_expr(&a.right, scope, env)?;
+        Ok(())
+    }
+
+    fn frozen_len_of(
+        &mut self,
+        e: &Expr,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Option<usize> {
+        match e {
+            Expr::MethodCall(mc) if mc.method == "collect" => {
+                if let Expr::MethodCall(map) = &*mc.receiver {
+                    if map.method == "map" {
+                        if let Some((lo_e, hi_e)) = range_bounds(&map.receiver) {
+                            let lo = self.eval_const(&lo_e, scope, env)?;
+                            let hi = self.eval_const(&hi_e, scope, env)?;
+                            if hi >= lo {
+                                return Some((hi - lo) as usize);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Expr::Repeat(r) => self
+                .eval_const(&r.len, scope, env)
+                .and_then(|n| usize::try_from(n).ok()),
+            Expr::Array(a) => Some(a.elems.len()),
+            Expr::Macro(m) => {
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if name != "vec" {
+                    return None;
+                }
+                let toks = m.mac.tokens.to_string();
+                if let Some((_, len)) = toks.rsplit_once(';') {
+                    if let Ok(e) = syn::parse_str::<Expr>(len.trim()) {
+                        return self
+                            .eval_const(&e, scope, env)
+                            .and_then(|n| usize::try_from(n).ok());
+                    }
+                }
+                syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                    .parse2(m.mac.tokens.clone())
+                    .ok()
+                    .map(|args| args.len())
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_for(
+        &mut self,
+        fl: &syn::ExprForLoop,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<(), EmitError> {
+        if let Some((lo_e, hi_e, inclusive)) = range_bounds_inclusive(&fl.expr) {
+            let lo = self.eval_const(&lo_e, scope, env);
+            let hi = self.eval_const(&hi_e, scope, env);
+            if let (Some(lo), Some(hi)) = (lo, hi) {
+                let end = if inclusive { hi + 1 } else { hi };
+                for i in lo..end {
+                    let mut inner = env.clone();
+                    self.bind_pat(&fl.pat, Val::Const(i), &mut inner);
+                    self.walk_block(&fl.body, scope, &mut inner)?;
+                    for (k, v) in inner {
+                        if matches!(v, Val::Handles(_)) {
+                            env.insert(k, v);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if let Expr::MethodCall(mc) = &*fl.expr {
+            if mc.method == "enumerate" {
+                if let Expr::MethodCall(iter) = &*mc.receiver {
+                    if iter.method == "iter" {
+                        if let Val::Handles(ids) = self.eval_expr(&iter.receiver, scope, env)? {
+                            for (i, id) in ids.iter().enumerate() {
+                                let mut inner = env.clone();
+                                if let Pat::Tuple(t) = &*fl.pat {
+                                    let mut elems = t.elems.iter();
+                                    if let Some(p) = elems.next() {
+                                        self.bind_pat(p, Val::Const(i as i128), &mut inner);
+                                    }
+                                    if let Some(p) = elems.next() {
+                                        self.bind_pat(p, Val::Handle(*id), &mut inner);
+                                    }
+                                }
+                                self.walk_block(&fl.body, scope, &mut inner)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        if expr_contains_wiring(&Expr::ForLoop(fl.clone())) {
+            return err(format!(
+                "hierarchy: for loop in construct of {} has non-constant bounds and contains wiring; bounds must be elaboration constants to unroll binds",
+                self.insts[scope].component
+            ));
+        }
+        Ok(())
+    }
+
+    fn assign_cl_new(
+        &mut self,
+        scope: usize,
+        args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<(), EmitError> {
+        let component = self.insts[scope].component.clone();
+        let plain_fields: Vec<String> = self
+            .def(&component)?
+            .fields
+            .iter()
+            .filter(|f| f.class == FieldClass::Plain)
+            .map(|f| f.name.clone())
+            .collect();
+        for (i, arg) in args.iter().enumerate() {
+            let v = self.eval_expr(arg, scope, env)?;
+            if let Some(field) = plain_fields.get(i) {
+                let field = field.clone();
+                self.assign_plain_field(scope, &field, v, Some(arg))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assign_plain_field(
+        &mut self,
+        scope: usize,
+        field: &str,
+        v: Val,
+        arg_expr: Option<&Expr>,
+    ) -> Result<(), EmitError> {
+        let component = self.insts[scope].component.clone();
+        let child = self
+            .child_fields(&component)?
+            .into_iter()
+            .find(|cf| cf.field == field);
+        match child {
+            Some(cf) => {
+                let ids = match v {
+                    Val::Handle(id) => vec![id],
+                    Val::Handles(ids) => ids,
+                    _ => {
+                        return err(format!(
+                            "hierarchy: child field {component}.{field} assigned a value that is not a recognizable component handle in construct; cannot determine instance identity"
+                        ))
+                    }
+                };
+                if cf.single && ids.len() != 1 {
+                    return err(format!(
+                        "hierarchy: child field {component}.{field} is a scalar handle but {} instances were assigned",
+                        ids.len()
+                    ));
+                }
+                for (i, &id) in ids.iter().enumerate() {
+                    if self.insts[id].type_args.is_empty() {
+                        self.insts[id].type_args = cf.type_args.clone();
+                    }
+                    if self.insts[id].const_args.is_empty() {
+                        self.insts[id].const_args = cf.const_args.clone();
+                    }
+                    if self.insts[id].component != cf.component {
+                        return err(format!(
+                            "hierarchy: child field {component}.{field} holds {} but the assigned instance is {}",
+                            cf.component, self.insts[id].component
+                        ));
+                    }
+                    let base = join_path(&self.insts[scope].path, field);
+                    let path = if cf.single {
+                        base
+                    } else {
+                        format!("{base}[{i}]")
+                    };
+                    if self.insts[id].path.is_empty() {
+                        self.insts[id].path = path;
+                    } else if self.insts[id].path != path && !self.insts[id].aliases.contains(&path)
+                    {
+                        self.insts[id].aliases.push(path);
+                    }
+                }
+                self.insts[scope]
+                    .child_fields
+                    .insert(field.to_string(), ids);
+                Ok(())
+            }
+            None => {
+                if let Some(e) = arg_expr {
+                    if let Some(text) = literal_config_text(e) {
+                        self.insts[scope]
+                            .captured_config
+                            .entry(field.to_string())
+                            .or_insert(text);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn eval_bind(
+        &mut self,
+        c: &syn::ExprCall,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<(), EmitError> {
+        let args: Vec<&Expr> = c.args.iter().collect();
+        if args.len() < 3 {
+            return err(format!(
+                "hierarchy: bind with {} arguments in construct of {}; expected bind(caller, handle, Comp::method_ref(..))",
+                args.len(),
+                self.insts[scope].component
+            ));
+        }
+        let caller = self.parse_caller_endpoint(args[0], scope, env)?;
+        let callee_inst = self.parse_handle_expr(args[1], scope, env)?.ok_or_else(|| {
+            EmitError(format!(
+                "hierarchy: bind target handle in construct of {} is not a recognizable component handle",
+                self.insts[scope].component
+            ))
+        })?;
+        let (method, index, comp) = parse_method_ref(args[2], self, scope, env)?;
+        if let Some(comp) = comp {
+            if comp != self.insts[callee_inst].component {
+                return err(format!(
+                    "hierarchy: bind target is {}::{}_ref but the handle holds {}",
+                    comp, method, self.insts[callee_inst].component
+                ));
+            }
+        }
+        self.add_bind(
+            caller,
+            Endpoint {
+                inst: callee_inst,
+                name: method,
+                index,
+            },
+        )
+    }
+
+    fn add_bind(&mut self, caller: Endpoint, callee: Endpoint) -> Result<(), EmitError> {
+        if self
+            .binds
+            .iter()
+            .any(|b| b.caller == caller && b.callee == callee)
+        {
+            return Ok(());
+        }
+        if let Some(prev) = self.binds.iter().find(|b| b.caller == caller) {
+            return err(format!(
+                "hierarchy: caller {} is bound twice (to {} and {}); a caller field has exactly one bind",
+                self.endpoint_name(&caller),
+                self.endpoint_name(&prev.callee),
+                self.endpoint_name(&callee)
+            ));
+        }
+        if let Some(prev) = self.binds.iter().find(|b| b.callee == callee) {
+            return err(format!(
+                "hierarchy: callee {} is bound from two callers ({} and {}); unique-calling-action rule (§3) — use an indexed callee family or an arbiter component",
+                self.endpoint_name(&callee),
+                self.endpoint_name(&prev.caller),
+                self.endpoint_name(&caller)
+            ));
+        }
+        self.binds.push(Bind { caller, callee });
+        Ok(())
+    }
+
+    fn endpoint_name(&self, e: &Endpoint) -> String {
+        let idx = e.index.map(|i| format!("[{i}]")).unwrap_or_default();
+        if e.inst == EXTERNAL_CALLER {
+            format!("{}{idx}", e.name)
+        } else {
+            let p = &self.insts[e.inst].path;
+            if p.is_empty() {
+                format!("{}{idx}", e.name)
+            } else {
+                format!("{p}.{}{idx}", e.name)
+            }
+        }
+    }
+
+    fn parse_caller_endpoint(
+        &mut self,
+        e: &Expr,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<Endpoint, EmitError> {
+        let e = strip_ref(e);
+        match e {
+            Expr::Index(ix) => {
+                let mut ep = self.parse_caller_endpoint(&ix.expr, scope, env)?;
+                let idx = self.eval_const(&ix.index, scope, env).ok_or_else(|| {
+                    EmitError(format!(
+                        "hierarchy: bind caller index in construct of {} is not an elaboration constant",
+                        self.insts[scope].component
+                    ))
+                })?;
+                ep.index = Some(idx as usize);
+                Ok(ep)
+            }
+            Expr::Field(f) => {
+                if let syn::Member::Named(id) = &f.member {
+                    let field = id.to_string();
+                    if let Expr::Path(p) = &*f.base {
+                        if p.path.is_ident("self") {
+                            return Ok(Endpoint {
+                                inst: scope,
+                                name: field,
+                                index: None,
+                            });
+                        }
+                    }
+                    if let Some(inst) = self.parse_handle_expr(&f.base, scope, env)? {
+                        return Ok(Endpoint {
+                            inst,
+                            name: field,
+                            index: None,
+                        });
+                    }
+                }
+                err(format!(
+                    "hierarchy: bind caller `{}` in construct of {} is not a recognizable caller field access",
+                    e.to_token_stream(),
+                    self.insts[scope].component
+                ))
+            }
+            Expr::Path(p) if p.path.segments.len() == 1 => Ok(Endpoint {
+                inst: EXTERNAL_CALLER,
+                name: p.path.segments[0].ident.to_string(),
+                index: None,
+            }),
+            _ => err(format!(
+                "hierarchy: bind caller `{}` in construct of {} is not a recognizable caller field access",
+                e.to_token_stream(),
+                self.insts[scope].component
+            )),
+        }
+    }
+
+    fn parse_handle_expr(
+        &mut self,
+        e: &Expr,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Result<Option<usize>, EmitError> {
+        let e = strip_ref(e);
+        match e {
+            Expr::MethodCall(mc)
+                if matches!(
+                    mc.method.to_string().as_str(),
+                    "clone" | "borrow" | "borrow_mut"
+                ) =>
+            {
+                self.parse_handle_expr(&mc.receiver, scope, env)
+            }
+            Expr::Field(f) => {
+                if let Expr::Path(p) = &*f.base {
+                    if p.path.is_ident("self") {
+                        if let syn::Member::Named(id) = &f.member {
+                            if let Some(ids) = self.insts[scope].child_fields.get(&id.to_string()) {
+                                if ids.len() == 1 {
+                                    return Ok(Some(ids[0]));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Expr::Index(ix) => {
+                let idx = self.eval_const(&ix.index, scope, env);
+                if let Expr::Field(f) = &*ix.expr {
+                    if let Expr::Path(p) = &*f.base {
+                        if p.path.is_ident("self") {
+                            if let syn::Member::Named(id) = &f.member {
+                                if let Some(ids) =
+                                    self.insts[scope].child_fields.get(&id.to_string())
+                                {
+                                    if let Some(i) = idx {
+                                        if i >= 0 && (i as usize) < ids.len() {
+                                            return Ok(Some(ids[i as usize]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match self.eval_expr(e, scope, env)? {
+                    Val::Handle(id) => Ok(Some(id)),
+                    _ => Ok(None),
+                }
+            }
+            _ => match self.eval_expr(e, scope, env)? {
+                Val::Handle(id) => Ok(Some(id)),
+                _ => Ok(None),
+            },
+        }
+    }
+
+    fn resolve_spec_endpoint(&self, spec: &str) -> Result<Endpoint, EmitError> {
+        let (head, index) = match spec.rsplit_once('[') {
+            Some((h, rest)) if rest.ends_with(']') && !h.ends_with('.') => {
+                // Distinguish `children[0].send` (path index) from
+                // `send[0]` (endpoint index): endpoint index only
+                // when the bracket follows the final name segment.
+                let after_last_dot = h.rsplit('.').next().unwrap_or(h);
+                if after_last_dot.contains('[') {
+                    (spec, None)
+                } else {
+                    match rest[..rest.len() - 1].parse::<usize>() {
+                        Ok(idx) => (h, Some(idx)),
+                        Err(_) => return err(format!("hierarchy: bad bind endpoint `{spec}`")),
+                    }
+                }
+            }
+            _ => (spec, None),
+        };
+        let (path, name) = match head.rsplit_once('.') {
+            Some((p, n)) if !n.is_empty() => (p, n),
+            _ => ("", head),
+        };
+        let inst = self.find_instance(path).ok_or_else(|| {
+            EmitError(format!(
+                "hierarchy: bind endpoint `{spec}`: no instance at path `{path}`"
+            ))
+        })?;
+        Ok(Endpoint {
+            inst,
+            name: name.to_string(),
+            index,
+        })
+    }
+
+    fn find_instance(&self, path: &str) -> Option<usize> {
+        if path.is_empty() {
+            return Some(0);
+        }
+        self.insts
+            .iter()
+            .position(|i| i.path == path || i.aliases.iter().any(|a| a == path))
+    }
+
+    fn apply_externalize(&mut self) -> Result<(), EmitError> {
+        for path in &self.cfg.externalize {
+            let id = self.find_instance(path).ok_or_else(|| {
+                EmitError(format!(
+                    "hierarchy: externalize path `{path}` matches no instance"
+                ))
+            })?;
+            if id == 0 {
+                return err("hierarchy: cannot externalize the top component");
+            }
+            self.insts[id].external = true;
+        }
+        loop {
+            let mut changed = false;
+            for i in 0..self.insts.len() {
+                if !self.insts[i].external {
+                    if let Some(owner) = self.insts[i].owner {
+                        if self.insts[owner].external {
+                            self.insts[i].external = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn arg_val(v: Val) -> ArgVal {
+    match v {
+        Val::Handle(id) => ArgVal::Handle(id),
+        Val::Handles(ids) => ArgVal::Handles(ids),
+        Val::Const(c) => ArgVal::Const(c),
+        _ => ArgVal::Unknown,
+    }
+}
+
+fn strip_ref(e: &Expr) -> &Expr {
+    match e {
+        Expr::Reference(r) => strip_ref(&r.expr),
+        Expr::Paren(p) => strip_ref(&p.expr),
+        Expr::Group(g) => strip_ref(&g.expr),
+        _ => e,
+    }
+}
+
+fn segment_generic_args(seg: &syn::PathSegment) -> (Vec<Type>, Vec<Expr>) {
+    let mut tys = Vec::new();
+    let mut consts = Vec::new();
+    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+        for arg in &ab.args {
+            match arg {
+                syn::GenericArgument::Type(t) => tys.push(t.clone()),
+                syn::GenericArgument::Const(e) => consts.push(e.clone()),
+                _ => {}
+            }
+        }
+    }
+    (tys, consts)
+}
+
+fn range_bounds(e: &Expr) -> Option<(Expr, Expr)> {
+    range_bounds_inclusive(e).map(|(lo, hi, _)| (lo, hi))
+}
+
+fn range_bounds_inclusive(e: &Expr) -> Option<(Expr, Expr, bool)> {
+    match strip_ref(e) {
+        Expr::Range(r) => {
+            let lo = r.start.as_ref().map(|e| (**e).clone())?;
+            let hi = r.end.as_ref().map(|e| (**e).clone())?;
+            let inclusive = matches!(r.limits, syn::RangeLimits::Closed(_));
+            Some((lo, hi, inclusive))
+        }
+        _ => None,
+    }
+}
+
+fn expr_contains_wiring(e: &Expr) -> bool {
+    let text = e.to_token_stream().to_string();
+    text.contains("bind") || text.contains("add_named") || text.contains(". add")
+}
+
+/// Literal plain-config value text capturable from a cl_new arg:
+/// integer/bool literals, enum variant paths, ALL_CAPS consts. A
+/// bare lowercase ident is a construct parameter (value unknown).
+fn literal_config_text(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(_) | syn::Lit::Bool(_) => Some(e.to_token_stream().to_string()),
+            _ => None,
+        },
+        Expr::Path(p) => {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let last = segs.last().cloned().unwrap_or_default();
+            if segs.len() >= 2
+                || (!last.is_empty()
+                    && last
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            {
+                Some(segs.join("::"))
+            } else {
+                None
+            }
+        }
+        Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+            literal_config_text(&u.expr).map(|t| format!("-{t}"))
+        }
+        _ => None,
+    }
+}
+
+fn parse_method_ref(
+    e: &Expr,
+    elab: &mut Elab,
+    scope: usize,
+    env: &mut HashMap<String, Val>,
+) -> Result<(String, Option<usize>, Option<String>), EmitError> {
+    let (path, index) = match strip_ref(e) {
+        Expr::Call(c) => {
+            let idx = match c.args.first() {
+                Some(a) => {
+                    let v = elab.eval_const(a, scope, env).ok_or_else(|| {
+                        EmitError(
+                            "hierarchy: bind family index is not an elaboration constant"
+                                .to_string(),
+                        )
+                    })?;
+                    Some(v as usize)
+                }
+                None => None,
+            };
+            match &*c.func {
+                Expr::Path(p) => (p.path.clone(), idx),
+                _ => {
+                    return err(format!(
+                        "hierarchy: bind method reference `{}` is not Comp::method_ref(..)",
+                        e.to_token_stream()
+                    ))
+                }
+            }
+        }
+        Expr::Path(p) => (p.path.clone(), None),
+        _ => {
+            return err(format!(
+                "hierarchy: bind method reference `{}` is not Comp::method_ref(..)",
+                e.to_token_stream()
+            ))
+        }
+    };
+    let segs: Vec<_> = path.segments.iter().collect();
+    let last = segs.last().map(|s| s.ident.to_string()).unwrap_or_default();
+    let method = last.strip_suffix("_ref").unwrap_or(&last).to_string();
+    let comp = if segs.len() >= 2 {
+        Some(segs[segs.len() - 2].ident.to_string())
+    } else {
+        None
+    };
+    Ok((method, index, comp))
+}
+
+// ================= specialization resolution =================
+
+impl<'w> Elab<'w> {
+    fn resolve_specializations(&mut self) -> Result<(), EmitError> {
+        for id in 1..self.insts.len() {
+            if self.insts[id].path.is_empty() {
+                let owner_path = self.insts[id]
+                    .owner
+                    .map(|o| self.insts[o].path.clone())
+                    .unwrap_or_default();
+                let name = format!("{}_{}", self.insts[id].component.to_lowercase(), id);
+                self.insts[id].path = join_path(&owner_path, &name);
+                self.notes.push(format!(
+                    "instance {} ({}) was created in construct but never assigned to a handle field; instantiated under a synthesized name",
+                    self.insts[id].path, self.insts[id].component
+                ));
+            }
+        }
+        let mut done = vec![false; self.insts.len()];
+        done[0] = true;
+        self.apply_instance_override(0);
+        loop {
+            let mut progress = false;
+            for id in 1..self.insts.len() {
+                if done[id] {
+                    continue;
+                }
+                let owner = self.insts[id].owner.unwrap_or(0);
+                if !done[owner] && owner != id {
+                    continue;
+                }
+                self.resolve_one(id, owner)?;
+                done[id] = true;
+                progress = true;
+            }
+            if done.iter().all(|d| *d) {
+                break;
+            }
+            if !progress {
+                for id in 1..self.insts.len() {
+                    if !done[id] {
+                        self.resolve_one(id, 0)?;
+                        done[id] = true;
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_instance_override(&mut self, id: usize) {
+        let path = self.insts[id].path.clone();
+        if let Some(over) = self.cfg.instances.get(&path).cloned() {
+            merge_cfg(&mut self.insts[id].cfg, &over);
+        }
+        for alias in self.insts[id].aliases.clone() {
+            if let Some(over) = self.cfg.instances.get(&alias).cloned() {
+                merge_cfg(&mut self.insts[id].cfg, &over);
+            }
+        }
+    }
+
+    fn resolve_one(&mut self, id: usize, owner: usize) -> Result<(), EmitError> {
+        let component = self.insts[id].component.clone();
+        let def = self.def(&component)?.clone();
+        let (tparams, cparams) = generic_params(&def.generics);
+        let owner_cfg = self.insts[owner].cfg.clone();
+        let mut cfg = EmitConfig::new(&component);
+        for (i, p) in tparams.iter().enumerate() {
+            if let Some(t) = self.insts[id].type_args.get(i) {
+                cfg.type_params
+                    .insert(p.clone(), subst_type_text(t, &owner_cfg));
+            }
+        }
+        for (i, p) in cparams.iter().enumerate() {
+            if let Some(e) = self.insts[id].const_args.get(i) {
+                if let Some(v) = self.const_eval_cfg(e, Some(&owner_cfg)) {
+                    cfg.const_params.insert(p.clone(), v as i64);
+                }
+            }
+        }
+        for (k, v) in &self.insts[id].captured_config {
+            cfg.config_values.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &self.insts[id].inferred_lengths {
+            cfg.field_lengths.insert(k.clone(), *v);
+        }
+        cfg.mutations = self.cfg.top.mutations;
+        self.insts[id].cfg = cfg;
+        self.apply_instance_override(id);
+        Ok(())
+    }
+
+    fn caller_field_shape(
+        &self,
+        inst: usize,
+        field: &str,
+    ) -> Result<Option<(bool, Option<usize>)>, EmitError> {
+        let component = &self.insts[inst].component;
+        let def = self.def(component)?;
+        for fd in &def.fields {
+            if fd.name == field {
+                if fd.class != FieldClass::Caller {
+                    return err(format!(
+                        "hierarchy: bind caller {}.{} is not a #[caller] field",
+                        self.insts[inst].display_path(),
+                        field
+                    ));
+                }
+                return Ok(Some(match &fd.ty {
+                    Type::Array(a) => (
+                        true,
+                        self.const_eval_cfg(&a.len, Some(&self.insts[inst].cfg))
+                            .map(|v| v as usize),
+                    ),
+                    _ => {
+                        let (head, _, _) = type_head(&fd.ty).unwrap_or_default();
+                        if head == "Vec" {
+                            (true, self.insts[inst].cfg.field_lengths.get(field).copied())
+                        } else {
+                            (false, Some(1))
+                        }
+                    }
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn callee_method_kind(&self, inst: usize, method: &str) -> Result<Option<bool>, EmitError> {
+        let component = &self.insts[inst].component;
+        for m in self.world.methods_of(component) {
+            if m.name == method {
+                return match &m.kind {
+                    MethodKind::Callee { family, .. } => Ok(Some(*family)),
+                    _ => err(format!(
+                        "hierarchy: bind callee {}.{} is not a #[callee] method",
+                        self.insts[inst].display_path(),
+                        method
+                    )),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    fn check_binds(&mut self) -> Result<(), EmitError> {
+        for bind in self.binds.clone() {
+            if bind.caller.inst != EXTERNAL_CALLER {
+                match self.caller_field_shape(bind.caller.inst, &bind.caller.name)? {
+                    None => {
+                        return err(format!(
+                            "hierarchy: bind caller {}: component {} has no caller field {}",
+                            self.endpoint_name(&bind.caller),
+                            self.insts[bind.caller.inst].component,
+                            bind.caller.name
+                        ))
+                    }
+                    Some((is_array, len)) => {
+                        if is_array && bind.caller.index.is_none() {
+                            return err(format!(
+                                "hierarchy: bind caller {} is a caller array; bind each element ({}[i])",
+                                self.endpoint_name(&bind.caller),
+                                self.endpoint_name(&bind.caller)
+                            ));
+                        }
+                        if !is_array && bind.caller.index.is_some() {
+                            return err(format!(
+                                "hierarchy: bind caller {} indexes a scalar caller field",
+                                self.endpoint_name(&bind.caller)
+                            ));
+                        }
+                        if let (Some(i), Some(n)) = (bind.caller.index, len) {
+                            if i >= n {
+                                return err(format!(
+                                    "hierarchy: bind caller {} index out of bounds (len {n})",
+                                    self.endpoint_name(&bind.caller)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            match self.callee_method_kind(bind.callee.inst, &bind.callee.name)? {
+                None => {
+                    return err(format!(
+                        "hierarchy: bind callee {}: component {} has no callee method {}",
+                        self.endpoint_name(&bind.callee),
+                        self.insts[bind.callee.inst].component,
+                        bind.callee.name
+                    ))
+                }
+                Some(family) => {
+                    if family && bind.callee.index.is_none() {
+                        return err(format!(
+                            "hierarchy: bind callee {} is an indexed family; bind with a family index ({}[i])",
+                            self.endpoint_name(&bind.callee),
+                            self.endpoint_name(&bind.callee)
+                        ));
+                    }
+                    if !family && bind.callee.index.is_some() {
+                        return err(format!(
+                            "hierarchy: bind callee {} indexes a non-family callee method",
+                            self.endpoint_name(&bind.callee)
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn caller_sites(&self, ep: &Endpoint) -> usize {
+        if ep.inst == EXTERNAL_CALLER {
+            return 1;
+        }
+        let comp = &self.insts[ep.inst].component;
+        if let Ok(def) = self.def(comp) {
+            if def.component == Some(SynthClass::Blackbox) {
+                return 1;
+            }
+        }
+        caller_sites_in(self.world, comp, &ep.name)
+    }
+
+    fn is_forwarded(&self, ep: &Endpoint) -> bool {
+        ep.inst != EXTERNAL_CALLER && self.caller_sites(ep) == 0
+    }
+}
+
+fn merge_cfg(dst: &mut EmitConfig, over: &EmitConfig) {
+    if over.module_name.is_some() {
+        dst.module_name = over.module_name.clone();
+    }
+    for (k, v) in &over.type_params {
+        dst.type_params.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &over.const_params {
+        dst.const_params.insert(k.clone(), *v);
+    }
+    for (k, v) in &over.field_lengths {
+        dst.field_lengths.insert(k.clone(), *v);
+    }
+    for (k, v) in &over.config_values {
+        dst.config_values.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &over.method_sites {
+        dst.method_sites.insert(k.clone(), *v);
+    }
+    if !over.order_before.is_empty() {
+        dst.order_before = over.order_before.clone();
+    }
+}
+
+fn subst_type_text(ty: &Type, owner_cfg: &EmitConfig) -> String {
+    if let Type::Path(p) = ty {
+        if p.path.segments.len() == 1 {
+            let seg = &p.path.segments[0];
+            if matches!(seg.arguments, syn::PathArguments::None) {
+                if let Some(text) = owner_cfg.type_params.get(&seg.ident.to_string()) {
+                    return text.clone();
+                }
+            }
+        }
+    }
+    let mut text = ty.to_token_stream().to_string();
+    for (param, value) in &owner_cfg.type_params {
+        text = replace_ident(&text, param, value);
+    }
+    text.replace(' ', "")
+}
+
+fn replace_ident(text: &str, ident: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c);
+        } else {
+            if cur == ident {
+                out.push_str(value);
+            } else {
+                out.push_str(&cur);
+            }
+            cur.clear();
+            out.push(c);
+        }
+    }
+    if cur == ident {
+        out.push_str(value);
+    } else {
+        out.push_str(&cur);
+    }
+    out
+}
+
+// ================= module emission + wiring =================
+
+struct Wiring {
+    top_ports: Vec<PortGroup>,
+    wires: Vec<(String, u32)>,
+    assigns: Vec<String>,
+    driven: HashSet<String>,
+    shapes: BTreeSet<String>,
+}
+
+impl Wiring {
+    fn wire(&mut self, name: &str, width: u32) {
+        if width > 0 && !self.wires.iter().any(|(n, _)| n == name) {
+            self.wires.push((name.to_string(), width));
+        }
+    }
+    fn assign(&mut self, lhs: &str, rhs: &str) -> Result<(), EmitError> {
+        if !self.driven.insert(lhs.to_string()) {
+            return err(format!(
+                "hierarchy: internal net {lhs} driven twice (wiring bug or duplicate bind)"
+            ));
+        }
+        self.assigns.push(format!("assign {lhs} = {rhs};"));
+        Ok(())
+    }
+    fn top_port(&mut self, group: PortGroup) -> Result<(), EmitError> {
+        if self.top_ports.iter().any(|g| g.prefix == group.prefix) {
+            return err(format!(
+                "hierarchy: top port name {} collides (two interfaces map to the same top-level name); rename a field/method or bind one of them",
+                group.prefix
+            ));
+        }
+        self.top_ports.push(group);
+        Ok(())
+    }
+}
+
+fn net_name(inst: &Inst, group: &PortGroup, suffix: &str) -> String {
+    format!("w_{}_{}_{}", inst.instance_name(), group.prefix, suffix)
+}
+
+fn group_suffixes(group: &PortGroup) -> Vec<(&'static str, u32)> {
+    let mut out = Vec::new();
+    if !group.rdy_only {
+        out.push(("valid", 1));
+    }
+    out.push(("ready", 1));
+    if group.arg_width > 0 && !group.rdy_only {
+        out.push(("arg", group.arg_width));
+    }
+    if group.ret_width > 0 && !group.rdy_only {
+        out.push(("ret", group.ret_width));
+    }
+    out
+}
+
+impl<'w> Elab<'w> {
+    fn emit(&mut self) -> Result<EmittedDesign, EmitError> {
+        // Callee method_sites from bound caller site counts.
+        let mut required_sites: BTreeMap<(usize, String), usize> = BTreeMap::new();
+        for bind in &self.binds {
+            let sites = self.caller_sites(&bind.caller).max(1);
+            let key = (bind.callee.inst, bind.callee.name.clone());
+            let e = required_sites.entry(key).or_insert(0);
+            *e = (*e).max(sites);
+        }
+        for ((inst, method), sites) in &required_sites {
+            if self.insts[*inst].external {
+                continue;
+            }
+            if let Some(&over) = self.insts[*inst].cfg.method_sites.get(method) {
+                if over < *sites {
+                    return err(format!(
+                        "hierarchy: {}.{} needs method_sites={sites} for its bound caller sites but the instance override sets {over}",
+                        self.insts[*inst].display_path(),
+                        method
+                    ));
+                }
+            } else {
+                self.insts[*inst]
+                    .cfg
+                    .method_sites
+                    .insert(method.clone(), *sites);
+            }
+        }
+
+        let top_module = self
+            .cfg
+            .top
+            .module_name
+            .clone()
+            .unwrap_or_else(|| self.insts[0].component.clone());
+
+        // Which instances contribute a core/leaf module?
+        let mut has_module = vec![false; self.insts.len()];
+        for id in 0..self.insts.len() {
+            if self.insts[id].external {
+                continue;
+            }
+            let comp = self.insts[id].component.clone();
+            if !self.has_own_logic(&comp)? {
+                continue;
+            }
+            let def = self.def(&comp)?;
+            match def.component {
+                Some(SynthClass::Synth) | Some(SynthClass::Blackbox) => {
+                    has_module[id] = true;
+                }
+                _ => {
+                    return err(format!(
+                        "hierarchy: instance {} ({comp}) has own logic but is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); mark it, or externalize it (DesignConfig::externalize(\"{}\")) so its interfaces become top ports",
+                        self.insts[id].display_path(),
+                        self.insts[id].path
+                    ))
+                }
+            }
+        }
+
+        // Emit modules, shared per specialization.
+        let mut modules: Vec<Emitted> = Vec::new();
+        let mut module_keys: HashMap<String, usize> = HashMap::new();
+        let mut used_names: HashSet<String> = HashSet::new();
+        used_names.insert(top_module.clone());
+        let mut shapes: BTreeSet<String> = BTreeSet::new();
+        for id in 0..self.insts.len() {
+            if !has_module[id] {
+                continue;
+            }
+            let comp = self.insts[id].component.clone();
+            let has_children = !self.insts[id].child_fields.is_empty();
+            let desired = self.insts[id].cfg.module_name.clone().unwrap_or_else(|| {
+                if has_children {
+                    format!("{comp}_core")
+                } else {
+                    comp.clone()
+                }
+            });
+            let key = specialization_key(&self.insts[id].cfg, &desired);
+            if let Some(&idx) = module_keys.get(&key) {
+                self.insts[id].module = Some(idx);
+                continue;
+            }
+            let mut name = desired.clone();
+            let mut n = 2;
+            while used_names.contains(&name) {
+                name = format!("{desired}_{n}");
+                n += 1;
+            }
+            used_names.insert(name.clone());
+            let world = self.filtered_world(&comp)?;
+            let mut cfg = self.insts[id].cfg.clone();
+            cfg.component = comp.clone();
+            cfg.module_name = Some(name);
+            let emitted = emit_component(&world, &cfg).map_err(|e| {
+                EmitError(format!(
+                    "hierarchy: instance {} ({comp}): {}",
+                    self.insts[id].display_path(),
+                    e.0
+                ))
+            })?;
+            shapes.extend(emitted.shapes.iter().cloned());
+            let idx = modules.len();
+            module_keys.insert(key, idx);
+            modules.push(emitted);
+            self.insts[id].module = Some(idx);
+        }
+        if self.insts.iter().filter(|i| !i.external).count() > 1 {
+            shapes.insert("child-instance".to_string());
+        }
+        if self.insts.iter().any(|i| !i.aliases.is_empty()) {
+            shapes.insert("shared-instance".to_string());
+        }
+        if self.insts.iter().any(|i| i.external) {
+            shapes.insert("externalized-instance".to_string());
+        }
+        for id in 1..self.insts.len() {
+            if !self.insts[id].external
+                && self.def(&self.insts[id].component)?.component == Some(SynthClass::Blackbox)
+            {
+                shapes.insert("blackbox-child".to_string());
+            }
+        }
+
+        // Instance-name collisions.
+        let mut seen_names: HashMap<String, String> = HashMap::new();
+        for id in 0..self.insts.len() {
+            if self.insts[id].module.is_none() {
+                continue;
+            }
+            let name = self.insts[id].instance_name();
+            if let Some(prev) = seen_names.insert(name.clone(), self.insts[id].path.clone()) {
+                return err(format!(
+                    "hierarchy: instance name {name} collides between paths `{prev}` and `{}`",
+                    self.insts[id].path
+                ));
+            }
+        }
+
+        let mut w = Wiring {
+            top_ports: Vec::new(),
+            wires: Vec::new(),
+            assigns: Vec::new(),
+            driven: HashSet::new(),
+            shapes,
+        };
+        // Nets for every instantiated module port group. Instance
+        // outputs drive their nets.
+        for id in 0..self.insts.len() {
+            if let Some(midx) = self.insts[id].module {
+                for group in modules[midx].ports.clone() {
+                    for (suffix, width) in group_suffixes(&group) {
+                        w.wire(&net_name(&self.insts[id], &group, suffix), width);
+                    }
+                    match group.kind {
+                        PortKind::Callee => {
+                            w.driven.insert(net_name(&self.insts[id], &group, "ready"));
+                            if group.ret_width > 0 {
+                                w.driven.insert(net_name(&self.insts[id], &group, "ret"));
+                            }
+                        }
+                        PortKind::Caller => {
+                            if !group.rdy_only {
+                                w.driven.insert(net_name(&self.insts[id], &group, "valid"));
+                                if group.arg_width > 0 {
+                                    w.driven.insert(net_name(&self.insts[id], &group, "arg"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let bound_callees: HashSet<Endpoint> =
+            self.binds.iter().map(|b| b.callee.clone()).collect();
+        let bound_callers: HashSet<Endpoint> =
+            self.binds.iter().map(|b| b.caller.clone()).collect();
+
+        for bind in self.binds.clone() {
+            self.wire_bind(&mut w, &modules, &bind)?;
+        }
+        self.wire_unbound(&mut w, &modules, &bound_callees, &bound_callers)?;
+
+        // Defensive tie-off: every net must be driven.
+        for (name, width) in w.wires.clone() {
+            if !w.driven.contains(&name) {
+                self.notes.push(format!(
+                    "internal net {name} had no driver and was tied to 0"
+                ));
+                w.assign(&name, &format!("{width}'b0"))?;
+            }
+        }
+
+        let wrapper = self.assemble_wrapper(&top_module, &modules, &w);
+        let mut sv = String::new();
+        sv.push_str(&format!(
+            "// Generated by ratchet-sv emit_design from top component {}.\n",
+            self.insts[0].component
+        ));
+        sv.push_str(
+            "// Hierarchy is elaborated into the flattened top wrapper (bind is\n// elaboration wiring, not module encapsulation); leaf/core modules\n// precede it. Async active-high rst (D9b) throughout.\n",
+        );
+        for note in &self.notes {
+            sv.push_str(&format!("// note: {note}\n"));
+        }
+        for m in &modules {
+            sv.push('\n');
+            sv.push_str(&m.sv);
+        }
+        sv.push('\n');
+        sv.push_str(&wrapper);
+
+        let mut cost = CostReport { sites: Vec::new() };
+        for m in &modules {
+            cost.sites.extend(m.cost_report.sites.iter().cloned());
+        }
+        let instances = (0..self.insts.len())
+            .map(|id| InstanceInfo {
+                path: self.insts[id].path.clone(),
+                instance_name: self.insts[id].instance_name(),
+                component: self.insts[id].component.clone(),
+                module_name: match self.insts[id].module {
+                    Some(midx) => modules[midx].module_name.clone(),
+                    None if id == 0 => top_module.clone(),
+                    None => String::new(),
+                },
+                external: self.insts[id].external,
+            })
+            .collect();
+        Ok(EmittedDesign {
+            sv,
+            top_module,
+            component: self.insts[0].component.clone(),
+            ports: w.top_ports,
+            instances,
+            modules: modules.iter().map(|m| m.module_name.clone()).collect(),
+            cost_report: cost,
+            shapes: w.shapes,
+            notes: self.notes.clone(),
+        })
+    }
+
+    /// World with the component's handle fields and forwarded
+    /// (zero-site) caller fields removed, for core emission.
+    fn filtered_world(&self, component: &str) -> Result<World, EmitError> {
+        let child_names: HashSet<String> = self
+            .child_fields(component)?
+            .into_iter()
+            .map(|cf| cf.field)
+            .collect();
+        let is_blackbox = self.def(component)?.component == Some(SynthClass::Blackbox);
+        // Zero-site caller fields are forwarded interfaces and are
+        // removed from the core — unless an action references the
+        // field (caller-array len() shape read).
+        let body_text: String = self
+            .world
+            .methods_of(component)
+            .iter()
+            .filter(|m| m.name != "construct")
+            .map(|m| m.block.to_token_stream().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut structs = self.world.structs.clone();
+        if let Some(def) = structs.get_mut(component) {
+            def.fields.retain(|f| {
+                if child_names.contains(&f.name) {
+                    return false;
+                }
+                if f.class == FieldClass::Caller
+                    && !is_blackbox
+                    && caller_sites_in(self.world, component, &f.name) == 0
+                    && !body_text.contains(&format!("self . {}", f.name))
+                {
+                    return false;
+                }
+                true
+            });
+        }
+        Ok(World {
+            structs,
+            enums: self.world.enums.clone(),
+            impls: self.world.impls.clone(),
+            fns: self.world.fns.clone(),
+            consts: self.world.consts.clone(),
+            aliases: self.world.aliases.clone(),
+        })
+    }
+
+    fn callee_groups(
+        &self,
+        modules: &[Emitted],
+        inst: usize,
+        method: &str,
+        family_index: Option<usize>,
+    ) -> Vec<PortGroup> {
+        let Some(midx) = self.insts[inst].module else {
+            return Vec::new();
+        };
+        let mut groups: Vec<PortGroup> = modules[midx]
+            .ports
+            .iter()
+            .filter(|g| {
+                g.kind == PortKind::Callee && g.name == method && g.family_index == family_index
+            })
+            .cloned()
+            .collect();
+        groups.sort_by_key(|g| g.site_index.unwrap_or(0));
+        groups
+    }
+
+    fn caller_groups(
+        &self,
+        modules: &[Emitted],
+        inst: usize,
+        field: &str,
+        caller_index: Option<usize>,
+    ) -> Vec<PortGroup> {
+        let Some(midx) = self.insts[inst].module else {
+            return Vec::new();
+        };
+        let mut groups: Vec<PortGroup> = modules[midx]
+            .ports
+            .iter()
+            .filter(|g| {
+                g.kind == PortKind::Caller && g.name == field && g.caller_index == caller_index
+            })
+            .cloned()
+            .collect();
+        groups.sort_by_key(|g| g.site_index.unwrap_or(0));
+        groups
+    }
+
+    fn wire_bind(
+        &mut self,
+        w: &mut Wiring,
+        modules: &[Emitted],
+        bind: &Bind,
+    ) -> Result<(), EmitError> {
+        let caller = &bind.caller;
+        let callee = &bind.callee;
+        let caller_external_inst =
+            caller.inst != EXTERNAL_CALLER && self.insts[caller.inst].external;
+        let callee_external = self.insts[callee.inst].external;
+        if caller_external_inst && callee_external {
+            self.notes.push(format!(
+                "bind {} -> {} is entirely outside the design (both externalized); ignored",
+                self.endpoint_name(caller),
+                self.endpoint_name(callee)
+            ));
+            return Ok(());
+        }
+        let forwarded = self.is_forwarded(caller);
+        let external_caller_side =
+            forwarded || caller.inst == EXTERNAL_CALLER || caller_external_inst;
+        w.shapes.insert("bind-wiring".to_string());
+        if callee.index.is_some() {
+            w.shapes.insert("callee-family-wiring".to_string());
+        }
+        if caller.index.is_some() {
+            w.shapes.insert("caller-array-wiring".to_string());
+        }
+
+        if external_caller_side {
+            if forwarded {
+                w.shapes.insert("forwarded-interface".to_string());
+            }
+            // Base name for the top-level group(s).
+            let base = if caller.inst == EXTERNAL_CALLER {
+                caller.name.clone()
+            } else if caller.inst == 0 {
+                caller.name.clone()
+            } else {
+                format!(
+                    "{}_{}",
+                    self.insts[caller.inst].instance_name(),
+                    caller.name
+                )
+            };
+            let base = match caller.index {
+                Some(i) => format!("{base}_{i}"),
+                None => base,
+            };
+            if callee_external {
+                if caller.inst == EXTERNAL_CALLER {
+                    self.notes.push(format!(
+                        "bind {} -> {} is entirely outside the design; ignored",
+                        self.endpoint_name(caller),
+                        self.endpoint_name(callee)
+                    ));
+                    return Ok(());
+                }
+                // Forwarded into an externalized instance:
+                // feedthrough pair preserving exact semantics.
+                w.shapes.insert("feedthrough".to_string());
+                let (arg_w, ret_w, arg_t, ret_t) =
+                    self.caller_field_types(caller.inst, &caller.name)?;
+                let req = PortGroup {
+                    prefix: format!("{base}_req"),
+                    kind: PortKind::Callee,
+                    name: caller.name.clone(),
+                    family_index: None,
+                    caller_index: caller.index,
+                    site_index: None,
+                    arg_width: arg_w,
+                    ret_width: ret_w,
+                    arg_type: arg_t.clone(),
+                    ret_type: ret_t.clone(),
+                    rdy_only: false,
+                };
+                let ext = PortGroup {
+                    prefix: format!("{base}_ext"),
+                    kind: PortKind::Caller,
+                    name: caller.name.clone(),
+                    family_index: None,
+                    caller_index: caller.index,
+                    site_index: None,
+                    arg_width: arg_w,
+                    ret_width: ret_w,
+                    arg_type: arg_t,
+                    ret_type: ret_t,
+                    rdy_only: false,
+                };
+                w.assign(&format!("{base}_ext_valid"), &format!("{base}_req_valid"))?;
+                w.assign(&format!("{base}_req_ready"), &format!("{base}_ext_ready"))?;
+                if arg_w > 0 {
+                    w.assign(&format!("{base}_ext_arg"), &format!("{base}_req_arg"))?;
+                }
+                if ret_w > 0 {
+                    w.assign(&format!("{base}_req_ret"), &format!("{base}_ext_ret"))?;
+                }
+                w.top_port(req)?;
+                w.top_port(ext)?;
+                return Ok(());
+            }
+            // External/forwarded caller drives internal callee.
+            let kgroups = self.callee_groups(modules, callee.inst, &callee.name, callee.index);
+            if kgroups.is_empty() {
+                return err(format!(
+                    "hierarchy: bind callee {} has no port groups (component {} emitted no core module)",
+                    self.endpoint_name(callee),
+                    self.insts[callee.inst].component
+                ));
+            }
+            let n_sites = if caller_external_inst {
+                self.caller_sites(caller).max(1)
+            } else {
+                1
+            };
+            for (s, kg) in kgroups.iter().enumerate() {
+                if s < n_sites {
+                    let prefix = if n_sites > 1 {
+                        format!("{base}_s{s}")
+                    } else {
+                        base.clone()
+                    };
+                    w.assign(
+                        &net_name(&self.insts[callee.inst], kg, "valid"),
+                        &format!("{prefix}_valid"),
+                    )?;
+                    w.assign(
+                        &format!("{prefix}_ready"),
+                        &net_name(&self.insts[callee.inst], kg, "ready"),
+                    )?;
+                    if kg.arg_width > 0 {
+                        w.assign(
+                            &net_name(&self.insts[callee.inst], kg, "arg"),
+                            &format!("{prefix}_arg"),
+                        )?;
+                    }
+                    if kg.ret_width > 0 {
+                        w.assign(
+                            &format!("{prefix}_ret"),
+                            &net_name(&self.insts[callee.inst], kg, "ret"),
+                        )?;
+                    }
+                    w.top_port(PortGroup {
+                        prefix,
+                        kind: PortKind::Callee,
+                        name: caller.name.clone(),
+                        family_index: callee.index,
+                        caller_index: caller.index,
+                        site_index: if n_sites > 1 { Some(s) } else { None },
+                        arg_width: kg.arg_width,
+                        ret_width: kg.ret_width,
+                        arg_type: kg.arg_type.clone(),
+                        ret_type: kg.ret_type.clone(),
+                        rdy_only: false,
+                    })?;
+                } else {
+                    self.tie_callee_site(w, callee.inst, kg)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Internal caller with sites.
+        let cgroups = self.caller_groups(modules, caller.inst, &caller.name, caller.index);
+        if cgroups.is_empty() {
+            return err(format!(
+                "hierarchy: bind caller {} has no port groups (component {} emitted no core module, or the field has no call sites)",
+                self.endpoint_name(caller),
+                self.insts[caller.inst].component
+            ));
+        }
+        if callee_external {
+            // Binds into an externalized instance become top
+            // Caller groups named after the caller endpoint.
+            let base = if caller.inst == 0 {
+                caller.name.clone()
+            } else {
+                format!(
+                    "{}_{}",
+                    self.insts[caller.inst].instance_name(),
+                    caller.name
+                )
+            };
+            let base = match caller.index {
+                Some(i) => format!("{base}_{i}"),
+                None => base,
+            };
+            for (s, cg) in cgroups.iter().enumerate() {
+                let prefix = if cgroups.len() > 1 {
+                    format!("{base}_s{s}")
+                } else {
+                    base.clone()
+                };
+                if cg.rdy_only {
+                    w.assign(
+                        &net_name(&self.insts[caller.inst], cg, "ready"),
+                        &format!("{prefix}_ready"),
+                    )?;
+                } else {
+                    w.assign(
+                        &format!("{prefix}_valid"),
+                        &net_name(&self.insts[caller.inst], cg, "valid"),
+                    )?;
+                    w.assign(
+                        &net_name(&self.insts[caller.inst], cg, "ready"),
+                        &format!("{prefix}_ready"),
+                    )?;
+                    if cg.arg_width > 0 {
+                        w.assign(
+                            &format!("{prefix}_arg"),
+                            &net_name(&self.insts[caller.inst], cg, "arg"),
+                        )?;
+                    }
+                    if cg.ret_width > 0 {
+                        w.assign(
+                            &net_name(&self.insts[caller.inst], cg, "ret"),
+                            &format!("{prefix}_ret"),
+                        )?;
+                    }
+                }
+                w.top_port(PortGroup {
+                    prefix,
+                    kind: PortKind::Caller,
+                    name: caller.name.clone(),
+                    family_index: None,
+                    caller_index: caller.index,
+                    site_index: if cgroups.len() > 1 { Some(s) } else { None },
+                    arg_width: cg.arg_width,
+                    ret_width: cg.ret_width,
+                    arg_type: cg.arg_type.clone(),
+                    ret_type: cg.ret_type.clone(),
+                    rdy_only: cg.rdy_only,
+                })?;
+            }
+            return Ok(());
+        }
+
+        // Internal caller -> internal callee, site by site.
+        let kgroups = self.callee_groups(modules, callee.inst, &callee.name, callee.index);
+        if kgroups.is_empty() {
+            return err(format!(
+                "hierarchy: bind callee {} has no port groups (component {} emitted no core module)",
+                self.endpoint_name(callee),
+                self.insts[callee.inst].component
+            ));
+        }
+        if cgroups.len() > kgroups.len() {
+            return err(format!(
+                "hierarchy: bind {} -> {}: caller has {} sites but callee emitted {} site groups",
+                self.endpoint_name(caller),
+                self.endpoint_name(callee),
+                cgroups.len(),
+                kgroups.len()
+            ));
+        }
+        for (s, kg) in kgroups.iter().enumerate() {
+            if s >= cgroups.len() {
+                self.tie_callee_site(w, callee.inst, kg)?;
+                continue;
+            }
+            let cg = &cgroups[s];
+            if cg.arg_width != kg.arg_width || cg.ret_width != kg.ret_width {
+                return err(format!(
+                    "hierarchy: bind {} -> {} width mismatch: caller arg/ret {}/{} bits, callee {}/{} bits",
+                    self.endpoint_name(caller),
+                    self.endpoint_name(callee),
+                    cg.arg_width,
+                    cg.ret_width,
+                    kg.arg_width,
+                    kg.ret_width
+                ));
+            }
+            if cg.rdy_only {
+                // rdy site chains with valid tied low; ready is the
+                // callee ready at this chain point.
+                w.assign(&net_name(&self.insts[callee.inst], kg, "valid"), "1'b0")?;
+                if kg.arg_width > 0 {
+                    w.assign(
+                        &net_name(&self.insts[callee.inst], kg, "arg"),
+                        &format!("{}'b0", kg.arg_width),
+                    )?;
+                }
+                w.assign(
+                    &net_name(&self.insts[caller.inst], cg, "ready"),
+                    &net_name(&self.insts[callee.inst], kg, "ready"),
+                )?;
+            } else {
+                w.assign(
+                    &net_name(&self.insts[callee.inst], kg, "valid"),
+                    &net_name(&self.insts[caller.inst], cg, "valid"),
+                )?;
+                w.assign(
+                    &net_name(&self.insts[caller.inst], cg, "ready"),
+                    &net_name(&self.insts[callee.inst], kg, "ready"),
+                )?;
+                if kg.arg_width > 0 {
+                    w.assign(
+                        &net_name(&self.insts[callee.inst], kg, "arg"),
+                        &net_name(&self.insts[caller.inst], cg, "arg"),
+                    )?;
+                }
+                if kg.ret_width > 0 {
+                    w.assign(
+                        &net_name(&self.insts[caller.inst], cg, "ret"),
+                        &net_name(&self.insts[callee.inst], kg, "ret"),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn tie_callee_site(
+        &self,
+        w: &mut Wiring,
+        inst: usize,
+        kg: &PortGroup,
+    ) -> Result<(), EmitError> {
+        w.assign(&net_name(&self.insts[inst], kg, "valid"), "1'b0")?;
+        if kg.arg_width > 0 {
+            w.assign(
+                &net_name(&self.insts[inst], kg, "arg"),
+                &format!("{}'b0", kg.arg_width),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn wire_unbound(
+        &mut self,
+        w: &mut Wiring,
+        modules: &[Emitted],
+        bound_callees: &HashSet<Endpoint>,
+        bound_callers: &HashSet<Endpoint>,
+    ) -> Result<(), EmitError> {
+        for id in 0..self.insts.len() {
+            if self.insts[id].external {
+                continue;
+            }
+            if let Some(midx) = self.insts[id].module {
+                for group in modules[midx].ports.clone() {
+                    match group.kind {
+                        PortKind::Callee => {
+                            let ep = Endpoint {
+                                inst: id,
+                                name: group.name.clone(),
+                                index: group.family_index,
+                            };
+                            if bound_callees.contains(&ep) {
+                                continue;
+                            }
+                            let base = if id == 0 {
+                                group.name.clone()
+                            } else {
+                                format!("{}_{}", self.insts[id].instance_name(), group.name)
+                            };
+                            let mut prefix = base;
+                            if let Some(i) = group.family_index {
+                                prefix = format!("{prefix}_{i}");
+                            }
+                            if let Some(s) = group.site_index {
+                                prefix = format!("{prefix}_s{s}");
+                            }
+                            w.assign(
+                                &net_name(&self.insts[id], &group, "valid"),
+                                &format!("{prefix}_valid"),
+                            )?;
+                            w.assign(
+                                &format!("{prefix}_ready"),
+                                &net_name(&self.insts[id], &group, "ready"),
+                            )?;
+                            if group.arg_width > 0 {
+                                w.assign(
+                                    &net_name(&self.insts[id], &group, "arg"),
+                                    &format!("{prefix}_arg"),
+                                )?;
+                            }
+                            if group.ret_width > 0 {
+                                w.assign(
+                                    &format!("{prefix}_ret"),
+                                    &net_name(&self.insts[id], &group, "ret"),
+                                )?;
+                            }
+                            w.top_port(PortGroup {
+                                prefix,
+                                ..group.clone()
+                            })?;
+                        }
+                        PortKind::Caller => {
+                            let ep = Endpoint {
+                                inst: id,
+                                name: group.name.clone(),
+                                index: group.caller_index,
+                            };
+                            if bound_callers.contains(&ep) {
+                                continue;
+                            }
+                            let base = if id == 0 {
+                                group.name.clone()
+                            } else {
+                                format!("{}_{}", self.insts[id].instance_name(), group.name)
+                            };
+                            let mut prefix = base;
+                            if let Some(i) = group.caller_index {
+                                prefix = format!("{prefix}_{i}");
+                            }
+                            if let Some(s) = group.site_index {
+                                prefix = format!("{prefix}_s{s}");
+                            }
+                            if group.rdy_only {
+                                w.assign(
+                                    &net_name(&self.insts[id], &group, "ready"),
+                                    &format!("{prefix}_ready"),
+                                )?;
+                            } else {
+                                w.assign(
+                                    &format!("{prefix}_valid"),
+                                    &net_name(&self.insts[id], &group, "valid"),
+                                )?;
+                                w.assign(
+                                    &net_name(&self.insts[id], &group, "ready"),
+                                    &format!("{prefix}_ready"),
+                                )?;
+                                if group.arg_width > 0 {
+                                    w.assign(
+                                        &format!("{prefix}_arg"),
+                                        &net_name(&self.insts[id], &group, "arg"),
+                                    )?;
+                                }
+                                if group.ret_width > 0 {
+                                    w.assign(
+                                        &net_name(&self.insts[id], &group, "ret"),
+                                        &format!("{prefix}_ret"),
+                                    )?;
+                                }
+                            }
+                            w.top_port(PortGroup {
+                                prefix,
+                                ..group.clone()
+                            })?;
+                        }
+                    }
+                }
+            }
+            // Forwarded caller fields with no bind: external
+            // interface to nothing — ready tied low.
+            let comp = self.insts[id].component.clone();
+            if self.def(&comp)?.component == Some(SynthClass::Blackbox) {
+                continue;
+            }
+            let caller_fields: Vec<String> = self
+                .def(&comp)?
+                .fields
+                .iter()
+                .filter(|f| f.class == FieldClass::Caller)
+                .map(|f| f.name.clone())
+                .collect();
+            for field in caller_fields {
+                if caller_sites_in(self.world, &comp, &field) > 0 {
+                    continue;
+                }
+                let (is_array, len) = self
+                    .caller_field_shape(id, &field)?
+                    .unwrap_or((false, Some(1)));
+                let len = len.unwrap_or(1);
+                for elem in 0..len {
+                    let ep = Endpoint {
+                        inst: id,
+                        name: field.clone(),
+                        index: if is_array { Some(elem) } else { None },
+                    };
+                    if bound_callers.contains(&ep) {
+                        continue;
+                    }
+                    let (arg_w, ret_w, arg_t, ret_t) = self.caller_field_types(id, &field)?;
+                    let base = if id == 0 {
+                        field.clone()
+                    } else {
+                        format!("{}_{}", self.insts[id].instance_name(), field)
+                    };
+                    let prefix = if is_array {
+                        format!("{base}_{elem}")
+                    } else {
+                        base
+                    };
+                    self.notes.push(format!(
+                        "forwarded caller {} is unbound; top port {prefix} ready tied low",
+                        self.endpoint_name(&ep)
+                    ));
+                    w.assign(&format!("{prefix}_ready"), "1'b0")?;
+                    if ret_w > 0 {
+                        w.assign(&format!("{prefix}_ret"), &format!("{ret_w}'b0"))?;
+                    }
+                    w.top_port(PortGroup {
+                        prefix,
+                        kind: PortKind::Callee,
+                        name: field.clone(),
+                        family_index: None,
+                        caller_index: ep.index,
+                        site_index: None,
+                        arg_width: arg_w,
+                        ret_width: ret_w,
+                        arg_type: arg_t,
+                        ret_type: ret_t,
+                        rdy_only: false,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Arg/ret widths and type names of a caller field.
+    fn caller_field_types(
+        &self,
+        inst: usize,
+        field: &str,
+    ) -> Result<(u32, u32, String, String), EmitError> {
+        let comp = &self.insts[inst].component;
+        let def = self.def(comp)?;
+        let fd = def.fields.iter().find(|f| f.name == field).ok_or_else(|| {
+            EmitError(format!(
+                "hierarchy: {} has no caller field {field}",
+                self.insts[inst].display_path()
+            ))
+        })?;
+        let elem = match &fd.ty {
+            Type::Array(a) => (*a.elem).clone(),
+            _ => {
+                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                if head == "Vec" && args.len() == 1 {
+                    args[0].clone()
+                } else {
+                    fd.ty.clone()
+                }
+            }
+        };
+        let (head, args, _) = type_head(&elem).unwrap_or_default();
+        if head != "Caller" || args.len() != 2 {
+            return err(format!(
+                "hierarchy: caller field {}.{field} is not Caller<A, R>",
+                self.insts[inst].display_path()
+            ));
+        }
+        let cfg = &self.insts[inst].cfg;
+        let resolver = Resolver {
+            world: self.world,
+            cfg,
+        };
+        let subst = resolver.component_subst(def).map_err(|e| {
+            EmitError(format!(
+                "hierarchy: instance {} ({comp}): {}",
+                self.insts[inst].display_path(),
+                e.0
+            ))
+        })?;
+        let arg = resolver.resolve_type(&args[0], &subst)?;
+        let ret = resolver.resolve_type(&args[1], &subst)?;
+        Ok((arg.width(), ret.width(), arg.describe(), ret.describe()))
+    }
+
+    fn assemble_wrapper(&self, top_module: &str, modules: &[Emitted], w: &Wiring) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "// Flattened hierarchy wrapper for {} ({} instance(s), {} top port group(s)).\n",
+            self.insts[0].component,
+            self.insts.iter().filter(|i| i.module.is_some()).count(),
+            w.top_ports.len()
+        ));
+        out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
+        out.push_str(&format!("module {top_module} (\n"));
+        let mut ports = vec![
+            "    input logic clk".to_string(),
+            "    input logic rst".to_string(),
+        ];
+        for g in &w.top_ports {
+            let p = &g.prefix;
+            match g.kind {
+                PortKind::Callee => {
+                    ports.push(format!("    input logic {p}_valid"));
+                    ports.push(format!("    output logic {p}_ready"));
+                    if g.arg_width > 0 {
+                        ports.push(format!("    input {} {p}_arg", logic_decl(g.arg_width)));
+                    }
+                    if g.ret_width > 0 {
+                        ports.push(format!("    output {} {p}_ret", logic_decl(g.ret_width)));
+                    }
+                }
+                PortKind::Caller => {
+                    if g.rdy_only {
+                        ports.push(format!("    input logic {p}_ready"));
+                    } else {
+                        ports.push(format!("    output logic {p}_valid"));
+                        ports.push(format!("    input logic {p}_ready"));
+                        if g.arg_width > 0 {
+                            ports.push(format!("    output {} {p}_arg", logic_decl(g.arg_width)));
+                        }
+                        if g.ret_width > 0 {
+                            ports.push(format!("    input {} {p}_ret", logic_decl(g.ret_width)));
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(&ports.join(",\n"));
+        out.push_str("\n);\n\n");
+        // Tie-off / feedthrough nets may be legitimately unused.
+        // Ready/valid paths between component always_comb blocks
+        // form block-level combinational cycles that are logically
+        // acyclic (ready at a schedule point does not depend on
+        // the valid it gates; the CL schedule is a DAG), so
+        // Verilator's UNOPTFLAT is suppressed for the wrapper and
+        // it settles by iteration.
+        out.push_str("    /* verilator lint_off UNUSEDSIGNAL */\n");
+        out.push_str("    /* verilator lint_off UNOPTFLAT */\n");
+        for (name, width) in &w.wires {
+            out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+        }
+        out.push('\n');
+        for id in 0..self.insts.len() {
+            if let Some(midx) = self.insts[id].module {
+                let m = &modules[midx];
+                out.push_str(&format!(
+                    "    // {} : {} ({})\n",
+                    self.insts[id].display_path(),
+                    self.insts[id].component,
+                    m.module_name
+                ));
+                out.push_str(&format!(
+                    "    {} {} (\n        .clk(clk),\n        .rst(rst)",
+                    m.module_name,
+                    self.insts[id].instance_name()
+                ));
+                for group in &m.ports {
+                    for (suffix, _) in group_suffixes(group) {
+                        out.push_str(&format!(
+                            ",\n        .{}_{}({})",
+                            group.prefix,
+                            suffix,
+                            net_name(&self.insts[id], group, suffix)
+                        ));
+                    }
+                }
+                out.push_str("\n    );\n\n");
+            }
+        }
+        for assign in &w.assigns {
+            out.push_str(&format!("    {assign}\n"));
+        }
+        out.push_str("    /* verilator lint_on UNOPTFLAT */\n");
+        out.push_str("    /* verilator lint_on UNUSEDSIGNAL */\n");
+        out.push_str("\nendmodule\n`default_nettype wire\n");
+        out
+    }
+}
+
+fn logic_decl(width: u32) -> String {
+    if width <= 1 {
+        "logic".to_string()
+    } else {
+        format!("logic [{}:0]", width - 1)
+    }
+}
+
+fn specialization_key(cfg: &EmitConfig, desired_name: &str) -> String {
+    format!(
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        cfg.component,
+        desired_name,
+        cfg.type_params,
+        cfg.const_params,
+        cfg.field_lengths,
+        cfg.config_values,
+        cfg.method_sites,
+        cfg.order_before,
+        cfg.mutations
+    )
+}

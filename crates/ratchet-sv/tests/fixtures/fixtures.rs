@@ -8,6 +8,7 @@
 
 use ratchet::{
     cl_component, cl_impl, cl_pure, Bits, Caller, Next, Pending, PendingBatch,
+    Poison,
 };
 
 // ---- PendingBatch: capped alloc, push through &mut helper,
@@ -503,5 +504,75 @@ impl CheckedSignedStage {
         let d = v.saturating_add(2000000000) as i64 as u64;
         self.acc_next.set(self.acc.wrapping_add(a ^ b ^ c ^ d));
         let _ = self.send.try_call(a ^ b ^ c ^ d);
+    }
+}
+
+// ---- Pure-state commit transform (commit-block counter): CL
+// runs COMMIT before the first ONCE, so cycle 0 already sees
+// cnt = default + step, `seeded` initialized by the initial
+// commit, and `drained` still at its default (the aux slot is
+// empty at the initial commit). Async reset must load the
+// commit transform of the defaults, not the defaults. ----
+
+#[cl_component(synth)]
+pub struct CommitCounterStage {
+    #[state(default = 5)]
+    pub cnt: u32,
+    #[state(default = 100)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[state(default = 7)]
+    pub drained: u64,
+    #[state(uninit)]
+    pub seeded: Poison<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[pending(vis = bypass)]
+    pub aux_req: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+    pub step: u32,
+}
+
+impl CommitCounterStage {
+    pub fn construct(step: u32) -> Self {
+        Self::cl_new(step)
+    }
+}
+
+#[cl_impl]
+impl CommitCounterStage {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) {
+        self.req.set(v);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn aux_recv(&mut self, v: u64) {
+        self.aux_req.set(v);
+    }
+
+    #[once]
+    pub fn process(&mut self) {
+        if !self.req.valid() {
+            return;
+        }
+        let v = self.req.consume();
+        let t = v
+            .wrapping_add(self.cnt as u64)
+            .wrapping_add(self.seeded.get())
+            .wrapping_add(self.drained);
+        self.acc_next.set(self.acc.wrapping_add(t));
+        let _ = self.send.try_call(t);
+    }
+
+    #[commit]
+    pub fn up(&mut self) {
+        self.cnt += self.step;
+        if let Some(x) = self.aux_req.try_consume() {
+            self.drained = self.drained.wrapping_add(x);
+        }
+        self.seeded.set(0x5eed_u64.wrapping_add(self.cnt as u64));
     }
 }
