@@ -58,6 +58,23 @@ pub struct EncodeConfig {
     /// External call sites per callee method (default 1),
     /// chained in program order at the schedule point.
     pub method_sites: BTreeMap<String, usize>,
+    /// Explicit ONCE action order by action index (indices are
+    /// those of `Encoded::schedule_dag` from a base encode of
+    /// the same sources/config). Validated as a legal linear
+    /// extension of the derived DAG. With `schedule_subset`,
+    /// exactly these actions execute (COMMIT skipped): the
+    /// C4 pair-commutativity encoding. Without it, this must
+    /// be a permutation of all actions.
+    pub schedule_order: Option<Vec<usize>>,
+    /// Execute only `schedule_order` actions, skipping COMMIT
+    /// (mid-tick leaf state is the symbolic pre-state).
+    pub schedule_subset: bool,
+    /// Encoder-level mutation for formal negative controls:
+    /// drop these derived schedule edges (action indices)
+    /// before ambiguity/order validation. Recorded in the
+    /// transition system's assumptions; never set by corpus
+    /// configs.
+    pub schedule_drop_edges: Vec<(usize, usize)>,
 }
 
 impl EncodeConfig {
@@ -95,6 +112,43 @@ impl EncodeConfig {
         self.method_sites.insert(k.into(), v);
         self
     }
+    pub fn schedule_order(mut self, order: Vec<usize>) -> Self {
+        self.schedule_order = Some(order);
+        self
+    }
+    pub fn schedule_subset(mut self, order: Vec<usize>) -> Self {
+        self.schedule_order = Some(order);
+        self.schedule_subset = true;
+        self
+    }
+    pub fn schedule_drop_edge(mut self, a: usize, b: usize) -> Self {
+        self.schedule_drop_edges.push((a, b));
+        self
+    }
+}
+
+/// One ONCE schedule action (callee pseudo-action or once
+/// block), as exposed for C4 schedule-invariance checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleAction {
+    pub index: usize,
+    pub name: String,
+    pub display: String,
+    /// "once" or "callee".
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    pub site: usize,
+}
+
+/// The derived schedule DAG plus the order this encoding
+/// executed. Edges are (before, after) action indices:
+/// next RAW + vis-generated + accepted order witnesses
+/// (minus any explicitly dropped mutation edges).
+#[derive(Clone, Debug, Default)]
+pub struct ScheduleDag {
+    pub actions: Vec<ScheduleAction>,
+    pub edges: Vec<(usize, usize)>,
+    pub order: Vec<usize>,
 }
 
 pub type EncResult<T> = Result<T, String>;
@@ -1008,6 +1062,8 @@ pub struct Encoded {
     /// Per-external-action callee summaries (call-point
     /// snapshots, readiness formula) for contract discharge.
     pub methods: Vec<MethodSummary>,
+    /// Derived schedule DAG + executed order (C4).
+    pub schedule_dag: ScheduleDag,
 }
 
 /// One textual caller-field site (per family element when
@@ -1018,6 +1074,10 @@ pub struct Encoded {
 /// do not appear here; only environment sites do.
 #[derive(Clone, Debug)]
 pub struct CallerSite {
+    /// Display name of the ONCE action containing the site
+    /// (stable identity across schedule orders; `site`
+    /// numbering itself is lowering-order dependent).
+    pub action: String,
     pub field: String,
     pub site: usize,
     pub op: String,
@@ -3064,6 +3124,7 @@ struct Lower<'a> {
     loop_flags: Vec<(Expr, Expr)>, // (break, continue) taken conds
     caller_sites: BTreeMap<String, usize>,
     caller_site_records: Vec<CallerSite>,
+    current_action: String,
     call_counter: usize,
     helper_depth: usize,
     oblig_prefix: String,
@@ -3943,6 +4004,7 @@ impl<'a> Lower<'a> {
                 None => Vec::new(),
             };
             self.caller_site_records.push(CallerSite {
+                action: self.current_action.clone(),
                 field: field.to_string(),
                 site,
                 op: op.to_string(),
@@ -6441,6 +6503,7 @@ impl<'a> Lower<'a> {
                     loop_flags: Vec::new(),
                     caller_sites: BTreeMap::new(),
                     caller_site_records: Vec::new(),
+                    current_action: String::new(),
                     call_counter: 0,
                     helper_depth: 0,
                     oblig_prefix: String::new(),
@@ -8571,6 +8634,7 @@ fn rename_hierarchy(
         contract.ensures = re(&contract.ensures);
     }
     for site in caller_sites.iter_mut() {
+        site.action = rn(&site.action);
         site.field = rn(&site.field);
         site.attempt = re(&site.attempt);
         for (_, e) in &mut site.arg_leaves {
@@ -8771,6 +8835,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         loop_flags: Vec::new(),
         caller_sites: BTreeMap::new(),
                     caller_site_records: Vec::new(),
+        current_action: String::new(),
         call_counter: 0,
         helper_depth: 0,
         oblig_prefix: String::new(),
@@ -9106,6 +9171,19 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+    // Encoder-level mutation (formal negative controls only):
+    // dropped edges leave the DAG and their pair leaves the
+    // ambiguity check, exactly as if derivation had missed
+    // the dependency. Recorded in assumptions below.
+    let mut dropped_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(a, b) in &cfg.schedule_drop_edges {
+        if a >= n || b >= n || !edges.remove(&(a, b)) {
+            return err(format!(
+                "schedule_drop_edge {a}->{b}: no such derived edge (named refusal)"
+            ));
+        }
+        dropped_edges.insert((a, b));
+    }
     // Reachability + ambiguity refusal + cycle refusal.
     let mut reach = vec![vec![false; n]; n];
     for &(a, b) in &edges {
@@ -9135,6 +9213,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             if reach[i][j] || reach[j][i] {
                 continue;
             }
+            if dropped_edges.contains(&(i, j))
+                || dropped_edges.contains(&(j, i))
+            {
+                continue;
+            }
             for (f1, e1, o1) in &summaries[i].touches {
                 for (f2, e2, o2) in &summaries[j].touches {
                     if f1 == f2 && e1.overlaps(e2) {
@@ -9159,23 +9242,95 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
-    // Topological order, tie-break by display name.
-    let mut order: Vec<usize> = Vec::new();
-    let mut done = vec![false; n];
-    while order.len() < n {
-        let mut ready: Vec<usize> = (0..n)
-            .filter(|&i| {
-                !done[i]
-                    && !edges
-                        .iter()
-                        .any(|&(a, b)| b == i && !done[a])
+    // Order selection: explicit (C4 alternate extension /
+    // pair subset), validated against the DAG; otherwise
+    // topological with tie-break by display name.
+    let order: Vec<usize> = match &cfg.schedule_order {
+        Some(explicit) => {
+            let mut seen = BTreeSet::new();
+            for &i in explicit {
+                if i >= n || !seen.insert(i) {
+                    return err(format!(
+                        "schedule_order {explicit:?}: invalid or duplicate action index {i} (named refusal)"
+                    ));
+                }
+            }
+            if !cfg.schedule_subset && explicit.len() != n {
+                return err(format!(
+                    "schedule_order {explicit:?}: not a permutation of {n} actions (named refusal)"
+                ));
+            }
+            if cfg.schedule_subset && explicit.is_empty() {
+                return err(
+                    "schedule_subset: empty action subset (named refusal)"
+                        .to_string(),
+                );
+            }
+            let pos: BTreeMap<usize, usize> = explicit
+                .iter()
+                .enumerate()
+                .map(|(p, &i)| (i, p))
+                .collect();
+            for &(a, b) in &edges {
+                if let (Some(&pa), Some(&pb)) = (pos.get(&a), pos.get(&b)) {
+                    if pa > pb {
+                        return err(format!(
+                            "schedule_order {explicit:?}: violates derived edge {} -> {} (named refusal)",
+                            actions[a].display, actions[b].display
+                        ));
+                    }
+                }
+            }
+            explicit.clone()
+        }
+        None => {
+            if cfg.schedule_subset {
+                return err(
+                    "schedule_subset without schedule_order (named refusal)"
+                        .to_string(),
+                );
+            }
+            let mut order: Vec<usize> = Vec::new();
+            let mut done = vec![false; n];
+            while order.len() < n {
+                let mut ready: Vec<usize> = (0..n)
+                    .filter(|&i| {
+                        !done[i]
+                            && !edges
+                                .iter()
+                                .any(|&(a, b)| b == i && !done[a])
+                    })
+                    .collect();
+                ready.sort_by(|&a, &b| {
+                    actions[a].display.cmp(&actions[b].display)
+                });
+                let next =
+                    *ready.first().ok_or("schedule cycle (named refusal)")?;
+                done[next] = true;
+                order.push(next);
+            }
+            order
+        }
+    };
+    let schedule_dag = ScheduleDag {
+        actions: actions
+            .iter()
+            .enumerate()
+            .map(|(i, a)| ScheduleAction {
+                index: i,
+                name: a.name.clone(),
+                display: a.display.clone(),
+                kind: match comp.methods[a.method].kind {
+                    MethodKind::Once => "once".to_string(),
+                    _ => "callee".to_string(),
+                },
+                family_idx: a.family_idx,
+                site: a.site,
             })
-            .collect();
-        ready.sort_by(|&a, &b| actions[a].display.cmp(&actions[b].display));
-        let next = *ready.first().ok_or("schedule cycle (named refusal)")?;
-        done[next] = true;
-        order.push(next);
-    }
+            .collect(),
+        edges: edges.iter().copied().collect(),
+        order: order.clone(),
+    };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
     ts.assumptions.push(
         "external callee calls occur at their derived-schedule points, at most one per site per tick, in schedule order"
@@ -9200,8 +9355,21 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     }
     ts.assumptions
         .push("no reset tick modeled; boundary state starts at field defaults".to_string());
+    for &(a, b) in &dropped_edges {
+        ts.assumptions.push(format!(
+            "schedule mutation (negative control): derived edge {} -> {} dropped",
+            actions[a].display, actions[b].display
+        ));
+    }
+    if cfg.schedule_subset {
+        ts.assumptions.push(
+            "schedule subset encoding: COMMIT skipped, mid-tick leaf state is the symbolic pre-state (C4 pair commutativity)"
+                .to_string(),
+        );
+    }
 
-    // ----- COMMIT phase -----
+    // ----- COMMIT phase (skipped for schedule subsets) -----
+    if !cfg.schedule_subset {
     // Auto-commit paired #[next] fields: `x_next` pairs with
     // state field `x` when both exist with matching leaves.
     for f in &comp.fields {
@@ -9276,6 +9444,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         }
     }
 
+    }
     // Post-COMMIT boundary snapshot (C3): the SV register
     // values during this tick's cycle.
     ts.post_commit = ts
@@ -9288,6 +9457,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut method_summaries: Vec<MethodSummary> = Vec::new();
     for &ai in &order {
         let a = &actions[ai];
+        lower.current_action = a.display.clone();
         let m = comp.methods[a.method].clone();
         lower.subst = owner_subst(&comp, &m.name);
         lower.returned = Expr::Bool(false);
@@ -9474,8 +9644,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut caller_sites = lower.caller_site_records.clone();
     drop(lower);
     let mut contracts = contracts;
+    let mut schedule_dag = schedule_dag;
     if !comp.instances.is_empty() {
         rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites);
+        for a in &mut schedule_dag.actions {
+            for inst in &comp.instances {
+                a.name = a.name.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
     }
     Ok(Encoded {
         ts,
@@ -9486,6 +9662,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         contracts,
         caller_sites,
         methods: method_summaries,
+        schedule_dag,
     })
 }
 

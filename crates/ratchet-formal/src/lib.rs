@@ -12,15 +12,25 @@ pub mod encode;
 pub mod prop;
 pub mod solver;
 pub mod refine;
+pub mod schedule;
 pub mod sv;
 pub mod smt;
 pub mod ts;
 
 pub use contract::Contract;
-pub use encode::{encode, CallerSite, EncodeConfig, Encoded, MethodSummary};
+pub use encode::{
+    encode, CallerSite, EncodeConfig, Encoded, MethodSummary, ScheduleAction,
+    ScheduleDag,
+};
 pub use prop::Prop;
 pub use smt::{solver_gate, solvers_available, Expr, Query, Solver, SolverResult, Sort, Verdict};
 pub use solver::{
     AgreementPolicy, EngineCapabilities, EngineConfig, EngineKind, QueryNeeds, SolverConfig,
+};
+pub use schedule::{
+    check_miter, check_pair_commutativity, check_schedule_invariance,
+    check_two_orders, incomparable_pairs, legal_extension, replay_divergence,
+    ScheduleInvarianceReport, ScheduleMiterResult, ScheduleReplay,
+    ScheduleVerdict,
 };
 pub use ts::TransitionSystem;
