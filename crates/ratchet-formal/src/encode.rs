@@ -36,6 +36,7 @@
 //! caller's gate. Anything outside the subset is a named
 //! error, never a silent skip.
 
+use crate::contract::{lower_contract_expr, Contract, ContractCensus};
 use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
 use crate::ts::{Env, TransitionSystem, Var};
@@ -960,6 +961,10 @@ struct Method {
     args: Vec<(String, Ty)>,
     ret: Ty,
     block: syn::Block,
+    /// `#[requires]`/`#[ensures]` contract predicates (C2),
+    /// callee methods only; lowered in encode().
+    requires: Option<syn::Expr>,
+    ensures: Option<syn::Expr>,
     /// False for plain methods whose signature is outside the
     /// subset (constructors returning Self, Sim arguments):
     /// they are never inlined; calling one refuses by name.
@@ -981,6 +986,52 @@ pub struct Encoded {
     pub props: Vec<(String, Prop)>,
     pub assumes: Vec<(String, Prop)>,
     pub covers: Vec<(String, Prop)>,
+    /// Callee contracts parsed from `#[requires]`/`#[ensures]`
+    /// attributes (C2), lowered to abstract-leaf predicates.
+    pub contracts: Vec<Contract>,
+    /// Caller-field call sites with argument expressions and
+    /// attempt conditions, for contract composition (C2).
+    pub caller_sites: Vec<CallerSite>,
+    /// Per-external-action callee summaries (call-point
+    /// snapshots, readiness formula) for contract discharge.
+    pub methods: Vec<MethodSummary>,
+}
+
+/// One textual caller-field site (per family element when
+/// the field is a family): the attempt condition under which
+/// the call executes, the argument leaves passed, and the
+/// environment inputs carrying downstream ok/return. In a
+/// hierarchy encoding, bound sites are resolved exactly and
+/// do not appear here; only environment sites do.
+#[derive(Clone, Debug)]
+pub struct CallerSite {
+    pub field: String,
+    pub site: usize,
+    pub op: String,
+    pub elem: Option<usize>,
+    pub attempt: Expr,
+    pub arg_name: String,
+    pub arg_leaves: Vec<(String, Expr)>,
+    pub ok_input: String,
+    pub ret_inputs: Vec<(String, String, Sort)>,
+}
+
+/// One external callee action's summary for contract
+/// discharge: readiness formula at the call point and
+/// boundary-state snapshots immediately before/after the
+/// body runs (SSA expressions over one tick).
+#[derive(Clone, Debug)]
+pub struct MethodSummary {
+    pub name: String,
+    pub base: String,
+    pub family_idx: Option<usize>,
+    pub called_input: String,
+    pub arg_inputs: Vec<(String, Vec<(String, String)>)>,
+    pub input_sorts: BTreeMap<String, Sort>,
+    pub ret_exprs: Vec<(String, Expr)>,
+    pub rdy: Expr,
+    pub pre: BTreeMap<String, Expr>,
+    pub post: BTreeMap<String, Expr>,
 }
 
 fn parse_vis_tokens(text: &str) -> Option<Vis> {
@@ -1337,6 +1388,8 @@ fn parse_method(
     world: &World,
 ) -> EncResult<Method> {
     let mut kind = MethodKind::Plain;
+    let mut requires = None;
+    let mut ensures = None;
     let mut guard = None;
     let mut vis = None;
     let mut family = false;
@@ -1391,6 +1444,40 @@ fn parse_method(
             }
             "once" => kind = MethodKind::Once,
             "commit" => kind = MethodKind::Commit,
+            "requires" | "ensures" => {
+                let slot = if attr_name(a) == "requires" {
+                    &mut requires
+                } else {
+                    &mut ensures
+                };
+                if slot.is_some() {
+                    return err(format!(
+                        "method {}: duplicate #[{}] contract attribute (named refusal)",
+                        m.sig.ident,
+                        attr_name(a)
+                    ));
+                }
+                match &a.meta {
+                    syn::Meta::List(l) => {
+                        *slot = Some(syn::parse2::<syn::Expr>(l.tokens.clone()).map_err(
+                            |e| {
+                                format!(
+                                    "method {} {} contract: {e}",
+                                    m.sig.ident,
+                                    attr_name(a)
+                                )
+                            },
+                        )?);
+                    }
+                    _ => {
+                        return err(format!(
+                            "method {}: #[{}] needs a predicate (named refusal)",
+                            m.sig.ident,
+                            attr_name(a)
+                        ))
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1434,6 +1521,12 @@ fn parse_method(
             }
         },
     };
+    if (requires.is_some() || ensures.is_some()) && kind != MethodKind::Callee {
+        return err(format!(
+            "method {}: #[requires]/#[ensures] contracts apply to #[callee] methods only (named refusal)",
+            m.sig.ident
+        ));
+    }
     Ok(Method {
         name: m.sig.ident.to_string(),
         kind,
@@ -1444,6 +1537,8 @@ fn parse_method(
         args,
         ret,
         block: m.block.clone(),
+        requires,
+        ensures,
         usable,
     })
 }
@@ -2280,6 +2375,7 @@ struct Lower<'a> {
     ret_ty: Ty,
     loop_flags: Vec<(Expr, Expr)>, // (break, continue) taken conds
     caller_sites: BTreeMap<String, usize>,
+    caller_site_records: Vec<CallerSite>,
     call_counter: usize,
     helper_depth: usize,
     oblig_prefix: String,
@@ -2890,6 +2986,7 @@ impl<'a> Lower<'a> {
         idx: Option<&Expr>,
         op: &str,
         cond: &Expr,
+        arg: Option<Val>,
     ) -> EncResult<Val> {
         let f = self.field(field)?.clone();
         let (arg_ty, ret_ty) = match &f.kind {
@@ -2929,6 +3026,49 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
             ret_elems.push(Val { ty: ret_ty.clone(), leaves });
+            // Record the site for contract composition: the
+            // attempt condition (per element under a dynamic
+            // family index), argument leaves, ok/ret inputs.
+            let attempt = match (idx, e) {
+                (Some(ix), Some(i)) if elem.is_none() => Expr::and(vec![
+                    cond.clone(),
+                    Expr::eq(ix.clone(), Expr::bv(*i as u128, 64)),
+                ]),
+                _ => cond.clone(),
+            };
+            let arg_leaves: Vec<(String, Expr)> = match &arg {
+                Some(v) => v
+                    .leaves
+                    .iter()
+                    .map(|(suffix, e)| (suffix.clone(), e.clone()))
+                    .collect(),
+                None => Vec::new(),
+            };
+            self.caller_site_records.push(CallerSite {
+                field: field.to_string(),
+                site,
+                op: op.to_string(),
+                elem: *e,
+                attempt,
+                arg_name: "arg".to_string(),
+                arg_leaves,
+                ok_input: format!("{base}_ok"),
+                ret_inputs: ret_elems
+                    .last()
+                    .map(|v| {
+                        v.leaves
+                            .iter()
+                            .map(|(suffix, e)| {
+                                (
+                                    suffix.clone(),
+                                    format!("{base}_ret{suffix}"),
+                                    e.sort(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
         }
         let (ok, ret) = match (elem, idx) {
             (None, Some(ix)) if family.is_some() => {
@@ -4883,16 +5023,21 @@ impl<'a> Lower<'a> {
                     return self.next_op(&field, &mname, arg, cond);
                 }
                 FieldKind::Caller { .. } => {
-                    // Evaluate argument for obligations/effects.
-                    if !mc.args.is_empty() {
-                        let _ = self.expr(&mc.args[0], cond)?;
-                    }
+                    // Evaluate argument for obligations/effects
+                    // and contract composition / hierarchy
+                    // inlining (the value is the callee's arg).
+                    let arg = if !mc.args.is_empty() {
+                        Some(self.expr(&mc.args[0], cond)?)
+                    } else {
+                        None
+                    };
                     return self.caller_op(
                         &field,
                         elem,
                         idx.as_ref(),
                         &mname,
                         cond,
+                        arg,
                     );
                 }
                 FieldKind::State { ty, poison } => {
@@ -5378,6 +5523,7 @@ impl<'a> Lower<'a> {
                     ret_ty: Ty::Unit,
                     loop_flags: Vec::new(),
                     caller_sites: BTreeMap::new(),
+                    caller_site_records: Vec::new(),
                     call_counter: 0,
                     helper_depth: 0,
                     oblig_prefix: String::new(),
@@ -7046,6 +7192,205 @@ fn leaf_spec(ty: &Ty) -> Vec<(String, Sort)> {
     spec
 }
 
+/// Leaf spec with signedness, for contract census.
+fn leaf_spec_signed(ty: &Ty) -> Vec<(String, Sort, bool)> {
+    fn walk(ty: &Ty, prefix: &str, out: &mut Vec<(String, Sort, bool)>) {
+        match ty {
+            Ty::Bool => out.push((prefix.into(), Sort::Bool, false)),
+            Ty::Int { width, signed, .. } => {
+                out.push((prefix.into(), Sort::Bv(*width), *signed))
+            }
+            Ty::Unit => {}
+            Ty::Struct(_, fields) => {
+                for (n, t) in fields {
+                    walk(t, &format!("{prefix}.{n}"), out);
+                }
+            }
+            Ty::Tuple(ts) => {
+                for (i, t) in ts.iter().enumerate() {
+                    walk(t, &format!("{prefix}.{i}"), out);
+                }
+            }
+            Ty::Array(t, n) => {
+                for i in 0..*n {
+                    walk(t, &format!("{prefix}[{i}]"), out);
+                }
+            }
+            Ty::Option(t) => {
+                out.push((format!("{prefix}.is_some"), Sort::Bool, false));
+                walk(t, &format!("{prefix}.value"), out);
+            }
+            Ty::Enum(_, variants) => {
+                out.push((format!("{prefix}.tag"), Sort::Bv(8), false));
+                for (i, (_, ts)) in variants.iter().enumerate() {
+                    for (j, t) in ts.iter().enumerate() {
+                        walk(t, &format!("{prefix}.v{i}.{j}"), out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(ty, "", &mut out);
+    out
+}
+
+/// Boundary-state leaf census for contract lowering,
+/// mirroring the state-variable construction in encode().
+fn contract_census(
+    comp: &Component,
+    cfg: &EncodeConfig,
+    m: &Method,
+) -> ContractCensus {
+    let mut census = ContractCensus {
+        family_param: m.family_param.clone(),
+        ..Default::default()
+    };
+    for (name, ty) in &m.args {
+        census.args.insert(name.clone(), leaf_spec_signed(ty));
+    }
+    census.ret = leaf_spec_signed(&m.ret);
+    for (k, v) in &cfg.const_params {
+        census.consts.insert(k.clone(), *v);
+    }
+    for f in &comp.fields {
+        match &f.kind {
+            FieldKind::State { ty, poison } => {
+                for (suffix, sort, signed) in leaf_spec_signed(ty) {
+                    census
+                        .state
+                        .insert(format!("{}{suffix}", f.name), (sort, signed));
+                }
+                if *poison {
+                    match ty {
+                        Ty::Array(_, n) => {
+                            for i in 0..*n {
+                                census.state.insert(
+                                    format!("{}.init[{i}]", f.name),
+                                    (Sort::Bool, false),
+                                );
+                            }
+                        }
+                        _ => {
+                            census.state.insert(
+                                format!("{}.init", f.name),
+                                (Sort::Bool, false),
+                            );
+                        }
+                    }
+                }
+            }
+            FieldKind::Pending { payload, family, .. } => {
+                census.slot_fields.push(f.name.clone());
+                let elems: Vec<Option<usize>> = match family {
+                    Some(n) => (0..*n).map(Some).collect(),
+                    None => vec![None],
+                };
+                for e in elems {
+                    let prefix = match e {
+                        Some(i) => format!("{}[{i}]", f.name),
+                        None => f.name.clone(),
+                    };
+                    census
+                        .state
+                        .insert(format!("{prefix}.valid"), (Sort::Bool, false));
+                    census.state.insert(
+                        format!("{prefix}.consumed"),
+                        (Sort::Bool, false),
+                    );
+                    for (suffix, sort, signed) in leaf_spec_signed(payload) {
+                        census.state.insert(
+                            format!("{prefix}.payload{suffix}"),
+                            (sort, signed),
+                        );
+                    }
+                }
+            }
+            FieldKind::Batch { payload, cap, family, .. } => {
+                census.batch_fields.push(f.name.clone());
+                let elems: Vec<Option<usize>> = match family {
+                    Some(n) => (0..*n).map(Some).collect(),
+                    None => vec![None],
+                };
+                for e in elems {
+                    let prefix = match e {
+                        Some(i) => format!("{}[{i}]", f.name),
+                        None => f.name.clone(),
+                    };
+                    census
+                        .state
+                        .insert(format!("{prefix}.len"), (Sort::Int, true));
+                    for j in 0..*cap {
+                        for (suffix, sort, signed) in leaf_spec_signed(payload) {
+                            census.state.insert(
+                                format!("{prefix}.entry[{j}]{suffix}"),
+                                (sort, signed),
+                            );
+                        }
+                    }
+                }
+            }
+            FieldKind::Next { ty } => {
+                census
+                    .state
+                    .insert(format!("{}.valid", f.name), (Sort::Bool, false));
+                for (suffix, sort, signed) in leaf_spec_signed(ty) {
+                    census.state.insert(
+                        format!("{}.value{suffix}", f.name),
+                        (sort, signed),
+                    );
+                }
+            }
+            FieldKind::Caller { .. } | FieldKind::Plain { .. } => {}
+        }
+    }
+    census
+}
+
+/// Lower every method contract in the component.
+fn build_contracts(
+    comp: &Component,
+    cfg: &EncodeConfig,
+) -> EncResult<Vec<Contract>> {
+    let mut out = Vec::new();
+    for m in &comp.methods {
+        if m.requires.is_none() && m.ensures.is_none() {
+            continue;
+        }
+        let census = contract_census(comp, cfg, m);
+        let ctx = format!("{}.{}", cfg.component, m.name);
+        let requires = match &m.requires {
+            Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
+            None => Expr::Bool(true),
+        };
+        let ensures = match &m.ensures {
+            Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
+            None => Expr::Bool(true),
+        };
+        let arg_shape: Vec<(String, Sort)> = census
+            .args
+            .values()
+            .flat_map(|leaves| {
+                leaves.iter().map(|(suffix, sort, _)| (suffix.clone(), *sort))
+            })
+            .collect();
+        let ret_shape: Vec<(String, Sort)> = census
+            .ret
+            .iter()
+            .map(|(suffix, sort, _)| (suffix.clone(), *sort))
+            .collect();
+        out.push(Contract {
+            component: cfg.component.clone(),
+            method: m.name.clone(),
+            requires,
+            ensures,
+            arg_shape: Some(arg_shape),
+            ret_shape: Some(ret_shape),
+        });
+    }
+    Ok(out)
+}
+
 /// Encode one component from source text to a transition
 /// system. Tick = COMMIT (auto-commit of paired `#[next]`
 /// fields, `#[commit]` blocks in declaration order, clearing
@@ -7057,6 +7402,7 @@ fn leaf_spec(ty: &Ty) -> Vec<(String, Sort)> {
 /// starts at field defaults, slots invalid, batches empty.
 pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let (comp, world) = parse_component(sources, cfg)?;
+    let contracts = build_contracts(&comp, cfg)?;
     let mut ts = TransitionSystem {
         name: cfg.component.clone(),
         ..Default::default()
@@ -7232,6 +7578,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         ret_ty: Ty::Unit,
         loop_flags: Vec::new(),
         caller_sites: BTreeMap::new(),
+                    caller_site_records: Vec::new(),
         call_counter: 0,
         helper_depth: 0,
         oblig_prefix: String::new(),
@@ -7671,6 +8018,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     }
 
     // ----- ONCE actions in derived schedule order -----
+    let mut method_summaries: Vec<MethodSummary> = Vec::new();
     for &ai in &order {
         let a = &actions[ai];
         let m = comp.methods[a.method].clone();
@@ -7770,21 +8118,37 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 if !legality.is_empty() {
                     lower.constraints.push(Expr::implies(
                         called.clone(),
-                        Expr::and(legality),
+                        Expr::and(legality.clone()),
                     ));
                 }
+                // Call-point pre snapshot for contract
+                // discharge (boundary-state leaves as they
+                // stand at this schedule point).
+                let pre_snapshot: BTreeMap<String, Expr> = ts
+                    .state
+                    .iter()
+                    .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+                    .collect();
+                let rdy_expr = if legality.is_empty() {
+                    Expr::Bool(true)
+                } else {
+                    Expr::and(legality.clone())
+                };
                 // Arguments from inputs; family index is the
                 // literal element index.
                 let mut arg_i = 0usize;
+                let mut arg_inputs: Vec<(String, Vec<(String, String)>)> =
+                    Vec::new();
                 for (name, ty) in &m.args {
                     let mut leaves = BTreeMap::new();
+                    let mut input_leaves = Vec::new();
                     for (suffix, sort) in leaf_spec(ty) {
-                        let v = lower.add_input(
-                            format!("{base}_arg{arg_i}{suffix}"),
-                            sort,
-                        );
+                        let input_name = format!("{base}_arg{arg_i}{suffix}");
+                        let v = lower.add_input(input_name.clone(), sort);
+                        input_leaves.push((suffix.clone(), input_name));
                         leaves.insert(suffix, v);
                     }
+                    arg_inputs.push((name.clone(), input_leaves));
                     arg_i += 1;
                     lower.params.insert(lower.mangle(name));
                     lower.define_local(
@@ -7795,17 +8159,38 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 }
                 let tail = lower.block_value(&m.block, &called)?;
                 let ret = lower.finish_value(tail);
+                let mut ret_exprs = Vec::new();
                 for (suffix, sort) in leaf_spec(&m.ret) {
                     let leaf = ret
                         .leaves
                         .get(&suffix)
                         .cloned()
                         .unwrap_or_else(|| zero_expr(sort));
-                    ts.outputs.push((
-                        format!("{base}_ret{suffix}"),
-                        Expr::ite(called.clone(), coerce(leaf, sort), zero_expr(sort)),
-                    ));
+                    let out_expr = Expr::ite(
+                        called.clone(),
+                        coerce(leaf, sort),
+                        zero_expr(sort),
+                    );
+                    ret_exprs.push((suffix.clone(), out_expr.clone()));
+                    ts.outputs.push((format!("{base}_ret{suffix}"), out_expr));
                 }
+                let post_snapshot: BTreeMap<String, Expr> = ts
+                    .state
+                    .iter()
+                    .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+                    .collect();
+                method_summaries.push(MethodSummary {
+                    name: m.name.clone(),
+                    base: base.clone(),
+                    family_idx: a.family_idx,
+                    called_input: format!("{base}_called"),
+                    arg_inputs,
+                    input_sorts: BTreeMap::new(),
+                    ret_exprs,
+                    rdy: rdy_expr,
+                    pre: pre_snapshot,
+                    post: post_snapshot,
+                });
             }
             _ => unreachable!(),
         }
@@ -7850,7 +8235,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         };
         lower.shapes.insert(shape.to_string());
     }
+    if !contracts.is_empty() {
+        lower.shapes.insert("contract".to_string());
+    }
+    if !lower.caller_site_records.is_empty() {
+        lower.shapes.insert("caller-site-record".to_string());
+    }
     ts.shapes = lower.shapes.iter().cloned().collect();
+    let input_sorts: BTreeMap<String, Sort> =
+        ts.inputs.iter().map(|v| (v.name.clone(), v.sort)).collect();
+    for summary in &mut method_summaries {
+        summary.input_sorts = input_sorts.clone();
+    }
     for v in &ts.state {
         ts.leaves
             .insert(v.name.clone(), Expr::var(v.name.clone(), v.sort));
@@ -7863,12 +8259,17 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         ts.leaves.insert(n.clone(), e.clone());
     }
 
+    let caller_sites = lower.caller_site_records.clone();
+    drop(lower);
     Ok(Encoded {
         ts,
         invariant: comp.invariant,
         props: comp.props,
         assumes: comp.assumes,
         covers: comp.covers,
+        contracts,
+        caller_sites,
+        methods: method_summaries,
     })
 }
 

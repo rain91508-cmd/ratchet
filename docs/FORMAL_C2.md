@@ -74,3 +74,88 @@ crate root): `SolverConfig { engines, timeout, policy }`,
   selection/policy parsing, malformed-config refusals,
   pair + single verdicts, bitwuzla BV verdicts + QF_LIA
   capability refusal by name).
+
+## G1 — contract surface + assume/guarantee composition
+
+Surface: `#[requires(pred)]` / `#[ensures(pred)]` on
+`#[callee]` methods inside `#[cl_impl]`. Existing-crate
+changes, named: `ratchet-macros` gains the two attribute
+proc-macros; `ratchet-derive` census-validates and strips
+them in `expand_impl` (leaf roots must be method arguments,
+`ret`/`result`, `ok` in ensures only, `self`, `old(..)` /
+`post(..)`, or const parameters; contract on a non-callee
+is a compile error); `ratchet` re-exports them. The formal
+crate reads them from source text and re-validates against
+the encoded leaf census. Combinator form:
+`ratchet_formal::contract::Contract` over abstract leaves
+(`arg:<name>`, `ret`, `ok`, `pre:<leaf>`, `post:<leaf>`;
+bare `self.` leaf is `pre:`). No `sva!` contract spelling:
+contracts are method predicates, not temporal properties,
+so the attribute + combinator forms are the natural
+surface (judgment call).
+
+Fragment: literals, arg/ret/ok leaves, `self.` state
+leaves incl. pending `valid()`/`consumed()`/payload, batch
+`len()` (Int-sorted occupancy), family `self.f[idx].valid()`
+(per-index), casts to integer types, `!`/`-`, `&&`/`||`,
+comparisons (sign-aware), `+`/`-`/`*`. Division, other
+calls, dynamic indices, unknown leaves, `ok` in requires,
+and contracts on non-callee methods refuse by name.
+
+Composition theorem (exact form). Callee `M`, contract
+`(R, E)`, invariant `I`:
+
+- Callee side proves over one tick with `M` called once
+  and no other external callee called:
+  `I ∧ auto-invariant ∧ called ∧ R(pre,arg) ⇒
+  E(pre,post,arg,ret,ok)`, where `pre`/`post` are
+  call-point snapshots at `M`'s schedule point and `ok`
+  is the derived readiness formula there (legality
+  `called ⇒ ok` is a tick constraint).
+- Caller side at a site attempting under condition `C`
+  with argument `a`: the arg-only part of `R` is
+  discharged at the site (`C ⇒ R_arg(a)` is an obligation
+  in the caller discharge); state-mentioning conjuncts of
+  `R` are a named residue the caller cannot discharge
+  from its own encoding. When `R` is discharged (residue
+  empty or separately established), the caller may assume
+  the caller-visible projection of `E` — conjuncts over
+  `arg`/`ret`/`ok` only, conditioned on the attempt.
+  State conjuncts of `E` are dropped from the projection
+  and named. A wrong contract at a site (arg/ret shape
+  mismatch) refuses by name.
+- Trusted base: the encoder (tick semantics, call-point
+  snapshots, derived readiness), summary derivation
+  behind the schedule, and solver-pair agreement. The
+  differential gate is the encoder evidence; contracts do
+  not verify the encoder.
+
+Non-vacuity per contract: cover (`R` reachable with `M`
+called within a 4-tick unroll from init) and ensures
+non-trivial (`R ∧ I ∧ ¬E` satisfiable with
+pre/post/ret/ok abstracted) are the vacuity legs;
+requires-violable (`I ∧ ¬R` satisfiable) distinguishes a
+restrictive precondition from an invariant-implied one
+(`requires(true)` is not vacuous when ensures is
+non-trivial and reachable).
+
+Corpus contracts discharged (both solvers, all proven +
+non-vacuous; ensures legs 0.02–0.07 s per solver):
+BypassQueueCL enq/deq, PipeValidCL enq/deq, PipeReadyCL
+enq/deq, CcFifoCL enq (PendingBatch occupancy contract:
+`push_batch.len() < 1 ⇒ post len = pre len + 1`,
+Int-sorted), ArbiterCL recv (family contract, 4 per-index
+legs), IncrStage recv_req (`ok` characterization).
+Assume/guarantee: synthetic Producer→Consumer pair —
+caller assert obligation SAT under caller-environment,
+proven under the contract with requires discharged at the
+site; corpus IncrStage.send → BypassQueueCL.enq site —
+requires residue `count < N` named (caller cannot
+discharge callee state), post-state ensures conjunct
+dropped from the projection, IncrStage overflow remains
+genuinely reachable. Negative controls: broken contract
+`ensures(!ok)` SAT both solvers + witness simulator
+re-drive (cycle 0 enq accepted, ensures violated);
+vacuous `requires(false)` caught by cover, vacuous
+`ensures(true)` caught by non-triviality; wrong contract
+at a site refused by name.
