@@ -1175,33 +1175,72 @@ fn hier_explicit_binds_and_errors() {
     let e = emit(&stdlib_sources(), &EmitConfig::new("TopCL")).unwrap_err();
     assert!(e.0.contains("emit_design"), "{e}");
 
-    // Array of PendingBatch / array of Next stay named holes.
+    // Array of PendingBatch / array of Next emit (P3), as do the
+    // frozen Vec forms with field_lengths.
     let src = vec![SourceFile::new(
         "holes.rs",
         r#"
 use ratchet::{cl_component, cl_impl, Next, PendingBatch};
 #[cl_component(synth)]
 pub struct BatchArray {
-    #[pending]
+    #[pending(vis = bypass)]
     pub b: [PendingBatch<u64, 2>; 2],
 }
 impl BatchArray { pub fn construct() -> Self { Self::cl_new() } }
 #[cl_impl]
-impl BatchArray {}
+impl BatchArray {
+    #[callee(vis = bypass)]
+    pub fn push(&mut self, v: u64) { self.b[1].push(v); }
+    #[commit]
+    pub fn apply(&mut self) { for _v in self.b[1].drain() {} }
+}
 #[cl_component(synth)]
 pub struct NextArray {
+    #[state(default = [0u64; 2])]
+    pub n: [u64; 2],
     #[next]
-    pub n: [Next<u64>; 2],
+    pub n_next: [Next<u64>; 2],
 }
 impl NextArray { pub fn construct() -> Self { Self::cl_new() } }
 #[cl_impl]
-impl NextArray {}
+impl NextArray {
+    #[once]
+    pub fn step(&mut self) { self.n_next[0].set(1); self.n_next[1].set(2); }
+}
+#[cl_component(synth)]
+pub struct BatchVec {
+    #[pending(vis = bypass)]
+    pub b: Vec<PendingBatch<u64, 2>>,
+    #[next]
+    pub n: Vec<Next<u64>>,
+}
+impl BatchVec { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl]
+impl BatchVec {
+    #[callee(vis = bypass)]
+    pub fn push(&mut self, v: u64) { self.b[0].push(v); }
+    #[once]
+    pub fn step(&mut self) { self.n[0].set(3); }
+    #[commit]
+    pub fn apply(&mut self) { for _v in self.b[0].drain() {} }
+}
 "#,
     )];
-    let e = emit(&src, &EmitConfig::new("BatchArray")).unwrap_err();
-    assert!(e.0.contains("array of PendingBatch is a named hole"), "{e}");
-    let e = emit(&src, &EmitConfig::new("NextArray")).unwrap_err();
-    assert!(e.0.contains("array of Next is a named hole"), "{e}");
+    let e = emit(&src, &EmitConfig::new("BatchArray")).expect("batch array emits");
+    assert!(e.shapes.contains("pending-batch-array"), "{:?}", e.shapes);
+    let e = emit(&src, &EmitConfig::new("NextArray")).expect("next array emits");
+    assert!(e.shapes.contains("next-array"), "{:?}", e.shapes);
+    let e = emit(
+        &src,
+        &EmitConfig::new("BatchVec")
+            .field_len("b", 2)
+            .field_len("n", 2),
+    )
+    .expect("vec batch/next emits");
+    assert!(e.shapes.contains("pending-batch-array"), "{:?}", e.shapes);
+    // Frozen Vec without a length is a named error.
+    let e = emit(&src, &EmitConfig::new("BatchVec")).unwrap_err();
+    assert!(e.0.contains("field_lengths"), "{e}");
 }
 
 #[test]
@@ -1217,4 +1256,442 @@ fn hier_caller_array_leaf_emission() {
         .ports
         .iter()
         .all(|p| p.caller_index.is_some() && p.kind == PortKind::Caller));
+}
+
+// ------------------- blackbox with caller interfaces (P3) -------------------
+
+/// Hand-written external body for the ExtStage2 / BbParent shell,
+/// implementing the CL model semantics: bypass slot, rdy site
+/// gates the call site, aux try_call on forward. This is the
+/// body a D8 user supplies; equivalence is CL model vs design SV
+/// with this body substituted for the shell stub.
+fn ext_stage2_stub(module: &str) -> String {
+    format!(
+        r#"`timescale 1ns/1ps
+`default_nettype none
+module {module} (
+    input logic clk,
+    input logic rst,
+    input logic recv_valid,
+    output logic recv_ready,
+    input logic [63:0] recv_arg,
+    input logic send_s0_ready,
+    output logic send_s1_valid,
+    input logic send_s1_ready,
+    output logic [63:0] send_s1_arg,
+    input logic [63:0] send_s1_ret,
+    output logic aux_valid,
+    input logic aux_ready,
+    output logic [63:0] aux_arg
+);
+    logic req_valid_q;
+    logic [63:0] req_data_q;
+    wire recv_fire = recv_valid && recv_ready;
+    // Derived ready at the recv schedule point: slot free before
+    // the forward consumer's claim exists (bypass refill bubble).
+    assign recv_ready = !req_valid_q;
+    wire cur_valid = req_valid_q || recv_fire;
+    wire [63:0] cur_data = recv_fire ? recv_arg : req_data_q;
+    wire fwd = cur_valid && send_s0_ready;
+    assign send_s1_valid = fwd;
+    assign send_s1_arg = cur_data;
+    wire consume = fwd && send_s1_ready;
+    // Post-ONCE slot valid version, for equivalence probing:
+    // consume sets the consumed bit, valid clears at COMMIT, so
+    // the version is cur_valid (the register is start-of-cycle).
+    wire req_valid_v = cur_valid;
+    assign aux_valid = consume;
+    assign aux_arg = cur_data + 64'd1000;
+    wire unused = &{{1'b0, send_s1_ret, aux_ready}};
+    always_ff @(posedge clk or posedge rst) begin
+        if (rst) begin
+            req_valid_q <= 1'b0;
+        end else if (consume) begin
+            req_valid_q <= 1'b0;
+        end else if (recv_fire) begin
+            req_valid_q <= 1'b1;
+            req_data_q <= recv_arg;
+        end
+    end
+endmodule
+`default_nettype wire
+"#
+    )
+}
+
+/// Replace the generated shell module `module` in a design's SV
+/// with a hand-written body of the same name/ports.
+fn substitute_blackbox_body(sv: &str, module: &str, body: &str) -> String {
+    let start = sv
+        .find(&format!("module {module} ("))
+        .unwrap_or_else(|| panic!("shell module {module} not in design SV"));
+    let end = sv[start..]
+        .find("\nendmodule")
+        .map(|i| start + i + "\nendmodule".len())
+        .expect("shell endmodule");
+    format!("{}{}{}", &sv[..start], body, &sv[end..])
+}
+
+fn check_with_stub(
+    name: &str,
+    mut design: EmittedDesign,
+    shell_module: &str,
+    stim: &Stim,
+    probes: &[Probe],
+    cl: &[Obs],
+    seed: u64,
+) -> EmittedDesign {
+    design.sv = substitute_blackbox_body(&design.sv, shell_module, &ext_stage2_stub(shell_module));
+    let mut verilator_status = "skip";
+    if let Some(obs) = run_verilator(name, &design, stim, probes) {
+        compare(name, cl, &obs).unwrap_or_else(|e| panic!("{e}"));
+        verilator_status = "ok";
+    }
+    let mut icarus_status = "skip";
+    if let Some(obs) = run_icarus(name, &design, stim, probes) {
+        compare(&format!("{name} (icarus)"), cl, &obs).unwrap_or_else(|e| panic!("{e}"));
+        icarus_status = "ok";
+    }
+    eprintln!(
+        "hier-equiv {name}: {} cycles seed={seed:#x} verilator={verilator_status} icarus={icarus_status} modules={:?} ports={:?}",
+        stim.len(),
+        design.modules,
+        design.ports.iter().map(|p| p.prefix.clone()).collect::<Vec<_>>()
+    );
+    design
+}
+
+#[test]
+fn hier_blackbox_child_caller_equivalence() {
+    // Blackbox child (two send sites: rdy + call) bound to a
+    // synth sink child, aux caller to the external boundary,
+    // producer synth child feeding it. Hand-written stub body
+    // substituted for the shell; cycle compare vs CL.
+    let seed = 0xBB0C_0001;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    let mut next_arg = 1u128;
+    for i in 0..220 {
+        let valid = i < 6 || rng.bit(65);
+        stim.push(stim_cycle(&[
+            ("prod_recv_valid", valid as u128),
+            ("prod_recv_arg", next_arg),
+            ("ext_aux_ready", rng.bit(70) as u128),
+            ("sink_total_count_valid", 1),
+        ]));
+        if valid {
+            next_arg += 1;
+        }
+    }
+    let mut sim = Sim::new();
+    let top = BbChainTop::construct(&mut sim);
+    let prod = top.borrow().prod.clone();
+    let ext = top.borrow().ext.clone();
+    let sink = top.borrow().sink.clone();
+    let aux_sink = sim.add(U64Sink::construct());
+    bind(&mut ext.borrow_mut().aux, &aux_sink, U64Sink::recv_ref());
+    let mut p_prod = Caller::unbound();
+    bind(&mut p_prod, &prod, ProdStage::recv_ref());
+    let prod_id = sim.declare_external(&p_prod);
+    let mut p_query = Caller::unbound();
+    bind(&mut p_query, &sink, SinkStage2::total_count_ref());
+    let query_id = sim.declare_external(&p_query);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let valid = cyc["prod_recv_valid"] == "1";
+        let arg = u64::from_str_radix(&cyc["prod_recv_arg"], 16).unwrap();
+        let aux_ready = cyc["ext_aux_ready"] == "1";
+        aux_sink.borrow_mut().ready = aux_ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o1 = obs.clone();
+        let mut f_prod = || {
+            let mut o = o1.borrow_mut();
+            obs_put(&mut o, "prod_recv_ready", p_prod.rdy() as u128);
+            if valid {
+                p_prod.try_call(arg);
+            }
+        };
+        let o2 = obs.clone();
+        let mut f_query = || {
+            let mut o = o2.borrow_mut();
+            obs_put(&mut o, "sink_total_count_ready", p_query.rdy() as u128);
+            if let Some(v) = p_query.try_call(()) {
+                obs_put(&mut o, "sink_total_count_ret", v as u128);
+            }
+        };
+        sim.tick_parts(&mut [
+            (prod_id, &mut f_prod as &mut dyn FnMut()),
+            (query_id, &mut f_query as &mut dyn FnMut()),
+        ]);
+        let mut o = obs.borrow().clone();
+        if aux_ready {
+            let fired = aux_sink.borrow().req.valid();
+            obs_put(&mut o, "ext_aux_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "ext_aux_arg", aux_sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "sink_total_q", sink.borrow().total as u128);
+        obs_put(&mut o, "ext_req_valid_v", ext.borrow().req.valid() as u128);
+        obs_put(&mut o, "prod_sent_q", prod.borrow().sent as u128);
+        cl.push(o);
+    }
+    let probes = vec![
+        ("sink_total_q".into(), "dut.sink.total_q".into(), 64),
+        ("ext_req_valid_v".into(), "dut.ext.req_valid_v".into(), 1),
+        ("prod_sent_q".into(), "dut.prod.sent_q".into(), 64),
+    ];
+    let design = emit_design(&fixture_sources(), &DesignConfig::new("BbChainTop"))
+        .expect("bb chain emission");
+    assert!(design.shapes.contains("blackbox-child"));
+    assert!(design.shapes.contains("blackbox-caller-sites"));
+    let prefixes: Vec<&str> = design.ports.iter().map(|p| p.prefix.as_str()).collect();
+    assert_eq!(
+        prefixes,
+        vec![
+            "prod_recv",
+            "prod_sent_count",
+            "ext_aux",
+            "sink_total_count"
+        ],
+        "top ports"
+    );
+    // The sink callee is specialized to two site groups chaining
+    // the blackbox rdy + call sites.
+    assert!(design.sv.contains("recv_s0"), "sink site chaining");
+    assert!(design.sv.contains("send_s0_ready"), "rdy site group");
+    check_with_stub("bbchain", design, "ExtStage2", &stim, &probes, &cl, seed);
+}
+
+#[test]
+fn hier_blackbox_parent_equivalence() {
+    // Blackbox parent holding a synth child: shell module is
+    // BbParent_core, child instantiated in the wrapper, parent
+    // caller sites wire to the child callee.
+    let seed = 0xBB0C_0002;
+    let mut rng = Rng::new(seed);
+    let mut stim = Vec::new();
+    let mut next_arg = 10u128;
+    for i in 0..180 {
+        let valid = i < 5 || rng.bit(60);
+        stim.push(stim_cycle(&[
+            ("recv_valid", valid as u128),
+            ("recv_arg", next_arg),
+            ("aux_ready", rng.bit(70) as u128),
+            ("sink_total_count_valid", 1),
+        ]));
+        if valid {
+            next_arg += 3;
+        }
+    }
+    let mut sim = Sim::new();
+    let top = BbParent::construct(&mut sim);
+    let sink = top.borrow().sink.clone();
+    let aux_sink = sim.add(U64Sink::construct());
+    bind(&mut top.borrow_mut().aux, &aux_sink, U64Sink::recv_ref());
+    let mut p_recv = Caller::unbound();
+    bind(&mut p_recv, &top, BbParent::recv_ref());
+    let recv_id = sim.declare_external(&p_recv);
+    let mut p_query = Caller::unbound();
+    bind(&mut p_query, &sink, SinkStage2::total_count_ref());
+    let query_id = sim.declare_external(&p_query);
+    sim.elaborate().expect("elaborate");
+    let mut cl = Vec::new();
+    for cyc in &stim {
+        let valid = cyc["recv_valid"] == "1";
+        let arg = u64::from_str_radix(&cyc["recv_arg"], 16).unwrap();
+        let aux_ready = cyc["aux_ready"] == "1";
+        aux_sink.borrow_mut().ready = aux_ready;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Obs::new()));
+        let o1 = obs.clone();
+        let mut f_recv = || {
+            let mut o = o1.borrow_mut();
+            obs_put(&mut o, "recv_ready", p_recv.rdy() as u128);
+            if valid {
+                p_recv.try_call(arg);
+            }
+        };
+        let o2 = obs.clone();
+        let mut f_query = || {
+            let mut o = o2.borrow_mut();
+            obs_put(&mut o, "sink_total_count_ready", p_query.rdy() as u128);
+            if let Some(v) = p_query.try_call(()) {
+                obs_put(&mut o, "sink_total_count_ret", v as u128);
+            }
+        };
+        sim.tick_parts(&mut [
+            (recv_id, &mut f_recv as &mut dyn FnMut()),
+            (query_id, &mut f_query as &mut dyn FnMut()),
+        ]);
+        let mut o = obs.borrow().clone();
+        if aux_ready {
+            let fired = aux_sink.borrow().req.valid();
+            obs_put(&mut o, "aux_valid", fired as u128);
+            if fired {
+                obs_put(&mut o, "aux_arg", aux_sink.borrow().req.peek() as u128);
+            }
+        }
+        obs_put(&mut o, "sink_total_q", sink.borrow().total as u128);
+        obs_put(&mut o, "core_req_valid_v", top.borrow().req.valid() as u128);
+        cl.push(o);
+    }
+    let probes = vec![
+        ("sink_total_q".into(), "dut.sink.total_q".into(), 64),
+        ("core_req_valid_v".into(), "dut.core.req_valid_v".into(), 1),
+    ];
+    let design = emit_design(&fixture_sources(), &DesignConfig::new("BbParent"))
+        .expect("bb parent emission");
+    assert!(
+        design.modules.iter().any(|m| m == "BbParent_core"),
+        "{:?}",
+        design.modules
+    );
+    assert!(design.shapes.contains("blackbox-caller-sites"));
+    check_with_stub(
+        "bbparent",
+        design,
+        "BbParent_core",
+        &stim,
+        &probes,
+        &cl,
+        seed,
+    );
+}
+
+#[test]
+fn hier_blackbox_forwarded_caller_and_const_wiring() {
+    // Zero-site blackbox caller bound to a synth child is a
+    // forwarded interface (top callee group, no shell group);
+    // const-condition wiring and unconditional Option<CompHandle>
+    // elaborate; absent Option and data-dependent wiring stay
+    // named errors.
+    let src = vec![SourceFile::new(
+        "bbfwd.rs",
+        r#"
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim};
+#[cl_component(synth)]
+pub struct SinkX {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+}
+impl SinkX { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl]
+impl SinkX {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) { self.req.set(v); }
+    #[commit]
+    pub fn up(&mut self) {
+        if self.req.valid() { self.req.consume(); }
+    }
+}
+#[cl_component(blackbox)]
+pub struct ExtFwd {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[caller]
+    pub fwd: Caller<u64, ()>,
+}
+impl ExtFwd { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl]
+impl ExtFwd {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) { self.req.set(v); }
+}
+#[cl_component(synth)]
+pub struct FwdTop {
+    pub ext: CompHandle<ExtFwd>,
+    pub sink: CompHandle<SinkX>,
+}
+impl FwdTop {
+    pub fn construct(sim: &mut Sim) -> CompHandle<FwdTop> {
+        let ext = sim.add_named("ext", ExtFwd::construct());
+        let sink = sim.add_named("sink", SinkX::construct());
+        bind(&mut ext.borrow_mut().fwd, &sink, SinkX::recv_ref());
+        sim.add_named("top", FwdTop::cl_new(ext.clone(), sink.clone()))
+    }
+}
+#[cl_impl]
+impl FwdTop {}
+#[cl_component(synth)]
+pub struct CondTop<const ENABLE: usize> {
+    #[caller]
+    pub out: Caller<u64, ()>,
+    pub sink: CompHandle<SinkX>,
+}
+impl<const ENABLE: usize> CondTop<ENABLE> {
+    pub fn construct(sim: &mut Sim) -> CompHandle<CondTop<ENABLE>> {
+        let sink = sim.add_named("sink", SinkX::construct());
+        let top = sim.add_named("top", CondTop::cl_new(sink.clone()));
+        if ENABLE > 0 {
+            bind(&mut top.borrow_mut().out, &sink, SinkX::recv_ref());
+        }
+        top
+    }
+}
+#[cl_impl]
+impl<const ENABLE: usize> CondTop<ENABLE> {}
+#[cl_component(synth)]
+pub struct OptTop {
+    pub sink: Option<CompHandle<SinkX>>,
+}
+impl OptTop {
+    pub fn construct(sim: &mut Sim) -> CompHandle<OptTop> {
+        let sink = sim.add_named("sink", SinkX::construct());
+        sim.add_named("top", OptTop::cl_new(Some(sink.clone())))
+    }
+}
+#[cl_impl]
+impl OptTop {}
+#[cl_component(synth)]
+pub struct OptNoneTop {
+    pub sink: Option<CompHandle<SinkX>>,
+}
+impl OptNoneTop {
+    pub fn construct(sim: &mut Sim) -> CompHandle<OptNoneTop> {
+        sim.add_named("top", OptNoneTop::cl_new(None))
+    }
+}
+#[cl_impl]
+impl OptNoneTop {}
+"#,
+    )];
+    let design = emit_design(&src, &DesignConfig::new("FwdTop")).expect("fwd emission");
+    let prefixes: Vec<&str> = design.ports.iter().map(|p| p.prefix.as_str()).collect();
+    assert_eq!(prefixes, vec!["ext_fwd", "ext_recv"], "forwarded top ports");
+    assert!(design.shapes.contains("forwarded-interface"));
+    assert!(
+        !design.sv.contains("fwd_valid = 1'b0"),
+        "no shell stub for forwarded caller"
+    );
+
+    // Const-condition wiring: ENABLE=1 binds (forwarded out),
+    // ENABLE=0 leaves out unbound-forwarded (ready tied low) and
+    // the sink recv unbound.
+    let mut cfg1 = DesignConfig::new("CondTop");
+    cfg1.top = EmitConfig::new("CondTop").const_param("ENABLE", 1);
+    let d1 = emit_design(&src, &cfg1).expect("cond enable=1");
+    let p1: Vec<&str> = d1.ports.iter().map(|p| p.prefix.as_str()).collect();
+    assert_eq!(p1, vec!["out"], "enabled: forwarded out only");
+    let mut cfg0 = DesignConfig::new("CondTop");
+    cfg0.top = EmitConfig::new("CondTop").const_param("ENABLE", 0);
+    let d0 = emit_design(&src, &cfg0).expect("cond enable=0");
+    let p0: Vec<&str> = d0.ports.iter().map(|p| p.prefix.as_str()).collect();
+    assert_eq!(
+        p0,
+        vec!["out", "sink_recv"],
+        "disabled: sink unbound + out tied low"
+    );
+    assert!(d0.sv.contains("assign out_ready = 1'b0;"));
+
+    // Unconditional Some(handle) is an ordinary child.
+    let d = emit_design(&src, &DesignConfig::new("OptTop")).expect("option some");
+    let prefixes: Vec<&str> = d.ports.iter().map(|p| p.prefix.as_str()).collect();
+    assert_eq!(prefixes, vec!["sink_recv"]);
+    // Absent optional instance: named hole.
+    let e = emit_design(&src, &DesignConfig::new("OptNoneTop")).unwrap_err();
+    assert!(
+        e.0.contains("absent optional instances are a named hole"),
+        "{e}"
+    );
 }

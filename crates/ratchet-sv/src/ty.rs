@@ -33,6 +33,17 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     Pending(Box<Ty>),
     Batch(Box<Ty>, usize),
+    /// Snapshot value of `PendingBatch::drain()` (`BatchDrain<T, N>`):
+    /// packed `{count, entries}` with entry 0 at the LSB end, the
+    /// same packing as `Batch`. `next()` shifts entries down.
+    Drain(Box<Ty>, usize),
+    /// Snapshot value of `PendingBatch::as_slice()` (`&[T]` held in a
+    /// body): same packing; the borrow rules make a snapshot exact
+    /// for every CL-legal model (no push can alias a live slice).
+    Slice(Box<Ty>, usize),
+    /// Snapshot value of `PendingBatch::iter()` / `slice.iter()`:
+    /// same packing, consumed from entry 0 like `Drain`.
+    Iter(Box<Ty>, usize),
     Next(Box<Ty>),
     Poison(Box<Ty>),
     Caller(Box<Ty>, Box<Ty>),
@@ -63,7 +74,9 @@ impl Ty {
             Ty::Array(e, n) => e.width() * *n as u32,
             Ty::Tuple(es) => es.iter().map(|t| t.width()).sum(),
             Ty::Pending(e) => 1 + e.width(),
-            Ty::Batch(e, n) => Self::count_width(*n) + e.width() * *n as u32,
+            Ty::Batch(e, n) | Ty::Drain(e, n) | Ty::Slice(e, n) | Ty::Iter(e, n) => {
+                Self::count_width(*n) + e.width() * *n as u32
+            }
             Ty::Next(e) => 1 + e.width(),
             Ty::Poison(e) => e.width(),
             Ty::Caller(..) => 0,
@@ -146,6 +159,9 @@ impl Ty {
             | Ty::Array(e, _)
             | Ty::Pending(e)
             | Ty::Batch(e, _)
+            | Ty::Drain(e, _)
+            | Ty::Slice(e, _)
+            | Ty::Iter(e, _)
             | Ty::Next(e)
             | Ty::Poison(e) => e.contains_usize(),
             Ty::Tuple(es) => es.iter().any(|t| t.contains_usize()),
@@ -192,6 +208,9 @@ impl Ty {
             Ty::Tuple(es) => TypeLayout::tuple_of(es.iter().map(|t| t.layout()).collect()),
             Ty::Pending(e) => TypeLayout::pending_of(e.layout()),
             Ty::Batch(e, n) => TypeLayout::batch_of(e.layout(), *n),
+            Ty::Drain(..) => TypeLayout::opaque("batch drain"),
+            Ty::Slice(..) => TypeLayout::opaque("batch slice"),
+            Ty::Iter(..) => TypeLayout::opaque("batch iter"),
             Ty::Next(e) => TypeLayout::next_of(e.layout()),
             Ty::Poison(e) => TypeLayout::poison_of(e.layout()),
             Ty::Caller(..) => TypeLayout::opaque("caller"),

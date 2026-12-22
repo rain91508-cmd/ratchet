@@ -576,3 +576,369 @@ impl CommitCounterStage {
         self.seeded.set(0x5eed_u64.wrapping_add(self.cnt as u64));
     }
 }
+
+// ---- Batch array + Next array (P3): per-element push (one via
+// &mut helper on an element), entry reads, elementwise next
+// auto-commit, drain-as-value in commit. ----
+
+#[cl_component(synth)]
+pub struct BatchArrayStage {
+    #[state(default = 0)]
+    pub total: u64,
+    #[state(default = [0u64; 2])]
+    pub regs: [u64; 2],
+    #[next]
+    pub regs_next: [Next<u64>; 2],
+    #[pending(vis = bypass)]
+    pub batches: [PendingBatch<u64, 2>; 2],
+}
+
+impl BatchArrayStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl BatchArrayStage {
+    #[callee(vis = bypass)]
+    pub fn push0(&mut self, v: u64) {
+        self.batches[0].push(v);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn push1(&mut self, v: u64) {
+        pure::push_req(&mut self.batches[1], v);
+    }
+
+    #[once]
+    pub fn latch(&mut self) {
+        if self.batches[1].len() >= 2 {
+            let a = self.batches[1][0];
+            let b = self.batches[1].as_slice()[1];
+            self.regs_next[0].set(a.wrapping_add(b));
+            self.regs_next[1].set(self.batches[1].iter().count() as u64);
+        }
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        for v in self.batches[0].drain() {
+            self.total = self.total.wrapping_add(v);
+        }
+        let d = self.batches[1].drain();
+        for v in d {
+            self.total = self.total.wrapping_add(v.wrapping_mul(2));
+        }
+    }
+}
+
+// ---- Drain-as-value (P3): next(), for over the remainder,
+// break leaving a partially-consumed drain, count(). ----
+
+#[cl_component(synth)]
+pub struct BatchDrainValueStage {
+    #[state(default = 0)]
+    pub total: u64,
+    #[pending(vis = bypass)]
+    pub batch: PendingBatch<u64, 4>,
+}
+
+impl BatchDrainValueStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl BatchDrainValueStage {
+    #[callee(vis = bypass)]
+    pub fn push(&mut self, v: u64) {
+        self.batch.push(v);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        let mut d = self.batch.drain();
+        self.total = self
+            .total
+            .wrapping_add((d.len() as u64).wrapping_mul(100));
+        for v in &mut d {
+            if v == 99 {
+                break;
+            }
+            self.total = self.total.wrapping_add(v.wrapping_mul(10));
+        }
+        self.total = self.total.wrapping_add(d.len() as u64);
+        self.total = self.total.wrapping_add((d.count() as u64).wrapping_mul(1000));
+    }
+}
+
+// ---- Slice/iter entry peek (P3): as_slice held in a local,
+// first/last/get, iter().next(), clear. ----
+
+#[cl_component(synth)]
+pub struct BatchSliceStage {
+    #[pending(vis = bypass)]
+    pub batch: PendingBatch<u64, 4>,
+    #[pending(vis = bypass)]
+    pub out: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+
+impl BatchSliceStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl BatchSliceStage {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) {
+        self.batch.push(v);
+    }
+
+    #[once]
+    pub fn process(&mut self) {
+        if self.batch.len() < 3 || self.out.valid() {
+            return;
+        }
+        let s = self.batch.as_slice();
+        let sum = s[0]
+            .wrapping_add(s[1])
+            .wrapping_add(*s.last().unwrap())
+            .wrapping_add(*s.get(2).unwrap())
+            .wrapping_add(*s.first().unwrap());
+        let it = self.batch.iter();
+        let rest = it.count() as u64;
+        let has: u64 = if s.contains(&s[0]) { 1 } else { 0 };
+        self.out.set(sum.wrapping_add(rest).wrapping_add(has));
+        self.batch.clear();
+    }
+
+    #[once]
+    pub fn forward(&mut self) {
+        if self.out.valid() {
+            let v = self.out.consume();
+            let _ = self.send.try_call(v);
+        }
+    }
+}
+
+// ---- Freed-before-set + batch segment arithmetic (P3):
+// guard-implies-valid consume frees the slot check; pushes
+// around a dominating drain split into room + capacity. ----
+
+#[cl_component(synth)]
+pub struct FreedSegStage {
+    #[state(default = 0)]
+    pub total: u64,
+    #[next]
+    pub total_next: Next<u64>,
+    #[state(default = false)]
+    pub seeded: bool,
+    #[next]
+    pub seeded_next: Next<bool>,
+    #[pending]
+    pub req: Pending<u64>,
+    #[pending(vis = bypass)]
+    pub batch: PendingBatch<u64, 3>,
+    #[pending(vis = bypass)]
+    pub staging: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+
+impl FreedSegStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl FreedSegStage {
+    #[once]
+    pub fn seed_once(&mut self) {
+        if !self.seeded {
+            self.req.set(7);
+            self.seeded_next.set(true);
+        }
+    }
+
+    #[callee(rdy = self.req.valid())]
+    pub fn refill(&mut self, v: u64) {
+        let old = self.req.consume();
+        self.req.set(v.wrapping_add(old));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn seg(&mut self, v: u64) {
+        self.batch.push(v);
+        let mut sum = 0u64;
+        for x in self.batch.drain() {
+            sum = sum.wrapping_add(x);
+        }
+        self.staging.set(sum);
+        self.batch.push(v.wrapping_add(1));
+        self.batch.push(v.wrapping_add(2));
+    }
+
+    #[once]
+    pub fn process(&mut self) {
+        if self.staging.valid() {
+            let sum = self.staging.consume();
+            self.total_next.set(self.total.wrapping_add(sum));
+        }
+        if self.req.valid() {
+            let v = self.req.peek();
+            let _ = self.send.try_call(v);
+        }
+    }
+}
+// ---- P3 hole shapes: consume-before-set, drain-before-push,
+// next-peek, tuple-struct value. `replace` frees its slot on
+// every path before setting it, so derived ready excludes the
+// slot-free condition (ready stays high with the slot full);
+// `flush_push` drains its batch before pushing, so derived ready
+// excludes the batch-full condition. `process` peeks (does not
+// take) the standalone Next bonus latched the same cycle. ----
+
+#[derive(Clone, Copy)]
+pub struct Wrap(pub u64, pub u32);
+
+#[cl_component(synth)]
+pub struct HoleStage {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[pending(vis = bypass)]
+    pub batch: PendingBatch<u64, 4>,
+    #[pending(vis = bypass)]
+    pub bonus_req: Pending<u64>,
+    #[next]
+    pub bonus: Next<u64>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+
+impl HoleStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl HoleStage {
+    #[callee(vis = bypass)]
+    pub fn replace(&mut self, v: u64) -> Option<u64> {
+        let old = self.req.try_consume();
+        self.req.set(v);
+        old
+    }
+
+    #[callee(vis = bypass)]
+    pub fn flush_push(&mut self, v: u64) -> u64 {
+        let mut sum = 0u64;
+        for x in self.batch.drain() {
+            sum = sum.wrapping_add(x);
+        }
+        self.batch.push(v);
+        self.batch.push(v.wrapping_add(1));
+        self.batch.push(v.wrapping_add(2));
+        self.batch.push(v.wrapping_add(3));
+        sum
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_bonus(&mut self, v: u64) {
+        self.bonus_req.set(v);
+    }
+
+    #[once]
+    pub fn latch_bonus(&mut self) {
+        if self.bonus_req.valid() {
+            let v = self.bonus_req.consume();
+            self.bonus.set(v);
+        }
+    }
+
+    #[once]
+    pub fn process(&mut self) {
+        if !self.req.valid() {
+            return;
+        }
+        let b = if self.bonus.valid() {
+            self.bonus.peek()
+        } else {
+            0
+        };
+        let w = Wrap(self.req.peek().wrapping_add(b), 7);
+        let _ = self.send.try_call(w.0.wrapping_add(w.1 as u64));
+    }
+}
+
+// ---- Integer `!` (bitwise, not logical) + bit-count family.
+// Regression: `!u32` must lower to SV `~`, not `!` (which would
+// truncate to one bit); directed values carry high bits. ----
+
+pub const INT_MASK: u32 = !0x8000_0000;
+
+#[cl_component(synth)]
+pub struct IntStage {
+    #[state(default = 0)]
+    pub acc: u64,
+    #[next]
+    pub acc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, ()>,
+}
+
+impl IntStage {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl IntStage {
+    #[callee(vis = bypass)]
+    pub fn eval(&mut self, v: u64) {
+        self.req.set(v);
+    }
+
+    #[once]
+    pub fn process(&mut self) {
+        if !self.req.valid() {
+            return;
+        }
+        let v = self.req.consume();
+        let a = !(v as u32);
+        let b = !((v >> 32) as i32);
+        let c = !v;
+        let d = v.count_ones() as u64;
+        let e = (v as u32).leading_zeros() as u64;
+        let f = v.trailing_zeros() as u64;
+        let g = (v as u16).count_zeros() as u64;
+        let h = if v == 0 { 0 } else { v.ilog2() as u64 };
+        let i = v.rotate_left(13) ^ v.rotate_right(7);
+        let j = (v as u32).swap_bytes() as u64;
+        let flag = !(v == 0);
+        self.acc_next.set(self.acc.wrapping_add(c));
+        let out = (a & INT_MASK) as u64
+            ^ ((b as u32 as u64) << 32)
+            ^ c
+            ^ (d << 8)
+            ^ (e << 16)
+            ^ (f << 24)
+            ^ (g << 40)
+            ^ (h << 48)
+            ^ i
+            ^ (j << 32)
+            ^ (flag as u64)
+            ^ self.acc;
+        let _ = self.send.try_call(out);
+    }
+}

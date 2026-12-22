@@ -57,11 +57,46 @@
 //! several sites to one method, via `method_sites` in the config —
 //! sites chain in program order inside the callee), and one per
 //! textual `call`/`try_call`/`rdy` site on each `#[caller]` field.
-//! Faults (overflow, OOB index, shift, div-by-zero, contract
-//! violations, Poison init) become generated assertions sampled at
-//! the clock edge under `` `ifdef RATCHET_SV_ASSERT `` (D3/D5);
-//! synthesis wraps. Div/mod sites are collected into the mandatory
-//! cost report (D4).
+//! Div/mod sites are collected into the mandatory cost report
+//! (D4), including compound-assign and wrapping/checked forms.
+//!
+//! # Fault assertions (D3/D5)
+//!
+//! Every CL fault site (plain-integer overflow including unsigned
+//! negation, shift amount, div/mod by zero and MIN/-1, OOB index,
+//! slot/batch/next contract violations, Poison init, `call` with
+//! `rdy` false, caller-site re-evaluation, `assert!` family,
+//! `panic!` family, `unwrap`/`expect` on `None`, `clamp` with
+//! lo > hi, match fallthrough) drives a bool temp named
+//! `a_<class>_<action>_<n>` holding the pass condition at its
+//! program point (default pass, so untaken branches and
+//! not-fired callees do not fire; guard faults are gated by the
+//! callee `valid`). Define `RATCHET_SV_ASSERT` for simulation or
+//! formal: a sampling block at the end of each module asserts
+//! every temp at the posedge, grouped by fault class, with the
+//! `$fatal` label naming `[<class>]` and the site; reset-phase
+//! temps (initial-COMMIT faults) sample while `rst` is held.
+//! Each `assert` is paired with an `if (!temp) $fatal` so
+//! simulation fires without a tool assertion-enable flag
+//! (Verilator ignores immediate assertions unless built with
+//! `--assert`). Without the define there is no sampling block:
+//! the temps are dead combinational logic synthesis prunes, and
+//! arithmetic wraps/truncates. The audit table (every fault
+//! class vs assertion presence, including the legal no-assert
+//! forms: Next double-set within the single writer, batch
+//! drain/clear of an empty batch, Bits wrapping arithmetic) is
+//! in `docs/SV_P1_LEDGER.md` §Fault assertions; negative tests
+//! are `crates/ratchet-sv/tests/assertions.rs`.
+//! 
+//! A declared blackbox component (D8) emits the same port groups
+//! as a shell with stub assigns: callee groups per method/family/
+//! site, caller groups per textual site in CL schedule + program
+//! order (`rdy` sites ready-only), and no group for a zero-site
+//! caller field, which is a forwarded interface. The external
+//! body owes the guard/vis semantics: callee `ready` is the guard
+//! conjoined with the derived slot/batch-free condition at the
+//! callee's schedule point, and `ret` is meaningful when a site
+//! fires (synth modules drive `ret = 0` when not firing).
 //!
 //! [`emit`] is single-component; [`emit_design`] (P2) elaborates a
 //! hierarchy: `CompHandle` child fields (scalar, array, frozen

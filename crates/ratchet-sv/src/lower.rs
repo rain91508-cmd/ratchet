@@ -311,6 +311,9 @@ impl<'w> Resolver<'w> {
                 }
                 Ok(Ty::Array(Box::new(elem), len as usize))
             }
+            Type::Slice(_) => err(
+                "slice type &[T] as a declared type is a named hole (capacity is not in the type; bind `let s = self.batch.as_slice();` without annotation)",
+            ),
             Type::Never(_) => Ok(Ty::Unit),
             Type::Path(p) => {
                 let seg = p.path.segments.last().unwrap();
@@ -364,14 +367,19 @@ impl<'w> Resolver<'w> {
                     "Next" => Ok(Ty::Next(Box::new(one_arg(&name, args)?))),
                     "Poison" => Ok(Ty::Poison(Box::new(one_arg(&name, args)?))),
                     "Option" => Ok(Ty::Option(Box::new(one_arg(&name, args)?))),
-                    "PendingBatch" => {
+                    "PendingBatch" | "BatchDrain" => {
                         let cap = consts.first().copied().ok_or_else(|| {
                             EmitError("PendingBatch<T, N> needs a const capacity".into())
                         })?;
                         if cap < 1 {
                             return err("PendingBatch capacity must be >= 1");
                         }
-                        Ok(Ty::Batch(Box::new(one_arg(&name, args)?), cap as usize))
+                        let elem = Box::new(one_arg(&name, args)?);
+                        if name == "BatchDrain" {
+                            Ok(Ty::Drain(elem, cap as usize))
+                        } else {
+                            Ok(Ty::Batch(elem, cap as usize))
+                        }
                     }
                     "Caller" => {
                         if args.len() != 2 {
@@ -543,10 +551,25 @@ pub enum Shape {
     Batch {
         elem: Ty,
         cap: usize,
+        /// Number of batches (`[PendingBatch<T, N>; M]` /
+        /// `Vec<PendingBatch<T, N>>` frozen length; 1 if single).
+        /// Version vars pack per-element counts/entries exactly as
+        /// the pending-slot array packs valid/consumed/payload.
+        len: usize,
+        single: bool,
     },
     Next {
         elem: Ty,
         paired: Option<String>,
+        /// Number of next cells (`[Next<T>; N]` / `Vec<Next<T>>`
+        /// frozen length; 1 if single). Valid bits and values pack
+        /// per element like a pending-slot array.
+        len: usize,
+        single: bool,
+        /// `Vec<Next<T>>` form: CL pairing is array-only, so a
+        /// `_next` Vec with a same-name state field is a mismatch
+        /// error, never a pairing.
+        vec_form: bool,
     },
     Caller {
         arg: Ty,
@@ -572,6 +595,25 @@ pub struct Field {
 impl Field {
     pub fn is_batch(&self) -> bool {
         matches!(self.shape, Shape::Batch { .. })
+    }
+    /// Element count for array-shaped pending/batch/next fields.
+    pub fn elem_len(&self) -> usize {
+        match &self.shape {
+            Shape::Pending { len, .. }
+            | Shape::Batch { len, .. }
+            | Shape::Next { len, .. }
+            | Shape::Caller { len, .. } => *len,
+            _ => 1,
+        }
+    }
+    pub fn is_single(&self) -> bool {
+        match &self.shape {
+            Shape::Pending { single, .. }
+            | Shape::Batch { single, .. }
+            | Shape::Next { single, .. }
+            | Shape::Caller { single, .. } => *single,
+            _ => true,
+        }
     }
 }
 
@@ -624,6 +666,85 @@ fn check_no_usize(ty: &Ty, what: &str) -> Result<(), EmitError> {
     Ok(())
 }
 
+/// Parse `PendingBatch<T, N>` (syn puts a bare const ident `N` in
+/// the type arguments): element type + capacity.
+fn parse_batch_type(
+    resolver: &Resolver,
+    ty: &Type,
+    subst: &Subst,
+    field: &str,
+) -> Result<Option<(Ty, usize)>, EmitError> {
+    let (head, args, consts) = type_head(ty).unwrap_or_default();
+    if head != "PendingBatch" {
+        return Ok(None);
+    }
+    if !(args.len() == 1 && consts.len() == 1 || args.len() == 2 && consts.is_empty()) {
+        return err(format!(
+            "batch field {field}: type must be PendingBatch<T, N>"
+        ));
+    }
+    let elem = resolver.resolve_type(&args[0], subst)?;
+    check_no_usize(&elem, &format!("batch field {field}"))?;
+    let cap_expr = if consts.len() == 1 {
+        consts[0].clone()
+    } else {
+        match &args[1] {
+            Type::Path(p) => Expr::Path(syn::ExprPath {
+                attrs: Vec::new(),
+                qself: None,
+                path: p.path.clone(),
+            }),
+            _ => return err(format!("batch field {field}: capacity not constant")),
+        }
+    };
+    let cap = resolver.const_eval(&cap_expr, subst).ok_or_else(|| {
+        EmitError(format!("batch field {field}: capacity not constant"))
+    })?;
+    if cap < 1 {
+        return err(format!("batch field {field}: capacity must be >= 1"));
+    }
+    Ok(Some((elem, cap as usize)))
+}
+
+/// Container form of a field type: element type, element count,
+/// single flag, Vec flag. `[E; N]` and frozen `Vec<E>` (length from
+/// `field_lengths`) are the array forms; anything else is single.
+fn container_form(
+    resolver: &Resolver,
+    cfg: &EmitConfig,
+    ty: &Type,
+    subst: &Subst,
+    field: &str,
+    class: &str,
+) -> Result<(Type, usize, bool, bool), EmitError> {
+    if let Type::Array(a) = ty {
+        let len = resolver.const_eval(&a.len, subst).ok_or_else(|| {
+            EmitError(format!("{class} field {field}: array length not constant"))
+        })?;
+        if len < 1 {
+            return err(format!(
+                "{class} field {field}: array length must be >= 1 (zero-length batch/next arrays are a named hole)"
+            ));
+        }
+        return Ok(((*a.elem).clone(), len as usize, false, false));
+    }
+    let (head, args, _) = type_head(ty).unwrap_or_default();
+    if head == "Vec" && args.len() == 1 {
+        let len = cfg.field_lengths.get(field).copied().ok_or_else(|| {
+            EmitError(format!(
+                "{class} field {field}: frozen Vec needs field_lengths[\"{field}\"] in EmitConfig (elaboration length)"
+            ))
+        })?;
+        if len < 1 {
+            return err(format!(
+                "{class} field {field}: frozen Vec length must be >= 1"
+            ));
+        }
+        return Ok((args[0].clone(), len, false, true));
+    }
+    Ok((ty.clone(), 1, true, false))
+}
+
 pub fn build_model<'w>(
     world: &'w World,
     cfg: &'w EmitConfig,
@@ -656,126 +777,51 @@ pub fn build_model<'w>(
         let shape = match fd.class {
             FieldClass::Pending => {
                 // Pending<T> | [Pending<T>; N] | Vec<Pending<T>> |
-                // PendingBatch<T, N>
-                if let Type::Array(a) = &fd.ty {
-                    let (head, args, _) = type_head(&a.elem).unwrap_or_default();
+                // PendingBatch<T, N> | [PendingBatch<T, N>; M] |
+                // Vec<PendingBatch<T, N>>
+                let (elem_ty, len, single, _vec) =
+                    container_form(&resolver, cfg, &fd.ty, &subst, &fd.name, "pending")?;
+                if let Some((elem, cap)) =
+                    parse_batch_type(&resolver, &elem_ty, &subst, &fd.name)?
+                {
+                    Shape::Batch {
+                        elem,
+                        cap,
+                        len,
+                        single,
+                    }
+                } else {
+                    let (head, args, _) = type_head(&elem_ty).unwrap_or_default();
                     if head == "Pending" && args.len() == 1 {
                         let elem = resolver.resolve_type(&args[0], &subst)?;
                         check_no_usize(&elem, &format!("pending field {}", fd.name))?;
-                        let len = resolver.const_eval(&a.len, &subst).ok_or_else(|| {
-                            EmitError(format!(
-                                "pending field {}: array length not constant",
-                                fd.name
-                            ))
-                        })? as usize;
-                        Shape::Pending {
-                            elem,
-                            len,
-                            single: false,
-                        }
-                    } else if head == "PendingBatch" {
-                        return err(format!(
-                            "pending field {}: array of PendingBatch is a named hole (single batch only)",
-                            fd.name
-                        ));
+                        Shape::Pending { elem, len, single }
                     } else {
                         return err(format!(
-                            "pending field {}: #[pending] array elements must be Pending<T>",
+                            "pending field {}: type must be Pending<T>, [Pending<T>; N], Vec<Pending<T>>, PendingBatch<T, N>, [PendingBatch<T, N>; M], or Vec<PendingBatch<T, N>>",
                             fd.name
                         ));
-                    }
-                } else {
-                    let (head, args, consts) = type_head(&fd.ty).unwrap_or_default();
-                    match head.as_str() {
-                        "Pending" if args.len() == 1 => {
-                            let elem = resolver.resolve_type(&args[0], &subst)?;
-                            check_no_usize(&elem, &format!("pending field {}", fd.name))?;
-                            Shape::Pending { elem, len: 1, single: true }
-                        }
-                        "PendingBatch"
-                            if args.len() == 1 && consts.len() == 1
-                                || args.len() == 2 && consts.is_empty() =>
-                        {
-                            let elem = resolver.resolve_type(&args[0], &subst)?;
-                            check_no_usize(&elem, &format!("batch field {}", fd.name))?;
-                            // `PendingBatch<T, N>`: syn puts the
-                            // bare const ident N in the type args.
-                            let cap_expr = if consts.len() == 1 {
-                                consts[0].clone()
-                            } else {
-                                match &args[1] {
-                                    Type::Path(p) => Expr::Path(syn::ExprPath {
-                                        attrs: Vec::new(),
-                                        qself: None,
-                                        path: p.path.clone(),
-                                    }),
-                                    _ => {
-                                        return err(format!(
-                                            "batch field {}: capacity not constant",
-                                            fd.name
-                                        ))
-                                    }
-                                }
-                            };
-                            let cap = resolver
-                                .const_eval(&cap_expr, &subst)
-                                .ok_or_else(|| {
-                                    EmitError(format!(
-                                        "batch field {}: capacity not constant",
-                                        fd.name
-                                    ))
-                                })? as usize;
-                            Shape::Batch { elem, cap }
-                        }
-                        "Vec" if args.len() == 1 => {
-                            let (h2, a2, _) = type_head(&args[0]).unwrap_or_default();
-                            if h2 == "Pending" && a2.len() == 1 {
-                                let elem = resolver.resolve_type(&a2[0], &subst)?;
-                                check_no_usize(
-                                    &elem,
-                                    &format!("pending field {}", fd.name),
-                                )?;
-                                let len = cfg
-                                    .field_lengths
-                                    .get(&fd.name)
-                                    .copied()
-                                    .ok_or_else(|| {
-                                        EmitError(format!(
-                                            "pending field {}: frozen Vec<Pending<T>> needs field_lengths[\"{}\"] in EmitConfig (elaboration length)",
-                                            fd.name, fd.name
-                                        ))
-                                    })?;
-                                Shape::Pending { elem, len, single: false }
-                            } else if h2 == "PendingBatch" {
-                                return err(format!(
-                                    "pending field {}: Vec<PendingBatch> is a named hole",
-                                    fd.name
-                                ));
-                            } else {
-                                return err(format!(
-                                    "pending field {}: frozen Vec element must be Pending<T>",
-                                    fd.name
-                                ));
-                            }
-                        }
-                        _ => {
-                            return err(format!(
-                                "pending field {}: type must be Pending<T>, [Pending<T>; N], Vec<Pending<T>>, or PendingBatch<T, N>",
-                                fd.name
-                            ))
-                        }
                     }
                 }
             }
             FieldClass::Next => {
-                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                // Next<T> | [Next<T>; N] | Vec<Next<T>>
+                let (elem_ty, len, single, vec_form) =
+                    container_form(&resolver, cfg, &fd.ty, &subst, &fd.name, "next")?;
+                let (head, args, _) = type_head(&elem_ty).unwrap_or_default();
                 if head == "Next" && args.len() == 1 {
                     let elem = resolver.resolve_type(&args[0], &subst)?;
                     check_no_usize(&elem, &format!("next field {}", fd.name))?;
-                    Shape::Next { elem, paired: None }
+                    Shape::Next {
+                        elem,
+                        paired: None,
+                        len,
+                        single,
+                        vec_form,
+                    }
                 } else {
                     return err(format!(
-                        "next field {}: type must be Next<T> (array of Next is a named hole)",
+                        "next field {}: type must be Next<T>, [Next<T>; N], or Vec<Next<T>>",
                         fd.name
                     ));
                 }
@@ -879,24 +925,46 @@ pub fn build_model<'w>(
             shape,
         });
     }
-    // Next pairing by name: x_next pairs with state x of same type.
+    // Next pairing by name and shape (CL §1): `x_next: Next<T>`
+    // pairs with state `x: T`; `x_next: [Next<T>; N]` pairs
+    // elementwise with state `x: [T; N]`. A same-name state field
+    // with a mismatched shape (including a Vec next form, which CL
+    // never pairs) is an error, never silent non-pairing.
     for i in 0..fields.len() {
-        if let Shape::Next { elem, .. } = &fields[i].shape {
-            if let Some(base) = fields[i].name.strip_suffix("_next") {
-                let paired = fields.iter().find(|f| {
-                    f.name == base && matches!(&f.shape, Shape::State { ty, .. } if ty == elem)
-                });
-                if let Some(p) = paired {
-                    let pname = p.name.clone();
-                    if let Shape::Next { paired, .. } = &mut fields[i].shape {
-                        *paired = Some(pname);
-                    }
-                } else if fields.iter().any(|f| f.name == base) {
-                    return err(format!(
-                        "next field {}: paired state field {base} exists with mismatched type (elaboration error in CL, never silent non-pairing)",
-                        fields[i].name
-                    ));
+        let (elem, len, single, vec_form) = match &fields[i].shape {
+            Shape::Next {
+                elem,
+                len,
+                single,
+                vec_form,
+                ..
+            } => (elem.clone(), *len, *single, *vec_form),
+            _ => continue,
+        };
+        if let Some(base) = fields[i].name.strip_suffix("_next") {
+            let want = if single {
+                elem.clone()
+            } else {
+                Ty::Array(Box::new(elem.clone()), len)
+            };
+            let paired = if vec_form {
+                None
+            } else {
+                fields.iter().find(|f| {
+                    f.name == base
+                        && matches!(&f.shape, Shape::State { ty, .. } if *ty == want)
+                })
+            };
+            if let Some(p) = paired {
+                let pname = p.name.clone();
+                if let Shape::Next { paired, .. } = &mut fields[i].shape {
+                    *paired = Some(pname);
                 }
+            } else if fields.iter().any(|f| f.name == base) {
+                return err(format!(
+                    "next field {}: paired state field {base} exists with mismatched type (elaboration error in CL, never silent non-pairing)",
+                    fields[i].name
+                ));
             }
         }
     }
@@ -986,11 +1054,55 @@ impl Ops {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ElemKind {
     Whole,
     Lit(usize),
     Family,
+}
+
+/// One set/push/free operation in scan order, for derived-rdy
+/// computation. Mirrors the CL derivation (`ratchet-derive`
+/// `op_seq`): `top` marks a top-level statement position (direct
+/// statement / let initializer / for-loop header, through
+/// parens), which is the dominance approximation §3 uses for
+/// consume-before-set and drain-separated batch segments.
+/// `group` separates the action body (0) from each inlined
+/// `&mut`-helper / plain-method expansion: CL charges a helper's
+/// pushes and consume-before-set through its descriptor as an
+/// independent conjunct, so a free inside a helper never frees a
+/// set in the caller and vice versa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqOp {
+    Set,
+    Push,
+    Drain,
+    TryConsume,
+    Consume,
+}
+
+#[derive(Clone, Debug)]
+pub struct SeqEntry {
+    pub field: String,
+    pub elem: ElemKind,
+    pub op: SeqOp,
+    pub top: bool,
+    pub group: usize,
+}
+
+/// Touch kinds for observable-pair ambiguity (§5), mirroring CL
+/// `OpKind`: set/push, payload write, consume/drain, and the read
+/// kinds. Recorded per element so distinct array elements do not
+/// falsely alias (CL SlotKey overlaps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchKind {
+    Set,
+    Payload,
+    Consume,
+    ValidTest,
+    Peek,
+    ConsumedTest,
+    ControlTest,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -998,11 +1110,12 @@ pub struct BodySummary {
     pub ops: BTreeMap<String, Ops>,
     /// Set-write elements per field (derived rdy).
     pub set_elems: BTreeMap<String, Vec<ElemKind>>,
-    /// Push sites per batch field (derived rdy capacity).
-    pub push_sites: BTreeMap<String, usize>,
-    /// Slots/batches freed on every path before set/push
-    /// (top-level dominating try_consume/drain; §3).
-    pub freed_before_set: BTreeSet<String>,
+    pub op_seq: Vec<SeqEntry>,
+    /// `valid()` tests per field/element (guard-implies-valid
+    /// consume-before-set, §3).
+    pub valid_elems: Vec<(String, ElemKind)>,
+    pub touches: Vec<(String, ElemKind, TouchKind)>,
+    pub next_group: usize,
 }
 
 impl BodySummary {
@@ -1019,12 +1132,42 @@ impl BodySummary {
                 .or_default()
                 .extend(es.iter().copied());
         }
-        for (f, n) in &o.push_sites {
-            *self.push_sites.entry(f.clone()).or_insert(0) += n;
+        self.op_seq.extend(o.op_seq.iter().cloned());
+        self.valid_elems.extend(o.valid_elems.iter().cloned());
+        self.touches.extend(o.touches.iter().cloned());
+        self.next_group = self.next_group.max(o.next_group);
+    }
+    /// Merge an inlined helper/plain-method body: its op_seq gets
+    /// fresh group ids so derived-rdy treats it as the independent
+    /// descriptor conjunct CL computes (see SeqEntry).
+    pub fn merge_expansion(&mut self, o: &BodySummary) {
+        for (f, ops) in &o.ops {
+            self.op(f).merge(ops);
         }
-        for f in &o.freed_before_set {
-            self.freed_before_set.insert(f.clone());
+        for (f, es) in &o.set_elems {
+            self.set_elems
+                .entry(f.clone())
+                .or_default()
+                .extend(es.iter().copied());
         }
+        self.valid_elems.extend(o.valid_elems.iter().cloned());
+        self.touches.extend(o.touches.iter().cloned());
+        let base = self.next_group + 1;
+        for e in &o.op_seq {
+            let mut e = e.clone();
+            e.group += base;
+            self.op_seq.push(e);
+        }
+        self.next_group = base + o.next_group;
+    }
+    pub fn record(&mut self, field: &str, elem: ElemKind, op: SeqOp, top: bool) {
+        self.op_seq.push(SeqEntry {
+            field: field.to_string(),
+            elem,
+            op,
+            top,
+            group: 0,
+        });
     }
 }
 
@@ -1032,7 +1175,7 @@ impl BodySummary {
 /// `self.f[idx]`, or a helper `&mut` parameter alias.
 fn field_ref(
     e: &Expr,
-    aliases: &HashMap<String, String>,
+    aliases: &HashMap<String, (String, ElemKind)>,
     family_param: Option<&str>,
 ) -> Option<(String, ElemKind)> {
     match e {
@@ -1047,6 +1190,10 @@ fn field_ref(
             None
         }
         Expr::Index(ix) => {
+            // `batches[i][j]`: the element is i, j is the entry.
+            if let Expr::Index(_) = &*ix.expr {
+                return field_ref(&ix.expr, aliases, family_param);
+            }
             let (field, _) = field_ref(&ix.expr, aliases, family_param)?;
             let elem = match &*ix.index {
                 Expr::Lit(l) => match &l.lit {
@@ -1078,8 +1225,8 @@ fn field_ref(
         Expr::Path(p) => {
             if p.path.segments.len() == 1 {
                 let name = p.path.segments[0].ident.to_string();
-                if let Some(field) = aliases.get(&name) {
-                    return Some((field.clone(), ElemKind::Whole));
+                if let Some((field, elem)) = aliases.get(&name) {
+                    return Some((field.clone(), *elem));
                 }
             }
             None
@@ -1101,68 +1248,59 @@ impl<'w> Scanner<'w> {
     pub fn scan_block(
         &self,
         block: &syn::Block,
-        aliases: &HashMap<String, String>,
+        aliases: &HashMap<String, (String, ElemKind)>,
         family_param: Option<&str>,
+    ) -> BodySummary {
+        self.scan_block_top(block, aliases, family_param, true)
+    }
+
+    fn scan_block_top(
+        &self,
+        block: &syn::Block,
+        aliases: &HashMap<String, (String, ElemKind)>,
+        family_param: Option<&str>,
+        top: bool,
     ) -> BodySummary {
         let mut sum = BodySummary::default();
         for stmt in &block.stmts {
-            self.scan_stmt(stmt, aliases, family_param, &mut sum);
+            self.scan_stmt(stmt, aliases, family_param, top, &mut sum);
         }
-        // Freed-before-set: top-level dominating try_consume /
-        // drain / clear statements before any set/push on the field.
-        let mut freed: BTreeSet<String> = BTreeSet::new();
-        let mut set_seen: BTreeSet<String> = BTreeSet::new();
-        for stmt in &block.stmts {
-            let mut s = BodySummary::default();
-            self.scan_stmt(stmt, aliases, family_param, &mut s);
-            for (f, ops) in &s.ops {
-                if (ops.set || ops.push) && !set_seen.contains(f) {
-                    set_seen.insert(f.clone());
-                }
-            }
-            // A top-level statement that is exactly a try_consume /
-            // drain / clear (possibly in a let / for header) frees.
-            if let Some(f) = top_level_free(stmt, aliases, family_param) {
-                if !set_seen.contains(&f) {
-                    freed.insert(f);
-                }
-            }
-        }
-        sum.freed_before_set = freed;
         sum
     }
 
     fn scan_stmt(
         &self,
         stmt: &Stmt,
-        aliases: &HashMap<String, String>,
+        aliases: &HashMap<String, (String, ElemKind)>,
         family_param: Option<&str>,
+        top: bool,
         sum: &mut BodySummary,
     ) {
         match stmt {
-            Stmt::Expr(e, _) => self.scan_expr(e, aliases, family_param, sum),
+            Stmt::Expr(e, _) => self.scan_expr(e, aliases, family_param, top, sum),
             Stmt::Local(l) => {
                 if let Some(init) = &l.init {
-                    self.scan_expr(&init.expr, aliases, family_param, sum);
+                    self.scan_expr(&init.expr, aliases, family_param, top, sum);
                     if let Some((_, diverge)) = &init.diverge {
-                        self.scan_expr(diverge, aliases, family_param, sum);
+                        self.scan_expr(diverge, aliases, family_param, false, sum);
                     }
                 }
             }
             Stmt::Macro(m) => {
                 if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
-                    self.scan_expr(&e, aliases, family_param, sum);
+                    self.scan_expr(&e, aliases, family_param, false, sum);
                 }
             }
             Stmt::Item(_) => {}
         }
     }
 
-    fn scan_expr(
+    pub fn scan_expr(
         &self,
         e: &Expr,
-        aliases: &HashMap<String, String>,
+        aliases: &HashMap<String, (String, ElemKind)>,
         family_param: Option<&str>,
+        top: bool,
         sum: &mut BodySummary,
     ) {
         match e {
@@ -1177,29 +1315,66 @@ impl<'w> Scanner<'w> {
                             ops.set = true;
                             ops.next_set = true;
                             sum.set_elems.entry(field.clone()).or_default().push(elem);
+                            sum.record(&field, elem, SeqOp::Set, top);
+                            sum.touches.push((field.clone(), elem, TouchKind::Set));
                         }
-                        "consume" | "try_consume" => ops.consume = true,
+                        "consume" => {
+                            ops.consume = true;
+                            sum.record(&field, elem, SeqOp::Consume, top);
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::Consume));
+                        }
+                        "try_consume" => {
+                            ops.consume = true;
+                            sum.record(&field, elem, SeqOp::TryConsume, top);
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::Consume));
+                        }
                         "peek" => {
                             ops.peek = true;
                             ops.next_read = true;
+                            sum.touches.push((field.clone(), elem, TouchKind::Peek));
                         }
-                        "peek_mut" => ops.payload_write = true,
+                        "peek_mut" => {
+                            ops.payload_write = true;
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::Payload));
+                        }
                         "valid" => {
                             ops.valid_test = true;
                             ops.next_read = true;
+                            sum.valid_elems.push((field.clone(), elem));
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::ValidTest));
                         }
-                        "consumed" => ops.consumed_test = true,
+                        "consumed" => {
+                            ops.consumed_test = true;
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::ConsumedTest));
+                        }
                         "push" => {
                             ops.push = true;
                             ops.set = true;
-                            *sum.push_sites.entry(field.clone()).or_insert(0) += 1;
+                            sum.set_elems.entry(field.clone()).or_default().push(elem);
+                            sum.record(&field, elem, SeqOp::Push, top);
+                            sum.touches.push((field.clone(), elem, TouchKind::Set));
                         }
                         "drain" | "clear" => {
                             ops.drain = true;
                             ops.consume = true;
+                            sum.record(&field, elem, SeqOp::Drain, top);
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::Consume));
                         }
-                        "len" | "is_empty" | "is_full" | "capacity" => ops.len_test = true,
-                        "as_slice" | "iter" => ops.entry_read = true,
+                        "len" | "is_empty" | "is_full" | "capacity" => {
+                            ops.len_test = true;
+                            sum.touches
+                                .push((field.clone(), elem, TouchKind::ControlTest));
+                        }
+                        "as_slice" | "iter" => {
+                            ops.entry_read = true;
+                            sum.touches.push((field.clone(), elem, TouchKind::Peek));
+                        }
                         "take" => {
                             ops.next_take = true;
                             ops.consume = true;
@@ -1209,7 +1384,7 @@ impl<'w> Scanner<'w> {
                         _ => {}
                     }
                     for a in &mc.args {
-                        self.scan_expr(a, aliases, family_param, sum);
+                        self.scan_expr(a, aliases, family_param, false, sum);
                     }
                     return;
                 }
@@ -1228,13 +1403,13 @@ impl<'w> Scanner<'w> {
                                 depth: self.depth + 1,
                             };
                             let s = sub.scan_block(&m.block, aliases, family_param);
-                            sum.merge(&s);
+                            sum.merge_expansion(&s);
                         }
                     }
                 }
-                self.scan_expr(&mc.receiver, aliases, family_param, sum);
+                self.scan_expr(&mc.receiver, aliases, family_param, false, sum);
                 for a in &mc.args {
-                    self.scan_expr(a, aliases, family_param, sum);
+                    self.scan_expr(a, aliases, family_param, false, sum);
                 }
             }
             Expr::Call(c) => {
@@ -1257,9 +1432,11 @@ impl<'w> Scanner<'w> {
                                 })
                                 .collect();
                             for (param, arg) in params.iter().zip(c.args.iter()) {
-                                if let Some((field, _)) = field_ref(arg, aliases, family_param) {
-                                    sub_aliases.insert(param.clone(), field);
-                                }
+                                if let Some((field, elem)) =
+                                field_ref(arg, aliases, family_param)
+                            {
+                                sub_aliases.insert(param.clone(), (field, elem));
+                            }
                             }
                             let sub = Scanner {
                                 world: self.world,
@@ -1267,17 +1444,17 @@ impl<'w> Scanner<'w> {
                                 depth: self.depth + 1,
                             };
                             let s = sub.scan_block(&f.block, &sub_aliases, None);
-                            sum.merge(&s);
+                            sum.merge_expansion(&s);
                             for a in &c.args {
-                                self.scan_expr(a, aliases, family_param, sum);
+                                self.scan_expr(a, aliases, family_param, false, sum);
                             }
                             return;
                         }
                     }
                 }
-                self.scan_expr(&c.func, aliases, family_param, sum);
+                self.scan_expr(&c.func, aliases, family_param, false, sum);
                 for a in &c.args {
-                    self.scan_expr(a, aliases, family_param, sum);
+                    self.scan_expr(a, aliases, family_param, false, sum);
                 }
             }
             Expr::Assign(a) => {
@@ -1287,10 +1464,12 @@ impl<'w> Scanner<'w> {
                     ops.next_set = true;
                     ops.state_write = true;
                     sum.set_elems.entry(field.clone()).or_default().push(elem);
+                    sum.record(&field, elem, SeqOp::Set, top);
+                    sum.touches.push((field.clone(), elem, TouchKind::Set));
                 } else {
-                    self.scan_expr(&a.left, aliases, family_param, sum);
+                    self.scan_expr(&a.left, aliases, family_param, false, sum);
                 }
-                self.scan_expr(&a.right, aliases, family_param, sum);
+                self.scan_expr(&a.right, aliases, family_param, false, sum);
             }
             Expr::Binary(b) => {
                 // Compound assignment to a field: state write.
@@ -1313,91 +1492,92 @@ impl<'w> Scanner<'w> {
                         ops.state_read = true;
                     }
                 }
-                self.scan_expr(&b.left, aliases, family_param, sum);
-                self.scan_expr(&b.right, aliases, family_param, sum);
+                self.scan_expr(&b.left, aliases, family_param, false, sum);
+                self.scan_expr(&b.right, aliases, family_param, false, sum);
             }
             Expr::Field(f) => {
                 if let Some((field, _)) = field_ref(e, aliases, family_param) {
                     sum.op(&field).state_read = true;
                 } else {
-                    self.scan_expr(&f.base, aliases, family_param, sum);
+                    self.scan_expr(&f.base, aliases, family_param, false, sum);
                 }
             }
             Expr::Index(ix) => {
-                if let Some((field, _)) = field_ref(e, aliases, family_param) {
+                if let Some((field, elem)) = field_ref(e, aliases, family_param) {
                     let ops = sum.op(&field);
                     ops.entry_read = true;
                     ops.state_read = true;
+                    sum.touches.push((field.clone(), elem, TouchKind::Peek));
                 } else {
-                    self.scan_expr(&ix.expr, aliases, family_param, sum);
+                    self.scan_expr(&ix.expr, aliases, family_param, false, sum);
                 }
-                self.scan_expr(&ix.index, aliases, family_param, sum);
+                self.scan_expr(&ix.index, aliases, family_param, false, sum);
             }
             Expr::If(i) => {
-                self.scan_expr(&i.cond, aliases, family_param, sum);
-                let s = self.scan_block(&i.then_branch, aliases, family_param);
+                self.scan_expr(&i.cond, aliases, family_param, false, sum);
+                let s = self.scan_block_top(&i.then_branch, aliases, family_param, false);
                 sum.merge(&s);
                 if let Some((_, els)) = &i.else_branch {
-                    self.scan_expr(els, aliases, family_param, sum);
+                    self.scan_expr(els, aliases, family_param, false, sum);
                 }
             }
             Expr::Match(m) => {
-                self.scan_expr(&m.expr, aliases, family_param, sum);
+                self.scan_expr(&m.expr, aliases, family_param, false, sum);
                 for arm in &m.arms {
                     if let Some((_, g)) = &arm.guard {
-                        self.scan_expr(g, aliases, family_param, sum);
+                        self.scan_expr(g, aliases, family_param, false, sum);
                     }
-                    self.scan_expr(&arm.body, aliases, family_param, sum);
+                    self.scan_expr(&arm.body, aliases, family_param, false, sum);
                 }
             }
             Expr::Block(b) => {
-                let s = self.scan_block(&b.block, aliases, family_param);
+                let s = self.scan_block_top(&b.block, aliases, family_param, false);
                 sum.merge(&s);
             }
             Expr::While(w) => {
-                self.scan_expr(&w.cond, aliases, family_param, sum);
-                let s = self.scan_block(&w.body, aliases, family_param);
+                self.scan_expr(&w.cond, aliases, family_param, false, sum);
+                let s = self.scan_block_top(&w.body, aliases, family_param, false);
                 sum.merge(&s);
             }
             Expr::ForLoop(fl) => {
-                self.scan_expr(&fl.expr, aliases, family_param, sum);
-                let s = self.scan_block(&fl.body, aliases, family_param);
+                self.scan_expr(&fl.expr, aliases, family_param, top, sum);
+                let s = self.scan_block_top(&fl.body, aliases, family_param, false);
                 sum.merge(&s);
             }
             Expr::Loop(l) => {
-                let s = self.scan_block(&l.body, aliases, family_param);
+                let s = self.scan_block_top(&l.body, aliases, family_param, false);
                 sum.merge(&s);
             }
             Expr::Return(r) => {
                 if let Some(e) = &r.expr {
-                    self.scan_expr(e, aliases, family_param, sum);
+                    self.scan_expr(e, aliases, family_param, false, sum);
                 }
             }
-            Expr::Unary(u) => self.scan_expr(&u.expr, aliases, family_param, sum),
-            Expr::Cast(c) => self.scan_expr(&c.expr, aliases, family_param, sum),
-            Expr::Paren(p) => self.scan_expr(&p.expr, aliases, family_param, sum),
-            Expr::Group(g) => self.scan_expr(&g.expr, aliases, family_param, sum),
-            Expr::Reference(r) => self.scan_expr(&r.expr, aliases, family_param, sum),
+            Expr::Unary(u) => self.scan_expr(&u.expr, aliases, family_param, false, sum),
+            Expr::Cast(c) => self.scan_expr(&c.expr, aliases, family_param, false, sum),
+            Expr::Paren(p) => self.scan_expr(&p.expr, aliases, family_param, top, sum),
+            Expr::Group(g) => self.scan_expr(&g.expr, aliases, family_param, top, sum),
+            Expr::Reference(r) => self.scan_expr(&r.expr, aliases, family_param, false, sum),
             Expr::Tuple(t) => {
                 for e in &t.elems {
-                    self.scan_expr(e, aliases, family_param, sum);
+                    self.scan_expr(e, aliases, family_param, false, sum);
                 }
             }
             Expr::Array(a) => {
                 for e in &a.elems {
-                    self.scan_expr(e, aliases, family_param, sum);
+                    self.scan_expr(e, aliases, family_param, false, sum);
                 }
             }
             Expr::Repeat(r) => {
-                self.scan_expr(&r.expr, aliases, family_param, sum);
-                self.scan_expr(&r.len, aliases, family_param, sum);
+                self.scan_expr(&r.expr, aliases, family_param, false, sum);
+                self.scan_expr(&r.len, aliases, family_param, false, sum);
             }
             Expr::Struct(s) => {
                 for f in &s.fields {
-                    self.scan_expr(&f.expr, aliases, family_param, sum);
+                    self.scan_expr(&f.expr, aliases, family_param, false, sum);
                 }
                 if let Some(rest) = &s.rest {
-                    self.scan_expr(rest, aliases, family_param, sum);
+                    self.scan_expr(rest, aliases, family_param, false, sum);
                 }
             }
             Expr::Macro(m) => {
@@ -1407,42 +1587,17 @@ impl<'w> Scanner<'w> {
                         .parse2(m.mac.tokens.clone())
                 {
                     for a in &args {
-                        self.scan_expr(a, aliases, family_param, sum);
+                        self.scan_expr(a, aliases, family_param, false, sum);
                     }
                 }
             }
-            Expr::Try(t) => self.scan_expr(&t.expr, aliases, family_param, sum),
-            Expr::Let(l) => self.scan_expr(&l.expr, aliases, family_param, sum),
+            Expr::Try(t) => self.scan_expr(&t.expr, aliases, family_param, false, sum),
+            Expr::Let(l) => self.scan_expr(&l.expr, aliases, family_param, false, sum),
             _ => {}
         }
     }
 }
 
-fn top_level_free(
-    stmt: &Stmt,
-    aliases: &HashMap<String, String>,
-    family_param: Option<&str>,
-) -> Option<String> {
-    let e = match stmt {
-        Stmt::Expr(e, _) => Some(e.clone()),
-        Stmt::Local(l) => l.init.as_ref().map(|i| (*i.expr).clone()),
-        _ => None,
-    }?;
-    // for _ in self.batch.drain() { .. }
-    let inner = match &e {
-        Expr::ForLoop(fl) => Some((*fl.expr).clone()),
-        _ => Some(e.clone()),
-    }?;
-    if let Expr::MethodCall(mc) = &inner {
-        let m = mc.method.to_string();
-        if m == "try_consume" || m == "drain" || m == "clear" {
-            if let Some((field, _)) = field_ref(&mc.receiver, aliases, family_param) {
-                return Some(field);
-            }
-        }
-    }
-    None
-}
 
 /// Restrict a summary's ops to the field's actual class (the scan
 /// charges `set` to pending/next/state alike; class decides).
@@ -1598,6 +1753,20 @@ pub enum CallForm {
     Rdy,
 }
 
+/// One generated fault assertion (D3/D5): a bool temp named
+/// `a_<class>_<action>_<n>`, assigned the (pass) condition at the
+/// program point and sampled at the clock edge under
+/// `RATCHET_SV_ASSERT`. `class` is the CL fault class
+/// (`overflow`, `slot_set`, `poison_init`, ...); the sampling
+/// block groups assertions by class and the `$fatal` label
+/// carries `[<class>]` so a fired assertion names its class.
+#[derive(Clone, Debug)]
+pub struct AssertTemp {
+    pub name: String,
+    pub class: String,
+    pub label: String,
+}
+
 pub struct CallerSite {
     pub field: String,
     /// One port-group prefix per caller-array element (one entry
@@ -1632,10 +1801,10 @@ pub struct Emitter<'w> {
     pub once_defaults: Vec<String>,
     pub commit_defaults: Vec<String>,
     pub reset_defaults: Vec<String>,
-    pub assert_temps: Vec<(String, String)>,
+    pub assert_temps: Vec<AssertTemp>,
     /// Assertion temps from the reset-commit lowering, sampled
     /// while `rst` is asserted (a fault in the initial COMMIT).
-    pub reset_assert_temps: Vec<(String, String)>,
+    pub reset_assert_temps: Vec<AssertTemp>,
     /// Whether the reset-commit block is emitted (component has
     /// commit blocks and the mutation is off).
     pub reset_comb: bool,
@@ -1757,9 +1926,18 @@ impl<'w> Emitter<'w> {
 
     /// Generated assertion (D3/D5): a bool temp assigned the
     /// condition at this program point (default pass), sampled at
-    /// the clock edge under `RATCHET_SV_ASSERT`.
-    pub fn assert_cond(&mut self, env: &Env, cond: &str, msg: &str) {
-        let name = self.fresh("assert");
+    /// the clock edge under `RATCHET_SV_ASSERT`. The temp is
+    /// named `a_<class>_<action>_<n>` and the sampling block
+    /// groups by class; without the define the sampling block is
+    /// absent and the temps are dead combinational logic that
+    /// synthesis prunes (the module header documents this).
+    pub fn assert_cond_class(&mut self, env: &Env, class: &str, cond: &str, msg: &str) {
+        let action: String = env
+            .action
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let name = self.fresh(&format!("a_{class}_{action}"));
         self.decl(&name, 1);
         self.defaults_mut().push(format!("{name} = 1'b1;"));
         let gated = match &env.assert_gate {
@@ -1767,12 +1945,18 @@ impl<'w> Emitter<'w> {
             None => format!("({cond})"),
         };
         self.line(format!("{name} = {gated};"));
+        let temp = AssertTemp {
+            name,
+            class: class.to_string(),
+            label: msg.to_string(),
+        };
         if self.phase == Phase::ResetCommit {
-            self.reset_assert_temps.push((name, msg.to_string()));
+            self.reset_assert_temps.push(temp);
         } else {
-            self.assert_temps.push((name, msg.to_string()));
+            self.assert_temps.push(temp);
         }
         self.shape("generated-assertion");
+        self.shape(&format!("fault-assertion-{}", class.replace('_', "-")));
     }
 
     pub fn materialize(&mut self, v: Value) -> Value {
@@ -1819,34 +2003,96 @@ impl<'w> Emitter<'w> {
     pub fn bounds_assert(&mut self, env: &Env, idx: &Value, len: usize, what: &str) {
         if let Some(c) = const_of_expr(&idx.expr) {
             if c < 0 || c as usize >= len {
-                self.assert_cond(
-                    env,
+                self.shape("bounds-assertion");
+                self.assert_cond_class(
+                    env, "bounds",
                     "1'b0",
                     &format!("{what}: index {c} out of bounds (len {len})"),
                 );
             }
             return;
         }
+        if len == 0 {
+            // Every index is out of bounds; spell it as a
+            // constant false, not `idx < 0` (an unsigned
+            // constant-comparison lint warning).
+            self.shape("bounds-assertion");
+            self.assert_cond_class(
+                env, "bounds",
+                "1'b0",
+                &format!("{what}: index out of bounds (len 0)"),
+            );
+            return;
+        }
+        let w = idx.width().max(1);
+        let signed = idx.ty.is_signed();
+        // An unsigned index whose type cannot reach `len` is in
+        // bounds by construction; asserting `idx < len` in the
+        // index width would truncate the literal and false-fire.
+        if !signed && w < 128 && (len as u128) > ((1u128 << w) - 1) {
+            return;
+        }
         self.shape("bounds-assertion");
-        if idx.ty.is_signed() {
-            let cond = format!(
-                "($signed({}) >= 0) && ($signed({}) < $signed({}))",
-                idx.expr,
-                idx.expr,
-                int_literal(len as i128, idx.width().max(1))
-            );
-            self.assert_cond(
-                env,
-                &cond,
-                &format!("{what}: index out of bounds (len {len})"),
-            );
+        // Compare in a width that represents both the index
+        // (sign-extended when signed) and `len` itself.
+        let len_bits = (usize::BITS - len.leading_zeros()).max(1);
+        let cmp_w = if signed {
+            w.max(len_bits) + 1
         } else {
-            let w = idx.width().max(1);
-            let cond = format!("({} < {})", idx.expr, int_literal(len as i128, w));
-            self.assert_cond(
-                env,
-                &cond,
-                &format!("{what}: index out of bounds (len {len})"),
+            w.max(len_bits)
+        };
+        let idx_r = self.resize_value(&idx.expr, w, signed, cmp_w);
+        let cond = if signed {
+            format!(
+                "($signed({idx_r}) >= 0) && ($signed({idx_r}) < $signed({}))",
+                int_literal(len as i128, cmp_w)
+            )
+        } else {
+            format!("({idx_r} < {})", int_literal(len as i128, cmp_w))
+        };
+        self.assert_cond_class(
+            env, "bounds",
+            &cond,
+            &format!("{what}: index out of bounds (len {len})"),
+        );
+    }
+
+    /// Shift-amount fault: plain-integer shift by >= width (or a
+    /// negative amount) faults in CL, yields 0 in SV. The amount
+    /// is compared at full width (sign-extended when signed), so
+    /// a wide amount cannot truncate into range.
+    pub fn shift_assert(&mut self, env: &Env, rhs: &Value, w: u32) {
+        let rw = rhs.width().max(1);
+        let cmp_w = rw.max(32) + 1;
+        let rhs_r = self.resize_value(&rhs.expr, rw, rhs.ty.is_signed(), cmp_w);
+        self.assert_cond_class(
+            env, "shift",
+            &format!("({rhs_r} < {})", int_literal(w as i128, cmp_w)),
+            "shift amount >= width (plain-integer fault, D3)",
+        );
+        self.shape("shift-assertion");
+    }
+
+    /// Div/mod faults: zero divisor, and signed MIN / -1 (also
+    /// MIN % -1). Shared by the binary and compound-assign forms.
+    pub fn divmod_asserts(&mut self, env: &Env, lhs: &Value, rhs: &Value) {
+        let w = lhs.width().max(1);
+        self.assert_cond_class(
+            env, "div_zero",
+            &format!("(({}) != {})", rhs.expr, int_literal(0, w)),
+            "division/modulo by zero (plain-integer fault, D3)",
+        );
+        if lhs.ty.is_signed() {
+            self.assert_cond_class(
+                env, "div_overflow",
+                &format!(
+                    "!((({}) == {}) && (({}) == {}))",
+                    lhs.expr,
+                    int_literal(-(1i128 << (w - 1)), w),
+                    rhs.expr,
+                    int_literal(-1, w)
+                ),
+                "MIN / -1 overflow (plain-integer fault, D3)",
             );
         }
     }
@@ -1933,7 +2179,11 @@ impl<'w> Emitter<'w> {
             Expr::Paren(p) => self.const_lower(&p.expr, expected, subst),
             Expr::Group(g) => self.const_lower(&g.expr, expected, subst),
             Expr::Unary(u) => {
-                if matches!(u.op, UnOp::Neg(_)) {
+                // Negation and bitwise/logical not: const_eval
+                // computes on i128 and int_literal truncates to
+                // the expected width, which is exactly Rust's
+                // `!x` at that width (and `!b` at width 1).
+                if matches!(u.op, UnOp::Neg(_) | UnOp::Not(_)) {
                     if let Some(v) = self.resolver.const_eval(e, subst) {
                         return Ok(int_literal(v, expected.width().max(1)));
                     }
@@ -2279,8 +2529,13 @@ impl<'w> Emitter<'w> {
         }
     }
 
-    /// Read a whole state/config field as a value.
-    pub fn read_state_field(&mut self, f: &Field) -> Value {
+    /// Read a whole state/config field as a value. A whole
+    /// scalar Poison read is the get() sugar: it asserts the
+    /// init bit (D5) and returns the payload. A whole
+    /// `[Poison<T>; N]` read returns the packed payload array;
+    /// element init is asserted at the field index site, and
+    /// indexing the local copy is a named hole (index_value).
+    pub fn read_state_field(&mut self, f: &Field, env: &Env) -> Value {
         match f.class {
             FieldClass::Plain => {
                 let ty = self.state_ty(f);
@@ -2288,10 +2543,20 @@ impl<'w> Emitter<'w> {
             }
             _ => {
                 let ty = self.state_ty(f);
-                // Poison state read as a whole is get()-checked at
-                // the use site; whole-value read returns payload.
                 let inner = match &ty {
-                    Ty::Poison(e) => (**e).clone(),
+                    Ty::Poison(e) => {
+                        let init_var = self.poison_init_var(f);
+                        self.assert_cond_class(
+                            env, "poison_init",
+                            &init_var,
+                            &format!(
+                                "read of uninit Poison state {} before any write (D5 init assertion)",
+                                f.name
+                            ),
+                        );
+                        self.shape("poison-get");
+                        (**e).clone()
+                    }
                     _ => ty,
                 };
                 Value::new(self.state_var(f), inner)
@@ -2602,7 +2867,7 @@ impl<'w> Emitter<'w> {
                     .field_clone(field)
                     .ok_or_else(|| EmitError(format!("alias field {field} gone")))?;
                 match f.class {
-                    FieldClass::State | FieldClass::Plain => Ok(self.read_state_field(&f)),
+                    FieldClass::State | FieldClass::Plain => Ok(self.read_state_field(&f, env)),
                     FieldClass::Pending => {
                         if f.is_batch() {
                             err("bare PendingBatch value (use len()/index/drain)")
@@ -2610,7 +2875,7 @@ impl<'w> Emitter<'w> {
                             self.slot_op(&f, idx.clone(), "peek", &[], env, None)
                         }
                     }
-                    FieldClass::Next => self.next_op(&f, "peek", &[], env),
+                    FieldClass::Next => self.next_op(&f, idx.clone(), "peek", &[], env),
                     FieldClass::Caller => err("bare caller field value"),
                 }
             }
@@ -2629,7 +2894,7 @@ impl<'w> Emitter<'w> {
                     return match field.class {
                         FieldClass::State | FieldClass::Plain => {
                             self.shape("state-read");
-                            Ok(self.read_state_field(&field))
+                            Ok(self.read_state_field(&field, env))
                         }
                         FieldClass::Pending => {
                             if field.is_batch() {
@@ -2638,7 +2903,7 @@ impl<'w> Emitter<'w> {
                                 self.slot_op(&field, None, "peek", &[], env, None)
                             }
                         }
-                        FieldClass::Next => self.next_op(&field, "peek", &[], env),
+                        FieldClass::Next => self.next_op(&field, None, "peek", &[], env),
                         FieldClass::Caller => {
                             err("bare caller field value (use call/try_call/rdy)")
                         }
@@ -2676,7 +2941,81 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    /// `batch[j]` / `batches[i][j]` entry read: bounds-asserted
+    /// against the element's live count, as CL indexing panics
+    /// at/beyond `len()`.
+    fn batch_entry_read(
+        &mut self,
+        field: &Field,
+        elem_idx: Value,
+        entry_idx: Value,
+        env: &Env,
+    ) -> Result<Value, EmitError> {
+        let (elem, cap) = match &field.shape {
+            Shape::Batch { elem, cap, .. } => (elem.clone(), *cap),
+            _ => return err(format!("field {} is not a PendingBatch", field.name)),
+        };
+        let elem_idx = if field.is_single() {
+            Value::new(int_literal(0, 32), Ty::Usize)
+        } else {
+            self.elem_idx(field, Some(elem_idx), env, "index")?
+        };
+        let count_sel = self.batch_count_sel(field, &elem_idx, cap);
+        let cw = Ty::count_width(cap) + 1;
+        let count_r = self.resize_value(&count_sel, cw, false, 32);
+        self.assert_cond_class(
+            env, "batch_index",
+            &format!("({count_r} > ({}))", entry_idx.expr),
+            &format!("batch {} index at/beyond len()", field.name),
+        );
+        self.shape("batch-entry-read");
+        if !field.is_single() {
+            self.shape("pending-batch-array");
+        }
+        let (_, entries_var) = self.batch_vars(field);
+        match entries_var {
+            Some(ev) => {
+                let flat = self.batch_flat_idx(&elem_idx, cap, &entry_idx);
+                let sel = self.elem_select(&ev, &flat, &elem, field.elem_len() * cap);
+                Ok(Value::new(sel, elem))
+            }
+            None => Ok(Value::new("1'b0", elem)),
+        }
+    }
+
     fn lower_index_expr(&mut self, ix: &syn::ExprIndex, env: &mut Env) -> Result<Value, EmitError> {
+        // `self.batches[i][j]`: entry read of a batch-array element.
+        if let Expr::Index(inner) = &*ix.expr {
+            if let Some((field_name, _)) = receiver_field(&inner.expr, env) {
+                if let Some(field) = self.field_clone(&field_name) {
+                    if field.is_batch() && !field.is_single() {
+                        let i = self.lower_expr(&inner.index, env, Some(&Ty::Usize))?;
+                        let i = self.coerce(i, &Ty::Usize)?;
+                        let j = self.lower_expr(&ix.index, env, Some(&Ty::Usize))?;
+                        let j = self.coerce(j, &Ty::Usize)?;
+                        return self.batch_entry_read(&field, i, j, env);
+                    }
+                }
+            }
+        }
+        // Helper alias bound to a batch element: `batch[j]`.
+        if let Expr::Path(p) = &*ix.expr {
+            if p.path.segments.len() == 1 {
+                if let Some(Alias::Field(field_name, Some(elem_idx))) = env
+                    .aliases
+                    .get(&p.path.segments[0].ident.to_string())
+                    .cloned()
+                {
+                    if let Some(field) = self.field_clone(&field_name) {
+                        if field.is_batch() {
+                            let j = self.lower_expr(&ix.index, env, Some(&Ty::Usize))?;
+                            let j = self.coerce(j, &Ty::Usize)?;
+                            return self.batch_entry_read(&field, elem_idx, j, env);
+                        }
+                    }
+                }
+            }
+        }
         // self.field[idx] forms first.
         if let Some((field_name, _)) = field_ref(&ix.expr, &alias_field_map(env), None) {
             if let Some(field) = self.field_clone(&field_name) {
@@ -2686,30 +3025,49 @@ impl<'w> Emitter<'w> {
                     (FieldClass::Pending, Shape::Pending { .. }) => {
                         self.slot_op(&field, Some(idx), "peek", &[], env, None)
                     }
-                    (FieldClass::Pending, Shape::Batch { elem, cap }) => {
-                        let (count_var, entries_var) = self.batch_vars(&field);
-                        let cw = Ty::count_width(*cap) + 1;
-                        let idx_r = self.resize_value(&idx.expr, 32, false, cw);
-                        self.assert_cond(
-                            env,
-                            &format!("({count_var} > {idx_r})"),
-                            &format!("batch {} index at/beyond len()", field.name),
-                        );
-                        self.shape("batch-entry-read");
-                        match entries_var {
-                            Some(ev) => {
-                                let sel = self.elem_select(&ev, &idx, elem, *cap);
-                                Ok(Value::new(sel, elem.clone()))
-                            }
-                            None => Ok(Value::new("1'b0", elem.clone())),
+                    (FieldClass::Pending, Shape::Batch { .. }) => {
+                        if field.is_single() {
+                            let zero = Value::new(int_literal(0, 32), Ty::Usize);
+                            self.batch_entry_read(&field, zero, idx, env)
+                        } else {
+                            err(format!(
+                                "bare batch-array element {}[i] as a value is not lowerable (use {}[i].len()/push()/drain()/as_slice() or {}[i][j])",
+                                field.name, field.name, field.name
+                            ))
                         }
                     }
-                    (FieldClass::State, Shape::State { ty, .. }) => self.index_value(
-                        Value::new(self.state_var(&field), ty.clone()),
-                        idx,
-                        env,
-                        &field.name,
-                    ),
+                    (FieldClass::Next, Shape::Next { .. }) => {
+                        self.next_op(&field, Some(idx), "peek", &[], env)
+                    }
+                    (FieldClass::State, Shape::State { ty, .. }) => {
+                        if let Ty::Array(elem, len) = ty {
+                            if let Ty::Poison(inner) = &**elem {
+                                let (inner, len) = ((**inner).clone(), *len);
+                                self.bounds_assert(env, &idx, len, &field.name);
+                                let init_var = self.poison_init_var(&field);
+                                let init_bit =
+                                    self.elem_select(&init_var, &idx, &Ty::Bool, len);
+                                self.assert_cond_class(
+                                    env, "poison_init",
+                                    &init_bit,
+                                    &format!(
+                                        "read of uninit Poison state {} before any write (D5 init assertion)",
+                                        field.name
+                                    ),
+                                );
+                                self.shape("poison-get");
+                                let data_var = self.state_var(&field);
+                                let sel = self.elem_select(&data_var, &idx, &inner, len);
+                                return Ok(Value::new(sel, inner));
+                            }
+                        }
+                        self.index_value(
+                            Value::new(self.state_var(&field), ty.clone()),
+                            idx,
+                            env,
+                            &field.name,
+                        )
+                    },
                     (FieldClass::Plain, Shape::Plain { ty, .. }) => self.index_value(
                         Value::new(format!("cfg_{}", field.name), ty.clone()),
                         idx,
@@ -2740,17 +3098,20 @@ impl<'w> Emitter<'w> {
             Ty::Array(elem, len) => {
                 let elem = (**elem).clone();
                 let len = *len;
+                if matches!(elem, Ty::Poison(_)) {
+                    // Init bits live beside the state field and
+                    // are not carried in a local array value, so
+                    // no init assertion can be generated here;
+                    // reject by name instead of reading payload
+                    // silently. The field form
+                    // `self.field[i].get()` / `self.field[i]`
+                    // asserts (lower_index_expr / poison_op).
+                    return err(
+                        "indexing a local [Poison<T>; N] value is a named hole (init bits are not carried in a local value; spell self.field[i].get())",
+                    );
+                }
                 self.bounds_assert(env, &idx, len, what);
                 let base = self.materialize(base);
-                // Poison array element read: init assertion.
-                if let Ty::Poison(inner) = &elem {
-                    // Init bits live beside the state field; the
-                    // caller path for state arrays handles this in
-                    // get(); a whole-array value read here has no
-                    // init vector, so assert via the field name
-                    // when base is a state var.
-                    let _ = inner;
-                }
                 let sel = self.elem_select(&base.expr, &idx, &elem, len);
                 self.shape("array-index");
                 let out_ty = match &elem {
@@ -2759,16 +3120,41 @@ impl<'w> Emitter<'w> {
                 };
                 Ok(Value::new(sel, out_ty))
             }
-            Ty::Batch(elem, cap) => {
-                // Local batch value (helper param by value): entries
-                // are the low cap*W bits; len unknown here.
+            Ty::Batch(_, _) => {
+                // A local batch value carries no occupancy the
+                // emitter can assert against (CL panics at
+                // i >= len(), not i >= cap), so reject by name
+                // instead of asserting the weaker cap bound.
+                // The field form `self.batch[i]` asserts len().
+                err(
+                    "indexing a local PendingBatch value is a named hole (occupancy is not carried in a local value; spell self.batch[i] on the field)",
+                )
+            }
+            Ty::Slice(elem, cap) => {
+                // Snapshot slice: {count, entries}; indexing
+                // bounds-checks against the live count.
                 let elem = (**elem).clone();
                 let cap = *cap;
-                self.bounds_assert(env, &idx, cap, what);
                 let base = self.materialize(base);
-                let sel = self.elem_select(&base.expr, &idx, &elem, cap);
+                let count = self.view_count(&base, cap);
+                let cw = Ty::count_width(cap);
+                let count_r = self.resize_value(&count, cw, false, 32);
+                self.assert_cond_class(
+                    env, "batch_index",
+                    &format!("({count_r} > ({}))", idx.expr),
+                    "batch slice index at/beyond len()",
+                );
+                self.shape("batch-entry-read");
+                let entries = self.view_entries(&base, &elem, cap);
+                let sel = match entries {
+                    Some(ev) => self.elem_select(&ev, &idx, &elem, cap),
+                    None => "1'b0".to_string(),
+                };
                 Ok(Value::new(sel, elem))
             }
+            Ty::Drain(..) | Ty::Iter(..) => err(
+                "indexing a batch drain/iterator value is not lowerable (use next() or a for loop)",
+            ),
             _ => err(format!(
                 "indexing a value of type {} is not lowerable",
                 base.ty.describe()
@@ -2823,12 +3209,12 @@ impl<'w> Emitter<'w> {
                             ty,
                         ))
                     }
-                    Ty::Int { w, signed } => {
-                        let (w, signed) = (*w, *signed);
-                        if signed {
-                            let vm = self.materialize(v.clone());
-                            self.assert_cond(
-                                env,
+                    Ty::Int { .. } | Ty::Usize | Ty::Isize => {
+                        let w = v.width();
+                        let vm = self.materialize(v.clone());
+                        if v.ty.is_signed() {
+                            self.assert_cond_class(
+                                env, "overflow",
                                 &format!(
                                     "({} != {})",
                                     vm.expr,
@@ -2836,8 +3222,16 @@ impl<'w> Emitter<'w> {
                                 ),
                                 "negation overflow (plain-integer fault, D3)",
                             );
-                            self.shape("overflow-assertion");
+                        } else {
+                            // Unsigned negation faults on any
+                            // nonzero operand in CL.
+                            self.assert_cond_class(
+                                env, "overflow",
+                                &format!("({} == {})", vm.expr, int_literal(0, w)),
+                                "negation overflow (unsigned -x, plain-integer fault, D3)",
+                            );
                         }
+                        self.shape("overflow-assertion");
                         let ty = v.ty.clone();
                         Ok(Value::new(
                             format!("({} - ({}))", int_literal(0, w), v.expr),
@@ -3068,14 +3462,8 @@ impl<'w> Emitter<'w> {
             return Ok(Value::new(expr, Ty::Bool));
         }
         if is_shift {
-            if matches!(ty, Ty::Int { .. }) {
-                let rhs_r = self.resize_value(&rhs.expr, rhs.width(), rhs.ty.is_signed(), 32);
-                self.assert_cond(
-                    env,
-                    &format!("({rhs_r} < {})", int_literal(w as i128, 32)),
-                    "shift amount >= width (plain-integer fault, D3)",
-                );
-                self.shape("shift-assertion");
+            if matches!(ty, Ty::Int { .. } | Ty::Usize | Ty::Isize) {
+                self.shift_assert(env, &rhs, w);
             }
             let expr = if ty.is_signed() && matches!(b.op, BinOp::Shr(_)) {
                 format!("($signed({}) >>> ({}))", lhs.expr, rhs.expr)
@@ -3100,24 +3488,7 @@ impl<'w> Emitter<'w> {
             }
             BinOp::Div(_) | BinOp::Rem(_) => {
                 self.record_divmod(env, b, &lhs, &rhs);
-                self.assert_cond(
-                    env,
-                    &format!("(({}) != {})", rhs.expr, int_literal(0, w)),
-                    "division/modulo by zero (plain-integer fault, D3)",
-                );
-                if ty.is_signed() {
-                    self.assert_cond(
-                        env,
-                        &format!(
-                            "!((({}) == {}) && (({}) == {}))",
-                            lhs.expr,
-                            int_literal(-(1i128 << (w - 1)), w),
-                            rhs.expr,
-                            int_literal(-1, w)
-                        ),
-                        "MIN / -1 overflow (plain-integer fault, D3)",
-                    );
-                }
+                self.divmod_asserts(env, &lhs, &rhs);
                 self.shape("divmod");
                 let expr = if ty.is_signed() {
                     format!("($signed({}) {op_str} $signed({}))", lhs.expr, rhs.expr)
@@ -3187,8 +3558,8 @@ impl<'w> Emitter<'w> {
                 int_literal(max, ext_w)
             )
         };
-        self.assert_cond(
-            env,
+        self.assert_cond_class(
+            env, "overflow",
             &cond,
             "plain-integer overflow (fault in CL, wraps in SV; D3 assertion)",
         );
@@ -3206,18 +3577,34 @@ impl<'w> Emitter<'w> {
             },
             b.right.to_token_stream()
         );
+        self.record_divmod_source(
+            env,
+            matches!(b.op, BinOp::Div(_)),
+            lhs.width(),
+            const_of_expr(&rhs.expr).is_some(),
+            source,
+        );
+    }
+
+    /// D4 cost recording for div/mod forms without an
+    /// `ExprBinary` (compound assign, wrapping_/checked_ methods):
+    /// every divider site belongs in the mandatory cost report.
+    fn record_divmod_source(
+        &mut self,
+        env: &Env,
+        is_div: bool,
+        operand_width: u32,
+        divisor_const: bool,
+        source: String,
+    ) {
         let key = format!("{}|{source}", env.action);
         if self.cost_seen.insert(key) {
             self.cost.push(DivModSite {
                 component: self.model.def.name.clone(),
                 action: env.action.clone(),
-                op: if matches!(b.op, BinOp::Div(_)) {
-                    DivModOp::Div
-                } else {
-                    DivModOp::Mod
-                },
-                operand_width: Some(lhs.width()),
-                divisor_const: Some(const_of_expr(&rhs.expr).is_some()),
+                op: if is_div { DivModOp::Div } else { DivModOp::Mod },
+                operand_width: Some(operand_width),
+                divisor_const: Some(divisor_const),
                 source,
             });
         }
@@ -3357,8 +3744,8 @@ impl<'w> Emitter<'w> {
             self.indent += 1;
             // Exhaustiveness is rustc-checked; unreachable arm is
             // an assertion, not silent fallthrough.
-            self.assert_cond(
-                env,
+            self.assert_cond_class(
+                env, "match_fallthrough",
                 "1'b0",
                 "match fell through (non-exhaustive in SV lowering)",
             );
@@ -3713,12 +4100,44 @@ impl<'w> Emitter<'w> {
                     },
                     _ => "assert! failed".to_string(),
                 };
-                self.assert_cond(env, &cond.expr, &msg);
+                self.assert_cond_class(env, "assert_macro", &cond.expr, &msg);
+                self.shape("assert-macro");
+                Ok(Value::new("1'b0", Ty::Unit))
+            }
+            "assert_eq" | "assert_ne" => {
+                let args: syn::punctuated::Punctuated<Expr, syn::Token![,]> =
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                        .parse2(m.mac.tokens.clone())
+                        .map_err(|e| EmitError(format!("{name}! parse: {e}")))?;
+                let mut it = args.iter();
+                let lhs_e = it
+                    .next()
+                    .ok_or_else(|| EmitError(format!("{name}!()")))?;
+                let rhs_e = it
+                    .next()
+                    .ok_or_else(|| EmitError(format!("{name}! needs two operands")))?;
+                // Evaluation order matches the macro: lhs, rhs.
+                let lhs = self.lower_expr(lhs_e, env, None)?;
+                let rhs = self.lower_expr(rhs_e, env, Some(&lhs.ty.clone()))?;
+                let rhs = self.coerce(rhs, &lhs.ty.clone())?;
+                let msg = match it.next() {
+                    Some(Expr::Lit(l)) => match &l.lit {
+                        syn::Lit::Str(st) => st.value(),
+                        _ => format!("{name}! failed"),
+                    },
+                    _ => format!("{name}! failed"),
+                };
+                let op = if name == "assert_eq" { "==" } else { "!=" };
+                self.assert_cond_class(
+                    env, "assert_macro",
+                    &format!("(({}) {op} ({}))", lhs.expr, rhs.expr),
+                    &msg,
+                );
                 self.shape("assert-macro");
                 Ok(Value::new("1'b0", Ty::Unit))
             }
             "panic" | "unreachable" | "todo" => {
-                self.assert_cond(env, "1'b0", &format!("{name}! reached in synth action"));
+                self.assert_cond_class(env, "panic_macro", "1'b0", &format!("{name}! reached in synth action"));
                 Ok(Value::new("1'b0", Ty::Unit))
             }
             "matches" => {
@@ -3764,11 +4183,17 @@ impl Value {
     }
 }
 
-pub fn alias_field_map(env: &Env) -> HashMap<String, String> {
+pub fn alias_field_map(env: &Env) -> HashMap<String, (String, ElemKind)> {
     let mut m = HashMap::new();
     for (k, v) in &env.aliases {
-        if let Alias::Field(f, _) = v {
-            m.insert(k.clone(), f.clone());
+        if let Alias::Field(f, idx) = v {
+            let elem = match idx {
+                Some(v) => const_of_expr(&v.expr)
+                    .map(|c| ElemKind::Lit(c as usize))
+                    .unwrap_or(ElemKind::Whole),
+                None => ElemKind::Whole,
+            };
+            m.insert(k.clone(), (f.clone(), elem));
         }
     }
     m
@@ -3779,9 +4204,11 @@ pub fn alias_field_map(env: &Env) -> HashMap<String, String> {
 impl<'w> Emitter<'w> {
     fn idx_value(&mut self, idx: Option<Value>, len: usize, env: &Env, what: &str) -> Value {
         let idx = idx.unwrap_or_else(|| Value::new(int_literal(0, 32), Ty::Usize));
-        if len > 1 {
-            self.bounds_assert(env, &idx, len, what);
-        }
+        // Even at len 1: a dynamic index into a one-element slot /
+        // Poison array faults in CL and would otherwise alias
+        // element 0. The implicit index 0 is const, so the scalar
+        // form generates no assertion.
+        self.bounds_assert(env, &idx, len, what);
         idx
     }
 
@@ -3816,14 +4243,14 @@ impl<'w> Emitter<'w> {
                 Ok(Value::new(consumed_bit, Ty::Bool))
             }
             "peek" | "peek_mut" => {
-                self.assert_cond(
-                    env,
+                self.assert_cond_class(
+                    env, "slot_peek",
                     &valid_bit,
                     &format!("peek() on invalid Pending slot {}", f.name),
                 );
                 if method == "peek_mut" {
-                    self.assert_cond(
-                        env,
+                    self.assert_cond_class(
+                        env, "slot_peek_mut",
                         &format!("(!{consumed_bit})"),
                         &format!("peek_mut() on consumed Pending slot {}", f.name),
                     );
@@ -3834,8 +4261,8 @@ impl<'w> Emitter<'w> {
                 Ok(Value::new(payload_sel, elem))
             }
             "consume" => {
-                self.assert_cond(
-                    env,
+                self.assert_cond_class(
+                    env, "slot_consume",
                     &format!("({valid_bit} && !{consumed_bit})"),
                     &format!(
                         "consume() on invalid or already-consumed Pending slot {}",
@@ -3851,8 +4278,8 @@ impl<'w> Emitter<'w> {
                 let result = self.temp(&result_ty, None);
                 self.line(format!("if ({valid_bit}) begin"));
                 self.indent += 1;
-                self.assert_cond(
-                    env,
+                self.assert_cond_class(
+                    env, "slot_try_consume",
                     &format!("(!{consumed_bit})"),
                     &format!("try_consume() on already-consumed Pending slot {}", f.name),
                 );
@@ -3873,8 +4300,8 @@ impl<'w> Emitter<'w> {
                     .ok_or_else(|| EmitError("slot set() needs a value".into()))?;
                 let v = self.lower_expr(arg, env, Some(&elem))?;
                 let v = self.coerce(v, &elem)?;
-                self.assert_cond(
-                    env,
+                self.assert_cond_class(
+                    env, "slot_set",
                     &format!("(!{valid_bit} || {consumed_bit})"),
                     &format!(
                         "set() on valid unconsumed Pending slot {} (lost request)",
@@ -3901,38 +4328,174 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    /// Validate element addressing for batch/next fields: a
+    /// single field takes no index, an array field requires one
+    /// (except whole-array `len`/`is_empty`, handled by callers).
+    fn elem_idx(
+        &mut self,
+        f: &Field,
+        idx: Option<Value>,
+        env: &Env,
+        method: &str,
+    ) -> Result<Value, EmitError> {
+        if f.is_single() {
+            if idx.is_some() {
+                return err(format!(
+                    "indexing single {} field {} then calling {method}() is not lowerable (entry access is {}[i] with no method)",
+                    f.class_name(),
+                    f.name,
+                    f.name
+                ));
+            }
+            Ok(Value::new(int_literal(0, 32), Ty::Usize))
+        } else {
+            match idx {
+                Some(v) => {
+                    self.bounds_assert(env, &v, f.elem_len(), &format!("field {}", f.name));
+                    Ok(v)
+                }
+                None => err(format!(
+                    "{method}() on array {} field {} needs an element index ({}[i].{method}())",
+                    f.class_name(),
+                    f.name,
+                    f.name
+                )),
+            }
+        }
+    }
+
+    /// Count select for one batch element (width count_width+1).
+    fn batch_count_sel(&mut self, f: &Field, idx: &Value, cap: usize) -> String {
+        let (count_var, _) = self.batch_vars(f);
+        let cw = Ty::count_width(cap) + 1;
+        self.elem_select(
+            &count_var,
+            idx,
+            &Ty::Int {
+                w: cw,
+                signed: false,
+            },
+            f.elem_len(),
+        )
+    }
+
+    fn batch_count_assign(&mut self, f: &Field, idx: &Value, cap: usize, rhs: &str) {
+        let (count_var, _) = self.batch_vars(f);
+        let cw = Ty::count_width(cap) + 1;
+        let rhs = rhs.to_string();
+        self.elem_assign(
+            &count_var,
+            idx,
+            &Ty::Int {
+                w: cw,
+                signed: false,
+            },
+            f.elem_len(),
+            &rhs,
+        );
+    }
+
+    /// Flat entry index `elem * cap + entry` as a materialized
+    /// value (entries pack element-major, entry 0 at the LSB end
+    /// of each element block).
+    fn batch_flat_idx(&mut self, idx: &Value, cap: usize, entry: &Value) -> Value {
+        if cap == 1 {
+            return idx.clone();
+        }
+        let t = self.temp(&Ty::Usize, None);
+        let idx_r = self.resize_value(&idx.expr, idx.width(), false, 32);
+        let entry_r = self.resize_value(&entry.expr, entry.width(), false, 32);
+        self.line(format!(
+            "{} = (({idx_r} * {}) + {entry_r});",
+            t.expr,
+            int_literal(cap as i128, 32)
+        ));
+        t
+    }
+
+    /// Snapshot `{count, entries}` of one batch element as a
+    /// Drain/Slice/Iter value.
+    fn batch_snapshot(
+        &mut self,
+        f: &Field,
+        idx: &Value,
+        elem: &Ty,
+        cap: usize,
+        ty: Ty,
+    ) -> Value {
+        let count_sel = self.batch_count_sel(f, idx, cap);
+        let cw = Ty::count_width(cap);
+        let count_r = self.resize_value(&count_sel, cw + 1, false, cw);
+        let (_, entries_var) = self.batch_vars(f);
+        let result = self.temp(&ty, None);
+        match entries_var {
+            Some(ev) if elem.width() > 0 => {
+                let block_ty = Ty::Array(Box::new(elem.clone()), cap);
+                let block = self.elem_select(&ev, idx, &block_ty, f.elem_len());
+                self.line(format!("{} = {{{count_r}, {block}}};", result.expr));
+            }
+            _ => {
+                self.line(format!("{} = {count_r};", result.expr));
+            }
+        }
+        result
+    }
+
     pub fn batch_op(
         &mut self,
         f: &Field,
+        idx: Option<Value>,
         method: &str,
         args: &[Expr],
         env: &mut Env,
     ) -> Result<Value, EmitError> {
         let (elem, cap) = match &f.shape {
-            Shape::Batch { elem, cap } => (elem.clone(), *cap),
+            Shape::Batch { elem, cap, .. } => (elem.clone(), *cap),
             _ => return err(format!("field {} is not a PendingBatch", f.name)),
         };
-        let (count_var, entries_var) = self.batch_vars(f);
+        // Whole-array shape reads: `self.batches.len()` counts
+        // batches, not entries.
+        if !f.is_single() && idx.is_none() {
+            match method {
+                "len" => {
+                    self.shape("batch-array-len");
+                    return Ok(Value::new(int_literal(f.elem_len() as i128, 32), Ty::Usize));
+                }
+                "is_empty" => {
+                    self.shape("batch-array-len");
+                    return Ok(Value::bool_lit(false));
+                }
+                "iter" | "as_slice" => {
+                    return err(format!(
+                        "iterating array batch field {} as a whole is a named hole (index an element: {}[i].{method}())",
+                        f.name, f.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let idx = self.elem_idx(f, idx, env, method)?;
         let cw = Ty::count_width(cap) + 1;
+        let count_sel = self.batch_count_sel(f, &idx, cap);
         match method {
             "len" => {
                 self.shape("batch-len");
                 Ok(Value::new(
-                    self.resize_value(&count_var, cw, false, 32),
+                    self.resize_value(&count_sel, cw, false, 32),
                     Ty::Usize,
                 ))
             }
             "is_empty" => {
                 self.shape("batch-len");
                 Ok(Value::new(
-                    format!("({count_var} == {})", int_literal(0, cw)),
+                    format!("({count_sel} == {})", int_literal(0, cw)),
                     Ty::Bool,
                 ))
             }
             "is_full" => {
                 self.shape("batch-len");
                 Ok(Value::new(
-                    format!("({count_var} >= {})", int_literal(cap as i128, cw)),
+                    format!("({count_sel} >= {})", int_literal(cap as i128, cw)),
                     Ty::Bool,
                 ))
             }
@@ -3943,37 +4506,60 @@ impl<'w> Emitter<'w> {
                     .ok_or_else(|| EmitError("batch push() needs a value".into()))?;
                 let v = self.lower_expr(arg, env, Some(&elem))?;
                 let v = self.coerce(v, &elem)?;
-                self.assert_cond(
-                    env,
-                    &format!("({count_var} < {})", int_literal(cap as i128, cw)),
+                let room = if cap == 0 {
+                    "1'b0".to_string()
+                } else {
+                    format!("({count_sel} < {})", int_literal(cap as i128, cw))
+                };
+                self.assert_cond_class(
+                    env, "batch_push",
+                    &room,
                     &format!("push() on full PendingBatch {} (cap {cap})", f.name),
                 );
                 if self.phase != Phase::Once {
                     self.commit_payload_writes.insert(f.name.clone());
                 }
-                if let Some(ev) = &entries_var {
-                    let ev = ev.clone();
-                    let idx = Value::new(count_var.clone(), Ty::Int { w: cw, signed: false });
-                    self.elem_assign(&ev, &idx, &elem, cap, &v.expr.clone());
+                let (_, entries_var) = self.batch_vars(f);
+                if let Some(ev) = entries_var {
+                    let entry = Value::new(count_sel.clone(), Ty::Int { w: cw, signed: false });
+                    let flat = self.batch_flat_idx(&idx, cap, &entry);
+                    self.elem_assign(&ev, &flat, &elem, f.elem_len() * cap, &v.expr.clone());
                 }
-                self.line(format!(
-                    "{count_var} = {count_var} + {};",
-                    int_literal(1, cw)
-                ));
+                let inc = format!("({count_sel} + {})", int_literal(1, cw));
+                self.batch_count_assign(f, &idx, cap, &inc);
                 self.shape("batch-push");
+                if !f.is_single() {
+                    self.shape("pending-batch-array");
+                }
                 Ok(Value::new("1'b0", Ty::Unit))
             }
             "clear" => {
-                self.line(format!("{count_var} = {};", int_literal(0, cw)));
+                self.batch_count_assign(f, &idx, cap, &int_literal(0, cw));
                 self.shape("batch-clear");
                 Ok(Value::new("1'b0", Ty::Unit))
             }
-            "drain" => err(
-                "batch drain() as a value is a named P1 hole outside a for loop (spell `for x in self.batch.drain()`)",
-            ),
-            "as_slice" | "iter" => err(
-                "batch as_slice()/iter() as a value is a named P1 hole outside a for loop / len()",
-            ),
+            "drain" => {
+                let ty = Ty::Drain(Box::new(elem.clone()), cap);
+                let v = self.batch_snapshot(f, &idx, &elem, cap, ty);
+                self.batch_count_assign(f, &idx, cap, &int_literal(0, cw));
+                self.shape("batch-drain");
+                self.shape("batch-drain-value");
+                Ok(v)
+            }
+            "as_slice" => {
+                let ty = Ty::Slice(Box::new(elem.clone()), cap);
+                let v = self.batch_snapshot(f, &idx, &elem, cap, ty);
+                self.shape("batch-slice-value");
+                self.shape("batch-entry-read");
+                Ok(v)
+            }
+            "iter" => {
+                let ty = Ty::Iter(Box::new(elem.clone()), cap);
+                let v = self.batch_snapshot(f, &idx, &elem, cap, ty);
+                self.shape("batch-iter-value");
+                self.shape("batch-entry-read");
+                Ok(v)
+            }
             _ => err(format!(
                 "PendingBatch method {method} on {} is a named P1 hole",
                 f.name
@@ -3984,6 +4570,7 @@ impl<'w> Emitter<'w> {
     pub fn next_op(
         &mut self,
         f: &Field,
+        idx: Option<Value>,
         method: &str,
         args: &[Expr],
         env: &mut Env,
@@ -3992,30 +4579,50 @@ impl<'w> Emitter<'w> {
             Shape::Next { elem, .. } => elem.clone(),
             _ => return err(format!("field {} is not a Next field", f.name)),
         };
+        if !f.is_single() && idx.is_none() {
+            match method {
+                "len" => {
+                    self.shape("next-array-len");
+                    return Ok(Value::new(int_literal(f.elem_len() as i128, 32), Ty::Usize));
+                }
+                "is_empty" => {
+                    self.shape("next-array-len");
+                    return Ok(Value::bool_lit(false));
+                }
+                _ => {}
+            }
+        }
+        let idx = self.elem_idx(f, idx, env, method)?;
         let (valid_var, value_var) = self.next_vars(f);
+        let len = f.elem_len();
+        let valid_bit = self.elem_select(&valid_var, &idx, &Ty::Bool, len);
+        let value_sel = match &value_var {
+            Some(vv) => self.elem_select(vv, &idx, &elem, len),
+            None => "1'b0".to_string(),
+        };
         match method {
             "valid" => {
                 self.shape("next-valid-test");
-                Ok(Value::new(valid_var, Ty::Bool))
+                Ok(Value::new(valid_bit, Ty::Bool))
             }
             "peek" => {
-                self.assert_cond(
-                    env,
-                    &valid_var,
+                self.assert_cond_class(
+                    env, "next_peek",
+                    &valid_bit,
                     &format!("peek() on invalid Next field {}", f.name),
                 );
                 self.shape("next-peek");
-                Ok(Value::new(value_var.unwrap_or_else(|| "1'b0".into()), elem))
+                Ok(Value::new(value_sel, elem))
             }
             "take" => {
-                self.assert_cond(
-                    env,
-                    &valid_var,
+                self.assert_cond_class(
+                    env, "next_take",
+                    &valid_bit,
                     &format!("take() on invalid Next field {}", f.name),
                 );
-                self.line(format!("{valid_var} = 1'b0;"));
+                self.elem_assign(&valid_var, &idx, &Ty::Bool, len, "1'b0");
                 self.shape("next-take");
-                Ok(Value::new(value_var.unwrap_or_else(|| "1'b0".into()), elem))
+                Ok(Value::new(value_sel, elem))
             }
             "set" => {
                 if self.phase != Phase::Once {
@@ -4030,10 +4637,14 @@ impl<'w> Emitter<'w> {
                 let v = self.lower_expr(arg, env, Some(&elem))?;
                 let v = self.coerce(v, &elem)?;
                 if let Some(vv) = &value_var {
-                    self.line(format!("{vv} = {};", v.expr));
+                    let vv = vv.clone();
+                    self.elem_assign(&vv, &idx, &elem, len, &v.expr.clone());
                 }
-                self.line(format!("{valid_var} = 1'b1;"));
+                self.elem_assign(&valid_var, &idx, &Ty::Bool, len, "1'b1");
                 self.shape("next-set");
+                if !f.is_single() {
+                    self.shape("next-array");
+                }
                 Ok(Value::new("1'b0", Ty::Unit))
             }
             _ => err(format!(
@@ -4066,8 +4677,8 @@ impl<'w> Emitter<'w> {
         let init_bit = self.elem_select(&init_var, &idx, &Ty::Bool, len);
         match method {
             "get" => {
-                self.assert_cond(
-                    env,
+                self.assert_cond_class(
+                    env, "poison_init",
                     &init_bit,
                     &format!(
                         "read of uninit Poison state {} before any write (D5 init assertion)",
@@ -4145,6 +4756,22 @@ impl<'w> Emitter<'w> {
             self.shape("caller-array");
         }
         let key = format!("{}|{span_key}", env.body_id);
+        if self.caller_sites.contains_key(&key) {
+            // One textual site lowered again (loop unroll /
+            // helper instance): instances share the site's port
+            // group and exclusivity is asserted below. Expanding
+            // to per-instance groups would need the expanded
+            // site count in hierarchy method_sites sizing, which
+            // is textual today — named hole, never silent.
+            self.shape("caller-site-repeated");
+            let note = format!(
+                "caller site on {} lowered more than once (loop/helper instance); instances share one port group and mutual exclusion is asserted",
+                f.name
+            );
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
         if !self.caller_sites.contains_key(&key) {
             let total = self.caller_site_count(&f.name);
             let site_idx = self
@@ -4266,8 +4893,8 @@ impl<'w> Emitter<'w> {
                 if single {
                     let prefix = &prefixes[0];
                     let (valid_temp, arg_temp) = &temps[0];
-                    self.assert_cond(
-                        env,
+                    self.assert_cond_class(
+                        env, "caller_exclusive",
                         &format!("(!{valid_temp})"),
                         &format!(
                             "caller site {prefix} evaluated more than once in a cycle (loop/helper instances of one textual site must be mutually exclusive)"
@@ -4283,8 +4910,8 @@ impl<'w> Emitter<'w> {
                     self.line("end");
                 } else {
                     let flag = format!("{}_s{site_idx}_fired", f.name);
-                    self.assert_cond(
-                        env,
+                    self.assert_cond_class(
+                        env, "caller_exclusive",
                         &format!("(!{flag})"),
                         &format!(
                             "caller array site {}[i] evaluated more than once in a cycle (loop/helper instances of one textual site must be mutually exclusive)",
@@ -4309,8 +4936,8 @@ impl<'w> Emitter<'w> {
                 }
                 let ret_in = mux("ret");
                 if form == CallForm::Call {
-                    self.assert_cond(
-                        env,
+                    self.assert_cond_class(
+                        env, "call_not_ready",
                         &ready_in,
                         &format!(
                             "call() through {} with rdy() == false (guard violation)",
@@ -4359,12 +4986,358 @@ pub fn caller_sites_in(world: &World, component: &str, field: &str) -> usize {
     for m in world.methods_of(component) {
         if m.name != "construct" {
             count += count_caller_sites_block(&m.block, field);
+            // A caller site in a callee guard is lowered at the
+            // callee's schedule point, before the body; it is a
+            // site like any other for port naming / hierarchy
+            // method_sites sizing.
+            if let MethodKind::Callee { guard: Some(g), .. } = &m.kind {
+                count += count_caller_sites_expr(g, field);
+            }
         }
     }
     for f in &world.fns {
         count += count_caller_sites_block(&f.block, field);
     }
     count
+}
+
+/// One textual caller site of a blackbox component, in the order
+/// the CL schedule evaluates it (see `blackbox_caller_sites`).
+pub struct BlackboxSite {
+    pub field: String,
+    pub form: CallForm,
+    /// Action (callee/once method) whose schedule point evaluates
+    /// the site; a site inside a plain helper is charged to the
+    /// calling action, matching synth inlining.
+    pub action: String,
+}
+
+/// Caller sites of a blackbox component in CL evaluation order:
+/// derived schedule order of actions, program order within an
+/// action, plain helpers expanded at the call point, callee guard
+/// before the body. This is the order synth lowering assigns site
+/// indices in, so a blackbox shell's per-site groups chain inside
+/// a bound callee exactly as a synth caller's do. A site reached
+/// from several actions (helper called twice, family callee
+/// instances) is one textual site: first occurrence wins, and the
+/// external body owes the same mutual-exclusion the synth
+/// assertion enforces. Sites in `#[commit]` are the phase-rule
+/// error synth emission raises.
+///
+/// Schedule derivation is only needed when some caller field has
+/// more than one site (ordering is otherwise unobservable); with
+/// at most one site per field this falls back to source order and
+/// cannot fail, preserving shells for bodies whose schedule the
+/// emitter cannot re-derive.
+pub fn blackbox_caller_sites(
+    world: &World,
+    cfg: &EmitConfig,
+    model: &CompModel,
+) -> Result<Vec<BlackboxSite>, EmitError> {
+    // Phase rule first, independent of ordering.
+    for m in &model.commits {
+        for field in &model.fields {
+            if field.class == FieldClass::Caller
+                && count_caller_sites_block(&m.block, &field.name) > 0
+            {
+                return err(format!(
+                    "caller field {} used in #[commit] (phase rule: commit has no caller interfaces to call)",
+                    field.name
+                ));
+            }
+        }
+    }
+    let multi = model.fields.iter().any(|f| {
+        f.class == FieldClass::Caller && caller_sites_in(world, &model.def.name, &f.name) > 1
+    });
+    let mut scan = SiteScan {
+        world,
+        model,
+        sites: Vec::new(),
+        seen: HashSet::new(),
+        depth: 0,
+    };
+    if multi {
+        let resolver = Resolver { world, cfg };
+        let scanner = Scanner {
+            world,
+            comp_name: model.def.name.clone(),
+            depth: 0,
+        };
+        let mut commit_summaries: Vec<(String, BodySummary)> = Vec::new();
+        for m in &model.commits {
+            let mut sum = scanner.scan_block(&m.block, &HashMap::new(), None);
+            class_filter(&mut sum, model);
+            commit_summaries.push((m.name.clone(), sum));
+        }
+        let nodes = build_nodes(world, cfg, model, &resolver).map_err(|e| {
+            EmitError(format!(
+                "blackbox {}: cannot order caller sites ({}); supply order_before witnesses or reduce to one site per caller field",
+                model.def.name, e.0
+            ))
+        })?;
+        let order = derive_schedule(cfg, model, &nodes, &commit_summaries).map_err(|e| {
+            EmitError(format!(
+                "blackbox {}: cannot order caller sites ({}); supply order_before witnesses or reduce to one site per caller field",
+                model.def.name, e.0
+            ))
+        })?;
+        for &idx in &order {
+            let node = &nodes[idx];
+            if let MethodKind::Callee { guard: Some(g), .. } = &node.method.kind {
+                scan.expr(g, &node.method.name);
+            }
+            scan.block(&node.method.block, &node.method.name);
+        }
+    } else {
+        for m in world.methods_of(&model.def.name) {
+            if m.name == "construct" || matches!(m.kind, MethodKind::Commit) {
+                continue;
+            }
+            if let MethodKind::Callee { guard: Some(g), .. } = &m.kind {
+                scan.expr(g, &m.name);
+            }
+            scan.block(&m.block, &m.name);
+        }
+    }
+    // Sites the action scan did not reach (a plain helper no
+    // action calls, or one reached only from #[commit]) still
+    // count textually for hierarchy sizing, so they still get a
+    // group, appended in source order; span dedupe keeps reached
+    // sites at their schedule position.
+    for m in &model.plains {
+        scan.block(&m.block, &m.name);
+    }
+    Ok(scan.sites)
+}
+
+struct SiteScan<'w> {
+    world: &'w World,
+    model: &'w CompModel<'w>,
+    sites: Vec<BlackboxSite>,
+    /// (body, line, column) of sites already recorded.
+    seen: HashSet<(String, usize, usize)>,
+    depth: usize,
+}
+
+impl SiteScan<'_> {
+    fn block(&mut self, block: &syn::Block, action: &str) {
+        for stmt in &block.stmts {
+            self.stmt(stmt, action);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, action: &str) {
+        match stmt {
+            Stmt::Expr(e, _) => self.expr(e, action),
+            Stmt::Local(l) => {
+                if let Some(init) = &l.init {
+                    self.expr(&init.expr, action);
+                    if let Some((_, diverge)) = &init.diverge {
+                        self.expr(diverge, action);
+                    }
+                }
+            }
+            Stmt::Macro(m) => {
+                if let Ok(args) =
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                        .parse2(m.mac.tokens.clone())
+                {
+                    for a in &args {
+                        self.expr(a, action);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, action: &str) {
+        match e {
+            Expr::MethodCall(mc) => {
+                let method = mc.method.to_string();
+                // Caller site on self.<field> (optionally indexed)?
+                let recv = match &*mc.receiver {
+                    Expr::Index(ix) => &*ix.expr,
+                    other => other,
+                };
+                let mut is_site = false;
+                if let Expr::Field(f) = recv {
+                    if let (Expr::Path(p), syn::Member::Named(id)) = (&*f.base, &f.member) {
+                        if p.path.is_ident("self") {
+                            let field = id.to_string();
+                            let form = match method.as_str() {
+                                "call" => Some(CallForm::Call),
+                                "try_call" => Some(CallForm::TryCall),
+                                "rdy" => Some(CallForm::Rdy),
+                                _ => None,
+                            };
+                            if let Some(form) = form {
+                                if self
+                                    .model
+                                    .field(&field)
+                                    .is_some_and(|f| f.class == FieldClass::Caller)
+                                {
+                                    let span = mc.method.span().start();
+                                    let key = (self.model.def.name.clone(), span.line, span.column);
+                                    if self.seen.insert(key) {
+                                        self.sites.push(BlackboxSite {
+                                            field,
+                                            form,
+                                            action: action.to_string(),
+                                        });
+                                    }
+                                    is_site = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_site {
+                    // Plain helper method on self: expand at the
+                    // call point, as synth inlining does.
+                    if let Expr::Path(p) = &*mc.receiver {
+                        if p.path.is_ident("self") && self.depth < 16 {
+                            if let Some(helper) =
+                                self.model.plains.iter().find(|m| m.name == method).copied()
+                            {
+                                for a in &mc.args {
+                                    self.expr(a, action);
+                                }
+                                self.depth += 1;
+                                self.block(&helper.block, action);
+                                self.depth -= 1;
+                                return;
+                            }
+                        }
+                    }
+                    self.expr(&mc.receiver, action);
+                }
+                for a in &mc.args {
+                    self.expr(a, action);
+                }
+            }
+            Expr::Call(c) => {
+                // Free #[cl_pure] helper: expand at the call point
+                // (a caller site can only appear there through a
+                // &mut Caller parameter, which the textual count
+                // does not see either; expansion is harmless).
+                if let Expr::Path(p) = &*c.func {
+                    let segs: Vec<String> = p
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect();
+                    let qual = segs.join("::");
+                    if self.depth < 16 {
+                        if let Some(f) = self.world.find_fn(&qual).cloned() {
+                            for a in &c.args {
+                                self.expr(a, action);
+                            }
+                            self.depth += 1;
+                            self.block(&f.block, action);
+                            self.depth -= 1;
+                            return;
+                        }
+                    }
+                }
+                for a in &c.args {
+                    self.expr(a, action);
+                }
+            }
+            Expr::Binary(b) => {
+                self.expr(&b.left, action);
+                self.expr(&b.right, action);
+            }
+            Expr::Unary(u) => self.expr(&u.expr, action),
+            Expr::If(i) => {
+                self.expr(&i.cond, action);
+                self.block(&i.then_branch, action);
+                if let Some((_, els)) = &i.else_branch {
+                    self.expr(els, action);
+                }
+            }
+            Expr::Match(m) => {
+                self.expr(&m.expr, action);
+                for arm in &m.arms {
+                    if let Some((_, guard)) = &arm.guard {
+                        self.expr(guard, action);
+                    }
+                    self.expr(&arm.body, action);
+                }
+            }
+            Expr::Block(b) => self.block(&b.block, action),
+            Expr::While(w) => {
+                self.expr(&w.cond, action);
+                self.block(&w.body, action);
+            }
+            Expr::ForLoop(fl) => {
+                self.expr(&fl.expr, action);
+                self.block(&fl.body, action);
+            }
+            Expr::Assign(a) => {
+                self.expr(&a.left, action);
+                self.expr(&a.right, action);
+            }
+            Expr::Paren(p) => self.expr(&p.expr, action),
+            Expr::Group(g) => self.expr(&g.expr, action),
+            Expr::Cast(c) => self.expr(&c.expr, action),
+            Expr::Tuple(t) => {
+                for e in &t.elems {
+                    self.expr(e, action);
+                }
+            }
+            Expr::Struct(s) => {
+                for f in &s.fields {
+                    self.expr(&f.expr, action);
+                }
+            }
+            Expr::Macro(m) => {
+                if let Ok(args) =
+                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                        .parse2(m.mac.tokens.clone())
+                {
+                    for a in &args {
+                        self.expr(a, action);
+                    }
+                }
+            }
+            Expr::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.expr(e, action);
+                }
+            }
+            Expr::Let(l) => self.expr(&l.expr, action),
+            Expr::Try(t) => self.expr(&t.expr, action),
+            Expr::Reference(r) => self.expr(&r.expr, action),
+            Expr::Index(ix) => {
+                self.expr(&ix.expr, action);
+                self.expr(&ix.index, action);
+            }
+            Expr::Field(f) => self.expr(&f.base, action),
+            Expr::Array(a) => {
+                for e in &a.elems {
+                    self.expr(e, action);
+                }
+            }
+            Expr::Repeat(r) => {
+                self.expr(&r.expr, action);
+                self.expr(&r.len, action);
+            }
+            Expr::Range(r) => {
+                if let Some(e) = &r.start {
+                    self.expr(e, action);
+                }
+                if let Some(e) = &r.end {
+                    self.expr(e, action);
+                }
+            }
+            Expr::Closure(c) => self.expr(&c.body, action),
+            Expr::Unsafe(u) => self.block(&u.block, action),
+            _ => {}
+        }
+    }
 }
 
 fn count_caller_sites_block(block: &syn::Block, field: &str) -> usize {
@@ -4559,6 +5532,32 @@ impl<'w> Emitter<'w> {
                 return Ok(Value::new("1'b0", Ty::Unit));
             }
         }
+        // `d.next()` / `d.count()` on a Drain/Iter local: the
+        // iterator state writes back to the place.
+        if matches!(method.as_str(), "next" | "count") {
+            if let Some(ty) = self.place_ty(&mc.receiver, env) {
+                if let Ty::Drain(elem, cap) | Ty::Iter(elem, cap) = &ty {
+                    let (elem, cap) = ((**elem).clone(), *cap);
+                    let base = self.lower_expr(&mc.receiver, env, None)?;
+                    if method == "next" {
+                        let (result, updated) = self.view_next(base, &elem, cap);
+                        self.assign_place(&mc.receiver, updated, env)?;
+                        return Ok(result);
+                    }
+                    let base = self.materialize(base);
+                    let count = self.view_count(&base, cap);
+                    let cw = Ty::count_width(cap);
+                    let n = self.resize_value(&count, cw, false, 32);
+                    // Materialize before the writeback zeroes
+                    // the iterator the count expression reads.
+                    let n = self.temp(&Ty::Usize, Some(&n));
+                    let zero = Value::new(int_literal(0, base.width().max(1)), ty.clone());
+                    self.assign_place(&mc.receiver, zero, env)?;
+                    self.shape("batch-drain-next");
+                    return Ok(n);
+                }
+            }
+        }
         // Receiver is a component field / alias?
         if let Some((field_name, idx_expr)) = receiver_field(&mc.receiver, env) {
             if let Some(field) = self.field_clone(&field_name) {
@@ -4567,20 +5566,31 @@ impl<'w> Emitter<'w> {
                         let v = self.lower_expr(&e, env, Some(&Ty::Usize))?;
                         Some(self.coerce(v, &Ty::Usize)?)
                     }
-                    None => None,
+                    // Helper alias bound to an element
+                    // (`&mut self.batches[i]`): the index rides
+                    // the alias.
+                    None => match &*mc.receiver {
+                        Expr::Path(p) if p.path.segments.len() == 1 => {
+                            match env
+                                .aliases
+                                .get(&p.path.segments[0].ident.to_string())
+                            {
+                                Some(Alias::Field(_, Some(v))) => Some(v.clone()),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
                 };
                 return match field.class {
                     FieldClass::Pending => {
                         if field.is_batch() {
-                            if idx.is_some() {
-                                return err("indexing a PendingBatch field then calling a method is not lowerable");
-                            }
-                            self.batch_op(&field, &method, &args, env)
+                            self.batch_op(&field, idx, &method, &args, env)
                         } else {
                             self.slot_op(&field, idx, &method, &args, env, expected)
                         }
                     }
-                    FieldClass::Next => self.next_op(&field, &method, &args, env),
+                    FieldClass::Next => self.next_op(&field, idx, &method, &args, env),
                     FieldClass::Caller => {
                         if method == "len" {
                             // Caller-array shape read: elaboration
@@ -4634,12 +5644,12 @@ impl<'w> Emitter<'w> {
                                 &field.name,
                             )?
                         } else {
-                            self.read_state_field(&field)
+                            self.read_state_field(&field, env)
                         };
                         self.value_method(base, &method, &args, &turbo, env, expected)
                     }
                     FieldClass::Plain => {
-                        let base = self.read_state_field(&field);
+                        let base = self.read_state_field(&field, env);
                         self.value_method(base, &method, &args, &turbo, env, expected)
                     }
                 };
@@ -4662,6 +5672,82 @@ impl<'w> Emitter<'w> {
         self.value_method(base, &method, &args, &turbo, env, expected)
     }
 
+    /// Count field of a Drain/Slice/Iter snapshot value
+    /// (materialized base; width count_width(cap)).
+    fn view_count(&mut self, base: &Value, cap: usize) -> String {
+        let cw = Ty::count_width(cap);
+        slice_msb(&base.expr, base.width(), 0, cw)
+    }
+
+    /// Entries block of a snapshot value as a materialized temp
+    /// name (None for zero-width elements).
+    fn view_entries(&mut self, base: &Value, elem: &Ty, cap: usize) -> Option<String> {
+        if elem.width() == 0 {
+            return None;
+        }
+        let cw = Ty::count_width(cap);
+        let entries = slice_msb(&base.expr, base.width(), cw, elem.width() * cap as u32);
+        let ty = Ty::Array(Box::new(elem.clone()), cap);
+        let t = self.temp(&ty, Some(&entries));
+        Some(t.expr)
+    }
+
+    /// `next()` on a Drain/Iter value: (Option result, updated
+    /// value). Entries shift down by one; an exhausted iterator
+    /// is unchanged and yields None.
+    fn view_next(&mut self, base: Value, elem: &Ty, cap: usize) -> (Value, Value) {
+        let base = self.materialize(base);
+        let cw = Ty::count_width(cap);
+        let count = self.view_count(&base, cap);
+        let result_ty = Ty::Option(Box::new(elem.clone()));
+        let result = self.temp(&result_ty, None);
+        let updated = self.temp(&base.ty.clone(), None);
+        self.line(format!("{} = {};", updated.expr, base.expr));
+        self.line(format!(
+            "if ({count} != {}) begin",
+            int_literal(0, cw)
+        ));
+        self.indent += 1;
+        let entries = self.view_entries(&base, elem, cap);
+        let first = match &entries {
+            Some(ev) => {
+                let zero = Value::new(int_literal(0, 32), Ty::Usize);
+                self.elem_select(ev, &zero, elem, cap)
+            }
+            None => "1'b0".to_string(),
+        };
+        if elem.width() > 0 {
+            self.line(format!("{} = {{1'b1, {first}}};", result.expr));
+        } else {
+            self.line(format!("{} = 1'b1;", result.expr));
+        }
+        let dec = format!("({count} - {})", int_literal(1, cw));
+        match &entries {
+            Some(ev) => {
+                let w = elem.width();
+                let total = w * cap as u32;
+                let shifted = self.temp(
+                    &Ty::Array(Box::new(elem.clone()), cap),
+                    Some(&format!(
+                        "({ev} >> {})",
+                        int_literal(w as i128, total.max(1))
+                    )),
+                );
+                self.line(format!(
+                    "{} = {{{dec}, {}}};",
+                    updated.expr, shifted.expr
+                ));
+            }
+            None => {
+                self.line(format!("{} = {dec};", updated.expr));
+            }
+        }
+        self.indent -= 1;
+        self.line("end");
+        self.shape("batch-drain-next");
+        (result, updated)
+    }
+
     fn value_method(
         &mut self,
         base: Value,
@@ -4682,8 +5768,21 @@ impl<'w> Emitter<'w> {
                         Ok(Value::new(valid, Ty::Bool))
                     }
                     "is_none" => Ok(Value::new(format!("(!{valid})"), Ty::Bool)),
-                    "unwrap" => {
-                        self.assert_cond(env, &valid, "unwrap() on None");
+                    "unwrap" | "expect" => {
+                        let msg = if method == "expect" {
+                            match args.first() {
+                                Some(Expr::Lit(l)) => match &l.lit {
+                                    syn::Lit::Str(st) => {
+                                        format!("expect() on None: {}", st.value())
+                                    }
+                                    _ => "expect() on None".to_string(),
+                                },
+                                _ => "expect() on None".to_string(),
+                            }
+                        } else {
+                            "unwrap() on None".to_string()
+                        };
+                        self.assert_cond_class(env, "unwrap", &valid, &msg);
                         self.shape("option-unwrap");
                         Ok(Value::new(
                             slice_msb(&base_m.expr, base_m.width(), 1, elem.width()),
@@ -4724,19 +5823,47 @@ impl<'w> Emitter<'w> {
                         let m = turbo.first().copied().ok_or_else(|| {
                             EmitError("Bits::slice::<M>(lo) needs turbofish M".into())
                         })?;
-                        let lo = self
-                            .resolver
-                            .const_eval(&args[0], &env.subst)
-                            .ok_or_else(|| EmitError("Bits::slice lo must be constant".into()))?;
-                        if lo < 0 || lo as u32 + m > w {
+                        if m > w {
                             return err("Bits::slice out of range");
                         }
                         self.shape("bits-slice");
-                        let hi = lo as u32 + m - 1;
-                        Ok(Value::new(
-                            format!("{}[{hi}:{}]", base_m.expr, lo),
-                            Ty::Bits { w: m },
-                        ))
+                        match self.resolver.const_eval(&args[0], &env.subst) {
+                            Some(lo) => {
+                                if lo < 0 || lo as u32 + m > w {
+                                    return err("Bits::slice out of range");
+                                }
+                                let hi = lo as u32 + m - 1;
+                                Ok(Value::new(
+                                    format!("{}[{hi}:{}]", base_m.expr, lo),
+                                    Ty::Bits { w: m },
+                                ))
+                            }
+                            None => {
+                                // Dynamic lo: CL panics when
+                                // lo + M > N; assert it, then
+                                // shift-and-truncate.
+                                let lo = self.lower_expr(&args[0], env, Some(&Ty::Usize))?;
+                                let lo = self.coerce(lo, &Ty::Usize)?;
+                                self.assert_cond_class(
+                                    env, "bounds",
+                                    &format!(
+                                        "(({}) <= {})",
+                                        lo.expr,
+                                        int_literal((w - m) as i128, 32)
+                                    ),
+                                    "Bits::slice lo out of range (lo + M > N)",
+                                );
+                                self.shape("bounds-assertion");
+                                let shifted = self.temp(
+                                    &Ty::Bits { w },
+                                    Some(&format!("(({}) >> ({}))", base_m.expr, lo.expr)),
+                                );
+                                Ok(Value::new(
+                                    slice_msb(&shifted.expr, w, w - m, m),
+                                    Ty::Bits { w: m },
+                                ))
+                            }
+                        }
                     }
                     "concat" => {
                         let other = self.lower_expr(&args[0], env, None)?;
@@ -4825,8 +5952,8 @@ impl<'w> Emitter<'w> {
                 };
                 let ty = base.ty.clone();
                 match method {
-                    "wrapping_add" | "wrapping_sub" | "wrapping_mul"
-                    | "wrapping_div" | "wrapping_rem" => {
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_div"
+                    | "wrapping_rem" => {
                         let rhs = self.lower_expr(&args[0], env, Some(&ty))?;
                         let rhs = self.coerce(rhs, &ty)?;
                         let op = match method {
@@ -4837,8 +5964,15 @@ impl<'w> Emitter<'w> {
                             _ => "%",
                         };
                         if op == "/" || op == "%" {
-                            self.assert_cond(
+                            self.record_divmod_source(
                                 env,
+                                op == "/",
+                                w,
+                                const_of_expr(&rhs.expr).is_some(),
+                                format!("{method}({})", args[0].to_token_stream()),
+                            );
+                            self.assert_cond_class(
+                                env, "div_zero",
                                 &format!("(({}) != {})", rhs.expr, int_literal(0, w)),
                                 "wrapping div/rem by zero faults in CL",
                             );
@@ -4855,11 +5989,7 @@ impl<'w> Emitter<'w> {
                     "wrapping_neg" => {
                         let t = self.temp(
                             &ty,
-                            Some(&format!(
-                                "({} - ({}))",
-                                int_literal(0, w),
-                                base.expr
-                            )),
+                            Some(&format!("({} - ({}))", int_literal(0, w), base.expr)),
                         );
                         Ok(t)
                     }
@@ -4868,7 +5998,14 @@ impl<'w> Emitter<'w> {
                         // amount modulo the bit width; SV shifts
                         // do not, so mask explicitly. Signed
                         // wrapping_shr is arithmetic.
-                        let rhs = self.lower_expr(&args[0], env, Some(&Ty::Int { w: 32, signed: false }))?;
+                        let rhs = self.lower_expr(
+                            &args[0],
+                            env,
+                            Some(&Ty::Int {
+                                w: 32,
+                                signed: false,
+                            }),
+                        )?;
                         let rhs = self.materialize(rhs);
                         let masked = format!(
                             "(({}) % {})",
@@ -4900,11 +6037,12 @@ impl<'w> Emitter<'w> {
                         let ext_w = if op == "*" { 2 * w + 2 } else { w + 2 };
                         let l = self.resize_value(&base.expr, w, signed, ext_w);
                         let r = self.resize_value(&rhs.expr, w, signed, ext_w);
-                        let ext_ty = Ty::Int { w: ext_w, signed: true };
-                        let ext = self.temp(
-                            &ext_ty,
-                            Some(&format!("($signed({l}) {op} $signed({r}))")),
-                        );
+                        let ext_ty = Ty::Int {
+                            w: ext_w,
+                            signed: true,
+                        };
+                        let ext =
+                            self.temp(&ext_ty, Some(&format!("($signed({l}) {op} $signed({r}))")));
                         let (min, max) = if signed {
                             (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
                         } else {
@@ -4917,11 +6055,7 @@ impl<'w> Emitter<'w> {
                             int_literal(max, ext_w)
                         ));
                         self.indent += 1;
-                        self.line(format!(
-                            "{} = {};",
-                            result.expr,
-                            int_literal(max, w)
-                        ));
+                        self.line(format!("{} = {};", result.expr, int_literal(max, w)));
                         self.indent -= 1;
                         self.line(format!(
                             "end else if ($signed({}) < $signed({})) begin",
@@ -4929,11 +6063,7 @@ impl<'w> Emitter<'w> {
                             int_literal(min, ext_w)
                         ));
                         self.indent += 1;
-                        self.line(format!(
-                            "{} = {};",
-                            result.expr,
-                            int_literal(min, w)
-                        ));
+                        self.line(format!("{} = {};", result.expr, int_literal(min, w)));
                         self.indent -= 1;
                         self.line("end else begin");
                         self.indent += 1;
@@ -4944,8 +6074,8 @@ impl<'w> Emitter<'w> {
                         self.shape("saturating-arithmetic");
                         Ok(result)
                     }
-                    "checked_add" | "checked_sub" | "checked_mul"
-                    | "checked_div" | "checked_rem" => {
+                    "checked_add" | "checked_sub" | "checked_mul" | "checked_div"
+                    | "checked_rem" => {
                         let rhs = self.lower_expr(&args[0], env, Some(&ty))?;
                         let rhs = self.coerce(rhs, &ty)?;
                         let op = match method {
@@ -4958,38 +6088,50 @@ impl<'w> Emitter<'w> {
                         let result_ty = Ty::Option(Box::new(ty.clone()));
                         let result = self.temp(&result_ty, None);
                         if op == "/" || op == "%" {
-                            self.line(format!(
-                                "if (({}) != {}) begin",
-                                rhs.expr,
-                                int_literal(0, w)
-                            ));
+                            self.record_divmod_source(
+                                env,
+                                op == "/",
+                                w,
+                                const_of_expr(&rhs.expr).is_some(),
+                                format!("{method}({})", args[0].to_token_stream()),
+                            );
+                            // checked_div/rem return None on a
+                            // zero divisor and on signed MIN / -1
+                            // (MIN % -1 likewise); neither faults.
+                            let ok = if signed {
+                                format!(
+                                    "((({}) != {}) && !((({}) == {}) && (({}) == {})))",
+                                    rhs.expr,
+                                    int_literal(0, w),
+                                    base.expr,
+                                    int_literal(-(1i128 << (w - 1)), w),
+                                    rhs.expr,
+                                    int_literal(-1, w)
+                                )
+                            } else {
+                                format!("(({}) != {})", rhs.expr, int_literal(0, w))
+                            };
+                            self.line(format!("if ({ok}) begin"));
                             self.indent += 1;
                             let expr = if signed {
-                                format!(
-                                    "($signed({}) {op} $signed({}))",
-                                    base.expr, rhs.expr
-                                )
+                                format!("($signed({}) {op} $signed({}))", base.expr, rhs.expr)
                             } else {
                                 format!("(({}) {op} ({}))", base.expr, rhs.expr)
                             };
                             let t = self.temp(&ty, Some(&expr));
-                            self.line(format!(
-                                "{} = {{1'b1, {}}};",
-                                result.expr, t.expr
-                            ));
+                            self.line(format!("{} = {{1'b1, {}}};", result.expr, t.expr));
                             self.indent -= 1;
                             self.line("end");
                         } else {
                             let ext_w = if op == "*" { 2 * w + 2 } else { w + 2 };
                             let l = self.resize_value(&base.expr, w, signed, ext_w);
                             let r = self.resize_value(&rhs.expr, w, signed, ext_w);
-                            let ext_ty = Ty::Int { w: ext_w, signed: true };
-                            let ext = self.temp(
-                                &ext_ty,
-                                Some(&format!(
-                                    "($signed({l}) {op} $signed({r}))"
-                                )),
-                            );
+                            let ext_ty = Ty::Int {
+                                w: ext_w,
+                                signed: true,
+                            };
+                            let ext = self
+                                .temp(&ext_ty, Some(&format!("($signed({l}) {op} $signed({r}))")));
                             let (min, max) = if signed {
                                 (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
                             } else {
@@ -5061,10 +6203,7 @@ impl<'w> Emitter<'w> {
                         let rhs = self.coerce(rhs, &ty)?;
                         let cmp_op = if method == "min" { "<=" } else { ">=" };
                         let cmp = if signed {
-                            format!(
-                                "($signed({}) {cmp_op} $signed({}))",
-                                base.expr, rhs.expr
-                            )
+                            format!("($signed({}) {cmp_op} $signed({}))", base.expr, rhs.expr)
                         } else {
                             format!("(({}) {cmp_op} ({}))", base.expr, rhs.expr)
                         };
@@ -5077,6 +6216,20 @@ impl<'w> Emitter<'w> {
                         let lo = self.lower_expr(&args[0], env, Some(&ty))?;
                         let hi = self.lower_expr(&args[1], env, Some(&ty))?;
                         let (lo, hi) = (self.coerce(lo, &ty)?, self.coerce(hi, &ty)?);
+                        // Rust clamp panics when lo > hi.
+                        let lo_le_hi = if signed {
+                            format!(
+                                "($signed({}) <= $signed({}))",
+                                lo.expr, hi.expr
+                            )
+                        } else {
+                            format!("(({}) <= ({}))", lo.expr, hi.expr)
+                        };
+                        self.assert_cond_class(
+                            env, "clamp",
+                            &lo_le_hi,
+                            "clamp() with lo > hi (fault in CL)",
+                        );
                         let (lt, gt) = if signed {
                             (
                                 format!("($signed({}) < $signed({}))", base.expr, lo.expr),
@@ -5096,13 +6249,308 @@ impl<'w> Emitter<'w> {
                             ty,
                         ))
                     }
-                    "count_ones" | "leading_zeros" | "trailing_zeros" => {
-                        err(format!(
-                            "integer method {method} is a named P1 hole (spell with Bits or a helper loop)"
+                    "count_ones" | "count_zeros" | "leading_zeros" | "trailing_zeros" => {
+                        // Rust returns u32 for all of these. No
+                        // $countones: Icarus support is not
+                        // universal, and a generated adder /
+                        // priority tree synthesizes the same.
+                        if matches!(ty, Ty::Usize | Ty::Isize) {
+                            return err(format!(
+                                "integer method {method} on usize/isize: the SV index domain is 32-bit, so the count would not be width-truthful (D2); cast to a sized integer first"
+                            ));
+                        }
+                        let base_m = self.materialize(base);
+                        let bit = |i: u32| format!("{}[{i}]", base_m.expr);
+                        let expr = match method {
+                            "count_ones" | "count_zeros" => {
+                                let want = if method == "count_ones" {
+                                    "1'b1"
+                                } else {
+                                    "1'b0"
+                                };
+                                let mut terms: Vec<String> = (0..w)
+                                    .map(|i| format!("(({} == {want}) ? 32'd1 : 32'd0)", bit(i)))
+                                    .collect();
+                                // Pairwise adder tree keeps the
+                                // expression depth logarithmic.
+                                while terms.len() > 1 {
+                                    let mut next = Vec::new();
+                                    let mut it = terms.into_iter();
+                                    while let Some(a) = it.next() {
+                                        match it.next() {
+                                            Some(b) => next.push(format!("({a} + {b})")),
+                                            None => next.push(a),
+                                        }
+                                    }
+                                    terms = next;
+                                }
+                                terms.pop().unwrap_or_else(|| "32'd0".to_string())
+                            }
+                            _ => {
+                                // Priority chain from the counted
+                                // end; the all-matching word
+                                // counts the full width.
+                                let want = "1'b0";
+                                let order: Vec<u32> = if method.starts_with("leading") {
+                                    (0..w).rev().collect()
+                                } else {
+                                    (0..w).collect()
+                                };
+                                let mut expr = int_literal(w as i128, 32);
+                                for (n, i) in order.iter().enumerate().rev() {
+                                    expr = format!(
+                                        "(({} != {want}) ? {} : {expr})",
+                                        bit(*i),
+                                        int_literal(n as i128, 32)
+                                    );
+                                }
+                                expr
+                            }
+                        };
+                        self.shape("bit-count");
+                        Ok(Value::new(
+                            expr,
+                            Ty::Int {
+                                w: 32,
+                                signed: false,
+                            },
                         ))
                     }
+                    "ilog2" => {
+                        if matches!(ty, Ty::Usize | Ty::Isize) {
+                            return err(
+                                "integer method ilog2 on usize/isize: the SV index domain is 32-bit, so the result would not be width-truthful (D2); cast to a sized integer first",
+                            );
+                        }
+                        let base_m = self.materialize(base);
+                        // Rust ilog2 panics on 0 (and on negative
+                        // signed values): D3 assertion.
+                        let nonzero = if signed {
+                            format!("($signed({}) > 0)", base_m.expr)
+                        } else {
+                            format!("(({}) != {})", base_m.expr, int_literal(0, w))
+                        };
+                        self.assert_cond_class(
+                            env, "ilog2",
+                            &nonzero,
+                            "ilog2 of zero/negative (plain-integer fault, D3)",
+                        );
+                        // Priority chain, highest set bit wins:
+                        // build low-to-high so the top bit's
+                        // test ends up outermost.
+                        let mut expr = int_literal(0, 32);
+                        for i in 0..w {
+                            expr = format!(
+                                "(({}[{}] == 1'b1) ? {} : {expr})",
+                                base_m.expr,
+                                i,
+                                int_literal(i as i128, 32)
+                            );
+                        }
+                        self.shape("bit-count");
+                        Ok(Value::new(
+                            expr,
+                            Ty::Int {
+                                w: 32,
+                                signed: false,
+                            },
+                        ))
+                    }
+                    "rotate_left" | "rotate_right" => {
+                        let n = self.lower_expr(
+                            &args[0],
+                            env,
+                            Some(&Ty::Int {
+                                w: 32,
+                                signed: false,
+                            }),
+                        )?;
+                        let n = self.coerce(
+                            n,
+                            &Ty::Int {
+                                w: 32,
+                                signed: false,
+                            },
+                        )?;
+                        let base_m = self.materialize(base);
+                        let n_m = self.materialize(n);
+                        // Rust masks the rotation amount modulo
+                        // the width.
+                        let shift = format!("(({}) % {})", n_m.expr, int_literal(w as i128, 32));
+                        let expr = if method == "rotate_left" {
+                            format!(
+                                "(({} << {shift}) | ({} >> ({} - {shift})))",
+                                base_m.expr,
+                                base_m.expr,
+                                int_literal(w as i128, 32)
+                            )
+                        } else {
+                            format!(
+                                "(({} >> {shift}) | ({} << ({} - {shift})))",
+                                base_m.expr,
+                                base_m.expr,
+                                int_literal(w as i128, 32)
+                            )
+                        };
+                        self.shape("bitwise");
+                        Ok(self.temp(&ty, Some(&expr)))
+                    }
+                    "swap_bytes" => {
+                        if w % 8 != 0 {
+                            return err(format!(
+                                "swap_bytes on a {w}-bit integer is not lowerable"
+                            ));
+                        }
+                        let base_m = self.materialize(base);
+                        let bytes = w / 8;
+                        let parts: Vec<String> = (0..bytes)
+                            .map(|i| {
+                                let lo = i * 8;
+                                format!("{}[{}:{}]", base_m.expr, lo + 7, lo)
+                            })
+                            .collect();
+                        self.shape("bitwise");
+                        if bytes == 1 {
+                            Ok(base_m)
+                        } else {
+                            Ok(Value::new(format!("{{{}}}", parts.join(", ")), ty.clone()))
+                        }
+                    }
+                    _ => err(format!("integer method {method} is a named P1 hole")),
+                }
+            }
+            Ty::Drain(elem, cap) | Ty::Slice(elem, cap) | Ty::Iter(elem, cap) => {
+                let (elem, cap) = ((**elem).clone(), *cap);
+                let kind = match &base.ty {
+                    Ty::Drain(..) => "drain",
+                    Ty::Slice(..) => "slice",
+                    _ => "iter",
+                };
+                let base_m = self.materialize(base);
+                let cw = Ty::count_width(cap);
+                let count = self.view_count(&base_m, cap);
+                match method {
+                    "len" => {
+                        self.shape("batch-len");
+                        Ok(Value::new(self.resize_value(&count, cw, false, 32), Ty::Usize))
+                    }
+                    "is_empty" => Ok(Value::new(
+                        format!("({count} == {})", int_literal(0, cw)),
+                        Ty::Bool,
+                    )),
+                    "next" if kind != "slice" => {
+                        // Temporary iterator: updated state is
+                        // discarded with the temporary.
+                        let (result, _updated) = self.view_next(base_m, &elem, cap);
+                        Ok(result)
+                    }
+                    "count" if kind != "slice" => Ok(Value::new(
+                        self.resize_value(&count, cw, false, 32),
+                        Ty::Usize,
+                    )),
+                    "size_hint" if kind != "slice" => {
+                        let n = self.resize_value(&count, cw, false, 32);
+                        let t = self.temp(
+                            &Ty::Tuple(vec![Ty::Usize, Ty::Usize]),
+                            Some(&format!("{{{n}, {n}}}")),
+                        );
+                        Ok(t)
+                    }
+                    "first" | "last" if kind == "slice" => {
+                        let result_ty = Ty::Option(Box::new(elem.clone()));
+                        let result = self.temp(&result_ty, None);
+                        self.line(format!(
+                            "if ({count} != {}) begin",
+                            int_literal(0, cw)
+                        ));
+                        self.indent += 1;
+                        let entries = self.view_entries(&base_m, &elem, cap);
+                        let sel = match &entries {
+                            Some(ev) => {
+                                let idx = if method == "first" {
+                                    Value::new(int_literal(0, 32), Ty::Usize)
+                                } else {
+                                    let t = self.temp(&Ty::Usize, None);
+                                    let cr = self.resize_value(&count, cw, false, 32);
+                                    self.line(format!(
+                                        "{} = ({cr} - {});",
+                                        t.expr,
+                                        int_literal(1, 32)
+                                    ));
+                                    t
+                                };
+                                self.elem_select(ev, &idx, &elem, cap)
+                            }
+                            None => "1'b0".to_string(),
+                        };
+                        if elem.width() > 0 {
+                            self.line(format!("{} = {{1'b1, {sel}}};", result.expr));
+                        } else {
+                            self.line(format!("{} = 1'b1;", result.expr));
+                        }
+                        self.indent -= 1;
+                        self.line("end");
+                        self.shape("batch-entry-read");
+                        Ok(result)
+                    }
+                    "get" if kind == "slice" => {
+                        let idx = self.lower_expr(&args[0], env, Some(&Ty::Usize))?;
+                        let idx = self.coerce(idx, &Ty::Usize)?;
+                        let result_ty = Ty::Option(Box::new(elem.clone()));
+                        let result = self.temp(&result_ty, None);
+                        let idx_r = self.resize_value(&idx.expr, 32, false, cw + 1);
+                        let count_r = self.resize_value(&count, cw, false, cw + 1);
+                        self.line(format!("if ({count_r} > {idx_r}) begin"));
+                        self.indent += 1;
+                        let entries = self.view_entries(&base_m, &elem, cap);
+                        let sel = match &entries {
+                            Some(ev) => self.elem_select(ev, &idx, &elem, cap),
+                            None => "1'b0".to_string(),
+                        };
+                        if elem.width() > 0 {
+                            self.line(format!("{} = {{1'b1, {sel}}};", result.expr));
+                        } else {
+                            self.line(format!("{} = 1'b1;", result.expr));
+                        }
+                        self.indent -= 1;
+                        self.line("end");
+                        self.shape("batch-entry-read");
+                        Ok(result)
+                    }
+                    "contains" if kind == "slice" => {
+                        let arg = self.lower_expr(&args[0], env, Some(&elem))?;
+                        let arg = self.coerce(arg, &elem)?;
+                        let result = self.flag("contains");
+                        let entries = self.view_entries(&base_m, &elem, cap);
+                        if let Some(ev) = entries {
+                            for i in 0..cap {
+                                let idx =
+                                    Value::new(int_literal(i as i128, 32), Ty::Usize);
+                                let sel = self.elem_select(&ev, &idx, &elem, cap);
+                                self.line(format!(
+                                    "if (({count} > {}) && ({sel} == {})) begin",
+                                    int_literal(i as i128, cw),
+                                    arg.expr
+                                ));
+                                self.indent += 1;
+                                self.line(format!("{result} = 1'b1;"));
+                                self.indent -= 1;
+                                self.line("end");
+                            }
+                        }
+                        self.shape("batch-entry-read");
+                        Ok(Value::new(result, Ty::Bool))
+                    }
+                    "iter" if kind == "slice" => {
+                        self.shape("batch-iter-value");
+                        Ok(Value::new(
+                            base_m.expr.clone(),
+                            Ty::Iter(Box::new(elem), cap),
+                        ))
+                    }
+                    "as_slice" if kind == "slice" => Ok(base_m),
                     _ => err(format!(
-                        "integer method {method} is a named P1 hole"
+                        "batch {kind} method {method} is a named P1 hole (len/is_empty/next/count/first/last/get/iter only; iterator adapters spell a bounded for)"
                     )),
                 }
             }
@@ -5815,8 +7263,32 @@ pub fn field_full_ty(f: &Field) -> Ty {
                 Ty::Array(Box::new(Ty::Pending(Box::new(elem.clone()))), *len)
             }
         }
-        Shape::Batch { elem, cap } => Ty::Batch(Box::new(elem.clone()), *cap),
-        Shape::Next { elem, .. } => Ty::Next(Box::new(elem.clone())),
+        Shape::Batch {
+            elem,
+            cap,
+            len,
+            single,
+        } => {
+            let e = Ty::Batch(Box::new(elem.clone()), *cap);
+            if *single {
+                e
+            } else {
+                Ty::Array(Box::new(e), *len)
+            }
+        }
+        Shape::Next {
+            elem,
+            len,
+            single,
+            ..
+        } => {
+            let e = Ty::Next(Box::new(elem.clone()));
+            if *single {
+                e
+            } else {
+                Ty::Array(Box::new(e), *len)
+            }
+        }
         Shape::Caller {
             arg,
             ret,
@@ -5894,6 +7366,7 @@ pub fn unify_type(pat: &Type, concrete: &Ty, subst: &mut Subst, em: &Emitter) {
                     | "Bits"
                     | "Pending"
                     | "PendingBatch"
+                    | "BatchDrain"
                     | "Next"
                     | "Poison"
                     | "Option"
@@ -5927,7 +7400,8 @@ pub fn unify_type(pat: &Type, concrete: &Ty, subst: &mut Subst, em: &Emitter) {
                         unify_type(t, e, subst, em);
                     }
                 }
-                ("PendingBatch", Ty::Batch(e, cap)) => {
+                ("PendingBatch", Ty::Batch(e, cap))
+                | ("BatchDrain", Ty::Drain(e, cap)) => {
                     if let Some(t) = type_args.first() {
                         unify_type(t, e, subst, em);
                     }
@@ -6016,22 +7490,24 @@ impl<'w> Emitter<'w> {
                 if let Some(field) = self.field_clone(&field_name) {
                     match field.class {
                         FieldClass::Pending if !field.is_batch() => {
-                            let idx = match idx_expr {
-                                Some(e) => {
-                                    let v = self.lower_expr(&e, env, Some(&Ty::Usize))?;
-                                    Some(self.coerce(v, &Ty::Usize)?)
-                                }
-                                None => None,
-                            };
-                            let _ =
-                                self.slot_op(&field, idx, "set", &[right.clone()], env, None)?;
-                            self.shape("slot-set-sugar");
-                            return Ok(());
+                            // Assignment sugar (`slot = v`) is
+                            // spec notation, not the Rust
+                            // encoding: CL elaboration rejects
+                            // direct assignment to a #[pending]
+                            // field, so the emitter rejects it by
+                            // the same name rather than lowering a
+                            // shape no CL-valid model can contain.
+                            let _ = idx_expr;
+                            return err(format!(
+                                "direct assignment to #[pending] field `{}`; use set()",
+                                field.name
+                            ));
                         }
                         FieldClass::Next => {
-                            let _ = self.next_op(&field, "set", &[right.clone()], env)?;
-                            self.shape("next-set-sugar");
-                            return Ok(());
+                            return err(format!(
+                                "direct assignment to #[next] field `{}`; use set()",
+                                field.name
+                            ));
                         }
                         _ => {}
                     }
@@ -6041,6 +7517,20 @@ impl<'w> Emitter<'w> {
         let value = if let Some(op) = compound {
             let cur = self.lower_expr(left, env, None)?;
             let rhs = self.lower_expr(right, env, Some(&cur.ty))?;
+            if matches!(op, BinOp::Div(_) | BinOp::Rem(_)) {
+                self.record_divmod_source(
+                    env,
+                    matches!(op, BinOp::Div(_)),
+                    cur.width(),
+                    const_of_expr(&rhs.expr).is_some(),
+                    format!(
+                        "{} {}= {}",
+                        left.to_token_stream(),
+                        if matches!(op, BinOp::Div(_)) { "/" } else { "%" },
+                        right.to_token_stream()
+                    ),
+                );
+            }
             self.binary_values(cur, rhs, op, env)?
         } else {
             let expected = self.place_ty(left, env);
@@ -6061,7 +7551,14 @@ impl<'w> Emitter<'w> {
         env: &mut Env,
     ) -> Result<Value, EmitError> {
         let ty = lhs.ty.clone();
-        let rhs = self.coerce(rhs, &ty)?;
+        // A shift amount keeps its own type: coercing it to the
+        // shifted type would truncate a faulting amount into
+        // range before the shift assertion sees it.
+        let rhs = if matches!(op, BinOp::Shl(_) | BinOp::Shr(_)) {
+            rhs
+        } else {
+            self.coerce(rhs, &ty)?
+        };
         let w = ty.width().max(1);
         let op_str = match op {
             BinOp::Add(_) => "+",
@@ -6082,19 +7579,12 @@ impl<'w> Emitter<'w> {
             self.overflow_assert(env, &lhs, &rhs, op);
         }
         if matches!(op, BinOp::Div(_) | BinOp::Rem(_)) {
-            self.assert_cond(
-                env,
-                &format!("(({}) != {})", rhs.expr, int_literal(0, w)),
-                "division/modulo by zero (plain-integer fault, D3)",
-            );
+            self.divmod_asserts(env, &lhs, &rhs);
         }
-        if matches!(op, BinOp::Shl(_) | BinOp::Shr(_)) && matches!(ty, Ty::Int { .. }) {
-            let rhs_r = self.resize_value(&rhs.expr, rhs.width(), rhs.ty.is_signed(), 32);
-            self.assert_cond(
-                env,
-                &format!("({rhs_r} < {})", int_literal(w as i128, 32)),
-                "shift amount >= width (plain-integer fault, D3)",
-            );
+        if matches!(op, BinOp::Shl(_) | BinOp::Shr(_))
+            && matches!(ty, Ty::Int { .. } | Ty::Usize | Ty::Isize)
+        {
+            self.shift_assert(env, &rhs, w);
         }
         let expr = if ty.is_signed() && matches!(op, BinOp::Div(_) | BinOp::Rem(_)) {
             format!("($signed({}) {op_str} $signed({}))", lhs.expr, rhs.expr)
@@ -6133,13 +7623,17 @@ impl<'w> Emitter<'w> {
                                     FieldClass::State | FieldClass::Plain => self.state_ty(&field),
                                     FieldClass::Pending => match &field.shape {
                                         Shape::Pending { elem, .. } => elem.clone(),
-                                        Shape::Batch { elem, cap } => {
-                                            Ty::Batch(Box::new(elem.clone()), *cap)
-                                        }
+                                        Shape::Batch { .. } => field_full_ty(&field),
                                         _ => Ty::Unit,
                                     },
                                     FieldClass::Next => match &field.shape {
-                                        Shape::Next { elem, .. } => elem.clone(),
+                                        Shape::Next { elem, single, .. } => {
+                                            if *single {
+                                                elem.clone()
+                                            } else {
+                                                field_full_ty(&field)
+                                            }
+                                        }
                                         _ => Ty::Unit,
                                     },
                                     FieldClass::Caller => Ty::Unit,
@@ -6164,7 +7658,9 @@ impl<'w> Emitter<'w> {
                         other => other,
                     }),
                     Ty::Batch(e, _) => Some(*e),
+                    Ty::Slice(e, _) => Some(*e),
                     Ty::Pending(e) => Some(*e),
+                    Ty::Next(e) => Some(*e),
                     _ => None,
                 }
             }
@@ -6314,8 +7810,8 @@ impl<'w> Emitter<'w> {
         let idx = self.idx_value(idx, len, env, &format!("slot {}", f.name));
         let valid_bit = self.elem_select(&valid_var, &idx, &Ty::Bool, len);
         let consumed_bit = self.elem_select(&consumed_var, &idx, &Ty::Bool, len);
-        self.assert_cond(
-            env,
+        self.assert_cond_class(
+            env, "slot_peek_mut",
             &format!("({valid_bit} && !{consumed_bit})"),
             &format!("peek_mut() on invalid/consumed slot {}", f.name),
         );
@@ -6365,8 +7861,8 @@ impl<'w> Emitter<'w> {
                             self.idx_value(idx.clone(), len, env, &format!("slot {}", f.name));
                         let valid_bit = self.elem_select(&valid_var, &idx_v, &Ty::Bool, len);
                         let consumed_bit = self.elem_select(&consumed_var, &idx_v, &Ty::Bool, len);
-                        self.assert_cond(
-                            env,
+                        self.assert_cond_class(
+                            env, "slot_set",
                             &format!("(!{valid_bit} || {consumed_bit})"),
                             &format!("set() on valid unconsumed slot {}", f.name),
                         );
@@ -6387,11 +7883,29 @@ impl<'w> Emitter<'w> {
                                 f.name
                             ));
                         }
+                        let elem = match &f.shape {
+                            Shape::Next { elem, .. } => elem.clone(),
+                            _ => unreachable!(),
+                        };
                         let (valid_var, value_var) = self.next_vars(&f);
+                        let idx_v =
+                            self.idx_value(idx.clone(), f.elem_len(), env, &f.name);
                         if let Some(vv) = value_var {
-                            self.line(format!("{vv} = {};", value.expr));
+                            self.elem_assign(
+                                &vv,
+                                &idx_v,
+                                &elem,
+                                f.elem_len(),
+                                &value.expr.clone(),
+                            );
                         }
-                        self.line(format!("{valid_var} = 1'b1;"));
+                        self.elem_assign(
+                            &valid_var,
+                            &idx_v,
+                            &Ty::Bool,
+                            f.elem_len(),
+                            "1'b1",
+                        );
                         Ok(())
                     }
                     _ => err(format!(
@@ -6976,10 +8490,30 @@ impl<'w> Emitter<'w> {
         if let Expr::MethodCall(mc) = &*fl.expr {
             let method = mc.method.to_string();
             if matches!(method.as_str(), "drain" | "as_slice" | "iter") {
-                if let Some((field_name, _)) = receiver_field(&mc.receiver, env) {
+                if let Some((field_name, idx_expr)) = receiver_field(&mc.receiver, env) {
                     if let Some(field) = self.field_clone(&field_name) {
                         if field.is_batch() {
-                            return self.lower_for_batch(&field, &method, fl, env);
+                            let idx = match idx_expr {
+                                Some(e) => {
+                                    let v = self.lower_expr(&e, env, Some(&Ty::Usize))?;
+                                    Some(self.coerce(v, &Ty::Usize)?)
+                                }
+                                None => match &*mc.receiver {
+                                    Expr::Path(p) if p.path.segments.len() == 1 => {
+                                        match env.aliases.get(
+                                            &p.path.segments[0].ident.to_string(),
+                                        ) {
+                                            Some(Alias::Field(_, Some(v))) => {
+                                                Some(v.clone())
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                },
+                            };
+                            let view = self.batch_op(&field, idx, &method, &[], env)?;
+                            return self.lower_for_view(view, fl, env, None);
                         }
                     }
                 }
@@ -6991,9 +8525,38 @@ impl<'w> Emitter<'w> {
                     let base = self.materialize(base);
                     return self.lower_for_array(&base, &elem, len, fl, env);
                 }
+                if matches!(base.ty, Ty::Slice(..)) && method == "iter" {
+                    let view = Value::new(
+                        base.expr.clone(),
+                        match &base.ty {
+                            Ty::Slice(e, cap) => Ty::Iter(e.clone(), *cap),
+                            _ => unreachable!(),
+                        },
+                    );
+                    return self.lower_for_view(view, fl, env, None);
+                }
             }
         }
+        // Drain/Iter/Slice value (local or temporary). A local
+        // Drain/Iter is consumed by the loop, including the
+        // partially-consumed state after `break`.
+        let consume_place = {
+            let inner = match &*fl.expr {
+                Expr::Reference(r) => &*r.expr,
+                other => other,
+            };
+            match inner {
+                Expr::Path(_) => match self.place_ty(inner, env) {
+                    Some(Ty::Drain(..) | Ty::Iter(..)) => Some(inner.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
         let base = self.lower_expr(&fl.expr, env, None)?;
+        if matches!(base.ty, Ty::Drain(..) | Ty::Slice(..) | Ty::Iter(..)) {
+            return self.lower_for_view(base, fl, env, consume_place);
+        }
         if let Ty::Array(elem, len) = &base.ty {
             let (elem, len) = ((**elem).clone(), *len);
             let base = self.materialize(base);
@@ -7036,19 +8599,21 @@ impl<'w> Emitter<'w> {
         Ok(())
     }
 
-    fn lower_for_batch(
+    fn lower_for_view(
         &mut self,
-        field: &Field,
-        method: &str,
+        view: Value,
         fl: &syn::ExprForLoop,
         env: &mut Env,
+        consume_place: Option<Expr>,
     ) -> Result<(), EmitError> {
-        let (elem, cap) = match &field.shape {
-            Shape::Batch { elem, cap } => (elem.clone(), *cap),
+        let (elem, cap) = match &view.ty {
+            Ty::Drain(e, cap) | Ty::Slice(e, cap) | Ty::Iter(e, cap) => {
+                ((**e).clone(), *cap)
+            }
             _ => unreachable!(),
         };
-        let (count_var, entries_var) = self.batch_vars(field);
-        let cw = Ty::count_width(cap) + 1;
+        let view = self.materialize(view);
+        let cw = Ty::count_width(cap);
         let snap_count = self.new_var(
             "snap_count",
             &Ty::Int {
@@ -7056,22 +8621,16 @@ impl<'w> Emitter<'w> {
                 signed: false,
             },
         );
-        self.line(format!("{snap_count} = {count_var};"));
-        let snap_entries = match &entries_var {
-            Some(ev) => {
-                let ty = Ty::Array(Box::new(elem.clone()), cap);
-                let sv = self.new_var("snap_entries", &ty);
-                self.line(format!("{sv} = {ev};"));
-                Some(sv)
-            }
-            None => None,
-        };
-        if method == "drain" {
-            self.line(format!("{count_var} = {};", int_literal(0, cw)));
-            self.shape("batch-drain");
-        } else {
-            self.shape("batch-entry-read");
-        }
+        let count = self.view_count(&view, cap);
+        self.line(format!("{snap_count} = {count};"));
+        let snap_entries = self.view_entries(&view, &elem, cap);
+        let consumed = self.new_var(
+            "consumed",
+            &Ty::Int {
+                w: cw + 1,
+                signed: false,
+            },
+        );
         let brk = self.flag("brk");
         let cont = self.flag("cont");
         env.loop_flags.push((brk.clone(), cont.clone()));
@@ -7082,6 +8641,10 @@ impl<'w> Emitter<'w> {
                 int_literal(i as i128, cw)
             ));
             self.indent += 1;
+            self.line(format!(
+                "{consumed} = ({consumed} + {});",
+                int_literal(1, cw + 1)
+            ));
             let saved = env.locals.clone();
             let v = match &snap_entries {
                 Some(sv) => {
@@ -7099,6 +8662,54 @@ impl<'w> Emitter<'w> {
             self.line("end");
         }
         env.loop_flags.pop();
+        if let Some(place) = consume_place {
+            // Write back the partially-consumed iterator.
+            let remaining = self.temp(
+                &Ty::Int {
+                    w: cw,
+                    signed: false,
+                },
+                None,
+            );
+            let snap_r = self.resize_value(&snap_count, cw, false, cw + 1);
+            let diff = self.temp(
+                &Ty::Int {
+                    w: cw + 1,
+                    signed: false,
+                },
+                Some(&format!("({snap_r} - {consumed})")),
+            );
+            let diff_r = self.resize_value(&diff.expr, cw + 1, false, cw);
+            self.line(format!("{} = {diff_r};", remaining.expr));
+            let updated = self.temp(&view.ty.clone(), None);
+            match &snap_entries {
+                Some(sv) => {
+                    let w = elem.width();
+                    let total = w * cap as u32;
+                    let shift = self.temp(&Ty::Usize, None);
+                    let consumed_r = self.resize_value(&consumed, cw + 1, false, 32);
+                    self.line(format!(
+                        "{} = ({consumed_r} * {});",
+                        shift.expr,
+                        int_literal(w as i128, 32)
+                    ));
+                    let shifted = self.temp(
+                        &Ty::Array(Box::new(elem.clone()), cap),
+                        Some(&format!("({sv} >> {})", shift.expr)),
+                    );
+                    let _ = total;
+                    self.line(format!(
+                        "{} = {{{}, {}}};",
+                        updated.expr, remaining.expr, shifted.expr
+                    ));
+                }
+                None => {
+                    self.line(format!("{} = {};", updated.expr, remaining.expr));
+                }
+            }
+            self.assign_place(&place, updated, env)?;
+        }
+        self.shape("for-batch-unroll");
         Ok(())
     }
 }
@@ -7220,10 +8831,23 @@ impl<'w> Emitter<'w> {
                     base.field_slice(&member).map(|(_, t)| t)
                 }
             }
-            Expr::Index(ix) => match self.infer_ty(&ix.expr, env) {
-                Some(Ty::Array(elem, _)) => Some(*elem),
-                _ => None,
-            },
+            Expr::Index(ix) => {
+                if let Some((member, _)) = receiver_field(&ix.expr, env) {
+                    if let Some(field) = self.model.field(&member) {
+                        return match &field.shape {
+                            Shape::Pending { elem, .. }
+                            | Shape::Batch { elem, .. }
+                            | Shape::Next { elem, .. } => Some(elem.clone()),
+                            _ => None,
+                        };
+                    }
+                }
+                match self.infer_ty(&ix.expr, env) {
+                    Some(Ty::Array(elem, _)) => Some(*elem),
+                    Some(Ty::Slice(elem, _)) => Some(*elem),
+                    _ => None,
+                }
+            }
             Expr::Array(a) => {
                 let elem = a.elems.first().and_then(|e| self.infer_ty(e, env))?;
                 Some(Ty::Array(Box::new(elem), a.elems.len()))
@@ -7254,37 +8878,55 @@ impl<'w> Emitter<'w> {
                 match method.as_str() {
                     "valid" | "consumed" | "is_some" | "is_none" | "is_empty" | "is_full"
                     | "rdy" => return Some(Ty::Bool),
-                    "len" | "capacity" => return Some(Ty::Usize),
+                    "len" | "capacity" | "count" => return Some(Ty::Usize),
                     _ => {}
                 }
-                // self.<field>.<method>(..) mechanism results.
-                if let Expr::Field(f) = &*mc.receiver {
-                    if let Expr::Path(p) = &*f.base {
-                        if p.path.is_ident("self") {
-                            let member = match &f.member {
-                                syn::Member::Named(id) => id.to_string(),
-                                _ => return None,
-                            };
-                            if let Some(field) = self.model.field(&member) {
-                                return match (&field.shape, method.as_str()) {
-                                    (Shape::Pending { elem, .. }, "peek")
-                                    | (Shape::Pending { elem, .. }, "consume")
-                                    | (Shape::Pending { elem, .. }, "peek_mut") => {
-                                        Some(elem.clone())
-                                    }
-                                    (Shape::Pending { elem, .. }, "try_consume") => {
-                                        Some(Ty::Option(Box::new(elem.clone())))
-                                    }
-                                    (Shape::Next { elem, .. }, "peek")
-                                    | (Shape::Next { elem, .. }, "take") => Some(elem.clone()),
-                                    (Shape::Caller { ret, .. }, "call") => Some(ret.clone()),
-                                    (Shape::Caller { ret, .. }, "try_call") => {
-                                        Some(Ty::Option(Box::new(ret.clone())))
-                                    }
-                                    _ => None,
-                                };
+                // self.<field>[i].<method>(..) mechanism results.
+                if let Some((member, _)) = receiver_field(&mc.receiver, env) {
+                    if let Some(field) = self.model.field(&member) {
+                        return match (&field.shape, method.as_str()) {
+                            (Shape::Pending { elem, .. }, "peek")
+                            | (Shape::Pending { elem, .. }, "consume")
+                            | (Shape::Pending { elem, .. }, "peek_mut") => {
+                                Some(elem.clone())
                             }
+                            (Shape::Pending { elem, .. }, "try_consume") => {
+                                Some(Ty::Option(Box::new(elem.clone())))
+                            }
+                            (Shape::Next { elem, .. }, "peek")
+                            | (Shape::Next { elem, .. }, "take") => Some(elem.clone()),
+                            (Shape::Batch { elem, cap, .. }, "drain") => {
+                                Some(Ty::Drain(Box::new(elem.clone()), *cap))
+                            }
+                            (Shape::Batch { elem, cap, .. }, "as_slice") => {
+                                Some(Ty::Slice(Box::new(elem.clone()), *cap))
+                            }
+                            (Shape::Batch { elem, cap, .. }, "iter") => {
+                                Some(Ty::Iter(Box::new(elem.clone()), *cap))
+                            }
+                            (Shape::Caller { ret, .. }, "call") => Some(ret.clone()),
+                            (Shape::Caller { ret, .. }, "try_call") => {
+                                Some(Ty::Option(Box::new(ret.clone())))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                // Drain/Slice/Iter value methods.
+                if let Some(rt) = self.infer_ty(&mc.receiver, env) {
+                    match (&rt, method.as_str()) {
+                        (Ty::Drain(elem, _) | Ty::Iter(elem, _), "next")
+                        | (Ty::Slice(elem, _), "first" | "last" | "get") => {
+                            return Some(Ty::Option(Box::new((**elem).clone())));
                         }
+                        (Ty::Slice(elem, cap), "iter") => {
+                            return Some(Ty::Iter(elem.clone(), *cap));
+                        }
+                        (Ty::Slice(..), "as_slice") => return Some(rt),
+                        (Ty::Drain(..) | Ty::Iter(..), "size_hint") => {
+                            return Some(Ty::Tuple(vec![Ty::Usize, Ty::Usize]));
+                        }
+                        _ => {}
                     }
                 }
                 // Value methods with obvious result types.
@@ -7390,8 +9032,11 @@ pub fn family_len(
     for (field, elems) in &sum.set_elems {
         if elems.iter().any(|e| *e == ElemKind::Family) {
             if let Some(f) = model.field(field) {
-                if let Shape::Pending { len, .. } = f.shape {
-                    return Ok(len);
+                match f.shape {
+                    Shape::Pending { len, .. }
+                    | Shape::Batch { len, .. }
+                    | Shape::Next { len, .. } => return Ok(len),
+                    _ => {}
                 }
             }
         }
@@ -7428,7 +9073,7 @@ pub fn build_nodes<'w>(
         let mut sum = scanner.scan_block(&m.block, &HashMap::new(), idx_param.as_deref());
         if let Some(g) = guard {
             let mut gsum = BodySummary::default();
-            scanner.scan_expr(g, &HashMap::new(), idx_param.as_deref(), &mut gsum);
+            scanner.scan_expr(g, &HashMap::new(), idx_param.as_deref(), false, &mut gsum);
             sum.merge(&gsum);
         }
         class_filter(&mut sum, model);
@@ -7465,6 +9110,20 @@ pub fn build_nodes<'w>(
         });
     }
     Ok(nodes)
+}
+
+/// Element overlap for schedule checks: Whole (dynamic index)
+/// overlaps everything; Family resolves through the node's
+/// family index when known.
+fn elem_overlaps(a: ElemKind, a_fam: Option<usize>, b: ElemKind, b_fam: Option<usize>) -> bool {
+    let resolve = |e: ElemKind, fam: Option<usize>| match e {
+        ElemKind::Family => fam.map(ElemKind::Lit).unwrap_or(ElemKind::Whole),
+        other => other,
+    };
+    match (resolve(a, a_fam), resolve(b, b_fam)) {
+        (ElemKind::Whole, _) | (_, ElemKind::Whole) => true,
+        (x, y) => x == y,
+    }
 }
 
 pub fn derive_schedule(
@@ -7564,17 +9223,38 @@ pub fn derive_schedule(
                     .unwrap_or(false)
             })
             .collect();
-        if writers.len() > 1 {
-            return err(format!(
-                "next field {} has {} writers ({}); single writer per cycle is an elaboration rule",
-                field.name,
-                writers.len(),
-                writers
+        // Single writer per element: distinct literal elements of
+        // a next array may have distinct writers (CL SlotKey).
+        for (x, &a) in writers.iter().enumerate() {
+            for &b in &writers[x + 1..] {
+                let ea: Vec<ElemKind> = nodes[a]
+                    .summary
+                    .op_seq
                     .iter()
-                    .map(|&i| nodes[i].name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+                    .filter(|e| e.field == field.name && e.op == SeqOp::Set)
+                    .map(|e| e.elem)
+                    .collect();
+                let eb: Vec<ElemKind> = nodes[b]
+                    .summary
+                    .op_seq
+                    .iter()
+                    .filter(|e| e.field == field.name && e.op == SeqOp::Set)
+                    .map(|e| e.elem)
+                    .collect();
+                let overlap = ea.is_empty()
+                    || eb.is_empty()
+                    || ea.iter().any(|x| {
+                        eb.iter().any(|y| {
+                            elem_overlaps(*x, nodes[a].family_idx, *y, nodes[b].family_idx)
+                        })
+                    });
+                if overlap {
+                    return err(format!(
+                        "next field {} has overlapping writers ({} and {}); single writer per element per cycle is an elaboration rule",
+                        field.name, nodes[a].name, nodes[b].name
+                    ));
+                }
+            }
         }
         for &w in &writers {
             for i in 0..n {
@@ -7613,72 +9293,84 @@ pub fn derive_schedule(
         if field.class != FieldClass::Pending {
             continue;
         }
-        let mut consumers: BTreeSet<String> = BTreeSet::new();
+        // Unique consumer per element: distinct literal elements
+        // of a slot/batch array may drain in distinct actions.
+        let mut consumers: Vec<(String, ElemKind, Option<usize>)> = Vec::new();
         for node in nodes {
-            if let Some(ops) = node.summary.ops.get(&field.name) {
-                if ops.consume || ops.drain {
-                    consumers.insert(node.method.name.clone());
+            for e in &node.summary.op_seq {
+                if e.field == field.name
+                    && matches!(e.op, SeqOp::Consume | SeqOp::TryConsume | SeqOp::Drain)
+                {
+                    consumers.push((node.method.name.clone(), e.elem, node.family_idx));
                 }
             }
         }
         for (name, sum) in commit_summaries {
-            if let Some(ops) = sum.ops.get(&field.name) {
-                if ops.consume || ops.drain {
-                    consumers.insert(name.clone());
+            for e in &sum.op_seq {
+                if e.field == field.name
+                    && matches!(e.op, SeqOp::Consume | SeqOp::TryConsume | SeqOp::Drain)
+                {
+                    consumers.push((name.clone(), e.elem, None));
                 }
             }
         }
-        if consumers.len() > 1 {
-            return err(format!(
-                "pending field {} has {} consume/drain actions ({}); unique consumer is an elaboration rule",
-                field.name,
-                consumers.len(),
-                consumers.into_iter().collect::<Vec<_>>().join(", ")
-            ));
+        for (x, (na, ea, fa)) in consumers.iter().enumerate() {
+            for (nb, eb, fb) in &consumers[x + 1..] {
+                if na != nb && elem_overlaps(*ea, *fa, *eb, *fb) {
+                    return err(format!(
+                        "pending field {} has overlapping consume/drain actions ({na} and {nb}); unique consumer per element is an elaboration rule",
+                        field.name
+                    ));
+                }
+            }
         }
     }
     let reach = reachability(&edges);
+    // Observable-pair ambiguity (§5), per element: CL rejects an
+    // observable touch pair on overlapping elements with no
+    // sequencing edge; distinct literal elements never alias.
+    fn observable(a: TouchKind, b: TouchKind, is_batch: bool) -> bool {
+        use TouchKind::*;
+        match (a, b) {
+            (Set, _) | (_, Set) => true,
+            (Payload, Peek) | (Peek, Payload) => true,
+            (Payload, Payload) => true,
+            (Payload, Consume) | (Consume, Payload) => true,
+            (Consume, ConsumedTest) | (ConsumedTest, Consume) => true,
+            (Consume, ControlTest) | (ControlTest, Consume) => true,
+            (Consume, Peek) | (Peek, Consume) if is_batch => true,
+            _ => false,
+        }
+    }
     for field in &model.fields {
         if field.class != FieldClass::Pending {
             continue;
         }
         for a in 0..n {
-            for b in 0..n {
-                if a == b {
+            for b in (a + 1)..n {
+                if reach[a].contains(&b) || reach[b].contains(&a) {
                     continue;
                 }
-                let (oa, ob) = match (
-                    nodes[a].summary.ops.get(&field.name),
-                    nodes[b].summary.ops.get(&field.name),
-                ) {
-                    (Some(x), Some(y)) => (*x, *y),
-                    _ => continue,
-                };
-                let observable = if field.is_batch() {
-                    (oa.push && (ob.len_test || ob.entry_read || ob.drain || ob.push))
-                        || (oa.drain && (ob.len_test || ob.entry_read || ob.push))
-                } else {
-                    (oa.set
-                        && (ob.valid_test
-                            || ob.peek
-                            || ob.consumed_test
-                            || ob.payload_write
-                            || ob.consume
-                            || ob.set))
-                        || (oa.payload_write && (ob.peek || ob.payload_write || ob.consume))
-                        || (oa.consume && (ob.consumed_test || ob.set))
-                };
-                // Family instances of one callee set distinct
-                // elements; they are not observable against each
-                // other.
                 let family_siblings = nodes[a].method.name == nodes[b].method.name
                     && nodes[a].family_idx.is_some()
                     && nodes[a].family_idx != nodes[b].family_idx;
-                if observable
-                    && !family_siblings
-                    && !reach[a].contains(&b)
-                    && !reach[b].contains(&a)
-                {
+                if family_siblings {
+                    continue;
+                }
+                let hit = nodes[a].summary.touches.iter().any(|(fa, ea, ka)| {
+                    fa == &field.name
+                        && nodes[b].summary.touches.iter().any(|(fb, eb, kb)| {
+                            fb == &field.name
+                                && elem_overlaps(
+                                    *ea,
+                                    nodes[a].family_idx,
+                                    *eb,
+                                    nodes[b].family_idx,
+                                )
+                                && observable(*ka, *kb, field.is_batch())
+                        })
+                });
+                if hit {
                     return err(format!(
                         "ambiguous ordering on pending field {} between {} and {}: observable pair witnessed by no vis class or order_before assertion (CL elaboration rejects this; declare vis or supply order_before in EmitConfig)",
                         field.name, nodes[a].name, nodes[b].name
@@ -7732,6 +9424,134 @@ fn reachability(edges: &[HashSet<usize>]) -> Vec<HashSet<usize>> {
         }
     }
     reach
+}
+
+
+/// Derived-rdy slot/batch checks for one callee body, mirroring
+/// the CL derivation exactly (ratchet-derive `finalize` + the
+/// helper descriptor rule):
+/// - slot set: excluded iff a top-level `try_consume` of the same
+///   element precedes a set (direct body), or a top-level
+///   `consume` precedes it and the guard tests that element's
+///   `valid()`; inside a helper expansion the free must precede
+///   every set and only `try_consume` frees.
+/// - batch pushes (direct): pushes before the first top-level
+///   drain need room as found; each later drain-separated segment
+///   needs only capacity. Inside a helper: capacity iff a
+///   top-level drain precedes every push, else room for all.
+/// Returns (field, elem, check) where check is SlotFree /
+/// BatchRoom(n) / BatchCapacity(n); a freed slot yields no check.
+pub enum RdyCheck {
+    SlotFree,
+    BatchRoom(usize),
+    BatchCapacity(usize),
+}
+
+pub fn derived_rdy_checks(
+    sum: &BodySummary,
+    guard_valid: &[(String, ElemKind)],
+    is_batch: &dyn Fn(&str) -> bool,
+) -> Vec<(String, ElemKind, RdyCheck)> {
+    let mut keys: Vec<(String, ElemKind, usize)> = Vec::new();
+    for e in &sum.op_seq {
+        if matches!(e.op, SeqOp::Set | SeqOp::Push) {
+            let k = (e.field.clone(), e.elem, e.group);
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (field, elem, group) in keys {
+        let seq: Vec<&SeqEntry> = sum
+            .op_seq
+            .iter()
+            .filter(|e| e.field == field && e.elem == elem && e.group == group)
+            .collect();
+        if is_batch(&field) {
+            let pushes = seq.iter().filter(|e| e.op == SeqOp::Push).count();
+            if pushes == 0 {
+                continue;
+            }
+            if group != 0 {
+                // Helper descriptor rule.
+                let first_push = seq.iter().position(|e| e.op == SeqOp::Push).unwrap();
+                let freed = seq[..first_push]
+                    .iter()
+                    .any(|e| e.op == SeqOp::Drain && e.top);
+                out.push((
+                    field,
+                    elem,
+                    if freed {
+                        RdyCheck::BatchCapacity(pushes)
+                    } else {
+                        RdyCheck::BatchRoom(pushes)
+                    },
+                ));
+            } else {
+                let mut initial = 0usize;
+                let mut segment = 0usize;
+                let mut segment_max = 0usize;
+                let mut drained = false;
+                for e in &seq {
+                    match (e.op, e.top) {
+                        (SeqOp::Drain, true) => {
+                            if drained {
+                                segment_max = segment_max.max(segment);
+                                segment = 0;
+                            }
+                            drained = true;
+                        }
+                        (SeqOp::Push, _) => {
+                            if drained {
+                                segment += 1;
+                            } else {
+                                initial += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if drained {
+                    segment_max = segment_max.max(segment);
+                }
+                if initial > 0 {
+                    out.push((field.clone(), elem, RdyCheck::BatchRoom(initial)));
+                }
+                if segment_max > 0 {
+                    out.push((field, elem, RdyCheck::BatchCapacity(segment_max)));
+                }
+            }
+        } else {
+            // Slot set (next/state sets are filtered by the caller
+            // through the field class).
+            if !seq.iter().any(|e| e.op == SeqOp::Set) {
+                continue;
+            }
+            let freed = if group != 0 {
+                let first_set = seq.iter().position(|e| e.op == SeqOp::Set).unwrap();
+                seq[..first_set]
+                    .iter()
+                    .any(|e| e.op == SeqOp::TryConsume && e.top)
+            } else {
+                let guard_tests = guard_valid
+                    .iter()
+                    .any(|(f, e)| *f == field && *e == elem);
+                seq.iter().enumerate().any(|(i, e)| {
+                    e.op == SeqOp::Set
+                        && seq[..i].iter().any(|f| {
+                            f.top
+                                && (f.op == SeqOp::TryConsume
+                                    || (f.op == SeqOp::Consume && guard_tests))
+                        })
+                })
+            };
+            if !freed {
+                out.push((field, elem, RdyCheck::SlotFree));
+            }
+        }
+    }
+    out
 }
 
 // ============================ action lowering ============================
@@ -7839,53 +9659,82 @@ impl<'w> Emitter<'w> {
                     m.name
                 ));
             }
+            if ops.state_write {
+                return err(format!(
+                    "callee {} writes #[state] field {field_name}: phase violation (callee may not write state; CL elaboration rejects this)",
+                    m.name
+                ));
+            }
         }
-        for (field_name, elems) in &sum.set_elems {
-            let field = match self.field_clone(field_name) {
-                Some(f) => f,
-                None => continue,
-            };
-            if field.class != FieldClass::Pending || field.is_batch() {
-                continue;
+        // Derived rdy (§3): slot-free / batch room / batch
+        // capacity conjuncts per element, with consume-before-set
+        // and drain-separated segment arithmetic mirroring CL.
+        let guard_valid: Vec<(String, ElemKind)> = match &guard {
+            Some(g) => {
+                let mut gsum = BodySummary::default();
+                scanner.scan_expr(g, &HashMap::new(), idx_param.as_deref(), false, &mut gsum);
+                gsum.valid_elems
             }
-            if sum.freed_before_set.contains(field_name) {
-                self.shape("consume-before-set");
-                continue;
-            }
-            let len = match &field.shape {
-                Shape::Pending { len, .. } => *len,
-                _ => 1,
-            };
-            for elem in elems {
-                ready_parts.push(self.slot_free_expr(&field, *elem, node.family_idx, len));
-            }
-            self.shape("derived-rdy-slot");
-        }
-        for (field_name, pushes) in &sum.push_sites {
-            let field = match self.field_clone(field_name) {
-                Some(f) => f,
-                None => continue,
-            };
-            let cap = match &field.shape {
-                Shape::Batch { cap, .. } => *cap,
-                _ => continue,
-            };
-            if sum.freed_before_set.contains(field_name) {
-                if *pushes > cap {
-                    ready_parts.push("1'b0".to_string());
+            None => Vec::new(),
+        };
+        let model_fields = self.model.fields.clone();
+        let checks = derived_rdy_checks(&sum, &guard_valid, &|name| {
+            model_fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.is_batch())
+                .unwrap_or(false)
+        });
+        // Shape tags for the freed forms actually exercised.
+        {
+            let checked: std::collections::BTreeSet<(&str, ElemKind)> = checks
+                .iter()
+                .map(|(f, e, _)| (f.as_str(), *e))
+                .collect();
+            for e in &sum.op_seq {
+                if e.op == SeqOp::Set && !checked.contains(&(e.field.as_str(), e.elem)) {
+                    if let Some(f) = self.field_clone(&e.field) {
+                        if f.class == FieldClass::Pending && !f.is_batch() {
+                            self.shape("consume-before-set");
+                        }
+                    }
                 }
-                self.shape("drain-before-push");
+            }
+        }
+        for (field_name, elem, check) in checks {
+            let field = match self.field_clone(&field_name) {
+                Some(f) => f,
+                None => continue,
+            };
+            if field.class != FieldClass::Pending {
                 continue;
             }
-            let (count_var, _) = self.batch_vars(&field);
-            let cw = Ty::count_width(cap) + 2;
-            ready_parts.push(format!(
-                "(({} + {}) <= {})",
-                self.resize_value(&count_var, Ty::count_width(cap) + 1, false, cw),
-                int_literal(*pushes as i128, cw),
-                int_literal(cap as i128, cw)
-            ));
-            self.shape("derived-rdy-batch");
+            match check {
+                RdyCheck::SlotFree => {
+                    let len = field.elem_len();
+                    ready_parts.push(self.slot_free_expr(&field, elem, node.family_idx, len));
+                    self.shape("derived-rdy-slot");
+                }
+                RdyCheck::BatchRoom(n) => {
+                    let cap = match &field.shape {
+                        Shape::Batch { cap, .. } => *cap,
+                        _ => continue,
+                    };
+                    ready_parts.push(self.batch_room_expr(&field, elem, node.family_idx, cap, n));
+                    self.shape("derived-rdy-batch");
+                }
+                RdyCheck::BatchCapacity(n) => {
+                    let cap = match &field.shape {
+                        Shape::Batch { cap, .. } => *cap,
+                        _ => continue,
+                    };
+                    if n > cap {
+                        ready_parts.push("1'b0".to_string());
+                    }
+                    self.shape("drain-before-push");
+                    self.shape("derived-rdy-batch");
+                }
+            }
         }
         let ready_expr = if ready_parts.is_empty() {
             "1'b1".to_string()
@@ -7925,6 +9774,78 @@ impl<'w> Emitter<'w> {
             self.shape("callee-family");
         }
         Ok(())
+    }
+
+    /// `count + n <= cap` for the addressed batch element(s):
+    /// a Whole (dynamic-index) push needs room in every element,
+    /// matching CL `SlotCheck` on the whole array.
+    fn batch_room_expr(
+        &mut self,
+        field: &Field,
+        elem: ElemKind,
+        family_idx: Option<usize>,
+        cap: usize,
+        n: usize,
+    ) -> String {
+        let (count_var, _) = self.batch_vars(field);
+        let cw = Ty::count_width(cap) + 1;
+        let len = field.elem_len();
+        let one = |sel: String| {
+            format!(
+                "(({} + {}) <= {})",
+                resize(&sel, cw, false, cw + 1),
+                int_literal(n as i128, cw + 1),
+                int_literal(cap as i128, cw + 1)
+            )
+        };
+        match elem {
+            ElemKind::Lit(i) if len > 1 => {
+                let idx = Value::new(int_literal(i as i128, 32), Ty::Usize);
+                let sel = self.elem_select(
+                    &count_var,
+                    &idx,
+                    &Ty::Int {
+                        w: cw,
+                        signed: false,
+                    },
+                    len,
+                );
+                one(sel)
+            }
+            ElemKind::Family if len > 1 => {
+                let i = family_idx.unwrap_or(0);
+                let idx = Value::new(int_literal(i as i128, 32), Ty::Usize);
+                let sel = self.elem_select(
+                    &count_var,
+                    &idx,
+                    &Ty::Int {
+                        w: cw,
+                        signed: false,
+                    },
+                    len,
+                );
+                one(sel)
+            }
+            _ if len > 1 => {
+                let parts: Vec<String> = (0..len)
+                    .map(|i| {
+                        let idx = Value::new(int_literal(i as i128, 32), Ty::Usize);
+                        let sel = self.elem_select(
+                            &count_var,
+                            &idx,
+                            &Ty::Int {
+                                w: cw,
+                                signed: false,
+                            },
+                            len,
+                        );
+                        one(sel)
+                    })
+                    .collect();
+                format!("({})", parts.join(" && "))
+            }
+            _ => one(count_var),
+        }
     }
 
     fn slot_free_expr(
@@ -8126,38 +10047,57 @@ impl<'w> Emitter<'w> {
                         self.shape("pending-slot-array");
                     }
                 }
-                Shape::Batch { elem, cap } => {
+                Shape::Batch {
+                    elem,
+                    cap,
+                    len,
+                    single,
+                } => {
                     let cw = Ty::count_width(*cap);
-                    self.decl(&format!("{}_count_q", field.name), cw);
-                    self.decl(&format!("{}_count_d", field.name), cw);
-                    self.decl(&format!("{}_count_v", field.name), cw + 1);
-                    self.decl(&format!("{}_count_c", field.name), cw + 1);
-                    let w = elem.width() * (*cap as u32);
+                    let lw = *len as u32;
+                    self.decl(&format!("{}_count_q", field.name), cw * lw);
+                    self.decl(&format!("{}_count_d", field.name), cw * lw);
+                    self.decl(&format!("{}_count_v", field.name), (cw + 1) * lw);
+                    self.decl(&format!("{}_count_c", field.name), (cw + 1) * lw);
+                    let w = elem.width() * (*cap as u32) * lw;
                     self.decl(&format!("{}_entries_q", field.name), w);
                     self.decl(&format!("{}_entries_d", field.name), w);
                     self.decl(&format!("{}_entries_v", field.name), w);
                     self.decl(&format!("{}_entries_c", field.name), w);
                     if self.reset_comb {
-                        self.decl(&format!("{}_count_rc", field.name), cw + 1);
-                        self.decl(&format!("{}_count_rd", field.name), cw);
+                        self.decl(&format!("{}_count_rc", field.name), (cw + 1) * lw);
+                        self.decl(&format!("{}_count_rd", field.name), cw * lw);
                         self.decl(&format!("{}_entries_rc", field.name), w);
                         self.decl(&format!("{}_entries_rd", field.name), w);
                     }
                     self.shape("pending-batch");
+                    if !single {
+                        self.shape("pending-batch-array");
+                    }
                 }
-                Shape::Next { elem, paired } => {
-                    self.decl(&format!("{}_valid_v", field.name), 1);
-                    self.decl(&format!("{}_valid_c", field.name), 1);
-                    self.decl(&format!("{}_value_v", field.name), elem.width());
-                    self.decl(&format!("{}_value_c", field.name), elem.width());
+                Shape::Next {
+                    elem,
+                    paired,
+                    len,
+                    single,
+                    ..
+                } => {
+                    let lw = *len as u32;
+                    self.decl(&format!("{}_valid_v", field.name), lw);
+                    self.decl(&format!("{}_valid_c", field.name), lw);
+                    self.decl(&format!("{}_value_v", field.name), elem.width() * lw);
+                    self.decl(&format!("{}_value_c", field.name), elem.width() * lw);
                     if self.reset_comb {
-                        self.decl(&format!("{}_valid_rc", field.name), 1);
-                        self.decl(&format!("{}_value_rc", field.name), elem.width());
+                        self.decl(&format!("{}_valid_rc", field.name), lw);
+                        self.decl(&format!("{}_value_rc", field.name), elem.width() * lw);
                     }
                     if paired.is_some() {
                         self.shape("next-auto-commit");
                     } else {
                         self.shape("next-standalone");
+                    }
+                    if !single {
+                        self.shape("next-array");
                     }
                 }
                 Shape::Plain { .. } => {
@@ -8181,10 +10121,27 @@ impl<'w> Emitter<'w> {
                         ));
                     }
                 }
-                Shape::Batch { elem, cap } => {
+                Shape::Batch { elem, cap, len, .. } => {
                     let cw = Ty::count_width(*cap);
                     let count_q = format!("{}_count_q", field.name);
-                    let count_r = self.resize_value(&count_q, cw, false, cw + 1);
+                    // Widen each packed count cw -> cw+1 bits.
+                    let parts: Vec<String> = (0..*len)
+                        .rev()
+                        .map(|i| {
+                            let idx = Value::new(int_literal(i as i128, 32), Ty::Usize);
+                            let sel = self.elem_select(
+                                &count_q,
+                                &idx,
+                                &Ty::Int {
+                                    w: cw,
+                                    signed: false,
+                                },
+                                *len,
+                            );
+                            resize(&sel, cw, false, cw + 1)
+                        })
+                        .collect();
+                    let count_r = concat_parts(&parts);
                     self.line(format!("{}_count_v = {count_r};", field.name));
                     if elem.width() > 0 {
                         self.line(format!(
@@ -8194,7 +10151,7 @@ impl<'w> Emitter<'w> {
                     }
                 }
                 Shape::Next { elem, .. } => {
-                    self.line(format!("{}_valid_v = 1'b0;", field.name));
+                    self.line(format!("{}_valid_v = '0;", field.name));
                     if elem.width() > 0 {
                         self.line(format!("{}_value_v = '0;", field.name));
                     }
@@ -8247,10 +10204,57 @@ impl<'w> Emitter<'w> {
                         });
                         match paired_next {
                             Some(next_field) => {
-                                self.line(format!(
-                                    "{}_c = {}_valid_c ? {}_value_c : {}_q;",
-                                    field.name, next_field.name, next_field.name, field.name
-                                ));
+                                if next_field.is_single() {
+                                    self.line(format!(
+                                        "{}_c = {}_valid_c ? {}_value_c : {}_q;",
+                                        field.name,
+                                        next_field.name,
+                                        next_field.name,
+                                        field.name
+                                    ));
+                                } else {
+                                    // Elementwise auto-commit:
+                                    // [Next<T>; N] -> [T; N].
+                                    let (elem, len) = match &next_field.shape {
+                                        Shape::Next { elem, len, .. } => {
+                                            (elem.clone(), *len)
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    let valid_c = format!("{}_valid_c", next_field.name);
+                                    let value_c = format!("{}_value_c", next_field.name);
+                                    let state_q = format!("{}_q", field.name);
+                                    let parts: Vec<String> = (0..len)
+                                        .rev()
+                                        .map(|i| {
+                                            let idx = Value::new(
+                                                int_literal(i as i128, 32),
+                                                Ty::Usize,
+                                            );
+                                            let vbit = self.elem_select(
+                                                &valid_c,
+                                                &idx,
+                                                &Ty::Bool,
+                                                len,
+                                            );
+                                            let vval = self.elem_select(
+                                                &value_c,
+                                                &idx,
+                                                &elem,
+                                                len,
+                                            );
+                                            let qval = self.elem_select(
+                                                &state_q,
+                                                &idx,
+                                                &elem,
+                                                len,
+                                            );
+                                            format!("({vbit} ? {vval} : {qval})")
+                                        })
+                                        .collect();
+                                    let mux = concat_parts(&parts);
+                                    self.line(format!("{}_c = {mux};", field.name));
+                                }
                                 self.shape("next-auto-commit-mux");
                             }
                             None => {
@@ -8303,7 +10307,7 @@ impl<'w> Emitter<'w> {
                     }
                 }
                 Shape::Next { elem, .. } => {
-                    self.line(format!("{}_valid_rc = 1'b0;", field.name));
+                    self.line(format!("{}_valid_rc = '0;", field.name));
                     if elem.width() > 0 {
                         self.line(format!("{}_value_rc = '0;", field.name));
                     }
@@ -8356,14 +10360,27 @@ impl<'w> Emitter<'w> {
                         ));
                     }
                 }
-                Shape::Batch { elem, cap } => {
+                Shape::Batch {
+                    elem, cap, len, ..
+                } => {
                     let cw = Ty::count_width(*cap);
-                    self.line(format!(
-                        "{}_count_{dst} = {}_count_{cur}[{}:0];",
-                        field.name,
-                        field.name,
-                        cw - 1
-                    ));
+                    let count_cur = format!("{}_count_{cur}", field.name);
+                    // Direct range per element: a chained
+                    // part-select (`x[5:3][1:0]`) is rejected by
+                    // Icarus.
+                    let parts: Vec<String> = (0..*len)
+                        .rev()
+                        .map(|i| {
+                            if *len == 1 {
+                                format!("{count_cur}[{}:0]", cw - 1)
+                            } else {
+                                let lo = i as u32 * (cw + 1);
+                                format!("{count_cur}[{}:{lo}]", lo + cw - 1)
+                            }
+                        })
+                        .collect();
+                    let count_d = concat_parts(&parts);
+                    self.line(format!("{}_count_{dst} = {count_d};", field.name));
                     if elem.width() > 0 {
                         self.line(format!(
                             "{}_entries_{dst} = {}_entries_{cur};",
@@ -8439,7 +10456,7 @@ impl<'w> Emitter<'w> {
             schedule_names.join(" -> ")
         ));
         out.push_str(
-            "// Async active-high rst (D9b): CL runs COMMIT before the first\n// ONCE, so reset values are the commit transform of the defaults\n// (reset_phase computes *_rd from defaults / empty slots / invalid\n// next; state no commit writes resets to its default, Poison\n// payload and slot payload registers are otherwise not reset, D5).\n// Equivalence is stated under edge-aligned reset. Define\n// RATCHET_SV_ASSERT for simulation fault assertions (D3); synthesis\n// wraps/truncates.\n",
+            "// Async active-high rst (D9b): CL runs COMMIT before the first\n// ONCE, so reset values are the commit transform of the defaults\n// (reset_phase computes *_rd from defaults / empty slots / invalid\n// next; state no commit writes resets to its default, Poison\n// payload and slot payload registers are otherwise not reset, D5).\n// Equivalence is stated under edge-aligned reset.\n//\n// Fault assertions (D3/D5): define RATCHET_SV_ASSERT for\n// simulation/formal. Each CL fault site drives a bool temp\n// a_<class>_<action>_<n> (pass condition, default pass) at its\n// program point; the ifdef'd sampling block at the end of the\n// module asserts every temp at the posedge (reset-phase temps\n// while rst is held: initial-COMMIT faults), grouped by fault\n// class, $fatal naming [class] and site (an if/$fatal pair\n// beside each assert, so simulation fires without a tool\n// assertion-enable flag). Without the define\n// there is no sampling block: the temps are dead combinational\n// logic synthesis prunes, and arithmetic wraps/truncates. Callee ret is meaningful when the site fires\n// (valid && ready) and is driven 0 otherwise.\n",
         );
         out.push_str(&cost_comment(cost));
         for note in &self.notes {
@@ -8463,8 +10480,18 @@ impl<'w> Emitter<'w> {
             }
         }
         out.push('\n');
-        for (name, width) in &self.decls {
-            out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+        if !self.decls.is_empty() {
+            // Internal version temps (schedule versions, done
+            // flags, final-version probe points) and assert
+            // temps (read only by the RATCHET_SV_ASSERT sampling
+            // block) may be unread in a given specialization;
+            // synthesis prunes them. They are not an
+            // unused-signal lint finding in generated RTL.
+            out.push_str("    /*verilator lint_off UNUSEDSIGNAL*/\n");
+            for (name, width) in &self.decls {
+                out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+            }
+            out.push_str("    /*verilator lint_on UNUSEDSIGNAL*/\n");
         }
         out.push('\n');
         out.push_str("    always_comb begin : once_phase\n");
@@ -8616,13 +10643,37 @@ impl<'w> Emitter<'w> {
         }
         out.push_str("        end\n    end\n");
         if !self.assert_temps.is_empty() || !self.reset_assert_temps.is_empty() {
+            // Sampling block, grouped by fault class (stable
+            // within a class: program/lowering order). Grouping
+            // only reorders which simultaneous fault $fatals
+            // first; every temp is asserted every cycle.
+            fn grouped(temps: &[AssertTemp]) -> Vec<&AssertTemp> {
+                let mut idx: Vec<usize> = (0..temps.len()).collect();
+                idx.sort_by(|&a, &b| {
+                    temps[a]
+                        .class
+                        .cmp(&temps[b].class)
+                        .then_with(|| a.cmp(&b))
+                });
+                idx.into_iter().map(|i| &temps[i]).collect()
+            }
             out.push_str("\n`ifdef RATCHET_SV_ASSERT\n");
+            // rst is the async reset of the register block and
+            // the synchronous sample gate here (edge-aligned
+            // reset); that dual use is the design, not a bug.
+            out.push_str("    /*verilator lint_off SYNCASYNCNET*/\n");
             if !self.assert_temps.is_empty() {
                 out.push_str("    always_ff @(posedge clk) begin\n        if (!rst) begin\n");
-                for (name, label) in &self.assert_temps {
-                    let label = label.replace('"', "'");
+                let mut cur_class = "";
+                for t in grouped(&self.assert_temps) {
+                    if t.class != cur_class {
+                        cur_class = &t.class;
+                        out.push_str(&format!("            // fault class: {cur_class}\n"));
+                    }
+                    let label = t.label.replace('"', "'");
                     out.push_str(&format!(
-                        "            assert ({name}) else $fatal(1, \"ratchet-sv fault: {label}\");\n"
+                        "            assert ({}) else $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n            if (!{}) $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n",
+                        t.name, t.class, t.name, t.class
                     ));
                 }
                 out.push_str("        end\n    end\n");
@@ -8633,14 +10684,21 @@ impl<'w> Emitter<'w> {
                 // first CL COMMIT sees, so these neither fire
                 // spuriously at reset nor repeat after it.
                 out.push_str("    always_ff @(posedge clk) begin\n        if (rst) begin\n");
-                for (name, label) in &self.reset_assert_temps {
-                    let label = label.replace('"', "'");
+                let mut cur_class = "";
+                for t in grouped(&self.reset_assert_temps) {
+                    if t.class != cur_class {
+                        cur_class = &t.class;
+                        out.push_str(&format!("            // fault class: {cur_class}\n"));
+                    }
+                    let label = t.label.replace('"', "'");
                     out.push_str(&format!(
-                        "            assert ({name}) else $fatal(1, \"ratchet-sv fault (initial commit): {label}\");\n"
+                        "            assert ({}) else $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n            if (!{}) $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n",
+                        t.name, t.class, t.name, t.class
                     ));
                 }
                 out.push_str("        end\n    end\n");
             }
+            out.push_str("    /*verilator lint_on SYNCASYNCNET*/\n");
             out.push_str("`endif\n");
         }
         out.push_str("\nendmodule\n`default_nettype wire\n");
@@ -9055,6 +11113,13 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
         .unwrap_or_else(|| model.def.name.clone());
     let mut port_groups: Vec<PortGroup> = Vec::new();
     let mut stub: Vec<String> = Vec::new();
+    // Callee groups: one per method (per family index, per
+    // method_sites site). The guard and vis class are obligations
+    // of the external body: `ready` must be the guard conjoined
+    // with the derived slot/batch-free condition at the callee's
+    // schedule point, and `ret` is meaningful when the site fires
+    // (valid && ready); the stub drives ret = 0, and a body may
+    // drive anything when not firing.
     for m in &model.callees {
         let family = match &m.kind {
             MethodKind::Callee { family, .. } => *family,
@@ -9062,6 +11127,9 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
         };
         let (arg_ty, ret_ty) = callee_arg_ret(&resolver, m, &model.subst, family)?;
         let sites = cfg.method_sites.get(&m.name).copied().unwrap_or(1);
+        if sites == 0 {
+            return err(format!("method_sites[{}] must be >= 1", m.name));
+        }
         let fam_len = if family {
             family_len(world, cfg, model, m)?
         } else {
@@ -9098,6 +11166,15 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
             }
         }
     }
+    // Caller groups: one per textual call/try_call/rdy site per
+    // caller-array element, exactly as synth lowering assigns
+    // them (site indices in CL schedule + program order, rdy
+    // sites ready-only). A caller field with no site is a
+    // forwarded interface: no shell group, hierarchy wiring
+    // exposes it as a top-level callee group instead.
+    let sites = blackbox_caller_sites(world, cfg, model)?;
+    let mut site_lines: Vec<String> = Vec::new();
+    let mut multi_site = false;
     for field in &model.fields {
         if let Shape::Caller {
             arg,
@@ -9106,37 +11183,67 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
             single,
         } = &field.shape
         {
-            for elem in 0..*len {
-                let prefix = if *single {
-                    field.name.clone()
-                } else {
-                    format!("{}_{elem}", field.name)
+            let field_sites: Vec<&BlackboxSite> =
+                sites.iter().filter(|s| s.field == field.name).collect();
+            if field_sites.len() > 1 {
+                multi_site = true;
+            }
+            for (site_idx, site) in field_sites.iter().enumerate() {
+                let form = match site.form {
+                    CallForm::Call => "call",
+                    CallForm::TryCall => "try_call",
+                    CallForm::Rdy => "rdy",
                 };
-                stub.push(format!("    assign {prefix}_valid = 1'b0;"));
-                if arg.width() > 0 {
-                    stub.push(format!("    assign {prefix}_arg = '0;"));
+                site_lines.push(format!(
+                    "//   caller {} site s{site_idx}: {form} in {}",
+                    field.name, site.action
+                ));
+                for elem in 0..*len {
+                    let prefix = match (*single, field_sites.len() <= 1) {
+                        (true, true) => field.name.clone(),
+                        (true, false) => format!("{}_s{site_idx}", field.name),
+                        (false, true) => format!("{}_{elem}", field.name),
+                        (false, false) => format!("{}_{elem}_s{site_idx}", field.name),
+                    };
+                    if site.form != CallForm::Rdy {
+                        stub.push(format!("    assign {prefix}_valid = 1'b0;"));
+                        if arg.width() > 0 {
+                            stub.push(format!("    assign {prefix}_arg = '0;"));
+                        }
+                    }
+                    port_groups.push(PortGroup {
+                        prefix,
+                        kind: PortKind::Caller,
+                        name: field.name.clone(),
+                        family_index: None,
+                        caller_index: if *single { None } else { Some(elem) },
+                        site_index: if field_sites.len() <= 1 {
+                            None
+                        } else {
+                            Some(site_idx)
+                        },
+                        arg_width: arg.width(),
+                        ret_width: ret.width(),
+                        arg_type: arg.describe(),
+                        ret_type: ret.describe(),
+                        rdy_only: site.form == CallForm::Rdy,
+                    });
                 }
-                port_groups.push(PortGroup {
-                    prefix,
-                    kind: PortKind::Caller,
-                    name: field.name.clone(),
-                    family_index: None,
-                    caller_index: if *single { None } else { Some(elem) },
-                    site_index: None,
-                    arg_width: arg.width(),
-                    ret_width: ret.width(),
-                    arg_type: arg.describe(),
-                    ret_type: ret.describe(),
-                    rdy_only: false,
-                });
             }
         }
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "// Blackbox shell for {} (D8): port groups generated; replace the stub\n// assigns with the external implementation. Caller port groups are one\n// per caller field in the shell (per-site groups need the body).\n",
+        "// Blackbox shell for {} (D8): port groups generated; replace the stub\n// assigns with the external implementation. Caller port groups are one\n// per textual call/try_call/rdy site (per caller-array element), in CL\n// schedule + program order, as in synth lowering; a rdy site has only\n// its ready input. A site reached from several actions (helper or\n// loop instances) is one group: instances must be mutually exclusive. Callee ready/ret are the body's obligation: ready\n// is the guard conjoined with the derived slot/batch-free condition\n// at the callee's schedule point, ret is meaningful when the site\n// fires (valid && ready). Async active-high rst (D9b), edge-aligned\n// equivalence as for synth modules.\n",
         model.def.name
     ));
+    if !site_lines.is_empty() {
+        out.push_str("// Caller sites:\n");
+        for line in &site_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
     out.push_str("/* verilator lint_off UNUSEDSIGNAL */\n");
     out.push_str(&format!("module {module_name} (\n"));
@@ -9151,6 +11258,9 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
     let mut shapes = BTreeSet::new();
     shapes.insert("blackbox-shell".to_string());
     shapes.insert("async-reset".to_string());
+    if multi_site {
+        shapes.insert("blackbox-caller-sites".to_string());
+    }
     Ok(Emitted {
         sv: out,
         module_name,

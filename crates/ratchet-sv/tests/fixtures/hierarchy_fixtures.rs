@@ -337,3 +337,145 @@ impl MixTop {
 
 #[cl_impl]
 impl MixTop {}
+
+// ---- blackbox child with per-site caller groups bound to a
+// synth child and to the external boundary (P3). `send` has two
+// sites (rdy, then call) so the shell carries send_s0 (ready
+// only) and send_s1, chaining inside the sink's recv; `aux` is
+// one try_call site left unbound (top caller group). ----
+
+#[cl_component(synth)]
+pub struct SinkStage2 {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[state(default = 0)]
+    pub total: u64,
+}
+
+impl SinkStage2 {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl SinkStage2 {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) -> u64 {
+        self.req.set(v);
+        self.total
+    }
+
+    #[callee]
+    pub fn total_count(&self) -> u64 {
+        self.total
+    }
+
+    #[commit]
+    pub fn up(&mut self) {
+        if self.req.valid() {
+            let v = self.req.consume();
+            self.total = self.total.wrapping_add(v);
+        }
+    }
+}
+
+#[cl_component(blackbox)]
+pub struct ExtStage2 {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, u64>,
+    #[caller]
+    pub aux: Caller<u64, ()>,
+}
+
+impl ExtStage2 {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl ExtStage2 {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) {
+        self.req.set(v);
+    }
+
+    #[once]
+    pub fn forward(&mut self) {
+        if self.req.valid() && self.send.rdy() {
+            let v = self.req.peek();
+            let _ret = self.send.call(v);
+            self.req.consume();
+            let _ = self.aux.try_call(v.wrapping_add(1000));
+        }
+    }
+}
+
+#[cl_component(synth)]
+pub struct BbChainTop {
+    pub prod: CompHandle<ProdStage>,
+    pub ext: CompHandle<ExtStage2>,
+    pub sink: CompHandle<SinkStage2>,
+}
+
+impl BbChainTop {
+    pub fn construct(sim: &mut Sim) -> CompHandle<BbChainTop> {
+        let prod = sim.add_named("prod", ProdStage::construct());
+        let ext = sim.add_named("ext", ExtStage2::construct());
+        let sink = sim.add_named("sink", SinkStage2::construct());
+        bind(&mut prod.borrow_mut().out, &ext, ExtStage2::recv_ref());
+        bind(&mut ext.borrow_mut().send, &sink, SinkStage2::recv_ref());
+        sim.add_named(
+            "top",
+            BbChainTop::cl_new(prod.clone(), ext.clone(), sink.clone()),
+        )
+    }
+}
+
+#[cl_impl]
+impl BbChainTop {}
+
+// ---- blackbox parent holding a synth child: the shell carries
+// the parent's own interfaces, the child is instantiated in the
+// wrapper and the parent's caller binds to it. ----
+
+#[cl_component(blackbox)]
+pub struct BbParent {
+    #[pending(vis = bypass)]
+    pub req: Pending<u64>,
+    #[caller]
+    pub send: Caller<u64, u64>,
+    #[caller]
+    pub aux: Caller<u64, ()>,
+    pub sink: CompHandle<SinkStage2>,
+}
+
+impl BbParent {
+    pub fn construct(sim: &mut Sim) -> CompHandle<BbParent> {
+        let sink = sim.add_named("sink", SinkStage2::construct());
+        let top = sim.add_named("top", BbParent::cl_new(sink.clone()));
+        bind(&mut top.borrow_mut().send, &sink, SinkStage2::recv_ref());
+        top
+    }
+}
+
+#[cl_impl]
+impl BbParent {
+    #[callee(vis = bypass)]
+    pub fn recv(&mut self, v: u64) {
+        self.req.set(v);
+    }
+
+    #[once]
+    pub fn forward(&mut self) {
+        if self.req.valid() && self.send.rdy() {
+            let v = self.req.peek();
+            let _ret = self.send.call(v);
+            self.req.consume();
+            let _ = self.aux.try_call(v.wrapping_add(1000));
+        }
+    }
+}
