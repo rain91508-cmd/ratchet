@@ -1,0 +1,59 @@
+//! UVM-inspired verification layer for Ratchet (MVP spec:
+//! `ratchet-verify-mvp-spec-2026-12-22.md`, grill G1–G6).
+//!
+//! Testbench-side only: unrestricted plain Rust driving a
+//! [`ratchet::Sim`] through external interfaces and monitor taps.
+//! CL components, the synth subset, and schedule derivation are
+//! untouched. Deliberately not a literal UVM port: no factory, no
+//! `config_db`, no RAL (deferred), no declarative constraints
+//! (deferred to the formal support) — typed builders, `dyn`
+//! variation slots, named knobs, constructive stimulus.
+//!
+//! Shape of a test:
+//!
+//! ```ignore
+//! let mut sim = Sim::new();
+//! // ... build DUT, bind, declare_external, elaborate ...
+//! let result = run_test("my_test", &mut sim, MyEnv::new(/* handles */),
+//!                       RunConfig { seed: 42, ..Default::default() });
+//! assert!(result.passed, "{}", result.report);
+//! ```
+//!
+//! The arbiter→queue worked example (feature `example`) is the
+//! template: `ratchet_verify::example::run_arbiter_queue`.
+
+pub mod coverage;
+pub mod executor;
+pub mod report;
+pub mod scoreboard;
+pub mod stimulus;
+pub mod tlm;
+
+#[cfg(feature = "example")]
+pub mod example;
+
+pub use coverage::{Coverpoint, Cross};
+pub use executor::{
+    run_test, Children, Component, Ctx, NextCycle, ObjectionGuard, RunConfig, TestResult,
+};
+pub use report::{KnobValue, Knobs, Report, Severity};
+pub use scoreboard::{ActualSubscriber, ExpectedSubscriber, Scoreboard};
+pub use stimulus::{gen_where, Generator, Randc, Rng};
+pub use tlm::{
+    seq_fn, AnalysisPort, FnSequence, Item, SeqCtx, SeqItemPort, Sequence, Sequencer, Subscriber,
+    TlmFifo,
+};
+
+/// Everything a testbench file usually wants in scope.
+pub mod prelude {
+    pub use crate::coverage::{Coverpoint, Cross};
+    pub use crate::executor::{
+        run_test, Children, Component, Ctx, ObjectionGuard, RunConfig, TestResult,
+    };
+    pub use crate::report::Knobs;
+    pub use crate::scoreboard::Scoreboard;
+    pub use crate::stimulus::{gen_where, Generator, Randc, Rng};
+    pub use crate::tlm::{
+        seq_fn, AnalysisPort, SeqCtx, SeqItemPort, Sequence, Sequencer, Subscriber, TlmFifo,
+    };
+}

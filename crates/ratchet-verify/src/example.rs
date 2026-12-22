@@ -1,0 +1,373 @@
+//! Worked example (MVP spec §10, grill G5): `ArbiterCL<Msg, 4>`
+//! feeding `BypassQueueCL<Msg, 4>`, four source agents contending,
+//! a consumer agent with randomized backpressure, an internal
+//! monitor tap feeding the scoreboard's expected side, and
+//! grant×occupancy coverage. This is the template a user copies
+//! for a real DUT.
+//!
+//! Payload `Msg = u64` encodes `source << 56 | seq`. Checks:
+//! queue FIFO integrity (tap vs deq scoreboard), per-source order
+//! preservation, completeness (every sent item dequeued exactly
+//! once, via scoreboard check + consumer count).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ratchet::{bind, Caller, ExternalId, Sim, TapReceiver};
+use ratchet_stdlib::{ArbPolicy, ArbiterCL, BypassQueueCL};
+
+use crate::coverage::{Coverpoint, Cross};
+use crate::executor::{run_test, Children, Component, Ctx, RunConfig, TestResult};
+use crate::report::Knobs;
+use crate::scoreboard::Scoreboard;
+use crate::tlm::{seq_fn, AnalysisPort, Sequencer};
+
+pub const SOURCES: usize = 4;
+pub const QUEUE_DEPTH: usize = 4;
+
+fn encode(src: u64, seq: u64) -> u64 {
+    (src << 56) | seq
+}
+fn src_of(msg: u64) -> u64 {
+    msg >> 56
+}
+fn seq_of(msg: u64) -> u64 {
+    msg & ((1u64 << 56) - 1)
+}
+
+/// Mutation hooks for verification-of-the-verification tests.
+/// Not part of the template a user copies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sabotage {
+    None,
+    /// Deq monitor silently drops the first observed item: the
+    /// scoreboard must report an unmatched expected item.
+    DropFirstActual,
+}
+
+struct CoverageState {
+    grant: Coverpoint<u64>,
+    occ: Coverpoint<u64>,
+    cross: Cross<u64, u64>,
+}
+
+impl CoverageState {
+    fn new() -> Self {
+        let grant = Coverpoint::new("grant_src").bins_for_values(&[0, 1, 2, 3]);
+        let occ = Coverpoint::new("queue_occ")
+            .bin("low", |v: &u64| *v <= 1)
+            .bin("some", |v: &u64| *v >= 2 && *v < QUEUE_DEPTH as u64)
+            .bin("full", |v: &u64| *v >= QUEUE_DEPTH as u64);
+        let cross = Cross::new("grant_x_occ", &grant, &occ);
+        CoverageState { grant, occ, cross }
+    }
+}
+
+struct Shared {
+    board: Rc<RefCell<Scoreboard<u64>>>,
+    coverage: Rc<RefCell<CoverageState>>,
+    received: Rc<RefCell<Vec<u64>>>,
+    sabotage: Sabotage,
+}
+
+struct SourceAgent {
+    idx: usize,
+    ext: ExternalId,
+    caller: Caller<u64, ()>,
+    sequencer: Sequencer<u64>,
+    items: u64,
+}
+
+impl Component for SourceAgent {
+    fn run(&mut self, ctx: &Ctx) {
+        let caller = self.caller.clone();
+        let port = self.sequencer.port();
+        let drv_ctx = ctx.clone();
+        ctx.spawn_interface("driver", self.ext, async move {
+            loop {
+                let item = drv_ctx.labeled("get_next_item", port.get_next_item()).await;
+                while !caller.rdy() {
+                    drv_ctx.next_cycle().await;
+                }
+                caller.call(item.req);
+                port.item_done(item.id, item.req);
+                drv_ctx.mark_progress();
+            }
+        });
+        let idx = self.idx as u64;
+        let items = self.items;
+        ctx.start_sequence(
+            "seq",
+            seq_fn(move |mut sctx| async move {
+                for seq in 0..items {
+                    // Random inter-item idle, weighted toward bursts.
+                    let idle = sctx.rng.dist(&[(6, 0u64), (3, 1), (1, 3)]);
+                    for _ in 0..idle {
+                        sctx.ctx.next_cycle().await;
+                    }
+                    sctx.finish_item(encode(idx, seq));
+                }
+            }),
+            self.sequencer.clone(),
+        );
+    }
+}
+
+struct ConsumerAgent {
+    ext: ExternalId,
+    caller: Caller<(), u64>,
+    total: u64,
+    backpressure_pct: u64,
+    shared: Rc<Shared>,
+    analysis: AnalysisPort<u64>,
+}
+
+impl Component for ConsumerAgent {
+    fn run(&mut self, ctx: &Ctx) {
+        let caller = self.caller.clone();
+        let total = self.total;
+        let bp = self.backpressure_pct;
+        let shared = self.shared.clone();
+        let analysis = self.analysis.clone();
+        let mut rng = ctx.rng("consumer");
+        let task_ctx = ctx.clone();
+        ctx.spawn_interface("driver", self.ext, async move {
+            let _guard = task_ctx.raise_objection("consumer draining");
+            let mut got = 0u64;
+            let mut dropped = false;
+            while got < total {
+                if rng.bool_pct(bp) {
+                    task_ctx.next_cycle().await;
+                    continue;
+                }
+                if caller.rdy() {
+                    let msg = caller.call(());
+                    got += 1;
+                    task_ctx.mark_progress();
+                    if shared.sabotage == Sabotage::DropFirstActual && !dropped {
+                        dropped = true;
+                        continue;
+                    }
+                    analysis.write(&msg);
+                } else {
+                    task_ctx.next_cycle().await;
+                }
+            }
+        });
+    }
+}
+
+struct Monitor {
+    tap: Option<TapReceiver<u64, ()>>,
+    queue: ratchet::CompHandle<BypassQueueCL<u64, QUEUE_DEPTH>>,
+    shared: Rc<Shared>,
+}
+
+impl Component for Monitor {
+    fn run(&mut self, ctx: &Ctx) {
+        let tap = self.tap.take().expect("monitor run once");
+        let queue = self.queue.clone();
+        let shared = self.shared.clone();
+        let task_ctx = ctx.clone();
+        ctx.spawn("tap_monitor", async move {
+            loop {
+                let ev = task_ctx.labeled("tap arb.send", tap.recv()).await;
+                task_ctx.mark_progress();
+                shared.board.borrow_mut().write_expected(&task_ctx, ev.args);
+                // Effective occupancy: committed count plus the
+                // in-flight enq (count increments at next COMMIT).
+                let occ = {
+                    let q = queue.borrow();
+                    q.count as u64 + q.push_req.valid() as u64
+                };
+                let mut cov = shared.coverage.borrow_mut();
+                let src = src_of(ev.args);
+                let al = cov.grant.classify(&src);
+                let bl = cov.occ.classify(&occ);
+                let _ = cov.grant.sample(&src);
+                let _ = cov.occ.sample(&occ);
+                if let (Some(al), Some(bl)) = (al, bl) {
+                    cov.cross.sample_labels(&al, &bl);
+                }
+            }
+        });
+    }
+}
+
+struct Env {
+    sources: Vec<SourceAgent>,
+    consumer: Option<ConsumerAgent>,
+    monitor: Option<Monitor>,
+    shared: Rc<Shared>,
+    items_per_source: u64,
+}
+
+impl Component for Env {
+    fn build(&mut self, _ctx: &Ctx, children: &mut Children) {
+        for (i, agent) in self.sources.drain(..).enumerate() {
+            children.add(&format!("src{i}"), agent);
+        }
+        if let Some(c) = self.consumer.take() {
+            children.add("consumer", c);
+        }
+        if let Some(m) = self.monitor.take() {
+            children.add("monitor", m);
+        }
+    }
+
+    fn check(&mut self, ctx: &Ctx) {
+        self.shared.board.borrow().check(ctx);
+        // Per-source order preservation + completeness.
+        let received = self.shared.received.borrow();
+        for src in 0..SOURCES as u64 {
+            let seqs: Vec<u64> = received
+                .iter()
+                .filter(|m| src_of(**m) == src)
+                .map(|m| seq_of(*m))
+                .collect();
+            let expected: Vec<u64> = (0..self.items_per_source).collect();
+            if seqs != expected {
+                ctx.error(format!(
+                    "source {src}: received seqs {seqs:?}, expected {expected:?}"
+                ));
+            }
+        }
+    }
+
+    fn report(&mut self, ctx: &Ctx) {
+        let cov = self.shared.coverage.borrow();
+        ctx.info(cov.grant.report_line());
+        ctx.info(cov.occ.report_line());
+        ctx.info(cov.cross.report_line());
+    }
+}
+
+pub fn run_arbiter_queue(seed: u64, knobs: Knobs) -> TestResult {
+    run_arbiter_queue_sabotage(seed, knobs, Sabotage::None)
+}
+
+pub fn run_arbiter_queue_sabotage(seed: u64, mut knobs: Knobs, sabotage: Sabotage) -> TestResult {
+    let items_per_source = knobs.get_u64("items_per_source", 25).unwrap_or(25);
+    let backpressure_pct = knobs.get_u64("backpressure_pct", 30).unwrap_or(30);
+    let policy_name = knobs
+        .get_str("policy", "rr")
+        .unwrap_or_else(|_| "rr".to_string());
+    let policy = match policy_name.as_str() {
+        "fixed" => ArbPolicy::FixedPriority,
+        _ => ArbPolicy::RoundRobin,
+    };
+
+    let mut sim = Sim::new();
+    let arb = sim.add_named("arb", ArbiterCL::<u64, SOURCES>::construct(policy));
+    let queue = sim.add_named("queue", BypassQueueCL::<u64, QUEUE_DEPTH>::construct());
+    bind(&mut arb.borrow_mut().send, &queue, BypassQueueCL::enq_ref());
+    let arb_send = arb.borrow().send.clone();
+    let tap = sim.tap(&arb_send, "arb.send");
+
+    let shared = Rc::new(Shared {
+        board: Rc::new(RefCell::new(Scoreboard::new("queue_fifo"))),
+        coverage: Rc::new(RefCell::new(CoverageState::new())),
+        received: Rc::new(RefCell::new(Vec::new())),
+        sabotage,
+    });
+
+    // Deq analysis: scoreboard actual side + received log.
+    let analysis = AnalysisPort::<u64>::new();
+    {
+        let shared = shared.clone();
+        analysis.subscribe(move |msg: &u64| {
+            shared.received.borrow_mut().push(*msg);
+        });
+    }
+    // Scoreboard actual needs a Ctx for error reporting; wire it in
+    // Env::run time via a second subscription created there. Here we
+    // subscribe a forwarder into a FIFO drained by a monitor task.
+    let actual_fifo = crate::tlm::TlmFifo::<u64>::new("actual");
+    {
+        let fifo = actual_fifo.clone();
+        analysis.subscribe(move |msg: &u64| {
+            let _ = fifo.try_put(*msg);
+        });
+    }
+
+    let mut sources = Vec::new();
+    for i in 0..SOURCES {
+        let mut caller = Caller::unbound();
+        bind(&mut caller, &arb, ArbiterCL::recv_ref(i));
+        let ext = sim.declare_external(&caller);
+        sources.push(SourceAgent {
+            idx: i,
+            ext,
+            caller,
+            sequencer: Sequencer::new(&format!("seqr{i}")),
+            items: items_per_source,
+        });
+    }
+    let mut deq = Caller::unbound();
+    bind(&mut deq, &queue, BypassQueueCL::deq_ref());
+    let deq_ext = sim.declare_external(&deq);
+
+    sim.elaborate().expect("arbiter->queue elaborates");
+
+    let env = Env {
+        sources,
+        consumer: Some(ConsumerAgent {
+            ext: deq_ext,
+            caller: deq,
+            total: items_per_source * SOURCES as u64,
+            backpressure_pct,
+            shared: shared.clone(),
+            analysis,
+        }),
+        monitor: Some(Monitor {
+            tap: Some(tap),
+            queue: queue.clone(),
+            shared: shared.clone(),
+        }),
+        shared: shared.clone(),
+        items_per_source,
+    };
+
+    // Scoreboard-actual drainer is spawned by a wrapper component
+    // so it gets a Ctx.
+    struct Root {
+        env: Option<Env>,
+        actual_fifo: crate::tlm::TlmFifo<u64>,
+        shared: Rc<Shared>,
+    }
+    impl Component for Root {
+        fn build(&mut self, _ctx: &Ctx, children: &mut Children) {
+            if let Some(env) = self.env.take() {
+                children.add("env", env);
+            }
+        }
+        fn run(&mut self, ctx: &Ctx) {
+            let fifo = self.actual_fifo.clone();
+            let shared = self.shared.clone();
+            let task_ctx = ctx.clone();
+            ctx.spawn("scoreboard_actual", async move {
+                loop {
+                    let msg = task_ctx.labeled("actual fifo", fifo.get()).await;
+                    shared.board.borrow_mut().write_actual(&task_ctx, msg);
+                }
+            });
+        }
+    }
+
+    let root = Root {
+        env: Some(env),
+        actual_fifo,
+        shared,
+    };
+    run_test(
+        "arbiter_queue",
+        &mut sim,
+        root,
+        RunConfig {
+            seed,
+            knobs,
+            drain_cycles: 20,
+            ..Default::default()
+        },
+    )
+}

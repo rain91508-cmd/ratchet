@@ -9,7 +9,8 @@ use crate::trace::{
     TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
 };
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
-use crate::{Caller, ClActions, ClComponent, Target};
+use crate::tap::TapQueue;
+use crate::{Caller, ClActions, ClComponent, TapReceiver, Target};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -195,6 +196,11 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     let rdy_fn = m.rdy_fn.clone();
     let call_fn = m.call_fn.clone();
     let mut inner = caller.inner.borrow_mut();
+    assert!(
+        inner.taps.is_empty(),
+        "bind: rebinding a tapped caller interface; drop the TapReceiver first \
+         (a tap's event stream must never be silently retargeted)"
+    );
     inner.target = Some(Target {
         sim: comp.sim,
         comp: comp.id,
@@ -891,6 +897,9 @@ pub struct Sim {
     sv_report: Option<String>,
     seed: Option<u64>,
     cycle: u64,
+    /// Shared view of `cycle` for monitor taps (set at tick start so
+    /// recorded events carry the cycle in which the call fired).
+    cycle_cell: Rc<Cell<u64>>,
     /// Active FST trace (§9.1); `None` = tracing off, zero cost.
     trace: Option<TraceState>,
     /// Gate applied to a trace started later / mirrored into the
@@ -955,6 +964,7 @@ impl Sim {
             sv_report: None,
             seed: None,
             cycle: 0,
+            cycle_cell: Rc::new(Cell::new(0)),
             trace: None,
             trace_gate: true,
         }
@@ -1032,6 +1042,46 @@ impl Sim {
         self.external_states
             .push(caller.inner.clone() as Rc<dyn crate::CallerState>);
         ExternalId { sim: self.id, idx: self.externals.len() - 1 }
+    }
+
+    /// Subscribe a typed monitor tap to a bound caller interface
+    /// (ratchet-verify MVP §9, grill G4): every completed call
+    /// through `caller` — external or internal — is recorded as a
+    /// `(cycle, args, ret)` event on the returned receiver.
+    /// Recording only enqueues, so a tap cannot disturb scheduling
+    /// or results; dropping the receiver unsubscribes. The caller
+    /// must be bound to a component registered in this `Sim`;
+    /// tapping an unbound or foreign caller is a hard error, never
+    /// a silent empty stream.
+    pub fn tap<A: Clone + 'static, R: Clone + 'static>(
+        &mut self,
+        caller: &Caller<A, R>,
+        name: &str,
+    ) -> TapReceiver<A, R> {
+        let target = caller
+            .inner
+            .borrow()
+            .target
+            .clone()
+            .expect("Sim::tap on an unbound Caller; bind first");
+        assert!(
+            target.sim == self.id,
+            "Sim::tap: caller is bound to {}.{} on a component registered \
+             in a different Sim",
+            target.comp,
+            target.method
+        );
+        let queue = Rc::new(RefCell::new(TapQueue::new()));
+        {
+            let mut inner = caller.inner.borrow_mut();
+            inner.tap_cycle = Some(self.cycle_cell.clone());
+            inner.taps.push(queue.clone());
+        }
+        TapReceiver::new(
+            name.to_string(),
+            queue,
+            Rc::downgrade(&caller.inner),
+        )
     }
 
     /// `order` witness assertion (§5): action/method `a` is sequenced
@@ -2288,6 +2338,7 @@ impl Sim {
             }
         }
         self.check_bindings_unchanged();
+        self.cycle_cell.set(self.cycle);
         // COMMIT
         for comp in &self.reg.comps {
             (comp.auto_commit)();
@@ -2335,6 +2386,7 @@ impl Sim {
     pub fn tick_reset(&mut self) {
         assert!(self.schedule.is_some(), "Sim::tick_reset before elaborate()");
         self.check_bindings_unchanged();
+        self.cycle_cell.set(self.cycle);
         for comp in &self.reg.comps {
             (comp.reset)();
         }
