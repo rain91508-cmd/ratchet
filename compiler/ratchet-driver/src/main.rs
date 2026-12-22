@@ -28,7 +28,13 @@
 //!    unmarked foreign functions reject. `core`/`std`/`alloc` calls
 //!    are whitelisted except a banned list (cell/atomic/sync/fs/io/
 //!    thread/env/process/net/transmute/raw-pointer writes). Ratchet
-//!    runtime operations are whitelisted by crate.
+//!    runtime operations are whitelisted by crate. Value
+//!    constructors (tuple variants, tuple structs) are exempt at
+//!    the macro layer by spelling; here the resolved target
+//!    decides — constructors lower to MIR aggregates, never calls,
+//!    so a call resolving to a capitalized function that is not a
+//!    marked `#[cl_pure]` helper rejects: the constructor spelling
+//!    cannot launder an unchecked body.
 //! 3. **Registration**: a component type appearing in another
 //!    component's storage (embedded by value, possibly nested in a
 //!    plain struct) rejects — registration is explicit (`Sim::add`),
@@ -90,6 +96,7 @@ extern crate rustc_span;
 
 use rustc_data_structures::fx::FxHashSet;
 use rustc_driver::{Callbacks, Compilation};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_interface::interface::Compiler;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
@@ -1409,6 +1416,55 @@ impl<'tcx> Checker<'tcx> {
         .unwrap_or(def);
         let def_path = self.tcx.def_path_str(resolved);
         let krate = self.crate_name(resolved);
+
+        // Constructor spelling backstop (spec §2): the macro layer
+        // exempts a capitalized call target as a value constructor
+        // (tuple variant `Cursor::At(idx)`, tuple struct
+        // `Point(x, y)`), but a capitalized *function* is spelled
+        // the same way. Constructors lower to MIR aggregates, never
+        // calls — so a call whose resolved target is a capitalized
+        // function is not a constructor, whatever it was spelled
+        // as, and rejects unless it is a marked `#[cl_pure]` helper
+        // (a capitalized sibling/associated helper, whose body is
+        // checked and whose summary is charged). A renamed import
+        // of a lowercase local function (`use make as Make;`) is
+        // not caught by name; its body is recursed into below like
+        // any local call, so impurity still rejects.
+        if matches!(self.tcx.def_kind(resolved), DefKind::Ctor(..)) {
+            return; // a real constructor, if one ever reaches a call
+        }
+        let callee_name = self.tcx.item_name(resolved).to_string();
+        let capitalized = callee_name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_uppercase())
+            .unwrap_or(false)
+            && !(callee_name.len() > 1
+                && callee_name.chars().any(|c| c.is_ascii_uppercase())
+                && !callee_name.chars().any(|c| c.is_ascii_lowercase()));
+        if capitalized {
+            let marked_pure = resolved
+                .as_local()
+                .and_then(|local| marker(self.tcx, local))
+                .map(|(kind, _)| kind == "pure" || kind == "descriptor")
+                .unwrap_or(false);
+            if !marked_pure {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: call to `{}` in checked code; \
+                         a capitalized call target is exempt only as a value \
+                         constructor (tuple variant / tuple struct), and this \
+                         resolves to a function, not a constructor (spec §2) — \
+                         spell a helper `pure::foo(...)` or \
+                         `pure::Msg::decode(...)` so its body is checked and \
+                         its summary charged",
+                        self.root, def_path
+                    ),
+                );
+                return;
+            }
+        }
 
         if resolved.is_local() {
             // Marked or not, local code is checked transitively.

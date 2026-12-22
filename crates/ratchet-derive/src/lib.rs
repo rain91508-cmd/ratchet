@@ -387,6 +387,53 @@ fn is_pure_path(func: &Expr) -> bool {
     }
 }
 
+/// Is this call target spelled as a value constructor — a
+/// tuple-variant (`Cursor::At(idx)`, `types::Deep::At(idx)`,
+/// `Self::At(idx)` in a `#[cl_pure]` impl, imported `At(idx)`) or a
+/// tuple struct (`Point(x, y)`, `types::Point(x, y)`)? The final
+/// segment is capitalized and not SCREAMING (a SCREAMING name is a
+/// static/const spelling, never a constructor in checked code).
+/// Payload expressions are walked by the same rules as struct-literal
+/// fields, so construction charges exactly what the payload reads.
+///
+/// Syntactic ceiling, closed by the driver: a capitalized
+/// *function* (`Msg::Decode(x)`, `evil::At(x)`) is spelled the same
+/// way and passes this layer. Constructors lower to MIR aggregates,
+/// never calls, so the driver's behavior walk rejects any call whose
+/// resolved target is a capitalized function that is not a marked
+/// `#[cl_pure]` helper — the constructor spelling cannot launder an
+/// unchecked body (spec §2).
+fn is_constructor_segs(segs: &[String]) -> bool {
+    match segs.last() {
+        Some(last) => {
+            is_capitalized(last) && !is_screaming(last) && last != "Self"
+        }
+        None => false,
+    }
+}
+
+/// Is this a checked-helper call (`pure::foo`, `pure::Msg::decode`,
+/// `pure::Make`)? A `pure` path whose final two segments are both
+/// capitalized is the constructor spelling instead
+/// (`pure::Cursor::At(idx)` — a variant of a type re-exported
+/// through the pure module), not a helper: it has no summary
+/// descriptor to reference, and its payload is walked directly.
+/// The price is that a capitalized associated helper must be
+/// spelled snake_case (`pure::Msg::decode`), the Rust convention
+/// the constructor spelling relies on.
+fn is_pure_helper_call(func: &Expr) -> bool {
+    if !is_pure_path(func) {
+        return false;
+    }
+    match call_path_segs(func) {
+        Some(segs) => {
+            let n = segs.len();
+            !(n >= 2 && is_capitalized(&segs[n - 2]) && is_constructor_segs(&segs))
+        }
+        None => false,
+    }
+}
+
 /// Summary-descriptor path for a checked-helper call: the call path
 /// with the final segment prefixed `__cl_summary_` (`pure::foo` →
 /// `pure::__cl_summary_foo`, `pure::Msg::decode` →
@@ -416,7 +463,11 @@ fn descriptor_path(func: &Expr) -> Option<TokenStream2> {
 /// `pure::Msg::decode(...)` — the helper lives in a `#[cl_pure]`
 /// module, or its impl is `#[cl_pure]`-checked and re-exported through
 /// one), or be a `self.` method (handled as a method call, not here).
-/// Language value constructors `Some`/`Ok`/`Err` are exempt. Anything
+/// Value constructors are exempt: `Some`/`Ok`/`Err`, tuple variants
+/// (`Cursor::At(idx)` — payload enums in either spelling, tuple or
+/// struct variant), and tuple structs (`Point(x, y)`); the driver
+/// verifies the resolved target really is a constructor, not a
+/// capitalized function. Anything
 /// else — a bare free function, a bare `Msg::decode(...)`, `std::...`,
 /// a closure variable — is rejected: the helper must be macro-visible,
 /// and the path shape is what makes that a syntactic question. (Before
@@ -430,8 +481,8 @@ fn check_call_target(func: &Expr) -> Option<Error> {
             if segs.len() >= 2 && segs[..segs.len() - 1].iter().any(|s| s == "pure") {
                 return None;
             }
-            if segs.len() == 1 && matches!(segs[0].as_str(), "Some" | "Ok" | "Err") {
-                return None; // language value constructors
+            if is_constructor_segs(&segs) {
+                return None; // value constructor (variant / tuple struct)
             }
             if segs.len() == 2 && segs[0] == "Bits" {
                 return None; // Bits<N> constructors: plain-data value construction (§1)
@@ -607,7 +658,21 @@ fn is_capitalized(name: &str) -> bool {
 /// the reference-escape rule, and the `unsafe` ban.
 fn check_path_expr(expr: &Expr) -> Option<Error> {
     let Expr::Path(p) = expr else { return None };
-    if p.qself.is_some() {
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    if let Some(qself) = &p.qself {
+        // `<Cursor>::Unit` names a variant of a plain type and is a
+        // value read like `Cursor::Unit`; `<T as Trait>::...` reads
+        // through a trait impl that is not macro-visible.
+        if qself.as_token.is_none()
+            && segs.last().map(|s| is_capitalized(s)).unwrap_or(false)
+        {
+            return None;
+        }
         return Some(Error::new_spanned(
             expr,
             "purity (§2): qualified path `<T as Trait>::...` in a CL body \
@@ -615,14 +680,16 @@ fn check_path_expr(expr: &Expr) -> Option<Error> {
              not macro-visible",
         ));
     }
-    let segs: Vec<String> = p
-        .path
-        .segments
-        .iter()
-        .map(|s| s.ident.to_string())
-        .collect();
+    // A unit variant / associated const spelled through a module
+    // path (`types::Deep::Unit`) ends in `Type::Variant` like the
+    // unqualified form; a longer path ending in a lowercase segment
+    // (`config::MAX`, `std::f64::consts::PI`) is a static/const
+    // read from unchecked code. A static spelled `Type::Value` is
+    // caught by the driver's static-reference walk.
     let ok = segs.len() == 1
-        || (segs.len() == 2 && is_capitalized(&segs[0]) && is_capitalized(&segs[1]));
+        || (segs.len() >= 2
+            && is_capitalized(&segs[segs.len() - 2])
+            && is_capitalized(&segs[segs.len() - 1]));
     if ok {
         None
     } else {
@@ -1066,7 +1133,7 @@ impl Deriver {
                 if let Some(e) = check_call_target(&c.func) {
                     self.errors.push(e);
                 }
-                let pure_call = is_pure_path(&c.func);
+                let pure_call = is_pure_helper_call(&c.func);
                 if pure_call {
                     if let Some(desc) = descriptor_path(&c.func) {
                         if !self
@@ -2983,6 +3050,11 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
 pub struct PureCtx {
     siblings: Vec<String>,
     impl_types: Vec<String>,
+    // Method names of inherent impls in scope, so a capitalized
+    // associated helper (`Self::Make(...)`) resolves to its summary
+    // descriptor instead of being read as a tuple-variant
+    // constructor (`Self::At(...)`).
+    impl_methods: Vec<String>,
 }
 
 /// What a checked helper does through its tracked parameter(s),
@@ -3023,6 +3095,7 @@ fn descriptor_fn(vis: &Visibility, name: &Ident, info: &PureFnInfo) -> TokenStre
     let refs = &info.refs;
     quote!(
         #[doc(hidden)]
+        #[allow(non_snake_case)]
         #[cfg_attr(ratchet_driver, ratchet_cl::descriptor)]
         #vis fn #desc_name(
             __cl_s: &mut ::ratchet::Summary,
@@ -3116,6 +3189,11 @@ pub fn expand_pure(module: &syn::ItemMod) -> syn::Result<TokenStream2> {
                 if let Type::Path(p) = &*imp.self_ty {
                     if let Some(seg) = p.path.segments.last() {
                         ctx.impl_types.push(seg.ident.to_string());
+                    }
+                }
+                for it in &imp.items {
+                    if let ImplItem::Fn(m) = it {
+                        ctx.impl_methods.push(m.sig.ident.to_string());
                     }
                 }
             }
@@ -3346,7 +3424,13 @@ pub fn expand_pure_impl(imp: &ItemImpl, ctx: &PureCtx) -> syn::Result<TokenStrea
     let mut ctx = PureCtx {
         siblings: ctx.siblings.clone(),
         impl_types: ctx.impl_types.clone(),
+        impl_methods: ctx.impl_methods.clone(),
     };
+    for it in &imp.items {
+        if let ImplItem::Fn(m) = it {
+            ctx.impl_methods.push(m.sig.ident.to_string());
+        }
+    }
     if let Type::Path(p) = &*imp.self_ty {
         if let Some(seg) = p.path.segments.last() {
             let name = seg.ident.to_string();
@@ -4075,9 +4159,32 @@ impl PureWalk<'_> {
         // or an associated fn on a type whose impl is in this module.
         let segs = call_path_segs(&c.func);
         let desc: Option<TokenStream2> = match &segs {
+            // Known checked helpers first, capitalized or not: a
+            // sibling fn, or an associated fn of an impl in scope
+            // (`Self::Make(...)` is a helper, `Self::At(...)` below
+            // is a variant — the impl's method list decides).
             Some(segs) if segs.len() == 1 && self.ctx.siblings.contains(&segs[0]) => {
                 let d = format_ident!("__cl_summary_{}", segs[0]);
                 Some(quote!(#d))
+            }
+            Some(segs)
+                if segs.len() == 2
+                    && (segs[0] == "Self" || self.ctx.impl_types.contains(&segs[0]))
+                    && self.ctx.impl_methods.contains(&segs[1]) =>
+            {
+                let ty = format_ident!("{}", segs[0]);
+                let d = format_ident!("__cl_summary_{}", segs[1]);
+                Some(quote!(#ty::#d))
+            }
+            // Value constructor: tuple variant / tuple struct. No
+            // descriptor; payload arguments are walked directly.
+            // `pure::Make(...)` (one capitalized segment after the
+            // pure segment) stays a helper call below.
+            Some(segs)
+                if is_constructor_segs(segs)
+                    && !(segs.len() == 2 && segs[0] == "pure") =>
+            {
+                None
             }
             Some(segs)
                 if segs.len() >= 2
@@ -4092,9 +4199,6 @@ impl PureWalk<'_> {
                 let ty = format_ident!("{}", segs[0]);
                 let d = format_ident!("__cl_summary_{}", segs[1]);
                 Some(quote!(#ty::#d))
-            }
-            Some(segs) if segs.len() == 1 && matches!(segs[0].as_str(), "Some" | "Ok" | "Err") => {
-                None
             }
             _ => {
                 if let Some(e) = check_call_target(&c.func) {
@@ -4282,6 +4386,134 @@ mod tests {
         let out = expand_impl(&item).expect("expansion ok").to_string();
         assert!(out.contains("__cl_summary_accumulate"), "{out}");
         assert!(out.contains("val_next"), "{out}");
+    }
+
+    #[test]
+    fn tuple_variant_and_tuple_struct_construction_accepted() {
+        // Payload enums in tuple spelling, tuple structs, qualified
+        // and generic forms, in callee/guard/once/commit bodies.
+        // No summary descriptor is referenced for a constructor,
+        // including through a `pure::` re-export of the type.
+        let out = impl_out(quote!(
+            impl C {
+                #[callee(vis = bypass, rdy = self.n < 100 && Point(1, 2).0 == 1)]
+                pub fn recv(&mut self, x: u64) {
+                    self.req.set(x);
+                    let _c = Cursor::At(x as usize);
+                    let _u = types::Deep::Idle;
+                }
+                #[once]
+                pub fn up(&mut self) {
+                    let _a = Cursor::Pair(self.n, self.n);
+                    let _b = Point(self.n, self.n);
+                    let _c = types::Point(self.n, self.n);
+                    let _d = types::Deep::At(self.n);
+                    let _e: Generic<u64> = Generic::Full(self.n);
+                    let _f = pure::Cursor::At(self.n as usize);
+                    let _g = Cursor::Parked;
+                    let _h = <Cursor>::At(self.n as usize);
+                }
+                #[commit]
+                pub fn apply(&mut self) {
+                    let _c = Cursor::At(3);
+                }
+            }
+        ));
+        assert!(!out.contains("__cl_summary_At"), "{out}");
+        assert!(!out.contains("__cl_summary_Pair"), "{out}");
+    }
+
+    #[test]
+    fn constructor_payload_still_checked() {
+        // Payload expressions are walked like struct-literal fields:
+        // an unannotated helper, a static path, and a stray
+        // `&mut self.field` inside a constructor payload reject
+        // exactly as they do anywhere else in the body.
+        for ts in [
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Cursor::At(helper(self.n) as usize);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Cursor::At(config::MAX as usize);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Wrap(&mut self.val_next);
+                    }
+                }
+            ),
+            quote!(
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Cursor::AT(self.n as usize);
+                    }
+                }
+            ),
+        ] {
+            let msg = impl_err(ts);
+            assert!(
+                msg.contains("pure::")
+                    || msg.contains("static/const")
+                    || msg.contains("single-field"),
+                "{msg}"
+            );
+        }
+        // Wiring payload: reading a handle field into a constructor
+        // emits the interface-only touch assertion (TODO 1).
+        let out = impl_out(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let _c = Wrap(self.child.clone());
+                }
+            }
+        ));
+        assert!(out.contains("__CL_IFC_up_child_touch"), "{out}");
+    }
+
+    #[test]
+    fn pure_tuple_variant_and_self_variant_accepted() {
+        let m: syn::ItemMod = syn::parse2(quote!(
+            pub mod pure {
+                pub fn make(x: u64) -> Cursor { Cursor::At(x as usize) }
+                pub fn pair(x: u64) -> Cursor { Cursor::Pair(x, x) }
+                pub fn point(x: u64) -> Point { Point(x, x) }
+                pub fn deep(x: u64) -> Deep { types::Deep::At(x) }
+            }
+        ))
+        .expect("parse mod");
+        let out = expand_pure(&m).expect("expansion ok").to_string();
+        assert!(!out.contains("__cl_summary_At"), "{out}");
+
+        // `Self::At(...)` in a #[cl_pure] impl is a variant, not a
+        // helper: no descriptor reference. A capitalized associated
+        // helper in the same impl keeps its descriptor.
+        let imp: ItemImpl = syn::parse2(quote!(
+            impl Cursor {
+                pub fn seated(x: u64) -> Cursor { Self::At(x as usize) }
+                pub fn Seated(x: u64) -> Cursor { Self::At(x as usize) }
+                pub fn via(x: u64) -> Cursor { Self::Seated(x) }
+            }
+        ))
+        .expect("parse impl");
+        let out = expand_pure_impl(&imp, &PureCtx::default())
+            .expect("expansion ok")
+            .to_string();
+        assert!(!out.contains("__cl_summary_At"), "{out}");
+        assert!(out.contains("__cl_summary_Seated"), "{out}");
     }
 
     #[test]

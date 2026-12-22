@@ -58,6 +58,8 @@ run_fixture alias-handle-read reject "interface-only access"
 run_fixture nested-handle-struct reject "interface-only access"
 run_fixture foreign-embedded-component reject "embedded component"
 run_fixture clean-hierarchy accept ""
+run_fixture clean-constructors accept ""
+run_fixture capitalized-function reject "not a constructor"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

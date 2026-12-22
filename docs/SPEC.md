@@ -541,8 +541,19 @@ free-function call inside a body must be spelled `pure::foo(...)`
 only from a `#[cl_pure]`-checked impl (an impl block inside a
 `#[cl_pure]` module, or itself annotated `#[cl_pure]`), spelled
 with the `pure` path segment like any other checked helper
-(`pure::Msg::decode(...)`); language value constructors
-(`Some`, `Ok`) are exempt. Any other call target is rejected.
+(`pure::Msg::decode(...)`); value constructors are exempt —
+`Some`/`Ok`/`Err`, tuple variants (`Cursor::At(idx)`, qualified
+`types::Deep::At(idx)`, `Self::At(idx)` in a `#[cl_pure]` impl),
+and tuple structs (`Point(x, y)`) — so a payload enum is usable
+in either spelling, tuple or struct variant, with payload
+expressions checked like struct-literal fields. The exemption is
+by spelling (capitalized final segment) at the macro layer; the
+driver verifies the resolved target really is a constructor (see
+the driver paragraph below), so a capitalized function spelled
+like a variant does not launder an unchecked body. A capitalized
+associated helper is therefore spelled snake_case
+(`pure::Msg::decode`), the convention the constructor spelling
+relies on. Any other call target is rejected.
 Payload and state types are plain data — no interior-mutability
 fields — so a helper receiving values has no mutation channel
 except the globals the module check forbids.
@@ -571,8 +582,10 @@ temporaries are fixed-size plain data, below) with arguments
 checked as expressions; any other macro
 can expand to arbitrary code and is rejected. Static/global
 access is rejected: method, field, index, and reference access
-rooted at a SCREAMING path, and value paths longer than
-`Type::Variant` (`std::f64::consts::PI`, `config::MAX`).
+rooted at a SCREAMING path, and value paths not ending in
+`Type::Variant` (`std::f64::consts::PI`, `config::MAX`); a unit
+variant spelled through a module path (`types::Deep::Idle`) ends
+in `Type::Variant` and is a value read.
 `#[cl_pure]` modules reject function re-exports
 (`pub use std::fs::read;`) and glob imports — only type
 re-exports — and reject macro definitions, trait/union/extern
@@ -612,7 +625,11 @@ instances, so impure `Add`/`==`/index/`Drop`/`Clone` impls and
 inherent methods sharing a whitelisted name reject, naming the
 impl; static and thread-local references, interior-mutability
 operations, indirect calls, and calls to unmarked foreign
-functions reject (`core`/`std`/`alloc` whitelisted except
+functions reject. Constructors lower to MIR aggregates, never
+calls, so a call resolving to a capitalized function that is not
+a marked `#[cl_pure]` helper rejects — the tuple-variant spelling
+exempted above cannot answer to a function body
+(`core`/`std`/`alloc` whitelisted except
 cell/atomic/sync/fs/io/thread/env/process/net/transmute/
 raw-pointer writes; Ratchet runtime operations whitelisted by
 crate). (3) **temporaries, fixed-size** — every MIR local

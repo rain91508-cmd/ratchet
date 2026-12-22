@@ -436,7 +436,12 @@ pure::accumulate(&mut self.val_next, self.val, d);
 - Free-function calls in bodies must carry a `pure` path segment: `pure::foo(...)`. Associated
 functions likewise: `pure::Msg::decode(...)`, where the impl is `#[cl_pure]`-checked (standalone
 `#[cl_pure]` impl, re-exported through the pure module with `pub use super::Msg;`). Bare
-`Msg::decode(...)` is a compile error. `Some`/`Ok`/`Err` and `Bits::` constructors are exempt.
+`Msg::decode(...)` is a compile error. Value constructors are exempt: `Some`/`Ok`/`Err`,
+`Bits::` constructors, tuple variants (`Cursor::At(idx)`, `types::Deep::At(idx)`,
+`Self::At(idx)` in a `#[cl_pure]` impl) and tuple structs (`Point(x, y)`) — payload enums
+work in either spelling, payload expressions checked like struct fields. The driver verifies
+the resolved target is really a constructor, so a capitalized function spelled like a
+variant (`Msg::Decode(...)`) rejects there; spell helpers snake_case.
 - `self.` methods: pure helpers on the component; they must not write fields. A helper taking
 `&mut` of a single field is called as `pure::f(&mut self.field, ...)` — the field is named at
 the call site, its summary is charged to the caller, and the field must be writable in the

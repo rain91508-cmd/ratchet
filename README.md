@@ -203,8 +203,10 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
 - **Purity (§2, audit fix A(a) closed)**: helpers must be macro-visible.
   A free-function or associated-function call in a CL body must carry a
   `pure` path segment (`pure::foo(...)`, `pure::Msg::decode(...)`) or be a
-  `self.` method; `Some`/`Ok`/`Err` are exempt; a bare `Msg::decode(...)`
-  is a compile error. `#[cl_pure]` checks a module *or a standalone impl
+  `self.` method; value constructors are exempt (`Some`/`Ok`/`Err`, tuple
+  variants `Cursor::At(idx)`, tuple structs `Point(x, y)` — the driver
+  verifies the resolved target is a constructor, not a capitalized
+  function); a bare `Msg::decode(...)` is a compile error. `#[cl_pure]` checks a module *or a standalone impl
   block* (associated functions are then spelled through a re-export in a
   `#[cl_pure]` module): no `static`/thread-local/`unsafe`, no
   interior-mutability types, no `&mut self`, no `&mut` return, and at most

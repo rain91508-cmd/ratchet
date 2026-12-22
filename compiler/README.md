@@ -63,7 +63,11 @@ containing markers are checked; other crates pass through.
    the root action, with spans. Rejected: static and thread-local
    references (resolved, so consts pass), interior-mutability
    operations, indirect calls, calls to unmarked foreign
-   functions. `core`/`std`/`alloc` calls are whitelisted except a
+   functions. Value constructors (tuple variants, tuple structs)
+   are macro-exempt by spelling; constructors lower to MIR
+   aggregates, never calls, so a call resolving to a capitalized
+   function that is not a marked `#[cl_pure]` helper rejects here.
+   `core`/`std`/`alloc` calls are whitelisted except a
    banned list (cell/atomic/sync/fs/io/thread/env/process/net/os,
    `mem::transmute`, raw-pointer writes, `UnsafeCell`). Ratchet
    runtime operations are whitelisted by crate. Closure/fn-item
