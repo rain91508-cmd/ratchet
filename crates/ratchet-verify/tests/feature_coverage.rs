@@ -688,3 +688,125 @@ fn pipeline_example_passes_with_full_opcode_coverage() {
         result.report
     );
 }
+
+// ---------- transaction log ----------
+
+#[test]
+fn trlog_records_and_golden_checks() {
+    let result = run_with(
+        "trlog",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let log = Rc::new(RefCell::new(TrLog::<u64>::new("obs")));
+                let port = AnalysisPort::<u64>::new();
+                TrLog::attach(&log, ctx, &port);
+                for v in [10u64, 20, 30] {
+                    port.write(&v);
+                }
+                assert_eq!(log.borrow().items(), vec![10, 20, 30]);
+                assert!(log.borrow().dump().contains("20"));
+                log.borrow().check_golden(ctx, &[10, 20, 30]);
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+
+    let result = run_with(
+        "trlog_bad",
+        FnComponent {
+            f: Some(|ctx: &Ctx| {
+                let mut log = TrLog::<u64>::new("obs");
+                log.record(ctx, 10);
+                log.record(ctx, 99);
+                log.check_golden(ctx, &[10, 20, 30]);
+            }),
+        },
+    );
+    assert!(!result.passed);
+    assert!(
+        result.report.contains("divergence at index 1"),
+        "{}",
+        result.report
+    );
+}
+
+// ---------- sequence library ----------
+
+#[test]
+fn seqlib_items_gen_repeat_choice() {
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let got2 = got.clone();
+    let result = run_with(
+        "seqlib",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seqr = Sequencer::<u64>::new("seqr");
+                ctx.start_sequence("items", items_seq(vec![1, 2]), seqr.clone());
+                ctx.start_sequence(
+                    "gen",
+                    gen_seq(3, |rng: &mut Rng| rng.range_u64(100, 100)),
+                    seqr.clone(),
+                );
+                ctx.start_sequence("repeat", repeat_seq(2, || items_seq(vec![7])), seqr.clone());
+                ctx.start_sequence(
+                    "choice",
+                    choice_seq(vec![
+                        (
+                            0,
+                            Box::new(items_seq::<u64, u64>(vec![50])) as Box<dyn Sequence<u64>>,
+                        ),
+                        (
+                            1,
+                            Box::new(items_seq::<u64, u64>(vec![60])) as Box<dyn Sequence<u64>>,
+                        ),
+                    ]),
+                    seqr.clone(),
+                );
+                let port = seqr.port();
+                let got = got2.clone();
+                let ctx = ctx.clone();
+                ctx.clone().spawn("driver", async move {
+                    let _guard = ctx.raise_objection("driving");
+                    for _ in 0..8 {
+                        let item = port.get_next_item().await;
+                        got.borrow_mut().push(item.req);
+                        port.item_done(item.id, item.req);
+                    }
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    let mut got = got.borrow().clone();
+    got.sort_unstable();
+    // items 1,2 + gen 100x3 + repeat 7x2 + choice 60 (weight 0 never)
+    assert_eq!(got, vec![1, 2, 7, 7, 60, 100, 100, 100]);
+}
+
+// ---------- coverage-driven generation ----------
+
+#[test]
+fn coverage_driven_closes_holes_by_construction() {
+    let cp = Rc::new(RefCell::new(
+        Coverpoint::new("op")
+            .bin("lo", |v: &u64| *v < 10)
+            .bin("mid", |v: &u64| (10..20).contains(v))
+            .bin("hi", |v: &u64| *v >= 20),
+    ));
+    let mut driven = CoverageDriven::new(cp.clone())
+        .bin_gen("lo", |rng: &mut Rng| rng.below(10))
+        .bin_gen("mid", |rng: &mut Rng| rng.range_u64(10, 19))
+        .bin_gen("hi", |rng: &mut Rng| rng.range_u64(20, 99));
+    let mut rng = Rng::new(3);
+    // Each draw targets an unhit bin: full coverage in <= 3 draws.
+    for _ in 0..3 {
+        let _ = driven.gen(&mut rng);
+    }
+    assert_eq!(driven.percent(), 100.0);
+    // Further draws still work once full.
+    let _ = driven.gen(&mut rng);
+    assert_eq!(
+        cp.borrow().bin_hits("lo") + cp.borrow().bin_hits("mid") + cp.borrow().bin_hits("hi"),
+        4
+    );
+}

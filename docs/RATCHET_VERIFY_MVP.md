@@ -320,7 +320,9 @@ even if later milestones slip.
   temporal-assertion cycle observers (`always` / `eventually
   within` / implication), coverage merge, generator combinators,
   driver/monitor helpers, `TopPipelineCL` as second example, and
-  per-feature unit tests (`tests/feature_coverage.rs`).
+  per-feature unit tests (`tests/feature_coverage.rs`), then
+  transaction log with golden check, sequence library
+  (items/gen/repeat/choice), and coverage-driven generation.
 - **P2**: RAL (G6) — entry condition: a register-mapped DUT.
   Seams reserved: tap-fed predictor, sequencer frontdoor,
   `borrow()` backdoor.

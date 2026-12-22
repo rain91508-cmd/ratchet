@@ -33,7 +33,9 @@ What you get:
   priority arbitration + grab/lock, temporal assertions
   (`assert_always` / `assert_eventually_within` /
   `assert_implies_within`), generator combinators, ready/valid
-  driver + tap-monitor helpers, active/passive agents.
+  driver + tap-monitor helpers, active/passive agents,
+  transaction log + golden check, sequence library
+  (items/gen/repeat/choice), coverage-driven generation.
 
 Worked examples (arbiter→queue hierarchy, the template to copy;
 `example::run_pipeline` for TopPipelineCL retire-tap checking):

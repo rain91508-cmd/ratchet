@@ -475,6 +475,18 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
         }
     }
 
+    /// Child context for a sub-sequence: same sequencer, owner and
+    /// priority, RNG stream forked by name.
+    pub fn fork_ctx(&mut self, name: &str) -> SeqCtx<Req, Rsp> {
+        SeqCtx {
+            ctx: self.ctx.clone(),
+            sequencer: self.sequencer.clone(),
+            rng: self.rng.fork(name),
+            owner: self.owner,
+            priority: self.priority,
+        }
+    }
+
     pub fn sequencer(&self) -> &Sequencer<Req, Rsp> {
         &self.sequencer
     }

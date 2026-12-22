@@ -116,6 +116,10 @@ impl<T> Coverpoint<T> {
         Ok(None)
     }
 
+    pub fn bin_labels(&self) -> Vec<&str> {
+        self.bins.iter().map(|b| b.label.as_str()).collect()
+    }
+
     pub fn bin_hits(&self, label: &str) -> u64 {
         self.bins
             .iter()
@@ -309,6 +313,65 @@ impl<A, B> Cross<A, B> {
                 format!(", unhit: {}", unhit.join(", "))
             }
         )
+    }
+}
+
+/// Coverage-driven generation: per-bin item generators; each draw
+/// targets a randomly chosen *unhit* bin (all bins once coverage
+/// is full), samples the coverpoint, and returns the item. Closes
+/// coverage holes by construction instead of by seed luck.
+type BinGen<T> = Box<dyn FnMut(&mut crate::stimulus::Rng) -> T>;
+
+pub struct CoverageDriven<T> {
+    coverpoint: std::rc::Rc<std::cell::RefCell<Coverpoint<T>>>,
+    generators: Vec<(String, BinGen<T>)>,
+}
+
+impl<T> CoverageDriven<T> {
+    pub fn new(coverpoint: std::rc::Rc<std::cell::RefCell<Coverpoint<T>>>) -> Self {
+        CoverageDriven {
+            coverpoint,
+            generators: Vec::new(),
+        }
+    }
+
+    /// Register the generator for one bin label. Unknown labels
+    /// panic at registration, not at draw time.
+    pub fn bin_gen(
+        mut self,
+        label: &str,
+        gen: impl FnMut(&mut crate::stimulus::Rng) -> T + 'static,
+    ) -> Self {
+        assert!(
+            self.coverpoint.borrow().bin_labels().contains(&label),
+            "coverage-driven: unknown bin {label:?} for coverpoint {}",
+            self.coverpoint.borrow().name()
+        );
+        self.generators.push((label.to_string(), Box::new(gen)));
+        self
+    }
+
+    pub fn gen(&mut self, rng: &mut crate::stimulus::Rng) -> T {
+        assert!(
+            !self.generators.is_empty(),
+            "coverage-driven: no bin generators registered"
+        );
+        let unhit = self.coverpoint.borrow().unhit_labels();
+        let candidates: Vec<usize> = self
+            .generators
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _))| unhit.is_empty() || unhit.contains(label))
+            .map(|(i, _)| i)
+            .collect();
+        let pick = candidates[rng.below(candidates.len() as u64) as usize];
+        let item = (self.generators[pick].1)(rng);
+        let _ = self.coverpoint.borrow_mut().sample(&item);
+        item
+    }
+
+    pub fn percent(&self) -> f64 {
+        self.coverpoint.borrow().percent()
     }
 }
 
