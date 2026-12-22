@@ -1,0 +1,352 @@
+# Formal layer C2 — interface contracts, composition, hierarchy
+
+C2 builds on C1 (`docs/FORMAL_C1.md`, ledger
+`docs/FORMAL_C1_LEDGER.md`): callee contracts
+(`#[requires]`/`#[ensures]`), assume/guarantee composition at
+caller sites, hierarchy encoding for the three wiring tops
+C1 refused by name, and retirement (or precise re-naming)
+of the C1 seams: caller-field environment inputs,
+subcomponent handles, and the StorageManager count
+projection. Shape ledger updates land in
+`docs/FORMAL_C1_LEDGER.md`; this file is the verdict report,
+extended gate by gate.
+
+Standing discipline unchanged: SMT-LIB subprocesses,
+two-solver agreement on final verdicts (definite
+disagreement is a hard failure), SVA-style surface primary,
+zero new external dependencies, Int-sorted count-like state,
+unsupported forms refuse by name, differential gate before
+proof at every layer, negative controls per discharge
+class, solver-absent = explicit skip-with-lines
+(`RATCHET_FORMAL_REQUIRE_SOLVERS=1` makes absence failure).
+
+## Gate S — solver-selection configuration
+
+Public API in `ratchet-formal::solver` (re-exported at the
+crate root): `SolverConfig { engines, timeout, policy }`,
+`EngineKind::{Z3, Cvc5, Bitwuzla}`, `EngineConfig`,
+`AgreementPolicy::{PairRequired, SingleEngine}`,
+`QueryNeeds`, `EngineCapabilities`.
+
+- Default is exactly the C1 discipline: z3 + cvc5,
+  pair-required, 120 s per-query timeout. No verdict-policy
+  change unless the user configures it.
+- Selection: `RATCHET_FORMAL_SOLVERS=z3,cvc5` (comma list)
+  or the programmatic builder. Program paths:
+  `RATCHET_FORMAL_Z3` / `RATCHET_FORMAL_CVC5` /
+  `RATCHET_FORMAL_BITWUZLA` remain path overrides; setting a
+  path alone never changes selection (existing invocations,
+  including ones that set `RATCHET_FORMAL_BITWUZLA`, keep
+  the pair). Timeout: `RATCHET_FORMAL_SOLVER_TIMEOUT_SECS`.
+  Agreement: `RATCHET_FORMAL_AGREEMENT=pair|single`.
+  Malformed selection (unknown engine, duplicate, empty,
+  one engine without explicit `single`, `single` with two
+  engines, non-numeric timeout) refuses by name — never a
+  silent fallback or silent weakening to single-engine.
+- Capability gate: each configured engine is probed at
+  startup (`SolverConfig::validate`) and before discharge
+  (`SolverConfig::check`) on representative SAT + UNSAT
+  queries per needed logic (QF_BV, QF_LIA, mixed
+  QF_AUFBVLIA), emitted through the same SMT-LIB path as
+  real queries. A present-but-incapable engine is a named
+  error before discharge, never an `Unknown` mid-proof.
+  Probe results are cached per engine program per process.
+  Absent engines keep the skip discipline (`Unknown`
+  result + SKIP lines; required-solvers mode fails).
+- Bitwuzla (0.9.1, `--produce-models`): **supported for
+  BV-only query sets**. Representative verdict set passes
+  (BV SAT + UNSAT, agreeing with z3 in a bitwuzla+z3 pair).
+  It refuses QF_LIA and the mixed logic
+  (`unsupported logic 'QF_LIA'`), so it is
+  **named-unsupported for Int-sorted discharge**: pairing
+  it for a query with Int-sorted count state is a named
+  configuration error from the capability gate. Usable
+  configurations: single-engine BV, or BV pair with
+  z3/cvc5. Int-sorted discharge stays z3/cvc5.
+- Legacy entry points (`check_both`, `solver_gate`,
+  `solvers_available`) are the env-read config; under an
+  explicitly configured single engine, `check_both`'s
+  second result is `Unknown` naming the single-engine
+  policy, so a single-engine verdict cannot be mistaken
+  for a pair verdict.
+- Tests: `crates/ratchet-formal/tests/solver_config.rs`
+  (6 tests: default pair, path-override compatibility,
+  selection/policy parsing, malformed-config refusals,
+  pair + single verdicts, bitwuzla BV verdicts + QF_LIA
+  capability refusal by name).
+
+## G1 — contract surface + assume/guarantee composition
+
+Surface: `#[requires(pred)]` / `#[ensures(pred)]` on
+`#[callee]` methods inside `#[cl_impl]`. Existing-crate
+changes, named: `ratchet-macros` gains the two attribute
+proc-macros; `ratchet-derive` census-validates and strips
+them in `expand_impl` (leaf roots must be method arguments,
+`ret`/`result`, `ok` in ensures only, `self`, `old(..)` /
+`post(..)`, or const parameters; contract on a non-callee
+is a compile error); `ratchet` re-exports them. The formal
+crate reads them from source text and re-validates against
+the encoded leaf census. Combinator form:
+`ratchet_formal::contract::Contract` over abstract leaves
+(`arg:<name>`, `ret`, `ok`, `pre:<leaf>`, `post:<leaf>`;
+bare `self.` leaf is `pre:`). No `sva!` contract spelling:
+contracts are method predicates, not temporal properties,
+so the attribute + combinator forms are the natural
+surface (judgment call).
+
+Fragment: literals, arg/ret/ok leaves, `self.` state
+leaves incl. pending `valid()`/`consumed()`/payload, batch
+`len()` (Int-sorted occupancy), family `self.f[idx].valid()`
+(per-index), casts to integer types, `!`/`-`, `&&`/`||`,
+comparisons (sign-aware), `+`/`-`/`*`. Division, other
+calls, dynamic indices, unknown leaves, `ok` in requires,
+and contracts on non-callee methods refuse by name.
+
+Composition theorem (exact form). Callee `M`, contract
+`(R, E)`, invariant `I`:
+
+- Callee side proves over one tick with `M` called once
+  and no other external callee called:
+  `I ∧ auto-invariant ∧ called ∧ R(pre,arg) ⇒
+  E(pre,post,arg,ret,ok)`, where `pre`/`post` are
+  call-point snapshots at `M`'s schedule point and `ok`
+  is the derived readiness formula there (legality
+  `called ⇒ ok` is a tick constraint).
+- Caller side at a site attempting under condition `C`
+  with argument `a`: the arg-only part of `R` is
+  discharged at the site (`C ⇒ R_arg(a)` is an obligation
+  in the caller discharge); state-mentioning conjuncts of
+  `R` are a named residue the caller cannot discharge
+  from its own encoding. When `R` is discharged (residue
+  empty or separately established), the caller may assume
+  the caller-visible projection of `E` — conjuncts over
+  `arg`/`ret`/`ok` only, conditioned on the attempt.
+  State conjuncts of `E` are dropped from the projection
+  and named. A wrong contract at a site (arg/ret shape
+  mismatch) refuses by name.
+- Trusted base: the encoder (tick semantics, call-point
+  snapshots, derived readiness), summary derivation
+  behind the schedule, and solver-pair agreement. The
+  differential gate is the encoder evidence; contracts do
+  not verify the encoder.
+
+Non-vacuity per contract: cover (`R` reachable with `M`
+called within a 4-tick unroll from init) and ensures
+non-trivial (`R ∧ I ∧ ¬E` satisfiable with
+pre/post/ret/ok abstracted) are the vacuity legs;
+requires-violable (`I ∧ ¬R` satisfiable) distinguishes a
+restrictive precondition from an invariant-implied one
+(`requires(true)` is not vacuous when ensures is
+non-trivial and reachable).
+
+Corpus contracts discharged (both solvers, all proven +
+non-vacuous; ensures legs 0.02–0.07 s per solver):
+BypassQueueCL enq/deq, PipeValidCL enq/deq, PipeReadyCL
+enq/deq, CcFifoCL enq (PendingBatch occupancy contract:
+`push_batch.len() < 1 ⇒ post len = pre len + 1`,
+Int-sorted), ArbiterCL recv (family contract, 4 per-index
+legs), IncrStage recv_req (`ok` characterization).
+Assume/guarantee: synthetic Producer→Consumer pair —
+caller assert obligation SAT under caller-environment,
+proven under the contract with requires discharged at the
+site; corpus IncrStage.send → BypassQueueCL.enq site —
+requires residue `count < N` named (caller cannot
+discharge callee state), post-state ensures conjunct
+dropped from the projection, IncrStage overflow remains
+genuinely reachable. Negative controls: broken contract
+`ensures(!ok)` SAT both solvers + witness simulator
+re-drive (cycle 0 enq accepted, ensures violated);
+vacuous `requires(false)` caught by cover, vacuous
+`ensures(true)` caught by non-triviality; wrong contract
+at a site refused by name.
+
+## G2 — hierarchy encoding (bind-graph flattening)
+
+Choice, recorded: exact flattening, not contract
+abstraction in the encoding. A top with `CompHandle`
+subcomponent fields merges subcomponent fields/methods
+under `instance.` names (per-instance generic
+substitution from the handle type, e.g. queue depth 2 in
+the pipeline vs 4 in the standalone corpus), parses the
+`bind()` graph from `construct()`, and resolves each
+internal caller site exactly to the bound callee body
+under its derived readiness at the call point (`try_call`
+executes under attempt ∧ ok and returns `Some(ret)` iff
+ok; `call` constrains attempt ⇒ ok; `rdy()` is the
+legality formula). Summary touches expand through bound
+calls, so vis edges order caller actions against callee
+readers over the union schedule. A top caller field used
+by a top method is an internal bound site; one no top
+method touches is the forwarded external interface.
+Contracts compose at the proof level (G1/G3); the
+encoding itself loses nothing. One hierarchy level:
+nested hierarchy, formal attributes on a subcomponent
+struct, dynamic-index family bound sites, and forwarded
+family interfaces refuse by name. A broken bind
+(nonexistent callee, arg/ret shape mismatch, family
+mismatch, double bind) refuses by name.
+
+Differential gate before proof, encoded tick vs simulator
+in schedule order: TopCL 1600 cycles (random send
+attempts), BufferValidReadyCL 1600 cycles (random
+enq/deq/peek), TopPipelineCL 40 cycles at the demo
+program (retires 14, final r3 = 9; schedule
+execute → fetch → decode → status). The differential
+caught and fixed a pre-existing encoder defect:
+unit-variant enum equality compared placeholder scalars
+(every variant equal), so fetch halted on the first
+instruction; composite equality now compares all leaves
+including `.tag`.
+
+Census: 55/56 corpus components encode; only
+FpDivSqrtCL refuses (data-dependent loop). Discharge at
+the corpus specialization, BMC-6 over all obligation
+classes, both solvers: TopCL clean (z3 0.17 s, cvc5
+0.61 s), BufferValidReadyCL clean (0.07/0.08 s),
+TopPipelineCL clean (0.18/4.58 s, Halt imem). State /
+step sizes: TopCL 30/52, BufferValidReadyCL 6/15,
+TopPipelineCL 283/556. Caller-environment inputs are
+gone inside the tops: the only inputs are the forwarded
+interfaces (`send_called`; `enq/deq/peek`; `status_called`).
+
+## G3 — seams retired / re-named
+
+Caller-environment seam. Contracts now annotate SinkCL.recv
+and RetireSinkCL.recv (`requires(count < 64) ensures(ok)`),
+FetchCL.redirect (`requires(true) ensures(ok)`, under the
+inductive redir-coherence invariant
+`redir.valid ⇒ redir.consumed`, base+step proven), and the
+generic readiness contracts NormalQueueCL.enq/deq and
+PipeQueueCL.deq (`ok` characterizations). All discharge
+proven + non-vacuous, both solvers, ensures legs
+0.02–0.09 s per solver. (Cover depth is adaptive
+1/2/4 ticks: log-array sinks timed out on the 4-tick
+cover under load while the 1-tick cover is immediate.)
+
+Packet provenance (the Execute oob chain): the generic
+queue cannot state payload-field predicates in the
+attribute surface, so the DecPkt specialization carries
+combinator contracts — enq `requires` register fields
+< 8 ∧ latency ≥ 1, deq `ensures(!ok ∨ ret in range)` —
+discharged under a provenance invariant (count/head/tail
+bounds, ring relation, occupied entries initialized and
+in range, push/pop/bypass slot coherence) whose base and
+step (conditional on the enq site requires) both prove
+UNSAT/UNSAT. ExecuteCL re-discharged per obligation class
+under the deq/retire/redirect site contracts plus its
+cur-slot provenance invariant:
+
+| class | caller-env | under contracts |
+|---|---|---|
+| assert | SAT | **proven** |
+| oob | SAT | **proven** |
+| slot-lifecycle | — | **proven** |
+| div-zero | SAT | SAT (genuine: no contract bounds register values) |
+| overflow | SAT | SAT (genuine, same reason) |
+
+Named residues: retire site `pre:count < 64` (sink log
+capacity, below); the enq packet-range requires is
+Decode's site obligation, whose own provenance chain
+(Fetch imem → fd_queue → Decode) is not yet formalized as
+contracts — the flattened TopPipeline encoding (G2,
+BMC-6 clean + demo differential) is the exact-composition
+evidence covering it concretely. Div-zero/overflow are
+program-level properties, not interface properties.
+
+Sink log capacity, precisely: BMC-6 clean both solvers;
+`count ≤ 64` base+step prove but safety is SAT (the 65th
+receive writes `log[64]`), so the seam is exactly the
+recv `requires(count < 64)` caller obligation. In the
+flattened pipeline the program retires ≤ 16, but no
+inductive count bound is claimed.
+
+StorageManager: loop-bound tightening landed — counter
+loops whose limit is a cap-bounded drain count
+(`0 ≤ count ≤ batch cap`, from SSA bounds analysis over
+ite/add structure + batch occupancy caps; limit mutated
+in body falls back to the unproven cap) unroll to real
+trip counts instead of the generic 64. Full step
+126,936 → 2,679 assignments; the `loop-bound` obligation
+class is retired; remaining classes
+assert/batch-full/guard-overflow/oob/option-unwrap/overflow. Simulation
+relation to the count projection: `free = free_count`,
+`cnt = count[0]`, pending batch occupancies =
+pa/pp/ppop/prel/pclear/preset; projection invariant
+counterpart `free_count + count[0] = 4 ∧ both ≤ 4` has
+proven base, but its step and BMC-3 over all obligations
+are **Unknown on both solvers at 30 s timeout** under
+load — tabled with measured evidence, not green. The
+seam is re-named, not retired: discharge over the full
+encoding is now query-feasible in size (2,679-step) but
+not yet solver-feasible at these timeouts; the projection
+proofs stand as projection proofs. This reprices the SM
+seam (invariant strengthening / longer timeouts / Int
+count abstraction inside the full encoding), it does not
+kill C2.
+
+## G4 — verdict
+
+C2 is complete at its gates: solver-selection config
+(Gate S), contract surface + assume/guarantee composition
+(G1), hierarchy encoding (G2), seam retirement/re-naming
+(G3). Coverage summary:
+
+| Surface | Verdict |
+|---|---|
+| Corpus census | 55/56 encode; FpDivSqrtCL refused by name (data-dependent loop) |
+| Solver config | pair-required default; single-engine explicit; bitwuzla BV-only, named-unsupported for Int; capability gate at startup |
+| Contracts discharged | BypassQueue/PipeValid/PipeReady enq+deq, CcFifo batch enq, Arbiter family recv (4 legs), IncrStage recv_req, Sink/RetireSink recv, Fetch redirect, NormalQueue/PipeQueue readiness, DecPkt packet provenance enq/deq — all proven + non-vacuous, both solvers |
+| Composition | Producer→Consumer assume/guarantee proven; Execute assert/oob/slot-lifecycle proven under site contracts; residues named exactly |
+| Hierarchy | TopCL/BufferValidReadyCL/TopPipelineCL exact flattening, differentials 1600/1600/40 cycles, BMC-6 clean both solvers |
+| Negative controls | broken contract SAT + simulator re-drive; vacuous requires/ensures caught; wrong contract at site refused; broken bind refused (nonexistent + shape mismatch) |
+
+Solver numbers (per solver, this machine under load):
+contract ensures legs 0.02–0.15 s; hierarchy BMC-6
+TopCL 0.17/0.61 s, BufferValidReady 0.07/0.08 s,
+TopPipeline 0.18/4.58 s (z3/cvc5). Unknowns tabled, never
+green: StorageManager full-encoding invariant step and
+BMC-3 (both solvers, 30 s timeout).
+
+Kill-criteria assessment: none triggered. Composition
+needed no summary/grammar changes breaking derivation
+(contract leaves ride the existing census; call-point
+snapshots are encoder records). Hierarchy composition
+did not explode (largest top step 556, BMC-6 ≤ 4.6 s).
+The SM step was intractable at 126,936 assignments and
+is 2,679 after loop-bound tightening, but discharge
+still times out — that thread stops at the measured
+seam, as priced.
+
+Judgment calls, consolidated: exact flattening over
+contract abstraction in the hierarchy encoding (contracts
+compose at proof level); caller projection drops
+state-mentioning ensures conjuncts and names
+state-mentioning requires conjuncts as residue rather
+than assuming them; non-vacuity = cover + ensures
+non-trivial (requires(true) is not vacuous); one
+hierarchy level, dynamic family bound sites and
+forwarded family interfaces refused; no `sva!` contract
+spelling (method predicates, not temporal properties);
+specialization contracts via combinator form where the
+generic surface cannot state payload fields; adaptive
+cover depth 1/2/4; existing-crate changes named
+(ratchet-macros proc-macros, ratchet-derive census
+validation + strip, ratchet re-export).
+
+Repricing: C3 (SV refinement/emission) now has exact
+hierarchy encodings and interface contracts to refine
+against; the main new cost driver is the forwarded
+interface + bound-site schedule correspondence, not
+composition. C4 (schedule theorem) is unchanged in
+scope; the derived-schedule trusted base is now
+explicitly named in the composition theorem. The SM
+seam reprices separately: invariant strengthening for
+the linked-list state, longer solver timeouts, or an
+Int count abstraction inside the full encoding — each
+cheaper than the pre-tightening 127k-step problem.
+
+Open items: Decode provenance chain as contracts
+(Fetch imem → fd_queue → Decode enq requires); sink log
+capacity inductive bound in the flattened pipeline;
+SM full-encoding discharge; FpDivSqrtCL data-dependent
+loop; nested hierarchy.

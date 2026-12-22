@@ -21,6 +21,25 @@ pub mod m_unit;
 pub mod packet;
 pub mod pipeline;
 pub mod replacement;
+pub mod ram;
+pub mod ram_banked;
+pub mod ram_rom_ecc;
+pub mod booth;
+pub mod chunked_mul;
+pub mod csa_prefix;
+pub mod rocket_alu;
+pub mod cordic;
+pub mod fir;
+pub mod keccak;
+pub mod const_arith;
+pub mod bcd_complex;
+pub mod dotprod;
+pub mod gf;
+pub mod lowprec_fp;
+pub mod ntt;
+pub mod posit;
+pub mod rs;
+pub mod systolic;
 pub mod saturating;
 pub mod sync_fifo;
 use ratchet::{cl_component, cl_impl};
@@ -63,11 +82,15 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
+    #[requires(self.count < N as u32)]
+    #[ensures(ok && post(self.push_req.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
     }
 
     #[callee(rdy = self.count > 0 || (self.push_req.valid() && !self.bypassed.valid()))]
+    #[requires(self.count > 0)]
+    #[ensures(ok && post(self.pop_req.valid()))]
     pub fn deq(&mut self) -> T {
         if self.count == 0 {
             self.bypassed.set(());
@@ -140,6 +163,8 @@ impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     }
 
     #[callee(rdy = self.count > 0)]
+    #[requires(true)]
+    #[ensures(ok == (self.count > 0))]
     pub fn deq(&mut self) -> T {
         self.pop_req.set(());
         self.data[self.head as usize].get()
@@ -203,11 +228,15 @@ impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> NormalQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32 || self.pop_req.valid(), vis = pipe)]
+    #[requires(true)]
+    #[ensures(ok == (self.count < N as u32 || self.pop_req.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
     }
 
     #[callee(rdy = self.count > 0)]
+    #[requires(true)]
+    #[ensures(ok == (self.count > 0))]
     pub fn deq(&mut self) -> T {
         self.pop_req.set(());
         self.data[self.head as usize].get()
@@ -266,6 +295,8 @@ impl IncrStage {
     // rdy derived: req invalid-or-consumed (§3). vis = bypass sequences
     // the producer before up_process: processed this cycle.
     #[callee(vis = bypass)]
+    #[requires(true)]
+    #[ensures(ok == (!self.req.valid() || self.req.consumed()))]
     pub fn recv_req(&mut self, msg: u64) {
         self.req.set(msg);
     }
@@ -540,6 +571,8 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
+    #[requires(idx < N as usize && (!self.req[idx].valid() || self.req[idx].consumed()))]
+    #[ensures(ok && post(self.req[idx].valid()))]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);
     }
@@ -600,6 +633,8 @@ impl SinkCL {
 #[cl_impl]
 impl SinkCL {
     #[callee(rdy = self.ready)]
+    #[requires(self.count < 64)]
+    #[ensures(ok)]
     pub fn recv(&mut self, msg: u64) {
         self.req.set(msg);
     }

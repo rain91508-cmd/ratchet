@@ -335,11 +335,15 @@ impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
     #[callee(vis = pipe)]
+    #[requires(!self.out.valid() || self.out.consumed())]
+    #[ensures(ok && post(self.out.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.out.set(msg);
     }
 
     #[callee(rdy = self.out.valid() && !self.out.consumed())]
+    #[requires(self.out.valid() && !self.out.consumed())]
+    #[ensures(ok && ret == self.out.payload)]
     pub fn deq(&mut self) -> T {
         self.out.consume()
     }
@@ -370,11 +374,15 @@ impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
     #[callee(vis = bypass)]
+    #[requires(!self.out.valid() || self.out.consumed())]
+    #[ensures(ok && post(self.out.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.out.set(msg);
     }
 
     #[callee(rdy = self.out.valid() && !self.out.consumed())]
+    #[requires(self.out.valid() && !self.out.consumed())]
+    #[ensures(ok && ret == self.out.payload)]
     pub fn deq(&mut self) -> T {
         self.out.consume()
     }

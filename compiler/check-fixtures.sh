@@ -66,6 +66,8 @@ run_fixture synth-alias-usize reject "synth subset"
 run_fixture synth-float       reject "synth subset"
 run_fixture synth-question    reject "synth subset"
 run_fixture synth-recursion   reject "recursion"
+run_fixture clean-foreign-pure accept ""
+run_fixture foreign-unmarked  reject "unmarked foreign function"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

@@ -175,6 +175,8 @@ impl FetchCL {
     /// consumes the redirect in the same cycle the branch resolves and
     /// issues nothing wrong-path that cycle.
     #[callee(vis = bypass)]
+    #[requires(true)]
+    #[ensures(ok)]
     pub fn redirect(&mut self, target: u32) {
         self.redir.set(target);
     }
@@ -440,6 +442,8 @@ impl RetireSinkCL {
 #[cl_impl]
 impl RetireSinkCL {
     #[callee]
+    #[requires(self.count < 64)]
+    #[ensures(ok)]
     pub fn recv(&mut self, pkt: RetirePkt) {
         self.req.set(pkt);
     }

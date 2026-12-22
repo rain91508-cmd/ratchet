@@ -48,3 +48,72 @@ pub fn cl_pure(_attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn cl_trace_derive(item: TokenStream) -> TokenStream {
     run(item, ratchet_derive::expand_trace_derive_item)
 }
+
+/// Formal-layer attributes (hybrid path): census-validated at
+/// macro time in ratchet-derive; read from source text by the
+/// formal crate. Place above `#[cl_component]`.
+#[proc_macro_attribute]
+pub fn invariant(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_formal_attr_item("invariant", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn assert_prop(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_formal_attr_item("assert_prop", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn assume_prop(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_formal_attr_item("assume_prop", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn cover_prop(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_formal_attr_item("cover_prop", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// SVA-style assertion DSL (primary surface): near-verbatim SVA
+/// statements lowering to the ratchet-formal property AST.
+/// Canonical clock `@(posedge clk)`; leaf census declared with
+/// `census(...);` and validated at macro time.
+#[proc_macro]
+pub fn sva(input: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_sva(input.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Formal-layer contract attributes (C2): `#[requires(pred)]` /
+/// `#[ensures(pred)]` on `#[callee]` methods. Inside
+/// `#[cl_impl]` the derive expander census-validates and
+/// strips them; the formal crate reads them from source
+/// text. Outside `#[cl_impl]` they are inert pass-throughs
+/// (validation happens in the derive expander / encoder).
+#[proc_macro_attribute]
+pub fn requires(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_contract_attr_item("requires", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_contract_attr_item("ensures", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}

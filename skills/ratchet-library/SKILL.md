@@ -1,6 +1,6 @@
 ---
 name: ratchet-library
-description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
+description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic, RAM/ROM/ECC/banked memory, DSP (CORDIC/FIR), Keccak, const-mult/div. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
 ---
 
 # Ratchet Library Selection
@@ -95,7 +95,54 @@ Details: `docs/library/helpers.md`, `bitmanip.md`, `saturating.md`, `crypto_roun
 | FDIV/FSQRT | `fp_divsqrt::{FpDivSqrt32CL,FpDivSqrt64CL}` | latency 28/57, specials 2, P-class ready |
 
 Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsqrt.md`.
+
+## Arithmetic building blocks
+
+| Need | Use | Contract |
+|---|---|---|
+| Multi-operand sum / compressor tree | `csa_prefix::pure::{compress_3_2,compress_4_2,csa_reduce_wallace,csa_reduce_dadda,multi_operand_add_*}` | exact redundant pair or CPA sum; carry unshifted |
+| Fast adder network | `csa_prefix::pure::prefix_add_{kogge_stone,brent_kung,han_carlson,sklansky}` | any N 1..=512, `(sum, cout)` |
+| Booth multiplier / mulh | `booth::pure::{booth4_mul*,trunc_mulh*}` or `booth::BoothMulCL` | pure comb, or latency 1 throughput 1; approx trunc bound documented |
+| Chunked / digit-serial multiply | `chunked_mul::pure::mul_chunked*` or `chunked_mul::DigitSerialMulCL` | exact trunc slice; component latency `ceil(partials/CPC)` |
+| Execute ALU / AMO datapath | `rocket_alu::pure::{alu,amoalu,load_gen,store_gen}` | rocket fn encoding, dw64 word forms, config switches as inputs |
+| Rotate/vector, sin/cos, magnitude/angle | `cordic::pure::{cordic_rotate_compensated,cordic_sincos,cordic_vector}` or `cordic::{CordicIterCL,CordicPipeCL}` | Q2.30 angle, gain-compensated, range 1.7433 rad, error <2^-18 @20 iters; iter latency ITERS, pipe throughput 1 |
+| FIR filter | `fir::pure::{fir_dot,fir_round_sat}` or `fir::{FirSeqCL,FirParallelCL}` | exact i64 acc (bound asserted), round-half-away+saturate; seq latency/II K, parallel latency 1 throughput 1 |
+| Keccak / SHA3 / SHAKE | `keccak::pure::{keccak_round,keccak_f1600}`, `keccak::{sha3_256,shake128,KeccakF1600CL}` | [u64;25] lanes; component latency 24, throughput 1/24 |
+| Multiply/divide by constant | `const_arith::pure::{const_mul_csd,div_const_u32,div_const_u64,div_const_s32,div_const_s64}` | CSD shift-add network; magic-number division, params exposed, D=0 asserts |
+| Low-precision FP16/BF16/E5M2/E4M3 | `lowprec_fp::pure::*` | explicit OCP/FNUZ naming, OVF/SAT converts, widening FMA, stochastic rounding rbits caller-supplied |
+| Int/FP dot product | `dotprod::pure::{dot4_*,dot2_*,e4m3_dot*}` | acc wrap default, sat explicit; FP dot fused single rounding |
+| Systolic matmul tile | `systolic::SystolicWsCL` | WS int8, valid-only lock-step, no backpressure |
+| GF / AES S-box / GHASH | `gf::pure::*` | poly explicit, GHASH reflected convention |
+| NTT (Kyber/Dilithium) | `ntt::pure::*` | moduli not interchangeable, Montgomery forms pinned |
+| Reed-Solomon | `rs::pure::*` | erasure != error, two parity constructions |
+| BCD / complex Q | `bcd_complex::pure::*` | validity flags; complex single RNE + saturate |
+| Posit / quire | `posit::pure::*`, `posit::QuireAccCL` | pattern RNE, NaR only special, quire exact |
+
+Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`, `cordic.md`, `fir.md`, `keccak.md`, `const_arith.md`, `lowprec_fp.md`, `dotprod.md`, `systolic.md`, `gf.md`, `ntt.md`, `rs.md`, `bcd_complex.md`, `posit.md`.
 Reference model: `docs/library/pipeline.md`.
+
+## RAM, ROM, ECC, banked memory
+
+Three modules, three different request types — not interchangeable; only
+the arbiter composes directly onto the ECC/parity RAM. Full contracts,
+quirks, judges, SPDX: `docs/library/ram.md`.
+
+| Need | Choose | Contract |
+|---|---|---|
+| Async-read RAM / regfile | `ram::{AsyncRamCL,RegFile2r1wCL,RegFile3r2wCL}` | combinational read, always-accept write claim; `Rdw::Old` default / `New` forwarding; `ZERO_REG` on regfiles |
+| Sync RAM 1RW / 1R1W / 2RW | `ram::{SyncRam1rwCL,Ram1r1wCL,Ram2rwCL}<W,DEPTH,LANES,LATENCY>` | response `LATENCY` cycles after read, one-cycle pulse, `rdata()` holds; per-port `Rdw` incl. `NoChange`, `Ww` priority/`AssertNever`; `RamInit` incl. per-lane `Poison` |
+| ROM | `ram_rom_ecc::{RomAsyncCL,RomSyncCL}` | contents fixed at construct; async combinational, or sync req→pulse next cycle with `rdata` hold |
+| SECDED / parity RAM | `ram_rom_ecc::{EccRam16CL,EccRam32CL,ParityRam32CL}` | latency `1+IN_PIPE+OUT_PIPE`, expiring response pulse, `rerror` bit1 uncorrectable / bit0 correctable; ECC W=16/32 only, full-word writes; parity byte-granular |
+| N requesters → 1 SRAM port | `ram_rom_ecc::SramArbiterCL` / `SramArbiterPrimCL` | PPC round-robin, response steering; P-class masked ready; downstream must expose `RamReq<W>`/`RamRsp<W>` caller pair (ECC/parity RAM do) |
+| 2 ports, bank-parallel | `ram_banked::BankedRamCL<BANKS,DEPTH>` | req/gnt bool, retry on same-bank conflict (port 0 priority) or occupied response slot; latency 1, response holds until `rsp_take` |
+| Width-split / depth-tiled | `ram_banked::{WidthSplitRamCL,TiledRamCL}` | same req/gnt + held-response contract, fixed 64-bit word; lane banks resp. flopped tile select (`rsp_tile()`) |
+| Multi-write-port regfile | `ram_banked::ReplicatedRamCL<DEPTH,ZERO_REG>` | LVT replicated copies, async reads (old data in write cycle), full-word writes, port B wins same-address WW |
+| SRAM macro mapping | `ram_banked::{MacroRam1rwCL,MacroRam1rw1rCL}` + `*TwinCL` | blackbox shell with opaque `impl_key`, 1RW / 1RW+1R only, byte enables, read-first; synth twin = identical contract for formal/synth |
+
+Traps: items 1–6 panic on out-of-range address, `ram_banked` wraps modulo
+`DEPTH`; response lifetime differs (one-cycle pulse vs expiring pulse vs
+hold-until-take); ECC stored encoding is the `cc_ecc` form, not prim Hsiao
+(no stored-word/init-file compatibility).
 
 ## Compose vs translate vs author
 
@@ -115,8 +162,8 @@ overclaim them. Copying a file copies its header obligations. Full table:
 
 | Family | SPDX | Obligation |
 |---|---|---|
-| core, pipeline, fp_divsqrt | MIT OR Apache-2.0 | authored; either license |
-| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
-| elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
+| core, pipeline, fp_divsqrt, booth, chunked_mul, cordic, fir, keccak, const_arith, gf, rs | MIT OR Apache-2.0 | authored; either license |
+| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there), csa_prefix, rocket_alu, lowprec_fp, dotprod, ntt, bcd_complex | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
+| elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), ram (Amaranth transparency notice), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
 
 Mixed files split per component in their family doc. When in doubt, the file header wins.

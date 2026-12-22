@@ -2912,6 +2912,25 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                     }
                 }
                 Some("once") | Some("commit") => {}
+                Some("requires") | Some("ensures") => {
+                    // Formal contract attribute (C2): census-
+                    // validated here, stripped from the emitted
+                    // item; the formal crate reads it from
+                    // source text and re-validates against the
+                    // encoded leaf census.
+                    let ckind = attr_ident(attr).unwrap();
+                    if kind != MethodKind::Callee {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            format!(
+                                "#[{ckind}] contracts apply to #[callee] methods only (named refusal)"
+                            ),
+                        ));
+                    }
+                    if let Err(e) = validate_contract_attr(&ckind, attr, m) {
+                        errors.push(e);
+                    }
+                }
                 _ => kept_attrs.push(attr.clone()),
             }
         }
@@ -6992,5 +7011,830 @@ pub fn expand_pure_item(item: TokenStream2) -> syn::Result<TokenStream2> {
             "#[cl_pure] applies to an inline module or an impl block, so every \
              function is macro-visible (§2)",
         ))
+    }
+}
+
+// ============================ formal attributes ============================
+// `#[invariant(prop)]`, `#[assert_prop(name, prop)]`,
+// `#[assume_prop(name, prop)]`, `#[cover_prop(name, prop)]` on a
+// component struct (above `#[cl_component]`, so this expander sees
+// the raw struct). The expander census-validates property leaves
+// at macro time: every leaf root must be a component field or an
+// event declared in an `events(a, b)` clause between the name and
+// the property. An unvalidatable leaf is a hard compile error,
+// never silently dropped. The item is emitted unchanged; the
+// formal crate reads the attributes from source text (the D10
+// route ratchet-sv uses) and re-validates against the encoded
+// leaf census at bind time.
+
+const FORMAL_COMBINATORS: &[&str] = &[
+    "next",
+    "delay",
+    "delay_range",
+    "eventually",
+    "until",
+    "overlap",
+    "nonoverlap",
+    "disable_if",
+    "always",
+    "events",
+];
+
+pub fn expand_formal_attr_item(
+    kind: &str,
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    // Census: field names of the struct item.
+    let input: syn::DeriveInput = syn::parse2(item.clone())?;
+    let mut census: Vec<String> = Vec::new();
+    if let syn::Data::Struct(s) = &input.data {
+        if let syn::Fields::Named(named) = &s.fields {
+            for f in &named.named {
+                if let Some(id) = &f.ident {
+                    census.push(id.to_string());
+                }
+            }
+        }
+    }
+    if census.is_empty() {
+        return Err(Error::new(
+            proc_macro2::Span::call_site(),
+            format!("#[{kind}] applies to a component struct with named fields"),
+        ));
+    }
+    // Collect leaf idents from the attribute tokens: idents that
+    // are not combinators, not the property name (first ident of
+    // a named property), and not field-access tails (`x.valid`:
+    // `valid` follows a dot). `events(a, b)` declares event
+    // leaves, which join the census.
+    let toks: Vec<proc_macro2::TokenTree> = attr.clone().into_iter().collect();
+    let mut flat: Vec<proc_macro2::TokenTree> = Vec::new();
+    fn flatten(toks: &[proc_macro2::TokenTree], out: &mut Vec<proc_macro2::TokenTree>) {
+        for t in toks {
+            match t {
+                proc_macro2::TokenTree::Group(g) => {
+                    out.push(proc_macro2::TokenTree::Ident(syn::Ident::new(
+                        "__formal_lparen",
+                        proc_macro2::Span::call_site(),
+                    )));
+                    flatten(&g.stream().into_iter().collect::<Vec<_>>(), out);
+                    out.push(proc_macro2::TokenTree::Ident(syn::Ident::new(
+                        "__formal_rparen",
+                        proc_macro2::Span::call_site(),
+                    )));
+                }
+                other => out.push(other.clone()),
+            }
+        }
+    }
+    flatten(&toks, &mut flat);
+    let mut declared_events: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < flat.len() {
+        if let proc_macro2::TokenTree::Ident(id) = &flat[i] {
+            if id.to_string() == "events" {
+                // collect idents until matching close paren
+                let mut depth = 0i32;
+                let mut j = i + 1;
+                while j < flat.len() {
+                    match &flat[j] {
+                        proc_macro2::TokenTree::Ident(p)
+                            if p.to_string() == "__formal_lparen" =>
+                        {
+                            depth += 1
+                        }
+                        proc_macro2::TokenTree::Ident(p)
+                            if p.to_string() == "__formal_rparen" =>
+                        {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        proc_macro2::TokenTree::Ident(e) if depth >= 1 => {
+                            declared_events.push(e.to_string())
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        i += 1;
+    }
+    let named = kind != "invariant";
+    let mut seen_first_ident = false;
+    let mut prev_was_dot = false;
+    for t in &flat {
+        match t {
+            proc_macro2::TokenTree::Ident(id) => {
+                let name = id.to_string();
+                if named && !seen_first_ident {
+                    seen_first_ident = true;
+                    prev_was_dot = false;
+                    continue;
+                }
+                seen_first_ident = true;
+                if prev_was_dot
+                    || name.starts_with("__formal_")
+                    || FORMAL_COMBINATORS.contains(&name.as_str())
+                    || name == "self"
+                    || name == "true"
+                    || name == "false"
+                {
+                    prev_was_dot = false;
+                    continue;
+                }
+                if !census.contains(&name) && !declared_events.contains(&name) {
+                    return Err(Error::new_spanned(
+                        id,
+                        format!(
+                            "#[{kind}] leaf `{name}` is not a component field or declared event (census: {}; declare interface events with events(...))",
+                            census.join(", ")
+                        ),
+                    ));
+                }
+                prev_was_dot = false;
+            }
+            proc_macro2::TokenTree::Punct(p) => {
+                prev_was_dot = p.as_char() == '.';
+            }
+            _ => {
+                prev_was_dot = false;
+            }
+        }
+    }
+    Ok(item)
+}
+
+// ============================ sva! DSL ============================
+// SVA-style macro DSL (primary assertion surface; combinators in
+// ratchet-formal::prop are the programmatic API underneath, both
+// lower to the identical Prop AST). Canonical clock spelling is
+// `@(posedge clk)` — near-verbatim SVA is the point of the
+// surface; it is checked against the component's single tick and
+// anything else is a hard error. Leaf census is declared with a
+// `census(a, b, ...);` statement and validated at macro time:
+// unknown leaf = compile error naming the leaf. Refused loudly,
+// naming the construct: unbounded `##[m:$]`, goto/non-consecutive
+// repetition `[->n]`/`[=n]`, strong/weak until, multi-clock.
+
+struct SvaParser {
+    toks: Vec<proc_macro2::TokenTree>,
+    pos: usize,
+    census: Vec<String>,
+    sequences: std::collections::HashMap<String, TokenStream2>,
+}
+
+impl SvaParser {
+    fn peek(&self) -> Option<&proc_macro2::TokenTree> {
+        self.toks.get(self.pos)
+    }
+    fn next(&mut self) -> Option<proc_macro2::TokenTree> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn peek_ident(&self, s: &str) -> bool {
+        matches!(self.peek(), Some(proc_macro2::TokenTree::Ident(id)) if id.to_string() == s)
+    }
+    fn eat_ident(&mut self, s: &str) -> bool {
+        if self.peek_ident(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_ident(&mut self, s: &str) -> syn::Result<()> {
+        if self.eat_ident(s) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected `{s}` in sva! DSL")))
+        }
+    }
+    fn peek_punct(&self, c: char) -> bool {
+        matches!(self.peek(), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == c)
+    }
+    fn eat_punct(&mut self, c: char) -> bool {
+        if self.peek_punct(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_punct(&mut self, c: char) -> syn::Result<()> {
+        if self.eat_punct(c) {
+            Ok(())
+        } else {
+            Err(self.err(format!("expected `{c}` in sva! DSL")))
+        }
+    }
+    fn err(&self, msg: String) -> Error {
+        let span = self
+            .peek()
+            .map(|t| t.span())
+            .unwrap_or_else(proc_macro2::Span::call_site);
+        Error::new(span, msg)
+    }
+    fn refused(&self, construct: &str) -> Error {
+        self.err(format!(
+            "sva!: `{construct}` is outside the supported fragment (refused, never dropped)"
+        ))
+    }
+    /// Take a parenthesized group, returning a sub-parser over it.
+    fn group(&mut self) -> syn::Result<SvaParser> {
+        match self.next() {
+            Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis =>
+            {
+                Ok(SvaParser {
+                    toks: g.stream().into_iter().collect(),
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                })
+            }
+            _ => Err(self.err("expected parenthesized group in sva! DSL".into())),
+        }
+    }
+    fn int_lit(&mut self) -> syn::Result<i128> {
+        let neg = self.eat_punct('-');
+        match self.next() {
+            Some(proc_macro2::TokenTree::Literal(l)) => {
+                let v: i128 = l
+                    .to_string()
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                    .parse()
+                    .map_err(|_| self.err("bad integer literal in sva! DSL".into()))?;
+                Ok(if neg { -v } else { v })
+            }
+            _ => Err(self.err("expected integer literal in sva! DSL".into())),
+        }
+    }
+
+    // prop := implication
+    fn prop(&mut self) -> syn::Result<TokenStream2> {
+        let lhs = self.seq_expr()?;
+        // |-> / |=> : '|' '-' '>' or '|' '=' '>'
+        if self.peek_punct('|') {
+            let save = self.pos;
+            self.pos += 1;
+            if self.eat_punct('-') && self.eat_punct('>') {
+                let rhs = self.seq_expr()?;
+                return Ok(quote!(::ratchet_formal::prop::Prop::Overlap(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                )));
+            }
+            self.pos = save + 1;
+            if self.eat_punct('=') && self.eat_punct('>') {
+                let rhs = self.seq_expr()?;
+                return Ok(quote!(::ratchet_formal::prop::Prop::NonOverlap(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                )));
+            }
+            self.pos = save;
+        }
+        Ok(lhs)
+    }
+
+    // seq := bool (##n bool | ##[m:n] bool)*
+    fn seq_expr(&mut self) -> syn::Result<TokenStream2> {
+        // Leading ## delay (e.g. `a |-> ##[1:3] b`): antecedent
+        // is the attempt cycle itself.
+        let mut cur = if self.peek_punct('#') {
+            quote!(::ratchet_formal::prop::Prop::And(vec![]))
+        } else {
+            self.bool_expr()?
+        };
+        loop {
+            if self.peek_punct('#') {
+                self.pos += 1;
+                if !self.eat_punct('#') {
+                    return Err(self.err("expected `##` delay in sva! DSL".into()));
+                }
+                if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
+                    // ##[m:n] bracket group
+                    let mut sub = match self.next() {
+                        Some(proc_macro2::TokenTree::Group(g)) => SvaParser {
+                            toks: g.stream().into_iter().collect(),
+                            pos: 0,
+                            census: self.census.clone(),
+                            sequences: self.sequences.clone(),
+                        },
+                        _ => unreachable!(),
+                    };
+                    let m = sub.int_lit()?;
+                    sub.expect_punct(':')?;
+                    if sub.eat_punct('$') {
+                        return Err(self.refused("##[m:$] unbounded delay"));
+                    }
+                    let n = sub.int_lit()?;
+                    if m < 0 || n < m {
+                        return Err(self.err("bad ##[m:n] bounds in sva! DSL".into()));
+                    }
+                    let rhs = self.bool_expr()?;
+                    let (m, n) = (m as u32, n as u32);
+                    cur = quote!(::ratchet_formal::prop::Prop::And(vec![
+                        #cur,
+                        ::ratchet_formal::prop::Prop::DelayRange(
+                            #m,
+                            #n,
+                            Box::new(#rhs)
+                        ),
+                    ]));
+                } else {
+                    let n = self.int_lit()?;
+                    if n < 0 {
+                        return Err(self.err("negative ## delay".into()));
+                    }
+                    let rhs = self.bool_expr()?;
+                    let n = n as u32;
+                    cur = quote!(::ratchet_formal::prop::Prop::And(vec![
+                        #cur,
+                        ::ratchet_formal::prop::Prop::Delay(#n, Box::new(#rhs)),
+                    ]));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(cur)
+    }
+
+    fn bool_expr(&mut self) -> syn::Result<TokenStream2> {
+        // implication `->` lowest precedence
+        let lhs = self.or_expr()?;
+        if self.peek_punct('-') {
+            let save = self.pos;
+            self.pos += 1;
+            if self.eat_punct('>') {
+                let rhs = self.or_expr()?;
+                return Ok(quote!(::ratchet_formal::prop::Prop::Or(vec![
+                    ::ratchet_formal::prop::Prop::Not(Box::new(#lhs)),
+                    #rhs,
+                ])));
+            }
+            self.pos = save;
+        }
+        Ok(lhs)
+    }
+    fn or_expr(&mut self) -> syn::Result<TokenStream2> {
+        let mut cur = self.and_expr()?;
+        loop {
+            if self.peek_punct('|') {
+                let save = self.pos;
+                self.pos += 1;
+                if self.eat_punct('|') {
+                    let rhs = self.and_expr()?;
+                    cur = quote!(::ratchet_formal::prop::Prop::Or(vec![#cur, #rhs]));
+                    continue;
+                }
+                self.pos = save;
+            }
+            break;
+        }
+        Ok(cur)
+    }
+    fn and_expr(&mut self) -> syn::Result<TokenStream2> {
+        let mut cur = self.unary()?;
+        loop {
+            if self.peek_punct('&') {
+                let save = self.pos;
+                self.pos += 1;
+                if self.eat_punct('&') {
+                    let rhs = self.unary()?;
+                    cur = quote!(::ratchet_formal::prop::Prop::And(vec![#cur, #rhs]));
+                    continue;
+                }
+                self.pos = save;
+            }
+            break;
+        }
+        Ok(cur)
+    }
+    fn unary(&mut self) -> syn::Result<TokenStream2> {
+        if self.eat_punct('!') {
+            let inner = self.unary()?;
+            return Ok(quote!(::ratchet_formal::prop::Prop::Not(Box::new(#inner))));
+        }
+        self.primary()
+    }
+    fn primary(&mut self) -> syn::Result<TokenStream2> {
+        // $past/$rose/$fell/$stable
+        if self.eat_punct('$') {
+            let fname = match self.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => return Err(self.err("expected system function after `$`".into())),
+            };
+            let mut sub = self.group()?;
+            sub.census = self.census.clone();
+            sub.sequences = self.sequences.clone();
+            let inner = sub.prop()?;
+            return Ok(match fname.as_str() {
+                "past" => quote!(::ratchet_formal::prop::Prop::Past(Box::new(#inner))),
+                "rose" => quote!(::ratchet_formal::prop::Prop::And(vec![
+                    #inner.clone(),
+                    ::ratchet_formal::prop::Prop::Not(Box::new(
+                        ::ratchet_formal::prop::Prop::Past(Box::new(#inner)),
+                    )),
+                ])),
+                "fell" => quote!(::ratchet_formal::prop::Prop::And(vec![
+                    ::ratchet_formal::prop::Prop::Not(Box::new(#inner.clone())),
+                    ::ratchet_formal::prop::Prop::Past(Box::new(#inner)),
+                ])),
+                "stable" => quote!(::ratchet_formal::prop::Prop::Or(vec![
+                    ::ratchet_formal::prop::Prop::And(vec![
+                        #inner.clone(),
+                        ::ratchet_formal::prop::Prop::Past(Box::new(#inner.clone())),
+                    ]),
+                    ::ratchet_formal::prop::Prop::And(vec![
+                        ::ratchet_formal::prop::Prop::Not(Box::new(#inner.clone())),
+                        ::ratchet_formal::prop::Prop::Not(Box::new(
+                            ::ratchet_formal::prop::Prop::Past(Box::new(#inner)),
+                        )),
+                    ]),
+                ])),
+                other => {
+                    return Err(self.refused(&format!("${other}")));
+                }
+            });
+        }
+        // parenthesized property
+        if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+        {
+            let mut sub = self.group()?;
+            sub.census = self.census.clone();
+            sub.sequences = self.sequences.clone();
+            let inner = sub.prop()?;
+            return self.maybe_repetition(inner);
+        }
+        // leaf / sequence reference / predicate
+        let name = match self.next() {
+            Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+            other => {
+                return Err(self.err(format!(
+                    "expected predicate in sva! DSL, got {:?}",
+                    other.map(|t| t.to_string())
+                )))
+            }
+        };
+        if ["strong", "weak", "s_until", "until", "s_eventually"].contains(&name.as_str()) {
+            return Err(self.refused(&name));
+        }
+        // field path a.b.c
+        let mut leaf = name.clone();
+        while self.peek_punct('.') {
+            self.pos += 1;
+            match self.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => {
+                    leaf = format!("{leaf}.{}", id);
+                }
+                _ => return Err(self.err("bad field path in sva! DSL".into())),
+            }
+        }
+        // sequence reference (no comparison following)
+        if leaf == name {
+            if let Some(seq) = self.sequences.get(&name).cloned() {
+                return self.maybe_repetition(seq);
+            }
+        }
+        // census validation (root ident)
+        if !self.census.is_empty() && !self.census.contains(&name) {
+            return Err(self.err(format!(
+                "sva!: leaf `{name}` is not in the declared census ({}) — unknown leaf",
+                self.census.join(", ")
+            )));
+        }
+        // comparison?
+        let op = if self.eat_punct('=') {
+            if self.eat_punct('=') {
+                Some("==")
+            } else {
+                return Err(self.err("expected `==` in sva! predicate".into()));
+            }
+        } else if self.peek_punct('!') {
+            let save = self.pos;
+            self.pos += 1;
+            if self.eat_punct('=') {
+                Some("!=")
+            } else {
+                self.pos = save;
+                None
+            }
+        } else if self.eat_punct('<') {
+            if self.eat_punct('=') {
+                Some("<=")
+            } else {
+                Some("<")
+            }
+        } else if self.eat_punct('>') {
+            if self.eat_punct('=') {
+                Some(">=")
+            } else {
+                Some(">")
+            }
+        } else {
+            None
+        };
+        let base = match op {
+            Some(op) => {
+                let v = self.int_lit()?;
+                quote!(::ratchet_formal::prop::Prop::cmp(#leaf, #op, #v))
+            }
+            None => quote!(::ratchet_formal::prop::Prop::leaf(#leaf)),
+        };
+        self.maybe_repetition(base)
+    }
+    /// `[*n]` bounded repetition: holds n consecutive cycles.
+    /// `[*]` unbounded and `[->n]`/`[=n]` goto are refused.
+    fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
+        if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
+            let mut sub = match self.next() {
+                Some(proc_macro2::TokenTree::Group(g)) => SvaParser {
+                    toks: g.stream().into_iter().collect(),
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                },
+                _ => unreachable!(),
+            };
+            // re-dispatch on bracket contents with a sentinel
+            let inner = sub.maybe_repetition_inner(base)?;
+            return Ok(inner);
+        }
+        Ok(base)
+    }
+    fn maybe_repetition_inner(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
+        if self.eat_punct('*') {
+            if self.peek().is_none() {
+                return Err(self.refused("[*] unbounded repetition"));
+            }
+            let n = self.int_lit()?;
+            if self.eat_punct(':') {
+                return Err(self.refused("[*m:n] repetition range"));
+            }
+            if n <= 0 {
+                return Err(self.err("bad [*n] repetition count".into()));
+            }
+            let mut terms = Vec::new();
+            for k in 0..n as u32 {
+                if k == 0 {
+                    terms.push(base.clone());
+                } else {
+                    terms.push(quote!(::ratchet_formal::prop::Prop::Delay(
+                        #k,
+                        Box::new(#base.clone())
+                    )));
+                }
+            }
+            return Ok(quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*])));
+        }
+        if self.peek_punct('-') || self.peek_punct('=') {
+            return Err(self.refused("[->n]/[=n] goto/non-consecutive repetition"));
+        }
+        Err(self.err("expected [*n] repetition in sva! DSL".into()))
+    }
+}
+
+/// Expand `sva! { ... }` to `Vec<ratchet_formal::prop::NamedProp>`.
+pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
+    let mut p = SvaParser {
+        toks: input.into_iter().collect(),
+        pos: 0,
+        census: Vec::new(),
+        sequences: std::collections::HashMap::new(),
+    };
+    let mut out: Vec<TokenStream2> = Vec::new();
+    while p.peek().is_some() {
+        if p.eat_punct(';') {
+            continue;
+        }
+        if p.eat_ident("census") {
+            let mut sub = p.group()?;
+            while sub.peek().is_some() {
+                match sub.next() {
+                    Some(proc_macro2::TokenTree::Ident(id)) => {
+                        p.census.push(id.to_string())
+                    }
+                    Some(proc_macro2::TokenTree::Punct(punct))
+                        if punct.as_char() == ',' => {}
+                    _ => return Err(p.err("bad census list in sva! DSL".into())),
+                }
+            }
+            p.expect_punct(';')?;
+            continue;
+        }
+        if p.eat_ident("sequence") {
+            let name = match p.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => return Err(p.err("sequence name expected".into())),
+            };
+            p.expect_punct(';')?;
+            let body = p.prop()?;
+            p.expect_punct(';')?;
+            p.expect_ident("endsequence")?;
+            p.eat_punct(';');
+            p.sequences.insert(name, body);
+            continue;
+        }
+        // optional label: ident ':'
+        let mut label: Option<String> = None;
+        if let Some(proc_macro2::TokenTree::Ident(id)) = p.peek().cloned() {
+            let save = p.pos;
+            p.pos += 1;
+            if p.eat_punct(':') {
+                label = Some(id.to_string());
+            } else {
+                p.pos = save;
+            }
+        }
+        let kind = if p.eat_ident("assert") {
+            "Assert"
+        } else if p.eat_ident("assume") {
+            "Assume"
+        } else if p.eat_ident("cover") {
+            "Cover"
+        } else {
+            return Err(p.err(
+                "expected assert/assume/cover property, sequence, or census in sva! DSL"
+                    .into(),
+            ));
+        };
+        p.expect_ident("property")?;
+        let mut sub = p.group()?;
+        sub.census = p.census.clone();
+        sub.sequences = p.sequences.clone();
+        // @(posedge clk) — canonical clock, checked.
+        sub.expect_punct('@')?;
+        let mut clock = sub.group()?;
+        if !(clock.eat_ident("posedge") && clock.eat_ident("clk") && clock.peek().is_none())
+        {
+            return Err(p.refused("clocking other than @(posedge clk) (single-tick)"));
+        }
+        // disable iff (expr)
+        let mut disable: Option<TokenStream2> = None;
+        if sub.eat_ident("disable") {
+            sub.expect_ident("iff")?;
+            let mut dsub = sub.group()?;
+            dsub.census = sub.census.clone();
+            dsub.sequences = sub.sequences.clone();
+            disable = Some(dsub.prop()?);
+        }
+        let body = sub.prop()?;
+        if sub.peek().is_some() {
+            return Err(p.err("trailing tokens in sva! property".into()));
+        }
+        p.expect_punct(';')?;
+        let prop_ts = match disable {
+            Some(d) => quote!(::ratchet_formal::prop::Prop::DisableIf(
+                Box::new(#d),
+                Box::new(#body)
+            )),
+            None => body,
+        };
+        let kind_ident = syn::Ident::new(kind, proc_macro2::Span::call_site());
+        let name_ts = match &label {
+            Some(n) => quote!(Some(#n.to_string())),
+            None => quote!(None),
+        };
+        out.push(quote!(::ratchet_formal::prop::NamedProp {
+            kind: ::ratchet_formal::prop::PropKind::#kind_ident,
+            name: #name_ts,
+            prop: #prop_ts,
+        }));
+    }
+    Ok(quote!(vec![#(#out),*]))
+}
+
+
+// ============================ contract attributes ============================
+// `#[requires(pred)]` / `#[ensures(pred)]` on #[callee] methods
+// inside #[cl_impl] (C2 interface contracts). Census at macro
+// time: every leaf root in the predicate must be a method
+// argument, `ret`/`result`, `ok` (ensures only), `self`
+// (field leaves re-validated against the encoded census by
+// the formal crate), `old(..)`/`post(..)`, or an ALL_CAPS
+// const parameter. Anything else is a hard compile error
+// naming the leaf, never silently dropped.
+
+pub fn expand_contract_attr_item(
+    kind: &str,
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    // Outside #[cl_impl] the attribute is inert: validate the
+    // predicate parses, emit the item unchanged. Inside
+    // #[cl_impl], expand_impl strips and census-validates it
+    // before this macro would ever run.
+    let _: syn::Expr = syn::parse2(attr).map_err(|e| {
+        Error::new(
+            proc_macro2::Span::call_site(),
+            format!("#[{kind}] predicate does not parse: {e}"),
+        )
+    })?;
+    Ok(item)
+}
+
+fn validate_contract_attr(
+    kind: &str,
+    attr: &Attribute,
+    m: &syn::ImplItemFn,
+) -> syn::Result<()> {
+    let toks = match &attr.meta {
+        syn::Meta::List(l) => l.tokens.clone(),
+        _ => {
+            return Err(Error::new_spanned(
+                attr,
+                format!("#[{kind}] needs a predicate"),
+            ))
+        }
+    };
+    let expr: syn::Expr = syn::parse2(toks).map_err(|e| {
+        Error::new_spanned(attr, format!("#[{kind}] predicate does not parse: {e}"))
+    })?;
+    let mut census: Vec<String> = vec!["self".into(), "ret".into(), "result".into()];
+    if kind == "ensures" {
+        census.push("ok".into());
+    }
+    for input in &m.sig.inputs {
+        if let syn::FnArg::Typed(t) = input {
+            if let syn::Pat::Ident(p) = &*t.pat {
+                census.push(p.ident.to_string());
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    collect_contract_roots(&expr, &mut roots);
+    for root in roots {
+        let is_const = root.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && root
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        if !census.contains(&root) && !is_const {
+            return Err(Error::new_spanned(
+                attr,
+                format!(
+                    "#[{kind}] leaf `{root}` is not a method argument, ret, ok, self field, or const parameter (census: {}; named refusal)",
+                    census.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>) {
+    match e {
+        syn::Expr::Path(p) => {
+            if let Some(seg) = p.path.segments.first() {
+                out.push(seg.ident.to_string());
+            }
+        }
+        syn::Expr::Field(f) => collect_contract_roots(&f.base, out),
+        syn::Expr::Index(ix) => {
+            collect_contract_roots(&ix.expr, out);
+            collect_contract_roots(&ix.index, out);
+        }
+        syn::Expr::MethodCall(mc) => {
+            collect_contract_roots(&mc.receiver, out);
+            for a in &mc.args {
+                collect_contract_roots(a, out);
+            }
+        }
+        syn::Expr::Call(c) => {
+            // old(..) / post(..) are phase wrappers, not leaves.
+            let is_phase = match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| matches!(s.ident.to_string().as_str(), "old" | "post"))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !is_phase {
+                collect_contract_roots(&c.func, out);
+            }
+            for a in &c.args {
+                collect_contract_roots(a, out);
+            }
+        }
+        syn::Expr::Binary(b) => {
+            collect_contract_roots(&b.left, out);
+            collect_contract_roots(&b.right, out);
+        }
+        syn::Expr::Unary(u) => collect_contract_roots(&u.expr, out),
+        syn::Expr::Paren(p) => collect_contract_roots(&p.expr, out),
+        syn::Expr::Group(g) => collect_contract_roots(&g.expr, out),
+        syn::Expr::Cast(c) => collect_contract_roots(&c.expr, out),
+        _ => {}
     }
 }

@@ -36,6 +36,7 @@ use crate::lower::{caller_sites_in, emit_component, type_head, Resolver, Subst};
 use crate::parse::{generic_params, FieldClass, MethodKind, StructDef, World};
 use crate::{
     err, DesignConfig, EmitConfig, EmitError, Emitted, EmittedDesign, InstanceInfo, PortGroup,
+    VersionSignal,
     PortKind,
 };
 use quote::ToTokens;
@@ -65,6 +66,11 @@ struct Bind {
 enum ArgVal {
     Handle(usize),
     Handles(Vec<usize>),
+    /// Absent `Option<CompHandle<..>>` (topology is config,
+    /// ruled (a) 2026-12-22): the child does not exist in this
+    /// config. The hint names the local/field it was bound to,
+    /// for errors targeting the absent child.
+    Absent(Option<String>),
     Const(i128),
     Unknown,
 }
@@ -73,6 +79,8 @@ enum ArgVal {
 enum Val {
     Handle(usize),
     Handles(Vec<usize>),
+    /// Absent optional child; see `ArgVal::Absent`.
+    Absent(Option<String>),
     /// Created but not yet `sim.add`-registered.
     Pending(PendingInst),
     Const(i128),
@@ -101,6 +109,14 @@ struct Inst {
     const_args: Vec<Expr>,
     args: Vec<ArgVal>,
     child_fields: BTreeMap<String, Vec<usize>>,
+    /// `Option<CompHandle<..>>` fields assigned `None` (or a
+    /// const-false presence) in this config: field -> component.
+    /// The child does not exist — no instance/module/ports/stub
+    /// is emitted, and a bind/caller targeting it is an error
+    /// naming the field (topology is config, ruled (a)
+    /// 2026-12-22). `child_fields` carries an empty vec for the
+    /// field so the assigned-field check is satisfied.
+    absent_fields: BTreeMap<String, String>,
     captured_config: BTreeMap<String, String>,
     inferred_lengths: BTreeMap<String, usize>,
     external: bool,
@@ -120,6 +136,7 @@ impl Inst {
             const_args: Vec::new(),
             args: Vec::new(),
             child_fields: BTreeMap::new(),
+            absent_fields: BTreeMap::new(),
             captured_config: BTreeMap::new(),
             inferred_lengths: BTreeMap::new(),
             external: false,
@@ -434,6 +451,9 @@ struct Elab<'w> {
     insts: Vec<Inst>,
     binds: Vec<Bind>,
     notes: Vec<String>,
+    /// Expanded caller-instance counts, keyed by (instance,
+    /// field, the instance's method_sites at count time).
+    caller_count_cache: HashMap<(usize, String, Vec<(String, usize)>), usize>,
 }
 
 pub fn emit_design(world: &World, cfg: &DesignConfig) -> Result<EmittedDesign, EmitError> {
@@ -443,6 +463,7 @@ pub fn emit_design(world: &World, cfg: &DesignConfig) -> Result<EmittedDesign, E
         insts: Vec::new(),
         binds: Vec::new(),
         notes: Vec::new(),
+        caller_count_cache: HashMap::new(),
     };
     let mut top = Inst::new(&cfg.top.component, None);
     top.cfg = cfg.top.clone();
@@ -490,12 +511,13 @@ impl<'w> Elab<'w> {
                 }
             };
             let (head, args, _consts) = type_head(&elem).unwrap_or_default();
-            // Option<CompHandle<..>> assigned Some(handle)
-            // unconditionally in construct is an ordinary child
-            // (late-init spelling). An absent (None) instance is
-            // the named hole, raised where the assignment is
-            // evaluated: its binds would need absent-instance
-            // tie-off semantics the wrapper does not define.
+            // Option<CompHandle<..>> is design-time
+            // specialization (topology is config, ruled (a)
+            // 2026-12-22): Some(handle) is an ordinary child;
+            // None / const-false presence means the child does
+            // not exist in this config (no instance, module,
+            // ports, or tied-off stub), decided where the
+            // assignment is evaluated in construct.
             let (head, args) = if head == "Option" {
                 match args.first().and_then(|t| type_head(t)) {
                     Some((inner, iargs, _)) if inner == "CompHandle" => (inner, iargs),
@@ -640,6 +662,7 @@ impl<'w> Elab<'w> {
                     let v = match args.get(i) {
                         Some(ArgVal::Handle(id)) => Val::Handle(*id),
                         Some(ArgVal::Handles(ids)) => Val::Handles(ids.clone()),
+                        Some(ArgVal::Absent(hint)) => Val::Absent(hint.clone()),
                         Some(ArgVal::Const(c)) => Val::Const(*c),
                         _ => Val::Unknown,
                     };
@@ -731,7 +754,12 @@ impl<'w> Elab<'w> {
     fn bind_pat(&self, pat: &Pat, v: Val, env: &mut HashMap<String, Val>) {
         match pat {
             Pat::Ident(id) => {
-                env.insert(id.ident.to_string(), v);
+                let name = id.ident.to_string();
+                let v = match v {
+                    Val::Absent(None) => Val::Absent(Some(name.clone())),
+                    v => v,
+                };
+                env.insert(name, v);
             }
             Pat::Type(t) => self.bind_pat(&t.pat, v, env),
             Pat::Tuple(t) => {
@@ -754,6 +782,14 @@ impl<'w> Elab<'w> {
             Expr::Group(g) => self.eval_expr(&g.expr, scope, env),
             Expr::Reference(r) => self.eval_expr(&r.expr, scope, env),
             Expr::Path(p) => {
+                if p.path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == "None")
+                    && p.path.segments.len() <= 2
+                {
+                    return Ok(Val::Absent(None));
+                }
                 if p.path.segments.len() == 1 {
                     let name = p.path.segments[0].ident.to_string();
                     if let Some(v) = env.get(&name) {
@@ -879,7 +915,11 @@ impl<'w> Elab<'w> {
                 if let Expr::Path(p) = &*f.base {
                     if p.path.is_ident("self") {
                         if let syn::Member::Named(id) = &f.member {
-                            if let Some(ids) = self.insts[scope].child_fields.get(&id.to_string()) {
+                            let field = id.to_string();
+                            if self.insts[scope].absent_fields.contains_key(&field) {
+                                return Ok(Val::Absent(Some(field)));
+                            }
+                            if let Some(ids) = self.insts[scope].child_fields.get(&field) {
                                 if ids.len() == 1 {
                                     return Ok(Val::Handle(ids[0]));
                                 }
@@ -900,14 +940,8 @@ impl<'w> Elab<'w> {
                 self.eval_for(fl, scope, env)?;
                 Ok(Val::Unknown)
             }
-            Expr::Block(b) => {
-                self.walk_block(&b.block, scope, env)?;
-                Ok(Val::Unknown)
-            }
-            Expr::Unsafe(u) => {
-                self.walk_block(&u.block, scope, env)?;
-                Ok(Val::Unknown)
-            }
+            Expr::Block(b) => self.walk_block_value(&b.block, scope, env),
+            Expr::Unsafe(u) => self.walk_block_value(&u.block, scope, env),
             Expr::If(i) => {
                 // Wiring under an elaboration-constant condition
                 // (const generic / config value / const local) is
@@ -1137,7 +1171,22 @@ impl<'w> Elab<'w> {
                     )),
                 }
             }
-            "clone" => self.eval_expr(&mc.receiver, scope, env),
+            "clone" | "as_ref" | "as_deref" => self.eval_expr(&mc.receiver, scope, env),
+            "unwrap" | "expect" => match self.eval_expr(&mc.receiver, scope, env)? {
+                Val::Absent(hint) => err(format!(
+                    "hierarchy: `{}` is an absent optional child in construct of {} (Option<CompHandle<..>> assigned None in this config; topology is config, ruled (a) 2026-12-22) — a bind/caller targeting the absent child `{}` is an error; guard the wiring with the same elaboration-constant condition or instantiate the child",
+                    hint.as_deref().unwrap_or("<absent>"),
+                    self.insts[scope].component,
+                    hint.as_deref().unwrap_or("<absent>")
+                )),
+                v @ Val::Handle(_) => Ok(v),
+                _ => Ok(Val::Unknown),
+            },
+            "is_some" | "is_none" => match self.eval_expr(&mc.receiver, scope, env)? {
+                Val::Handle(_) => Ok(Val::Const((method == "is_some") as i128)),
+                Val::Absent(_) => Ok(Val::Const((method == "is_none") as i128)),
+                _ => Ok(Val::Unknown),
+            },
             "push" => {
                 let v = match mc.args.first() {
                     Some(a) => self.eval_expr(a, scope, env)?,
@@ -1388,20 +1437,39 @@ impl<'w> Elab<'w> {
             .find(|cf| cf.field == field);
         match child {
             Some(cf) => {
+                let is_option_field = self
+                    .def(&component)
+                    .ok()
+                    .and_then(|d| d.fields.iter().find(|f| f.name == field))
+                    .is_some_and(|f| {
+                        type_head(&f.ty).is_some_and(|(h, _, _)| h == "Option")
+                    });
+                if let Val::Absent(_) = v {
+                    if is_option_field && cf.single {
+                        // Absent child: does not exist in this
+                        // config. No instance is created for it
+                        // (the creating branch was not walked),
+                        // so emission naturally has no instance,
+                        // module, ports, or stub for it.
+                        self.insts[scope]
+                            .absent_fields
+                            .insert(field.to_string(), cf.component.clone());
+                        self.insts[scope]
+                            .child_fields
+                            .insert(field.to_string(), Vec::new());
+                        return Ok(());
+                    }
+                    return err(format!(
+                        "hierarchy: child field {component}.{field} assigned None but is not a scalar Option<CompHandle<..>> field; only an optional child may be absent (topology is config)"
+                    ));
+                }
                 let ids = match v {
                     Val::Handle(id) => vec![id],
                     Val::Handles(ids) => ids,
                     _ => {
-                        let is_option = self
-                            .def(&component)
-                            .ok()
-                            .and_then(|d| d.fields.iter().find(|f| f.name == field))
-                            .is_some_and(|f| {
-                                type_head(&f.ty).is_some_and(|(h, _, _)| h == "Option")
-                            });
-                        if is_option {
+                        if is_option_field {
                             return err(format!(
-                                "hierarchy: child field {component}.{field} is Option<CompHandle<..>> assigned None or a non-constant presence in construct — absent optional instances are a named hole (assign Some(handle) unconditionally, instantiate unconditionally, or externalize)"
+                                "hierarchy: child field {component}.{field} is Option<CompHandle<..>> whose presence in construct is not decided by an elaboration constant (topology is config, ruled (a) 2026-12-22); assign Some(handle) or None under an elaboration-constant condition"
                             ));
                         }
                         return err(format!(
@@ -1441,6 +1509,7 @@ impl<'w> Elab<'w> {
                         self.insts[id].aliases.push(path);
                     }
                 }
+                self.insts[scope].absent_fields.remove(field);
                 self.insts[scope]
                     .child_fields
                     .insert(field.to_string(), ids);
@@ -1611,16 +1680,39 @@ impl<'w> Elab<'w> {
             Expr::MethodCall(mc)
                 if matches!(
                     mc.method.to_string().as_str(),
-                    "clone" | "borrow" | "borrow_mut"
+                    "clone" | "borrow" | "borrow_mut" | "unwrap" | "expect" | "as_ref"
+                        | "as_deref"
                 ) =>
             {
+                // `sink.clone().unwrap()` bind target: present
+                // resolves to the handle; absent errors naming
+                // the child (in eval_expr's unwrap arm, via the
+                // Absent hint) rather than failing to parse.
+                if matches!(mc.method.to_string().as_str(), "unwrap" | "expect") {
+                    return match self.eval_expr(e, scope, env)? {
+                        Val::Handle(id) => Ok(Some(id)),
+                        Val::Absent(hint) => err(format!(
+                            "hierarchy: bind/caller targets absent optional child `{}` in construct of {} (topology is config)",
+                            hint.as_deref().unwrap_or("<absent>"),
+                            self.insts[scope].component
+                        )),
+                        _ => Ok(None),
+                    };
+                }
                 self.parse_handle_expr(&mc.receiver, scope, env)
             }
             Expr::Field(f) => {
                 if let Expr::Path(p) = &*f.base {
                     if p.path.is_ident("self") {
                         if let syn::Member::Named(id) = &f.member {
-                            if let Some(ids) = self.insts[scope].child_fields.get(&id.to_string()) {
+                            let field = id.to_string();
+                            if self.insts[scope].absent_fields.contains_key(&field) {
+                                return err(format!(
+                                    "hierarchy: bind/caller targets absent optional child `{field}` of {} in this config (Option<CompHandle<..>> assigned None; topology is config, ruled (a) 2026-12-22) — guard the wiring with the same elaboration-constant condition or instantiate the child",
+                                    self.insts[scope].component
+                                ));
+                            }
+                            if let Some(ids) = self.insts[scope].child_fields.get(&field) {
                                 if ids.len() == 1 {
                                     return Ok(Some(ids[0]));
                                 }
@@ -1628,7 +1720,15 @@ impl<'w> Elab<'w> {
                         }
                     }
                 }
-                Ok(None)
+                match self.eval_expr(e, scope, env)? {
+                    Val::Handle(id) => Ok(Some(id)),
+                    Val::Absent(hint) => err(format!(
+                        "hierarchy: bind/caller targets absent optional child `{}` in construct of {} (topology is config)",
+                        hint.as_deref().unwrap_or("<absent>"),
+                        self.insts[scope].component
+                    )),
+                    _ => Ok(None),
+                }
             }
             Expr::Index(ix) => {
                 let idx = self.eval_const(&ix.index, scope, env);
@@ -1656,9 +1756,32 @@ impl<'w> Elab<'w> {
             }
             _ => match self.eval_expr(e, scope, env)? {
                 Val::Handle(id) => Ok(Some(id)),
+                Val::Absent(hint) => err(format!(
+                    "hierarchy: bind/caller targets absent optional child `{}` in construct of {} (topology is config, ruled (a) 2026-12-22) — guard the wiring with the same elaboration-constant condition or instantiate the child",
+                    hint.as_deref().unwrap_or("<absent>"),
+                    self.insts[scope].component
+                )),
                 _ => Ok(None),
             },
         }
+    }
+
+    /// If `path` is (or is under) an absent optional child,
+    /// return (absent field path, component).
+    fn absent_at(&self, path: &str) -> Option<(String, String)> {
+        for inst in &self.insts {
+            for (field, comp) in &inst.absent_fields {
+                let full = join_path(&inst.path, field);
+                if path == full
+                    || path
+                        .strip_prefix(&full)
+                        .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+                {
+                    return Some((full, comp.clone()));
+                }
+            }
+        }
+        None
     }
 
     fn resolve_spec_endpoint(&self, spec: &str) -> Result<Endpoint, EmitError> {
@@ -1683,11 +1806,20 @@ impl<'w> Elab<'w> {
             Some((p, n)) if !n.is_empty() => (p, n),
             _ => ("", head),
         };
-        let inst = self.find_instance(path).ok_or_else(|| {
-            EmitError(format!(
-                "hierarchy: bind endpoint `{spec}`: no instance at path `{path}`"
-            ))
-        })?;
+        let inst = match self.find_instance(path) {
+            Some(id) => id,
+            None => {
+                if let Some((full, comp)) = self.absent_at(path) {
+                    let field = full.rsplit('.').next().unwrap_or(&full);
+                    return err(format!(
+                        "hierarchy: bind endpoint `{spec}` targets absent optional child `{field}` at `{full}` (Option<CompHandle<{comp}>> assigned None in this config; topology is config, ruled (a) 2026-12-22) — the child does not exist in this design; guard the bind with the same elaboration-constant condition or instantiate the child"
+                    ));
+                }
+                return err(format!(
+                    "hierarchy: bind endpoint `{spec}`: no instance at path `{path}`"
+                ));
+            }
+        };
         Ok(Endpoint {
             inst,
             name: name.to_string(),
@@ -1706,11 +1838,20 @@ impl<'w> Elab<'w> {
 
     fn apply_externalize(&mut self) -> Result<(), EmitError> {
         for path in &self.cfg.externalize {
-            let id = self.find_instance(path).ok_or_else(|| {
-                EmitError(format!(
-                    "hierarchy: externalize path `{path}` matches no instance"
-                ))
-            })?;
+            let id = match self.find_instance(path) {
+                Some(id) => id,
+                None => {
+                    if let Some((full, comp)) = self.absent_at(path) {
+                        let field = full.rsplit('.').next().unwrap_or(&full);
+                        return err(format!(
+                            "hierarchy: externalize path `{path}` targets absent optional child `{field}` (Option<CompHandle<{comp}>> assigned None in this config; topology is config) — an absent child does not exist and cannot be externalized"
+                        ));
+                    }
+                    return err(format!(
+                        "hierarchy: externalize path `{path}` matches no instance"
+                    ));
+                }
+            };
             if id == 0 {
                 return err("hierarchy: cannot externalize the top component");
             }
@@ -1740,6 +1881,7 @@ fn arg_val(v: Val) -> ArgVal {
     match v {
         Val::Handle(id) => ArgVal::Handle(id),
         Val::Handles(ids) => ArgVal::Handles(ids),
+        Val::Absent(hint) => ArgVal::Absent(hint),
         Val::Const(c) => ArgVal::Const(c),
         _ => ArgVal::Unknown,
     }
@@ -2087,15 +2229,71 @@ impl<'w> Elab<'w> {
         Ok(())
     }
 
+    /// Textual caller-site count: the forwarded-interface test
+    /// (zero) and the blackbox-shell group count.
     fn caller_sites(&self, ep: &Endpoint) -> usize {
         if ep.inst == EXTERNAL_CALLER {
             return 1;
         }
-        // Blackbox shells carry per-site caller groups like synth
-        // modules, so the textual count is the group count; a
-        // zero-site blackbox caller is a forwarded interface.
         let comp = &self.insts[ep.inst].component;
         caller_sites_in(self.world, comp, &ep.name)
+    }
+
+    /// Expanded caller-instance count for sizing a bound
+    /// callee's `method_sites`: textual sites plus bounded
+    /// repetitions (loop unroll / helper / callee-site
+    /// instances), each of which gets its own port group in
+    /// synth lowering. Counted structurally from emission of
+    /// the caller component under its current specialization
+    /// (its own `method_sites` expand caller sites inside its
+    /// callee bodies, hence the fixpoint in `emit`). A blackbox
+    /// caller keeps the textual count: its external body's
+    /// instance count is not statically known and repeated
+    /// evaluations owe mutual exclusion. A non-synth caller
+    /// likewise keeps the textual count (hierarchy rejects it
+    /// later if it has own logic).
+    fn expanded_caller_sites(&mut self, ep: &Endpoint) -> Result<usize, EmitError> {
+        if ep.inst == EXTERNAL_CALLER {
+            return Ok(1);
+        }
+        let textual = self.caller_sites(ep);
+        if textual == 0 {
+            return Ok(0);
+        }
+        let comp = self.insts[ep.inst].component.clone();
+        if self.def(&comp)?.component != Some(SynthClass::Synth) {
+            return Ok(textual);
+        }
+        let sites_key: Vec<(String, usize)> = self.insts[ep.inst]
+            .cfg
+            .method_sites
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let cache_key = (ep.inst, ep.name.clone(), sites_key);
+        if let Some(&n) = self.caller_count_cache.get(&cache_key) {
+            return Ok(n);
+        }
+        let world = self.filtered_world(&comp)?;
+        let mut cfg = self.insts[ep.inst].cfg.clone();
+        cfg.component = comp.clone();
+        cfg.module_name = Some(comp.clone());
+        let emitted = emit_component(&world, &cfg).map_err(|e| {
+            EmitError(format!(
+                "hierarchy: counting caller instances of {} ({comp}): {}",
+                self.endpoint_name(ep),
+                e.0
+            ))
+        })?;
+        let n = emitted
+            .ports
+            .iter()
+            .filter(|g| g.kind == PortKind::Caller && g.name == ep.name)
+            .map(|g| g.site_index.map(|i| i + 1).unwrap_or(1))
+            .max()
+            .unwrap_or(0);
+        self.caller_count_cache.insert(cache_key, n);
+        Ok(n)
     }
 
     fn is_forwarded(&self, ep: &Endpoint) -> bool {
@@ -2227,32 +2425,74 @@ fn group_suffixes(group: &PortGroup) -> Vec<(&'static str, u32)> {
 
 impl<'w> Elab<'w> {
     fn emit(&mut self) -> Result<EmittedDesign, EmitError> {
-        // Callee method_sites from bound caller site counts.
-        let mut required_sites: BTreeMap<(usize, String), usize> = BTreeMap::new();
-        for bind in &self.binds {
-            let sites = self.caller_sites(&bind.caller).max(1);
-            let key = (bind.callee.inst, bind.callee.name.clone());
-            let e = required_sites.entry(key).or_insert(0);
-            *e = (*e).max(sites);
-        }
-        for ((inst, method), sites) in &required_sites {
-            if self.insts[*inst].external {
-                continue;
-            }
-            if let Some(&over) = self.insts[*inst].cfg.method_sites.get(method) {
-                if over < *sites {
+        // Callee method_sites from bound caller instance counts,
+        // iterated to a fixpoint: a caller's expanded count can
+        // itself grow when its own callee methods gain sites
+        // (caller sites inside a callee body repeat per callee
+        // site). Counts only grow; a cycle that expands without
+        // bound is a named error, not a hang.
+        let user_overrides: std::collections::HashSet<(usize, String)> = self
+            .insts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, inst)| {
+                inst.cfg
+                    .method_sites
+                    .keys()
+                    .map(move |m| (i, m.clone()))
+            })
+            .collect();
+        let mut converged = false;
+        for _round in 0..32 {
+            let mut required_sites: BTreeMap<(usize, String), usize> = BTreeMap::new();
+            for bind in self.binds.clone() {
+                let sites = self.expanded_caller_sites(&bind.caller)?.max(1);
+                if sites > 8192 {
                     return err(format!(
-                        "hierarchy: {}.{} needs method_sites={sites} for its bound caller sites but the instance override sets {over}",
-                        self.insts[*inst].display_path(),
-                        method
+                        "hierarchy: bind {} -> {}: expanded caller instance count {sites} exceeds the structural bound (cyclic caller-site expansion?)",
+                        self.endpoint_name(&bind.caller),
+                        self.endpoint_name(&bind.callee)
                     ));
                 }
-            } else {
-                self.insts[*inst]
+                let key = (bind.callee.inst, bind.callee.name.clone());
+                let e = required_sites.entry(key).or_insert(0);
+                *e = (*e).max(sites);
+            }
+            let mut changed = false;
+            for ((inst, method), sites) in &required_sites {
+                if self.insts[*inst].external {
+                    continue;
+                }
+                let current = self.insts[*inst]
                     .cfg
                     .method_sites
-                    .insert(method.clone(), *sites);
+                    .get(method)
+                    .copied()
+                    .unwrap_or(1);
+                if *sites > current {
+                    if user_overrides.contains(&(*inst, method.clone())) {
+                        return err(format!(
+                            "hierarchy: {}.{} needs method_sites={sites} for its bound caller instances but the instance override sets {current}",
+                            self.insts[*inst].display_path(),
+                            method
+                        ));
+                    }
+                    self.insts[*inst]
+                        .cfg
+                        .method_sites
+                        .insert(method.clone(), *sites);
+                    changed = true;
+                }
             }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return err(
+                "hierarchy: caller instance counts did not converge (cyclic caller-site expansion through callee bodies)",
+            );
         }
 
         let top_module = self
@@ -2321,6 +2561,7 @@ impl<'w> Elab<'w> {
             let world = self.filtered_world(&comp)?;
             let mut cfg = self.insts[id].cfg.clone();
             cfg.component = comp.clone();
+            cfg.expose_versions = self.cfg.expose_versions;
             cfg.module_name = Some(name);
             let emitted = emit_component(&world, &cfg).map_err(|e| {
                 EmitError(format!(
@@ -2422,7 +2663,69 @@ impl<'w> Elab<'w> {
             }
         }
 
-        let wrapper = self.assemble_wrapper(&top_module, &modules, &w);
+        // Leaf-binding table for the design (C3): instance-path
+        // prefixed leaves; obs ports are wrapper outputs wired
+        // to each instance module's obs ports.
+        let mut design_signals: Vec<(usize, VersionSignal)> = Vec::new();
+        {
+            let mut used: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for id in 0..self.insts.len() {
+                if let Some(midx) = self.insts[id].module {
+                    for sig in &modules[midx].signals {
+                        let mut dsig = sig.clone();
+                        if !self.insts[id].path.is_empty() {
+                            dsig.leaf =
+                                format!("{}.{}", self.insts[id].path, sig.leaf);
+                        }
+                        for (phase, slot) in [
+                            ("q", &mut dsig.q),
+                            ("v", &mut dsig.v),
+                            ("c", &mut dsig.c),
+                            ("d", &mut dsig.d),
+                        ] {
+                            if let Some(ps) = slot {
+                                if self.cfg.expose_versions {
+                                    let leaf_san: String = dsig
+                                        .leaf
+                                        .chars()
+                                        .map(|c| {
+                                            if c.is_ascii_alphanumeric()
+                                                || c == '_'
+                                            {
+                                                c
+                                            } else {
+                                                '_'
+                                            }
+                                        })
+                                        .collect();
+                                    let base =
+                                        format!("obs_{leaf_san}_{phase}");
+                                    let mut name = base.clone();
+                                    let mut n = 2;
+                                    while !used.insert(name.clone()) {
+                                        name = format!("{base}_{n}");
+                                        n += 1;
+                                    }
+                                    // expr keeps the module obs port
+                                    // name for wrapper wiring.
+                                    ps.expr = ps.obs.clone().unwrap_or_default();
+                                    ps.obs = Some(name);
+                                } else {
+                                    ps.obs = None;
+                                }
+                            }
+                        }
+                        design_signals.push((id, dsig));
+                    }
+                }
+            }
+            if self.cfg.expose_versions && !design_signals.is_empty() {
+                w.shapes.insert("expose-versions".to_string());
+            }
+        }
+        let wrapper =
+            self.assemble_wrapper(&top_module, &modules, &w, &design_signals);
         let mut sv = String::new();
         sv.push_str(&format!(
             "// Generated by ratchet-sv emit_design from top component {}.\n",
@@ -2468,6 +2771,10 @@ impl<'w> Elab<'w> {
             cost_report: cost,
             shapes: w.shapes,
             notes: self.notes.clone(),
+            signals: design_signals
+                .into_iter()
+                .map(|(_, sig)| sig)
+                .collect(),
         })
     }
 
@@ -2671,7 +2978,7 @@ impl<'w> Elab<'w> {
                 ));
             }
             let n_sites = if caller_external_inst {
-                self.caller_sites(caller).max(1)
+                self.expanded_caller_sites(&caller.clone())?.max(1)
             } else {
                 1
             };
@@ -3118,7 +3425,13 @@ impl<'w> Elab<'w> {
         Ok((arg.width(), ret.width(), arg.describe(), ret.describe()))
     }
 
-    fn assemble_wrapper(&self, top_module: &str, modules: &[Emitted], w: &Wiring) -> String {
+    fn assemble_wrapper(
+        &self,
+        top_module: &str,
+        modules: &[Emitted],
+        w: &Wiring,
+        design_signals: &[(usize, VersionSignal)],
+    ) -> String {
         let mut out = String::new();
         out.push_str(&format!(
             "// Flattened hierarchy wrapper for {} ({} instance(s), {} top port group(s)).\n",
@@ -3157,6 +3470,18 @@ impl<'w> Elab<'w> {
                         if g.ret_width > 0 {
                             ports.push(format!("    input {} {p}_ret", logic_decl(g.ret_width)));
                         }
+                    }
+                }
+            }
+        }
+        for (_, sig) in design_signals {
+            for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+                if let Some(ps) = slot {
+                    if let Some(obs) = &ps.obs {
+                        ports.push(format!(
+                            "    output {} {obs}",
+                            logic_decl(ps.width)
+                        ));
                     }
                 }
             }
@@ -3200,6 +3525,21 @@ impl<'w> Elab<'w> {
                         ));
                     }
                 }
+                for (sid, sig) in design_signals {
+                    if *sid != id {
+                        continue;
+                    }
+                    for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+                        if let Some(ps) = slot {
+                            if let Some(obs) = &ps.obs {
+                                out.push_str(&format!(
+                                    ",\n        .{}({obs})",
+                                    ps.expr
+                                ));
+                            }
+                        }
+                    }
+                }
                 out.push_str("\n    );\n\n");
             }
         }
@@ -3223,7 +3563,7 @@ fn logic_decl(width: u32) -> String {
 
 fn specialization_key(cfg: &EmitConfig, desired_name: &str) -> String {
     format!(
-        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
         cfg.component,
         desired_name,
         cfg.type_params,
@@ -3232,6 +3572,7 @@ fn specialization_key(cfg: &EmitConfig, desired_name: &str) -> String {
         cfg.config_values,
         cfg.method_sites,
         cfg.order_before,
-        cfg.mutations
+        cfg.mutations,
+        cfg.expose_versions
     )
 }
