@@ -2,7 +2,7 @@
 name = "ratchet-driver"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 description = "rustc_private driver enforcing Ratchet storage and purity rules beyond syntactic checking (spec §2, Route 2)"
 
 # Detached from the stable workspace: built only on the pinned
