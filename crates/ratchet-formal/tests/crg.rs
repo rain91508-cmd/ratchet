@@ -357,11 +357,13 @@ fn g2_planted_illegal_caught_by_self_check() {
 fn g2_solver_absent_named_error() {
     let mut r = Randomizer::new(1);
     r.add_var(RandVar::bool("x"));
-    r.engine = Some(Solver {
-        name: "z3".into(),
-        program: "/nonexistent/solver-binary".into(),
-        args: vec!["-in".into(), "-smt2".into()],
-    });
+    r.engine = Some(
+        ratchet_formal::EngineConfig::with_program(
+            ratchet_formal::EngineKind::Z3,
+            "/nonexistent/solver-binary",
+        )
+        .solver(std::time::Duration::from_secs(5)),
+    );
     match r.randomize() {
         Err(CrgError::Solver(msg)) => println!("G2 solver absent: {msg}"),
         other => panic!("expected named solver error, got {other:?}"),

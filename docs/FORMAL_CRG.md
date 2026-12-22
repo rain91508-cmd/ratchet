@@ -229,10 +229,14 @@ The formal-crg branch merged origin/main (RAM tranche + SV P4)
 cleanly at the G5 gate, re-verified (workspace tests
 510 passed / 0 failed in both debug and release profiles,
 CRG gate tests 12/12 with solvers in both profiles, driver
-check and fixtures green), and fast-forwarded main to the
-branch tip. The solver-selection config API had not landed
-on main at merge time; CRG consumes it via a later gate
-merge, with the per-engine G1 table above as its input
-data. Remaining SV gaps are the named boundary at the top
+check and fixtures green), merged the solver-selection
+config landing, re-verified, and fast-forwarded main to
+the branch tip. The solver-selection config (Gate S) landed on main
+during the G5 gate and was merged in; CRG now consumes it:
+sampling selects the first configured engine that is
+available and capability-probed to support the needed
+logic, with the per-engine G1 table above as the data
+behind that choice. The measurement-only engine override
+remains for per-engine spikes. Remaining SV gaps are the named boundary at the top
 of this document (UVM, SV front-end, DPI, TB concurrency,
 C2 contracts, C3 SV emission).

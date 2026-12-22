@@ -29,6 +29,7 @@
 
 use crate::prop::Prop;
 use crate::smt::{smt_name, Expr, Query, Solver, Sort};
+use crate::solver::{EngineConfig, EngineKind, QueryNeeds, SolverConfig};
 use crate::ts::{TransitionSystem, Var};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -608,9 +609,14 @@ pub struct Randomizer {
     /// that do not change per sample), outside push/pop.
     base_asserts: Vec<(String, Expr)>,
     /// Measurement-only engine override (G1 per-engine spike).
-    /// Solver selection config proper is owned by the formal
-    /// layer config work; this is not that mechanism.
     pub engine: Option<Solver>,
+    /// Solver-selection config (formal layer Gate S). Default:
+    /// read from the environment at session open; sampling
+    /// uses the first configured engine that is available and
+    /// supports the needed logic (capability-probed), since
+    /// legality is proven per sample by concrete self-check
+    /// rather than pair agreement.
+    pub solver_config: Option<SolverConfig>,
     rng: Rng,
     session: Option<Session>,
     declared: Option<BTreeMap<String, Sort>>,
@@ -637,6 +643,7 @@ impl Randomizer {
             context_asserts: Vec::new(),
             base_asserts: Vec::new(),
             engine: None,
+            solver_config: None,
             rng: Rng::new(seed),
             session: None,
             declared: None,
@@ -854,15 +861,44 @@ impl Randomizer {
         }
         let solver = if let Some(engine) = &self.engine {
             engine.clone()
-        } else if Solver::z3().available() {
-            Solver::z3()
-        } else if Solver::cvc5().available() {
-            Solver::cvc5()
         } else {
-            return Err(CrgError::Solver(
-                "no solver available for CRG sampling (z3/cvc5 absent; set RATCHET_FORMAL_Z3/RATCHET_FORMAL_CVC5) — SKIP is the caller's gate, sampling never fabricates a sample"
-                    .into(),
-            ));
+            let config = match &self.solver_config {
+                Some(c) => c.clone(),
+                None => SolverConfig::from_env().map_err(CrgError::Solver)?,
+            };
+            let needs = QueryNeeds {
+                lia: declared.values().any(|s| *s == Sort::Int),
+                bv: declared.values().any(|s| matches!(s, Sort::Bv(_))),
+            };
+            let caps = config.probe();
+            let chosen = config
+                .engines
+                .iter()
+                .zip(caps.iter())
+                .find(|(_, c)| c.available && c.supports(needs));
+            match chosen {
+                Some((engine, _)) => engine.solver(config.timeout),
+                None => {
+                    let detail: Vec<String> = caps
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{} available={} supports-{}={} {}",
+                                c.kind.name(),
+                                c.available,
+                                needs.logic_name(),
+                                c.supports(needs),
+                                c.detail
+                            )
+                        })
+                        .collect();
+                    return Err(CrgError::Solver(format!(
+                        "no configured engine can sample {} ({}); SKIP is the caller gate, sampling never fabricates a sample",
+                        needs.logic_name(),
+                        detail.join("; ")
+                    )));
+                }
+            }
         };
         let mut session = Session::open(&solver)?;
         session.declare(&declared)?;
@@ -1183,11 +1219,7 @@ fn sample_loop(
 /// Note: BV logics only — QF_LIA / mixed Int+BV queries are
 /// refused by the engine, which the G1 spike records.
 pub fn bitwuzla_solver() -> Solver {
-    Solver {
-        name: "bitwuzla".into(),
-        program: std::env::var("RATCHET_FORMAL_BITWUZLA").unwrap_or_else(|_| "bitwuzla".into()),
-        args: vec!["-m".into(), "--produce-unsat-cores".into()],
-    }
+    EngineConfig::new(EngineKind::Bitwuzla).solver(Duration::from_secs(30))
 }
 
 /// Concrete legality self-check: every assertion must evaluate
