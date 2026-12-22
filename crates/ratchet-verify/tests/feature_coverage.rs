@@ -1295,3 +1295,104 @@ fn traced_run_produces_fst_artifact() {
     assert_eq!(sink.borrow().count, 3);
     let _ = std::fs::remove_file(&path);
 }
+
+// ---------- declarative CRG stimulus (feature crg) ----------
+
+#[cfg(feature = "crg")]
+fn crg_packet_generator(seed: u64) -> CrgGenerator<(u64, u64)> {
+    use ratchet_verify::crg::{cmp, implies, Expr, RandVar, Randomizer};
+    let mut r = Randomizer::new(seed);
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    let b = RandVar::bv_range("b", 8, 0, 15);
+    r.add_var(a.clone());
+    r.add_var(b.clone());
+    r.add_hard(
+        "sum",
+        Expr::ule(
+            Expr::add(Expr::bv_var("a", 8), Expr::bv_var("b", 8)),
+            Expr::bv(20, 8),
+        ),
+    );
+    r.add_hard("impl", implies(cmp(&a, ">=", 10), cmp(&b, ">=", 4)));
+    CrgGenerator::new(r, |sample| (sample["a"] as u64, sample["b"] as u64))
+}
+
+#[cfg(feature = "crg")]
+#[test]
+fn crg_generator_constraints_hold_and_replay() {
+    if !ratchet_formal::solver_gate("crg_generator") {
+        return;
+    }
+    let mut g1 = crg_packet_generator(42);
+    let mut g2 = crg_packet_generator(42);
+    let mut rng = Rng::new(1);
+    for _ in 0..50 {
+        let (a, b) = g1.gen(&mut rng);
+        assert_eq!((a, b), g2.gen(&mut rng), "same seed replays");
+        assert!(a + b <= 20, "hard constraint: {a}+{b}");
+        if a >= 10 {
+            assert!(b >= 4, "implication constraint");
+        }
+    }
+}
+
+#[cfg(feature = "crg")]
+#[test]
+fn crg_generator_inline_constraints_and_sequence() {
+    if !ratchet_formal::solver_gate("crg_inline_sequence") {
+        return;
+    }
+    use ratchet_verify::crg::{cmp, RandVar};
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    let mut gen = Some(crg_packet_generator(7).with_inline("small_a", cmp(&a, "<=", 3)));
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let got2 = got.clone();
+    let result = run_with(
+        "crg_seq",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let seqr = Sequencer::<(u64, u64)>::new("seqr");
+                let mut gen = gen.take().expect("run once");
+                ctx.start_sequence(
+                    "crg_items",
+                    gen_seq(10, move |rng: &mut Rng| gen.gen(rng)),
+                    seqr.clone(),
+                );
+                let port = seqr.port();
+                let got = got2.clone();
+                let ctx = ctx.clone();
+                ctx.clone().spawn("driver", async move {
+                    let _guard = ctx.raise_objection("driving");
+                    for _ in 0..10 {
+                        let item = port.get_next_item().await;
+                        got.borrow_mut().push(item.req);
+                        port.item_done(item.id, item.req);
+                    }
+                });
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+    assert_eq!(got.borrow().len(), 10);
+    assert!(
+        got.borrow().iter().all(|(a, b)| *a <= 3 && a + b <= 20),
+        "inline + hard constraints: {:?}",
+        got.borrow()
+    );
+}
+
+#[cfg(feature = "crg")]
+#[test]
+fn crg_generator_unsat_is_named_error() {
+    if !ratchet_formal::solver_gate("crg_unsat") {
+        return;
+    }
+    use ratchet_verify::crg::{cmp, RandVar, Randomizer};
+    let mut r = Randomizer::new(1);
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    r.add_var(a.clone());
+    r.add_hard("too_big", cmp(&a, ">", 100));
+    let mut gen = CrgGenerator::new(r, |sample| sample["a"]);
+    let err = gen.try_gen().expect_err("contradiction must error");
+    assert!(!format!("{err}").is_empty());
+}

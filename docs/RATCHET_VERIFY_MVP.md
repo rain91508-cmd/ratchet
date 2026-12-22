@@ -313,8 +313,10 @@ even if later milestones slip.
 
 ## 13. Later phases and entry conditions
 
-- **P1**: declarative stimulus against the formal support when it
-  lands (G3 slot, §7) — still pending that work. Landed
+- **P1**: declarative stimulus landed 2026-12-22 via upstream
+  `ratchet-formal` CRG (merged main `9958dea` into this branch;
+  `CrgGenerator` adapter behind feature `crg`, solver-gated
+  tests). Also landed
   2026-12-22 on `ratchet-verify-mvp`: out-of-order/tagged
   scoreboard, sequence priority arbitration + grab/lock,
   temporal-assertion cycle observers (`always` / `eventually

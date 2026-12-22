@@ -40,7 +40,9 @@ What you get:
   blocking transport, regression runner, callbacks,
   scoreboard latency, objection trace, multi-seed regression runner,
   callbacks, scoreboard latency stats, objection trace, predictor seam, config builders,
-  traced runs (FST artifact).
+  traced runs (FST artifact), declarative constrained-random
+  stimulus via ratchet-formal CRG (feature `crg`, needs SMT
+  solver at runtime, z3 preferred).
 
 Worked examples (arbiter→queue hierarchy, the template to copy;
 `example::run_pipeline` for TopPipelineCL retire-tap checking):

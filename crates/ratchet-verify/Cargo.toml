@@ -9,9 +9,13 @@ description = "UVM-inspired verification layer for Ratchet: async tick executor,
 # The arbiter->queue worked example (MVP spec §10) as a public
 # template module; pulls in ratchet-stdlib for the DUT parts.
 example = ["dep:ratchet-stdlib"]
+# Declarative constrained-random stimulus via ratchet-formal CRG
+# (needs an SMT solver at runtime, z3 preferred).
+crg = ["dep:ratchet-formal"]
 
 [dependencies]
 ratchet = { path = "../ratchet" }
+ratchet-formal = { path = "../ratchet-formal", optional = true }
 ratchet-stdlib = { path = "../ratchet-stdlib", optional = true }
 
 [lints]

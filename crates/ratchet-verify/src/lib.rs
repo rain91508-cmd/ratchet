@@ -24,6 +24,8 @@
 
 pub mod agent;
 pub mod callbacks;
+#[cfg(feature = "crg")]
+pub mod crg;
 pub mod coverage;
 pub mod event;
 pub mod executor;
@@ -42,6 +44,8 @@ pub mod example;
 
 pub use agent::{spawn_ready_valid_driver, spawn_tap_monitor, AgentMode};
 pub use callbacks::{shared_callbacks, CallbackList, SharedCallbacks};
+#[cfg(feature = "crg")]
+pub use crg::CrgGenerator;
 pub use coverage::{CoverageDriven, Coverpoint, Cross};
 pub use event::{Barrier, BarrierWait, Event, EventWait};
 pub use executor::{
@@ -71,6 +75,8 @@ pub use trlog::TrLog;
 pub mod prelude {
     pub use crate::agent::{spawn_ready_valid_driver, spawn_tap_monitor, AgentMode};
     pub use crate::callbacks::{shared_callbacks, CallbackList};
+    #[cfg(feature = "crg")]
+    pub use crate::crg::CrgGenerator;
     pub use crate::coverage::{CoverageDriven, Coverpoint, Cross};
     pub use crate::event::{Barrier, Event};
     pub use crate::executor::{

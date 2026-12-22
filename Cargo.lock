@@ -252,6 +252,7 @@ name = "ratchet-verify"
 version = "0.1.0"
 dependencies = [
  "ratchet",
+ "ratchet-formal",
  "ratchet-stdlib",
 ]
 
