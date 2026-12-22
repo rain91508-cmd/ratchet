@@ -155,7 +155,8 @@ legal, seeded, and measured — not uniform.
 | unbounded temporal assume / goto repetition | refused by name (inherited property surface) |
 | UVM, SV front-end, DPI, TB concurrency (mailbox/semaphore/event) | out of scope, named boundary |
 | SV assertion emission | C3, not built here |
-| solver-selection config | owned by formal-layer config work; per-engine G1 data above is the input |
+| solver-selection config | consumed (Gate S): first configured available engine supporting the logic; per-engine G1 data above |
+| contract requires (C2) | consumed: Campaign::from_encoded adds called-implies-requires per call site; assume/cover props from the encoding registered |
 
 ## Gate evidence
 

@@ -1409,6 +1409,112 @@ impl Campaign {
         })
     }
 
+    /// Build a campaign from an encoded component, consuming
+    /// its declared assume properties as generation
+    /// constraints, its cover properties for collection, and
+    /// its callee contract requires predicates (C2) as
+    /// per-call generation constraints: a sampled call must
+    /// satisfy the callee requires at its call point
+    /// (pre-state snapshot and argument leaves substituted
+    /// from the method summary, as in contract discharge).
+    pub fn from_encoded(
+        enc: &crate::encode::Encoded,
+        seed: u64,
+        int_bounds: &BTreeMap<String, u128>,
+    ) -> Res<Campaign> {
+        let assume_props: Vec<Prop> =
+            enc.assumes.iter().map(|(_, p)| p.clone()).collect();
+        let mut campaign =
+            Campaign::new(enc.ts.clone(), seed, assume_props, int_bounds)?;
+        for (_, p) in &enc.covers {
+            campaign.add_cover_prop(p.clone())?;
+        }
+        for contract in &enc.contracts {
+            let summaries: Vec<_> = enc
+                .methods
+                .iter()
+                .filter(|m| m.name == contract.method)
+                .collect();
+            if summaries.is_empty() {
+                return Err(CrgError::Refused(format!(
+                    "contract {}: no callee method in encoding of {} (named refusal)",
+                    contract.name(),
+                    enc.ts.name
+                )));
+            }
+            for summary in summaries {
+                let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+                subst.insert("ok".to_string(), summary.rdy.clone());
+                for (arg_name, leaves) in &summary.arg_inputs {
+                    for (suffix, input) in leaves {
+                        let sort = summary
+                            .input_sorts
+                            .get(input)
+                            .copied()
+                            .unwrap_or(Sort::Bool);
+                        subst.insert(
+                            format!("arg:{arg_name}{suffix}"),
+                            Expr::var(input.clone(), sort),
+                        );
+                    }
+                }
+                if let Some(idx) = summary.family_idx {
+                    let mut fv = BTreeMap::new();
+                    contract.requires.free_vars(&mut fv);
+                    for name in fv.keys() {
+                        if let Some(rest) = name.strip_prefix("arg:") {
+                            let is_arg =
+                                summary.arg_inputs.iter().any(|(n, _)| n == rest);
+                            if !is_arg && !rest.contains(".") && !rest.contains("[") {
+                                subst.insert(
+                                    name.clone(),
+                                    Expr::bv(idx as u128, 64),
+                                );
+                            }
+                        }
+                        if let Some(leaf) = name.strip_prefix("pre:") {
+                            if leaf.contains("[idx]") {
+                                let resolved =
+                                    leaf.replace("[idx]", &format!("[{idx}]"));
+                                if let Some(e) = summary.pre.get(&resolved) {
+                                    subst.insert(name.clone(), e.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for (leaf, expr) in &summary.pre {
+                    subst.insert(format!("pre:{leaf}"), expr.clone());
+                }
+                let requires = contract.requires.subst(&subst);
+                // Census: every abstract leaf must resolve.
+                let mut fv = BTreeMap::new();
+                requires.free_vars(&mut fv);
+                for name in fv.keys() {
+                    if name.contains(":") {
+                        return Err(CrgError::Refused(format!(
+                            "contract {}: requires leaf {name} does not resolve at call site {} (named refusal)",
+                            contract.name(),
+                            summary.called_input
+                        )));
+                    }
+                    campaign.randomizer.add_context_var(Var {
+                        name: name.clone(),
+                        sort: fv[name],
+                    });
+                }
+                let constraint = Expr::implies(
+                    Expr::bool_var(summary.called_input.clone()),
+                    requires,
+                );
+                campaign
+                    .randomizer
+                    .add_base(&format!("requires:{}", contract.name()), constraint);
+            }
+        }
+        Ok(campaign)
+    }
+
     pub fn add_cover_prop(&mut self, p: Prop) -> Res<()> {
         p.validate(&self.ts).map_err(CrgError::Refused)?;
         self.cover_props.push(p);

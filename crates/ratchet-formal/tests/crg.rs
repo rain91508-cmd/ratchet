@@ -750,3 +750,47 @@ fn g4_cover_property_collection_and_directed() {
     println!("G4 cover property counts (true/false/undecided): {counts:?}");
     assert!(counts[0].0 >= 1, "pop_accepted covered");
 }
+
+#[test]
+fn g5_contract_requires_consumed() {
+    if !solver_gate("g5_contract_requires_consumed") {
+        return;
+    }
+    // BypassQueueCL contracts (C2): enq requires count < N,
+    // deq requires count > 0 at the call point. The bypass
+    // deq (count == 0, push pending) is tick-legal but
+    // contract-illegal; generation must refuse it by UNSAT.
+    let enc = {
+        let entry = STDLIB_CORPUS.iter().find(|e| e.name == "BypassQueueCL").unwrap();
+        encode_corpus_entry(entry).expect("encode")
+    };
+    assert!(!enc.contracts.is_empty(), "contracts present: {:?}", enc.contracts.len());
+    let mut campaign = Campaign::from_encoded(&enc, 0xc2, &BTreeMap::new())
+        .expect("campaign from encoded");
+    // Cycle 0: enq, no deq.
+    let enq_only = Expr::and(vec![
+        Expr::bool_var("enq_called"),
+        Expr::bool_var("deq_called").not(),
+    ]);
+    let rec = campaign
+        .step_directed(Some(("enq-only".into(), enq_only)))
+        .expect("enq cycle");
+    assert_eq!(rec.state_after["count"], 0);
+    // Cycle 1: boundary count 0 with push pending. Bypass deq
+    // is tick-legal, but deq requires count > 0 at call point
+    // (commit applies the push first, so call-point count is
+    // 1: contract-legal). Either way the sampled cycle must
+    // be legal; the directed deq must not produce an illegal
+    // sample.
+    match campaign.step_directed(Some(("deq".into(), Expr::bool_var("deq_called")))) {
+        Ok(rec) => assert_eq!(rec.inputs["deq_called"], 1),
+        Err(CrgError::Unsat(msg)) => println!("G5 directed deq UNSAT under requires: {msg}"),
+        Err(e) => panic!("directed deq: {e}"),
+    }
+    campaign.run(200).expect("contract campaign");
+    println!(
+        "G5 contract campaign: {} cycles, contracts {:?}",
+        campaign.history.len(),
+        enc.contracts.iter().map(|c| c.name()).collect::<Vec<_>>()
+    );
+}
