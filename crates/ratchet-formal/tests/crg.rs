@@ -175,3 +175,196 @@ fn g1_randomize_seed_reproducible() {
     }
 }
 
+// ---------- G2: core sampler / campaign ----------
+
+#[test]
+fn g2_campaign_simulator_differential() {
+    if !solver_gate("g2_campaign_simulator_differential") {
+        return;
+    }
+    use ratchet::{bind, Caller, Sim};
+    use ratchet_stdlib::BypassQueueCL;
+    let src = include_str!("../../ratchet-stdlib/src/lib.rs");
+    let enc = ratchet_formal::encode(
+        &[src],
+        &ratchet_formal::EncodeConfig::new("BypassQueueCL")
+            .type_param("T", "u64")
+            .const_param("N", 2),
+    )
+    .expect("encode BypassQueueCL");
+    // Assume: never enq and deq in the same cycle.
+    let assume = ratchet_formal::prop::Prop::Overlap(
+        Box::new(ratchet_formal::prop::Prop::leaf("enq_called")),
+        Box::new(ratchet_formal::prop::Prop::Not(Box::new(
+            ratchet_formal::prop::Prop::leaf("deq_called"),
+        ))),
+    );
+    let mut campaign =
+        Campaign::new(enc.ts.clone(), 0xbeef, vec![assume], &BTreeMap::new()).expect("campaign");
+
+    let mut sim = Sim::new();
+    let q = sim.add(BypassQueueCL::<u64, 2>::construct());
+    let mut enq = Caller::unbound();
+    let mut deq = Caller::unbound();
+    let mut peek = Caller::unbound();
+    bind(&mut enq, &q, BypassQueueCL::enq_ref());
+    bind(&mut deq, &q, BypassQueueCL::deq_ref());
+    bind(&mut peek, &q, BypassQueueCL::peek_ref());
+    sim.declare_external(&enq);
+    sim.declare_external(&deq);
+    sim.declare_external(&peek);
+    sim.elaborate().expect("elaborate");
+
+    for cycle in 0..300 {
+        let rec = campaign.step().expect("campaign step");
+        assert!(
+            !(rec.inputs["enq_called"] == 1 && rec.inputs["deq_called"] == 1),
+            "assume violated at cycle {cycle}"
+        );
+        let mut got = (false, None, None);
+        sim.tick_with(|| {
+            if rec.inputs["enq_called"] == 1 {
+                got.0 = enq.try_call(rec.inputs["enq_arg0"] as u64).is_some();
+            }
+            if rec.inputs["deq_called"] == 1 {
+                got.1 = deq.try_call(());
+            }
+            if rec.inputs["peek_called"] == 1 {
+                got.2 = peek.try_call(());
+            }
+        });
+        // Simulator acceptance must match the sampled calls:
+        // sampled stimulus is legal by construction.
+        assert_eq!(
+            got.0,
+            rec.inputs["enq_called"] == 1,
+            "enq acceptance cycle {cycle}"
+        );
+        assert_eq!(
+            got.1.is_some(),
+            rec.inputs["deq_called"] == 1,
+            "deq acceptance cycle {cycle}"
+        );
+        assert_eq!(
+            got.2.is_some(),
+            rec.inputs["peek_called"] == 1,
+            "peek acceptance cycle {cycle}"
+        );
+        if let Some(v) = got.1 {
+            assert_eq!(rec.outputs["deq_ret"], v as u128, "deq_ret cycle {cycle}");
+        }
+        let b = q.borrow();
+        assert_eq!(
+            rec.state_after["count"], b.count as u128,
+            "count cycle {cycle}"
+        );
+        assert_eq!(
+            rec.state_after["head"], b.head as u128,
+            "head cycle {cycle}"
+        );
+        assert_eq!(
+            rec.state_after["tail"], b.tail as u128,
+            "tail cycle {cycle}"
+        );
+        assert_eq!(
+            rec.state_after["push_req.valid"],
+            b.push_req.valid() as u128
+        );
+        assert_eq!(rec.state_after["pop_req.valid"], b.pop_req.valid() as u128);
+        assert_eq!(
+            rec.state_after["bypassed.valid"],
+            b.bypassed.valid() as u128
+        );
+        drop(b);
+        assert!(
+            rec.obligation_violations.is_empty(),
+            "obligation violations cycle {cycle}: {:?}",
+            rec.obligation_violations
+        );
+    }
+    println!(
+        "G2 campaign differential: 300 cycles agree, mean {:.3}ms/sample",
+        campaign.randomizer.stats.mean_ms()
+    );
+}
+
+#[test]
+fn g2_campaign_seed_reproducible() {
+    if !solver_gate("g2_campaign_seed_reproducible") {
+        return;
+    }
+    let ts = storage_manager_projection();
+    let run = |seed: u64| {
+        let mut c =
+            Campaign::new(ts.clone(), seed, Vec::new(), &BTreeMap::new()).expect("campaign");
+        c.run(120).expect("run");
+        c.history
+            .iter()
+            .map(|r| r.inputs.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(7), run(7), "same seed, same campaign bit-exact");
+    assert_ne!(run(7), run(8), "different seed, different campaign");
+}
+
+#[test]
+fn g2_contradictory_constraints_named_unsat() {
+    if !solver_gate("g2_contradictory_constraints_named_unsat") {
+        return;
+    }
+    let mut r = Randomizer::new(1);
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    r.add_var(a.clone());
+    r.add_hard("small", cmp(&a, "<", 2));
+    r.add_hard("big", cmp(&a, ">", 5));
+    match r.randomize() {
+        Err(CrgError::Unsat(msg)) => {
+            assert!(msg.contains("small") && msg.contains("big"), "named: {msg}");
+            println!("G2 contradictory constraints: {msg}");
+        }
+        other => panic!("expected named UNSAT, got {other:?}"),
+    }
+    // Inline (randomize-with) contradiction likewise.
+    let mut r = Randomizer::new(1);
+    r.add_var(a.clone());
+    r.add_hard("small", cmp(&a, "<", 2));
+    let inline = vec![("inline_big".to_string(), cmp(&a, ">", 5))];
+    match r.randomize_with(&inline) {
+        Err(CrgError::Unsat(msg)) => assert!(msg.contains("inline_big"), "named: {msg}"),
+        other => panic!("expected named UNSAT, got {other:?}"),
+    }
+}
+
+#[test]
+fn g2_planted_illegal_caught_by_self_check() {
+    // No solver needed: the concrete self-check gate itself.
+    let a = RandVar::bv_range("a", 8, 0, 15);
+    let hard = cmp(&a, "<", 2);
+    let mut env = BTreeMap::new();
+    env.insert("a".to_string(), 9u128);
+    match check_sample(&env, std::slice::from_ref(&hard), "small") {
+        Err(CrgError::Illegal(msg)) => {
+            assert!(msg.contains("small"), "named: {msg}");
+            println!("G2 planted illegal caught: {msg}");
+        }
+        other => panic!("expected Illegal, got {other:?}"),
+    }
+    env.insert("a".to_string(), 1u128);
+    check_sample(&env, std::slice::from_ref(&hard), "small").expect("legal passes");
+}
+
+#[test]
+fn g2_solver_absent_named_error() {
+    let mut r = Randomizer::new(1);
+    r.add_var(RandVar::bool("x"));
+    r.engine = Some(Solver {
+        name: "z3".into(),
+        program: "/nonexistent/solver-binary".into(),
+        args: vec!["-in".into(), "-smt2".into()],
+    });
+    match r.randomize() {
+        Err(CrgError::Solver(msg)) => println!("G2 solver absent: {msg}"),
+        other => panic!("expected named solver error, got {other:?}"),
+    }
+}
+
