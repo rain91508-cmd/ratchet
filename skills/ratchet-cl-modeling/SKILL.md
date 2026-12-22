@@ -509,6 +509,17 @@ From `ratchet_stdlib`. All queues expose `enq(msg)`, `deq() -> T`, `peek() -> T`
 | `counters::{Counter,DeltaCounter}CL<W,STICKY>`, `WrapCounterCL<N>` | step callee + query | PULP counter priority/overflow; Chisel wrap counter |
 | `crc_ecc::CrcProcessorCL<...>` + catalog aliases; `ecc_encode/decode` | 1 word/cycle; comb | Amaranth CRC; PULP SECDED helpers |
 | `helpers::pure::{pop_count,priority_encoder,mux1h,oh_to_uint,uint_to_oh,...}` | combinational | Chisel util helpers in checked bodies via `pure::` |
+| `fifo_flagship::{CcFifo,CcStreamFifo}{,FallThrough}CL<T,DEPTH>` | push readable 1 cycle / 0 fall-through-empty, `usage/full/empty` or `ready/valid` queries, `flush/clr` | translated PULP flagship FIFOs; no push-when-full even with pop |
+| `fifo_flagship::PrimFifoSyncCL<W,DEPTH,PASS,OUTPUT_ZERO,SECURE>` | Pass fall-through or 1 cycle, `wready/rvalid/rdata/full/depth/err` queries, `clr` | translated OpenTitan FIFO; DEPTH>=2 under-reset cycle, Depth0 wire is P-class `PrimFifoPassthroughCL` |
+| `lfsr::PrimLfsrCL<W,FIB,ENTROPY_W,OUT_W,PERM>` | `step(inputs)` + `state_out/full_state` queries | translated OpenTitan LFSR, Galois/Fibonacci widths 3..=168, seed/entropy/lockup-reseed |
+| `arbiters::{ChiselArbiter,ChiselRrArbiter,PrimArbiterFixed}CL<T,N>`, `CcStreamArbiterCL<T,N>` | same-cycle select+forward, `ArbOut{data,idx}` | translated Chisel/PULP/OpenTitan arbiters; P-class masked ready (slot acceptance, not grant) |
+| `arbiters::{ChiselLockingArbiter,ChiselLockingRrArbiter}CL<T,N,COUNT>`, `ChiselLockUntilReleaseRrArbiterCL<T,N>` | locked bursts / release | Chisel locking arbiters; `LockBeat{wants_lock}` / `ReleaseBeat{release}` per-beat attributes |
+| `replacement::{PseudoLru,TrueLru}CL<WAYS>` + `pure::{plru,lru}_{way,next}` | access callee + way query; comb helpers | Rocket Chip PLRU/TrueLRU packed state; embed pure form per set |
+| `replacement::ReorderQueueCamCL<T,N>` | enq tag/data, deq/query by tag | Rocket Chip ReorderQueue CAM; lowest free/matching slot, no-match deq frees slot 0 (upstream quirk) |
+| `packet::{PacketArbiter,PacketDispatcher}CL` | packet-locked RR mux / demux, `PacketBeat{first,last,payload,param}` | translated LiteX packet Arbiter/Dispatcher, P-class (holding slot, ready waveform differs); invalid dispatcher sel sinks |
+| `packet::PacketFifoCL<T,P,PD,PAD,BUFFERED>` | payload+param FIFO, packet readable after last | translated LiteX PacketFIFO, E-class exact ready; phantom-packet gating replicated |
+| `gearbox::GearboxCL<I,O,LCM,MSB>` | arbitrary-ratio bit gearbox, `level()` query | translated LiteX Gearbox, E-class; LCM = `gearbox_lcm(I,O)` |
+| `gearbox::{Pack,UpConverter}CL` | N-beat pack / width up-convert with token count | translated LiteX Pack/Converter up direction, E-class refill ready |
 
 Notes: queue capacity `N` counts stored entries (the push slot is additional buffering) — size
 for the burst. Double-deq cannot take a bypassed value twice and `peek` after a bypass `deq`

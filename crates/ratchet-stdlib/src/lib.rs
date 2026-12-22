@@ -4,11 +4,17 @@
 
 use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, TraceValue};
 
+pub mod arbiters;
 pub mod counters;
 pub mod crc_ecc;
 pub mod elastic;
+pub mod fifo_flagship;
+pub mod gearbox;
 pub mod helpers;
+pub mod lfsr;
+pub mod packet;
 pub mod pipeline;
+pub mod replacement;
 pub mod sync_fifo;
 use ratchet::{cl_component, cl_impl};
 
