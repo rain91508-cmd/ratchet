@@ -373,3 +373,45 @@ StorageManager seam unchanged: invariant base proven,
 step Unknown on both solvers at 30 s, BMC-3 Unknown on
 both solvers. No verdict changed; the macro-scan
 asterisk on the C2 verdicts is retired.
+
+## Tier 1 spec reuse addendum (2026-12-23)
+
+`#[spec]` pure predicate helpers (bool return only,
+scalar/bool parameters, single predicate-expression body)
+are callable from `#[requires]`/`#[ensures]`, invariant,
+and property predicates, expanded at census time into the
+existing contract fragment. Semantics is substitution:
+parameters bind to call-site argument expressions (lowered
+in the call-site census, phase, and `ok` permission,
+sort-checked against declared parameter types); free
+`self.`/`ok`/`ret`/`old(..)`/`post(..)` leaves in the body
+bind at the call site. A body capturing a method argument
+by name refuses by name (pass it as a parameter).
+Recursion (direct/mutual) and expansion depth over the
+named cap (16) refuse by name; after expansion the
+existing fragment validation runs unchanged, so an
+out-of-fragment body (division, non-spec calls, dynamic
+index) refuses at the use site naming the spec. Wrong
+arity/type and unknown spec names refuse by name.
+Value-returning specs are Tier 2 and refuse by name at
+definition. The combinator form gains
+`spec::SpecPredicate::call(..)`, the same substitution
+over abstract leaves. In `sva!`, specs are declared
+in-block (`spec name(params) = <prop>;`) because the macro
+cannot see `#[spec]` functions elsewhere in the crate;
+expansion semantics (substitution, cycle/depth refusal,
+census validation of substituted leaves) are the same.
+
+Corpus contracts rewritten via specs: BypassQueueCL
+enq/deq (`queue_has_room`, `queue_nonempty`), CcFifoCL enq
+(`fifo_has_room`, `batch_has_room`, `batch_grew`), ArbiterCL
+recv (`index_in_range`, `slot_free`). Differential gate:
+spec-expanded contracts and transition steps byte-identical
+to the hand-inlined source text for all three
+(`spec_corpus_differential_byte_identical`). Negative
+controls, hygiene (old/post/ok call-site binding, nested
+specs, parameter shadowing), invariant and `sva!` expansion,
+and combinator substitution are pinned in
+`crates/ratchet-formal/tests/spec_tier1.rs` (6 tests).
+No verdict changes: expansion is encoding-identical by
+construction and by differential.

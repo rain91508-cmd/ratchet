@@ -2217,3 +2217,19 @@ derivation is a syntactic computation over a restricted body
 grammar, no type-directed analysis needed.
 
 The formal direction is **noted, not com
+### Formal contract surface — `#[spec]` Tier 1 **[ruled 2026-12-23]**
+
+A `#[spec]` function is a pure predicate helper: bool
+return only, scalar/bool parameters, single
+predicate-expression body. It is callable from
+`#[requires]`/`#[ensures]`, `#[invariant]`, and property
+predicates, and expands at census time into the existing
+contract fragment by substitution: parameters bind to
+call-site arguments; free `self.`/`ok`/`ret`/`old(..)`/
+`post(..)` leaves in the body bind at the call site.
+Capturing a method argument by name, recursion, and
+out-of-fragment bodies refuse by name. In `sva!`, specs
+are declared in-block (`spec name(params) = <prop>;`)
+with the same expansion semantics. Value-returning
+specs, bounded quantification, and ghost state are
+Tier 2, not part of this surface.

@@ -15,7 +15,7 @@
 
 pub use ratchet_macros::{
     assert_prop, assume_prop, cl_component, cl_impl, cl_interface, cl_pure, cover_prop, ensures,
-    invariant, requires, sva, ClTrace,
+    invariant, requires, spec, sva, ClTrace,
 };
 
 mod bits;

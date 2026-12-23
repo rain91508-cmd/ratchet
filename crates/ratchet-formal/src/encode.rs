@@ -1173,6 +1173,8 @@ struct Component {
     /// from the CompHandle type), applied while lowering
     /// that instance's method bodies.
     instance_substs: BTreeMap<String, Subst>,
+    /// Tier 1 `#[spec]` predicate helpers from the source set.
+    specs: crate::spec::SpecRegistry,
 }
 
 pub struct Encoded {
@@ -1319,6 +1321,7 @@ fn parse_component(
             }
         }
     }
+    let specs = crate::spec::parse_specs(&files)?;
     let subst = Subst::default();
     let mut fields = None;
     let mut methods = Vec::new();
@@ -1333,16 +1336,16 @@ fn parse_component(
                     for a in &s.attrs {
                         match attr_name(a).as_str() {
                             "invariant" => {
-                                invariant = Some(crate::prop::parse_prop_attr(a)?);
+                                invariant = Some(crate::prop::parse_prop_attr_with_specs(a, &specs)?);
                             }
                             "assert_prop" => {
-                                props.push(crate::prop::parse_named_prop_attr(a)?)
+                                props.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             "assume_prop" => {
-                                assumes.push(crate::prop::parse_named_prop_attr(a)?)
+                                assumes.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             "cover_prop" => {
-                                covers.push(crate::prop::parse_named_prop_attr(a)?)
+                                covers.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             _ => {}
                         }
@@ -1393,6 +1396,7 @@ fn parse_component(
             forwarded: BTreeMap::new(),
             instances: Vec::new(),
             instance_substs: BTreeMap::new(),
+            specs,
         },
         world,
     ))
@@ -1713,6 +1717,7 @@ fn parse_hierarchy(
 ) -> EncResult<Component> {
     let top = find_struct(files, &cfg.component)
         .ok_or_else(|| format!("component {} not found", cfg.component))?;
+    let specs = crate::spec::parse_specs(files)?;
     let mut invariant = None;
     let mut props = Vec::new();
     let mut assumes = Vec::new();
@@ -1720,9 +1725,9 @@ fn parse_hierarchy(
     for a in &top.attrs {
         match attr_name(a).as_str() {
             "invariant" => invariant = Some(crate::prop::parse_prop_attr(a)?),
-            "assert_prop" => props.push(crate::prop::parse_named_prop_attr(a)?),
-            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr(a)?),
-            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr(a)?),
+            "assert_prop" => props.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
+            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
+            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
             _ => {}
         }
     }
@@ -2009,6 +2014,7 @@ fn parse_hierarchy(
         forwarded,
         instances: instances.iter().map(|(n, _)| n.clone()).collect(),
         instance_substs,
+        specs,
     })
 }
 
@@ -8887,6 +8893,7 @@ fn build_contracts(
             continue;
         }
         let mut census = contract_census(comp, cfg, m);
+        census.specs = comp.specs.clone();
         if let Some((owner, _)) = m.name.split_once("__") {
             if let Some(subst) = comp.instance_substs.get(owner) {
                 for (k, v) in &subst.consts {

@@ -8788,7 +8788,7 @@ pub fn expand_formal_attr_item(
     let named = kind != "invariant";
     let mut seen_first_ident = false;
     let mut prev_was_dot = false;
-    for t in &flat {
+    for (idx, t) in flat.iter().enumerate() {
         match t {
             proc_macro2::TokenTree::Ident(id) => {
                 let name = id.to_string();
@@ -8798,7 +8798,17 @@ pub fn expand_formal_attr_item(
                     continue;
                 }
                 seen_first_ident = true;
+                // Tier 1 spec call: ident followed by '(' is a
+                // #[spec] reference; the formal crate verifies
+                // the spec exists and expands it. Argument
+                // leaves are still census-checked below.
+                let is_spec_call = matches!(
+                    flat.get(idx + 1),
+                    Some(proc_macro2::TokenTree::Ident(m))
+                        if m.to_string() == "__formal_lparen"
+                ) && !FORMAL_COMBINATORS.contains(&name.as_str());
                 if prev_was_dot
+                    || is_spec_call
                     || name.starts_with("__formal_")
                     || FORMAL_COMBINATORS.contains(&name.as_str())
                     || name == "self"
@@ -8847,6 +8857,13 @@ struct SvaParser {
     pos: usize,
     census: Vec<String>,
     sequences: std::collections::HashMap<String, TokenStream2>,
+    /// Tier 1 spec declarations inside sva! :
+    /// name -> (params, body tokens). The macro cannot see
+    /// #[spec] functions elsewhere in the crate, so sva!
+    /// specs are declared in-block with the same expansion
+    /// semantics (substitution, cycle/depth refusal).
+    specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    spec_stack: Vec<String>,
 }
 
 impl SvaParser {
@@ -8919,6 +8936,8 @@ impl SvaParser {
                     pos: 0,
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
                 })
             }
             _ => Err(self.err("expected parenthesized group in sva! DSL".into())),
@@ -8989,6 +9008,8 @@ impl SvaParser {
                             pos: 0,
                             census: self.census.clone(),
                             sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
                         },
                         _ => unreachable!(),
                     };
@@ -9098,6 +9119,8 @@ impl SvaParser {
             let mut sub = self.group()?;
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
+            sub.specs = self.specs.clone();
+            sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
             return Ok(match fname.as_str() {
                 "past" => quote!(::ratchet_formal::prop::Prop::Past(Box::new(#inner))),
@@ -9134,6 +9157,8 @@ impl SvaParser {
             let mut sub = self.group()?;
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
+            sub.specs = self.specs.clone();
+            sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
             return self.maybe_repetition(inner);
         }
@@ -9149,6 +9174,15 @@ impl SvaParser {
         };
         if ["strong", "weak", "s_until", "until", "s_eventually"].contains(&name.as_str()) {
             return Err(self.refused(&name));
+        }
+        // Tier 1 spec call: name(args) with name declared by
+        // an in-block `spec` declaration. Expand by token
+        // substitution and parse the result as a property.
+        if self.specs.contains_key(&name)
+            && matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+        {
+            return self.expand_sva_spec(&name);
         }
         // field path a.b.c
         let mut leaf = name.clone();
@@ -9214,6 +9248,131 @@ impl SvaParser {
         };
         self.maybe_repetition(base)
     }
+
+    /// Expand an in-block sva! spec call by token
+    /// substitution. Recursion and depth overflow refuse by
+    /// name; substituted leaves are census-validated by the
+    /// sub-parse.
+    fn expand_sva_spec(&mut self, name: &str) -> syn::Result<TokenStream2> {
+        if self.spec_stack.iter().any(|n| n == name) {
+            return Err(self.err(format!(
+                "sva!: recursive spec `{name}` (expansion cycle {} -> {name}; named refusal)",
+                self.spec_stack.join(" -> ")
+            )));
+        }
+        if self.spec_stack.len() >= 16 {
+            return Err(self.err(format!(
+                "sva!: spec expansion depth cap 16 exceeded at `{name}` (named refusal)"
+            )));
+        }
+        let (params, body) = self.specs.get(name).cloned().unwrap();
+        let mut arg_parser = self.group()?;
+        // Split argument tokens on top-level commas.
+        let mut args: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+        while let Some(t) = arg_parser.next() {
+            if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                args.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(t);
+            }
+        }
+        if !cur.is_empty() || !args.is_empty() {
+            args.push(cur);
+        }
+        if args.len() != params.len() {
+            return Err(self.err(format!(
+                "sva!: spec `{name}` takes {} argument(s), got {} (named refusal)",
+                params.len(),
+                args.len()
+            )));
+        }
+        fn substitute(
+            toks: &[proc_macro2::TokenTree],
+            params: &[String],
+            args: &[Vec<proc_macro2::TokenTree>],
+            out: &mut Vec<proc_macro2::TokenTree>,
+        ) {
+            let mut prev_dot = false;
+            for t in toks {
+                match t {
+                    proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                        let idname = id.to_string();
+                        if let Some(i) = params.iter().position(|p| p == &idname) {
+                            // Single-token / leaf-path arguments
+                            // substitute bare so leaf comparisons
+                            // still parse; compound arguments
+                            // parenthesize.
+                            let arg = &args[i];
+                            let bare = arg.len() == 1
+                                || arg.iter().all(|a| match a {
+                                    proc_macro2::TokenTree::Ident(_) => true,
+                                    proc_macro2::TokenTree::Punct(punct) => {
+                                        punct.as_char() == '.'
+                                    }
+                                    _ => false,
+                                });
+                            if bare {
+                                out.extend(arg.iter().cloned());
+                            } else {
+                                out.push(proc_macro2::TokenTree::Group(
+                                    proc_macro2::Group::new(
+                                        proc_macro2::Delimiter::Parenthesis,
+                                        arg.iter().cloned().collect(),
+                                    ),
+                                ));
+                            }
+                        } else {
+                            out.push(t.clone());
+                        }
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner: Vec<proc_macro2::TokenTree> =
+                            g.stream().into_iter().collect();
+                        let mut sub_out = Vec::new();
+                        substitute(&inner, params, args, &mut sub_out);
+                        out.push(proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                g.delimiter(),
+                                sub_out.into_iter().collect(),
+                            ),
+                        ));
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Punct(punct) => {
+                        prev_dot = punct.as_char() == '.';
+                        out.push(t.clone());
+                    }
+                    other => {
+                        prev_dot = false;
+                        out.push(other.clone());
+                    }
+                }
+            }
+        }
+        let mut expanded = Vec::new();
+        substitute(&body, &params, &args, &mut expanded);
+        let mut sub = SvaParser {
+            toks: expanded,
+            pos: 0,
+            census: self.census.clone(),
+            sequences: self.sequences.clone(),
+            specs: self.specs.clone(),
+            spec_stack: {
+                let mut st = self.spec_stack.clone();
+                st.push(name.to_string());
+                st
+            },
+        };
+        let inner = sub.prop()?;
+        if sub.peek().is_some() {
+            return Err(self.err(format!(
+                "sva!: trailing tokens after expanding spec `{name}` (named refusal)"
+            )));
+        }
+        self.maybe_repetition(inner)
+    }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
     /// `[*]` unbounded and `[->n]`/`[=n]` goto are refused.
     fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
@@ -9224,6 +9383,8 @@ impl SvaParser {
                     pos: 0,
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
                 },
                 _ => unreachable!(),
             };
@@ -9272,6 +9433,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         pos: 0,
         census: Vec::new(),
         sequences: std::collections::HashMap::new(),
+        specs: std::collections::HashMap::new(),
+        spec_stack: Vec::new(),
     };
     let mut out: Vec<TokenStream2> = Vec::new();
     while p.peek().is_some() {
@@ -9291,6 +9454,41 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 }
             }
             p.expect_punct(';')?;
+            continue;
+        }
+        if p.eat_ident("spec") {
+            let name = match p.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => return Err(p.err("spec name expected in sva! DSL".into())),
+            };
+            let mut params: Vec<String> = Vec::new();
+            {
+                let mut sub = p.group()?;
+                while sub.peek().is_some() {
+                    match sub.next() {
+                        Some(proc_macro2::TokenTree::Ident(id)) => {
+                            params.push(id.to_string())
+                        }
+                        Some(proc_macro2::TokenTree::Punct(punct))
+                            if punct.as_char() == ',' => {}
+                        _ => return Err(p.err("bad spec parameter list in sva! DSL".into())),
+                    }
+                }
+            }
+            p.expect_punct('=')?;
+            let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
+            while let Some(t) = p.peek().cloned() {
+                if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ';') {
+                    break;
+                }
+                body.push(p.next().unwrap());
+            }
+            p.expect_punct(';')?;
+            if p.specs.insert(name.clone(), (params, body)).is_some() {
+                return Err(p.err(format!(
+                    "sva!: spec `{name}` defined twice (named refusal)"
+                )));
+            }
             continue;
         }
         if p.eat_ident("sequence") {
@@ -9333,6 +9531,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         let mut sub = p.group()?;
         sub.census = p.census.clone();
         sub.sequences = p.sequences.clone();
+        sub.specs = p.specs.clone();
+        sub.spec_stack = p.spec_stack.clone();
         // @(posedge clk) — canonical clock, checked.
         sub.expect_punct('@')?;
         let mut clock = sub.group()?;
@@ -9347,6 +9547,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             let mut dsub = sub.group()?;
             dsub.census = sub.census.clone();
             dsub.sequences = sub.sequences.clone();
+            dsub.specs = sub.specs.clone();
+            dsub.spec_stack = sub.spec_stack.clone();
             disable = Some(dsub.prop()?);
         }
         let body = sub.prop()?;
@@ -9472,16 +9674,12 @@ fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>) {
         }
         syn::Expr::Call(c) => {
             // old(..) / post(..) are phase wrappers, not leaves.
-            let is_phase = match &*c.func {
-                syn::Expr::Path(p) => p
-                    .path
-                    .segments
-                    .last()
-                    .map(|s| matches!(s.ident.to_string().as_str(), "old" | "post"))
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if !is_phase {
+            // Any other plain call is a Tier 1 #[spec] reference:
+            // the formal crate verifies the spec exists and
+            // expands it; argument roots are census-checked.
+            let is_plain_call = matches!(&*c.func, syn::Expr::Path(p)
+                if p.path.segments.len() == 1);
+            if !is_plain_call {
                 collect_contract_roots(&c.func, out);
             }
             for a in &c.args {
@@ -9742,4 +9940,111 @@ pub fn expand_interface_item(item: TokenStream2) -> syn::Result<TokenStream2> {
             #(#aliases)*
         }
     ))
+}
+
+// ============================ #[spec] ============================
+// Tier 1 spec reuse: `#[spec]` on a pure predicate helper
+// (bool return only, scalar/bool parameters, single
+// predicate-expression body), callable from
+// #[requires]/#[ensures]/invariant/property predicates and
+// expanded at census time by the formal crate, which reads
+// the definition from source text. The macro validates the
+// signature shape and strips the attribute; the function
+// itself is emitted unchanged (it remains ordinary Rust).
+// Value-returning specs are Tier 2 and refuse by name.
+
+fn validate_spec_sig(sig: &syn::Signature) -> syn::Result<()> {
+    let name = sig.ident.to_string();
+    if !sig.generics.params.is_empty() {
+        return Err(Error::new_spanned(
+            sig,
+            format!("#[spec] `{name}`: generic spec parameters are Tier 2 (named refusal)"),
+        ));
+    }
+    let ret_bool = match &sig.output {
+        syn::ReturnType::Type(_, ty) => matches!(&**ty, syn::Type::Path(p)
+            if p.path.segments.len() == 1 && p.path.segments[0].ident == "bool"),
+        syn::ReturnType::Default => false,
+    };
+    if !ret_bool {
+        return Err(Error::new_spanned(
+            sig,
+            format!("#[spec] `{name}` must return bool in Tier 1 (value specs are Tier 2; named refusal)"),
+        ));
+    }
+    for input in &sig.inputs {
+        match input {
+            syn::FnArg::Receiver(_) => {
+                return Err(Error::new_spanned(
+                    sig,
+                    format!("#[spec] `{name}` takes no self receiver (named refusal)"),
+                ))
+            }
+            syn::FnArg::Typed(t) => {
+                let ty_name = match &*t.ty {
+                    syn::Type::Path(p) if p.path.segments.len() == 1 => {
+                        p.path.segments[0].ident.to_string()
+                    }
+                    _ => String::new(),
+                };
+                if !matches!(
+                    ty_name.as_str(),
+                    "bool"
+                        | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64"
+                        | "u128" | "i128" | "usize" | "isize"
+                ) {
+                    return Err(Error::new_spanned(
+                        &t.ty,
+                        format!("#[spec] `{name}` parameter type outside scalar/bool fragment (named refusal)"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn expand_spec_item(item: TokenStream2) -> syn::Result<TokenStream2> {
+    if let Ok(mut f) = syn::parse2::<syn::ItemFn>(item.clone()) {
+        validate_spec_sig(&f.sig)?;
+        if !matches!(f.block.stmts.as_slice(), [syn::Stmt::Expr(_, None)]) {
+            return Err(Error::new_spanned(
+                &f.sig,
+                format!(
+                    "#[spec] `{}` body must be a single predicate expression in Tier 1 (named refusal)",
+                    f.sig.ident
+                ),
+            ));
+        }
+        f.attrs.retain(|a| {
+            a.path()
+                .segments
+                .last()
+                .is_none_or(|s| s.ident != "spec")
+        });
+        return Ok(quote!(#f));
+    }
+    let mut m: syn::ImplItemFn = syn::parse2(item).map_err(|e| {
+        Error::new(
+            proc_macro2::Span::call_site(),
+            format!("#[spec] applies to a free or associated predicate function: {e}"),
+        )
+    })?;
+    validate_spec_sig(&m.sig)?;
+    if !matches!(m.block.stmts.as_slice(), [syn::Stmt::Expr(_, None)]) {
+        return Err(Error::new_spanned(
+            &m.sig,
+            format!(
+                "#[spec] `{}` body must be a single predicate expression in Tier 1 (named refusal)",
+                m.sig.ident
+            ),
+        ));
+    }
+    m.attrs.retain(|a| {
+        a.path()
+            .segments
+            .last()
+            .is_none_or(|s| s.ident != "spec")
+    });
+    Ok(quote!(#m))
 }

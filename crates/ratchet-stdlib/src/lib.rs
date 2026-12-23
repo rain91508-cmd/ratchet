@@ -42,7 +42,29 @@ pub mod rs;
 pub mod systolic;
 pub mod saturating;
 pub mod sync_fifo;
-use ratchet::{cl_component, cl_impl, cl_interface};
+use ratchet::{cl_component, cl_impl, cl_interface, spec};
+
+// Tier 1 spec helpers (formal contract reuse): pure predicate
+// definitions expanded at census time into contract predicates.
+#[spec]
+pub fn queue_has_room(count: u32, cap: u32) -> bool {
+    count < cap
+}
+
+#[spec]
+pub fn queue_nonempty(count: u32) -> bool {
+    count > 0
+}
+
+#[spec]
+pub fn index_in_range(idx: usize, n: usize) -> bool {
+    idx < n
+}
+
+#[spec]
+pub fn slot_free(valid: bool, consumed: bool) -> bool {
+    !valid || consumed
+}
 
 // ============================ queue interface (§3 API/impl) ============================
 //
@@ -110,14 +132,14 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
 #[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
-    #[requires(self.count < N as u32)]
+    #[requires(queue_has_room(self.count, N as u32))]
     #[ensures(ok && post(self.push_req.valid()))]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
     }
 
     #[callee(rdy = self.count > 0 || (self.push_req.valid() && !self.bypassed.valid()))]
-    #[requires(self.count > 0)]
+    #[requires(queue_nonempty(self.count))]
     #[ensures(ok && post(self.pop_req.valid()))]
     pub fn deq(&mut self) -> T {
         if self.count == 0 {
@@ -599,7 +621,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
-    #[requires(idx < N as usize && (!self.req[idx].valid() || self.req[idx].consumed()))]
+    #[requires(index_in_range(idx, N as usize) && slot_free(self.req[idx].valid(), self.req[idx].consumed()))]
     #[ensures(ok && post(self.req[idx].valid()))]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);

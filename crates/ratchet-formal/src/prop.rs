@@ -21,6 +21,7 @@
 //! error naming the leaf.
 
 use crate::smt::Expr;
+use crate::spec::{substitute_params, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
 use crate::ts::TransitionSystem;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -400,9 +401,28 @@ impl Prop {
 
 /// Parse a property from a syn expression (attribute tokens).
 pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
+    parse_prop_inner(e, &SpecRegistry::default(), &mut Vec::new())
+}
+
+/// Parse a property with Tier 1 `#[spec]` predicate helpers
+/// visible: spec calls expand by parameter substitution
+/// before property parsing, with the same recursion/depth
+/// refusals as contract lowering.
+pub fn parse_prop_with_specs(
+    e: &syn::Expr,
+    specs: &SpecRegistry,
+) -> Result<Prop, String> {
+    parse_prop_inner(e, specs, &mut Vec::new())
+}
+
+fn parse_prop_inner(
+    e: &syn::Expr,
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+) -> Result<Prop, String> {
     match e {
-        syn::Expr::Paren(p) => parse_prop(&p.expr),
-        syn::Expr::Group(g) => parse_prop(&g.expr),
+        syn::Expr::Paren(p) => parse_prop_inner(&p.expr, specs, spec_stack),
+        syn::Expr::Group(g) => parse_prop_inner(&g.expr, specs, spec_stack),
         syn::Expr::Path(p) => {
             let id = p.path.segments.last().unwrap().ident.to_string();
             Ok(Prop::leaf(&id))
@@ -430,7 +450,7 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
             Ok(Prop::leaf(&name))
         }
         syn::Expr::Unary(u) => {
-            let inner = parse_prop(&u.expr)?;
+            let inner = parse_prop_inner(&u.expr, specs, spec_stack)?;
             match u.op {
                 syn::UnOp::Not(_) => Ok(Prop::Not(Box::new(inner))),
                 _ => Err("unary op in property".into()),
@@ -439,8 +459,8 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
         syn::Expr::Binary(b) => {
             use syn::BinOp::*;
             match b.op {
-                And(_) => Ok(Prop::And(vec![parse_prop(&b.left)?, parse_prop(&b.right)?])),
-                Or(_) => Ok(Prop::Or(vec![parse_prop(&b.left)?, parse_prop(&b.right)?])),
+                And(_) => Ok(Prop::And(vec![parse_prop_inner(&b.left, specs, spec_stack)?, parse_prop_inner(&b.right, specs, spec_stack)?])),
+                Or(_) => Ok(Prop::Or(vec![parse_prop_inner(&b.left, specs, spec_stack)?, parse_prop_inner(&b.right, specs, spec_stack)?])),
                 Eq(_) | Ne(_) | Lt(_) | Le(_) | Gt(_) | Ge(_) => {
                     let op = match b.op {
                         Eq(_) => "==",
@@ -450,7 +470,7 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                         Gt(_) => ">",
                         _ => ">=",
                     };
-                    let leaf = parse_prop(&b.left)?;
+                    let leaf = parse_prop_inner(&b.left, specs, spec_stack)?;
                     let name = match leaf {
                         Prop::Leaf { name, .. } => name,
                         _ => return Err("comparison LHS must be a leaf".into()),
@@ -469,9 +489,11 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                 _ => return Err("property combinator form".into()),
             };
             let args: Vec<&syn::Expr> = c.args.iter().collect();
-            let prop_arg = |i: usize| -> Result<Box<Prop>, String> {
-                Ok(Box::new(parse_prop(
+            let mut prop_arg = |i: usize| -> Result<Box<Prop>, String> {
+                Ok(Box::new(parse_prop_inner(
                     args.get(i).ok_or("combinator arity")?,
+                    specs,
+                    spec_stack,
                 )?))
             };
             let int_arg = |i: usize| -> Result<u32, String> {
@@ -489,6 +511,9 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
                 "always" => Ok(Prop::Always(prop_arg(0)?)),
+                other if specs.get(other).is_some() => {
+                    expand_prop_spec(other, &args, specs, spec_stack)
+                }
                 other => Err(format!(
                     "unknown property combinator `{other}` (refused, never dropped)"
                 )),
@@ -516,16 +541,30 @@ fn const_int(e: &syn::Expr) -> Result<i128, String> {
 
 /// `#[invariant(<prop>)]`
 pub fn parse_prop_attr(a: &syn::Attribute) -> Result<Prop, String> {
+    parse_prop_attr_with_specs(a, &SpecRegistry::default())
+}
+
+pub fn parse_prop_attr_with_specs(
+    a: &syn::Attribute,
+    specs: &SpecRegistry,
+) -> Result<Prop, String> {
     let expr: syn::Expr = a
         .parse_args()
         .map_err(|e| format!("invariant attribute: {e}"))?;
-    parse_prop(&expr)
+    parse_prop_with_specs(&expr, specs)
 }
 
 /// `#[assert_prop(name, <prop>)]` — also accepts an
 /// `events(a, b)` declaration between name and property,
 /// naming interface-event leaves for census purposes.
 pub fn parse_named_prop_attr(a: &syn::Attribute) -> Result<(String, Prop), String> {
+    parse_named_prop_attr_with_specs(a, &SpecRegistry::default())
+}
+
+pub fn parse_named_prop_attr_with_specs(
+    a: &syn::Attribute,
+    specs: &SpecRegistry,
+) -> Result<(String, Prop), String> {
     let args: syn::punctuated::Punctuated<syn::Expr, syn::Token![,]> = a
         .parse_args_with(syn::punctuated::Punctuated::parse_terminated)
         .map_err(|e| format!("property attribute: {e}"))?;
@@ -537,7 +576,7 @@ pub fn parse_named_prop_attr(a: &syn::Attribute) -> Result<(String, Prop), Strin
         syn::Expr::Path(p) => p.path.segments.last().unwrap().ident.to_string(),
         _ => return Err("property name must be an identifier".into()),
     };
-    let prop = parse_prop(args.last().unwrap())?;
+    let prop = parse_prop_with_specs(args.last().unwrap(), specs)?;
     Ok((name, prop))
 }
 
@@ -555,4 +594,66 @@ pub struct NamedProp {
     pub kind: PropKind,
     pub name: Option<String>,
     pub prop: Prop,
+}
+
+/// Expand one `#[spec]` call in a property predicate by
+/// parameter substitution, then parse the expanded body.
+/// Arity and coarse parameter-kind (bool vs integer leaf)
+/// mismatches refuse by name; the expanded form must parse
+/// as a property, so out-of-fragment bodies refuse naming
+/// the spec.
+fn expand_prop_spec(
+    name: &str,
+    args: &[&syn::Expr],
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+) -> Result<Prop, String> {
+    let def = specs.get(name).expect("spec checked by caller");
+    if spec_stack.iter().any(|n| n == name) {
+        return Err(format!(
+            "recursive spec `{name}` in property (expansion cycle {} -> {name}; named refusal)",
+            spec_stack.join(" -> ")
+        ));
+    }
+    if spec_stack.len() >= MAX_SPEC_DEPTH {
+        return Err(format!(
+            "spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{name}` in property (named refusal)"
+        ));
+    }
+    if args.len() != def.params.len() {
+        return Err(format!(
+            "spec `{name}` takes {} argument(s), got {} (named refusal)",
+            def.params.len(),
+            args.len()
+        ));
+    }
+    let mut subst: BTreeMap<String, syn::Expr> = BTreeMap::new();
+    for ((pname, pty), arg) in def.params.iter().zip(args.iter()) {
+        let bool_arg = matches!(arg, syn::Expr::Lit(l) if matches!(l.lit, syn::Lit::Bool(_)))
+            || matches!(arg, syn::Expr::Binary(b) if matches!(b.op,
+                syn::BinOp::And(_) | syn::BinOp::Or(_) | syn::BinOp::Eq(_)
+                | syn::BinOp::Ne(_) | syn::BinOp::Lt(_) | syn::BinOp::Le(_)
+                | syn::BinOp::Gt(_) | syn::BinOp::Ge(_)))
+            || matches!(arg, syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)));
+        match pty {
+            SpecParamTy::Bool if !bool_arg && matches!(arg, syn::Expr::Lit(_)) => {
+                return Err(format!(
+                    "spec `{name}` parameter `{pname}`: integer literal for bool parameter (named refusal)"
+                ));
+            }
+            SpecParamTy::Int { .. } if bool_arg => {
+                return Err(format!(
+                    "spec `{name}` parameter `{pname}`: bool argument for integer parameter (named refusal)"
+                ));
+            }
+            _ => {}
+        }
+        subst.insert(pname.clone(), (*arg).clone());
+    }
+    let expanded = substitute_params(&def.body, &subst);
+    spec_stack.push(name.to_string());
+    let out = parse_prop_inner(&expanded, specs, spec_stack)
+        .map_err(|e| format!("in spec `{name}`: {e}"));
+    spec_stack.pop();
+    out
 }

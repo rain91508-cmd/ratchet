@@ -127,3 +127,13 @@ pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
         Err(e) => e.to_compile_error().into(),
     }
 }
+
+/// Tier 1 spec reuse: `#[spec]` pure predicate helper
+/// (bool return only), callable from contract/invariant/
+/// property predicates and expanded at census time by the
+/// formal crate from source text. Signature-validated here;
+/// emitted unchanged otherwise.
+#[proc_macro_attribute]
+pub fn spec(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    run(item, ratchet_derive::expand_spec_item)
+}

@@ -403,3 +403,18 @@ probe encode at corpus-like specialization: DownConverterCL,
 UnpackCL, SeqPlruCL, SetAssocLruCL all encode (the latter
 two with large step terms, 6,530 / 21,729 assignments);
 corpus admission awaits discharge sweeps, separable.
+
+## Tier 1 spec reuse — 2026-12-23
+
+`#[spec]` bool predicate helpers expanded at census time
+into contract/invariant/property predicates (see
+`docs/FORMAL_C2.md` addendum). Shape ledger: no new
+encoding shapes; expansion produces exactly the
+hand-inlined fragment expression, differentially verified
+byte-identical on BypassQueueCL/CcFifoCL/ArbiterCL corpus
+contracts. Census unchanged: 55/56 encode, FpDivSqrtCL
+the only refusal. Refusals by name: recursive spec,
+depth cap 16, wrong arity/type, method-argument capture,
+unknown spec, out-of-fragment body at use site,
+value-returning spec (Tier 2).
+

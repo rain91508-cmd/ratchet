@@ -59,6 +59,7 @@
 //! name.
 
 use crate::encode::{CallerSite, Encoded, MethodSummary};
+use crate::spec::{expr_roots, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
 use crate::smt::{check_both, Expr, Query, SolverResult, Sort};
 use std::collections::BTreeMap;
 
@@ -619,8 +620,12 @@ pub struct ContractCensus {
     pub family_param: Option<String>,
     pub batch_fields: Vec<String>,
     pub slot_fields: Vec<String>,
+    /// Tier 1 `#[spec]` predicate helpers visible at this
+    /// contract site, expanded during lowering.
+    pub specs: SpecRegistry,
 }
 
+#[derive(Clone)]
 struct Lowered {
     expr: Expr,
     signed: bool,
@@ -661,7 +666,15 @@ pub fn lower_contract_expr(
     allow_ok: bool,
     ctx: &str,
 ) -> Result<Expr, String> {
-    let out = lower_expr(e, census, allow_ok, ctx, None)?;
+    let out = lower_expr(
+        e,
+        census,
+        allow_ok,
+        ctx,
+        None,
+        &BTreeMap::new(),
+        &mut Vec::new(),
+    )?;
     if out.expr.sort() != Sort::Bool {
         return Err(format!(
             "{ctx}: contract predicate must be bool, got {:?} (named refusal)",
@@ -677,10 +690,12 @@ fn lower_expr(
     allow_ok: bool,
     ctx: &str,
     phase: Option<&str>, // "pre:" / "post:" for self leaves
+    env: &BTreeMap<String, Lowered>, // spec parameters
+    spec_stack: &mut Vec<String>,    // expansion stack (cycle/depth)
 ) -> Result<Lowered, String> {
     match e {
-        syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase),
-        syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase),
+        syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase, env, spec_stack),
+        syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase, env, spec_stack),
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => {
                 let v: i128 = i
@@ -708,6 +723,9 @@ fn lower_expr(
                 return Err(format!(
                     "{ctx}: path `{name}` outside contract fragment (named refusal)"
                 ));
+            }
+            if let Some(v) = env.get(&name) {
+                return Ok(v.clone());
             }
             match name.as_str() {
                 "ok" => {
@@ -741,7 +759,7 @@ fn lower_expr(
                 )),
             }
         }
-        syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase),
+        syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase, env),
         syn::Expr::MethodCall(mc) => {
             let mname = mc.method.to_string();
             // self.<slot>.valid() / consumed(), self.<batch>.len()
@@ -791,15 +809,18 @@ fn lower_expr(
             match fname.as_str() {
                 "old" | "post" if c.args.len() == 1 => {
                     let ph = if fname == "old" { "pre:" } else { "post:" };
-                    lower_expr(&c.args[0], census, allow_ok, ctx, Some(ph))
+                    lower_expr(&c.args[0], census, allow_ok, ctx, Some(ph), env, spec_stack)
+                }
+                _ if census.specs.get(&fname).is_some() => {
+                    lower_spec_call(&fname, c, census, allow_ok, ctx, phase, env, spec_stack)
                 }
                 _ => Err(format!(
-                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..); named refusal)"
+                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..) and #[spec] predicates; named refusal)"
                 )),
             }
         }
         syn::Expr::Unary(u) => {
-            let v = lower_expr(&u.expr, census, allow_ok, ctx, phase)?;
+            let v = lower_expr(&u.expr, census, allow_ok, ctx, phase, env, spec_stack)?;
             match u.op {
                 syn::UnOp::Not(_) => {
                     if v.expr.sort() != Sort::Bool {
@@ -825,8 +846,8 @@ fn lower_expr(
         }
         syn::Expr::Binary(b) => {
             use syn::BinOp::*;
-            let l = lower_expr(&b.left, census, allow_ok, ctx, phase)?;
-            let r = lower_expr(&b.right, census, allow_ok, ctx, phase)?;
+            let l = lower_expr(&b.left, census, allow_ok, ctx, phase, env, spec_stack)?;
+            let r = lower_expr(&b.right, census, allow_ok, ctx, phase, env, spec_stack)?;
             let l = coerce_lit(l, &r);
             let r = coerce_lit(r, &l);
             let signed = l.signed || r.signed;
@@ -880,7 +901,7 @@ fn lower_expr(
             }
         }
         syn::Expr::Cast(c) => {
-            let v = lower_expr(&c.expr, census, allow_ok, ctx, phase)?;
+            let v = lower_expr(&c.expr, census, allow_ok, ctx, phase, env, spec_stack)?;
             let ty = match &*c.ty {
                 syn::Type::Path(p) => p
                     .path
@@ -1017,6 +1038,7 @@ fn lower_place(
     allow_ok: bool,
     ctx: &str,
     phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
 ) -> Result<Lowered, String> {
     // Flatten to root + suffix path.
     fn flatten(
@@ -1083,6 +1105,14 @@ fn lower_place(
         }
     }
     let (root, suffix) = flatten(e, census, ctx)?;
+    if let Some(v) = env.get(&root) {
+        if suffix.is_empty() {
+            return Ok(v.clone());
+        }
+        return Err(format!(
+            "{ctx}: spec parameter `{root}{suffix}` is a scalar leaf (named refusal)"
+        ));
+    }
     match root.as_str() {
         "self" => {
             let leaf = suffix.trim_start_matches('.').to_string();
@@ -1106,4 +1136,130 @@ fn lower_place(
             ))
         }
     }
+}
+
+/// Expand one `#[spec]` predicate call at a contract site:
+/// arguments lower in the call-site census/phase/`ok`
+/// permission and bind to parameters (sort-checked against
+/// the declared parameter types); the body then lowers with
+/// those bindings, so free `self.`/`ok`/`ret`/`old(..)`/
+/// `post(..)` leaves in the body bind at the call site.
+/// Recursion and depth overflow refuse by name; a body
+/// capturing a method argument by name refuses by name.
+#[allow(clippy::too_many_arguments)]
+fn lower_spec_call(
+    fname: &str,
+    c: &syn::ExprCall,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    spec_stack: &mut Vec<String>,
+) -> Result<Lowered, String> {
+    let def = census.specs.get(fname).expect("spec checked by caller");
+    if spec_stack.iter().any(|n| n == fname) {
+        return Err(format!(
+            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; named refusal)",
+            spec_stack.join(" -> ")
+        ));
+    }
+    if spec_stack.len() >= MAX_SPEC_DEPTH {
+        return Err(format!(
+            "{ctx}: spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{fname}` (named refusal)"
+        ));
+    }
+    if c.args.len() != def.params.len() {
+        return Err(format!(
+            "{ctx}: spec `{fname}` takes {} argument(s), got {} (named refusal)",
+            def.params.len(),
+            c.args.len()
+        ));
+    }
+    // Capture check: a method-argument root in the body that
+    // is not a parameter is capture and refuses; contract
+    // leaves (self/ok/ret/result/old/post), const parameters,
+    // and other spec names bind at the call site.
+    let mut roots = Vec::new();
+    expr_roots(&def.body, &mut roots);
+    for root in &roots {
+        let is_param = def.params.iter().any(|(n, _)| n == root);
+        if !is_param && census.args.contains_key(root) {
+            return Err(format!(
+                "{ctx}: spec `{fname}` captures method argument `{root}` by name (pass it as a parameter; named refusal)"
+            ));
+        }
+    }
+    let mut body_env: BTreeMap<String, Lowered> = BTreeMap::new();
+    for ((pname, pty), arg) in def.params.iter().zip(c.args.iter()) {
+        let lowered = lower_expr(arg, census, allow_ok, ctx, phase, env, spec_stack)?;
+        let checked = check_spec_arg(fname, pname, *pty, lowered, ctx)?;
+        body_env.insert(pname.clone(), checked);
+    }
+    let body_ctx = format!("{ctx} (in spec `{fname}`)");
+    spec_stack.push(fname.to_string());
+    let out = lower_expr(
+        &def.body,
+        census,
+        allow_ok,
+        &body_ctx,
+        phase,
+        &body_env,
+        spec_stack,
+    );
+    spec_stack.pop();
+    let out = out?;
+    if out.expr.sort() != Sort::Bool {
+        return Err(format!(
+            "{body_ctx}: spec body must be bool, got {:?} (named refusal)",
+            out.expr.sort()
+        ));
+    }
+    Ok(out)
+}
+
+fn check_spec_arg(
+    fname: &str,
+    pname: &str,
+    pty: SpecParamTy,
+    arg: Lowered,
+    ctx: &str,
+) -> Result<Lowered, String> {
+    let ok = match (pty, arg.expr.sort()) {
+        (SpecParamTy::Bool, Sort::Bool) => true,
+        (SpecParamTy::Int { width, .. }, Sort::Bv(w)) => {
+            w == width || matches!(arg.expr, Expr::Bv(_, 64))
+        }
+        // Int-sorted leaves (batch occupancy) bind to 64-bit
+        // integer parameters.
+        (SpecParamTy::Int { width: 64, .. }, Sort::Int) => true,
+        _ => false,
+    };
+    if !ok {
+        return Err(format!(
+            "{ctx}: spec `{fname}` parameter `{pname}`: argument sort {:?} does not match parameter type {pty:?} (named refusal)",
+            arg.expr.sort()
+        ));
+    }
+    // Literal arguments resize to the parameter width, as
+    // they would against a leaf of that width inline. A
+    // non-literal 64-bit argument to a narrower parameter
+    // was accepted above only when literal; guard here.
+    let expr = match (pty, &arg.expr) {
+        (SpecParamTy::Int { width, .. }, Expr::Bv(v, 64)) if width != 64 => {
+            Expr::bv(*v, width)
+        }
+        (SpecParamTy::Int { width, .. }, e)
+            if width != 64 && e.sort() == Sort::Bv(64) =>
+        {
+            return Err(format!(
+                "{ctx}: spec `{fname}` parameter `{pname}`: 64-bit argument does not match parameter width {width} (named refusal)"
+            ));
+        }
+        _ => arg.expr,
+    };
+    Ok(Lowered {
+        expr,
+        signed: pty.signed(),
+    })
 }
