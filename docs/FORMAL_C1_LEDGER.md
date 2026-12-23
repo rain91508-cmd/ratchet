@@ -302,6 +302,44 @@ and trusted base as stated in `docs/FORMAL_C3.md` G2.
   and planted CL-side reference mutation both fail BMC
   with counterexamples.
 
+Packed-slice addendum (2026-12-22/23; verdict detail in
+`docs/FORMAL_C3.md` packed-slice addendum; original C3
+lists above unrewritten):
+
+- Emitter shape `port-slices` (ratchet-sv, additive,
+  default-off): `PortGroup::arg_slices` / `ret_slices`
+  under `expose_versions` only, from the same layout
+  walk as state-leaf slicing; SV text unchanged when
+  off. Formal pack/compare/bind over the slice table:
+  wider leaf truncates, narrower refuses by name; enum
+  payload under tag, Option value under `is_some`,
+  padding unchecked; environment tag representability
+  assumed and noted. Enum-payload property leaves still
+  refuse by name.
+- Differential: slice table vs hand layouts; Icarus
+  DUT driven/sampled through hand layouts vs TS leaves
+  (Counter/ChiselArbiter/PacketArbiter/Fetch/Decode,
+  2,186 values, 0 mismatches), simulator differential
+  (CounterCL 40/40), planted bit-swap caught.
+  Negative controls: CounterCL planted SV unpack swap
+  and planted CL en/load mutation both fail BMC.
+- Sweep re-run (56 entries, 60 s/engine + 300 s
+  retries): proven 24 → 31. Newly proven:
+  DeltaCounterCL, CounterCL, WrapCounterCL, FetchCL,
+  DecodeCL, ReorderQueueCamCL (packed-slice), plus
+  PrimLfsrCL (incidental emission). Prove both engines,
+  BMC Unknown at 300 s: ChiselArbiterCL,
+  PrimArbiterFixedCL. CrcProcessorCL z3+BMC pass, cvc5
+  Unknown. Packed-slice refusals: 16 → 0; remaining
+  packed shapes Unknown (arbiter family, PacketArbiterCL,
+  ExecuteCL). Incidental: PackCL BMC FAIL (deq/peek
+  same-cycle semantics, tabled), UpConverterCL /
+  PacketFifoCL / MultiplierCL miter-refused by name,
+  SerDivCL Unknown, emission-refused 10 → 4.
+  ArbiterCL site-count, SyncFifoBufferedCL
+  harness-only, Gearbox/LRU Unknown, FpDivSqrtCL
+  encode-refused: unchanged.
+
 ## C4 — schedule-invariance shapes
 
 Per-design schedule invariance (verdict in

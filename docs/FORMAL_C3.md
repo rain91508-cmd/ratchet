@@ -346,3 +346,162 @@ SV emission (including `TopPipelineCL`, plain-config
 `imem`, unchanged), 1 encode-refused (`FpDivSqrtCL`).
 No verdict changed; the macro-scan asterisk on the C3
 verdicts is retired.
+
+## Packed-slice addendum (2026-12-22/23)
+
+Packed-slice binding for composite argument / return /
+caller-argument / caller-return ports is implemented,
+closing the largest C3 open item (the 16 packed-slice
+miter refusals). No kill criterion triggered: the only
+emitter-side change is additive and default-off, named
+below; no emission semantics changed.
+
+Diagnosis confirmed, with one sharpening: the formal
+side carries no type information for arguments/returns
+beyond per-leaf suffixes and sorts, leaf order is not
+declaration order, and census leaf widths can exceed the
+packed field widths (FetchCL caller-argument leaves sum
+to 361 bits against a 156-bit port). The packed layout
+therefore cannot be reconstructed formal-side; it must
+be exposed by the emitter, which already computes it.
+
+Emitter change (ratchet-sv, additive, default-off):
+`PortGroup` gains `arg_slices` / `ret_slices`
+(`Vec<PortSlice>`: leaf suffix, inclusive bit range,
+enum variant count on tag slices), populated only under
+`expose_versions` from the same `ty_leaves` layout walk
+that slices state leaves — one layout source, no second
+layout implementation. Empty otherwise and for unit
+ports; emitted SV text is unchanged with
+`expose_versions` off (asserted in tests). Multi-argument
+callee ports carry the argument index in slice suffixes;
+a single-variant enum has no tag slice.
+
+Formal side (`ratchet_formal::sv` packed-slice section,
+`refine::emit_miter`):
+
+- Pack (callee argument, caller return): census leaves
+  are concatenated per slice table; a leaf wider than
+  its slice truncates (enum tag 8→3 bits, FetchCL fields
+  64→8/32), a leaf narrower than its slice refuses by
+  name (extension sign unknown), as do a slice with no
+  census leaf, a census leaf with no slice (except a
+  single-variant tag leaf), and a nonzero port with no
+  slice table. Overlapping slices (enum payload overlay,
+  right-aligned under the tag) pack per-bit under tag
+  conditions.
+- Compare (callee return, caller argument): one clause
+  per slice. Enum payload slices compare only under
+  their tag and Option value slices only while the
+  sibling `is_some` leaf is set — inactive/absent bits
+  are stale, not CL-observable, mirroring the slot
+  payload conditional. Padding bits above a shorter
+  variant are unchecked for the same reason.
+- Representability assumptions, recorded in miter notes:
+  an environment-supplied enum tag leaf is assumed
+  `< variants` (true by construction for CL values;
+  without it the truncated tag bits would alias an
+  out-of-range census tag), and a single-variant tag
+  leaf is assumed 0.
+- Property-leaf binding (`bind_leaf`) covers composite
+  callee arg/ret and caller-ret leaves through the same
+  slice table. Enum payload leaves still refuse by name
+  (exact only under their tag); Option value leaves bind
+  to their slice and are exact only while `is_some`.
+  All census leaves of the 16 formerly refused
+  components now bind.
+
+Differential gate (before proof, layout gated
+independently of the refinement proof): the emitter
+slice table is checked against hand-written layouts
+derived from the struct declarations (not the emitter)
+for counter/arbiter/packet/fetch/decode ports; the DUT
+is then driven and sampled under Icarus through the hand
+layouts only and compared per cycle against
+transition-system leaf values (CounterCL,
+ChiselArbiterCL, PacketArbiterCL, FetchCL, DecodeCL;
+48 cycles each, 2,186 slice values, 0 mismatches), plus
+a simulator differential (ratchet `Sim` CounterCL state
+vs DUT return, 40/40 cycles). A planted en/load bit swap
+in the hand-packed drive is caught (10 mismatches), so a
+wrong-but-consistent packing cannot pass silently.
+
+Negative controls on a newly unlocked component
+(CounterCL, in `c3_g2_negative_controls`): planted SV
+divergence (en/load bits swapped at argument unpack) and
+planted CL mutation (en/load conditions swapped in the
+reference encoding) both fail BMC with counterexamples.
+
+Corpus sweep re-run (56 entries, 60 s/engine, both
+engines + BMC base, family invariants as before; the
+sweep host was heavily loaded and the last two entries
+were completed by 300 s retries after a scratch-space
+exhaustion, tabled below as run). Newly proven (both
+engines + BMC): DeltaCounterCL, CounterCL,
+WrapCounterCL, FetchCL, DecodeCL in-sweep, and
+ReorderQueueCamCL at retry timeouts (z3 prove 55 s,
+cvc5 prove 26 s, BMC 64 s). ChiselArbiterCL and
+PrimArbiterFixedCL prove on both engines at retry
+timeouts (z3 232 s / 150 s, cvc5 27 s / 23 s) with BMC
+base Unknown at 300 s under load — tabled as
+prove-only, not counted proven. CrcProcessorCL: z3
+prove and BMC pass, cvc5 prove Unknown at 300 s
+(pair-required: not proven). The remaining packed-slice
+shapes are solver-Unknown at 60 s/engine, not refused:
+ChiselRrArbiterCL, ChiselLockingArbiterCL,
+ChiselLockingRrArbiterCL,
+ChiselLockUntilReleaseRrArbiterCL, CcStreamArbiterCL,
+PacketArbiterCL, ExecuteCL. No packed-slice refusal
+remains; ArbiterCL caller site-count still refuses by
+name, unchanged.
+
+Incidental movement since the C3 sweep (emitter
+improvements landing in the interim, not packed-slice;
+reported as observed): PrimLfsrCL now emits and proves
+(both engines + BMC). PackCL, UpConverterCL,
+PacketFifoCL, MultiplierCL, SerDivCL now emit.
+UpConverterCL refuses at miter build (state leaf
+`in_req.payload.param` has no version signal),
+PacketFifoCL refuses at miter build (plain uninit state
+leaf, no init tracking), MultiplierCL refuses at miter
+build (sign-extend of a non-simple expression in the
+reference), SerDivCL is Unknown on both engines and BMC
+at 300 s, and PackCL FAILs BMC: same-cycle deq+peek,
+the reference deq payload[0] is None while peek is Some
+and the DUT returns identical beats — a correspondence
+question in the deq/peek same-cycle semantics, not a
+packed-layout error (first/last/param/value slices
+align); tabled, correspondence not weakened.
+SyncFifoCL's sweep cvc5 run FAILed pre-Option-guard and
+PASSes at retry with the guard (11 s); it remains
+proven. SyncFifoBufferedCL remains harness-only
+(induction FAIL, BMC-clean), GearboxCL / PseudoLruCL /
+TrueLruCL remain Unknown, FpDivSqrtCL remains
+encode-refused, and emission refusal is down to
+SinkCL, PacketDispatcherCL, RetireSinkCL,
+TopPipelineCL.
+
+Coverage summary (56 corpus entries; original table
+above unrewritten):
+
+| class | count |
+|---|---|
+| refinement proven (z3+cvc5 prove, BMC base) | 31 |
+| prove both engines, BMC base Unknown (300 s, loaded) | 2 |
+| z3 prove + BMC, cvc5 Unknown (pair-required) | 1 |
+| harness-only (induction invariant gap) | 1 |
+| BMC FAIL, tabled (PackCL deq/peek semantics) | 1 |
+| Unknown, tabled (60 s/engine sweep; SerDivCL at 300 s) | 11 |
+| refused by name at miter build | 4 |
+| refused by name at SV emission (emitter limits) | 4 |
+| encode-refused (pre-existing) | 1 |
+| refused by name at miter build — packed-slice | 0 |
+
+CounterCL and FetchCL join the refinement core shapes.
+Open items, separable: arbiter-family and ExecuteCL
+solver Unknowns (data-payload abstraction or longer
+timeouts), CrcProcessorCL cvc5, ChiselArbiterCL /
+PrimArbiterFixedCL BMC base, PackCL deq/peek
+correspondence, ArbiterCL site-count,
+SyncFifoBufferedCL invariant, Gearbox/LRU Unknowns,
+enum-payload property-leaf binding.
