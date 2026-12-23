@@ -1546,9 +1546,23 @@ struct CompField {
     /// existing models at definition time.
     const_cfg: bool,
     /// `#[probe(layer = "...", expr = ...)]` (spec §1 probe
-    /// layers, ruled Q6/Q9): layer name + computed expression
-    /// evaluated end-of-tick. Only on Probe class fields.
-    probe: Option<(String, Expr)>,
+    /// layers, ruled Q6/Q9) or the `rw` form
+    /// `#[probe(rw, layer = "...", target = self.<field>)]`
+    /// (force/release Q7). Only on Probe class fields.
+    probe: Option<ProbeAttr>,
+}
+
+/// Parsed `#[probe(...)]` attribute: flat layer name plus either
+/// a computed `expr` (read probe, Q6) or `rw` + storage `target`
+/// (force/release, Q7). Exactly one of expr/target, and target
+/// requires rw -- a computed expression is not invertible, so
+/// force is only defined on a direct storage field.
+#[derive(Clone)]
+pub struct ProbeAttr {
+    pub layer: String,
+    pub expr: Option<Expr>,
+    pub rw: bool,
+    pub target: Option<Expr>,
 }
 
 pub struct CompStruct {
@@ -1612,7 +1626,7 @@ impl Parse for CompStruct {
             // proc macro on stable Rust.
             let mut class = FieldClassKind::Plain;
             let mut const_cfg = false;
-            let mut probe: Option<(String, Expr)> = None;
+            let mut probe: Option<ProbeAttr> = None;
             let mut field_vis = None;
             let mut kept_attrs = Vec::new();
             let mut default = default;
@@ -1648,6 +1662,8 @@ impl Parse for CompStruct {
                         class = FieldClassKind::Probe;
                         let mut layer: Option<String> = None;
                         let mut expr: Option<Expr> = None;
+                        let mut rw = false;
+                        let mut target: Option<Expr> = None;
                         for (key, value) in parse_attr_args(&attr)? {
                             match key.to_string().as_str() {
                                 "layer" => {
@@ -1677,11 +1693,28 @@ impl Parse for CompStruct {
                                         Error::new_spanned(&key, "expr requires an expression")
                                     })?);
                                 }
+                                "target" => {
+                                    target = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(
+                                            &key,
+                                            "target requires a storage place: target = self.<field> (probe force/release, spec probe Q7)",
+                                        )
+                                    })?);
+                                }
+                                "rw" => {
+                                    if value.is_some() {
+                                        return Err(Error::new_spanned(
+                                            &key,
+                                            "rw is a bare flag: #[probe(rw, layer = \"...\", target = self.<field>)] (probe force/release, spec probe Q7)",
+                                        ));
+                                    }
+                                    rw = true;
+                                }
                                 other => {
                                     return Err(Error::new_spanned(
                                         &key,
                                         format!(
-                                            "unknown #[probe] argument `{other}` (expected layer = \"...\" and expr = ...)"
+                                            "unknown #[probe] argument `{other}` (expected layer = \"...\" and expr = ..., or rw + target = self.<field>)"
                                         ),
                                     ));
                                 }
@@ -1705,13 +1738,31 @@ impl Parse for CompStruct {
                                 ),
                             ));
                         }
-                        let expr = expr.ok_or_else(|| {
-                            Error::new(
+                        if rw && expr.is_some() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(rw, ...)] takes target = self.<field>, not expr = ...: a computed probe expression is not invertible, so force is only defined on a direct storage field (probe force/release, spec probe Q7)",
+                            ));
+                        }
+                        if target.is_some() && !rw {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe] target = ... requires the rw flag: #[probe(rw, layer = \"...\", target = self.<field>)] (probe force/release, spec probe Q7)",
+                            ));
+                        }
+                        if rw && target.is_none() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(rw, ...)] requires target = self.<field>: the storage field force writes (probe force/release, spec probe Q7)",
+                            ));
+                        }
+                        if !rw && expr.is_none() {
+                            return Err(Error::new(
                                 f_name.span(),
                                 "#[probe] requires expr = ... (computed probe, spec §1 Q6): the expression is evaluated end-of-tick against the settled component",
-                            )
-                        })?;
-                        probe = Some((layer, expr));
+                            ));
+                        }
+                        probe = Some(ProbeAttr { layer, expr, rw, target });
                     }
                     Some("next") => class = FieldClassKind::Next,
                     Some("caller") => class = FieldClassKind::Caller,
@@ -2662,10 +2713,228 @@ fn type_head_name(ty: &Type) -> String {
     }
 }
 
+/// Storage kind an `rw` probe target resolves to (Q7): decides
+/// the sample read and the force write the registration emits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeTargetKind {
+    /// `#[state]` plain `T` (incl. whole-array/struct state).
+    State,
+    /// `#[state]` `Poison<T>`: sample is `None` while uninit,
+    /// force sets init + value.
+    Poison,
+    /// `#[pending]` `Pending<T>` slot: sample is the payload
+    /// while valid (`None` otherwise), force sets valid+payload.
+    Pending,
+    /// `#[next]` `Next<T>`: sample is the value while valid,
+    /// force sets valid+value at end of ONCE.
+    Next,
+}
+
+struct ProbeTarget {
+    field: Ident,
+    index: Option<usize>,
+    kind: ProbeTargetKind,
+    /// As written for snapshot/KDB: `pc`, `regs[3]`.
+    display: String,
+}
+
+/// Validate one `#[probe(rw, target = ...)]` against the
+/// component's fields (Q7): target must be `self.<field>` or
+/// `self.<field>[<literal>]` naming a `#[state]` / `#[pending]`
+/// slot / `#[next]` field whose payload type is spelled exactly
+/// as the probe's `Probe<T>` inner type. Config/plain fields
+/// reject (Const/topology storage is not forceable), as do
+/// caller/probe fields and `PendingBatch` (occupancy lifecycle
+/// has no single-value force in v1).
+fn probe_target_of(
+    comp: &CompStruct,
+    probe_field: &CompField,
+    target: &Expr,
+) -> syn::Result<ProbeTarget> {
+    let bad_place = || {
+        Error::new_spanned(
+            target,
+            "#[probe(rw, ...)] target must be a direct storage place: target = self.<field> or self.<field>[<literal index>] (probe force/release, spec probe Q7)",
+        )
+    };
+    let (field_name, index) = match target {
+        Expr::Field(fe) => {
+            let syn::Member::Named(member) = &fe.member else {
+                return Err(bad_place());
+            };
+            match &*fe.base {
+                Expr::Path(p) if p.path.is_ident("self") => (member.clone(), None),
+                _ => return Err(bad_place()),
+            }
+        }
+        Expr::Index(ie) => {
+            let idx = match &*ie.index {
+                Expr::Lit(l) => match &l.lit {
+                    Lit::Int(i) => i.base10_parse::<usize>().map_err(|_| bad_place())?,
+                    _ => return Err(bad_place()),
+                },
+                _ => return Err(bad_place()),
+            };
+            match &*ie.expr {
+                Expr::Field(fe) => {
+                    let syn::Member::Named(member) = &fe.member else {
+                        return Err(bad_place());
+                    };
+                    match &*fe.base {
+                        Expr::Path(p) if p.path.is_ident("self") => {
+                            (member.clone(), Some(idx))
+                        }
+                        _ => return Err(bad_place()),
+                    }
+                }
+                _ => return Err(bad_place()),
+            }
+        }
+        _ => return Err(bad_place()),
+    };
+    let Some(tf) = comp.fields.iter().find(|g| g.name == field_name) else {
+        return Err(Error::new_spanned(
+            target,
+            format!(
+                "#[probe(rw, ...)] target `self.{field_name}` names no field of {} (probe force/release, spec probe Q7)",
+                comp.name
+            ),
+        ));
+    };
+    let inner = inner_of(&probe_field.ty, "Probe").expect("probe type checked at parse");
+    let elem_ty: Type = match index {
+        Some(_) => match &tf.ty {
+            Type::Array(a) => (*a.elem).clone(),
+            _ => {
+                return Err(Error::new_spanned(
+                    target,
+                    format!(
+                        "#[probe(rw, ...)] target `self.{field_name}[..]` indexes a non-array field (probe force/release, spec probe Q7)"
+                    ),
+                ))
+            }
+        },
+        None => tf.ty.clone(),
+    };
+    let mismatch = |want: &str| {
+        Error::new_spanned(
+            target,
+            format!(
+                "#[probe(rw, ...)] target `self.{field_name}` must have type {want} to match Probe<{}> (spelled exactly; probe force/release, spec probe Q7)",
+                inner.to_token_stream()
+            ),
+        )
+    };
+    let kind = match tf.class {
+        FieldClassKind::State => {
+            if type_key(&elem_ty) == type_key(&inner) {
+                ProbeTargetKind::State
+            } else if inner_of(&elem_ty, "Poison")
+                .map(|t| type_key(&t) == type_key(&inner))
+                .unwrap_or(false)
+            {
+                ProbeTargetKind::Poison
+            } else {
+                return Err(mismatch(&format!(
+                    "{} or Poison<{}>",
+                    inner.to_token_stream(),
+                    inner.to_token_stream()
+                )));
+            }
+        }
+        FieldClassKind::Pending => {
+            if inner_of(&elem_ty, "PendingBatch").is_some() {
+                return Err(Error::new_spanned(
+                    target,
+                    format!(
+                        "#[probe(rw, ...)] target `self.{field_name}` is a PendingBatch: batch occupancy has no single-value force in v1; force a Pending<T> slot or state field instead (probe force/release, spec probe Q7)"
+                    ),
+                ));
+            }
+            if inner_of(&elem_ty, "Pending")
+                .map(|t| type_key(&t) == type_key(&inner))
+                .unwrap_or(false)
+            {
+                ProbeTargetKind::Pending
+            } else {
+                return Err(mismatch(&format!(
+                    "Pending<{}>",
+                    inner.to_token_stream()
+                )));
+            }
+        }
+        FieldClassKind::Next => {
+            if inner_of(&elem_ty, "Next")
+                .map(|t| type_key(&t) == type_key(&inner))
+                .unwrap_or(false)
+            {
+                ProbeTargetKind::Next
+            } else {
+                return Err(mismatch(&format!(
+                    "Next<{}>",
+                    inner.to_token_stream()
+                )));
+            }
+        }
+        FieldClassKind::Plain => {
+            return Err(Error::new_spanned(
+                target,
+                format!(
+                    "#[probe(rw, ...)] target `self.{field_name}` is a plain (config) field: config storage feeds Const/topology and is not forceable; target a #[state], #[pending] slot, or #[next] field (probe force/release, spec probe Q7)"
+                ),
+            ));
+        }
+        FieldClassKind::Caller | FieldClassKind::Probe => {
+            return Err(Error::new_spanned(
+                target,
+                format!(
+                    "#[probe(rw, ...)] target `self.{field_name}` is not storage: target a #[state], #[pending] slot, or #[next] field (probe force/release, spec probe Q7)"
+                ),
+            ));
+        }
+    };
+    let display = match index {
+        Some(i) => format!("{field_name}[{i}]"),
+        None => field_name.to_string(),
+    };
+    Ok(ProbeTarget {
+        field: field_name,
+        index,
+        kind,
+        display,
+    })
+}
+
 pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     check_attrs(&comp.attrs)?;
     for f in &comp.fields {
         check_attrs(&f.attrs)?;
+    }
+    // rw probe targets (Q7), validated once: probe field name ->
+    // resolved storage target. Two rw probes forcing one target
+    // in a component is a named error (held forces would fight
+    // in registration order).
+    let mut probe_targets: HashMap<String, ProbeTarget> = HashMap::new();
+    for f in &comp.fields {
+        if let Some(pa) = &f.probe {
+            if pa.rw {
+                let t = probe_target_of(comp, f, pa.target.as_ref().expect("rw target"))?;
+                if let Some(other) = probe_targets
+                    .iter()
+                    .find(|(_, o)| o.display == t.display)
+                    .map(|(k, _)| k.clone())
+                {
+                    return Err(Error::new_spanned(
+                        &f.name,
+                        format!(
+                            "rw probes `{other}` and `{}` both target `self.{}`: one storage field, one force owner (probe force/release, spec probe Q7)",
+                            f.name, t.display
+                        ),
+                    ));
+                }
+                probe_targets.insert(f.name.to_string(), t);
+            }
+        }
     }
     let name = &comp.name;
     let vis = &comp.vis;
@@ -3099,7 +3368,17 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             };
             let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
             let probe_layer = match &f.probe {
-                Some((layer, _)) => quote!(Some(#layer.to_string())),
+                Some(pa) => {
+                    let layer = &pa.layer;
+                    quote!(Some(#layer.to_string()))
+                }
+                None => quote!(None),
+            };
+            let probe_target = match probe_targets.get(&f.name.to_string()) {
+                Some(t) => {
+                    let d = &t.display;
+                    quote!(Some(#d.to_string()))
+                }
                 None => quote!(None),
             };
             let fty = &f.ty;
@@ -3117,6 +3396,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     embedded: __cl_embedded,
                     layout: { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#fty>::new().__cl_layout() },
                     probe_layer: #probe_layer,
+                    probe_target: #probe_target,
                 }
             })
         })
@@ -3171,35 +3451,113 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     // action_probe for the driver (checked code: probe reads
     // inside the expr itself reject, synth subset applies); the
     // sampling closure is unmarked glue that stores the result.
+    // An rw probe (Q7) evaluates its storage target as
+    // Option<T> (None while a slot/next is invalid or Poison is
+    // uninit) and registers an apply closure writing the held
+    // force value into the target.
     let trace_bound_probe = trace_bound_params(&comp.generics);
     let mut probe_regs: Vec<TokenStream2> = Vec::new();
     let mut probe_methods: Vec<TokenStream2> = Vec::new();
     for f in &comp.fields {
-        let Some((layer, expr)) = &f.probe else { continue };
+        let Some(pa) = &f.probe else { continue };
+        let layer = &pa.layer;
         let n = &f.name;
         let fname = f.name.to_string();
         let inner = inner_of(&f.ty, "Probe").expect("probe type checked at parse");
         let eval_name = format_ident!("__cl_probe_{}", fname.trim_start_matches("r#"));
-        probe_methods.push(quote!(
-            #[doc(hidden)]
-            #[cfg_attr(ratchet_driver, ratchet_cl::action_probe)]
-            pub fn #eval_name(&self) -> #inner {
-                #expr
+        let target = probe_targets.get(&fname);
+        let (sample_store, target_arg, apply_arg, apply_at_end) = match target {
+            None => {
+                let expr = pa.expr.as_ref().expect("read probe expr");
+                probe_methods.push(quote!(
+                    #[doc(hidden)]
+                    #[cfg_attr(ratchet_driver, ratchet_cl::action_probe)]
+                    pub fn #eval_name(&self) -> #inner {
+                        #expr
+                    }
+                ));
+                (
+                    quote!(__cl_store(__cl_v)),
+                    quote!(None),
+                    quote!(None),
+                    false,
+                )
             }
-        ));
+            Some(t) => {
+                let tf = &t.field;
+                let place = match t.index {
+                    Some(i) => quote!(self.#tf[#i]),
+                    None => quote!(self.#tf),
+                };
+                let read = match t.kind {
+                    ProbeTargetKind::State => quote!(::std::option::Option::Some(#place)),
+                    ProbeTargetKind::Poison => quote!(
+                        if #place.is_init() {
+                            ::std::option::Option::Some(#place.get())
+                        } else {
+                            ::std::option::Option::None
+                        }
+                    ),
+                    ProbeTargetKind::Pending | ProbeTargetKind::Next => quote!(
+                        if #place.valid() {
+                            ::std::option::Option::Some(#place.peek())
+                        } else {
+                            ::std::option::Option::None
+                        }
+                    ),
+                };
+                probe_methods.push(quote!(
+                    #[doc(hidden)]
+                    #[cfg_attr(ratchet_driver, ratchet_cl::action_probe)]
+                    pub fn #eval_name(&self) -> ::std::option::Option<#inner> {
+                        #read
+                    }
+                ));
+                let write_place = match t.index {
+                    Some(i) => quote!(rc_apply.borrow_mut().#tf[#i]),
+                    None => quote!(rc_apply.borrow_mut().#tf),
+                };
+                let write = match t.kind {
+                    ProbeTargetKind::State => quote!(#write_place = __cl_v;),
+                    ProbeTargetKind::Poison => quote!(#write_place.set(__cl_v);),
+                    ProbeTargetKind::Pending => {
+                        quote!(#write_place.__cl_force_set(__cl_v);)
+                    }
+                    ProbeTargetKind::Next => quote!(#write_place.set(__cl_v);),
+                };
+                let display = &t.display;
+                (
+                    quote!(__cl_store_opt(__cl_v)),
+                    quote!(Some(#display.to_string())),
+                    quote!(Some({
+                        let rc_apply = rc.clone();
+                        ::std::rc::Rc::new(move || {
+                            let __cl_f = rc_apply.borrow().#n.forced();
+                            if let ::std::option::Option::Some(__cl_v) = __cl_f {
+                                #write
+                            }
+                        }) as ::std::rc::Rc<dyn ::std::ops::Fn()>
+                    })),
+                    t.kind == ProbeTargetKind::Next,
+                )
+            }
+        };
         let path = quote!(path);
         let out = quote!(out);
         let describe = describe_dispatch(&inner, &trace_bound_probe, &path, &out);
         probe_regs.push(quote!({
             let rc_probe = rc.clone();
             let rc_cell = rc.clone();
+            let rc_forced = rc.clone();
+            let rc_is = rc.clone();
+            let rc_clear = rc.clone();
             reg.probe(
                 comp,
                 #fname,
                 #layer,
                 ::std::rc::Rc::new(move || {
                     let __cl_v = rc_probe.borrow().#eval_name();
-                    rc_probe.borrow().#n.__cl_store(__cl_v);
+                    rc_probe.borrow().#n.#sample_store;
                 }),
                 rc_cell.borrow().#n.__cl_cell()
                     as ::std::rc::Rc<dyn ::std::any::Any>,
@@ -3210,6 +3568,15 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                         #describe
                     },
                 ),
+                #target_arg,
+                #apply_arg,
+                #apply_at_end,
+                rc_forced.borrow().#n.__cl_forced_cell()
+                    as ::std::rc::Rc<dyn ::std::any::Any>,
+                ::std::rc::Rc::new(move || rc_is.borrow().#n.forced().is_some()),
+                ::std::rc::Rc::new(move || {
+                    rc_clear.borrow().#n.__cl_forced_cell().set(None)
+                }),
             );
         }));
     }
@@ -5106,6 +5473,21 @@ impl PureWalk<'_> {
                         }
                         Some(op) => self.push_op(op, top),
                         None => {
+                            // Probe force/release/sample on a
+                            // handle parameter (Q7): name it --
+                            // force is a testbench action between
+                            // ticks, never checked code.
+                            if matches!(
+                                method.as_str(),
+                                "force" | "release" | "sample" | "forced"
+                            ) {
+                                return Err(Error::new_spanned(
+                                    expr,
+                                    format!(
+                                        "probe force/release (spec probe layers Q7): `.{method}()` in checked code; force/release/sample are testbench actions between ticks via ProbeHandle, never inside an action, callee, guard, or pure helper"
+                                    ),
+                                ));
+                            }
                             return Err(Error::new_spanned(
                                 expr,
                                 format!(
@@ -5569,6 +5951,143 @@ mod tests {
         ] {
             // Parse-time and expansion-time errors both surface
             // as the compile error a user sees.
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+    }
+
+    #[test]
+    fn rw_probe_parse_and_errors() {
+        // Force/release (Q7): rw + target on storage fields.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub pc: u64,
+                #[next]
+                pub pc_next: Next<u64>,
+                #[pending(vis = bypass)]
+                pub redir: Pending<u64>,
+                #[probe(rw, layer = "debug", target = self.pc)]
+                pub pc_force: Probe<u64>,
+                #[probe(rw, layer = "debug", target = self.redir)]
+                pub redir_force: Probe<u64>,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("rw probe expansion ok")
+            .to_string();
+        assert!(out.contains("__cl_force_set"), "{out}");
+        assert!(out.contains("pc_force"), "{out}");
+
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", expr = self.pc + 1)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "not invertible",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug", target = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "requires the rw flag",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug")]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "requires target",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        pub base: u64,
+                        #[probe(rw, layer = "debug", target = self.base)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "not forceable",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", target = self.pc + 1)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "direct storage place",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u32,
+                        #[probe(rw, layer = "debug", target = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "must have type",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[pending]
+                        pub batch: PendingBatch<u64, 4>,
+                        #[probe(rw, layer = "debug", target = self.batch)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "PendingBatch",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", target = self.pc)]
+                        pub p: Probe<u64>,
+                        #[probe(rw, layer = "perf", target = self.pc)]
+                        pub q: Probe<u64>,
+                    }
+                ),
+                "one force owner",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", target = self.nope)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "names no field",
+            ),
+        ] {
             let msg = match syn::parse2::<CompStruct>(ts) {
                 Ok(comp) => expand_component(&comp)
                     .err()

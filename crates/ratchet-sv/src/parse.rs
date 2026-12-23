@@ -27,11 +27,20 @@ pub struct FieldDef {
     pub vis: Option<Vis>,
     pub default: Option<Expr>,
     pub uninit: bool,
-    /// `#[probe(layer = "...", expr = ...)]` (spec §1 probe
-    /// layers): layer name + computed expression. Emission
-    /// policy per layer is an `EmitConfig` argument (strip
-    /// default, ports/bind per layer, ruled Q8).
-    pub probe: Option<(String, Expr)>,
+    /// `#[probe(layer = "...", expr = ...)]` (spec probe
+    /// layers) or `#[probe(rw, layer = "...", target = ...)]`
+    /// (force/release Q7). Emission policy per layer is an
+    /// `EmitConfig` argument (strip default, ports/bind per
+    /// layer, ruled Q8); force itself is CL-sim only.
+    pub probe: Option<ProbeDef>,
+}
+
+#[derive(Clone)]
+pub struct ProbeDef {
+    pub layer: String,
+    pub expr: Option<Expr>,
+    pub rw: bool,
+    pub target: Option<Expr>,
 }
 
 #[derive(Clone)]
@@ -165,7 +174,7 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
     let mut vis = None;
     let mut default = None;
     let mut uninit = false;
-    let mut probe: Option<(String, Expr)> = None;
+    let mut probe: Option<ProbeDef> = None;
     for attr in &f.attrs {
         match attr_name(attr).as_str() {
             "state" => {
@@ -202,12 +211,24 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                 class = FieldClass::Probe;
                 let mut layer: Option<String> = None;
                 let mut expr: Option<Expr> = None;
+                let mut rw = false;
+                let mut target: Option<Expr> = None;
                 for part in split_top_level_pub(attr_tokens(attr)) {
+                    let part_text = part.to_string();
                     let toks: Vec<_> = part.into_iter().collect();
                     let pos = toks.iter().position(|t| {
                         matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
                     });
-                    let Some(pos) = pos else { continue };
+                    let Some(pos) = pos else {
+                        if part_text.trim() == "rw" {
+                            rw = true;
+                            continue;
+                        }
+                        return Err(EmitError(format!(
+                            "field {name}: unknown #[probe] argument `{}` (expected layer/expr or rw/target)",
+                            part_text.trim()
+                        )));
+                    };
                     let key: proc_macro2::TokenStream =
                         toks[..pos].iter().cloned().collect();
                     let rhs: proc_macro2::TokenStream =
@@ -238,9 +259,14 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                                 EmitError(format!("field {name}: bad probe expr: {e}"))
                             })?);
                         }
+                        "target" => {
+                            target = Some(syn::parse2::<Expr>(rhs).map_err(|e| {
+                                EmitError(format!("field {name}: bad probe target: {e}"))
+                            })?);
+                        }
                         other => {
                             return Err(EmitError(format!(
-                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr)"
+                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr or rw/target)"
                             )))
                         }
                     }
@@ -248,10 +274,27 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                 let layer = layer.ok_or_else(|| {
                     EmitError(format!("field {name}: #[probe] requires layer = \"...\""))
                 })?;
-                let expr = expr.ok_or_else(|| {
-                    EmitError(format!("field {name}: #[probe] requires expr = ..."))
-                })?;
-                probe = Some((layer, expr));
+                if rw && expr.is_some() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe(rw, ...)] takes target = self.<field>, not expr (computed probe is not invertible; probe force/release Q7)"
+                    )));
+                }
+                if target.is_some() && !rw {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe] target requires the rw flag (probe force/release Q7)"
+                    )));
+                }
+                if rw && target.is_none() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe(rw, ...)] requires target = self.<field> (probe force/release Q7)"
+                    )));
+                }
+                if !rw && expr.is_none() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe] requires expr = ..."
+                    )));
+                }
+                probe = Some(ProbeDef { layer, expr, rw, target });
             }
             _ => {}
         }

@@ -462,3 +462,68 @@ fn snapshot_api_and_empty_design() {
     let kb = parse_msg(&payload);
     assert_eq!(get_msgs(&kb, 5).len(), 1, "one hierarchy even when empty");
 }
+
+#[test]
+fn rw_probe_named_in_listing_not_a_signal() {
+    // Force/release (Q7): KDB listing names the rw probe and its
+    // target; signals remain exactly the FST set (forced value
+    // traces under the target's own name, no probe signal).
+    use ratchet::{cl_component, cl_impl, Next, Probe};
+    #[cl_component]
+    pub struct Fetch {
+        #[state(default = 0)]
+        pub pc: u64,
+        #[next]
+        pub pc_next: Next<u64>,
+        #[probe(rw, layer = "debug", target = self.pc)]
+        pub pc_force: Probe<u64>,
+    }
+    impl Fetch {
+        pub fn construct() -> Self {
+            Self::cl_new()
+        }
+    }
+    #[cl_impl]
+    impl Fetch {
+        #[once]
+        pub fn step(&mut self) {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+    let mut sim = Sim::new();
+    sim.add_named("fetch", Fetch::construct());
+    sim.elaborate().expect("elaborate");
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    sim.tick_reset();
+    pc.force(0x100);
+    sim.tick();
+    let kdb = ratchet_kdb::emit_kdb(&sim, "fetch");
+    let payload = zstd_raw_decode(&kdb[8..]);
+    let kb = parse_msg(&payload);
+    let contents = get_msgs(&kb, 3);
+    let listing = match get(&contents[0], 1).first() {
+        Some(Val::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+        _ => panic!("file content present"),
+    };
+    assert!(
+        listing.contains("probe fetch.pc_force layer=debug rw target=fetch.pc"),
+        "{listing}"
+    );
+    assert!(
+        listing.contains("field pc_force"),
+        "{listing}"
+    );
+    // Signal names: fetch.pc present, no pc_force signal.
+    let modules = get_msgs(&kb, 4);
+    let mut sig_names: Vec<String> = Vec::new();
+    for m in &modules {
+        for sd in get_msgs(m, 4) {
+            sig_names.push(get_str(&sd, 2));
+        }
+    }
+    assert!(sig_names.iter().any(|n| n == "pc"), "{sig_names:?}");
+    assert!(
+        sig_names.iter().all(|n| !n.contains("pc_force")),
+        "{sig_names:?}"
+    );
+}

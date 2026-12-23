@@ -355,6 +355,10 @@ pub struct FieldInfo {
     /// For a `#[probe]` field, its layer name (§1 probe layers,
     /// flat strings Q9); `None` for every other class.
     pub probe_layer: Option<String>,
+    /// For a `#[probe(rw, ...)]` field, the storage target as
+    /// written (`pc`, `regs[3]`); `None` for read probes and
+    /// every other class (probe force/release, spec probe Q7).
+    pub probe_target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,6 +529,21 @@ pub struct ProbeRecord {
     pub cell: Rc<dyn std::any::Any>,
     pub type_name: String,
     pub describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    /// `rw` probe storage target as written (`pc`, `regs[3]`);
+    /// `None` for a read-only computed probe (Q7).
+    pub target: Option<String>,
+    /// Writes the held force value into the target (no-op when
+    /// released); `None` for read probes.
+    pub apply: Option<Rc<dyn Fn()>>,
+    /// Tick-boundary apply point: end of ONCE for `#[next]`
+    /// targets, after COMMIT before ONCE otherwise.
+    pub apply_at_end: bool,
+    /// Held-force cell, type-erased for handle downcasting.
+    pub forced_cell: Rc<dyn std::any::Any>,
+    pub is_forced: Rc<dyn Fn() -> bool>,
+    pub clear_force: Rc<dyn Fn()>,
+    /// Shared sampling toggle driven by `Sim::set_layer`.
+    pub layer_on: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 pub struct CallerFieldRecord {
@@ -655,6 +674,12 @@ impl Registrar {
         cell: Rc<dyn std::any::Any>,
         type_name: String,
         describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+        target: Option<String>,
+        apply: Option<Rc<dyn Fn()>>,
+        apply_at_end: bool,
+        forced_cell: Rc<dyn std::any::Any>,
+        is_forced: Rc<dyn Fn() -> bool>,
+        clear_force: Rc<dyn Fn()>,
     ) {
         self.probes.push(ProbeRecord {
             comp,
@@ -664,6 +689,13 @@ impl Registrar {
             cell,
             type_name,
             describe,
+            target,
+            apply,
+            apply_at_end,
+            forced_cell,
+            is_forced,
+            clear_force,
+            layer_on: std::rc::Rc::new(std::cell::Cell::new(true)),
         });
     }
 }

@@ -60,7 +60,8 @@
 //!    of a plain (config) component field (the generated
 //!    `cfg_<field>()` accessor). A runtime value therefore cannot
 //!    be laundered into an elaboration constant.
-//! 8. **Probe layers** (spec §1, ruled Q6–Q9): `Probe<T>` /
+//! 8. **Probe layers** (spec §1, ruled Q6–Q9; force/release
+//!    Q7): `Probe<T>` /
 //!    `ProbeHandle<T>` are wiring kinds for checked code — a place
 //!    projecting through a probe-containing field (alias-hidden
 //!    and plain-struct-nested included), a probe value in a place
@@ -2433,8 +2434,13 @@ impl<'tcx> Checker<'tcx> {
             // trait impl) still cannot be sampled in checked code.
             if (def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
                 && (def_path.ends_with("::sample")
+                    || def_path.ends_with("::force")
+                    || def_path.ends_with("::release")
+                    || def_path.ends_with("::forced")
                     || def_path.ends_with("::__cl_store")
+                    || def_path.ends_with("::__cl_store_opt")
                     || def_path.ends_with("::__cl_cell")
+                    || def_path.ends_with("::__cl_forced_cell")
                     || def_path.ends_with("::__cl_new"))
             {
                 self.err(
@@ -2442,9 +2448,10 @@ impl<'tcx> Checker<'tcx> {
                     format!(
                         "ratchet driver: {}: Probe<T> read in checked code \
                          (probe layers, spec §1): probe accessor call in \
-                         checked code; probes are observation only and never \
-                         feed design logic — sample from testbench code via \
-                         ProbeHandle::sample()",
+                         checked code; probes never feed design logic and \
+                         force/release are testbench actions between ticks \
+                         (probe force/release Q7) — sample/force from \
+                         testbench code via ProbeHandle",
                         self.root
                     ),
                 );

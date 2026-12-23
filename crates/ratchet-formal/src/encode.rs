@@ -1105,12 +1105,15 @@ enum FieldKind {
     Caller { arg: Ty, ret: Ty, family: Option<usize> },
     /// Plain field: config-specialized value type if known.
     Plain { ty: Option<Ty> },
-    /// Probe field (§1 probe layers): observation only, excluded
+    /// Probe field (probe layers): observation only, excluded
     /// from the transition system — no state variable, no
     /// schedule touch, no property leaf. Referencing it in a
     /// body/property is a named refusal (checked code may not
     /// read probes; the macro/driver layers reject it first).
-    Probe { ty: Ty },
+    /// An `rw` probe (force/release Q7) is excluded likewise:
+    /// force is a testbench action, not modeled as an input;
+    /// proofs are stated under no-force (named exclusion).
+    Probe { ty: Ty, rw: bool },
 }
 
 #[derive(Clone)]
@@ -2020,6 +2023,7 @@ fn parse_field(
     let mut vis = None;
     let mut default = None;
     let mut uninit = false;
+    let mut probe_rw = false;
     for a in &f.attrs {
         match attr_name(a).as_str() {
             "state" => {
@@ -2050,7 +2054,17 @@ fn parse_field(
             }
             "next" => class = "next",
             "caller" => class = "caller",
-            "probe" => class = "probe",
+            "probe" => {
+                class = "probe";
+                if let syn::Meta::List(l) = &a.meta {
+                    // Bare `rw` flag token (force/release Q7);
+                    // `rw` as a substring of layer/expr text must
+                    // not count, so match whole ident tokens.
+                    probe_rw = l.tokens.clone().into_iter().any(|t| {
+                        matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "rw")
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -2093,7 +2107,10 @@ fn parse_field(
                 return err(format!("field {name}: expected Probe<T>, got {outer}"));
             }
             let inner = tys.first().ok_or("Probe without type argument")?;
-            FieldKind::Probe { ty: resolve_ty(inner, cfg, subst, world)? }
+            FieldKind::Probe {
+                ty: resolve_ty(inner, cfg, subst, world)?,
+                rw: probe_rw,
+            }
         }
         _ => {
             // Plain field: hierarchy handles refuse by name;
@@ -9981,6 +9998,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Caller { family: Some(_), .. } => "caller-family",
             FieldKind::Caller { .. } => "caller-env",
             FieldKind::Plain { .. } => "plain-config-field",
+            FieldKind::Probe { rw: true, .. } => "probe-rw",
             FieldKind::Probe { .. } => "probe-field",
         };
         lower.shapes.insert(shape.to_string());

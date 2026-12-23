@@ -179,15 +179,24 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
         for f in &comp.fields {
             field_line.insert((comp.id, f.info.name.clone()), (lines.len() + 1) as u32);
             match &f.info.probe_layer {
-                // Probe layers (§1): named in the listing with
-                // their layer; probe values are not KDB/FST
-                // signals (the FST path-match invariant), the
-                // snapshot carries them for layer grouping.
-                Some(layer) => lines.push(format!(
-                    "  field {} {} layer={layer}",
-                    f.info.name,
-                    f.info.class.name()
-                )),
+                // Probe layers: named in the listing with their
+                // layer (and rw target, Q7); probe values are
+                // not KDB/FST signals (the FST path-match
+                // invariant -- a forced value traces under the
+                // target's own signal name), the snapshot
+                // carries them for layer grouping.
+                Some(layer) => lines.push(match &f.info.probe_target {
+                    Some(t) => format!(
+                        "  field {} {} layer={layer} rw target={scope}.{t}",
+                        f.info.name,
+                        f.info.class.name()
+                    ),
+                    None => format!(
+                        "  field {} {} layer={layer}",
+                        f.info.name,
+                        f.info.class.name()
+                    ),
+                }),
                 None => lines.push(format!(
                     "  field {} {}",
                     f.info.name,
@@ -212,7 +221,15 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
     if !snap.probes.is_empty() {
         lines.push(format!("probe layers: [{}]", snap.layers.join(", ")));
         for pr in &snap.probes {
-            lines.push(format!("  probe {} layer={}", pr.path, pr.layer));
+            match &pr.target {
+                Some(t) => lines.push(format!(
+                    "  probe {} layer={} rw target={t}",
+                    pr.path, pr.layer
+                )),
+                None => {
+                    lines.push(format!("  probe {} layer={}", pr.path, pr.layer))
+                }
+            }
         }
         lines.push(String::new());
     }

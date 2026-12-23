@@ -1314,6 +1314,10 @@ pub struct Sim {
     /// layer name -> sampling enabled. Absent = enabled (default);
     /// `set_layer` validates against the declared registry.
     layers: HashMap<String, bool>,
+    /// True while a tick/reset is executing: probe force/release
+    /// (Q7) are serial testbench actions between ticks and panic
+    /// while this is set (shared with every `ProbeHandle`).
+    ticking: Rc<Cell<bool>>,
 }
 
 /// One bound callee method instance's trace signals:
@@ -1404,6 +1408,24 @@ fn run_external(closure: &mut TickClosure<'_>, i: usize, single_ran: &mut bool) 
     }
 }
 
+/// Sets `Sim::ticking` for one tick/reset, clearing on drop
+/// (including panic unwind) so probe force/release (Q7) can
+/// reject calls made during a tick.
+struct TickingGuard(Rc<Cell<bool>>);
+
+impl TickingGuard {
+    fn new(cell: &Rc<Cell<bool>>) -> Self {
+        cell.set(true);
+        TickingGuard(cell.clone())
+    }
+}
+
+impl Drop for TickingGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -1428,6 +1450,7 @@ impl Sim {
             trace: None,
             trace_gate: true,
             layers: HashMap::new(),
+            ticking: Rc::new(Cell::new(false)),
         }
     }
 
@@ -3008,6 +3031,7 @@ impl Sim {
     }
 
     fn tick_inner(&mut self, mut closure: TickClosure<'_>) {
+        let _ticking = TickingGuard::new(&self.ticking);
         let schedule = self
             .schedule
             .clone()
@@ -3047,6 +3071,13 @@ impl Sim {
         for comp in &self.reg.comps {
             (comp.clear)();
         }
+        // Held probe forces (Q7), state/pending targets: applied
+        // after COMMIT (auto-commit/commit blocks/clear) and
+        // before ONCE, serially, so ONCE reads the forced value
+        // and no schedule/RAW edge is created -- the force is a
+        // testbench write at the tick boundary, outside the DAG
+        // and every parallel touch set.
+        self.apply_probe_forces(false);
         // ONCE. Parallel mode (TODO 3) runs the precomputed
         // level/batch plan when on and over the granularity gate;
         // otherwise the serial schedule loop below, unchanged.
@@ -3081,6 +3112,10 @@ impl Sim {
                 }
             }
         }
+        // Held probe forces (Q7), `#[next]` targets: applied at
+        // end of ONCE, overriding the design's next write, so
+        // the forced value is what auto-commits next tick.
+        self.apply_probe_forces(true);
         // End-of-tick probe sampling (§1): computed exprs against
         // the settled component, enabled layers only. Probes are
         // sinks — no schedule edge, no touch-set entry.
@@ -3091,13 +3126,35 @@ impl Sim {
         self.cycle += 1;
     }
 
+    /// Reapply every held `rw` probe force at one tick-boundary
+    /// point (Q7): `at_end=false` after COMMIT before ONCE
+    /// (state/pending targets), `at_end=true` at end of ONCE
+    /// (`#[next]` targets). Serial, outside the schedule DAG
+    /// and parallel batches; a released probe's apply is a no-op.
+    fn apply_probe_forces(&self, at_end: bool) {
+        for rec in &self.reg.probes {
+            if rec.apply_at_end == at_end && rec.layer_on.get() {
+                if let Some(apply) = &rec.apply {
+                    apply();
+                }
+            }
+        }
+    }
+
     /// Reset tick (§1, §6): generated reset runs instead of COMMIT/ONCE;
     /// reset consumes the cycle. Traced as that cycle with default
     /// values (payloads x) when tracing is on (§9.1).
     pub fn tick_reset(&mut self) {
         assert!(self.schedule.is_some(), "Sim::tick_reset before elaborate()");
+        let _ticking = TickingGuard::new(&self.ticking);
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        // Reset clears every held probe force (Q7): error
+        // injection does not persist across reinitialization;
+        // re-force after reset if wanted.
+        for rec in &self.reg.probes {
+            (rec.clear_force)();
+        }
         for comp in &self.reg.comps {
             (comp.reset)();
         }
@@ -3288,7 +3345,28 @@ impl Sim {
             "CL hard error: set_layer(\"{layer}\") names no declared probe layer; declared layers: [{}] (probe layers, spec §1 Q9)",
             known.join(", ")
         );
+        if !on {
+            // A held force must not go silently stale behind a
+            // disabled layer (Q7): release first.
+            let held: Vec<&str> = self
+                .reg
+                .probes
+                .iter()
+                .filter(|r| r.layer == layer && (r.is_forced)())
+                .map(|r| r.name.as_str())
+                .collect();
+            assert!(
+                held.is_empty(),
+                "CL hard error: set_layer(\"{layer}\", false) with held probe force(s) [{}]: release them first (probe force/release, spec §1 Q7)",
+                held.join(", ")
+            );
+        }
         self.layers.insert(layer.to_string(), on);
+        for rec in &self.reg.probes {
+            if rec.layer == layer {
+                rec.layer_on.set(on);
+            }
+        }
     }
 
     /// Whether a probe layer's sampling is enabled (default true;
@@ -3321,7 +3399,30 @@ impl Sim {
                             std::any::type_name::<T>()
                         )
                     });
-                return ProbeHandle::__cl_new(full, rec.layer.clone(), cell);
+                let forced = rec
+                    .forced_cell
+                    .clone()
+                    .downcast::<Cell<Option<T>>>()
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
+                            rec.type_name,
+                            std::any::type_name::<T>()
+                        )
+                    });
+                let target = rec.target.as_ref().map(|t| {
+                    format!("{}.{}", layout.comp_paths[rec.comp].join("."), t)
+                });
+                return ProbeHandle::__cl_new(
+                    full,
+                    rec.layer.clone(),
+                    cell,
+                    forced,
+                    target,
+                    rec.apply.clone(),
+                    rec.layer_on.clone(),
+                    self.ticking.clone(),
+                );
             }
             declared.push(full);
         }
@@ -3452,6 +3553,13 @@ impl Sim {
                         layer: rec.layer.clone(),
                         type_name: rec.type_name.clone(),
                         leaves,
+                        target: rec.target.as_ref().map(|t| {
+                            format!(
+                                "{}.{}",
+                                layout.comp_paths[rec.comp].join("."),
+                                t
+                            )
+                        }),
                     }
                 })
                 .collect(),

@@ -152,3 +152,269 @@ fn snapshot_exports_probes_and_layers() {
     assert_eq!(f.info.probe_layer.as_deref(), Some("debug"));
     assert!(f.trace_defs.is_empty());
 }
+
+// ---------- force/release (Q7) ----------
+
+use ratchet::Poison;
+
+#[cl_component]
+pub struct ForceFetch {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    #[state(uninit)]
+    pub secret: Poison<u64>,
+    #[state(default = [0; 4])]
+    pub regs: [u64; 4],
+    #[next]
+    pub regs_next: Next<[u64; 4]>,
+    #[probe(rw, layer = "debug", target = self.pc)]
+    pub pc_force: Probe<u64>,
+    #[probe(rw, layer = "debug", target = self.redir)]
+    pub redir_force: Probe<u64>,
+    #[probe(rw, layer = "perf", target = self.pc_next)]
+    pub next_force: Probe<u64>,
+    #[probe(rw, layer = "debug", target = self.secret)]
+    pub secret_force: Probe<u64>,
+    #[probe(rw, layer = "debug", target = self.regs[2])]
+    pub reg_force: Probe<u64>,
+    #[probe(layer = "debug", expr = self.pc + 1)]
+    pub pc_plus: Probe<u64>,
+}
+
+impl ForceFetch {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl ForceFetch {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) {
+        self.redir.set(v);
+    }
+
+    #[once]
+    pub fn step(&mut self) {
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+        let mut r = self.regs;
+        r[2] = r[2] + 1;
+        self.regs_next.set(r);
+    }
+}
+
+fn force_sim() -> Sim {
+    let mut sim = Sim::new();
+    sim.add_named("fetch", ForceFetch::construct());
+    sim.elaborate().expect("elaborate");
+    sim
+}
+
+#[test]
+fn state_force_held_across_commit_then_release_retains() {
+    let mut sim = force_sim();
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    assert!(pc.is_rw());
+    assert_eq!(pc.target(), Some("fetch.pc"));
+    assert_eq!(pc.forced(), None);
+    sim.tick_reset();
+    sim.tick();
+    sim.tick(); // pc=4 committed, pc_next=8 pending
+    assert_eq!(pc.sample(), Some(4));
+    pc.force(0x100);
+    assert_eq!(pc.forced(), Some(0x100));
+    assert_eq!(pc.sample(), Some(0x100), "force shows immediately");
+    sim.tick(); // COMMIT would load pc=8; held force reapplies after COMMIT
+    assert_eq!(pc.sample(), Some(0x100), "held across commit overwrite");
+    sim.tick(); // ONCE computed pc_next=0x104; commit loads it, force reapplies
+    assert_eq!(pc.sample(), Some(0x100));
+    pc.release();
+    assert_eq!(pc.forced(), None);
+    sim.tick(); // pc_next=0x104 (computed from forced pc) commits: retained
+    assert_eq!(pc.sample(), Some(0x104), "release retains, no restore");
+    sim.tick();
+    assert_eq!(pc.sample(), Some(0x108));
+}
+
+#[test]
+fn pending_force_injects_and_reinjects_while_held() {
+    let mut sim = force_sim();
+    let redir = sim.probe::<u64>("fetch.redir_force");
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    sim.tick_reset();
+    assert_eq!(redir.sample(), None, "invalid slot samples None");
+    redir.force(0x200);
+    assert_eq!(redir.sample(), Some(0x200));
+    sim.tick(); // step consumes forced redir -> pc_next=0x200
+    sim.tick(); // pc=0x200; held force re-injects after COMMIT clear
+    assert_eq!(pc.sample(), Some(0x200));
+    sim.tick(); // consumed again -> pc_next=0x200 again (not pc+4)
+    sim.tick();
+    assert_eq!(pc.sample(), Some(0x200), "held pending force re-injects");
+    redir.release();
+    sim.tick(); // no injection: pc_next = pc+4
+    sim.tick();
+    assert_eq!(pc.sample(), Some(0x204));
+    assert_eq!(redir.sample(), None, "released + consumed: invalid again");
+}
+
+#[test]
+fn next_force_overrides_design_write_at_end_of_once() {
+    let mut sim = force_sim();
+    let next = sim.probe::<u64>("fetch.next_force");
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    sim.tick_reset();
+    sim.tick(); // pc_next=4
+    assert_eq!(next.sample(), Some(4));
+    next.force(0x300);
+    sim.tick(); // COMMIT pc=4; ONCE sets pc_next=8; force overrides to 0x300
+    assert_eq!(next.sample(), Some(0x300));
+    sim.tick(); // COMMIT pc=0x300; ONCE sets 0x304; override again
+    assert_eq!(pc.sample(), Some(0x300));
+    assert_eq!(next.sample(), Some(0x300), "held next force pins pc");
+    next.release();
+    sim.tick(); // COMMIT pc=0x300 (retained next), ONCE sets 0x304
+    sim.tick();
+    assert_eq!(pc.sample(), Some(0x304));
+}
+
+#[test]
+fn poison_and_array_element_force() {
+    let mut sim = force_sim();
+    let secret = sim.probe::<u64>("fetch.secret_force");
+    let reg = sim.probe::<u64>("fetch.reg_force");
+    assert_eq!(reg.target(), Some("fetch.regs[2]"));
+    sim.tick_reset();
+    assert_eq!(secret.sample(), None, "uninit Poison samples None");
+    secret.force(42);
+    assert_eq!(secret.sample(), Some(42), "force initializes Poison");
+    sim.tick();
+    assert_eq!(secret.sample(), Some(42));
+    secret.release();
+    reg.force(1000);
+    sim.tick(); // step increments regs[2] in ONCE; held force reapplies after COMMIT
+    assert_eq!(reg.sample(), Some(1000), "held array-element force");
+    reg.release();
+    sim.tick(); // increments from retained 1000
+    assert_eq!(reg.sample(), Some(1001));
+}
+
+#[test]
+fn reset_clears_held_force() {
+    let mut sim = force_sim();
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    sim.tick_reset();
+    pc.force(0x100);
+    sim.tick();
+    assert_eq!(pc.sample(), Some(0x100));
+    sim.tick_reset();
+    assert_eq!(pc.forced(), None, "reset clears held forces");
+    assert_eq!(pc.sample(), Some(0));
+    sim.tick();
+    sim.tick();
+    assert_eq!(pc.sample(), Some(4), "no reapply after reset");
+}
+
+#[test]
+#[should_panic(expected = "force on read-only probe")]
+fn force_read_only_probe_is_named_error() {
+    let sim = force_sim();
+    sim.probe::<u64>("fetch.pc_plus").force(1);
+}
+
+#[test]
+#[should_panic(expected = "release on read-only probe")]
+fn release_read_only_probe_is_named_error() {
+    let sim = force_sim();
+    sim.probe::<u64>("fetch.pc_plus").release();
+}
+
+#[test]
+#[should_panic(expected = "while layer \"debug\" is disabled")]
+fn force_disabled_layer_is_named_error() {
+    let mut sim = force_sim();
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    sim.set_layer("debug", false);
+    pc.force(1);
+}
+
+#[test]
+#[should_panic(expected = "with held probe force")]
+fn disable_layer_with_held_force_is_named_error() {
+    let mut sim = force_sim();
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    pc.force(1);
+    sim.set_layer("debug", false);
+}
+
+#[test]
+fn force_during_tick_is_named_error() {
+    let mut sim = Sim::new();
+    let f = sim.add_named("fetch", ForceFetch::construct());
+    let mut prod = Caller::unbound();
+    bind(&mut prod, &f, ForceFetch::redirect_ref());
+    sim.declare_external(&prod);
+    sim.elaborate().expect("elaborate");
+    sim.tick_reset();
+    let pc = sim.probe::<u64>("fetch.pc_force");
+    let pc2 = pc.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sim.tick_with(|| {
+            pc2.force(1);
+        });
+    }));
+    let err = result.expect_err("force during tick must panic");
+    let msg = err
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(msg.contains("during a tick"), "{msg}");
+    assert_eq!(pc.forced(), None, "rejected force did not apply");
+    // Between ticks the same handle forces fine (ticking guard
+    // cleared even though the tick panicked).
+    pc.force(7);
+    assert_eq!(pc.forced(), Some(7));
+}
+
+#[test]
+fn snapshot_exports_rw_target() {
+    let sim = force_sim();
+    let snap = sim.design_snapshot();
+    let p = snap
+        .probes
+        .iter()
+        .find(|p| p.path == "fetch.pc_force")
+        .expect("rw probe in snapshot");
+    assert_eq!(p.target.as_deref(), Some("fetch.pc"));
+    let ro = snap
+        .probes
+        .iter()
+        .find(|p| p.path == "fetch.pc_plus")
+        .expect("read probe in snapshot");
+    assert_eq!(ro.target, None);
+    let f = snap.components[0]
+        .fields
+        .iter()
+        .find(|f| f.info.name == "pc_force")
+        .expect("probe field");
+    assert_eq!(f.info.probe_target.as_deref(), Some("pc"));
+    // Forced target traces under its own FST name; probe field
+    // itself is not an FST signal.
+    assert!(snap
+        .trace_signals
+        .iter()
+        .any(|d| d.path == vec!["fetch", "pc"]));
+    assert!(snap
+        .trace_signals
+        .iter()
+        .all(|d| d.path.last().map(|s| s.as_str()) != Some("pc_force")));
+}

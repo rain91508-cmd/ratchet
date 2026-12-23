@@ -1,5 +1,17 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.17)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.18)
 
+v0.18 (2026-12-23): probe force/release (§1, ruled Q7
+follow-up): `#[probe(rw, layer = "...", target = self.<field>)]`
+names one storage field (`#[state]`/`#[pending]` slot/`#[next]`,
+or literal-index element); `ProbeHandle::force(v)` is a serial
+testbench action between ticks, held and reapplied at tick
+boundaries (state/pending after COMMIT before ONCE, `#[next]`
+at end of ONCE), `release()` retains the last forced value, a
+reset tick clears held forces; read-only/disabled-layer/
+during-tick force are named errors. SV ports/bind observe the
+target, force emits no SV input; formal excludes force
+(proofs under no-force); FST/KDB name the target, no new
+signal. Additive: existing models compile unchanged.
 v0.17 (2026-12-23): API/impl split (§3, ruled Q1/Q2/Q3):
 `#[cl_interface]` named contract traits with per-method summary
 bounds (Q2), `implements = Ifc<T>` on `#[cl_impl]` (shim +
@@ -610,7 +622,7 @@ formal layer encodes them as the config constants they are; the
 late named topology error (§3) remains as backstop for
 un-annotated sites.
 
-### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22]**
+### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22; force/release Q7 follow-up]**
 
 A probe is a separate component field (Q6, computed probes):
 
@@ -669,25 +681,86 @@ ONCE comb. `Bind` emits the same signal as an internal wire
 plus a `<module>_probe_<layer>` bind module observing it.
 Naming an undeclared layer in the policy is a named emission
 error; ports/bind on a blackbox component is a named error
-(the expression cannot lower over an external body). In
+(the expression cannot lower over an external body). An `rw`
+probe under ports/bind observes its target's settled payload
+version (stale payload register while a slot/next is invalid
+or Poison uninit, where the CL handle samples `None`); force
+itself emits **no SV force input** — it is a CL-sim testbench
+action with no synthesis meaning (named exclusion; an SV
+testbench that needs it forces the target register
+hierarchically). In
 hierarchy emission the policy applies to every instance;
 probe ports on a leaf module are left unconnected by the
 wrapper (observation is opt-in at the boundary that wants it).
 
 **Formal/FST/KDB.** Probes are excluded from the formal
 encoding — no state variable, no property leaf; referencing
-one in a body or property is a named refusal. Probe fields are
-not FST signals: the design signals they compute from trace as
-themselves, and the probe value is observable via the handle.
-The design snapshot exports probes (path, layer, type, value
-leaves in §9.1 leaf layout) and the layer registry; the KDB
-listing names probe fields with their layer, while KDB signals
-remain exactly the FST signal set.
+one in a body or property is a named refusal. `rw` force is
+likewise not modeled as a formal input: proofs are stated
+under no-force (named exclusion). Probe fields are not FST
+signals: the design signals they compute from trace as
+themselves, and the probe value is observable via the handle;
+a forced value traces under its target's own FST signal name
+(`fetch.pc[63:0]`, slot valid/payload leaves), with no probe
+signal added. The design snapshot exports probes (path, layer,
+type, value leaves in §9.1 leaf layout, `rw` target path) and
+the layer registry; the KDB listing names probe fields with
+their layer and `rw` target, while KDB signals remain exactly
+the FST signal set.
 
-**Force/release is a follow-up [Q7].** v1 probes are
-read-only; there is no `RWProbe`, no TB override of a probed
-value, and no resolve direction (driving design data from a
-probe) — the read ban above is exactly that exclusion.
+**Force/release [Q7].** An `rw` probe names one storage
+field instead of a computed expression:
+
+```rust
+#[probe(rw, layer = "debug", target = self.pc)]
+pub pc_force: Probe<u64>,
+```
+
+A computed expression is not invertible, so `rw` + `expr` is a
+named macro error, as are `target` without `rw` and `rw`
+without `target`. The target must be a direct place —
+`self.<field>` or `self.<field>[<literal index>]` — naming a
+`#[state]` field (`T` or `Poison<T>`), a `#[pending]`
+`Pending<T>` slot, or a `#[next]` `Next<T>` field whose
+payload type is spelled exactly as the probe's `Probe<T>`
+inner type. Plain (config) fields reject (config storage
+feeds `Const`/topology), as do caller/probe fields,
+`PendingBatch` (occupancy has no single-value force in v1),
+unknown fields, and two `rw` probes targeting one storage
+field in a component (one force owner). Sampling an `rw`
+probe reads the target end-of-tick: `Some(value)` for state,
+payload-while-valid for slot/next and value-while-init for
+Poison, `None` while invalid/uninit.
+
+`handle.force(v)` / `handle.release()` are serial testbench
+actions **between ticks** (error injection; the RAL-backdoor
+consumer). `force(v)` writes the target storage immediately —
+the handle samples `v` at once — and the force is **held**:
+reapplied at every tick boundary while held, after COMMIT and
+before ONCE for state/pending targets (so auto-commit and
+commit blocks cannot overwrite it before ONCE reads it; a
+pending force sets valid+payload, bypassing the
+set-on-valid-unconsumed fault, and re-injects each tick until
+consumed-and-released) and at end of ONCE for `#[next]`
+targets (overriding the design's next write, so the forced
+value auto-commits). Re-forcing replaces the held value.
+`release()` stops reapplying and leaves the target at its
+last forced value — no restore; design writes proceed from
+the next tick. A reset tick clears every held force (error
+injection does not persist across reinitialization).
+`handle.forced()` / `is_rw()` / `target()` query the held
+state. Named errors: forcing or releasing a read-only probe,
+forcing while the probe's layer is disabled, disabling a
+layer with a held force (release first), and force/release
+during a tick — inside an action, callee, guard, pure helper,
+or tick closure (checked code cannot name the handle at all:
+the macro/elaboration/driver read ban covers `force`/
+`release` accessor calls). Force creates no schedule/RAW
+edge and no parallel touch-set entry: application is serial
+at the tick boundary, outside the DAG and parallel batches.
+There is still no resolve direction (driving design data
+from a probe value in checked code) — the read ban above is
+exactly that exclusion; force is testbench-only.
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
@@ -1974,7 +2047,9 @@ header's end-time is finalized at finish, as the format requires).
   and in the design snapshot alike. `#[probe]` fields dump
   nothing (§1 probe layers): the signals they compute from dump
   as themselves; the probe value is read via `ProbeHandle` and
-  named, with its layer, in the design snapshot.
+  named, with its layer (and `rw` target), in the design
+  snapshot. A held force (Q7) shows in the target's own leaves
+  at its tick-boundary apply point; no force signal is dumped.
 - **Interface signals**: per bound callee method instance (indexed
   families per index, `recv[0]`, `recv[1]`, …), under the callee
   component: `<method>.rdy` (derived readiness sampled at end of

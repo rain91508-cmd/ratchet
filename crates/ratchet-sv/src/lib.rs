@@ -184,8 +184,9 @@ pub enum ProbePolicy {
     #[default]
     Strip,
     /// Observation output ports `probe_<field>` on the module,
-    /// driven combinationally by the computed expression over
-    /// the settled (end-of-tick) field versions.
+    /// driven combinationally by the computed expression (read
+    /// probe) or the target's settled payload version (`rw`
+    /// probe; force itself emits no SV input, Q7).
     Ports,
     /// A separate bind module `<module>_probe_<layer>` bound to
     /// the component module, exposing the same observation
@@ -446,6 +447,12 @@ pub struct ProbePort {
     pub layer: String,
     pub width: u32,
     pub policy: ProbePolicy,
+    /// `rw` probe (force/release Q7): observation port only --
+    /// force is a CL-sim testbench action with no SV force
+    /// input (named exclusion, spec probe layers).
+    pub rw: bool,
+    /// Storage target as written (`pc`, `regs[3]`) for `rw`.
+    pub target: Option<String>,
 }
 
 /// The result of one emission.

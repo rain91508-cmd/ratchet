@@ -824,6 +824,18 @@ sim.trace_finish().expect("trace finish");
   start. A mid-run write error stops sampling, simulation continues, `trace_finish()` reports
   it.
 
+Probes (spec §1 probe layers): declare observation points in the component —
+`#[probe(layer = "debug", expr = self.pc + self.base)] pc_probe: Probe<u64>` (computed,
+sampled end-of-tick) or, for testbench error injection,
+`#[probe(rw, layer = "debug", target = self.pc)] pc_force: Probe<u64>` (target one
+state/pending-slot/next field; a computed expr is not invertible). Read via
+`sim.probe::<u64>("fetch.pc_probe").sample()`; layers toggle with `sim.set_layer`.
+`handle.force(v)` between ticks writes the target and holds it (reapplied at tick
+boundaries; state/pending after COMMIT, next at end of ONCE), `handle.release()`
+retains the last forced value, reset clears forces. Checked code may never touch a
+probe field or handle. SV strip is default; ports/bind observe per layer, force emits
+no SV input.
+
 ## 11. Synthesizable subset (`synth` marker, SV P0)
 
 SystemVerilog generation is unparked (spec §11 item 1, D1–D10 in

@@ -163,6 +163,12 @@ pub struct ProbeSnapshot {
     pub layer: String,
     pub type_name: String,
     pub leaves: Vec<TraceSignalDef>,
+    /// For an `rw` probe (force/release, Q7), full dotted path
+    /// of the storage target it forces (`<scope>.<field>` /
+    /// `<scope>.<field>[i]`); the forced value traces in FST
+    /// under that target's own signal name. `None` for a
+    /// read-only computed probe.
+    pub target: Option<String>,
 }
 
 /// Owned copy of everything an emitter needs from a live `Sim`.

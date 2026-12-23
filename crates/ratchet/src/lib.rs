@@ -174,6 +174,18 @@ impl<T: Copy> Pending<T> {
     pub fn __cl_trace_payload(&self) -> Option<&T> {
         self.payload.as_ref()
     }
+
+    /// Probe force (spec probe layers Q7): overwrite payload, set
+    /// valid, clear consumed -- bypassing the
+    /// set-on-valid-unconsumed fault, because a held force
+    /// re-injects every tick by design. Only generated
+    /// probe-apply code calls this.
+    #[doc(hidden)]
+    pub fn __cl_force_set(&mut self, v: T) {
+        self.payload = Some(v);
+        self.valid = true;
+        self.consumed = false;
+    }
 }
 
 impl<T: Copy> Default for Pending<T> {

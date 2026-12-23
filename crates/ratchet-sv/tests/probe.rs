@@ -182,3 +182,115 @@ fn ports_and_bind_sv_lints_clean() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- force/release (Q7): rw probes in SV ----------
+
+const SRC_RW: &str = r#"
+use ratchet::{cl_component, cl_impl, Next, Pending, Probe};
+
+#[cl_component(synth)]
+pub struct FetchCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(rw, layer = "debug", target = self.pc)]
+    pub pc_force: Probe<u64>,
+    #[probe(rw, layer = "debug", target = self.redir)]
+    pub redir_force: Probe<u64>,
+    #[probe(rw, layer = "perf", target = self.pc_next)]
+    pub next_force: Probe<u64>,
+}
+impl FetchCL {
+    pub fn construct(base: u64) -> Self { Self::cl_new(base) }
+}
+#[cl_impl]
+impl FetchCL {
+    #[callee(vis = bypass)]
+    pub fn redirect(&mut self, v: u64) { self.redir.set(v); }
+    #[once]
+    pub fn step(&mut self) {
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+"#;
+
+#[test]
+fn rw_strip_default_emits_nothing() {
+    let with = emit(&[SourceFile::new("fetch.rs", SRC_RW)], &cfg()).expect("emit rw strip");
+    let without =
+        emit(&[SourceFile::new("fetch.rs", SRC_NO_PROBE)], &cfg()).expect("emit plain");
+    assert_eq!(with.sv, without.sv, "rw strip = identical SV");
+    assert!(with.probe_ports.is_empty());
+    assert!(with.shapes.contains("probe-rw"), "{:?}", with.shapes);
+}
+
+#[test]
+fn rw_ports_observe_target_no_force_input() {
+    let out = emit(
+        &[SourceFile::new("fetch.rs", SRC_RW)],
+        &cfg().probe_layer("debug", ProbePolicy::Ports),
+    )
+    .expect("emit rw ports");
+    assert!(out.sv.contains("output logic [63:0] probe_pc_force"), "{}", out.sv);
+    assert!(out.sv.contains("probe_pc_force = pc_q;"), "{}", out.sv);
+    assert!(out.sv.contains("probe_redir_force ="), "{}", out.sv);
+    assert!(
+        out.sv.contains("rw target=pc (force: CL-sim only, no SV force input)"),
+        "{}",
+        out.sv
+    );
+    assert!(!out.sv.contains("force_en"), "no SV force input: {}", out.sv);
+    assert!(!out.sv.contains("probe_next_force"), "perf strips: {}", out.sv);
+    assert_eq!(out.probe_ports.len(), 2);
+    assert!(out.probe_ports.iter().all(|pp| pp.rw));
+    assert_eq!(out.probe_ports[0].target.as_deref(), Some("pc"));
+    assert_eq!(out.probe_ports[1].target.as_deref(), Some("redir"));
+    // Observation must not carry the peek fault assertion: the
+    // payload version is read directly.
+    assert!(
+        !out.sv.contains("peek() on invalid Pending slot redir\")\n            assert"),
+        "{}",
+        out.sv
+    );
+}
+
+#[test]
+fn rw_bind_observe_target() {
+    let out = emit(
+        &[SourceFile::new("fetch.rs", SRC_RW)],
+        &cfg().probe_layer("perf", ProbePolicy::Bind),
+    )
+    .expect("emit rw bind");
+    assert!(out.sv.contains("module FetchCL_probe_perf"), "{}", out.sv);
+    assert!(out.sv.contains("probe_next_force_w"), "{}", out.sv);
+    assert_eq!(out.probe_ports.len(), 1);
+    assert!(out.probe_ports[0].rw);
+    assert_eq!(out.probe_ports[0].target.as_deref(), Some("pc_next"));
+}
+
+#[test]
+fn rw_computed_expr_is_named_error() {
+    let src = SRC_RW.replace(
+        "target = self.pc)]",
+        "expr = self.pc + 1)]",
+    );
+    let err = emit(&[SourceFile::new("fetch.rs", &src)], &cfg())
+        .expect_err("rw + expr must error");
+    assert!(err.to_string().contains("not invertible"), "{err}");
+}
+
+#[test]
+fn rw_config_target_is_named_error() {
+    let src = SRC_RW.replace("target = self.pc)]", "target = self.base)]");
+    let err = emit(&[SourceFile::new("fetch.rs", &src)], &cfg())
+        .expect_err("rw config target must error");
+    assert!(err.to_string().contains("rw target"), "{err}");
+}

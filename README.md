@@ -4,7 +4,7 @@ Ratchet advances one tooth per cycle and cannot slip backward. The design
 began from an investigation of Anthropic's Rattle and is built on plain Rust.
 
 Prototype implementation of the Ratchet CL spec (docs/SPEC.md in this repo,
-v0.17, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
+v0.18, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
 syntactic summary derivation + elaborator with ambiguity rejection + tick simulator
 + FST waveform tracing (§9.1).
 
@@ -97,7 +97,7 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   (rustc_private, pinned nightly-2026-12-22 in
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
-  `docs/SPEC.md` — the language spec (v0.17). `docs/SV_EXPLORATION.md` —
+  `docs/SPEC.md` — the language spec (v0.18). `docs/SV_EXPLORATION.md` —
   SystemVerilog generation: synthesizable subset, lowering, D1–D10 rulings.
 - `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
   CL models with Ratchet.

@@ -84,6 +84,8 @@ run_fixture clean-interface   accept ""
 run_fixture forge-const       reject "Const<T> mint from a runtime value"
 run_fixture clean-probe       accept ""
 run_fixture probe-read        reject "Probe<T> read in checked code"
+run_fixture clean-rw-probe    accept ""
+run_fixture probe-force       reject "probe force/release"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

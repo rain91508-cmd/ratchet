@@ -839,12 +839,18 @@ pub enum Shape {
         ty: Ty,
         value: String,
     },
-    /// Declared probe (§1 probe layers): computed expr over
-    /// settled field versions; policy per layer at emission.
+    /// Declared probe (probe layers): computed expr over
+    /// settled field versions (read probe), or `rw` storage
+    /// target whose settled payload version is observed
+    /// (force/release Q7; force emits no SV input). Policy per
+    /// layer at emission.
     Probe {
         ty: Ty,
         layer: String,
-        expr: Expr,
+        expr: Option<Expr>,
+        rw: bool,
+        /// (target field, literal index) for `rw`.
+        target: Option<(String, Option<usize>)>,
     },
 }
 
@@ -1189,13 +1195,52 @@ pub fn build_model<'w>(
                 }
                 let ty = resolver.resolve_type(&args[0], &subst)?;
                 check_no_usize(&ty, &format!("probe field {}", fd.name))?;
-                let (layer, expr) = fd.probe.clone().ok_or_else(|| {
+                let pd = fd.probe.clone().ok_or_else(|| {
                     EmitError(format!(
-                        "probe field {}: #[probe] requires layer + expr",
+                        "probe field {}: #[probe] requires layer + expr (or rw + target)",
                         fd.name
                     ))
                 })?;
-                Shape::Probe { ty, layer, expr }
+                let target = match (&pd.target, pd.rw) {
+                    (Some(t), true) => {
+                        let (tname, tidx) = probe_target_place(t).ok_or_else(|| {
+                            EmitError(format!(
+                                "probe field {}: #[probe(rw, ...)] target must be self.<field> or self.<field>[<literal>] (probe force/release Q7)",
+                                fd.name
+                            ))
+                        })?;
+                        let tf = def
+                            .fields
+                            .iter()
+                            .find(|g| g.name == tname)
+                            .ok_or_else(|| {
+                                EmitError(format!(
+                                    "probe field {}: rw target `self.{tname}` names no field (probe force/release Q7)",
+                                    fd.name
+                                ))
+                            })?;
+                        match tf.class {
+                            FieldClass::State
+                            | FieldClass::Pending
+                            | FieldClass::Next => {}
+                            _ => {
+                                return err(format!(
+                                    "probe field {}: rw target `self.{tname}` is not #[state]/#[pending]/#[next] storage (probe force/release Q7)",
+                                    fd.name
+                                ))
+                            }
+                        }
+                        Some((tname, tidx))
+                    }
+                    _ => None,
+                };
+                Shape::Probe {
+                    ty,
+                    layer: pd.layer,
+                    expr: pd.expr,
+                    rw: pd.rw,
+                    target,
+                }
             }
             FieldClass::Plain => {
                 // Hierarchy check first for a precise P2 message.
@@ -15527,7 +15572,10 @@ impl<'w> Emitter<'w> {
                     self.shape("config-specialized");
                 }
                 Shape::Caller { .. } => {}
-                Shape::Probe { ty, layer, .. } => {
+                Shape::Probe { ty, layer, rw, .. } => {
+                    if *rw {
+                        self.shape("probe-rw");
+                    }
                     match self.probe_policy(layer) {
                         crate::ProbePolicy::Strip => self.shape("probe-strip"),
                         crate::ProbePolicy::Ports => {
@@ -15904,11 +15952,24 @@ impl<'w> Emitter<'w> {
     /// comb (Q8 ports/bind): the computed expr over settled
     /// field versions — state registers (post-COMMIT), final
     /// slot/next versions, config localparams — matching CL
-    /// end-of-tick sampling. Stripped layers emit nothing.
+    /// end-of-tick sampling. An `rw` probe (Q7) observes its
+    /// target's settled payload version directly (no peek/get
+    /// fault assertion: an invalid slot / uninit Poison shows
+    /// its stale payload register, where the CL handle samples
+    /// `None`); force itself is a CL-sim testbench action and
+    /// emits no SV force input (named exclusion). Stripped
+    /// layers emit nothing.
     fn lower_probes(&mut self) -> Result<(), EmitError> {
         let fields = self.model.fields.clone();
         for field in &fields {
-            let Shape::Probe { ty, layer, expr } = &field.shape else {
+            let Shape::Probe {
+                ty,
+                layer,
+                expr,
+                rw,
+                target: rw_target,
+            } = &field.shape
+            else {
                 continue;
             };
             let policy = self.probe_policy(layer);
@@ -15928,17 +15989,40 @@ impl<'w> Emitter<'w> {
                 self.model.subst.clone(),
             );
             env.self_type = Some(self.model.def.name.clone());
-            let v = self.lower_expr(expr, &mut env, Some(ty))?;
+            let v = match (expr, rw_target) {
+                (Some(expr), _) => self.lower_expr(expr, &mut env, Some(ty))?,
+                (None, Some((tname, tidx))) => {
+                    self.rw_probe_value(tname, *tidx, ty, &env)?
+                }
+                (None, None) => {
+                    return err(format!(
+                        "probe {}: neither expr nor rw target (probe layers)",
+                        field.name
+                    ))
+                }
+            };
             let v = self.coerce(v, ty)?;
             let target = match policy {
                 crate::ProbePolicy::Ports => format!("probe_{}", field.name),
                 crate::ProbePolicy::Bind => format!("probe_{}_w", field.name),
                 crate::ProbePolicy::Strip => unreachable!(),
             };
-            self.comment(&format!(
-                "probe {} layer={layer} policy={policy:?}",
-                field.name
-            ));
+            let target_disp = rw_target.as_ref().map(|(tname, tidx)| match tidx {
+                Some(i) => format!("{tname}[{i}]"),
+                None => tname.clone(),
+            });
+            if *rw {
+                self.comment(&format!(
+                    "probe {} layer={layer} policy={policy:?} rw target={} (force: CL-sim only, no SV force input)",
+                    field.name,
+                    target_disp.as_deref().unwrap_or("?")
+                ));
+            } else {
+                self.comment(&format!(
+                    "probe {} layer={layer} policy={policy:?}",
+                    field.name
+                ));
+            }
             self.line(format!("{target} = {};", v.expr));
             self.probe_ports.push(crate::ProbePort {
                 name: format!("probe_{}", field.name),
@@ -15946,9 +16030,74 @@ impl<'w> Emitter<'w> {
                 layer: layer.clone(),
                 width: ty.width(),
                 policy,
+                rw: *rw,
+                target: target_disp,
             });
         }
         Ok(())
+    }
+
+    /// Settled payload version of an `rw` probe target (Q7),
+    /// read without the peek/get fault assertion.
+    fn rw_probe_value(
+        &mut self,
+        tname: &str,
+        tidx: Option<usize>,
+        ty: &Ty,
+        env: &Env,
+    ) -> Result<Value, EmitError> {
+        let f = self
+            .field_clone(tname)
+            .ok_or_else(|| EmitError(format!("rw probe target field {tname} gone")))?;
+        let idx = Value::new(
+            int_literal(tidx.unwrap_or(0) as i128, 32),
+            Ty::Usize,
+        );
+        match &f.shape {
+            Shape::State { ty: sty, .. } => match (sty, tidx) {
+                (Ty::Array(elem, len), Some(_)) => {
+                    let (elem, len) = ((**elem).clone(), *len);
+                    let inner = match &elem {
+                        Ty::Poison(e) => (**e).clone(),
+                        _ => elem,
+                    };
+                    let var = self.state_var(&f);
+                    Ok(Value::new(
+                        self.elem_select(&var, &idx, &inner, len),
+                        inner,
+                    ))
+                }
+                (Ty::Poison(e), None) => {
+                    Ok(Value::new(self.state_var(&f), (**e).clone()))
+                }
+                _ => Ok(self.read_state_field(&f, env)),
+            },
+            Shape::Pending { elem, len, .. } => {
+                let (elem, len) = (elem.clone(), *len);
+                let (_, _, payload) = self.slot_vars(&f);
+                match payload {
+                    Some(pv) => Ok(Value::new(
+                        self.elem_select(&pv, &idx, &elem, len),
+                        elem,
+                    )),
+                    None => Ok(Value::new("1'b0", ty.clone())),
+                }
+            }
+            Shape::Next { elem, len, .. } => {
+                let (elem, len) = (elem.clone(), *len);
+                let (_, value) = self.next_vars(&f);
+                match value {
+                    Some(vv) => Ok(Value::new(
+                        self.elem_select(&vv, &idx, &elem, len),
+                        elem,
+                    )),
+                    None => Ok(Value::new("1'b0", ty.clone())),
+                }
+            }
+            _ => err(format!(
+                "rw probe target {tname} is not state/pending/next storage (probe force/release Q7)"
+            )),
+        }
     }
 
     fn assemble(
@@ -16305,6 +16454,38 @@ impl<'w> Emitter<'w> {
         }
         out.push_str("`default_nettype wire\n");
         Ok(out)
+    }
+}
+
+/// `self.<field>` / `self.<field>[<literal>]` place of an `rw`
+/// probe target (Q7), as (field, index).
+fn probe_target_place(expr: &Expr) -> Option<(String, Option<usize>)> {
+    match expr {
+        Expr::Field(fe) => {
+            let syn::Member::Named(m) = &fe.member else {
+                return None;
+            };
+            match &*fe.base {
+                Expr::Path(p) if p.path.is_ident("self") => {
+                    Some((m.to_string(), None))
+                }
+                _ => None,
+            }
+        }
+        Expr::Index(ie) => {
+            let idx = match &*ie.index {
+                Expr::Lit(l) => match &l.lit {
+                    syn::Lit::Int(i) => i.base10_parse::<usize>().ok()?,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let (name, None) = probe_target_place(&ie.expr)? else {
+                return None;
+            };
+            Some((name, Some(idx)))
+        }
+        _ => None,
     }
 }
 
