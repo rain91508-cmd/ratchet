@@ -13849,8 +13849,12 @@ impl<'w> Emitter<'w> {
                     }
                 }
                 // Drain/Slice/Iter/Batch/Poison/Array value
-                // methods and iterator adapters.
-                if let Some(rt) = self.infer_ty(&mc.receiver, env) {
+                // methods and iterator adapters. Infer the
+                // receiver type once and reuse it below:
+                // re-inferring per fallthrough arm makes
+                // long method chains exponential (3^n).
+                let receiver_ty = self.infer_ty(&mc.receiver, env);
+                if let Some(rt) = &receiver_ty {
                     let seq = match &rt {
                         Ty::Slice(elem, cap)
                         | Ty::Drain(elem, cap)
@@ -13956,7 +13960,7 @@ impl<'w> Emitter<'w> {
                 // Value methods with obvious result types.
                 match method.as_str() {
                     "unwrap" | "unwrap_or" | "expect" => {
-                        match self.infer_ty(&mc.receiver, env) {
+                        match receiver_ty.clone() {
                             Some(Ty::Option(elem)) => Some(*elem),
                             _ => None,
                         }
@@ -13999,7 +14003,7 @@ impl<'w> Emitter<'w> {
                         })
                         .map(|m| Ty::Bits { w: m as u32 }),
                     "concat" => {
-                        let a = self.infer_ty(&mc.receiver, env)?;
+                        let a = receiver_ty.clone()?;
                         let b = mc.args.first().and_then(|x| self.infer_ty(x, env))?;
                         match (a, b) {
                             (Ty::Bits { w: x }, Ty::Bits { w: y }) => {
@@ -14008,7 +14012,7 @@ impl<'w> Emitter<'w> {
                             _ => None,
                         }
                     }
-                    "get" => match self.infer_ty(&mc.receiver, env) {
+                    "get" => match receiver_ty.clone() {
                         Some(Ty::Bits { .. }) => Some(Ty::Bool),
                         Some(Ty::Array(elem, _)) => Some(Ty::Option(elem)),
                         _ => None,
@@ -14016,7 +14020,7 @@ impl<'w> Emitter<'w> {
                     // Plain method on a struct/enum value:
                     // declared return type.
                     _ => {
-                        if let Some(rt) = self.infer_ty(&mc.receiver, env) {
+                        if let Some(rt) = &receiver_ty {
                             let tname = match &rt {
                                 Ty::Struct { name, .. } | Ty::Enum { name, .. } => {
                                     Some(name.clone())
@@ -14039,7 +14043,7 @@ impl<'w> Emitter<'w> {
                                 }
                             }
                         }
-                        self.infer_ty(&mc.receiver, env)
+                        receiver_ty
                     }
                 }
             }

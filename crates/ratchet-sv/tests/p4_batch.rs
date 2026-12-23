@@ -1867,3 +1867,25 @@ impl ErrStage {
     assert!(e.contains("slice"), "{e}");
     eprintln!("p4_named_errors: 6 cases");
 }
+
+// Regression (SV P5 hang): infer_ty re-inferred the method
+// receiver in every fallthrough arm, making long method chains
+// (AdapterStage 22-long wrapping_add digest) exponential in
+// emit(). Guard with a wall-clock timeout so a recurrence
+// fails fast instead of stalling CI.
+#[test]
+fn emit_adapter_stage_no_exponential_infer() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let cfg = EmitConfig::new("AdapterStage");
+        let r = emit(&[SourceFile::new("p4_batch.rs", SRC)], &cfg)
+            .map(|e| e.sv.len())
+            .map_err(|e| e.to_string());
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(Ok(n)) => assert!(n > 0),
+        Ok(Err(e)) => panic!("emit failed: {e}"),
+        Err(_) => panic!("emit(AdapterStage) exceeded 30s: exponential infer_ty regression"),
+    }
+}
