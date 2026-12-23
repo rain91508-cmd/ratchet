@@ -1526,6 +1526,7 @@ enum FieldClassKind {
     Next,
     Caller,
     Plain,
+    Probe,
 }
 
 struct CompField {
@@ -1544,6 +1545,10 @@ struct CompField {
     /// (an embedded component, an aliased handle) would break
     /// existing models at definition time.
     const_cfg: bool,
+    /// `#[probe(layer = "...", expr = ...)]` (spec §1 probe
+    /// layers, ruled Q6/Q9): layer name + computed expression
+    /// evaluated end-of-tick. Only on Probe class fields.
+    probe: Option<(String, Expr)>,
 }
 
 pub struct CompStruct {
@@ -1601,6 +1606,7 @@ impl Parse for CompStruct {
             // proc macro on stable Rust.
             let mut class = FieldClassKind::Plain;
             let mut const_cfg = false;
+            let mut probe: Option<(String, Expr)> = None;
             let mut field_vis = None;
             let mut kept_attrs = Vec::new();
             let mut default = default;
@@ -1632,6 +1638,75 @@ impl Parse for CompStruct {
                         }
                     }
                     Some("const_cfg") => const_cfg = true,
+                    Some("probe") => {
+                        class = FieldClassKind::Probe;
+                        let mut layer: Option<String> = None;
+                        let mut expr: Option<Expr> = None;
+                        for (key, value) in parse_attr_args(&attr)? {
+                            match key.to_string().as_str() {
+                                "layer" => {
+                                    let v = value.ok_or_else(|| {
+                                        Error::new_spanned(&key, "layer requires a string literal")
+                                    })?;
+                                    match &v {
+                                        Expr::Lit(l) => match &l.lit {
+                                            syn::Lit::Str(s) => layer = Some(s.value()),
+                                            _ => {
+                                                return Err(Error::new_spanned(
+                                                    &v,
+                                                    "probe layer must be a string literal (flat layer names, spec §1 Q9)",
+                                                ))
+                                            }
+                                        },
+                                        _ => {
+                                            return Err(Error::new_spanned(
+                                                &v,
+                                                "probe layer must be a string literal (flat layer names, spec §1 Q9)",
+                                            ))
+                                        }
+                                    }
+                                }
+                                "expr" => {
+                                    expr = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(&key, "expr requires an expression")
+                                    })?);
+                                }
+                                other => {
+                                    return Err(Error::new_spanned(
+                                        &key,
+                                        format!(
+                                            "unknown #[probe] argument `{other}` (expected layer = \"...\" and expr = ...)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        let layer = layer.ok_or_else(|| {
+                            Error::new(
+                                f_name.span(),
+                                "#[probe] requires layer = \"...\" (flat layer name, spec §1 probe layers Q9)",
+                            )
+                        })?;
+                        if layer.is_empty()
+                            || !layer
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            return Err(Error::new(
+                                f_name.span(),
+                                format!(
+                                    "probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; spec §1 Q9)"
+                                ),
+                            ));
+                        }
+                        let expr = expr.ok_or_else(|| {
+                            Error::new(
+                                f_name.span(),
+                                "#[probe] requires expr = ... (computed probe, spec §1 Q6): the expression is evaluated end-of-tick against the settled component",
+                            )
+                        })?;
+                        probe = Some((layer, expr));
+                    }
                     Some("next") => class = FieldClassKind::Next,
                     Some("caller") => class = FieldClassKind::Caller,
                     Some("pending") => {
@@ -1653,6 +1728,12 @@ impl Parse for CompStruct {
                     _ => kept_attrs.push(attr),
                 }
             }
+            if probe.is_some() && inner_of(&ty, "Probe").is_none() {
+                return Err(Error::new(
+                    f_name.span(),
+                    "#[probe] field must have type Probe<T> (spec §1 probe layers): Probe<T> is not T, carries no arithmetic, and is sampled end-of-tick into a typed ProbeHandle<T>",
+                ));
+            }
             if const_cfg && class != FieldClassKind::Plain {
                 return Err(Error::new(
                     f_name.span(),
@@ -1669,6 +1750,7 @@ impl Parse for CompStruct {
                 default,
                 uninit,
                 const_cfg,
+                probe,
             });
         }
         Ok(CompStruct { attrs, vis, name, generics, fields, synth: SynthKind::None })
@@ -2664,7 +2746,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Plain => wiring.iter().any(|w| w == "Caller"),
                 FieldClassKind::State
                 | FieldClassKind::Pending
-                | FieldClassKind::Next => true,
+                | FieldClassKind::Next
+                | FieldClassKind::Probe => true,
             };
             if bad {
                 return Err(Error::new_spanned(
@@ -2689,8 +2772,9 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         // child component). Alias-hidden forms are the driver's
         // resolved-type walk.
         if comp.synth != SynthKind::None {
-            let exempt = f.class == FieldClassKind::Plain
-                && !handle_types_in(&f.ty.to_token_stream()).is_empty();
+            let exempt = (f.class == FieldClassKind::Plain
+                && !handle_types_in(&f.ty.to_token_stream()).is_empty())
+                || f.class == FieldClassKind::Probe;
             if !exempt {
                 if let Some(b) = synth_banned_in(&f.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
@@ -2741,7 +2825,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 if f.default.is_some() || f.uninit {
                     return Err(Error::new_spanned(
                         &f.name,
-                        "only #[state] fields carry defaults (§1)",
+                        "only #[state] fields carry defaults (§1); #[probe] fields carry layer + expr in the attribute",
                     ));
                 }
             }
@@ -2766,6 +2850,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Next => "next",
                 FieldClassKind::Caller => "caller",
                 FieldClassKind::Plain => "plain",
+                FieldClassKind::Probe => "probe",
             };
             let marker = format_ident!("field_{}", class_name);
             quote!(
@@ -2839,6 +2924,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 let n = &f.name;
                 quote!(#n)
             }
+            FieldClassKind::Probe => quote!(::ratchet::Probe::__cl_new()),
         }
     };
     let inits: Vec<TokenStream2> = comp
@@ -2955,6 +3041,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Next => quote!(::ratchet::FieldClass::Next),
                 FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
                 FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
+                FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
             };
             let fvis = match f.field_vis {
                 Some(v) => {
@@ -2978,6 +3065,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 quote!(None)
             };
             let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
+            let probe_layer = match &f.probe {
+                Some((layer, _)) => quote!(Some(#layer.to_string())),
+                None => quote!(None),
+            };
             let fty = &f.ty;
             let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
             quote!({
@@ -2992,6 +3083,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     handle: !__cl_embedded.is_empty(),
                     embedded: __cl_embedded,
                     layout: { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#fty>::new().__cl_layout() },
+                    probe_layer: #probe_layer,
                 }
             })
         })
@@ -3027,6 +3119,54 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
     }
 
+    // Probe registration (§1 probe layers): one registry entry
+    // per #[probe] field. The evaluator method is marked
+    // action_probe for the driver (checked code: probe reads
+    // inside the expr itself reject, synth subset applies); the
+    // sampling closure is unmarked glue that stores the result.
+    let trace_bound_probe = trace_bound_params(&comp.generics);
+    let mut probe_regs: Vec<TokenStream2> = Vec::new();
+    let mut probe_methods: Vec<TokenStream2> = Vec::new();
+    for f in &comp.fields {
+        let Some((layer, expr)) = &f.probe else { continue };
+        let n = &f.name;
+        let fname = f.name.to_string();
+        let inner = inner_of(&f.ty, "Probe").expect("probe type checked at parse");
+        let eval_name = format_ident!("__cl_probe_{}", fname.trim_start_matches("r#"));
+        probe_methods.push(quote!(
+            #[doc(hidden)]
+            #[cfg_attr(ratchet_driver, ratchet_cl::action_probe)]
+            pub fn #eval_name(&self) -> #inner {
+                #expr
+            }
+        ));
+        let path = quote!(path);
+        let out = quote!(out);
+        let describe = describe_dispatch(&inner, &trace_bound_probe, &path, &out);
+        probe_regs.push(quote!({
+            let rc_probe = rc.clone();
+            let rc_cell = rc.clone();
+            reg.probe(
+                comp,
+                #fname,
+                #layer,
+                ::std::rc::Rc::new(move || {
+                    let __cl_v = rc_probe.borrow().#eval_name();
+                    rc_probe.borrow().#n.__cl_store(__cl_v);
+                }),
+                rc_cell.borrow().#n.__cl_cell()
+                    as ::std::rc::Rc<dyn ::std::any::Any>,
+                ::std::any::type_name::<#inner>().to_string(),
+                ::std::rc::Rc::new(
+                    move |path: &mut ::std::vec::Vec<::std::string::String>,
+                          out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                        #describe
+                    },
+                ),
+            );
+        }));
+    }
+
     // Waveform-trace metadata per field (§9.1).
     let trace_bound = trace_bound_params(&comp.generics);
     let trace_fields: Vec<TokenStream2> = comp
@@ -3039,7 +3179,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     // #[cl_impl] (which cannot see this struct): 0 state, 1 pending,
     // 2 next, 3 caller, 4 plain own field, 5 plain field whose type
     // spells a subcomponent handle / method reference (directly, in
-    // a container, or nested in a spelled generic argument). Action
+    // a container, or nested in a spelled generic argument),
+    // 6 probe field. Action
     // touches assert against these at compile time; alias-hidden and
     // plain-struct-nested handles are the driver/elaboration
     // backstops' resolved-type checks.
@@ -3059,6 +3200,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                         5
                     }
                 }
+                FieldClassKind::Probe => 6,
             };
             let cname = format_ident!(
                 "__CL_FIELD_CLASS_{}",
@@ -3171,6 +3313,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             }
 
             #(#cfg_accessors)*
+            #(#probe_methods)*
 
             #[doc(hidden)]
             pub fn __cl_reset(&mut self) {
@@ -3208,6 +3351,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     ::std::rc::Rc::new(move || rc_clear.borrow_mut().__cl_clear()),
                 );
                 #(#caller_regs)*
+                #(#probe_regs)*
                 comp
             }
         }
@@ -3529,7 +3673,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             );
             let (cond, msg) = match touch {
                 TouchKind::Touch => (
-                    quote!(Self::#class_const != 5 && Self::#class_const != 3),
+                    quote!(Self::#class_const != 5 && Self::#class_const != 3 && Self::#class_const != 6),
                     format!(
                         "interface-only access (§3): `{mname_str}` touches field \
                          `{field}` directly in an action body, but `{field}` is a \
@@ -3538,7 +3682,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                          interface (call/try_call/rdy) — for observability add a \
                          query #[callee] on the child and call it through a caller \
                          field, or read the child from testbench code via borrow(); \
-                         construct/bind code may touch handles"
+                         construct/bind code may touch handles; a #[probe] field                          (probe layers, §1) likewise may not be read in checked                          code — probes are observation only and never feed design                          logic; read the sampled value from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample()"
                     ),
                 ),
                 TouchKind::Control => (
@@ -5242,6 +5386,97 @@ mod tests {
             .err()
             .expect("expansion must fail")
             .to_string()
+    }
+
+    #[test]
+    fn probe_field_parse_and_errors() {
+        // Probe layers (§1 Q6/Q9): separate computed field,
+        // flat layer string, Probe<T> type, no defaults.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub pc: u64,
+                pub base: u64,
+                #[probe(layer = "debug", expr = self.pc + self.base)]
+                pub pc_probe: Probe<u64>,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("probe expansion ok")
+            .to_string();
+        assert!(out.contains("__cl_probe_pc_probe"), "{out}");
+        assert!(out.contains("field_probe"), "{out}");
+        assert!(out.contains("Probe"), "{out}");
+
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(expr = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "layer",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug")]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "expr",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "de bug", expr = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "flat",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug", expr = self.pc)]
+                        pub p: u64,
+                    }
+                ),
+                "Probe<T>",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug", expr = self.pc, default = 0)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "probe",
+            ),
+        ] {
+            // Parse-time and expansion-time errors both surface
+            // as the compile error a user sees.
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
     }
 
     #[test]
@@ -7243,6 +7478,13 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
     if f.class == FieldClassKind::Caller {
         return None;
     }
+    // Probe fields are not FST signals (§1/§9.1): the design
+    // signals they compute from are traced as themselves; the
+    // probe value is observable via ProbeHandle and named in the
+    // design snapshot / KDB layer grouping.
+    if f.class == FieldClassKind::Probe {
+        return None;
+    }
     if f.class == FieldClassKind::Plain && type_contains(&f.ty, "CompHandle") {
         return None;
     }
@@ -7306,6 +7548,7 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
         FieldClassKind::Next => quote!(::ratchet::FieldClass::Next),
         FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
         FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
+        FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
     };
     Some(quote!(::ratchet::FieldTrace {
         name: ::std::string::String::from(#fname),

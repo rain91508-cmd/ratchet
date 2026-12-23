@@ -748,6 +748,13 @@ pub enum Shape {
         ty: Ty,
         value: String,
     },
+    /// Declared probe (§1 probe layers): computed expr over
+    /// settled field versions; policy per layer at emission.
+    Probe {
+        ty: Ty,
+        layer: String,
+        expr: Expr,
+    },
 }
 
 #[derive(Clone)]
@@ -1064,6 +1071,24 @@ pub fn build_model<'w>(
                     uninit: fd.uninit || poison,
                     default: fd.default.clone(),
                 }
+            }
+            FieldClass::Probe => {
+                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                if head != "Probe" || args.len() != 1 {
+                    return err(format!(
+                        "probe field {}: type must be Probe<T>",
+                        fd.name
+                    ));
+                }
+                let ty = resolver.resolve_type(&args[0], &subst)?;
+                check_no_usize(&ty, &format!("probe field {}", fd.name))?;
+                let (layer, expr) = fd.probe.clone().ok_or_else(|| {
+                    EmitError(format!(
+                        "probe field {}: #[probe] requires layer + expr",
+                        fd.name
+                    ))
+                })?;
+                Shape::Probe { ty, layer, expr }
             }
             FieldClass::Plain => {
                 // Hierarchy check first for a precise P2 message.
@@ -1865,6 +1890,11 @@ pub fn class_filter(sum: &mut BodySummary, model: &CompModel) {
                     ..Default::default()
                 };
             }
+            Some(FieldClass::Probe) => {
+                // Probe touches in a body are rejected at lowering
+                // by name; summaries carry nothing for them.
+                *ops = Ops::default();
+            }
             Some(FieldClass::State) => {
                 let read = ops.state_read || ops.peek || ops.valid_test;
                 let write = ops.state_write || ops.set;
@@ -2100,6 +2130,7 @@ pub struct Emitter<'w> {
     /// Leaf-binding table (C3), built from the model before
     /// assembly; drives the `obs_*` ports when exposed.
     pub signals: Vec<VersionSignal>,
+    pub probe_ports: Vec<crate::ProbePort>,
 }
 
 pub fn is_simple_expr(e: &str) -> bool {
@@ -3414,6 +3445,10 @@ impl<'w> Emitter<'w> {
                     }
                     FieldClass::Next => self.next_op(&f, idx.clone(), "peek", &[], env),
                     FieldClass::Caller => err("bare caller field value"),
+                    FieldClass::Probe => err(format!(
+                        "probe field {} read in checked code (probe layers, spec §1): probes are observation only",
+                        f.name
+                    )),
                 }
             }
         }
@@ -3460,6 +3495,9 @@ impl<'w> Emitter<'w> {
                         FieldClass::Caller => {
                             err("bare caller field value (use call/try_call/rdy)")
                         }
+                        FieldClass::Probe => err(format!(
+                            "probe field {name} read in checked code (probe layers, spec §1): probes are observation only and never feed design logic"
+                        )),
                     };
                 }
             }
@@ -6714,6 +6752,10 @@ impl<'w> Emitter<'w> {
                         }
                     }
                     FieldClass::Next => self.next_op(&field, idx, &method, &args, env),
+                    FieldClass::Probe => err(format!(
+                        "probe field {} method {method} in checked code (probe layers, spec §1): probes are observation only",
+                        field.name
+                    )),
                     FieldClass::Caller => {
                         if method == "len" {
                             // Caller-array shape read: elaboration
@@ -10132,6 +10174,7 @@ pub fn field_full_ty(f: &Field) -> Ty {
             }
         }
         Shape::Plain { ty, .. } => ty.clone(),
+        Shape::Probe { ty, .. } => ty.clone(),
     }
 }
 
@@ -10611,7 +10654,7 @@ impl<'w> Emitter<'w> {
                                         }
                                         _ => Ty::Unit,
                                     },
-                                    FieldClass::Caller => Ty::Unit,
+                                    FieldClass::Caller | FieldClass::Probe => Ty::Unit,
                                 });
                             }
                         }
@@ -11079,6 +11122,7 @@ impl Field {
             FieldClass::Next => "#[next]",
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
+            FieldClass::Probe => "#[probe]",
         }
     }
 }
@@ -15376,6 +15420,23 @@ impl<'w> Emitter<'w> {
                     self.shape("config-specialized");
                 }
                 Shape::Caller { .. } => {}
+                Shape::Probe { ty, layer, .. } => {
+                    match self.probe_policy(layer) {
+                        crate::ProbePolicy::Strip => self.shape("probe-strip"),
+                        crate::ProbePolicy::Ports => {
+                            self.shape("probe-ports");
+                        }
+                        crate::ProbePolicy::Bind => {
+                            self.shape("probe-bind");
+                            if ty.width() > 0 {
+                                self.decl(
+                                    &format!("probe_{}_w", field.name),
+                                    ty.width(),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -15724,6 +15785,65 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    pub fn probe_policy(&self, layer: &str) -> crate::ProbePolicy {
+        self.cfg
+            .probe_policy
+            .get(layer)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Lower probe observation assigns at the end of the ONCE
+    /// comb (Q8 ports/bind): the computed expr over settled
+    /// field versions — state registers (post-COMMIT), final
+    /// slot/next versions, config localparams — matching CL
+    /// end-of-tick sampling. Stripped layers emit nothing.
+    fn lower_probes(&mut self) -> Result<(), EmitError> {
+        let fields = self.model.fields.clone();
+        for field in &fields {
+            let Shape::Probe { ty, layer, expr } = &field.shape else {
+                continue;
+            };
+            let policy = self.probe_policy(layer);
+            if policy == crate::ProbePolicy::Strip {
+                continue;
+            }
+            if ty.width() == 0 {
+                self.notes.push(format!(
+                    "probe {} (layer {layer}): zero-width value, no observation port",
+                    field.name
+                ));
+                continue;
+            }
+            let mut env = Env::new(
+                &format!("probe_{}", field.name),
+                &format!("probe {}", field.name),
+                self.model.subst.clone(),
+            );
+            env.self_type = Some(self.model.def.name.clone());
+            let v = self.lower_expr(expr, &mut env, Some(ty))?;
+            let v = self.coerce(v, ty)?;
+            let target = match policy {
+                crate::ProbePolicy::Ports => format!("probe_{}", field.name),
+                crate::ProbePolicy::Bind => format!("probe_{}_w", field.name),
+                crate::ProbePolicy::Strip => unreachable!(),
+            };
+            self.comment(&format!(
+                "probe {} layer={layer} policy={policy:?}",
+                field.name
+            ));
+            self.line(format!("{target} = {};", v.expr));
+            self.probe_ports.push(crate::ProbePort {
+                name: format!("probe_{}", field.name),
+                field: field.name.clone(),
+                layer: layer.clone(),
+                width: ty.width(),
+                policy,
+            });
+        }
+        Ok(())
+    }
+
     fn assemble(
         &mut self,
         module_name: &str,
@@ -15762,6 +15882,16 @@ impl<'w> Emitter<'w> {
                         ));
                     }
                 }
+            }
+        }
+        for pp in &self.probe_ports {
+            if pp.policy == crate::ProbePolicy::Ports {
+                decls.push(format!(
+                    "    output {} {} // probe layer={}",
+                    logic_decl(pp.width),
+                    pp.name,
+                    pp.layer
+                ));
             }
         }
         out.push_str(&decls.join(",\n"));
@@ -16031,7 +16161,42 @@ impl<'w> Emitter<'w> {
             out.push_str("    /*verilator lint_on SYNCASYNCNET*/\n");
             out.push_str("`endif\n");
         }
-        out.push_str("\nendmodule\n`default_nettype wire\n");
+        out.push_str("\nendmodule\n");
+        // Bind-policy probe layers (Q8): one bind module per
+        // layer observing the internal probe wires.
+        let mut bind_layers: Vec<String> = Vec::new();
+        for pp in &self.probe_ports {
+            if pp.policy == crate::ProbePolicy::Bind
+                && !bind_layers.contains(&pp.layer)
+            {
+                bind_layers.push(pp.layer.clone());
+            }
+        }
+        for layer in &bind_layers {
+            let ports: Vec<&crate::ProbePort> = self
+                .probe_ports
+                .iter()
+                .filter(|pp| pp.policy == crate::ProbePolicy::Bind && &pp.layer == layer)
+                .collect();
+            out.push_str(&format!(
+                "\n// Probe bind layer={layer} (observation only).\nmodule {module_name}_probe_{layer} (\n"
+            ));
+            let decls: Vec<String> = ports
+                .iter()
+                .map(|pp| format!("    input {} {}", logic_decl(pp.width), pp.name))
+                .collect();
+            out.push_str(&decls.join(",\n"));
+            out.push_str("\n);\nendmodule\n");
+            let conns: Vec<String> = ports
+                .iter()
+                .map(|pp| format!(".{}({}_w)", pp.name, pp.name))
+                .collect();
+            out.push_str(&format!(
+                "bind {module_name} {module_name}_probe_{layer} u_probe_{layer} ({});\n",
+                conns.join(", ")
+            ));
+        }
+        out.push_str("`default_nettype wire\n");
         Ok(out)
     }
 }
@@ -16245,6 +16410,36 @@ fn emit_component_pass(
         }
     }
     let (model, resolver) = build_model(world, cfg)?;
+    {
+        let declared: std::collections::BTreeSet<&str> = model
+            .fields
+            .iter()
+            .filter_map(|f| match &f.shape {
+                Shape::Probe { layer, .. } => Some(layer.as_str()),
+                _ => None,
+            })
+            .collect();
+        for layer in cfg.probe_policy.keys() {
+            if !declared.contains(layer.as_str()) {
+                return err(format!(
+                    "probe policy names undeclared layer `{layer}` on {}; declared layers: [{}] (probe layers, spec §1 Q8/Q9)",
+                    cfg.component,
+                    declared.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        if model.def.component == Some(SynthClass::Blackbox)
+            && cfg
+                .probe_policy
+                .values()
+                .any(|p| *p != crate::ProbePolicy::Strip)
+        {
+            return err(format!(
+                "{} is blackbox: probe ports/bind policy cannot lower a computed expr over an external body; strip probes or emit the synth component (probe layers, spec §1 Q8)",
+                cfg.component
+            ));
+        }
+    }
     if model.def.component == Some(SynthClass::Blackbox) {
         return emit_blackbox(world, cfg, &model);
     }
@@ -16323,6 +16518,7 @@ fn emit_component_pass(
         notes: Vec::new(),
         inline_stack: Vec::new(),
         signals: Vec::new(),
+        probe_ports: Vec::new(),
     };
     emitter.shape("async-reset");
     emitter.shape("schedule-versioned-signals");
@@ -16420,6 +16616,7 @@ fn emit_component_pass(
             ));
         }
     }
+    emitter.lower_probes()?;
     emitter.emit_port_assigns(Phase::Once);
     let once_lines = std::mem::take(&mut emitter.lines);
     emitter.phase = Phase::Commit;
@@ -16468,6 +16665,7 @@ fn emit_component_pass(
         schedule: schedule_names,
         notes: emitter.notes.clone(),
         signals: emitter.signals.clone(),
+        probe_ports: emitter.probe_ports.clone(),
     })
 }
 
@@ -16643,6 +16841,7 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
             "blackbox: body is external; stub assigns keep the shell elaborable".to_string(),
         ],
         signals: Vec::new(),
+        probe_ports: Vec::new(),
     })
 }
 
@@ -17135,7 +17334,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                     }
                 }
             }
-            Shape::Caller { .. } | Shape::Plain { .. } => {}
+            Shape::Caller { .. } | Shape::Plain { .. } | Shape::Probe { .. } => {}
         }
     }
     if expose {

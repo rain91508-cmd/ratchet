@@ -16,6 +16,7 @@ pub enum FieldClass {
     Next,
     Caller,
     Plain,
+    Probe,
 }
 
 #[derive(Clone)]
@@ -26,6 +27,11 @@ pub struct FieldDef {
     pub vis: Option<Vis>,
     pub default: Option<Expr>,
     pub uninit: bool,
+    /// `#[probe(layer = "...", expr = ...)]` (spec §1 probe
+    /// layers): layer name + computed expression. Emission
+    /// policy per layer is an `EmitConfig` argument (strip
+    /// default, ports/bind per layer, ruled Q8).
+    pub probe: Option<(String, Expr)>,
 }
 
 #[derive(Clone)]
@@ -149,6 +155,7 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
     let mut vis = None;
     let mut default = None;
     let mut uninit = false;
+    let mut probe: Option<(String, Expr)> = None;
     for attr in &f.attrs {
         match attr_name(attr).as_str() {
             "state" => {
@@ -181,6 +188,61 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
             }
             "next" => class = FieldClass::Next,
             "caller" => class = FieldClass::Caller,
+            "probe" => {
+                class = FieldClass::Probe;
+                let mut layer: Option<String> = None;
+                let mut expr: Option<Expr> = None;
+                for part in split_top_level_pub(attr_tokens(attr)) {
+                    let toks: Vec<_> = part.into_iter().collect();
+                    let pos = toks.iter().position(|t| {
+                        matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
+                    });
+                    let Some(pos) = pos else { continue };
+                    let key: proc_macro2::TokenStream =
+                        toks[..pos].iter().cloned().collect();
+                    let rhs: proc_macro2::TokenStream =
+                        toks[pos + 1..].iter().cloned().collect();
+                    match key.to_string().trim() {
+                        "layer" => {
+                            let e: Expr = syn::parse2(rhs).map_err(|e| {
+                                EmitError(format!("field {name}: bad probe layer: {e}"))
+                            })?;
+                            match &e {
+                                Expr::Lit(l) => match &l.lit {
+                                    syn::Lit::Str(v) => layer = Some(v.value()),
+                                    _ => {
+                                        return Err(EmitError(format!(
+                                            "field {name}: probe layer must be a string literal"
+                                        )))
+                                    }
+                                },
+                                _ => {
+                                    return Err(EmitError(format!(
+                                        "field {name}: probe layer must be a string literal"
+                                    )))
+                                }
+                            }
+                        }
+                        "expr" => {
+                            expr = Some(syn::parse2::<Expr>(rhs).map_err(|e| {
+                                EmitError(format!("field {name}: bad probe expr: {e}"))
+                            })?);
+                        }
+                        other => {
+                            return Err(EmitError(format!(
+                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr)"
+                            )))
+                        }
+                    }
+                }
+                let layer = layer.ok_or_else(|| {
+                    EmitError(format!("field {name}: #[probe] requires layer = \"...\""))
+                })?;
+                let expr = expr.ok_or_else(|| {
+                    EmitError(format!("field {name}: #[probe] requires expr = ..."))
+                })?;
+                probe = Some((layer, expr));
+            }
             _ => {}
         }
     }
@@ -191,6 +253,7 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
         vis,
         default,
         uninit,
+        probe,
     })
 }
 

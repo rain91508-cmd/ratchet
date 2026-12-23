@@ -996,6 +996,12 @@ enum FieldKind {
     Caller { arg: Ty, ret: Ty, family: Option<usize> },
     /// Plain field: config-specialized value type if known.
     Plain { ty: Option<Ty> },
+    /// Probe field (§1 probe layers): observation only, excluded
+    /// from the transition system — no state variable, no
+    /// schedule touch, no property leaf. Referencing it in a
+    /// body/property is a named refusal (checked code may not
+    /// read probes; the macro/driver layers reject it first).
+    Probe { ty: Ty },
 }
 
 #[derive(Clone)]
@@ -1935,6 +1941,7 @@ fn parse_field(
             }
             "next" => class = "next",
             "caller" => class = "caller",
+            "probe" => class = "probe",
             _ => {}
         }
     }
@@ -1970,6 +1977,15 @@ fn parse_field(
             FieldKind::Next { ty: resolve_ty(inner, cfg, subst, world)? }
         }
         "caller" => parse_caller_field(&name, &f.ty, cfg, subst, world)?,
+        "probe" => {
+            let (outer, tys, _) = generic_parts(&f.ty)
+                .ok_or_else(|| format!("field {name}: probe type"))?;
+            if outer != "Probe" {
+                return err(format!("field {name}: expected Probe<T>, got {outer}"));
+            }
+            let inner = tys.first().ok_or("Probe without type argument")?;
+            FieldKind::Probe { ty: resolve_ty(inner, cfg, subst, world)? }
+        }
         _ => {
             // Plain field: hierarchy handles refuse by name;
             // config-specialized values are supported.
@@ -5199,6 +5215,9 @@ impl<'a> Lower<'a> {
                     FieldKind::Caller { .. } => err(format!(
                         "bare #[caller] field {member} read outside formal subset (named refusal)"
                     )),
+                    FieldKind::Probe { .. } => err(format!(
+                        "probe field {member} read in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
+                    )),
                 };
             }
         }
@@ -6128,6 +6147,11 @@ impl<'a> Lower<'a> {
                         cond,
                     )?;
                     return self.value_method(base, None, &mname, mc, cond);
+                }
+                FieldKind::Probe { .. } => {
+                    return err(format!(
+                        "probe field {field} method {mname} in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
+                    ));
                 }
             }
         }
@@ -8554,7 +8578,7 @@ fn contract_census(
                     );
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } => {}
+            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
     census
@@ -8877,7 +8901,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     );
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } => {}
+            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
 
@@ -9675,6 +9699,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Caller { family: Some(_), .. } => "caller-family",
             FieldKind::Caller { .. } => "caller-env",
             FieldKind::Plain { .. } => "plain-config-field",
+            FieldKind::Probe { .. } => "probe-field",
         };
         lower.shapes.insert(shape.to_string());
     }

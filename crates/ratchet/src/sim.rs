@@ -2,7 +2,8 @@
 
 use crate::design::{
     ActionSnapshot, CallerFieldSnapshot, ComponentSnapshot, DesignSnapshot, FieldSnapshot,
-    InterfacePart, InterfaceSignal, InterfaceSnapshot, MethodSnapshot, ScheduleStep,
+    InterfacePart, InterfaceSignal, InterfaceSnapshot, MethodSnapshot, ProbeSnapshot,
+    ScheduleStep,
 };
 use crate::summary::{
     ActionKind, CallForm, CallerState, Elem, EmbeddedRef, FieldClass, Registrar, SlotRef,
@@ -14,7 +15,7 @@ use crate::trace::{
 };
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
 use crate::tap::{TapEvent, TapQueue, TapRecorder};
-use crate::{Caller, ClActions, ClComponent, Const, TapReceiver, Target};
+use crate::{Caller, ClActions, ClComponent, Const, ProbeHandle, TapReceiver, Target};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -524,6 +525,16 @@ fn resolve(
                     reg.comps[comp].name
                 ));
             }
+            if info.class == FieldClass::Probe {
+                return err(format!(
+                    "{ctx}: probe layers (§1): checked code touches #[probe] \
+                     field `{field}` of {}; probes are observation only and \
+                     never feed design logic — read the sampled value from \
+                     testbench code via Sim::probe::<T>(...) \
+                     ProbeHandle::sample()",
+                    reg.comps[comp].name
+                ));
+            }
             if info.class == FieldClass::Caller && *form == Form::Touch {
                 return err(format!(
                     "{ctx}: interface-only access (§3): action touches #[caller] \
@@ -620,6 +631,12 @@ fn resolve(
             // on plain/caller arrays it is elaboration-time shape.
             FieldClass::State => out.state_reads.push((comp, r.field.clone())),
             FieldClass::Caller | FieldClass::Plain => {}
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): control read of #[probe] field `{}`; probes are observation only",
+                    r.field
+                ))
+            }
         }
     }
     for r in &s.takes {
@@ -694,6 +711,11 @@ fn resolve(
                 elem: None,
             }),
             FieldClass::Caller | FieldClass::Plain => {}
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
+                ))
+            }
         }
     }
     for f in &s.field_writes {
@@ -715,6 +737,11 @@ fn resolve(
                 ))
             }
             FieldClass::Plain => out.plain_writes.push((comp, f.clone())),
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): assignment to #[probe] field `{f}`; probe values are computed by the declared expr, sampled end-of-tick"
+                ))
+            }
         }
     }
     for f in &s.helper_ref {
@@ -732,6 +759,11 @@ fn resolve(
                 elem: None,
             }),
             FieldClass::Caller | FieldClass::Plain => {}
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
+                ))
+            }
         }
     }
     for f in &s.helper_mut {
@@ -760,6 +792,11 @@ fn resolve(
             FieldClass::Caller | FieldClass::Plain => {
                 out.plain_writes.push((comp, f.clone()))
             }
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): &mut helper reference to #[probe] field `{f}` in checked code; probes are observation only"
+                ))
+            }
         }
     }
     for r in &s.helper_writes {
@@ -782,6 +819,12 @@ fn resolve(
                 ))
             }
             FieldClass::Plain => out.plain_writes.push((comp, r.field.clone())),
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): &mut helper write to #[probe] field `{}` in checked code; probes are observation only",
+                    r.field
+                ))
+            }
         }
     }
     for r in &s.helper_mut_fields {
@@ -1253,6 +1296,10 @@ pub struct Sim {
     /// Gate applied to a trace started later / mirrored into the
     /// active trace's call-capture gate.
     trace_gate: bool,
+    /// Probe layer toggles (§1 probe layers, Q9 flat registry):
+    /// layer name -> sampling enabled. Absent = enabled (default);
+    /// `set_layer` validates against the declared registry.
+    layers: HashMap<String, bool>,
 }
 
 /// One bound callee method instance's trace signals:
@@ -1366,6 +1413,7 @@ impl Sim {
             cycle_cell: Rc::new(Cell::new(0)),
             trace: None,
             trace_gate: true,
+            layers: HashMap::new(),
         }
     }
 
@@ -2977,6 +3025,10 @@ impl Sim {
                 }
             }
         }
+        // End-of-tick probe sampling (§1): computed exprs against
+        // the settled component, enabled layers only. Probes are
+        // sinks — no schedule edge, no touch-set entry.
+        self.sample_probes();
         // End-of-tick trace sample (§9.1): after COMMIT + ONCE settle.
         let cycle = self.cycle;
         self.trace_sample(cycle);
@@ -2993,6 +3045,7 @@ impl Sim {
         for comp in &self.reg.comps {
             (comp.reset)();
         }
+        self.sample_probes();
         let cycle = self.cycle;
         self.trace_sample(cycle);
         self.cycle += 1;
@@ -3158,6 +3211,78 @@ impl Sim {
         }
     }
 
+    /// Declared probe layers (§1, Q9 flat registry): every layer
+    /// name declared by a `#[probe]` field in this design, sorted.
+    pub fn layers(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.reg.probes.iter().map(|p| p.layer.clone()).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Enable/disable end-of-tick sampling for one probe layer
+    /// (§1). Layers are enabled by default; disabling stops the
+    /// computed-expr evaluation cost and leaves handle values
+    /// stale. An undeclared layer name is a named error listing
+    /// the registry — a typo must not silently disable nothing.
+    pub fn set_layer(&mut self, layer: &str, on: bool) {
+        let known = self.layers();
+        assert!(
+            known.iter().any(|l| l == layer),
+            "CL hard error: set_layer(\"{layer}\") names no declared probe layer; declared layers: [{}] (probe layers, spec §1 Q9)",
+            known.join(", ")
+        );
+        self.layers.insert(layer.to_string(), on);
+    }
+
+    /// Whether a probe layer's sampling is enabled (default true;
+    /// undeclared layers report false).
+    pub fn layer_enabled(&self, layer: &str) -> bool {
+        self.reg.probes.iter().any(|p| p.layer == layer)
+            && *self.layers.get(layer).unwrap_or(&true)
+    }
+
+    /// Typed handle to a declared probe by full dotted path
+    /// `<component scope>.<probe field>` (§1). The scope is the
+    /// FST/snapshot scope path (instance name, `_0` dedup). A
+    /// missing path or a type mismatch is a named error listing
+    /// the declared probes. Handles sample the last end-of-tick
+    /// value; obtaining one never disturbs scheduling.
+    pub fn probe<T: Copy + 'static>(&self, path: &str) -> ProbeHandle<T> {
+        let layout = self.trace_layout();
+        let mut declared: Vec<String> = Vec::new();
+        for rec in &self.reg.probes {
+            let full = format!("{}.{}", layout.comp_paths[rec.comp].join("."), rec.name);
+            if full == path {
+                let cell = rec
+                    .cell
+                    .clone()
+                    .downcast::<Cell<Option<T>>>()
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
+                            rec.type_name,
+                            std::any::type_name::<T>()
+                        )
+                    });
+                return ProbeHandle::__cl_new(full, rec.layer.clone(), cell);
+            }
+            declared.push(full);
+        }
+        panic!(
+            "CL hard error: no probe at `{path}`; declared probes: [{}] (probe layers, spec §1)",
+            declared.join(", ")
+        );
+    }
+
+    fn sample_probes(&self) {
+        for rec in &self.reg.probes {
+            if *self.layers.get(&rec.layer).unwrap_or(&true) {
+                (rec.sample)();
+            }
+        }
+    }
+
     /// Owned snapshot of the elaborated design (TODO 4): components
     /// with resolved scope paths and per-field trace leaves, actions
     /// and methods with derived summaries, caller wiring, externals,
@@ -3253,6 +3378,26 @@ impl Sim {
                 })
                 .unwrap_or_default(),
             trace_signals: layout.defs.clone(),
+            probes: self
+                .reg
+                .probes
+                .iter()
+                .map(|rec| {
+                    let mut path = layout.comp_paths[rec.comp].clone();
+                    path.push(rec.name.clone());
+                    let mut leaves = Vec::new();
+                    (rec.describe)(&mut path.clone(), &mut leaves);
+                    ProbeSnapshot {
+                        comp: rec.comp,
+                        name: rec.name.clone(),
+                        path: path.join("."),
+                        layer: rec.layer.clone(),
+                        type_name: rec.type_name.clone(),
+                        leaves,
+                    }
+                })
+                .collect(),
+            layers: self.layers(),
         }
     }
 

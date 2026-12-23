@@ -174,6 +174,26 @@ pub struct Mutations {
     pub break_reset_commit: bool,
 }
 
+/// SV emission policy for one probe layer (spec §1 probe
+/// layers, ruled Q8): chosen per layer at emission, never in
+/// the component. `Strip` is the default for every layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbePolicy {
+    /// Probes emit nothing: no port, no logic, synthesis output
+    /// identical to the same component without probes.
+    #[default]
+    Strip,
+    /// Observation output ports `probe_<field>` on the module,
+    /// driven combinationally by the computed expression over
+    /// the settled (end-of-tick) field versions.
+    Ports,
+    /// A separate bind module `<module>_probe_<layer>` bound to
+    /// the component module, exposing the same observation
+    /// signals as bind ports driven from the module's internal
+    /// settled versions via the bind connection.
+    Bind,
+}
+
 /// Per-instance specialization (D6) and emission options.
 #[derive(Clone, Debug, Default)]
 pub struct EmitConfig {
@@ -215,6 +235,9 @@ pub struct EmitConfig {
     /// (which yosys silently misbinds). Default off; emission
     /// is otherwise unchanged.
     pub expose_versions: bool,
+    /// Probe layer -> emission policy (Q8). Layers absent here
+    /// strip (the default).
+    pub probe_policy: BTreeMap<String, ProbePolicy>,
 }
 
 impl EmitConfig {
@@ -254,6 +277,12 @@ impl EmitConfig {
     }
     pub fn expose_versions(mut self) -> Self {
         self.expose_versions = true;
+        self
+    }
+    /// Set the SV emission policy for one probe layer (Q8:
+    /// strip default, ports/bind per layer).
+    pub fn probe_layer(mut self, layer: &str, policy: ProbePolicy) -> Self {
+        self.probe_policy.insert(layer.to_string(), policy);
         self
     }
 }
@@ -407,6 +436,18 @@ pub struct PortGroup {
     pub ret_slices: Vec<PortSlice>,
 }
 
+/// One emitted probe observation point (Q8 ports/bind policy;
+/// stripped probes do not appear).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbePort {
+    /// Port/wire name: `probe_<field>`.
+    pub name: String,
+    pub field: String,
+    pub layer: String,
+    pub width: u32,
+    pub policy: ProbePolicy,
+}
+
 /// The result of one emission.
 #[derive(Clone, Debug)]
 pub struct Emitted {
@@ -426,6 +467,8 @@ pub struct Emitted {
     /// version signals (C3). Empty for blackbox shells (the
     /// body, and its state, is external).
     pub signals: Vec<VersionSignal>,
+    /// Probe observation points emitted under ports/bind policy.
+    pub probe_ports: Vec<ProbePort>,
 }
 
 /// Emission failure. Every unlowerable shape is a named hole in the
@@ -511,6 +554,9 @@ pub struct DesignConfig {
     /// (`obs_<instance>_<leaf>_<phase>`); see
     /// [`EmitConfig::expose_versions`].
     pub expose_versions: bool,
+    /// Probe layer -> emission policy for every instance (Q8);
+    /// per-instance overrides merge over this.
+    pub probe_policy: BTreeMap<String, ProbePolicy>,
 }
 
 impl DesignConfig {
@@ -538,6 +584,10 @@ impl DesignConfig {
     }
     pub fn expose_versions(mut self) -> Self {
         self.expose_versions = true;
+        self
+    }
+    pub fn probe_layer(mut self, layer: &str, policy: ProbePolicy) -> Self {
+        self.probe_policy.insert(layer.to_string(), policy);
         self
     }
 }

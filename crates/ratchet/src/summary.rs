@@ -221,6 +221,10 @@ pub enum FieldClass {
     Next,
     Caller,
     Plain,
+    /// Declared probe field (§1 probe layers, ruled Q6): computed
+    /// expression sampled end-of-tick when its layer is enabled.
+    /// Never read by checked code, never schedule state.
+    Probe,
 }
 
 impl FieldClass {
@@ -231,6 +235,7 @@ impl FieldClass {
             FieldClass::Next => "#[next]",
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
+            FieldClass::Probe => "#[probe]",
         }
     }
 }
@@ -346,6 +351,9 @@ pub struct FieldInfo {
     /// computable in the registration context; `None` for generic
     /// payloads and wiring fields (driver layout pass resolves).
     pub layout: Option<TypeLayout>,
+    /// For a `#[probe]` field, its layer name (§1 probe layers,
+    /// flat strings Q9); `None` for every other class.
+    pub probe_layer: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +497,23 @@ pub struct MethodRecord {
     pub sv_notes: Vec<String>,
 }
 
+/// One declared probe field (§1 probe layers): the registry entry
+/// the elaborator/simulator sample end-of-tick and the design
+/// snapshot exports. `sample` evaluates the computed expression
+/// against the live component and stores into the probe cell;
+/// `cell` is the same cell, type-erased for `Sim::probe::<T>`
+/// downcasting; `describe` yields the probe value's trace leaves
+/// under a path (snapshot/KDB naming, §9.1 leaf layout).
+pub struct ProbeRecord {
+    pub comp: usize,
+    pub name: String,
+    pub layer: String,
+    pub sample: Rc<dyn Fn()>,
+    pub cell: Rc<dyn std::any::Any>,
+    pub type_name: String,
+    pub describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+}
+
 pub struct CallerFieldRecord {
     pub comp: usize,
     pub name: String,
@@ -503,6 +528,7 @@ pub struct Registrar {
     pub actions: Vec<ActionRecord>,
     pub methods: Vec<MethodRecord>,
     pub caller_fields: Vec<CallerFieldRecord>,
+    pub probes: Vec<ProbeRecord>,
 }
 
 impl Registrar {
@@ -512,6 +538,7 @@ impl Registrar {
             actions: Vec::new(),
             methods: Vec::new(),
             caller_fields: Vec::new(),
+            probes: Vec::new(),
         }
     }
 
@@ -595,6 +622,27 @@ impl Registrar {
             name: name.to_string(),
             elem,
             state,
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe(
+        &mut self,
+        comp: usize,
+        name: &str,
+        layer: &str,
+        sample: Rc<dyn Fn()>,
+        cell: Rc<dyn std::any::Any>,
+        type_name: String,
+        describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    ) {
+        self.probes.push(ProbeRecord {
+            comp,
+            name: name.to_string(),
+            layer: layer.to_string(),
+            sample,
+            cell,
+            type_name,
+            describe,
         });
     }
 }

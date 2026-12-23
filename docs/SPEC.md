@@ -1,5 +1,13 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.15)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.16)
 
+v0.16 (2026-12-23): probe layers (§1, ruled Q6–Q9): separate
+computed probe fields `#[probe(layer = "...", expr = ...)]
+name: Probe<T>` sampled end-of-tick, typed `ProbeHandle<T>` via
+`Sim::probe`, flat layer registry + `Sim::set_layer` toggle,
+checked-code read ban at macro/elaboration/driver layers, SV
+policy strip (default) / ports / bind per layer at emission,
+formal exclusion, snapshot/KDB layer naming. Force/release is a
+follow-up (Q7). Additive: existing models compile unchanged.
 v0.15 (2026-12-22): `Const<T>` elaboration-constant values in the
 type (§1, ruled Q4/Q5): minting restricted to config (plain)
 fields via the generated `cfg_<field>()` accessor, literals/const
@@ -589,6 +597,85 @@ folds `Const` values (config localparams, §11 item 1) and the
 formal layer encodes them as the config constants they are; the
 late named topology error (§3) remains as backstop for
 un-annotated sites.
+
+### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22]**
+
+A probe is a separate component field (Q6, computed probes):
+
+```rust
+#[probe(layer = "debug", expr = self.pc + self.base)]
+pub pc_probe: Probe<u64>,
+```
+
+The expression is evaluated **end-of-tick** — after COMMIT +
+ONCE settle, the same point waveform sampling uses (§9.1) — so
+it reads settled state, final slot/next versions, and config
+values. It must be total at that point (guard slot peeks with
+`valid()`, as in an action). Sampling runs on reset ticks too,
+after reset. A probe field is never a `cl_new` parameter and
+carries no default; `layer` and `expr` are both required, the
+field type must be `Probe<T: Copy>`, and a missing piece is a
+named macro error.
+
+**`Probe<T>` is not `T`.** No arithmetic, no `Deref`, no
+extraction in checked code: reading, writing, or method-calling
+a probe field inside an action, callee, guard, or pure helper
+is a named error at every enforcement layer — macro field-class
+assertion for spelled touches, elaboration summary backstop,
+and the rustc driver (type-based place walk, so alias-hidden
+and nested forms reject; probe accessor calls reject likewise).
+The generated evaluator is itself checked code, so a probe expr
+may not read another probe, including itself. Observation can
+therefore never feed design logic, change scheduling, or enter
+a parallel touch set: probes are sinks with no summary charge.
+
+**Layers are flat strings [Q9]** (ASCII alphanumeric, `_`,
+`-`), collected in a design-level registry
+(`Sim::layers()`, snapshot `layers`). Layers are enabled by
+default; `Sim::set_layer(name, on)` toggles end-of-tick
+sampling for the whole layer — disabling removes the
+expression-evaluation cost and leaves handle values stale, not
+cleared. Naming an undeclared layer is a named error listing
+the registry. There is no layer tree in v1.
+
+**Testbench access** is a typed handle:
+`sim.probe::<T>("fetch.pc_probe") -> ProbeHandle<T>`, path =
+FST/snapshot scope path + field name; a missing path or type
+mismatch is a named error listing the declared probes.
+`handle.sample()` returns the last sampled value (`None`
+before the first tick with the layer enabled). Obtaining or
+sampling a handle never disturbs scheduling.
+
+**SV policy is per layer at emission [Q8]**, never in the
+component: `EmitConfig::probe_layer(layer, policy)` /
+`DesignConfig::probe_layer`. `Strip` is the default — stripped
+probes emit nothing and the SV is identical to the same
+component without probes. `Ports` emits an observation output
+port `probe_<field>` driven combinationally by the computed
+expression over the settled field versions at the end of the
+ONCE comb. `Bind` emits the same signal as an internal wire
+plus a `<module>_probe_<layer>` bind module observing it.
+Naming an undeclared layer in the policy is a named emission
+error; ports/bind on a blackbox component is a named error
+(the expression cannot lower over an external body). In
+hierarchy emission the policy applies to every instance;
+probe ports on a leaf module are left unconnected by the
+wrapper (observation is opt-in at the boundary that wants it).
+
+**Formal/FST/KDB.** Probes are excluded from the formal
+encoding — no state variable, no property leaf; referencing
+one in a body or property is a named refusal. Probe fields are
+not FST signals: the design signals they compute from trace as
+themselves, and the probe value is observable via the handle.
+The design snapshot exports probes (path, layer, type, value
+leaves in §9.1 leaf layout) and the layer registry; the KDB
+listing names probe fields with their layer, while KDB signals
+remain exactly the FST signal set.
+
+**Force/release is a follow-up [Q7].** v1 probes are
+read-only; there is no `RWProbe`, no TB override of a probed
+value, and no resolve direction (driving design data from a
+probe) — the read ban above is exactly that exclusion.
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
@@ -1803,7 +1890,10 @@ header's end-time is finalized at finish, as the format requires).
   its own scope. A plain field holding a `Const<T>` value (§1)
   dumps as the config leaf of its inner type — same signal name
   and width as the plain `T`, no wrapper segment — in the FST dump
-  and in the design snapshot alike.
+  and in the design snapshot alike. `#[probe]` fields dump
+  nothing (§1 probe layers): the signals they compute from dump
+  as themselves; the probe value is read via `ProbeHandle` and
+  named, with its layer, in the design snapshot.
 - **Interface signals**: per bound callee method instance (indexed
   families per index, `recv[0]`, `recv[1]`, …), under the callee
   component: `<method>.rdy` (derived readiness sampled at end of

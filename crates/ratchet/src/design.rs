@@ -143,6 +143,23 @@ pub enum ScheduleStep {
     External(usize),
 }
 
+/// One declared probe (§1 probe layers) in the snapshot: full
+/// dotted path, layer, and the value's trace leaves under the
+/// probe scope (same leaf layout as FST field leaves, §9.1).
+/// Probes are not FST signals by default; the leaves name what a
+/// KDB emitter groups under the layer and what SV `ports`/`bind`
+/// emission exposes.
+#[derive(Clone, Debug)]
+pub struct ProbeSnapshot {
+    pub comp: usize,
+    pub name: String,
+    /// `<component scope>.<probe field>` dotted.
+    pub path: String,
+    pub layer: String,
+    pub type_name: String,
+    pub leaves: Vec<TraceSignalDef>,
+}
+
 /// Owned copy of everything an emitter needs from a live `Sim`.
 /// See the module docs for naming and lifetime rules.
 #[derive(Clone, Debug)]
@@ -162,4 +179,9 @@ pub struct DesignSnapshot {
     /// component order, then interface leaves. This is the signal
     /// set an unfiltered `trace_fst` of the same `Sim` declares.
     pub trace_signals: Vec<TraceSignalDef>,
+    /// Declared probes in registration order (§1 probe layers).
+    pub probes: Vec<ProbeSnapshot>,
+    /// Layer registry: every declared layer name, sorted (flat
+    /// strings, Q9). Empty when the design declares no probes.
+    pub layers: Vec<String>,
 }

@@ -500,6 +500,9 @@ pub fn emit_design(world: &World, cfg: &DesignConfig) -> Result<EmittedDesign, E
     };
     let mut top = Inst::new(&cfg.top.component, None);
     top.cfg = cfg.top.clone();
+    for (k, v) in &cfg.probe_policy {
+        top.cfg.probe_policy.entry(k.clone()).or_insert(*v);
+    }
     elab.insts.push(top);
     elab.expand(0)?;
     elab.check_unregistered_pending()?;
@@ -2653,6 +2656,7 @@ impl<'w> Elab<'w> {
             cfg.field_lengths.insert(k.clone(), *v);
         }
         cfg.mutations = self.cfg.top.mutations;
+        cfg.probe_policy = self.cfg.probe_policy.clone();
         self.insts[id].cfg = cfg;
         self.apply_instance_override(id);
         Ok(())
@@ -2870,6 +2874,9 @@ fn merge_cfg(dst: &mut EmitConfig, over: &EmitConfig) {
     }
     if !over.order_before.is_empty() {
         dst.order_before = over.order_before.clone();
+    }
+    for (k, v) in &over.probe_policy {
+        dst.probe_policy.insert(k.clone(), *v);
     }
 }
 
@@ -4159,7 +4166,7 @@ fn logic_decl(width: u32) -> String {
 
 fn specialization_key(cfg: &EmitConfig, desired_name: &str) -> String {
     format!(
-        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
         cfg.component,
         desired_name,
         cfg.type_params,
@@ -4169,6 +4176,7 @@ fn specialization_key(cfg: &EmitConfig, desired_name: &str) -> String {
         cfg.method_sites,
         cfg.order_before,
         cfg.mutations,
-        cfg.expose_versions
+        cfg.expose_versions,
+        cfg.probe_policy
     )
 }

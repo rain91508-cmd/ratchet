@@ -60,6 +60,17 @@
 //!    of a plain (config) component field (the generated
 //!    `cfg_<field>()` accessor). A runtime value therefore cannot
 //!    be laundered into an elaboration constant.
+//! 8. **Probe layers** (spec §1, ruled Q6–Q9): `Probe<T>` /
+//!    `ProbeHandle<T>` are wiring kinds for checked code — a place
+//!    projecting through a probe-containing field (alias-hidden
+//!    and plain-struct-nested included), a probe value in a place
+//!    or marked signature, and any `Probe`/`ProbeHandle` accessor
+//!    call in checked code reject, so observation can never feed
+//!    design logic. The generated probe evaluator is marked
+//!    `action_probe` and checked as a root (synth subset applies
+//!    on synth components); it may read design fields but not
+//!    probes, including itself. Storage: `Probe<T>` lives only in
+//!    a `#[probe]` field.
 //! 5. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
 //!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
 //!    `*WithOverflow` checked forms) in checked code rejects, as do
@@ -353,6 +364,7 @@ impl<'tcx> Checker<'tcx> {
                             return;
                         }
                         "Caller" | "CallerInner" => push("Caller", out),
+                        "Probe" | "ProbeHandle" => push("Probe", out),
                         _ => {}
                     }
                     for arg in args.iter() {
@@ -500,7 +512,7 @@ impl<'tcx> Checker<'tcx> {
                     && matches!(
                         name.as_str(),
                         "Pending" | "PendingBatch" | "Next" | "Poison" | "Caller"
-                            | "Bits"
+                            | "Bits" | "Probe"
                     ))
                     || matches!(name.as_str(), "Option" | "Result" | "Vec")
                         && matches!(krate.as_str(), "core" | "alloc" | "std");
@@ -687,6 +699,13 @@ impl<'tcx> Checker<'tcx> {
                                 ),
                                 width,
                             );
+                        }
+                        "Probe" => {
+                            let (edesc, ew) = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack))
+                                .unwrap_or(("opaque<?>".into(), None));
+                            return (format!("probe<{}>({edesc})", ew.map(|w| w.to_string()).unwrap_or("?".into())), ew);
                         }
                         "Caller" => {
                             let a = type_args
@@ -883,7 +902,14 @@ impl<'tcx> Checker<'tcx> {
             "caller" => wiring
                 .iter()
                 .copied()
-                .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component"))
+                .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component" | "Probe"))
+                .collect(),
+            // probe: exactly the Probe<T> storage itself; any other
+            // wiring inside the probed type is wiring-as-data.
+            "probe" => wiring
+                .iter()
+                .copied()
+                .filter(|k| *k != "Probe")
                 .collect(),
             // plain: handles/method refs are the hierarchy link;
             // a Caller here is never registered, so it can never be
@@ -891,7 +917,7 @@ impl<'tcx> Checker<'tcx> {
             _ => wiring
                 .iter()
                 .copied()
-                .filter(|k| *k == "Caller")
+                .filter(|k| matches!(*k, "Caller" | "Probe"))
                 .collect(),
         };
         if !bad.is_empty() {
@@ -1071,6 +1097,8 @@ impl<'tcx> Checker<'tcx> {
                             | "Caller"
                             | "CompHandle"
                             | "MethodRef"
+                            | "Probe"
+                            | "ProbeHandle"
                     )
                 {
                     let suppress = matches!(name.as_str(), "CompHandle" | "MethodRef");
@@ -1332,6 +1360,8 @@ impl<'tcx> Checker<'tcx> {
                             | "Caller"
                             | "CompHandle"
                             | "MethodRef"
+                            | "Probe"
+                            | "ProbeHandle"
                             | "Summary"
                             | "SlotRef"
                             | "CallSite"
@@ -1694,6 +1724,22 @@ impl<'tcx> Checker<'tcx> {
                                 wiring.join("/")
                             );
                             if self.local_err_seen.insert(key) {
+                                if wiring.contains(&"Probe") {
+                                    self.err(
+                                        span,
+                                        format!(
+                                            "ratchet driver: {}: Probe<T> read in checked \
+                                             code (probe layers, spec §1): place projects \
+                                             through field `{}` of probe type in checked \
+                                             code; probes are observation only and never \
+                                             feed design logic — read the sampled value \
+                                             from testbench code via Sim::probe::<T>(...) \
+                                             ProbeHandle::sample()",
+                                            self.root, field_name
+                                        ),
+                                    );
+                                    return;
+                                }
                                 self.err(
                                     span,
                                     format!(
@@ -1746,7 +1792,7 @@ impl<'tcx> Checker<'tcx> {
         let wiring: Vec<&str> = self
             .wiring_kinds(place_ty)
             .into_iter()
-            .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component"))
+            .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component" | "Probe"))
             .collect();
         if wiring.is_empty() {
             return;
@@ -1771,6 +1817,20 @@ impl<'tcx> Checker<'tcx> {
         }
         let key = format!("ifc|{}|{}", self.root, wiring.join("/"));
         if self.local_err_seen.insert(key) {
+            if wiring.contains(&"Probe") {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: Probe<T> read in checked code \
+                         (probe layers, spec §1): place of probe type `{}` in \
+                         checked code; probes are observation only and never \
+                         feed design logic — read the sampled value from \
+                         testbench code via ProbeHandle::sample()",
+                        self.root, place_ty
+                    ),
+                );
+                return;
+            }
             self.err(
                 span,
                 format!(
@@ -2356,6 +2416,28 @@ impl<'tcx> Checker<'tcx> {
                         ),
                     );
                 }
+            }
+            // Probe layers (spec §1): the runtime whitelist does
+            // not cover probe accessors. A Probe/ProbeHandle value
+            // obtained without a field projection (helper return,
+            // trait impl) still cannot be sampled in checked code.
+            if (def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
+                && (def_path.ends_with("::sample")
+                    || def_path.ends_with("::__cl_store")
+                    || def_path.ends_with("::__cl_cell")
+                    || def_path.ends_with("::__cl_new"))
+            {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: Probe<T> read in checked code \
+                         (probe layers, spec §1): probe accessor call in \
+                         checked code; probes are observation only and never \
+                         feed design logic — sample from testbench code via \
+                         ProbeHandle::sample()",
+                        self.root
+                    ),
+                );
             }
             return; // runtime slot/caller operations
         }
