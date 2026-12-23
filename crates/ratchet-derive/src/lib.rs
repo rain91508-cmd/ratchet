@@ -159,6 +159,8 @@ struct Derived {
     takes: Vec<(String, ElemKind)>,
     gets: Vec<(String, ElemKind)>,
     field_reads: Vec<String>,
+    // `self.cfg_<field>()` const reads (§1 Const<T>): non-touching.
+    const_reads: Vec<String>,
     field_writes: Vec<String>,
     helper_mut: Vec<String>,
     helper_ref: Vec<String>,
@@ -208,6 +210,7 @@ impl Derived {
         parts.extend(slot_vec("gets", &self.gets));
         parts.extend(slot_vec("consume_before_set", &self.consume_before_set));
         for (name, v) in [
+            ("const_reads", &self.const_reads),
             ("field_reads", &self.field_reads),
             ("field_writes", &self.field_writes),
             ("helper_mut", &self.helper_mut),
@@ -288,6 +291,10 @@ enum TouchKind {
     Control,
     /// `call`/`try_call`/`rdy`: legal only through `#[caller]`.
     Call,
+    /// `self.cfg_<field>()` const read (§1 `Const<T>`): legal only
+    /// on a plain (config) own field — never state/pending/next
+    /// (simulation-time data), never a handle/caller field.
+    Const,
 }
 
 impl TouchKind {
@@ -296,6 +303,7 @@ impl TouchKind {
             TouchKind::Touch => "touch",
             TouchKind::Control => "control",
             TouchKind::Call => "call",
+            TouchKind::Const => "const",
         }
     }
 }
@@ -341,6 +349,9 @@ impl Derived {
         }
         for (f, _, _) in &self.calls {
             push(f, TouchKind::Call);
+        }
+        for f in &self.const_reads {
+            push(f, TouchKind::Const);
         }
         out
     }
@@ -516,6 +527,29 @@ fn check_call_target(func: &Expr) -> Option<Error> {
                     return None;
                 }
             }
+            // Const<T> minting (§1): there is no public constructor
+            // from a plain value, so a spelled mint in a checked
+            // body is a forge attempt, named as such. Legal mints
+            // are `self.cfg_<field>()` (config field) and
+            // `const_lit!(...)` (literal / const generic); ops on
+            // Const values need no mint.
+            if segs.len() >= 2
+                && segs[segs.len() - 2] == "Const"
+                && matches!(
+                    segs[segs.len() - 1].as_str(),
+                    "from_cfg" | "from" | "literal" | "new" | "__cl_mint"
+                )
+            {
+                return err(format!(
+                    "const (§1): call `{}` in a CL body would mint a Const<T> \
+                     from a plain value; Const<T> has no public constructor \
+                     and no From<T> — mint from a config field with \
+                     `self.cfg_<field>()`, from a literal/const generic with \
+                     `const_lit!(...)`, or compute from other Const values; \
+                     a runtime value cannot become an elaboration constant",
+                    segs.join("::")
+                ));
+            }
             err(format!(
                 "purity (§2): call `{}` in a CL body must be spelled \
                  `pure::foo(...)` or `pure::Msg::decode(...)` (helper in a \
@@ -571,6 +605,8 @@ const READ_METHODS: &[&str] = &[
     "clone", "into_iter",
     // Bits<N> operations (§1): plain-data value methods
     "to_u64", "to_u128", "to_i128", "to_bool", "is_zero", "width",
+    // Const<T> checked casts (§1): Const<int> -> Const<usize/u64/i64>
+    "as_usize", "as_u64", "as_i64",
     "slice", "concat", "zext", "sext", "sign_extend",
     // iterator adapters (inline closures are walked by the same rules)
     // No `sum`/`product`: plain-integer folds whose overflow
@@ -615,6 +651,12 @@ fn is_local_mut_method(name: &str) -> bool {
 /// expressions by the same rules. Any other macro invocation can
 /// expand to arbitrary unchecked code and is rejected.
 const MACRO_WHITELIST: &[&str] = &[
+    // `const_lit!(expr)` mints Const<T> from a literal / const
+    // generic / constant expression (§1); the expansion is an
+    // inline const block, so rustc rejects a runtime value, and
+    // check_macro rejects a `self` rooted argument by name (config
+    // fields mint through `self.cfg_<field>()`).
+    "const_lit",
     // No `debug_assert` family: compiled out in release, so the
     // model's meaning would flip with build profile (spec §1);
     // spell `assert!`.
@@ -647,7 +689,38 @@ fn check_macro(mac: &syn::Macro) -> Result<Vec<Expr>, Error> {
     }
     let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
     if let Ok(exprs) = parser.parse2(mac.tokens.clone()) {
-        return Ok(exprs.into_iter().collect());
+        let exprs: Vec<Expr> = exprs.into_iter().collect();
+        if segs[0] == "const_lit" {
+            if exprs.len() != 1 {
+                return Err(Error::new_spanned(
+                    mac,
+                    "const (§1): `const_lit!(...)` takes exactly one constant \
+                     expression (a literal, const generic, or constant \
+                     expression over them)",
+                ));
+            }
+            // A `self` rooted argument is a config-field read
+            // spelled through the literal mint; name the right
+            // spelling instead of letting the const block fail
+            // with a generic rustc error.
+            fn mentions_self(ts: &TokenStream2) -> bool {
+                ts.clone().into_iter().any(|tt| match tt {
+                    proc_macro2::TokenTree::Ident(id) => id == "self",
+                    proc_macro2::TokenTree::Group(g) => mentions_self(&g.stream()),
+                    _ => false,
+                })
+            }
+            if mentions_self(&mac.tokens) {
+                return Err(Error::new_spanned(
+                    mac,
+                    "const (§1): `const_lit!(self.<field>)` cannot mint from a \
+                     config field; spell the config read \
+                     `self.cfg_<field>()` (the generated accessor), and \
+                     reserve `const_lit!(...)` for literals and const generics",
+                ));
+            }
+        }
+        return Ok(exprs);
     }
     Err(Error::new_spanned(
         mac,
@@ -928,6 +1001,25 @@ impl Deriver {
                     }
                 }
                 if is_self(&mc.receiver) {
+                    // `self.cfg_<field>()` (§1 Const<T>): mint from
+                    // a plain (config) field. Charged as a const
+                    // read — non-touching (no schedule edge, no
+                    // touch-set entry, no field-read charge) — and
+                    // asserted plain-only against the field-class
+                    // constants. A user pure method spelled
+                    // `cfg_<name>` in the same impl keeps the pure
+                    // path below (method_kinds wins).
+                    if !self.method_kinds.contains_key(&op) {
+                        if let Some(field) = op.strip_prefix("cfg_") {
+                            if !field.is_empty() && mc.args.is_empty() {
+                                Derived::push_unique(
+                                    &mut self.d.const_reads,
+                                    field.to_string(),
+                                );
+                                return;
+                            }
+                        }
+                    }
                     match self.method_kinds.get(&op) {
                         Some(MethodKind::Callee)
                         | Some(MethodKind::Once)
@@ -1445,6 +1537,13 @@ struct CompField {
     field_vis: Option<VisKind>,
     default: Option<Expr>,
     uninit: bool,
+    /// `#[const_cfg]` on a plain field: generate the `cfg_<field>()`
+    /// Const accessor for a named config type (§1). Opt-in because
+    /// the macro cannot prove `Copy` for a named type, and an
+    /// accessor mentioning `Const<T>` for a non-`Copy` plain field
+    /// (an embedded component, an aliased handle) would break
+    /// existing models at definition time.
+    const_cfg: bool,
 }
 
 pub struct CompStruct {
@@ -1501,6 +1600,7 @@ impl Parse for CompStruct {
             // expansion, so the spec's surface form cannot reach a
             // proc macro on stable Rust.
             let mut class = FieldClassKind::Plain;
+            let mut const_cfg = false;
             let mut field_vis = None;
             let mut kept_attrs = Vec::new();
             let mut default = default;
@@ -1531,6 +1631,7 @@ impl Parse for CompStruct {
                             }
                         }
                     }
+                    Some("const_cfg") => const_cfg = true,
                     Some("next") => class = FieldClassKind::Next,
                     Some("caller") => class = FieldClassKind::Caller,
                     Some("pending") => {
@@ -1552,6 +1653,12 @@ impl Parse for CompStruct {
                     _ => kept_attrs.push(attr),
                 }
             }
+            if const_cfg && class != FieldClassKind::Plain {
+                return Err(Error::new(
+                    f_name.span(),
+                    "#[const_cfg] is only for plain (config) fields: Const<T> is minted only from plain (config) fields, const generics, and literals (spec §1)",
+                ));
+            }
             fields.push(CompField {
                 attrs: kept_attrs,
                 vis: f_vis,
@@ -1561,6 +1668,7 @@ impl Parse for CompStruct {
                 field_vis,
                 default,
                 uninit,
+                const_cfg,
             });
         }
         Ok(CompStruct { attrs, vis, name, generics, fields, synth: SynthKind::None })
@@ -1587,6 +1695,120 @@ fn shape_of(ty: &Type) -> ShapeKind {
         }
         _ => ShapeKind::Single,
     }
+}
+
+/// `Const<T>` config accessors (§1, ruled Q4/Q5): a plain (config)
+/// field gets a generated `cfg_<field>(&self) -> Const<T>` accessor
+/// — the mint for config values, since `Const<T>` has no public
+/// constructor from a plain `T`. Returns `Some(known_copy)` when
+/// an accessor should be generated unconditionally: `known_copy`
+/// types (scalars, `Bits<N>`, arrays/tuples/`Option` of them) need
+/// no bound; a type mentioning a component generic parameter gets
+/// a `where T: Copy` method bound (the obligation defers to
+/// instantiation). A concrete named type gets no accessor by
+/// default: the macro cannot prove `Copy`, and an accessor
+/// mentioning `Const<T>` over a non-`Copy` plain field (embedded
+/// component, aliased handle) is a definition-time error in
+/// existing models — a concrete `where T: Copy` clause does not
+/// defer. Named `Copy` config types opt in with `#[const_cfg]` on
+/// the field. Heap/wiring/storage types (`Vec`, `String`, handles,
+/// caller interfaces, slots) never get an accessor, opt-in
+/// included: they are not `Copy` config scalars, and a
+/// handle/caller mint would launder wiring into data.
+fn const_accessor_copy(ty: &Type, generic_params: &[String]) -> Option<bool> {
+    const SCALARS: &[&str] = &[
+        "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
+        "u16", "u32", "u64", "u128", "usize",
+    ];
+    const NEVER: &[&str] = &[
+        "Vec", "String", "Box", "Rc", "Arc", "Weak", "RefCell", "Cell", "UnsafeCell",
+        "OnceCell", "Mutex", "RwLock", "HashMap", "BTreeMap", "HashSet", "BTreeSet",
+        "CompHandle", "Caller", "MethodRef", "Pending", "PendingBatch", "Next",
+        "Poison",
+    ];
+    match ty {
+        Type::Array(a) => const_accessor_copy(&a.elem, generic_params),
+        Type::Tuple(t) => {
+            let mut known = true;
+            for e in &t.elems {
+                match const_accessor_copy(e, generic_params) {
+                    Some(k) => known = known && k,
+                    None => return None,
+                }
+            }
+            Some(known)
+        }
+        Type::Path(p) => {
+            let seg = p.path.segments.last()?;
+            let name = seg.ident.to_string();
+            if NEVER.contains(&name.as_str()) {
+                return None;
+            }
+            if SCALARS.contains(&name.as_str()) && p.path.segments.len() == 1 {
+                return Some(true);
+            }
+            if name == "Bits" {
+                return Some(true);
+            }
+            if name == "Option" || name == "Const" {
+                // Option<T> / Const<T> are Copy iff T is; the
+                // accessor returns Const<Option<T>> / the stored
+                // Const<T> itself (see expand_component).
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for a in &args.args {
+                        if let syn::GenericArgument::Type(inner) = a {
+                            return const_accessor_copy(inner, generic_params);
+                        }
+                    }
+                }
+                return Some(false);
+            }
+            // Named type mentioning a generic parameter: mintable
+            // iff Copy, stated as a deferring method bound. A
+            // concrete named type: no accessor unless the field
+            // opts in with #[const_cfg] (see above).
+            if generic_params.iter().any(|g| {
+                ty.to_token_stream()
+                    .to_string()
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|tok| tok == g)
+            }) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Is this type spelled `Const<...>` (a stored config value; the
+/// accessor returns it directly instead of minting a wrapper)?
+fn is_const_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident == "Const")
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Heap/wiring/storage head type: never a `Const` config value,
+/// `#[const_cfg]` opt-in included.
+fn const_cfg_never(ty: &Type) -> bool {
+    const NEVER: &[&str] = &[
+        "Vec", "String", "Box", "Rc", "Arc", "Weak", "RefCell", "Cell", "UnsafeCell",
+        "OnceCell", "Mutex", "RwLock", "HashMap", "BTreeMap", "HashSet", "BTreeSet",
+        "CompHandle", "Caller", "MethodRef", "Pending", "PendingBatch", "Next",
+        "Poison",
+    ];
+    ty.to_token_stream()
+        .to_string()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| NEVER.contains(&tok))
 }
 
 fn type_contains(ty: &Type, needle: &str) -> bool {
@@ -2857,6 +3079,66 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         SynthKind::Blackbox => quote!(#[cfg_attr(ratchet_driver, ratchet_cl::blackbox)]),
         SynthKind::None => quote!(),
     };
+    // Generated `cfg_<field>()` Const<T> accessors for plain
+    // (config) fields (§1): the config mint. Plain fields are
+    // frozen after construct (plain writes in actions are phase
+    // violations), so the minted value is an elaboration constant.
+    let generic_params: Vec<String> = comp
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut cfg_accessors: Vec<TokenStream2> = Vec::new();
+    for f in comp
+        .fields
+        .iter()
+        .filter(|f| f.class == FieldClassKind::Plain)
+    {
+        let classification = const_accessor_copy(&f.ty, &generic_params);
+        if f.const_cfg && const_cfg_never(&f.ty) {
+            return Err(Error::new(
+                f.name.span(),
+                "#[const_cfg] on a heap/wiring/storage field: Const<T> config values are Copy data minted from plain (config) fields; handles, caller interfaces, and slots are wiring, not config (spec §1)",
+            ));
+        }
+        if classification.is_none() && !f.const_cfg {
+            continue;
+        }
+        let fname = &f.name;
+        let fty = &f.ty;
+        let accessor = format_ident!(
+            "cfg_{}",
+            fname.to_string().trim_start_matches("r#")
+        );
+        let (ret_ty, body) = if is_const_type(fty) {
+            (quote!(#fty), quote!(self.#fname))
+        } else {
+            (
+                quote!(::ratchet::Const<#fty>),
+                quote!(::ratchet::Const::__cl_mint(self.#fname)),
+            )
+        };
+        // A deferring bound only where a generic parameter makes
+        // it defer; #[const_cfg] on a concrete named type is the
+        // author's Copy assertion, checked by rustc in the body.
+        let bound = if classification == Some(false) {
+            quote!(where #fty: ::std::marker::Copy)
+        } else {
+            quote!()
+        };
+        cfg_accessors.push(quote!(
+            /// Elaboration-constant read of this config field
+            /// as `Const<T>` (spec §1): non-touching in the
+            /// derived summary; extract with `.get()`.
+            pub fn #accessor(&self) -> #ret_ty #bound {
+                #body
+            }
+        ));
+    }
     let gen_decl: TokenStream2 = if comp.generics.params.is_empty() {
         quote!()
     } else {
@@ -2887,6 +3169,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             pub fn cl_new(#(#plain_params),*) -> Self {
                 Self { #(#inits,)* }
             }
+
+            #(#cfg_accessors)*
 
             #[doc(hidden)]
             pub fn __cl_reset(&mut self) {
@@ -3266,6 +3550,17 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                          direct access — keep the count in config, reach children \
                          through #[caller] interfaces (call/try_call/rdy), and use \
                          a query #[callee] for observability"
+                    ),
+                ),
+                TouchKind::Const => (
+                    quote!(Self::#class_const == 4),
+                    format!(
+                        "const (§1): `{mname_str}` mints a Const<T> with \
+                         `self.cfg_{field}()`, but `{field}` is not a plain \
+                         (config) field; Const<T> is minted only from plain \
+                         (config) fields, const generics, and literals — \
+                         state/pending/next fields hold simulation-time \
+                         data, and handle/caller fields are wiring"
                     ),
                 ),
                 TouchKind::Call => (
@@ -3802,7 +4097,13 @@ fn check_pure_use(tree: &syn::UseTree) -> syn::Result<()> {
                      #[cl_pure] module; helpers take plain values or one own-field \
                      reference, never a subcomponent handle or caller interface",
                 ))
-            } else if is_capitalized(&n.ident.to_string()) {
+            } else if is_capitalized(&n.ident.to_string())
+                || n.ident == "const_lit"
+            {
+                // Type re-exports, plus the `const_lit!` macro
+                // (§1 Const<T>): its expansion is an inline const
+                // block, checked by rustc, not unchecked code
+                // answering to a `pure::` spelling.
                 Ok(())
             } else {
                 Err(Error::new_spanned(
@@ -5234,6 +5535,135 @@ mod tests {
             }
         ));
         assert!(msg.contains("single-field"), "{msg}");
+    }
+
+    #[test]
+    fn const_mint_forge_spellings_rejected() {
+        // Const<T> (§1): no public constructor from a plain value.
+        // Every spelled mint in a checked body is a named forge
+        // error; the legal mints are self.cfg_<field>() and
+        // const_lit!(...).
+        for ts in [
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Const::from_cfg(self.x);
+                    }
+                }
+            },
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Const::from(self.x);
+                    }
+                }
+            },
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = ratchet::Const::__cl_mint(self.x);
+                    }
+                }
+            },
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = const_lit!(self.x);
+                    }
+                }
+            },
+        ] {
+            let msg = impl_err(ts);
+            assert!(
+                msg.contains("onst") && msg.contains("cfg_"),
+                "{msg}"
+            );
+        }
+        // The same forge inside a #[cl_pure] helper.
+        let msg = pure_err(quote! {
+            pub mod pure {
+                pub fn forge(x: u64) -> Const<u64> { Const::from_cfg(x) }
+            }
+        });
+        assert!(msg.contains("Const"), "{msg}");
+    }
+
+    #[test]
+    fn const_read_summary_and_assertion_emitted() {
+        // self.cfg_shift() charges a const read (non-touching) and
+        // emits the plain-only class assertion; const_lit! is a
+        // whitelisted macro whose argument is walked.
+        let out = impl_out(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let k = self.cfg_shift() + const_lit!(1u64);
+                    self.x_next.set(k.get());
+                }
+            }
+        });
+        assert!(out.contains("const_reads"), "{out}");
+        assert!(out.contains("__CL_IFC_up_shift_const"), "{out}");
+        assert!(
+            !out.contains("field_reads . push (\"shift\""),
+            "const read must not charge a field read: {out}"
+        );
+    }
+
+    #[test]
+    fn cfg_accessors_generated_for_plain_fields_only() {
+        let comp: CompStruct = syn::parse2(quote! {
+            pub struct C {
+                #[state(default = 0)]
+                pub x: u64,
+                pub shift: u64,
+                pub mode: Mode,
+                #[const_cfg]
+                pub opt_mode: Mode,
+                pub coeffs: [i32; 4],
+                pub child: CompHandle<Leaf>,
+                pub frozen: Vec<u64>,
+                pub stored: Const<u64>,
+            }
+        })
+        .expect("parse");
+        let out = expand_component(&comp).expect("expansion ok").to_string();
+        assert!(out.contains("fn cfg_shift"), "{out}");
+        // Concrete named type: no accessor by default (Copy is
+        // unprovable in the macro; generating one would break
+        // existing models with non-Copy plain fields).
+        assert!(!out.contains("fn cfg_mode"), "named field: {out}");
+        assert!(out.contains("fn cfg_opt_mode"), "#[const_cfg] opt-in: {out}");
+        assert!(out.contains("fn cfg_coeffs"), "{out}");
+        assert!(out.contains("fn cfg_stored"), "{out}");
+        assert!(!out.contains("fn cfg_x"), "state field: {out}");
+        assert!(!out.contains("fn cfg_child"), "handle field: {out}");
+        assert!(!out.contains("fn cfg_frozen"), "Vec field: {out}");
+        // Generic config parameter: accessor with deferring bound.
+        let comp: CompStruct = syn::parse2(quote! {
+            pub struct G<P> {
+                pub cfg: P,
+                pub stored: Const<P>,
+            }
+        })
+        .expect("parse generic");
+        let out = expand_component(&comp).expect("expansion ok").to_string();
+        assert!(out.contains("fn cfg_cfg"), "generic field: {out}");
+        assert!(out.contains("fn cfg_stored"), "generic stored: {out}");
+        // #[const_cfg] on wiring is a named error.
+        let comp: CompStruct = syn::parse2(quote! {
+            pub struct W {
+                #[const_cfg]
+                pub child: CompHandle<Leaf>,
+            }
+        })
+        .expect("parse wiring");
+        let err = expand_component(&comp).err().expect("must reject").to_string();
+        assert!(err.contains("wiring"), "{err}");
     }
 
     fn pure_err(ts: TokenStream2) -> String {

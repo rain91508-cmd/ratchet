@@ -79,6 +79,8 @@ run_fixture synth-vec-storage reject "heap container"
 run_fixture synth-match-guard reject "match guard"
 run_fixture synth-data-bound reject "data-dependent"
 run_fixture foreign-unmarked  reject "unmarked foreign function"
+run_fixture clean-const       accept ""
+run_fixture forge-const       reject "Const<T> mint from a runtime value"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

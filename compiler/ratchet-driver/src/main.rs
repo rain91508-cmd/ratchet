@@ -52,7 +52,15 @@
 //!    plain struct) rejects — registration is explicit (`Sim::add`),
 //!    so an embedded instance would never tick. Elaboration catches
 //!    the direct/container forms; this walk catches nesting.
-//! 4. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
+//! 4. **Const minting** (spec §1 `Const<T>`): a call to the
+//!    `Const::__cl_mint` primitive in checked code (including
+//!    macro-unchecked local code the behavior walk recurses into,
+//!    e.g. trait/Clone impls) rejects unless its argument is a
+//!    compile-time constant (`const_lit!(...)`) or a direct read
+//!    of a plain (config) component field (the generated
+//!    `cfg_<field>()` accessor). A runtime value therefore cannot
+//!    be laundered into an elaboration constant.
+//! 5. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
 //!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
 //!    `*WithOverflow` checked forms) in checked code rejects, as do
 //!    the overflow-flipping core calls that reach MIR as calls
@@ -2068,6 +2076,92 @@ impl<'tcx> Checker<'tcx> {
         }
     }
 
+    /// Is a `Const::__cl_mint` argument an elaboration constant:
+    /// a MIR constant operand (literal / const generic /
+    /// `const_lit!(...)` inline const block), or a direct read
+    /// whose first field projection is a plain (config) component
+    /// field (the generated `cfg_<field>()` accessor body, possibly
+    /// indexing/nesting into the frozen config value after it)?
+    fn mint_arg_is_const(&self, body: &Body<'tcx>, op: &Operand<'tcx>) -> bool {
+        self.mint_arg_is_const_depth(body, op, 0)
+    }
+
+    fn mint_arg_is_const_depth(
+        &self,
+        body: &Body<'tcx>,
+        op: &Operand<'tcx>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let place = match op {
+            Operand::Constant(_) => return true,
+            Operand::Copy(place) | Operand::Move(place) => place,
+            _ => return false,
+        };
+        // A bare temporary local (the accessor body copies the
+        // config field into a temp before the mint call): trace
+        // its assignments in this body; every assignment must
+        // itself be a constant / plain-field read, and there must
+        // be at least one (an argument local has none and
+        // rejects, as a runtime parameter should).
+        if place.projection.is_empty() {
+            let mut seen = false;
+            for block in body.basic_blocks.iter() {
+                for stmt in &block.statements {
+                    if let StatementKind::Assign(boxed) = &stmt.kind {
+                        let (lhs, rvalue) = &**boxed;
+                        if lhs.local == place.local && lhs.projection.is_empty() {
+                            seen = true;
+                            let ok = match rvalue {
+                                Rvalue::Use(inner, _) => {
+                                    self.mint_arg_is_const_depth(body, inner, depth + 1)
+                                }
+                                _ => false,
+                            };
+                            if !ok {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return seen;
+        }
+        let mut base_ty = body.local_decls[place.local].ty;
+        for proj in place.projection.iter() {
+            match proj {
+                ProjectionElem::Deref => {
+                    base_ty = match base_ty.kind() {
+                        ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => inner,
+                        _ => base_ty,
+                    };
+                }
+                ProjectionElem::Field(field_idx, field_ty) => {
+                    // First field projection decides: it must be a
+                    // marked plain (config) component field.
+                    let class = match base_ty.kind() {
+                        ty::Adt(adt, _) if !adt.is_enum() => adt
+                            .non_enum_variant()
+                            .fields
+                            .get(field_idx)
+                            .and_then(|f| f.did.as_local())
+                            .and_then(|local| match marker(self.tcx, local) {
+                                Some((kind, class)) if kind == "field" => Some(class),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    let _ = field_ty;
+                    return class.as_deref() == Some("plain");
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn check_call(
         &mut self,
         body: &Body<'tcx>,
@@ -2235,6 +2329,34 @@ impl<'tcx> Checker<'tcx> {
         }
 
         if krate == "ratchet" {
+            // Const<T> minting (spec §1): the runtime whitelist
+            // does not cover the mint primitive. Its argument
+            // must be a compile-time constant (const_lit!(...))
+            // or a direct plain (config) field read (the
+            // generated cfg_<field>() accessor); anything else is
+            // a runtime value being forged into an elaboration
+            // constant through code the macro layer cannot see
+            // (trait/Clone/Drop impls recursed into here).
+            if def_path.contains("::Const") && def_path.ends_with("::__cl_mint") {
+                let ok = call_args
+                    .first()
+                    .map(|a| self.mint_arg_is_const(body, &a.node))
+                    .unwrap_or(false);
+                if !ok {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: Const<T> mint from a runtime \
+                             value in checked code; Const<T> is minted only \
+                             from a plain (config) field (self.cfg_<field>()), \
+                             a literal/const generic (const_lit!(...)), or \
+                             operations on other Const values (spec §1) — \
+                             there is no public constructor from a plain value",
+                            self.root
+                        ),
+                    );
+                }
+            }
             return; // runtime slot/caller operations
         }
 

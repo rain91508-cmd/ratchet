@@ -14,7 +14,7 @@ use crate::trace::{
 };
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
 use crate::tap::{TapEvent, TapQueue, TapRecorder};
-use crate::{Caller, ClActions, ClComponent, TapReceiver, Target};
+use crate::{Caller, ClActions, ClComponent, Const, TapReceiver, Target};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -146,6 +146,50 @@ impl<T> CompHandle<T> {
 /// Connect a caller interface to a callee method (§3 `bind`).
 pub fn bind<T: 'static, A: 'static, R: 'static>(caller: &mut Caller<A, R>, comp: &CompHandle<T>, m: MethodRef<T, A, R>) {
     bind_inner(caller, comp, m, None);
+}
+
+/// Conditional wiring (§3 topology is config, §1 `Const<T>`):
+/// run the wiring closure iff the elaboration-constant condition
+/// holds. The condition is a `Const<bool>`, so a data-dependent
+/// wiring condition is a rustc type error at this site; only the
+/// taken branch is elaborated, exactly as the `if` spelling.
+///
+/// ```ignore
+/// let en = top.borrow().cfg_enable();
+/// bind_if(en, || {
+///     bind(&mut top.borrow_mut().out, &sink, Sink::recv_ref());
+/// });
+/// ```
+///
+/// Bind the condition to a local first when it is read through a
+/// handle borrow: a `top.borrow()` temporary in argument position
+/// lives across the call and collides with the closure's
+/// `borrow_mut`.
+pub fn bind_if(cond: Const<bool>, wiring: impl FnOnce()) {
+    if cond.get() {
+        wiring();
+    }
+}
+
+/// Optional-child presence (§3 topology is config, §1 `Const<T>`):
+/// `Some(handle)` iff the elaboration-constant condition holds,
+/// else `None` — the absent child does not exist in the design.
+/// The creating closure runs only in the present config, so the
+/// absent config creates no instance at all.
+///
+/// ```ignore
+/// let sink: Option<CompHandle<Sink>> =
+///     present_if(const_lit!(ENABLE != 0), || sim.add(Sink::construct()));
+/// ```
+pub fn present_if<T>(
+    cond: Const<bool>,
+    make: impl FnOnce() -> CompHandle<T>,
+) -> Option<CompHandle<T>> {
+    if cond.get() {
+        Some(make())
+    } else {
+        None
+    }
 }
 
 /// `bind` with a declared interface summary; elaboration checks
@@ -460,6 +504,7 @@ fn resolve(
             .chain(&s.field_writes)
             .chain(&s.helper_mut)
             .chain(&s.helper_ref)
+            .chain(&s.const_reads)
         {
             push!(f, Form::Touch);
         }
@@ -592,11 +637,42 @@ fn resolve(
     for r in &s.gets {
         match class_of(&r.field)? {
             FieldClass::State => out.state_reads.push((comp, r.field.clone())),
+            // `get()` on a plain (config) field — a `Const<T>`
+            // config value extracted with `.get()` (§1), or a
+            // frozen config container lookup — is a const read:
+            // non-touching, like every plain-field read. (A
+            // handle-containing plain field is already rejected
+            // by the interface-only touch check above.)
+            FieldClass::Plain => {}
             c => {
                 return err(format!(
                     "{ctx}: get() on {} field `{}`",
                     c.name(),
                     r.field
+                ))
+            }
+        }
+    }
+    // Const reads (§1 `Const<T>`): `self.cfg_<field>()` mints a
+    // `Const<T>` from a plain (config) field. Non-touching by
+    // construction — nothing is charged to the resolved summary,
+    // so no schedule edge, no parallel touch-set entry, and no
+    // field-read charge can arise from a const read. Naming a
+    // non-plain field is a named elaboration error (the macro
+    // layer asserts the same at compile time from the field-class
+    // constants; this is the backstop for alias-hidden forms).
+    for f in &s.const_reads {
+        match class_of(f)? {
+            FieldClass::Plain => {}
+            c => {
+                return err(format!(
+                    "{ctx}: const read `self.cfg_{f}()` names {} field `{f}`; \
+                     Const<T> is minted only from plain (config) fields, \
+                     const generics, and literals (spec §1) — a {} field \
+                     holds simulation-time data and cannot be an \
+                     elaboration constant",
+                    c.name(),
+                    c.name()
                 ))
             }
         }
@@ -1319,6 +1395,50 @@ impl Sim {
         let handle = self.add(comp);
         self.name_comp(handle.id(), name);
         handle
+    }
+
+    /// Conditionally register a component instance (§3 topology
+    /// is config, §1 `Const<T>`): the instance exists iff the
+    /// elaboration-constant condition holds. The creating closure
+    /// runs only in the present config, so the absent config
+    /// creates and registers nothing; the result is the
+    /// `Option<CompHandle<T>>` optional-child value directly.
+    pub fn add_if<T: ClComponent + ClActions>(
+        &mut self,
+        cond: Const<bool>,
+        make: impl FnOnce() -> T,
+    ) -> Option<CompHandle<T>> {
+        if cond.get() {
+            Some(self.add(make()))
+        } else {
+            None
+        }
+    }
+
+    /// `add_if` under an instance name (see `add_named`).
+    pub fn add_named_if<T: ClComponent + ClActions>(
+        &mut self,
+        name: &str,
+        cond: Const<bool>,
+        make: impl FnOnce() -> T,
+    ) -> Option<CompHandle<T>> {
+        if cond.get() {
+            Some(self.add_named(name, make()))
+        } else {
+            None
+        }
+    }
+
+    /// Register `count` instances of a component (§3 topology is
+    /// config, §1 `Const<T>`): the replication count is an
+    /// elaboration constant (`Const<usize>`), never a
+    /// simulation-time value. `make` receives the instance index.
+    pub fn add_count<T: ClComponent + ClActions>(
+        &mut self,
+        count: Const<usize>,
+        mut make: impl FnMut(usize) -> T,
+    ) -> Vec<CompHandle<T>> {
+        (0..count.get()).map(|i| self.add(make(i))).collect()
     }
 
     /// Name (or rename) a registered component for tracing. Must be

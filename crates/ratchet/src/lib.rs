@@ -1,6 +1,6 @@
 //! CL (cycle-level) hardware modeling in plain Rust.
 //!
-//! Implements the Ratchet CL spec (docs/SPEC.md v0.11, §12 Rust base):
+//! Implements the Ratchet CL spec (docs/SPEC.md v0.15, §12 Rust base):
 //! phase discipline checked at elaboration, `Pending<T>` two-bit slots
 //! and `PendingBatch<T, N>` occupancy-as-control batches (ruling A),
 //! `Next<T>` valid-bit fields with auto-commit, derived callee `rdy`,
@@ -19,6 +19,7 @@ pub use ratchet_macros::{
 };
 
 mod bits;
+mod const_val;
 pub mod design;
 mod sim;
 mod tap;
@@ -27,8 +28,10 @@ mod summary;
 pub mod trace;
 
 pub use bits::{Bits, MAX_BITS};
+pub use const_val::Const;
 pub use sim::{
-    bind, bind_declared, CompHandle, DeclaredSummary, ElabError, ExternalId, MethodRef, Sim,
+    bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
+    ExternalId, MethodRef, Sim,
 };
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]

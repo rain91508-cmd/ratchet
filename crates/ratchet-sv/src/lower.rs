@@ -220,7 +220,58 @@ impl<'w> Resolver<'w> {
                     _ => None,
                 }
             }
+            Expr::Macro(m) => {
+                // const_lit!(expr) mint (§1 Const<T>): the
+                // argument is the elaboration constant.
+                if path_last(&m.mac.path) == "const_lit" {
+                    if let Ok(inner) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
+                        return self.const_eval(&inner, subst);
+                    }
+                }
+                None
+            }
+            Expr::MethodCall(mc) => {
+                let method = mc.method.to_string();
+                // Const<T> extraction/casts fold (§1).
+                if matches!(method.as_str(), "get" | "as_usize" | "as_u64" | "as_i64")
+                    && mc.args.is_empty()
+                {
+                    return self.const_eval(&mc.receiver, subst);
+                }
+                // cfg_<field>() const read: config value supplied
+                // for the field, else a const parameter of the
+                // field name.
+                if let Some(field) = method.strip_prefix("cfg_") {
+                    if mc.args.is_empty() {
+                        if let Some(text) = self.cfg.config_values.get(field) {
+                            let text = text.trim();
+                            if text == "true" {
+                                return Some(1);
+                            }
+                            if text == "false" {
+                                return Some(0);
+                            }
+                            if let Ok(e) = syn::parse_str::<Expr>(text) {
+                                if let Some(v) = self.const_eval(&e, subst) {
+                                    return Some(v);
+                                }
+                            }
+                        }
+                        if let Some(v) = self.cfg.const_params.get(field) {
+                            return Some(*v as i128);
+                        }
+                    }
+                }
+                None
+            }
             Expr::Path(p) => {
+                // Const::TRUE / Const::FALSE (§1).
+                let last = path_last(&p.path);
+                if (last == "TRUE" || last == "FALSE")
+                    && p.path.segments.iter().any(|seg| seg.ident == "Const")
+                {
+                    return Some((last == "TRUE") as i128);
+                }
                 // Bits::<W>::ZERO / ONES in constant expressions
                 // (`Bits::<W>::ONES >> (W - 1)` state default).
                 let last = path_last(&p.path);
@@ -427,6 +478,10 @@ impl<'w> Resolver<'w> {
                         }
                         Ok(Ty::Bits { w: n as u32 })
                     }
+                    // Const<T> (§1) lowers as its inner type: the
+                    // value is an elaboration constant, folded
+                    // wherever config values fold.
+                    "Const" => Ok(one_arg(&name, args)?),
                     "Pending" => Ok(Ty::Pending(Box::new(one_arg(&name, args)?))),
                     "Next" => Ok(Ty::Next(Box::new(one_arg(&name, args)?))),
                     "Poison" => Ok(Ty::Poison(Box::new(one_arg(&name, args)?))),
@@ -4651,6 +4706,15 @@ impl<'w> Emitter<'w> {
     ) -> Result<Value, EmitError> {
         let name = path_last(&m.mac.path);
         match name.as_str() {
+            // const_lit!(expr) (§1 Const<T>): transparent; the
+            // argument is a literal/const-generic expression and
+            // folds like any elaboration constant.
+            "const_lit" => {
+                let inner: Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| EmitError(format!("const_lit! parse: {e}")))?;
+                self.shape("const-lit");
+                self.lower_expr(&inner, env, expected)
+            }
             "assert" => {
                 let args: syn::punctuated::Punctuated<Expr, syn::Token![,]> =
                     syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
@@ -6717,6 +6781,31 @@ impl<'w> Emitter<'w> {
                 };
             }
         }
+        // self.cfg_<field>() (§1 Const<T>): const read of a plain
+        // (config) field; lowers as the config value itself
+        // (specialized per instance, D6), non-touching in the
+        // summary scan. A user plain method spelled cfg_<name>
+        // in the supplied sources keeps the plain-method path.
+        if let Expr::Path(p) = &*mc.receiver {
+            if p.path.is_ident("self") && !env.locals.contains_key("self") {
+                if let Some(field_name) = method.strip_prefix("cfg_") {
+                    if args.is_empty()
+                        && !self.model.plains.iter().any(|m| m.name == method)
+                    {
+                        if let Some(field) = self.field_clone(field_name) {
+                            if field.class != FieldClass::Plain {
+                                return err(format!(
+                                    "self.cfg_{field_name}() mints a Const<T> from a non-plain field of {}; Const<T> is minted only from plain (config) fields, const generics, and literals (spec §1)",
+                                    self.model.def.name
+                                ));
+                            }
+                            self.shape("const-cfg-read");
+                            return Ok(self.read_state_field(&field, env));
+                        }
+                    }
+                }
+            }
+        }
         // self.plain_method(...)
         if let Expr::Path(p) = &*mc.receiver {
             if p.path.is_ident("self") && !env.locals.contains_key("self") {
@@ -8253,6 +8342,45 @@ impl<'w> Emitter<'w> {
         expected: Option<&Ty>,
         collect_target: Option<&Ty>,
     ) -> Result<Value, EmitError> {
+        // Const<T> extraction/casts (§1) are transparent: the
+        // wrapper carries no bits. Guarded to value types a Const
+        // can wrap, so Poison/Option/slot get forms keep their
+        // own arms below.
+        if args.is_empty()
+            && matches!(method, "get" | "as_usize" | "as_u64" | "as_i64")
+            && matches!(
+                base.ty,
+                Ty::Bool
+                    | Ty::Int { .. }
+                    | Ty::Bits { .. }
+                    | Ty::Usize
+                    | Ty::Isize
+                    | Ty::Struct { .. }
+                    | Ty::Enum { .. }
+                    | Ty::Tuple(_)
+                    | Ty::Array(_, _)
+            )
+        {
+            self.shape("const-get");
+            return match method {
+                "get" => Ok(base),
+                "as_usize" => self.coerce(base, &Ty::Usize),
+                "as_u64" => self.coerce(
+                    base,
+                    &Ty::Int {
+                        w: 64,
+                        signed: false,
+                    },
+                ),
+                _ => self.coerce(
+                    base,
+                    &Ty::Int {
+                        w: 64,
+                        signed: true,
+                    },
+                ),
+            };
+        }
         match &base.ty {
             Ty::Option(elem) => {
                 let elem = (**elem).clone();

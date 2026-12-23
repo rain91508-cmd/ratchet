@@ -805,6 +805,15 @@ fn resolve_ty(
                         .ok_or("Poison without type argument")?;
                     resolve_ty(inner, cfg, subst, world)?
                 }
+                // Const<T> (§1): an elaboration constant; encodes
+                // as its inner type with the config value, exactly
+                // as the plain config field it was minted from.
+                "Const" => {
+                    let inner = type_args
+                        .first()
+                        .ok_or("Const without type argument")?;
+                    resolve_ty(inner, cfg, subst, world)?
+                }
                 _ => {
                     if let Some(def) = world.structs.get(&name) {
                         let mut sub = subst.clone();
@@ -5490,6 +5499,12 @@ impl<'a> Lower<'a> {
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
         match name.as_str() {
+            // const_lit!(expr) (§1 Const<T>): transparent.
+            "const_lit" => {
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("const_lit! parse: {e}"))?;
+                self.expr(&inner, cond)
+            }
             "assert" | "debug_assert" => {
                 self.shape("assert-macro");
                 // assert!(cond, "msg", args...): first
@@ -5978,6 +5993,23 @@ impl<'a> Lower<'a> {
                         mc.args.iter().cloned().collect();
                     return self.call_plain_method(&m, &arg_exprs, cond);
                 }
+                // self.cfg_<field>() (§1 Const<T>): const read of
+                // a plain (config) field; encodes as the config
+                // value, non-touching in the summary scan.
+                if let Some(field) = mname.strip_prefix("cfg_") {
+                    if mc.args.is_empty() {
+                        if let Ok(f) = self.field(field) {
+                            if matches!(f.kind, FieldKind::Plain { .. }) {
+                                let e: syn::Expr =
+                                    syn::parse_str(&format!("self.{field}")).unwrap();
+                                return self.expr(&e, cond);
+                            }
+                            return err(format!(
+                                "self.cfg_{field}() mints a Const<T> from a non-plain field; Const<T> is minted only from plain (config) fields, const generics, and literals (spec §1)"
+                            ));
+                        }
+                    }
+                }
                 return err(format!(
                     "method self.{mname} outside formal subset (named refusal)"
                 ));
@@ -6227,6 +6259,18 @@ impl<'a> Lower<'a> {
         match mname {
             "clone" => Ok(base),
             "into" => Ok(base),
+            // Const<T> extraction/casts (§1) are transparent
+            // (get with an argument is Bits/slice indexing and
+            // keeps its own arms below).
+            "get" if mc.args.is_empty() => Ok(base),
+            "as_usize" | "as_u64" | "as_i64" if mc.args.is_empty() => {
+                let ty = Ty::Int {
+                    width: 64,
+                    signed: mname == "as_i64",
+                    bits: false,
+                };
+                Ok(Val::scalar(ty, base.expr()))
+            }
             "is_some" | "is_none" => {
                 self.shape("option-test");
                 let is_some = base

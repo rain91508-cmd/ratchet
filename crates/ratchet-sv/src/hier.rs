@@ -1027,6 +1027,14 @@ impl<'w> Elab<'w> {
                     .last()
                     .map(|s| s.ident.to_string())
                     .unwrap_or_default();
+                if name == "const_lit" {
+                    // Const<T> literal/const-generic mint (§1):
+                    // the argument is the elaboration constant.
+                    if let Ok(inner) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
+                        return self.eval_expr(&inner, scope, env);
+                    }
+                    return Ok(Val::Unknown);
+                }
                 if name == "vec" {
                     if let Ok(args) =
                         syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
@@ -1109,6 +1117,53 @@ impl<'w> Elab<'w> {
             Expr::Block(b) => self.walk_block_value(&b.block, scope, env),
             Expr::Unsafe(u) => self.walk_block_value(&u.block, scope, env),
             Expr::If(i) => {
+                // `if let Some(x) = <optional child>`: presence was
+                // decided by the elaboration constant that produced
+                // the Option (add_if / present_if / const-condition
+                // if), so the taken branch is known here.
+                if let Expr::Let(l) = &*i.cond {
+                    let v = self.eval_expr(&l.expr, scope, env)?;
+                    return match v {
+                        Val::Absent(_) => match &i.else_branch {
+                            Some((_, els)) => self.eval_expr(els, scope, env),
+                            None => Ok(Val::Unknown),
+                        },
+                        Val::Handle(_) | Val::Handles(_) | Val::Pending(_) => {
+                            let mut inner = env.clone();
+                            // Bind the pattern's identifier (Some(x) / x).
+                            fn pat_ident(pat: &Pat) -> Option<String> {
+                                match pat {
+                                    Pat::Ident(id) => Some(id.ident.to_string()),
+                                    Pat::TupleStruct(ts) => {
+                                        ts.elems.first().and_then(pat_ident)
+                                    }
+                                    Pat::Reference(r) => pat_ident(&r.pat),
+                                    _ => None,
+                                }
+                            }
+                            if let Some(name) = pat_ident(&l.pat) {
+                                inner.insert(name, v);
+                            }
+                            let r = self.walk_block_value(&i.then_branch, scope, &mut inner);
+                            for (k, val) in inner {
+                                if matches!(val, Val::Handles(_)) {
+                                    env.insert(k, val);
+                                }
+                            }
+                            r
+                        }
+                        _ => {
+                            if expr_contains_wiring(e) {
+                                return err(format!(
+                                    "hierarchy: optional child presence in construct of {} ({}) is not decided by an elaboration constant (`if let Some(..)` over a value the emitter cannot evaluate; topology is config, ruled (a) 2026-12-22); fix: decide presence with an elaboration-constant condition (const generic / config value / Const<T> topology helper) or assign Some(..)/None unconditionally",
+                                    self.insts[scope].display_path(),
+                                    self.insts[scope].component
+                                ));
+                            }
+                            Ok(Val::Unknown)
+                        }
+                    };
+                }
                 // Wiring under an elaboration-constant condition
                 // (const generic / config value / const local) is
                 // decided here, exactly as construct execution
@@ -1259,6 +1314,36 @@ impl<'w> Elab<'w> {
                 self.eval_bind(c, scope, env)?;
                 Ok(Val::Unknown)
             }
+            // Const<T> topology helpers (§1/§3): presence/wiring
+            // decided by the elaboration-constant condition; only
+            // the taken branch is walked, exactly as construct
+            // execution decides it. An unevaluable condition is
+            // the named topology-is-config error.
+            "present_if" if c.args.len() == 2 => {
+                let cond = self.eval_const(&c.args[0], scope, env);
+                match cond {
+                    Some(v) if v != 0 => self.eval_closure(&c.args[1], scope, env, None),
+                    Some(_) => Ok(Val::Absent(None)),
+                    None => err(format!(
+                        "hierarchy: present_if condition in construct of {} is not an elaboration constant the emitter can evaluate (topology is config, spec §1 Const<T>/§3); fix: mint the condition from a const generic (const_lit!(ENABLE != 0)) or a config field (self.cfg_<field>()) with the config value supplied, or assign Some(..)/None unconditionally",
+                        self.insts[scope].component
+                    )),
+                }
+            }
+            "bind_if" if c.args.len() == 2 => {
+                let cond = self.eval_const(&c.args[0], scope, env);
+                match cond {
+                    Some(v) if v != 0 => {
+                        self.eval_closure(&c.args[1], scope, env, None)?;
+                        Ok(Val::Unknown)
+                    }
+                    Some(_) => Ok(Val::Unknown),
+                    None => err(format!(
+                        "hierarchy: bind_if condition in construct of {} is not an elaboration constant the emitter can evaluate (topology is config, spec §1 Const<T>/§3); fix: mint the condition from a const generic (const_lit!(ENABLE != 0)) or a config field (self.cfg_<field>()) with the config value supplied, or wire unconditionally",
+                        self.insts[scope].component
+                    )),
+                }
+            }
             "construct" | "cl_new" => {
                 let segs: Vec<_> = path.segments.iter().collect();
                 if segs.len() < 2 {
@@ -1301,6 +1386,83 @@ impl<'w> Elab<'w> {
         }
     }
 
+    /// Evaluate a topology-helper closure argument
+    /// (`present_if(cond, || ...)`, `sim.add_if(cond, || ...)`,
+    /// `sim.add_count(n, |i| ...)`): the body is walked in a clone
+    /// of the environment (with the index bound for add_count),
+    /// exactly as construct execution runs it in the taken config.
+    fn eval_closure(
+        &mut self,
+        e: &Expr,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+        index: Option<i128>,
+    ) -> Result<Val, EmitError> {
+        match e {
+            Expr::Closure(cl) => {
+                let mut inner = env.clone();
+                if let (Some(i), Some(Pat::Ident(id))) = (index, cl.inputs.first()) {
+                    inner.insert(id.ident.to_string(), Val::Const(i));
+                }
+                let v = self.eval_expr(&cl.body, scope, &mut inner)?;
+                // Handles created inside (push into a Vec local)
+                // propagate back like eval_for does.
+                for (k, val) in inner {
+                    if matches!(val, Val::Handles(_)) {
+                        env.insert(k, val);
+                    }
+                }
+                Ok(v)
+            }
+            _ => self.eval_expr(e, scope, env),
+        }
+    }
+
+    /// Value of a `cfg_<field>()` const read (§1 Const<T>) in
+    /// construct: the config value captured from the cl_new
+    /// argument, or the emission config's const parameter of the
+    /// field name. `None` when the emitter was not given the
+    /// value — the topology helpers then name the remedy.
+    fn cfg_accessor_value(
+        &mut self,
+        mc: &syn::ExprMethodCall,
+        field: &str,
+        scope: usize,
+        env: &mut HashMap<String, Val>,
+    ) -> Option<i128> {
+        let inst = match self.eval_expr(&mc.receiver, scope, env) {
+            Ok(Val::Handle(id)) => id,
+            Ok(Val::Pending(p)) if p.is_self => scope,
+            _ => scope,
+        };
+        if let Some(text) = self.insts[inst].captured_config.get(field) {
+            let text = text.trim();
+            if text == "true" {
+                return Some(1);
+            }
+            if text == "false" {
+                return Some(0);
+            }
+            if let Ok(v) = text.parse::<i128>() {
+                return Some(v);
+            }
+            // A captured ALL_CAPS const name: resolve through the
+            // emission config / const generics of the scope.
+            if let Ok(e) = syn::parse_str::<Expr>(text) {
+                if let Some(v) = self.eval_const(&e, scope, env) {
+                    return Some(v);
+                }
+            }
+        }
+        if let Some(v) = self.insts[inst].cfg.const_params.get(field) {
+            return Some(*v as i128);
+        }
+        if let Some(v) = self.insts[scope].cfg.const_params.get(field) {
+            return Some(*v as i128);
+        }
+        None
+    }
+
     fn eval_method_call(
         &mut self,
         mc: &syn::ExprMethodCall,
@@ -1308,6 +1470,16 @@ impl<'w> Elab<'w> {
         env: &mut HashMap<String, Val>,
     ) -> Result<Val, EmitError> {
         let method = mc.method.to_string();
+        // `cfg_<field>()` const read (§1 Const<T>): the config
+        // value, when the emitter was given it.
+        if let Some(field) = method.strip_prefix("cfg_") {
+            if mc.args.is_empty() && !field.is_empty() {
+                return Ok(match self.cfg_accessor_value(mc, field, scope, env) {
+                    Some(v) => Val::Const(v),
+                    None => Val::Unknown,
+                });
+            }
+        }
         match method.as_str() {
             "add" | "add_named" => {
                 let (name, comp_expr) = if method == "add_named" {
@@ -1347,6 +1519,96 @@ impl<'w> Elab<'w> {
                         self.insts[scope].component
                     )),
                 }
+            }
+            // Const<T> topology helpers (§1/§3): conditional
+            // instance creation / replication count decided by an
+            // elaboration constant; the creating closure is walked
+            // only in the present config.
+            "add_if" | "add_named_if" => {
+                let (name, cond_expr, make_expr) = if method == "add_named_if" {
+                    let name = match mc.args.first() {
+                        Some(Expr::Lit(l)) => match &l.lit {
+                            syn::Lit::Str(s) => Some(s.value()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    (name, mc.args.get(1), mc.args.get(2))
+                } else {
+                    (None, mc.args.first(), mc.args.get(1))
+                };
+                let (Some(cond_expr), Some(make_expr)) = (cond_expr, make_expr) else {
+                    return err(format!(
+                        "hierarchy: sim.{method} in construct of {} needs (cond: Const<bool>, make) arguments",
+                        self.insts[scope].component
+                    ));
+                };
+                match self.eval_const(cond_expr, scope, env) {
+                    Some(v) if v != 0 => {
+                        let created = self.eval_closure(make_expr, scope, env, None)?;
+                        match created {
+                            Val::Pending(p) if p.is_self => Ok(Val::Handle(scope)),
+                            Val::Pending(p) => {
+                                let id = self.register_pending(&p, false);
+                                if let Some(name) = name {
+                                    if self.insts[id].path.is_empty() {
+                                        let base = self.insts[scope].path.clone();
+                                        self.insts[id].path = join_path(&base, &name);
+                                    }
+                                }
+                                Ok(Val::Handle(id))
+                            }
+                            Val::Handle(id) => Ok(Val::Handle(id)),
+                            _ => err(format!(
+                                "hierarchy: sim.{method} closure in construct of {} does not create a recognizable component (Comp::construct(..))",
+                                self.insts[scope].component
+                            )),
+                        }
+                    }
+                    Some(_) => Ok(Val::Absent(None)),
+                    None => err(format!(
+                        "hierarchy: sim.{method} condition in construct of {} is not an elaboration constant the emitter can evaluate (topology is config, spec §1 Const<T>/§3); fix: mint the condition from a const generic (const_lit!(ENABLE != 0)) or a config field (self.cfg_<field>()) with the config value supplied",
+                        self.insts[scope].component
+                    )),
+                }
+            }
+            "add_count" => {
+                let (Some(count_expr), Some(make_expr)) =
+                    (mc.args.first(), mc.args.get(1))
+                else {
+                    return err(format!(
+                        "hierarchy: sim.add_count in construct of {} needs (count: Const<usize>, make) arguments",
+                        self.insts[scope].component
+                    ));
+                };
+                match self.eval_const(count_expr, scope, env) {
+                    Some(n) if n >= 0 => {
+                        let mut ids = Vec::new();
+                        for i in 0..n {
+                            let created =
+                                self.eval_closure(make_expr, scope, env, Some(i))?;
+                            match self.handle_element(created) {
+                                Some(id) => ids.push(id),
+                                None => {
+                                    return err(format!(
+                                        "hierarchy: sim.add_count closure in construct of {} does not create a recognizable component (Comp::construct(..))",
+                                        self.insts[scope].component
+                                    ))
+                                }
+                            }
+                        }
+                        Ok(Val::Handles(ids))
+                    }
+                    _ => err(format!(
+                        "hierarchy: sim.add_count count in construct of {} is not an elaboration constant the emitter can evaluate (topology is config, spec §1 Const<T>/§3); fix: mint the count from a const generic (const_lit!(N)) or a config field (self.cfg_<field>()) with the config value supplied",
+                        self.insts[scope].component
+                    )),
+                }
+            }
+            // Const<T> extraction / casts are transparent to the
+            // constant value (§1): .get() and as_usize() etc. fold.
+            "get" | "as_usize" | "as_u64" | "as_i64" if mc.args.is_empty() => {
+                self.eval_expr(&mc.receiver, scope, env)
             }
             "clone" | "as_ref" | "as_deref" => self.eval_expr(&mc.receiver, scope, env),
             "unwrap" | "expect" => match self.eval_expr(&mc.receiver, scope, env)? {
@@ -1677,6 +1939,22 @@ impl<'w> Elab<'w> {
                         "hierarchy: child field {field_path} ({component}.{field}) assigned None but is not a scalar Option<CompHandle<{}>> field; only an optional child may be absent (topology is config) — fix: declare the field `Option<CompHandle<{}>>`, or assign an instance: `sim.add({}::construct(..))` / `{}::construct(sim)`",
                         cf.component, cf.component, cf.component, cf.component
                     ));
+                }
+                // Empty-vec placeholder (`Vec::new()` / `vec![]`)
+                // for a Vec<CompHandle<..>> field, assigned for
+                // real later in construct (e.g. from
+                // `sim.add_count(top.cfg_n(), ...)` once the config
+                // fields exist): no instances yet.
+                if !cf.single {
+                    if let Some(e) = arg_expr {
+                        let text = e.to_token_stream().to_string();
+                        if text == "Vec :: new ()" || text == "vec ! []" {
+                            self.insts[scope]
+                                .child_fields
+                                .insert(field.to_string(), Vec::new());
+                            return Ok(());
+                        }
+                    }
                 }
                 let ids = match v {
                     Val::Handle(id) => vec![id],
@@ -2186,7 +2464,12 @@ fn range_bounds_inclusive(e: &Expr) -> Option<(Expr, Expr, bool)> {
 
 fn expr_contains_wiring(e: &Expr) -> bool {
     let text = e.to_token_stream().to_string();
-    text.contains("bind") || text.contains("add_named") || text.contains(". add")
+    text.contains("bind")
+        || text.contains("add_named")
+        || text.contains(". add")
+        || text.contains("add_if")
+        || text.contains("add_count")
+        || text.contains("present_if")
 }
 
 /// Literal plain-config value text capturable from a cl_new arg:

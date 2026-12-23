@@ -1,5 +1,15 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.14)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.15)
 
+v0.15 (2026-12-22): `Const<T>` elaboration-constant values in the
+type (§1, ruled Q4/Q5): minting restricted to config (plain)
+fields via the generated `cfg_<field>()` accessor, literals/const
+generics via `const_lit!(...)`, and operations on `Const` values;
+explicit one-way `.get()` extraction, no `Deref` (Q4); `Const`
+fields as a field class deferred, config fields are the storage
+(Q5). Topology sites take `Const<bool>`/`Const<usize>`
+(`Sim::add_if`/`add_named_if`/`add_count`, `present_if`,
+`bind_if`, §3); const reads are non-touching in derived summaries
+(§4). Additive: existing models compile unchanged.
 v0.14 (2026-12-22): parallel execution mode (TODO 3, user-ordered
 toggleable): `Sim::set_parallel_threads(n)` / `set_parallel(bool)`,
 default off, serial path unchanged when off; ONCE actions execute
@@ -490,6 +500,95 @@ fault in every profile already; float arithmetic is IEEE-defined
 in every profile (float `abs` included — it is unavailable in
 checked bodies only because the method whitelist is name-based;
 spell `if x < 0.0 { -x } else { x }`).
+
+### Elaboration constants in the type — `Const<T>` **[ruled Q4/Q5, 2026-12-22]**
+
+`Const<T: Copy>` is a value fixed at elaboration: a config value,
+a const generic, a literal, or a computation over other `Const`
+values. It makes "this value is an elaboration constant" stateable
+in a signature and enforced by rustc — in particular at topology
+sites (§3), where a data-dependent condition is then a type error
+at the site instead of a late lowerer rejection.
+
+**Minting is restricted.** There is no public constructor from a
+plain `T` and no `From<T>`; a runtime value cannot become a
+`Const<T>`. The minting channels are exactly:
+
+- **Config fields**: plain fields are the config storage (§1,
+  frozen after `construct` — plain writes in actions are phase
+  violations), and a plain field gets a generated accessor
+  `self.cfg_<field>() -> Const<T>`. Generation is unconditional
+  for scalar/`Bits`/array/tuple/`Option` config types and for
+  generic config parameters (deferring `where T: Copy` bound);
+  a concrete named config type opts in with `#[const_cfg]` on the
+  field — the macro cannot prove `Copy` for a named type, and an
+  accessor mentioning `Const<T>` over a non-`Copy` plain field
+  (embedded component, aliased handle) would be a
+  definition-time error in existing models, since a concrete
+  `where T: Copy` clause does not defer. Heap/wiring/storage
+  fields — `Vec`, handles, caller interfaces, slots — never get
+  an accessor, opt-in included (named error). The accessor is
+  generated only for plain
+  fields, so `self.cfg_<state>()` is rejected by name at compile
+  time (field-class assertion) with elaboration and driver
+  backstops. A public `Const::from_cfg(v)` was considered and
+  rejected: as a plain function of `T` it would be a forgeable
+  constructor, and the guarantee would rest on convention.
+- **Literals, const generics, const items**: `const_lit!(expr)`
+  evaluates `expr` in an inline `const` block, so rustc itself
+  rejects a runtime value. `const_lit!(self.x)` is rejected by
+  name in checked bodies, naming the accessor spelling.
+  `Const::TRUE` / `Const::FALSE` are the bool literals.
+- **Operations on `Const` values**: arithmetic (`+ - * / %`,
+  unary `-`), bitwise (`& | ^ !`, bool logic included), shifts by
+  a `Const` amount, and comparisons (`== != < <= > >=`, `Const`
+  against `Const` only) yield `Const` values. Integer ops cover
+  the plain integer types; `Const<Bits<N>>` ops wrap modulo 2^N
+  and its views (`slice`/`zext`/`sext`/`concat`/`to_u64`) stay
+  `Const`. Checked casts `as_usize()` / `as_u64()` / `as_i64()`
+  fault by name out of range. A `#[cl_pure]` helper taking and
+  returning `Const<T>` is automatically const-propagating.
+
+**Extraction is explicit and one-way [Q4].** `.get()` yields the
+plain `T`; there is no `Deref` and no way back. The noise is the
+point: every const-to-runtime crossing is visible at its site.
+
+**`Const` fields are deferred [Q5].** There is no `#[state] x:
+Const<T>` frozen-state field class; config (plain) fields are the
+storage, and `Const<T>` is the value type that flows from them.
+(Holding a `Const<T>` value in a plain field is ordinary config
+storage; its accessor returns it directly, and it traces as a
+config leaf, §9.1.)
+
+**Overflow pinning applies identically.** Plain-integer `Const`
+arithmetic faults on overflow in every profile (implemented as
+`checked_*` plus a named fault, so the semantics do not depend on
+the consuming crate's profile pin); wrapping is spelled
+`wrapping_*` / `saturating_*` / `checked_*` (`checked_*` returns
+`Option<Const<T>>`), and `Const<Bits<N>>` arithmetic wraps by
+definition, as `Bits<N>` does.
+
+**Summary treatment: const reads are non-touching (§4).** A
+`self.cfg_<field>()` read charges a *const read* in the derived
+summary and nothing else — no schedule edge, no parallel
+touch-set entry, no field-read charge — because the value is
+fixed at elaboration. (Plain-field reads already resolved to
+nothing; the const-read part makes the guarantee explicit and
+checked: naming a non-plain field is a named error, never a
+silent charge against simulation-time data.)
+
+**Enforcement.** rustc types at topology sites and signatures;
+the macro layer rejects spelled mints (`Const::from_cfg`,
+`Const::from`, `Const::literal`, the hidden mint primitive) in
+checked bodies by name; the rustc driver rejects a mint call in
+checked code — including macro-unchecked local code it recurses
+into (trait/`Clone`/`Drop` impls) — whose argument is neither a
+compile-time constant nor a direct plain-field read, so a runtime
+value cannot be laundered through unchecked code. SV lowering
+folds `Const` values (config localparams, §11 item 1) and the
+formal layer encodes them as the config constants they are; the
+late named topology error (§3) remains as backstop for
+un-annotated sites.
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
@@ -1076,6 +1175,23 @@ otherwise:
   schedule or emit. (The same applies to wiring under a
   data-dependent loop; loops over elaboration-constant ranges
   unroll, as caller-array binds already do.)
+- **The `Const<T>` spelling (§1).** The topology helpers take the
+  condition/count as `Const<bool>` / `Const<usize>`, so the
+  elaboration-constant requirement is a rustc type rule at the
+  site: `sim.add_if(cond, || Child::construct(..))` and
+  `sim.add_named_if(name, cond, make)` create the optional child
+  (the creating closure runs only in the present config; the
+  result is the `Option<CompHandle<T>>` value), `present_if(cond,
+  make)` is the same presence selection over an already-spelled
+  creation, `bind_if(cond, || bind(..))` guards wiring, and
+  `sim.add_count(count, |i| Child::construct(..))` replicates by
+  an elaboration-constant count. Mint the condition from a config
+  field (`top.cfg_enable()`, after `cl_new` has stored the config)
+  or a const generic (`const_lit!(ENABLE != 0)`); the existing
+  `if`-guarded spelling keeps working unchanged. Bind the
+  condition to a local before `bind_if` when it is read through a
+  handle borrow, so the borrow temporary does not live across the
+  wiring closure.
 
 ## 4. `#[once]` — the `@update_once` equivalent
 
@@ -1679,7 +1795,10 @@ header's end-time is finalized at finish, as the format requires).
   uninit). Caller fields dump nothing themselves — the interface
   signals live at the callee (below). `CompHandle` plain fields are
   hierarchy links and dump nothing; the target component traces as
-  its own scope.
+  its own scope. A plain field holding a `Const<T>` value (§1)
+  dumps as the config leaf of its inner type — same signal name
+  and width as the plain `T`, no wrapper segment — in the FST dump
+  and in the design snapshot alike.
 - **Interface signals**: per bound callee method instance (indexed
   families per index, `recv[0]`, `recv[1]`, …), under the callee
   component: `<method>.rdy` (derived readiness sampled at end of

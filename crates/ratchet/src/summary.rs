@@ -138,6 +138,13 @@ pub struct Summary {
     pub gets: Vec<SlotRef>,
     /// Plain `self.field` reads not otherwise classified.
     pub field_reads: Vec<String>,
+    /// `self.cfg_<field>()` const reads (§1 `Const<T>`): reads of a
+    /// plain (config) field through the generated accessor. A const
+    /// read is non-touching — no schedule edge, no parallel
+    /// touch-set entry, no field-read charge (§4) — because the
+    /// value is fixed at elaboration. Elaboration rejects a const
+    /// read naming a non-plain field by name.
+    pub const_reads: Vec<String>,
     /// Plain assignments `self.field = ..` / `self.field[i] = ..`.
     pub field_writes: Vec<String>,
     /// `&mut self.field` passed to a helper whose use of the parameter

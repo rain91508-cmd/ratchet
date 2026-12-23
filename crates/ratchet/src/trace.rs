@@ -196,6 +196,19 @@ impl<const N: usize> TraceValue for Bits<N> {
     }
 }
 
+/// `Const<T>` traces as its inner value: a config leaf (§9.1).
+/// Plain (config) fields already dump; a `Const<T>` held in one
+/// dumps the same leaves the plain `T` would, with no wrapper
+/// segment, so FST/KDB naming is unchanged by the wrapper.
+impl<T: TraceValue> TraceValue for crate::Const<T> {
+    fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        T::trace_describe(path, out);
+    }
+    fn trace_sample(&self, out: &mut Vec<TraceLeaf>) {
+        self.get().trace_sample(out);
+    }
+}
+
 impl<T: TraceValue, const N: usize> TraceValue for [T; N] {
     fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
         // Element segment is `name[i]` (GTKWave/Surfer array form):
@@ -334,6 +347,17 @@ impl<const N: usize> TraceDescribeDispatch for &Bits<N> {
     }
 }
 impl<const N: usize> TraceSampleDispatch for &Bits<N> {
+    fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
+        self.trace_sample(out);
+    }
+}
+
+impl<T: TraceValue> TraceDescribeDispatch for &crate::Const<T> {
+    fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        <crate::Const<T> as TraceValue>::trace_describe(path, out);
+    }
+}
+impl<T: TraceValue> TraceSampleDispatch for &crate::Const<T> {
     fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
         self.trace_sample(out);
     }
