@@ -881,7 +881,9 @@ impl<'tcx> Checker<'tcx> {
         self.cur_local = Some(def);
         self.cur_field_class = Some(class.to_string());
         self.check_ty(ty, span, &mut Vec::new());
-        if !synth.is_empty() {
+        if !synth.is_empty() && class != "ghost" {
+            // Tier 2 ghost state is excluded from SV emission:
+            // no synth-subset walk, no layout fact.
             // SV P0: resolved-type subset walk + layout fact.
             self.check_synth_ty(ty, span, &mut Vec::new());
             let (desc, width) = self.layout_of(ty, &mut Vec::new());
@@ -913,6 +915,9 @@ impl<'tcx> Checker<'tcx> {
                 .copied()
                 .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component" | "Probe"))
                 .collect(),
+            // ghost: formal-only history data; any wiring in a
+            // ghost field is wiring-as-data (Tier 2 ghost state).
+            "ghost" => wiring.iter().copied().collect(),
             // probe: exactly the Probe<T> storage itself; any other
             // wiring inside the probed type is wiring-as-data.
             "probe" => wiring
