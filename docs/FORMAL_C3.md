@@ -325,3 +325,24 @@ price is unchanged by C3 — nothing here mechanizes the
 elaborator. Recommendation if C4 is ruled in: per-design
 check first (2–4 pw), theorem only if per-design
 verdicts need to transfer across parameterizations.
+
+## Re-verification addendum (2026-12-22, encoder macro-scan fix)
+
+Re-run under the fixed encoder (see the census in the
+`docs/FORMAL_C1.md` addendum: only `TopPipelineCL`'s
+schedule DAG changed; every transition system is
+byte-identical, so every miter reference and monitor
+binding input is the same). G1 monitor differential,
+yosys read/check, and sby BMC (true clean, planted
+fails) reproduce. G2 core shapes prove on both engines
+with BMC base; negative controls reproduce. The full
+56-entry corpus sweep was re-run at the original
+60 s/engine timeout and reproduces the coverage table
+exactly: 24 proven, 1 harness-only
+(`SyncFifoBufferedCL` induction FAIL, BMC-clean), 3
+Unknown (`GearboxCL`, `PseudoLruCL`, `TrueLruCL`), 17
+refused by name at miter build, 10 refused by name at
+SV emission (including `TopPipelineCL`, plain-config
+`imem`, unchanged), 1 encode-refused (`FpDivSqrtCL`).
+No verdict changed; the macro-scan asterisk on the C3
+verdicts is retired.

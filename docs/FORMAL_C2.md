@@ -350,3 +350,26 @@ Open items: Decode provenance chain as contracts
 capacity inductive bound in the flattened pipeline;
 SM full-encoding discharge; FpDivSqrtCL data-dependent
 loop; nested hierarchy.
+
+## Re-verification addendum (2026-12-22, encoder macro-scan fix)
+
+Re-run under the fixed encoder (see the census in the
+`docs/FORMAL_C1.md` addendum: only `TopPipelineCL`'s
+schedule DAG changed; every transition system, contract,
+caller site, and method summary is byte-identical, so
+every C2 discharge query is the same query). Results
+reproduce verdict-for-verdict: all corpus contracts
+proven + non-vacuous on both solvers (ensures, cover,
+violable, non-trivial legs); assume/guarantee composition
+and the `IncrStage.send` site residue unchanged; broken
+and vacuous contract negative controls unchanged,
+including witness simulator re-drive. Hierarchy:
+differentials reproduce; BMC-6 clean on both solvers --
+`TopCL` 0.10/0.41 s, `BufferValidReadyCL` 0.02/0.04 s,
+`TopPipelineCL` 0.16/2.66 s (z3/cvc5). ExecuteCL under
+site contracts: assert/oob/slot-lifecycle proven,
+div-zero/overflow genuine SAT, exactly as tabled above.
+StorageManager seam unchanged: invariant base proven,
+step Unknown on both solvers at 30 s, BMC-3 Unknown on
+both solvers. No verdict changed; the macro-scan
+asterisk on the C2 verdicts is retired.

@@ -239,3 +239,16 @@ behind that choice. The measurement-only engine override
 remains for per-engine spikes. Remaining SV gaps are the named boundary at the top
 of this document (UVM, SV front-end, DPI, TB concurrency,
 C2 contracts, C3 SV emission).
+
+## Re-verification addendum (2026-12-22, encoder macro-scan fix)
+
+Re-run under the fixed encoder (census in the
+`docs/FORMAL_C1.md` addendum: every transition system,
+property, and contract byte-identical; only
+`TopPipelineCL`'s schedule DAG gained a vis edge, and
+CRG campaigns do not consume the DAG). The full CRG
+suite reproduces, including per-cycle legality
+self-check, seed replay, transaction generation,
+cover-directed closure 18/39 plain vs 39/39 directed,
+and named refusals. No verdict changed; the macro-scan
+asterisk on the CRG verdicts is retired.
