@@ -58,9 +58,9 @@
 //! by `R` alone). A vacuous contract fails one of these by
 //! name.
 
-use crate::encode::{CallerSite, Encoded, MethodSummary};
+use crate::encode::{ActionFaults, CallerSite, Encoded, MethodSummary};
 use crate::spec::{expr_roots, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
-use crate::smt::{check_both, Expr, FunDef, Query, SolverResult, Sort};
+use crate::smt::{check_both, Expr, FunDef, Query, SolverResult, Sort, Verdict};
 use std::collections::BTreeMap;
 
 /// One callee contract, as parsed from source attributes or
@@ -103,6 +103,36 @@ pub struct Contract {
     /// callee-side from invariant + requires + called (an
     /// obligation leg per guard), never assumed.
     pub ensures_div_guards: Vec<Expr>,
+    /// Method kind: "callee" | "once" | "commit".
+    /// Contracts (requires/ensures/axiom) are callee-only;
+    /// never_panics/total also mark once/commit actions.
+    pub kind: String,
+    /// Whether source carried a requires/ensures predicate
+    /// (combinator contracts always do). An action-only
+    /// never_panics/total marker has no predicate legs.
+    pub has_contract_predicate: bool,
+    /// Tier 2 totality: `#[never_panics]` — no fault
+    /// (div-zero, overflow, slot/batch lifecycle,
+    /// readiness/call fault, assert, and every other
+    /// obligation class the action raises) under requires
+    /// + invariant, discharged as a contract verdict leg.
+    pub never_panics: bool,
+    /// Tier 2 totality: `#[total]` — never_panics plus a
+    /// bounded-loop census over the action body (including
+    /// inlined helpers/bound callees). Loops bounded by
+    /// construction only; this is not a general
+    /// termination prover, and an unbounded/data-dependent
+    /// loop in a total body refuses by name.
+    pub total: bool,
+    /// Tier 2 axiom: listing name of the assumed ensures,
+    /// when `#[axiom]` marks this contract. The ensures is
+    /// assumed without discharge (opt-in only, default
+    /// off); every verdict depending on it lists this name.
+    pub axiom: Option<String>,
+    /// Whether the axiom name was spelled explicitly
+    /// (`#[axiom(name = "...")]`) rather than defaulted to
+    /// `<component>.<method>` (hierarchy renaming).
+    pub axiom_explicit: bool,
 }
 
 impl Contract {
@@ -119,10 +149,35 @@ impl Contract {
             ghost_leaves: Vec::new(),
             requires_div_guards: Vec::new(),
             ensures_div_guards: Vec::new(),
+            kind: "callee".to_string(),
+            has_contract_predicate: true,
+            never_panics: false,
+            total: false,
+            axiom: None,
+            axiom_explicit: false,
         }
     }
     pub fn name(&self) -> String {
         format!("{}.{}", self.component, self.method)
+    }
+    /// Combinator form of `#[never_panics]`.
+    pub fn never_panics(mut self) -> Contract {
+        self.never_panics = true;
+        self
+    }
+    /// Combinator form of `#[total]` (implies never_panics).
+    pub fn total(mut self) -> Contract {
+        self.total = true;
+        self.never_panics = true;
+        self
+    }
+    /// Combinator form of `#[axiom(name = "...")]`: the
+    /// ensures is assumed without discharge and every
+    /// dependent verdict lists `name`.
+    pub fn axiom(mut self, name: &str) -> Contract {
+        self.axiom = Some(name.to_string());
+        self.axiom_explicit = true;
+        self
     }
 }
 
@@ -304,21 +359,113 @@ pub struct ContractProof {
     /// `I ∧ auto ∧ called ∧ R ∧ ¬guard` per summary per
     /// guard. UNSAT = guard discharged callee-side.
     pub div_guard_legs: Vec<(String, Leg)>,
+    /// Tier 2 totality legs: per action,
+    /// `I ∧ auto ∧ called ∧ R ∧ fault(action)` where fault
+    /// is every obligation class the action raises plus
+    /// call-fault, with the action's own call legality
+    /// excluded. UNSAT = never_panics discharged. Empty
+    /// when the contract carries no totality marker.
+    pub never_panics_legs: Vec<(String, Leg)>,
+    /// Whether the contract is `#[total]` (never_panics
+    /// plus the bounded-loop census in `loop_census`).
+    pub total: bool,
+    /// Bounded-loop census entries for the action(s).
+    pub loop_census: Vec<String>,
+    /// Axiom listing names this verdict depends on: the
+    /// contract's own `#[axiom]` plus any axiom contract
+    /// assumed at a caller site inside the action. Always
+    /// listed in the summary (empty = no axiom dependency);
+    /// a verdict that silently depends on an axiom is a
+    /// defect.
+    pub axioms_used: Vec<String>,
+    /// Ensures assumed under an axiom, not discharged.
+    pub ensures_assumed: bool,
+    /// Named legs not run, with reasons (axiom ensures /
+    /// div-guards assumed; predicate legs of an action-only
+    /// totality marker).
+    pub not_run: Vec<String>,
+    /// Caller-site requires residue the never-panics legs
+    /// are conditional on (state conjuncts the caller
+    /// cannot discharge), named exactly.
+    pub requires_residue: Vec<String>,
+    /// Callee never_panics/total contracts assumed at
+    /// caller sites inside the action, conditional on
+    /// their requires (arg part discharged as an
+    /// obligation in the leg; state part in
+    /// `requires_residue`).
+    pub never_panics_assumed: Vec<String>,
+    /// Caller-site contracts assumed in the never-panics
+    /// legs (proven and axiom alike, both listed).
+    pub contracts_used: Vec<String>,
 }
 
 impl ContractProof {
-    pub fn proven(&self) -> bool {
-        !self.ensures_legs.is_empty()
+    /// Ensures discharged (not assumed): legs present and
+    /// all UNSAT, div-guards discharged.
+    pub fn ensures_proven(&self) -> bool {
+        !self.ensures_assumed
+            && !self.ensures_legs.is_empty()
             && self.ensures_legs.iter().all(|(_, l)| leg_unsat(l))
             && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
+    /// Never-panics discharged: legs present and all UNSAT.
+    pub fn never_panics_proven(&self) -> bool {
+        !self.never_panics_legs.is_empty()
+            && self.never_panics_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
+    /// Fully proven with no axiom dependency. An
+    /// axiom-assumed ensures is never `proven`, however
+    /// the other legs (never_panics, a second proven
+    /// contract) discharge.
+    pub fn proven(&self) -> bool {
+        self.axioms_used.is_empty()
+            && !self.ensures_assumed
+            && (self.ensures_proven()
+                || (self.ensures_legs.is_empty() && self.never_panics_proven()))
+            && self
+                .never_panics_legs
+                .iter()
+                .all(|(_, l)| leg_unsat(l))
+            && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
+    /// One-line verdict naming assumption vs proof.
+    pub fn verdict(&self) -> String {
+        if self.ensures_assumed {
+            let mut v = format!(
+                "assumed (axiom [{}]; ensures not discharged)",
+                self.axioms_used.join(", ")
+            );
+            if self.never_panics_proven() {
+                v.push_str("; never-panics proven");
+            }
+            v
+        } else if self.proven() {
+            if self.never_panics_proven() && self.total {
+                "proven (total: never-panics + bounded-loop census)".to_string()
+            } else if self.never_panics_proven() {
+                "proven (incl. never-panics)".to_string()
+            } else {
+                "proven".to_string()
+            }
+        } else {
+            "not proven".to_string()
+        }
     }
     pub fn non_vacuous(&self) -> bool {
         // Cover + nontrivial are the vacuity legs. The
         // violable leg distinguishes a restrictive
         // precondition (SAT) from one implied by the
         // invariant (UNSAT, e.g. requires(true)); neither
-        // is vacuous by itself.
-        leg_sat(&self.cover) && leg_sat(&self.ensures_nontrivial)
+        // is vacuous by itself. An action-only totality
+        // marker has no predicate: its nontrivial leg is
+        // named not-run and cover (action reachable under
+        // the invariant) is the vacuity leg that runs.
+        let nontrivial_ok = leg_sat(&self.ensures_nontrivial)
+            || self
+                .not_run
+                .iter()
+                .any(|n| n.starts_with("ensures-nontrivial:"));
+        leg_sat(&self.cover) && nontrivial_ok
     }
     pub fn summary(&self) -> String {
         let legs: Vec<String> = self
@@ -343,12 +490,67 @@ impl ContractProof {
                     .join("; ")
             )
         };
+        let never = if self.never_panics_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " never-panics [{}]",
+                self.never_panics_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        let loops = if self.total {
+            format!(
+                " total loops [{}]",
+                if self.loop_census.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.loop_census.join("; ")
+                }
+            )
+        } else {
+            String::new()
+        };
+        let assumed = if self.ensures_assumed {
+            " ensures-assumed"
+        } else {
+            ""
+        };
+        let not_run = if self.not_run.is_empty() {
+            String::new()
+        } else {
+            format!(" not-run [{}]", self.not_run.join("; "))
+        };
+        let residue = if self.requires_residue.is_empty() {
+            String::new()
+        } else {
+            format!(" residue [{}]", self.requires_residue.join("; "))
+        };
+        let contracts_used = if self.contracts_used.is_empty() {
+            String::new()
+        } else {
+            format!(" contracts [{}]", self.contracts_used.join(", "))
+        };
+        let np_assumed = if self.never_panics_assumed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " never-panics-assumed [{}]",
+                self.never_panics_assumed.join(", ")
+            )
+        };
+        // Axiom listing is unconditional: every verdict
+        // summary names its axiom dependencies, empty or not.
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
-            leg_summary(&self.ensures_nontrivial)
+            leg_summary(&self.ensures_nontrivial),
+            self.axioms_used.join(", ")
         )
     }
 }
@@ -364,14 +566,45 @@ pub fn discharge_contract(
     contract: &Contract,
     invariant: Option<&Expr>,
 ) -> Result<ContractProof, String> {
+    discharge_contract_with_sites(enc, contract, invariant, &[])
+}
+
+/// Discharge with caller-site contracts for sites inside
+/// the action: their ensures projections are assumed in
+/// the never-panics legs only (so a call fault can be
+/// discharged by a downstream `ensures(ok)`), their
+/// requires arg parts are obligations in those legs, and
+/// their state residue / axiom / never-panics assumptions
+/// are listed in the proof. The ensures leg itself does
+/// not assume site contracts, so it carries no site
+/// dependency.
+pub fn discharge_contract_with_sites(
+    enc: &Encoded,
+    contract: &Contract,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+) -> Result<ContractProof, String> {
     let summaries: Vec<&MethodSummary> = enc
         .methods
         .iter()
         .filter(|m| m.name == contract.method)
         .collect();
-    if summaries.is_empty() {
+    let records: Vec<&ActionFaults> = enc
+        .action_faults
+        .iter()
+        .filter(|r| r.method == contract.method)
+        .collect();
+    if summaries.is_empty() && records.is_empty() {
         return Err(format!(
             "contract {}: no callee method `{}` in encoding of {} (named refusal)",
+            contract.name(),
+            contract.method,
+            enc.ts.name
+        ));
+    }
+    if summaries.is_empty() && (contract.has_contract_predicate || contract.axiom.is_some()) {
+        return Err(format!(
+            "contract {}: no callee method `{}` in encoding of {} (predicate/axiom contracts are callee-only; named refusal)",
             contract.name(),
             contract.method,
             enc.ts.name
@@ -386,37 +619,24 @@ pub fn discharge_contract(
             q.assert(ts.at_cycle(auto, t));
         }
     };
+    let mut not_run: Vec<String> = Vec::new();
+    let ensures_assumed = contract.axiom.is_some();
+    // Ensures legs: discharged, unless this is an axiom
+    // contract (assumed, named not-run) or an action-only
+    // totality marker (no predicate).
     let mut ensures_legs = Vec::new();
-    for summary in &summaries {
-        let subst = callee_subst(summary, contract)?;
-        let mut q = Query::new();
-        q.define_all(&contract.spec_defs);
-        ts.unroll_tick(&mut q, 0);
-        inv_at(&mut q, 0);
-        q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
-        for other in &enc.methods {
-            if other.called_input != summary.called_input {
-                q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
-            }
-        }
-        q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
-        // Requires division guards are precondition
-        // well-definedness: assumed callee-side, discharged
-        // by the caller at the site (or named residue).
-        for g in &contract.requires_div_guards {
-            q.assert(ts.at_cycle(&g.subst(&subst), 0));
-        }
-        q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
-        ensures_legs.push((summary.base.clone(), check_both(&q)));
-    }
-    // Ensures division guards: obligation legs, proved from
-    // invariant + requires (+ its guards) + called, per
-    // summary. A guard that does not discharge is a SAT leg
-    // naming the denominator predicate, never assumed.
-    let mut div_guard_legs = Vec::new();
-    for summary in &summaries {
-        let subst = callee_subst(summary, contract)?;
-        for (gi, g) in contract.ensures_div_guards.iter().enumerate() {
+    if ensures_assumed {
+        not_run.push(format!(
+            "ensures: assumed under axiom {} (not discharged)",
+            contract.axiom.as_deref().unwrap_or("?")
+        ));
+    } else if !contract.has_contract_predicate {
+        not_run.push(
+            "ensures: action-only totality marker, no contract predicate".to_string(),
+        );
+    } else {
+        for summary in &summaries {
+            let subst = callee_subst(summary, contract)?;
             let mut q = Query::new();
             q.define_all(&contract.spec_defs);
             ts.unroll_tick(&mut q, 0);
@@ -428,71 +648,277 @@ pub fn discharge_contract(
                 }
             }
             q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
-            for rg in &contract.requires_div_guards {
-                q.assert(ts.at_cycle(&rg.subst(&subst), 0));
+            // Requires division guards are precondition
+            // well-definedness: assumed callee-side, discharged
+            // by the caller at the site (or named residue).
+            for g in &contract.requires_div_guards {
+                q.assert(ts.at_cycle(&g.subst(&subst), 0));
             }
-            q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
-            div_guard_legs.push((
-                format!("{} guard{gi} {g}", summary.base),
+            q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
+            ensures_legs.push((summary.base.clone(), check_both(&q)));
+        }
+    }
+    // Ensures division guards: obligation legs, proved from
+    // invariant + requires (+ its guards) + called, per
+    // summary. A guard that does not discharge is a SAT leg
+    // naming the denominator predicate, never assumed --
+    // except under an axiom, where the guard is part of
+    // the assumed ensures and named not-run.
+    let mut div_guard_legs = Vec::new();
+    if ensures_assumed && !contract.ensures_div_guards.is_empty() {
+        not_run.push(format!(
+            "ensures div-guards ({}): assumed with the axiom ensures (not discharged)",
+            contract.ensures_div_guards.len()
+        ));
+    } else {
+        for summary in &summaries {
+            let subst = callee_subst(summary, contract)?;
+            for (gi, g) in contract.ensures_div_guards.iter().enumerate() {
+                let mut q = Query::new();
+                q.define_all(&contract.spec_defs);
+                ts.unroll_tick(&mut q, 0);
+                inv_at(&mut q, 0);
+                q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+                for other in &enc.methods {
+                    if other.called_input != summary.called_input {
+                        q.assert(
+                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
+                        );
+                    }
+                }
+                q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+                for rg in &contract.requires_div_guards {
+                    q.assert(ts.at_cycle(&rg.subst(&subst), 0));
+                }
+                q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
+                div_guard_legs.push((
+                    format!("{} guard{gi} {g}", summary.base),
+                    check_both(&q),
+                ));
+            }
+        }
+    }
+    // Never-panics legs (Tier 2 totality): per action, no
+    // fault term the action raises -- every obligation
+    // class plus call-fault -- under invariant + auto +
+    // requires, with the action's own call legality
+    // excluded so readiness is proved, not assumed.
+    // Callee context is called-once (legality called => ok
+    // stands: being called while not ready is the caller's
+    // fault, the body does not run); once/commit actions
+    // run unconditionally in the tick.
+    let mut never_panics_legs = Vec::new();
+    let mut loop_census: Vec<String> = Vec::new();
+    if contract.never_panics || contract.total {
+        // Records to discharge: one per callee summary, or
+        // every once/commit action of the method.
+        let leg_records: Vec<&ActionFaults> = if summaries.is_empty() {
+            records.clone()
+        } else {
+            let mut v = Vec::new();
+            for summary in &summaries {
+                let rec = records
+                    .iter()
+                    .find(|r| r.base == summary.base)
+                    .ok_or_else(|| {
+                        format!(
+                            "contract {}: no action fault record for `{}` in encoding of {} (named refusal)",
+                            contract.name(),
+                            summary.base,
+                            enc.ts.name
+                        )
+                    })?;
+                v.push(*rec);
+            }
+            v
+        };
+        for rec in &leg_records {
+            for l in &rec.loops {
+                if contract.total && l.starts_with("unbounded:") {
+                    return Err(format!(
+                        "contract {}: #[total] body contains {l}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)",
+                        contract.name()
+                    ));
+                }
+                if !loop_census.contains(l) {
+                    loop_census.push(l.clone());
+                }
+            }
+        }
+        for rec in &leg_records {
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            for site in sites {
+                q.define_all(&site.spec_defs);
+            }
+            unroll_tick_excluding(ts, &mut q, &rec.call_constraints);
+            inv_at(&mut q, 0);
+            if let Some(summary) = summaries.iter().find(|m| m.base == rec.base) {
+                let subst = callee_subst(summary, contract)?;
+                q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+                for other in &enc.methods {
+                    if other.called_input != summary.called_input {
+                        q.assert(
+                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
+                        );
+                    }
+                }
+                if contract.has_contract_predicate {
+                    q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+                    for g in &contract.requires_div_guards {
+                        q.assert(ts.at_cycle(&g.subst(&subst), 0));
+                    }
+                }
+            }
+            for site in sites {
+                q.assert(ts.at_cycle(&site.ensures_assumption, 0));
+            }
+            let mut bad: Vec<Expr> =
+                rec.faults.iter().map(|(_, e)| e.clone()).collect();
+            for site in sites {
+                bad.push(site.requires_obligation.clone().not());
+            }
+            q.assert(ts.at_cycle(&Expr::or(bad), 0));
+            let mut classes: Vec<String> = Vec::new();
+            for (class, _) in &rec.faults {
+                if !classes.contains(class) {
+                    classes.push(class.clone());
+                }
+            }
+            never_panics_legs.push((
+                format!(
+                    "{} fault-classes [{}]",
+                    rec.base,
+                    if classes.is_empty() {
+                        "none".to_string()
+                    } else {
+                        classes.join(", ")
+                    }
+                ),
                 check_both(&q),
             ));
         }
     }
-    // Cover: bounded unroll from init, method called under R
-    // at some tick (first summary; family index 0).
-    let summary = summaries[0];
-    let subst = callee_subst(summary, contract)?;
-    // Adaptive cover depth: most preconditions are reachable
-    // in 1-2 ticks; the full 4-tick unroll is only needed
-    // when shallower covers are definitely UNSAT. (Log-array
-    // sinks time out on the 4-tick cover under load while
-    // the 1-tick cover is immediate.)
-    let mut cover = None;
-    for depth in [1usize, 2, 4] {
-        let mut q = Query::new();
-        q.define_all(&contract.spec_defs);
-        ts.unroll(&mut q, depth);
-        let mut covers = Vec::new();
-        for t in 0..depth {
-            covers.push(Expr::and(vec![
-                Expr::bool_var(format!("{}@{t}", summary.called_input)),
-                ts.at_cycle(&contract.requires.subst(&subst), t),
-            ]));
+    // Cover + non-vacuity. Predicate contracts: cover is
+    // requires reachable with the method called within a
+    // bounded unroll from init; violable/nontrivial over
+    // abstract leaves. These legs run under an axiom too
+    // (they do not assume the ensures). Action-only
+    // totality markers: cover is the action tick reachable
+    // under the invariant; violable/nontrivial are named
+    // not-run (no predicate to be vacuous).
+    let not_run_leg = |why: &str| -> Leg {
+        let mk = || SolverResult {
+            solver: "not-run".to_string(),
+            verdict: Verdict::Unknown(format!("not run: {why}")),
+            elapsed: std::time::Duration::ZERO,
+        };
+        (mk(), mk())
+    };
+    let (cover, requires_violable, ensures_nontrivial) =
+        if contract.has_contract_predicate {
+            let summary = summaries[0];
+            let subst = callee_subst(summary, contract)?;
+            // Adaptive cover depth: most preconditions are
+            // reachable in 1-2 ticks; the full 4-tick unroll
+            // is only needed when shallower covers are
+            // definitely UNSAT.
+            let mut cover = None;
+            for depth in [1usize, 2, 4] {
+                let mut q = Query::new();
+                q.define_all(&contract.spec_defs);
+                ts.unroll(&mut q, depth);
+                let mut covers = Vec::new();
+                for t in 0..depth {
+                    covers.push(Expr::and(vec![
+                        Expr::bool_var(format!("{}@{t}", summary.called_input)),
+                        ts.at_cycle(&contract.requires.subst(&subst), t),
+                    ]));
+                }
+                q.assert(Expr::or(covers));
+                let leg = check_both(&q);
+                let definite_unsat = leg_unsat(&leg);
+                cover = Some(leg);
+                if !definite_unsat {
+                    break;
+                }
+            }
+            let cover = cover.unwrap();
+            let abstract_inv = invariant.map(|inv| {
+                let map: BTreeMap<String, Expr> = ts
+                    .state
+                    .iter()
+                    .map(|v| {
+                        (v.name.clone(), Expr::var(format!("pre:{}", v.name), v.sort))
+                    })
+                    .collect();
+                inv.subst(&map)
+            });
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            if let Some(inv) = &abstract_inv {
+                q.assert(inv.clone());
+            }
+            q.assert(contract.requires.clone().not());
+            let requires_violable = check_both(&q);
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            if let Some(inv) = &abstract_inv {
+                q.assert(inv.clone());
+            }
+            q.assert(contract.requires.clone());
+            q.assert(contract.ensures.clone().not());
+            let ensures_nontrivial = check_both(&q);
+            (cover, requires_violable, ensures_nontrivial)
+        } else {
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            ts.unroll_tick(&mut q, 0);
+            inv_at(&mut q, 0);
+            let cover = check_both(&q);
+            not_run.push(
+                "requires-violable: action-only totality marker, no requires predicate"
+                    .to_string(),
+            );
+            not_run.push(
+                "ensures-nontrivial: action-only totality marker, no ensures predicate"
+                    .to_string(),
+            );
+            (
+                cover,
+                not_run_leg("action-only totality marker"),
+                not_run_leg("action-only totality marker"),
+            )
+        };
+    // Axiom / residue / assumption listing: own axiom plus
+    // every site dependency the never-panics legs assumed.
+    let mut axioms_used: Vec<String> = Vec::new();
+    if let Some(name) = &contract.axiom {
+        axioms_used.push(name.clone());
+    }
+    let mut requires_residue: Vec<String> = Vec::new();
+    let mut never_panics_assumed: Vec<String> = Vec::new();
+    let mut contracts_used: Vec<String> = Vec::new();
+    for site in sites {
+        if !contracts_used.contains(&site.contract_name) {
+            contracts_used.push(site.contract_name.clone());
         }
-        q.assert(Expr::or(covers));
-        let leg = check_both(&q);
-        let definite_unsat = leg_unsat(&leg);
-        cover = Some(leg);
-        if !definite_unsat {
-            break;
+        for name in &site.axioms_used {
+            if !axioms_used.contains(name) {
+                axioms_used.push(name.clone());
+            }
+        }
+        for r in &site.requires_residue {
+            if !requires_residue.contains(r) {
+                requires_residue.push(r.clone());
+            }
+        }
+        if let Some(name) = &site.never_panics_assumed {
+            if !never_panics_assumed.contains(name) {
+                never_panics_assumed.push(name.clone());
+            }
         }
     }
-    let cover = cover.unwrap();
-    // Requires violable + ensures nontrivial over abstract
-    // leaves, with the invariant read over pre: leaves.
-    let abstract_inv = invariant.map(|inv| {
-        let map: BTreeMap<String, Expr> = ts
-            .state
-            .iter()
-            .map(|v| (v.name.clone(), Expr::var(format!("pre:{}", v.name), v.sort)))
-            .collect();
-        inv.subst(&map)
-    });
-    let mut q = Query::new();
-    q.define_all(&contract.spec_defs);
-    if let Some(inv) = &abstract_inv {
-        q.assert(inv.clone());
-    }
-    q.assert(contract.requires.clone().not());
-    let requires_violable = check_both(&q);
-    let mut q = Query::new();
-    q.define_all(&contract.spec_defs);
-    if let Some(inv) = &abstract_inv {
-        q.assert(inv.clone());
-    }
-    q.assert(contract.requires.clone());
-    q.assert(contract.ensures.clone().not());
-    let ensures_nontrivial = check_both(&q);
     Ok(ContractProof {
         ensures_legs,
         cover,
@@ -500,7 +926,46 @@ pub fn discharge_contract(
         ensures_nontrivial,
         specs_used: contract.specs_used.clone(),
         div_guard_legs,
+        never_panics_legs,
+        total: contract.total,
+        loop_census,
+        axioms_used,
+        ensures_assumed,
+        not_run,
+        requires_residue,
+        never_panics_assumed,
+        contracts_used,
     })
+}
+
+/// One tick at cycle 0 with named legality constraints
+/// excluded (one occurrence each): the never-panics query
+/// shape, where the action's own `attempt => ok` call
+/// constraints must not assume the readiness being proved.
+fn unroll_tick_excluding(
+    ts: &crate::ts::TransitionSystem,
+    q: &mut Query,
+    exclude: &[Expr],
+) {
+    for a in &ts.step {
+        let lhs = Expr::var(format!("{}@0", a.target), a.sort);
+        q.assert(Expr::eq(lhs, ts.at_cycle(&a.expr, 0)));
+    }
+    let mut excluded: Vec<Expr> = exclude.to_vec();
+    for c in &ts.constraints {
+        if let Some(pos) = excluded.iter().position(|e| e == c) {
+            excluded.remove(pos);
+            continue;
+        }
+        q.assert(ts.at_cycle(c, 0));
+    }
+    for (name, expr) in &ts.next_state {
+        let lhs = Expr::var(
+            format!("{name}@1"),
+            ts.state_sort(name).expect("next var"),
+        );
+        q.assert(Expr::eq(lhs, ts.at_cycle(expr, 0)));
+    }
 }
 
 /// Caller-side site discharge: what the caller must prove
@@ -528,6 +993,20 @@ pub struct SiteContract {
     pub spec_defs: Vec<FunDef>,
     /// Source spec names used by the contract.
     pub specs_used: Vec<String>,
+    /// Contract identity (`Component.method`) assumed at
+    /// this site.
+    pub contract_name: String,
+    /// Axiom listing names this site's assumption depends
+    /// on (the contract's `#[axiom]`, if any). Every
+    /// caller verdict built from this site lists them.
+    pub axioms_used: Vec<String>,
+    /// Callee never_panics/total contract assumed at this
+    /// site, conditional on its requires: the arg part is
+    /// discharged as `requires_obligation`, the state part
+    /// is named in `requires_residue`. The assumption does
+    /// not by itself make a `call` ready -- readiness is
+    /// the ensures projection's `ok` content.
+    pub never_panics_assumed: Option<String>,
 }
 
 fn site_subst(site: &CallerSite, contract: &Contract) -> Result<BTreeMap<String, Expr>, String> {
@@ -604,6 +1083,14 @@ fn site_subst(site: &CallerSite, contract: &Contract) -> Result<BTreeMap<String,
 
 /// Build the caller-side contract instance at one site.
 pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteContract, String> {
+    if contract.kind != "callee" || !contract.has_contract_predicate {
+        return Err(format!(
+            "contract {} at site {}.{}: action-only totality marker has no caller-site contract (named refusal)",
+            contract.name(),
+            site.field,
+            site.site
+        ));
+    }
     if let (Some(arg_shape), Some(ret_shape)) = (&contract.arg_shape, &contract.ret_shape) {
         // Leaf order differs by construction (declaration
         // order vs sorted map order); compare as sets.
@@ -713,6 +1200,13 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
         ensures_dropped: dropped,
         spec_defs: contract.spec_defs.clone(),
         specs_used: contract.specs_used.clone(),
+        contract_name: contract.name(),
+        axioms_used: contract.axiom.iter().cloned().collect(),
+        never_panics_assumed: if contract.never_panics || contract.total {
+            Some(contract.name())
+        } else {
+            None
+        },
     })
 }
 
@@ -753,6 +1247,113 @@ pub fn caller_discharge_bad(
     }
     q.assert(ts.at_cycle(&Expr::or(bad), 0));
     check_both(&q)
+}
+
+/// Caller-side verdict with its full dependency listing:
+/// axiom names, never-panics assumptions, and requires
+/// residue are always named (empty lists explicit), so a
+/// caller verdict cannot silently depend on an axiom or
+/// an undischarged precondition.
+pub struct CallerProof {
+    pub leg: Leg,
+    pub contracts_used: Vec<String>,
+    pub axioms_used: Vec<String>,
+    pub never_panics_assumed: Vec<String>,
+    pub requires_residue: Vec<String>,
+    pub ensures_dropped: Vec<String>,
+    pub specs_used: Vec<String>,
+}
+
+impl CallerProof {
+    pub fn proven(&self) -> bool {
+        leg_unsat(&self.leg) && self.axioms_used.is_empty()
+    }
+    pub fn verdict(&self) -> String {
+        if leg_unsat(&self.leg) && !self.axioms_used.is_empty() {
+            format!(
+                "assumed (axiom [{}]; ensures not discharged)",
+                self.axioms_used.join(", ")
+            )
+        } else if leg_unsat(&self.leg) {
+            "proven".to_string()
+        } else {
+            "not proven".to_string()
+        }
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "caller discharge {} contracts [{}] axioms [{}] never-panics-assumed [{}] residue [{}] dropped [{}] specs [{}]",
+            leg_summary(&self.leg),
+            self.contracts_used.join(", "),
+            self.axioms_used.join(", "),
+            self.never_panics_assumed.join(", "),
+            self.requires_residue.join("; "),
+            self.ensures_dropped.join("; "),
+            self.specs_used.join(", ")
+        )
+    }
+}
+
+fn caller_proof(leg: Leg, sites: &[SiteContract]) -> CallerProof {
+    let mut proof = CallerProof {
+        leg,
+        contracts_used: Vec::new(),
+        axioms_used: Vec::new(),
+        never_panics_assumed: Vec::new(),
+        requires_residue: Vec::new(),
+        ensures_dropped: Vec::new(),
+        specs_used: Vec::new(),
+    };
+    for site in sites {
+        if !proof.contracts_used.contains(&site.contract_name) {
+            proof.contracts_used.push(site.contract_name.clone());
+        }
+        for name in &site.axioms_used {
+            if !proof.axioms_used.contains(name) {
+                proof.axioms_used.push(name.clone());
+            }
+        }
+        if let Some(name) = &site.never_panics_assumed {
+            if !proof.never_panics_assumed.contains(name) {
+                proof.never_panics_assumed.push(name.clone());
+            }
+        }
+        for r in &site.requires_residue {
+            if !proof.requires_residue.contains(r) {
+                proof.requires_residue.push(r.clone());
+            }
+        }
+        for d in &site.ensures_dropped {
+            if !proof.ensures_dropped.contains(d) {
+                proof.ensures_dropped.push(d.clone());
+            }
+        }
+        for n in &site.specs_used {
+            if !proof.specs_used.contains(n) {
+                proof.specs_used.push(n.clone());
+            }
+        }
+    }
+    proof
+}
+
+/// `caller_discharge` with the dependency listing.
+pub fn caller_discharge_proof(
+    enc: &Encoded,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+) -> CallerProof {
+    caller_proof(caller_discharge(enc, invariant, sites), sites)
+}
+
+/// `caller_discharge_bad` with the dependency listing.
+pub fn caller_discharge_bad_proof(
+    enc: &Encoded,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+    bad_pred: &Expr,
+) -> CallerProof {
+    caller_proof(caller_discharge_bad(enc, invariant, sites, bad_pred), sites)
 }
 
 /// Leaf census for contract-expression lowering, built by

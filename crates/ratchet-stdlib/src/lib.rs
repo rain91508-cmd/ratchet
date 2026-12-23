@@ -146,6 +146,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
 #[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
+    #[total]
     #[requires(queue_has_room(self.count, N as u32))]
     #[ensures(ok && post(self.push_req.valid()) && post(self.hist) == self.hist + 1 && queue_room(self.count, N as u32) >= 1)]
     pub fn enq(&mut self, msg: T) {
@@ -154,6 +155,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     }
 
     #[callee(rdy = self.count > 0 || (self.push_req.valid() && !self.bypassed.valid()))]
+    #[total]
     #[requires(queue_nonempty(self.count))]
     #[ensures(ok && post(self.pop_req.valid()) && post(self.hist) == self.hist - 1)]
     pub fn deq(&mut self) -> T {

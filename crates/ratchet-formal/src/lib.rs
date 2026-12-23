@@ -20,8 +20,8 @@ pub mod ts;
 
 pub use contract::Contract;
 pub use encode::{
-    encode, CallerSite, EncodeConfig, Encoded, MethodSummary, ScheduleAction,
-    ScheduleDag,
+    encode, ActionFaults, CallerSite, EncodeConfig, Encoded, MethodSummary,
+    ScheduleAction, ScheduleDag,
 };
 pub use prop::Prop;
 pub use smt::{

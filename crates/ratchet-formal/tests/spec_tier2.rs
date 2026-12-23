@@ -77,8 +77,17 @@ fn tier2_define_fun_agreement_and_discharge() {
         return;
     }
     let cases: Vec<(&str, &str, Option<Expr>)> = vec![
-        ("BypassQueueCL", "enq", Some(bypass_queue_invariant(4))),
-        ("BypassQueueCL", "deq", Some(bypass_queue_invariant(4))),
+        // enq/deq are #[total]: strengthened invariant.
+        (
+            "BypassQueueCL",
+            "enq",
+            Some(bypass_queue_totality_invariant(4)),
+        ),
+        (
+            "BypassQueueCL",
+            "deq",
+            Some(bypass_queue_totality_invariant(4)),
+        ),
         (
             "CcFifoCL",
             "enq",

@@ -224,6 +224,48 @@ pub fn bypass_queue_invariant(n: u128) -> Expr {
     ])
 }
 
+/// BypassQueueCL invariant strengthened for #[total]
+/// discharge (Tier 2 totality): the queue invariant plus
+/// occupied-entry initialization (deq poison) and the
+/// ghost history equation (bounds `hist`, so the ghost
+/// +/-1 updates cannot overflow). The extra conjuncts are
+/// the proven ghost/occupancy invariants; the plain queue
+/// invariant alone leaves `hist` abstractly unbounded and
+/// enq/deq never_panics genuinely SAT under it.
+pub fn bypass_queue_totality_invariant(n: u128) -> Expr {
+    let head = Expr::bv_var("head", 32);
+    let count = Expr::bv_var("count", 32);
+    let mut parts = vec![bypass_queue_invariant(n)];
+    for i in 0..n {
+        let off = Expr::urem(
+            Expr::sub(Expr::bv(i, 32), head.clone()),
+            Expr::bv(n, 32),
+        );
+        parts.push(Expr::implies(
+            Expr::ult(off, count.clone()),
+            Expr::bool_var(format!("data.init[{i}]")),
+        ));
+    }
+    let push_adj = Expr::ite(
+        Expr::and(vec![
+            Expr::bool_var("push_req.valid"),
+            Expr::bool_var("bypassed.valid").not(),
+        ]),
+        Expr::bv(1, 64),
+        Expr::bv(0, 64),
+    );
+    let pop_adj = Expr::ite(
+        Expr::bool_var("pop_req.valid"),
+        Expr::bv(1, 64),
+        Expr::bv(0, 64),
+    );
+    parts.push(Expr::eq(
+        Expr::bv_var("hist", 64),
+        Expr::sub(Expr::add(count.zext(64), push_adj), pop_adj),
+    ));
+    Expr::and(parts)
+}
+
 // ---------- C1 stdlib corpus ----------
 
 use crate::encode::{encode, EncodeConfig, Encoded};

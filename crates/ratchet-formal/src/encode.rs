@@ -1156,6 +1156,16 @@ struct Method {
     /// callee methods only; lowered in encode().
     requires: Option<syn::Expr>,
     ensures: Option<syn::Expr>,
+    /// Tier 2 totality markers: `#[never_panics]` /
+    /// `#[total]` on callee/once/commit methods. `total`
+    /// implies `never_panics` plus the bounded-loop census.
+    never_panics: bool,
+    total: bool,
+    /// Tier 2 axiom contract: `#[axiom]` /
+    /// `#[axiom(name = "...")]` on a callee with ensures.
+    /// Outer None = no axiom; inner None = default listing
+    /// name (`<component>.<method>`).
+    axiom: Option<Option<String>>,
     /// False for plain methods whose signature is outside the
     /// subset (constructors returning Self, Sim arguments):
     /// they are never inlined; calling one refuses by name.
@@ -1208,6 +1218,50 @@ pub struct Encoded {
     /// Refinement/monitor binding excludes/refuses these by
     /// name; they are never design-observable.
     pub ghost_leaves: Vec<String>,
+    /// Tier 2 totality attribution: per-action fault
+    /// predicates (every obligation class raised while
+    /// lowering that action, including inlined helpers and
+    /// bound callees, plus `call-fault` attempt-and-not-ready
+    /// terms) and the bounded-loop census recorded for the
+    /// action. The whole-tick obligation set in
+    /// `ts.obligations` is unchanged; this is the per-action
+    /// projection `#[never_panics]`/`#[total]` discharge
+    /// reads.
+    pub action_faults: Vec<ActionFaults>,
+}
+
+/// One action's (callee site / once / commit) fault
+/// attribution and loop census (Tier 2 totality).
+#[derive(Clone, Debug)]
+pub struct ActionFaults {
+    /// Method name as in `Contract::method`
+    /// (`instance.method` in a hierarchy encoding).
+    pub method: String,
+    /// Action base (`enq`, `recv_0`, once/commit name).
+    pub base: String,
+    /// Display name (`Component.method` /
+    /// `instance.method`).
+    pub action: String,
+    /// "callee" | "once" | "commit".
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    /// (class, bad) fault terms raised in this action.
+    /// Classes are the obligation classes (overflow,
+    /// div-zero, slot-lifecycle, assert, ...) plus
+    /// `call-fault` (a `call` attempt while downstream is
+    /// not ready) and `guard-*` readiness-evaluation faults.
+    pub faults: Vec<(String, Expr)>,
+    /// Tick legality constraints this action's own `call`
+    /// sites contributed (`attempt => ok`). Never-panics
+    /// discharge excludes exactly these, so the call fault
+    /// is proved, not assumed by legality.
+    pub call_constraints: Vec<Expr>,
+    /// Bounded-loop census entries recorded while lowering
+    /// this action (`bounded: ...` / `unbounded: ...`).
+    /// An unbounded entry in a `#[total]` action refuses at
+    /// encode time by name, so a total action's census is
+    /// all-bounded by construction.
+    pub loops: Vec<String>,
 }
 
 /// One textual caller-field site (per family element when
@@ -2385,6 +2439,9 @@ fn parse_method(
     let mut kind = MethodKind::Plain;
     let mut requires = None;
     let mut ensures = None;
+    let mut never_panics = false;
+    let mut total = false;
+    let mut axiom: Option<Option<String>> = None;
     let mut guard = None;
     let mut vis = None;
     let mut family = false;
@@ -2439,6 +2496,78 @@ fn parse_method(
             }
             "once" => kind = MethodKind::Once,
             "commit" => kind = MethodKind::Commit,
+            "never_panics" | "total" => {
+                let flag = if attr_name(a) == "total" {
+                    &mut total
+                } else {
+                    &mut never_panics
+                };
+                if *flag {
+                    return err(format!(
+                        "method {}: duplicate #[{}] attribute (named refusal)",
+                        m.sig.ident,
+                        attr_name(a)
+                    ));
+                }
+                if !matches!(a.meta, syn::Meta::Path(_)) {
+                    return err(format!(
+                        "method {}: #[{}] takes no arguments (named refusal)",
+                        m.sig.ident,
+                        attr_name(a)
+                    ));
+                }
+                *flag = true;
+            }
+            "axiom" => {
+                if axiom.is_some() {
+                    return err(format!(
+                        "method {}: duplicate #[axiom] attribute (named refusal)",
+                        m.sig.ident
+                    ));
+                }
+                axiom = Some(match &a.meta {
+                    syn::Meta::Path(_) => None,
+                    syn::Meta::List(l) => {
+                        let nv: syn::MetaNameValue =
+                            syn::parse2(l.tokens.clone()).map_err(|_| {
+                                format!(
+                                    "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                                    m.sig.ident
+                                )
+                            })?;
+                        if !nv.path.is_ident("name") {
+                            return err(format!(
+                                "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                                m.sig.ident
+                            ));
+                        }
+                        let name = match &nv.value {
+                            syn::Expr::Lit(el) => match &el.lit {
+                                syn::Lit::Str(s) => s.value(),
+                                _ => String::new(),
+                            },
+                            _ => String::new(),
+                        };
+                        if name.is_empty()
+                            || !name.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+                            })
+                        {
+                            return err(format!(
+                                "method {}: #[axiom(name = ...)] name `{name}` is not a flat listing name (ASCII alphanumeric, `_`, `-`, `.`; named refusal)",
+                                m.sig.ident
+                            ));
+                        }
+                        Some(name)
+                    }
+                    _ => {
+                        return err(format!(
+                            "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                            m.sig.ident
+                        ))
+                    }
+                });
+            }
             "requires" | "ensures" => {
                 let slot = if attr_name(a) == "requires" {
                     &mut requires
@@ -2516,12 +2645,32 @@ fn parse_method(
             }
         },
     };
+    if axiom.is_some() && kind != MethodKind::Callee {
+        return err(format!(
+            "method {}: #[axiom] contracts apply to #[callee] methods only (named refusal)",
+            m.sig.ident
+        ));
+    }
     if (requires.is_some() || ensures.is_some()) && kind != MethodKind::Callee {
         return err(format!(
             "method {}: #[requires]/#[ensures] contracts apply to #[callee] methods only (named refusal)",
             m.sig.ident
         ));
     }
+    if (never_panics || total) && kind == MethodKind::Plain {
+        return err(format!(
+            "method {}: #[never_panics]/#[total] apply to #[callee]/#[once]/#[commit] methods only, not pure helpers (named refusal)",
+            m.sig.ident
+        ));
+    }
+    if axiom.is_some() && ensures.is_none() {
+        return err(format!(
+            "method {}: #[axiom] needs an #[ensures] predicate to assume (named refusal)",
+            m.sig.ident
+        ));
+    }
+    // #[total] is never_panics plus the bounded-loop census.
+    let never_panics = never_panics || total;
     Ok(Method {
         name: m.sig.ident.to_string(),
         kind,
@@ -2534,6 +2683,9 @@ fn parse_method(
         block: m.block.clone(),
         requires,
         ensures,
+        never_panics,
+        total,
+        axiom,
         usable,
     })
 }
@@ -3441,6 +3593,19 @@ struct Lower<'a> {
     /// Inside a `ghost!(..)` update RHS: ghost fields are
     /// readable there (and only there, in model code).
     in_ghost: bool,
+    /// Tier 2 totality attribution: key of the action
+    /// currently lowering (callee base / once / commit
+    /// name); empty outside actions (COMMIT clearing,
+    /// config specialization).
+    fault_action: String,
+    action_faults: BTreeMap<String, Vec<(String, Expr)>>,
+    action_call_constraints: BTreeMap<String, Vec<Expr>>,
+    action_loops: BTreeMap<String, Vec<String>>,
+    /// `#[total]` methods whose bodies are currently
+    /// lowering (the action itself, plus any bound callee
+    /// inlined into it): an unbounded loop inside refuses
+    /// by name against the innermost total context.
+    total_context: Vec<String>,
 }
 
 impl<'a> Lower<'a> {
@@ -3457,7 +3622,58 @@ impl<'a> Lower<'a> {
             return;
         }
         let name = format!("{}{}", self.oblig_prefix, class);
+        // Tier 2 totality: the same fault term is attributed
+        // to the action lowering it (inlined helpers and
+        // bound callees charge to the containing action).
+        if !self.fault_action.is_empty() {
+            self.action_faults
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push((name.clone(), bad.clone()));
+        }
         self.obligations.entry(name).or_default().push(bad);
+    }
+
+    /// Record a `call` readiness fault for the containing
+    /// action: attempting a must-call while downstream is
+    /// not ready. This is not a whole-tick obligation (tick
+    /// legality already constrains attempt => ok); it is
+    /// the per-action term `#[never_panics]` discharge
+    /// proves, excluding the action's own call constraints.
+    fn call_fault(&mut self, cond: &Expr, ok: &Expr) {
+        if self.suppress_obligations || self.fault_action.is_empty() {
+            return;
+        }
+        let bad = Expr::and(vec![cond.clone(), ok.clone().not()]);
+        if !matches!(bad, Expr::Bool(false)) {
+            self.action_faults
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push(("call-fault".to_string(), bad));
+        }
+        self.action_call_constraints
+            .entry(self.fault_action.clone())
+            .or_default()
+            .push(Expr::implies(cond.clone(), ok.clone()));
+    }
+
+    fn record_loop(&mut self, entry: String) {
+        if !self.fault_action.is_empty() {
+            self.action_loops
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push(entry);
+        }
+    }
+
+    /// Named refusal for an unbounded/data-dependent loop
+    /// inside a `#[total]` body, if one is lowering.
+    fn total_loop_refusal(&self, what: &str) -> Option<String> {
+        self.total_context.last().map(|ctx| {
+            format!(
+                "method {ctx}: #[total] body contains {what}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)"
+            )
+        })
     }
 
     fn field(&self, name: &str) -> EncResult<&'a Field> {
@@ -4161,6 +4377,12 @@ impl<'a> Lower<'a> {
             }
         }
         self.prefix = format!("__bind{}_", self.call_counter);
+        // A bound callee marked #[total] keeps its loop
+        // census wherever its body is inlined.
+        let pushed_total = m.total;
+        if pushed_total {
+            self.total_context.push(callee_name.to_string());
+        }
         if let Some(fp) = &m.family_param {
             let v = Val::scalar(
                 Ty::Int { width: 64, signed: false, bits: false },
@@ -4188,6 +4410,7 @@ impl<'a> Lower<'a> {
                         "caller-bound-try-call"
                     });
                     if op == "call" {
+                        self.call_fault(cond, &ok);
                         self.constraints
                             .push(Expr::implies(cond.clone(), ok.clone()));
                     }
@@ -4228,6 +4451,9 @@ impl<'a> Lower<'a> {
         self.ret_val = saved_ret;
         self.ret_ty = saved_ret_ty;
         self.subst = saved_subst;
+        if pushed_total {
+            self.total_context.pop();
+        }
         result
     }
 
@@ -4376,6 +4602,9 @@ impl<'a> Lower<'a> {
                 self.shape("caller-call-site");
                 // Environment assumption: a must-call site is
                 // only executed when downstream is ready.
+                // The readiness fault itself is recorded per
+                // action for #[never_panics] discharge.
+                self.call_fault(cond, &ok);
                 self.constraints
                     .push(Expr::implies(cond.clone(), ok));
                 Ok(ret)
@@ -4572,7 +4801,7 @@ impl<'a> Lower<'a> {
             "add" => {
                 if signed {
                     let ext = Expr::add(a.clone().sext(width + 1), b.clone().sext(width + 1));
-                    let lo = Expr::bv(1u128 << width, width + 1); // -2^(w-1) in w+1 bits
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(width + 1);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, width + 1);
                     Expr::or(vec![
                         Expr::slt(ext.clone(), lo),
@@ -4585,7 +4814,7 @@ impl<'a> Lower<'a> {
             "sub" => {
                 if signed {
                     let ext = Expr::sub(a.clone().sext(width + 1), b.clone().sext(width + 1));
-                    let lo = Expr::bv(1u128 << width, width + 1);
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(width + 1);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, width + 1);
                     Expr::or(vec![
                         Expr::slt(ext.clone(), lo),
@@ -4599,9 +4828,10 @@ impl<'a> Lower<'a> {
                 if signed {
                     let w2 = width * 2;
                     let ext = Expr::mul(a.clone().sext(w2), b.clone().sext(w2));
-                    let lo = Expr::bv((1u128 << (w2 - 1)) + (1u128 << (width - 1)), w2);
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(w2);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, w2);
-                    // lo encodes -2^(w-1); careful when width=128 (w2=256 unsupported)
+                    // lo is MIN sign-extended; width>=64 keeps
+                    // the named no-obligation form below.
                     if width >= 64 {
                         Expr::Bool(false)
                     } else {
@@ -7189,6 +7419,11 @@ impl<'a> Lower<'a> {
                     suppress_obligations: false,
                     in_guard: false,
                     in_ghost: false,
+                    fault_action: String::new(),
+                    action_faults: BTreeMap::new(),
+                    action_call_constraints: BTreeMap::new(),
+                    action_loops: BTreeMap::new(),
+                    total_context: Vec::new(),
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -8783,6 +9018,13 @@ impl<'a> Lower<'a> {
                     if let Some((bound, proven)) = counter_bound {
                         if symbolic_iters > bound {
                             if !proven {
+                                if let Some(msg) = self.total_loop_refusal(&format!(
+                                    "while loop `while {}` with an unproven counter bound",
+                                    quote::ToTokens::to_token_stream(&w.cond)
+                                )) {
+                                    self.loop_flags.pop();
+                                    return err(msg);
+                                }
                                 // Remainder must be dead:
                                 // obligation, discharged by
                                 // solver/BMC, never assumed.
@@ -8800,6 +9042,12 @@ impl<'a> Lower<'a> {
                         }
                     } else if symbolic_iters > 64 {
                         self.loop_flags.pop();
+                        if let Some(msg) = self.total_loop_refusal(&format!(
+                            "data-dependent while loop `while {}`",
+                            quote::ToTokens::to_token_stream(&w.cond)
+                        )) {
+                            return err(msg);
+                        }
                         return err(format!(
                             "while loop unroll bound exceeded at `while {}`: data-dependent loop outside formal subset (named refusal)",
                             quote::ToTokens::to_token_stream(&w.cond)
@@ -8815,6 +9063,24 @@ impl<'a> Lower<'a> {
             }
         }
         self.loop_flags.pop();
+        // Bounded-loop census (Tier 2 totality): a proven
+        // counter bound, or a concrete unroll (condition /
+        // break concrete on every path within the cap), is
+        // bounded by construction. An unproven counter bound
+        // completed above only via its loop-bound obligation
+        // (or the total refusal); record it unbounded.
+        let cond_text = quote::ToTokens::to_token_stream(&w.cond).to_string();
+        match counter_bound {
+            Some((bound, true)) => self.record_loop(format!(
+                "bounded: while {cond_text} (proven counter bound {bound})"
+            )),
+            Some((bound, false)) if symbolic_iters > bound => self.record_loop(format!(
+                "unbounded: while {cond_text} (counter bound {bound} unproven; loop-bound obligation)"
+            )),
+            _ => self.record_loop(format!(
+                "bounded: while {cond_text} (concrete unroll, {symbolic_iters} symbolic iterations)"
+            )),
+        }
         Ok(())
     }
 
@@ -8842,10 +9108,18 @@ impl<'a> Lower<'a> {
         if self.const_eval_cond(&brk, cond) != Some(true)
             && self.const_eval_cond(&self.returned.clone(), cond) != Some(true)
         {
+            if let Some(msg) =
+                self.total_loop_refusal("loop without a concrete break bound")
+            {
+                return err(msg);
+            }
             return err(
                 "loop without concrete break bound outside formal subset (named refusal)",
             );
         }
+        self.record_loop(
+            "bounded: loop (concrete break bound)".to_string(),
+        );
         Ok(())
     }
 
@@ -8854,13 +9128,19 @@ impl<'a> Lower<'a> {
         // Range form: for i in a..b / a..=b with concrete or
         // concrete-local bounds.
         if let syn::Expr::Range(r) = &*fl.expr {
+            let bound_err = |this: &Self, e: String| -> String {
+                this.total_loop_refusal(&format!(
+                    "for loop with a data-dependent bound ({e})"
+                ))
+                .unwrap_or(e)
+            };
             let start = match &r.start {
-                Some(e) => self.const_bound(e, cond)?,
+                Some(e) => self.const_bound(e, cond).map_err(|e| bound_err(self, e))?,
                 None => 0,
             };
             let end = match &r.end {
                 Some(e) => {
-                    let v = self.const_bound(e, cond)?;
+                    let v = self.const_bound(e, cond).map_err(|e| bound_err(self, e))?;
                     if matches!(r.limits, syn::RangeLimits::Closed(_)) {
                         v + 1
                     } else {
@@ -8868,11 +9148,20 @@ impl<'a> Lower<'a> {
                     }
                 }
                 None => {
+                    if let Some(msg) =
+                        self.total_loop_refusal("open-ended for loop range")
+                    {
+                        return err(msg);
+                    }
                     return err(
                         "open-ended range in for loop outside formal subset (named refusal)",
-                    )
+                    );
                 }
             };
+            self.record_loop(format!(
+                "bounded: for range {start}..{end} (trip count {})",
+                end - start
+            ));
             if end - start > 256 {
                 return err("for range unroll bound exceeded (named refusal)");
             }
@@ -8914,6 +9203,9 @@ impl<'a> Lower<'a> {
             return err("for loop unroll bound exceeded (named refusal)");
         }
         let len_expr = v.leaves.get(".len").cloned();
+        self.record_loop(format!(
+            "bounded: for iterator over fixed array/batch drain (cap {cap})"
+        ));
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for j in 0..cap {
             let mut eff = Expr::and(vec![
@@ -9189,7 +9481,12 @@ fn build_contracts(
 ) -> EncResult<Vec<Contract>> {
     let mut out = Vec::new();
     for m in &comp.methods {
-        if m.requires.is_none() && m.ensures.is_none() {
+        if m.requires.is_none()
+            && m.ensures.is_none()
+            && !m.never_panics
+            && !m.total
+            && m.axiom.is_none()
+        {
             continue;
         }
         let mut census = contract_census(comp, cfg, m);
@@ -9233,6 +9530,14 @@ fn build_contracts(
             .iter()
             .map(|(suffix, sort, _)| (suffix.clone(), *sort))
             .collect();
+        let (axiom, axiom_explicit) = match &m.axiom {
+            None => (None, false),
+            Some(None) => (
+                Some(format!("{}.{}", cfg.component, m.name)),
+                false,
+            ),
+            Some(Some(name)) => (Some(name.clone()), true),
+        };
         out.push(Contract {
             component: cfg.component.clone(),
             method: m.name.clone(),
@@ -9245,6 +9550,18 @@ fn build_contracts(
             ghost_leaves: census.ghost_leaves.clone(),
             requires_div_guards,
             ensures_div_guards,
+            kind: match m.kind {
+                MethodKind::Callee => "callee",
+                MethodKind::Once => "once",
+                MethodKind::Commit => "commit",
+                MethodKind::Plain => "plain",
+            }
+            .to_string(),
+            has_contract_predicate: m.requires.is_some() || m.ensures.is_some(),
+            never_panics: m.never_panics,
+            total: m.total,
+            axiom,
+            axiom_explicit,
         });
     }
     Ok(out)
@@ -9258,6 +9575,7 @@ fn rename_hierarchy(
     summaries: &mut [MethodSummary],
     contracts: &mut [Contract],
     caller_sites: &mut [CallerSite],
+    action_faults: &mut [ActionFaults],
 ) {
     let rn = |name: &str| -> String {
         let mut out = name.to_string();
@@ -9339,6 +9657,32 @@ fn rename_hierarchy(
         contract.method = rn(&contract.method);
         contract.requires = re(&contract.requires);
         contract.ensures = re(&contract.ensures);
+        if !contract.axiom_explicit {
+            if let Some(name) = &mut contract.axiom {
+                *name = rn(name);
+            }
+        }
+        for g in contract
+            .requires_div_guards
+            .iter_mut()
+            .chain(contract.ensures_div_guards.iter_mut())
+        {
+            *g = re(g);
+        }
+        for leaf in &mut contract.ghost_leaves {
+            *leaf = rn(leaf);
+        }
+    }
+    for rec in action_faults.iter_mut() {
+        rec.method = rn(&rec.method);
+        rec.base = rn(&rec.base);
+        rec.action = rn(&rec.action);
+        for (_, e) in &mut rec.faults {
+            *e = re(e);
+        }
+        for e in &mut rec.call_constraints {
+            *e = re(e);
+        }
     }
     for site in caller_sites.iter_mut() {
         site.action = rn(&site.action);
@@ -9560,6 +9904,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         suppress_obligations: false,
         in_guard: false,
         in_ghost: false,
+        fault_action: String::new(),
+        action_faults: BTreeMap::new(),
+        action_call_constraints: BTreeMap::new(),
+        action_loops: BTreeMap::new(),
+        total_context: Vec::new(),
     };
 
     // Plain config fields: specialized from config values;
@@ -10092,6 +10441,9 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         );
     }
 
+    // Tier 2 totality attribution records, one per action.
+    let mut action_fault_records: Vec<ActionFaults> = Vec::new();
+
     // ----- COMMIT phase (skipped for schedule subsets) -----
     if !cfg.schedule_subset {
     // Auto-commit paired #[next] fields: `x_next` pairs with
@@ -10134,11 +10486,36 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         lower.subst = owner_subst(&comp, &m.name);
         lower.shape("commit-block");
         lower.prefix = format!("__commit{commit_idx}_");
+        let fault_key = format!("commit:{}:{commit_idx}", m.name);
         commit_idx += 1;
         lower.returned = Expr::Bool(false);
         lower.ret_val = None;
         lower.ret_ty = Ty::Unit;
-        lower.block_value(&m.block, &Expr::Bool(true))?;
+        lower.fault_action = fault_key.clone();
+        if m.total {
+            lower
+                .total_context
+                .push(action_display(&comp, cfg, &m.name));
+        }
+        let commit_result = lower.block_value(&m.block, &Expr::Bool(true));
+        if m.total {
+            lower.total_context.pop();
+        }
+        lower.fault_action = String::new();
+        commit_result?;
+        action_fault_records.push(ActionFaults {
+            method: m.name.clone(),
+            base: m.name.clone(),
+            action: action_display(&comp, cfg, &m.name),
+            kind: "commit".to_string(),
+            family_idx: None,
+            faults: lower.action_faults.remove(&fault_key).unwrap_or_default(),
+            call_constraints: lower
+                .action_call_constraints
+                .remove(&fault_key)
+                .unwrap_or_default(),
+            loops: lower.action_loops.remove(&fault_key).unwrap_or_default(),
+        });
     }
     lower.prefix = String::new();
     // Clear consumed pending slots at end of COMMIT.
@@ -10191,7 +10568,36 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             MethodKind::Once => {
                 lower.shape("once-block");
                 lower.prefix = format!("__once_{}_", m.name);
-                lower.block_value(&m.block, &Expr::Bool(true))?;
+                let fault_key = format!("once:{}", m.name);
+                lower.fault_action = fault_key.clone();
+                if m.total {
+                    lower.total_context.push(a.display.clone());
+                }
+                let once_result = lower.block_value(&m.block, &Expr::Bool(true));
+                if m.total {
+                    lower.total_context.pop();
+                }
+                lower.fault_action = String::new();
+                once_result?;
+                action_fault_records.push(ActionFaults {
+                    method: m.name.clone(),
+                    base: m.name.clone(),
+                    action: a.display.clone(),
+                    kind: "once".to_string(),
+                    family_idx: None,
+                    faults: lower
+                        .action_faults
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    call_constraints: lower
+                        .action_call_constraints
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loops: lower
+                        .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                });
             }
             MethodKind::Callee => {
                 lower.shape("callee-call");
@@ -10201,6 +10607,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     (None, None, 1) => m.name.clone(),
                     (None, None, _) => format!("{}_site{}", m.name, a.site),
                 };
+                let fault_key = format!("callee:{base}");
+                lower.fault_action = fault_key.clone();
+                if m.total {
+                    lower.total_context.push(a.display.clone());
+                }
                 let called = lower.add_input(format!("{base}_called"), Sort::Bool);
                 // Guard + exact derived rdy, evaluated at the
                 // call's schedule point.
@@ -10297,6 +10708,29 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     pre: pre_snapshot,
                     post: post_snapshot,
                 });
+                if m.total {
+                    lower.total_context.pop();
+                }
+                lower.fault_action = String::new();
+                action_fault_records.push(ActionFaults {
+                    method: m.name.clone(),
+                    base: base.clone(),
+                    action: a.display.clone(),
+                    kind: "callee".to_string(),
+                    family_idx: a.family_idx,
+                    faults: lower
+                        .action_faults
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    call_constraints: lower
+                        .action_call_constraints
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loops: lower
+                        .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                });
             }
             _ => unreachable!(),
         }
@@ -10347,6 +10781,15 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     if !contracts.is_empty() {
         lower.shapes.insert("contract".to_string());
     }
+    if contracts.iter().any(|c| c.never_panics) {
+        lower.shapes.insert("never-panics".to_string());
+    }
+    if contracts.iter().any(|c| c.total) {
+        lower.shapes.insert("total".to_string());
+    }
+    if contracts.iter().any(|c| c.axiom.is_some()) {
+        lower.shapes.insert("axiom".to_string());
+    }
     if !comp.instances.is_empty() {
         lower.shapes.insert("hierarchy-flattened".to_string());
         lower.shapes.insert("bind-graph".to_string());
@@ -10379,8 +10822,9 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     drop(lower);
     let mut contracts = contracts;
     let mut schedule_dag = schedule_dag;
+    let mut action_fault_records = action_fault_records;
     if !comp.instances.is_empty() {
-        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites);
+        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites, &mut action_fault_records);
         for a in &mut schedule_dag.actions {
             for inst in &comp.instances {
                 a.name = a.name.replace(&format!("{inst}__"), &format!("{inst}."));
@@ -10413,6 +10857,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         methods: method_summaries,
         schedule_dag,
         ghost_leaves,
+        action_faults: action_fault_records,
     })
 }
 

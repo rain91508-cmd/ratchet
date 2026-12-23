@@ -128,6 +128,44 @@ pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+/// Tier 2 totality markers: `#[never_panics]` (no fault
+/// under requires + invariant, discharged as a contract
+/// verdict) and `#[total]` (never_panics plus a bounded-loop
+/// census; not a general termination prover) on
+/// `#[callee]`/`#[once]`/`#[commit]` methods. Inside
+/// `#[cl_impl]` the derive expander kind-validates and strips
+/// them; the formal crate reads them from source text.
+#[proc_macro_attribute]
+pub fn never_panics(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_totality_attr_item("never_panics", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn total(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_totality_attr_item("total", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Tier 2 axiom contract: `#[axiom]` /
+/// `#[axiom(name = "...")]` on a `#[callee]` method with
+/// `#[ensures]` — the ensures is assumed without discharge,
+/// opt-in only, and every verdict depending on it lists the
+/// axiom name. Inside `#[cl_impl]` the derive expander
+/// kind-validates and strips it; the formal crate reads it
+/// from source text.
+#[proc_macro_attribute]
+pub fn axiom(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_totality_attr_item("axiom", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
 /// Spec reuse: `#[spec]` pure helper returning bool (Tier 1
 /// predicate) or an integer value (Tier 2 value spec),
 /// callable from contract/invariant/property predicates and

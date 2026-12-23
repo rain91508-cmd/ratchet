@@ -4160,6 +4160,69 @@ pub fn expand_impl_with(
                         errors.push(e);
                     }
                 }
+                Some("never_panics") | Some("total") | Some("axiom") => {
+                    // Tier 2 totality / axiom surface: stripped
+                    // from the emitted item; the formal crate
+                    // reads them from source text. Kind and
+                    // argument shape are validated here so a
+                    // misplaced marker is a compile error, not
+                    // a silently ignored annotation.
+                    let ckind = attr_ident(attr).unwrap();
+                    let kind_ok = match ckind.as_str() {
+                        "axiom" => kind == MethodKind::Callee,
+                        _ => kind != MethodKind::Pure,
+                    };
+                    if !kind_ok {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            format!(
+                                "{} (named refusal)",
+                                if ckind == "axiom" {
+                                    "#[axiom] contracts apply to #[callee] methods only"
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "#[{ckind}] applies to #[callee]/#[once]/#[commit] methods only, not pure helpers"
+                                    )
+                                }
+                            ),
+                        ));
+                    }
+                    if let Err(e) = validate_totality_attr(&ckind, attr) {
+                        errors.push(e);
+                    }
+                    // Duplicate markers refuse by name.
+                    let dup = m
+                        .attrs
+                        .iter()
+                        .filter(|a| attr_ident(a).as_deref() == Some(ckind.as_str()))
+                        .count()
+                        > 1;
+                    if dup
+                        && m.attrs
+                            .iter()
+                            .find(|a| attr_ident(a).as_deref() == Some(ckind.as_str()))
+                            .is_some_and(|a| std::ptr::eq(a, attr))
+                    {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            format!("duplicate #[{ckind}] attribute (named refusal)"),
+                        ));
+                    }
+                    // An axiom assumes an ensures; without one
+                    // there is nothing to assume.
+                    if ckind == "axiom"
+                        && !m
+                            .attrs
+                            .iter()
+                            .any(|a| attr_ident(a).as_deref() == Some("ensures"))
+                    {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            "#[axiom] needs an #[ensures] predicate to assume (named refusal)",
+                        ));
+                    }
+                }
                 _ => kept_attrs.push(attr.clone()),
             }
         }
@@ -6165,6 +6228,122 @@ mod tests {
             .err()
             .expect("expansion must fail")
             .to_string()
+    }
+
+    #[test]
+    fn totality_axiom_marker_validation() {
+        // Tier 2 totality / axiom markers: bare
+        // #[never_panics] / #[total] on callee/once/commit,
+        // #[axiom] (bare or name = "...") on callee with
+        // ensures. Everything else refuses by name at macro
+        // time; markers are stripped from the expansion.
+        let ok = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    #[total]
+                    #[requires(true)]
+                    #[ensures(ok)]
+                    pub fn enq(&mut self, v: u8) {
+                        self.req.set(v);
+                    }
+                    #[callee]
+                    #[axiom(name = "ffi_echo")]
+                    #[never_panics]
+                    #[ensures(ok)]
+                    pub fn ffi(&mut self, v: u8) {
+                        self.req.set(v);
+                    }
+                    #[once]
+                    #[never_panics]
+                    pub fn drain(&mut self) {}
+                    #[commit]
+                    #[total]
+                    pub fn up(&mut self) {}
+                }
+            ),
+        )
+        .expect("totality/axiom expansion ok")
+        .to_string();
+        for marker in ["never_panics", "total", "axiom"] {
+            assert!(!ok.contains(marker), "marker {marker} stripped: {ok}");
+        }
+        let cases: Vec<(TokenStream2, &str)> = vec![
+            (
+                quote!(impl C {
+                    #[once]
+                    #[axiom]
+                    #[ensures(ok)]
+                    pub fn go(&mut self) {}
+                }),
+                "#[axiom] contracts apply to #[callee] methods only",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[axiom]
+                    pub fn go(&mut self) {}
+                }),
+                "#[axiom] needs an #[ensures]",
+            ),
+            (
+                quote!(impl C {
+                    #[total]
+                    pub fn helper(&mut self) {}
+                }),
+                "not pure helpers",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[total(3)]
+                    pub fn go(&mut self) {}
+                }),
+                "#[total] takes no arguments",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[total]
+                    #[total]
+                    pub fn go(&mut self) {}
+                }),
+                "duplicate #[total]",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[axiom(name = "not a name!")]
+                    #[ensures(ok)]
+                    pub fn go(&mut self) {}
+                }),
+                "not a flat listing name",
+            ),
+        ];
+        for (ts, needle) in cases {
+            let msg = expand_impl_item(quote!(), ts)
+                .err()
+                .unwrap_or_else(|| panic!("must refuse ({needle})"))
+                .to_string();
+            assert!(msg.contains(needle), "{needle}: {msg}");
+            assert!(msg.contains("named refusal"), "{msg}");
+        }
+        // Outside #[cl_impl] the marker macros validate
+        // argument shape and pass the item through.
+        expand_totality_attr_item("total", quote!(), quote!(fn f() {}))
+            .expect("bare total passes through");
+        let msg = expand_totality_attr_item("total", quote!(3), quote!(fn f() {}))
+            .err()
+            .expect("total with arguments refuses")
+            .to_string();
+        assert!(msg.contains("#[total] takes no arguments"), "{msg}");
+        expand_totality_attr_item(
+            "axiom",
+            quote!(name = "ffi_echo"),
+            quote!(fn f() {}),
+        )
+        .expect("named axiom passes through");
     }
 
     #[test]
@@ -10866,6 +11045,78 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
 // the formal crate), `old(..)`/`post(..)`, or an ALL_CAPS
 // const parameter. Anything else is a hard compile error
 // naming the leaf, never silently dropped.
+
+/// Tier 2 totality / axiom markers: `#[never_panics]` and
+/// `#[total]` are bare; `#[axiom]` is bare or
+/// `#[axiom(name = "...")]` with a flat listing name. Any
+/// other argument refuses by name.
+fn validate_totality_attr(kind: &str, attr: &Attribute) -> syn::Result<()> {
+    match &attr.meta {
+        syn::Meta::Path(_) => Ok(()),
+        syn::Meta::List(l) if kind == "axiom" => {
+            let toks = l.tokens.to_string();
+            // name = "..." only; parse as a name-value pair.
+            let nv: syn::MetaNameValue = syn::parse2(l.tokens.clone()).map_err(|_| {
+                Error::new_spanned(
+                    attr,
+                    "#[axiom] takes no argument or name = \"...\" (named refusal)",
+                )
+            })?;
+            if !nv.path.is_ident("name") {
+                return Err(Error::new_spanned(
+                    attr,
+                    "#[axiom] takes no argument or name = \"...\" (named refusal)",
+                ));
+            }
+            let name = match &nv.value {
+                syn::Expr::Lit(el) => match &el.lit {
+                    syn::Lit::Str(s) => s.value(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(Error::new_spanned(
+                    attr,
+                    format!(
+                        "#[axiom(name = ...)] name `{name}` is not a flat listing name (ASCII alphanumeric, `_`, `-`, `.`; named refusal) [{toks}]"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(Error::new_spanned(
+            attr,
+            format!("#[{kind}] takes no arguments (named refusal)"),
+        )),
+    }
+}
+
+pub fn expand_totality_attr_item(
+    kind: &str,
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    // Outside #[cl_impl] the marker is inert: validate its
+    // argument shape, emit the item unchanged. Inside
+    // #[cl_impl], expand_impl strips and kind-validates it
+    // before this macro would ever run.
+    if !attr.is_empty() {
+        if kind != "axiom" {
+            return Err(Error::new(
+                proc_macro2::Span::call_site(),
+                format!("#[{kind}] takes no arguments (named refusal)"),
+            ));
+        }
+        let fake: Attribute = syn::parse_quote!(#[axiom(#attr)]);
+        validate_totality_attr(kind, &fake)?;
+    }
+    Ok(item)
+}
 
 pub fn expand_contract_attr_item(
     kind: &str,

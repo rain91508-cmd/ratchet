@@ -1,4 +1,18 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.19)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.20)
+
+v0.20 (2026-12-23): formal Tier 2 totality class + axiom
+surface (§12 formal contract surface): `#[never_panics]`
+on `#[callee]`/`#[once]`/`#[commit]` actions (no fault
+under requires + invariant, discharged as a contract
+verdict leg), `#[total]` = never_panics + bounded-loop
+census (not a general termination prover; unbounded or
+data-dependent loop in a total body refuses by name),
+`#[axiom]` / `#[axiom(name = "...")]` callee contracts
+(ensures assumed without discharge, opt-in only, every
+dependent verdict lists the axiom). Corpus demonstration
+marks queue enq/deq-class callees only; no corpus verdict
+depends on an axiom. Additive: existing models compile
+unchanged.
 
 v0.19 (2026-12-23): formal Tier 2 ghost state + value
 specs/guarded division (§12 formal contract surface):
@@ -2353,3 +2367,64 @@ property/invariant surface the same corner wraps in
 bit-vector arithmetic (named totalization); the guard
 obligation covers division by zero wherever an
 obligation channel exists.
+
+Tier 2 (totality class + axiom surface, ruled
+2026-12-23): `#[never_panics]` (bare) on a
+`#[callee]`/`#[once]`/`#[commit]` method is a contract
+verdict leg: no fault of any obligation class the action
+raises — division by zero, overflow, slot/batch
+lifecycle, readiness/call fault, `assert!`, poison,
+loop-bound, and every other recorded class, including
+inlined helpers, guard evaluation, and bound callees
+charged to the containing action — under the method's
+`#[requires]` (callee) plus invariant and auto-invariant.
+It is discharged over the per-action fault attribution
+recorded at encoding; the action's own call legality
+(`attempt => ok`) is excluded from the query, so
+readiness of its calls is proved, not assumed by
+legality. A callee called while not ready does not run:
+that is the caller's call fault, charged to the caller
+action. Marking a callee does not claim the component's
+commit action; commit is marked separately. Pure helpers
+refuse the marker by name, as do arguments and duplicates.
+`#[total]` (bare) is `never_panics` plus a bounded-loop
+census: every loop in the body must be bounded by
+construction — const for-range with trip count, fixed
+iterator/batch cap, while with proven counter bound, or
+concrete unroll/break — and the census is listed in the
+verdict. This is not a general termination prover: an
+unbounded, data-dependent, dynamic-bound, or
+unproven-counter-bound loop in a `#[total]` body (or in a
+bound callee inlined into one) refuses by name at
+encoding. Composition follows the existing projection
+discipline: a caller may assume a callee's never_panics
+only conditional on its requires — the argument part is
+discharged at the call site, the state part is named
+residue — and the assumption is listed in the caller
+verdict; assuming never_panics alone does not prove the
+call was ready, which must come from the ensures
+projection. An internal bound callee's marker in a
+hierarchy top is discharged at its own component
+encoding; discharging it inside the top refuses by name,
+and its faults charge to the containing action there.
+
+`#[axiom]` (bare, or `#[axiom(name = "...")]` with a flat
+listing name; default name `<component>.<method>`) on a
+`#[callee]` contract assumes its `#[ensures]` without
+discharge. It is opt-in only and off by default; an axiom
+without an ensures predicate, or on a non-callee method,
+refuses by name. Every verdict depending on an axiom
+lists it: contract and caller summaries carry an
+unconditional `axioms [...]` listing (empty when none),
+an axiom-dependent verdict reads `assumed (axiom [...];
+ensures not discharged)` and is never counted proven,
+and the ensures leg (with its division guards) is named
+not-run with reason. Non-vacuity legs that do not assume
+the ensures — cover, requires-violable,
+ensures-nontrivial — still run. An axiom contract may
+also carry `#[never_panics]`/`#[total]`, and a second
+proven contract on the same method discharges normally;
+both are listed at composition sites, and only the
+assumed part is unproven. Corpus use is none by default:
+the demonstration is a blackbox/FFI-shaped fixture, and
+no corpus verdict gains an axiom dependency.

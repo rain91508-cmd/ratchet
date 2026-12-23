@@ -42,10 +42,14 @@ fn c2_g1_contract_discharge_corpus() {
     if !solver_gate("c2_g1_contract_discharge_corpus") {
         return;
     }
+    // BypassQueue enq/deq are #[total] (Tier 2 totality):
+    // discharge under the strengthened invariant (ghost
+    // history equation + occupied-entry initialization).
+    let bypass_inv = bypass_queue_totality_invariant(4);
     // (component, method, invariant)
     let cases: Vec<(&str, &str, Option<Expr>)> = vec![
-        ("BypassQueueCL", "enq", Some(bypass_queue_invariant(4))),
-        ("BypassQueueCL", "deq", Some(bypass_queue_invariant(4))),
+        ("BypassQueueCL", "enq", Some(bypass_inv.clone())),
+        ("BypassQueueCL", "deq", Some(bypass_inv)),
         ("PipeValidCL", "enq", None),
         ("PipeValidCL", "deq", None),
         ("PipeReadyCL", "enq", None),

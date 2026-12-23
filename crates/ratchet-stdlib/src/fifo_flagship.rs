@@ -258,6 +258,7 @@ impl<T: Copy + TraceValue + 'static, const DEPTH: usize> CcFifoCL<T, DEPTH> {
     // does NOT make a full FIFO writable (upstream
     // `full_o = status_cnt_q == Depth`).
     #[callee(rdy = self.count < DEPTH as u32, vis = pipe)]
+    #[total]
     #[requires(fifo_has_room(self.count, DEPTH as u32) && batch_has_room(self.push_batch.len()))]
     #[ensures(ok && batch_grew(self.push_batch.len(), post(self.push_batch.len())))]
     pub fn enq(&mut self, msg: T) {

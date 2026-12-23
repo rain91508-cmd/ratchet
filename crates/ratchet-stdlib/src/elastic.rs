@@ -335,6 +335,7 @@ impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
     #[callee(vis = pipe)]
+    #[total]
     #[requires(!self.out.valid() || self.out.consumed())]
     #[ensures(ok && post(self.out.valid()))]
     pub fn enq(&mut self, msg: T) {
@@ -342,6 +343,7 @@ impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
     }
 
     #[callee(rdy = self.out.valid() && !self.out.consumed())]
+    #[total]
     #[requires(self.out.valid() && !self.out.consumed())]
     #[ensures(ok && ret == self.out.payload)]
     pub fn deq(&mut self) -> T {
@@ -374,6 +376,7 @@ impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
     #[callee(vis = bypass)]
+    #[never_panics]
     #[requires(!self.out.valid() || self.out.consumed())]
     #[ensures(ok && post(self.out.valid()))]
     pub fn enq(&mut self, msg: T) {
@@ -381,6 +384,7 @@ impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
     }
 
     #[callee(rdy = self.out.valid() && !self.out.consumed())]
+    #[never_panics]
     #[requires(self.out.valid() && !self.out.consumed())]
     #[ensures(ok && ret == self.out.payload)]
     pub fn deq(&mut self) -> T {

@@ -133,6 +133,10 @@ fn ghost_corpus_history_invariant_and_contracts() {
     let bad = enc.ts.bmc(8, &ghost_hist_eq().not());
     assert!(leg_unsat(&bad), "ghost BMC: {}", leg_summary(&bad));
     // Contracts discharge with ghost conjuncts + value spec.
+    // enq/deq are #[total] (Tier 2 totality): discharge
+    // under the strengthened invariant (adds occupied-entry
+    // initialization for the deq poison leg).
+    let inv = bypass_queue_totality_invariant(4);
     for method in ["enq", "deq"] {
         let contract = contract_of(&enc, method).clone();
         assert_eq!(contract.ghost_leaves, vec!["hist".to_string()]);

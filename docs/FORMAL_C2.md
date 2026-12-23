@@ -614,3 +614,85 @@ Gates: `crates/ratchet-formal/tests/spec_tier2_ghost_value.rs`
 derive ghost error test, driver fixtures `clean-ghost`
 (accept) / `ghost-wiring` (reject). Totality and axioms
 remain later Tier 2 components.
+
+
+## Tier 2 totality class + axiom surface addendum (2026-12-23)
+
+Totality: `#[never_panics]` on callee/once/commit
+actions is a contract verdict leg over per-action fault
+attribution (every obligation class the action raises,
+inlined helpers and bound callees included, guard
+evaluation charged conservatively to the containing
+action). The action's own call legality is excluded from
+its query, so call readiness is proved; a callee called
+while not ready does not run and the fault charges to
+the caller as `call-fault`. `#[total]` adds the
+bounded-loop census (const for-range, fixed iterator
+cap, proven counter bound, concrete unroll/break;
+census listed in the verdict). This is not a general
+termination prover: unbounded/data-dependent/dynamic/
+unproven-counter loops in a total body refuse by name,
+including through bound-callee inlining; the
+FpDivSqrtCL normalization-loop shape is the exemplar
+refusal. Composition: caller assumes callee
+never_panics only conditional on requires (argument part
+discharged at site, state part named residue), listed in
+the verdict; never_panics alone does not prove readiness.
+Internal bound-callee markers in hierarchy tops discharge
+at their own component encoding (in-top discharge
+refuses by name; faults charge to the containing action).
+
+Axioms: `#[axiom]` / `#[axiom(name = "...")]` callee
+contracts assume ensures without discharge, opt-in only,
+default off. Every dependent verdict lists the axiom
+(unconditional `axioms [...]` in contract and caller
+summaries; verdict `assumed (axiom [...]; ensures not
+discharged)`, never proven); ensures and its division
+guards are named not-run; cover/requires-violable/
+ensures-nontrivial still run. Axiom + never_panics on one
+method, and axiom + a second proven contract on one
+method, both list both parts with the proven part
+discharged. Corpus use: none — demonstration is a
+blackbox/FFI-shaped fixture only, scan-asserted that no
+corpus contract carries an axiom.
+
+Corpus demonstration verdicts old -> new: BypassQueueCL
+enq/deq, PipeValidCL enq/deq, CcFifoCL enq ensures-proven
+-> total proven (never-panics UNSAT both solvers,
+bounded-loop census listed); PipeReadyCL enq/deq
+ensures-proven -> proven incl. never-panics. Hierarchy
+tops (TopCL, BufferValidReadyCL, TopPipelineCL) carry
+the markers through flattening. IncrStage is deliberately
+unmarked: its overflow shape, marked in a fixture, FAILS
+never_panics SAT both solvers with witness
+`req.payload = u64::MAX`, re-driven through the encoding
+(overflow violation) and the simulator (genuine overflow
+panic). Planted assert/div-zero FAILs under weak requires
+and discharges under the guarding requires.
+
+Encoder defect found by the totality probe and fixed:
+the signed add/sub/mul overflow obligation's lower bound
+was `-2^width` instead of `MIN`, so signed underflow
+below `MIN` never fired (e.g. `i64::MIN - 1` discharged
+clean). The bound is now `MIN` sign-extended; regression
+fixture FAILs never_panics with witness `x = i64::MIN`.
+Encoding diff over the 56-entry corpus is exactly 9
+lines: shape changes only on the 7 demonstration
+components/tops; contract-predicate changes only on
+TopCL/TopPipelineCL (hierarchy rename of ghost/div-guard
+leaves, consistency fix); transition-system obligation
+changes only where the signed-overflow bound occurs
+(BypassQueueCL, TopCL, TopPipelineCL, ExecuteCL,
+SerDivCL). Sites, method summaries, state and step
+counts unchanged on all 56; census unchanged 55/56
+encode, FpDivSqrtCL the only refusal.
+
+Gates: `crates/ratchet-formal/tests/spec_tier2_totality_axiom.rs`
+(9 tests, solvers-required, pair-required), derive marker
+validation test, driver fixture `clean-totality-axiom`
+(accept). Refusals by name: totality marker on pure
+helper / with arguments / duplicated; axiom on non-callee
+/ without ensures / bad listing name; total body with
+unbounded loop; action-only marker assumed at a caller
+site; internal bound-callee discharge inside a hierarchy
+top.

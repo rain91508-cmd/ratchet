@@ -472,3 +472,52 @@ values (Euclidean SMT `div` never spelled for a Rust
 SV/FST path, unguarded dynamic division in
 property/invariant/`sva!`, const zero divisor, const
 `INT_MIN / -1`, value-spec recursion, sort misuse.
+
+
+## Tier 2 totality class + axiom surface — 2026-12-23
+
+New shapes: `never-panics`, `total`, `axiom` (present
+exactly when a contract carries the marker; scan-asserted
+against the contract set). Per-action fault attribution
+(`Encoded.action_faults`: method, family, fault terms by
+class, own call constraints, loop census) is recorded
+alongside the whole-tick obligations without changing
+them; `call-fault` is an action-level class only, never a
+whole-tick obligation. Loop census entries are
+`bounded: ...` (for range trip count, fixed iterator
+cap, proven counter bound, concrete unroll/break) or
+`unbounded: ...` (unproven counter bound, retaining the
+`loop-bound` obligation when unmarked).
+
+Corpus markers scoped exactly to BypassQueueCL,
+PipeValidCL, PipeReadyCL, CcFifoCL and hierarchy tops
+TopCL, BufferValidReadyCL, TopPipelineCL; axiom markers
+nowhere in the corpus. Census unchanged: 55/56 encode,
+FpDivSqrtCL the only refusal. Encoding diff vs the
+pre-landing hash dump: 9 of 56 lines change — shapes on
+the 7 demonstration components/tops only, contract
+predicates on TopCL/TopPipelineCL only (ghost/div-guard
+hierarchy rename), transition-system obligations on
+BypassQueueCL/TopCL/TopPipelineCL/ExecuteCL/SerDivCL
+only (signed-overflow lower-bound fix: was `-2^width`,
+now `MIN` sign-extended; signed underflow below `MIN`
+previously never fired). Sites, method summaries, state
+and step counts unchanged on all 56.
+
+Verdicts: BypassQueueCL enq/deq, PipeValidCL enq/deq,
+CcFifoCL enq total proven; PipeReadyCL enq/deq proven
+incl. never-panics; all `axioms []`. Negative controls:
+IncrStage overflow shape FAILs never_panics with witness
+re-drive (encoding + simulator); planted assert/div-zero
+FAILs unguarded, discharges guarded; `i64::MIN - 1`
+FAILs with witness. Axiom fixture verdicts read
+`assumed (axiom [ffi_fixture_recv_echo]; ...)` and are
+never proven; caller verdicts list the axiom, the
+never-panics assumption, and residue unconditionally.
+Refusals by name: unbounded/data-dependent loop in
+`#[total]` body (incl. FpDivSqrtCL shape and bound-callee
+inlining), totality marker on pure helper / with
+arguments / duplicated, axiom on non-callee / without
+ensures / bad listing name, action-only marker at a
+caller site, internal bound-callee discharge in a
+hierarchy top.

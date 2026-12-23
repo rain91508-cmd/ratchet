@@ -87,6 +87,7 @@ run_fixture probe-read        reject "Probe<T> read in checked code"
 run_fixture clean-rw-probe    accept ""
 run_fixture probe-force       reject "probe force/release"
 run_fixture clean-ghost       accept ""
+run_fixture clean-totality-axiom accept ""
 run_fixture ghost-wiring      reject "interface-only access"
 
 if [ $fail -ne 0 ]; then
