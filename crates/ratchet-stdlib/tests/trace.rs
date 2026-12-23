@@ -8,7 +8,7 @@ use ratchet::{bind, Bits, Caller, ClTrace, Next, Pending, PendingBatch, Sim};
 use ratchet::{cl_component, cl_impl};
 use ratchet_stdlib::pipeline::{demo_program, TopPipelineCL};
 use ratchet_stdlib::{ArbPolicy, ArbiterCL, SinkCL, TopCL};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 fn tmp_fst(test: &str) -> PathBuf {
@@ -24,6 +24,9 @@ struct Wave {
     times: Vec<u64>,
     changes: HashMap<String, Vec<(u64, String)>>,
     widths: HashMap<String, u32>,
+    /// Stored FST names reconstructed from wellen name + VarIndex
+    /// range (wellen parses `[msb:lsb]` out of the stored name).
+    raw_names: HashSet<String>,
     timescale: Option<wellen::Timescale>,
 }
 
@@ -34,9 +37,17 @@ fn read_wave(path: &PathBuf) -> Wave {
     let vars: Vec<wellen::VarRef> = wave.hierarchy().all_vars().collect();
     let mut names = Vec::new();
     let mut widths = HashMap::new();
+    let mut raw_names = HashSet::new();
     for v in &vars {
         let var = &wave.hierarchy()[*v];
         let name = var.full_name(wave.hierarchy());
+        let mut raw = name.replace(".[", "[");
+        if let Some(index) = var.index() {
+            if index.msb() != index.lsb() {
+                raw.push_str(&format!("[{}:{}]", index.msb(), index.lsb()));
+            }
+        }
+        raw_names.insert(raw);
         widths.insert(name.clone(), var.length(wave.hierarchy()).unwrap_or(0));
         names.push(name);
     }
@@ -57,7 +68,7 @@ fn read_wave(path: &PathBuf) -> Wave {
             .collect();
         changes.insert(name.clone(), list);
     }
-    Wave { times, changes, widths, timescale }
+    Wave { times, changes, widths, raw_names, timescale }
 }
 
 impl Wave {
@@ -212,6 +223,13 @@ fn pipeline_trace_signals_and_values() {
         assert!(wave.has(name), "missing signal {name}");
     }
     assert_eq!(wave.width("fetch.pc"), 32);
+    // Stored FST names carry the [msb:lsb] range for width>1
+    // (WHAT/KDB waveform-name contract); scalars stay bare.
+    assert!(wave.raw_names.contains("fetch.pc[31:0]"), "raw pc name");
+    assert!(wave.raw_names.contains("execute.regs[3][63:0]"), "raw regs name");
+    assert!(wave.raw_names.contains("fetch.imem[0].op[2:0]"), "raw enum name");
+    assert!(wave.raw_names.contains("fetch.redir.valid"), "scalar bare");
+    assert!(!wave.raw_names.contains("fetch.pc"), "no bare wide name");
     assert_eq!(wave.width("execute.regs.[3]"), 64);
     assert_eq!(wave.width("fetch.imem[0].op"), 3, "Op enum tag width");
 

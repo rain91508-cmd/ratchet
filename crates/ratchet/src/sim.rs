@@ -3384,9 +3384,18 @@ impl Sim {
                 TraceKind::Enum => FstVarType::Enum,
                 TraceKind::Logic => FstVarType::Logic,
             };
+            // WHAT/KDB waveform-name contract: the constructed name
+            // is path + "[msb:lsb]" iff msb != lsb, so a width>1
+            // leaf carries its range in the FST variable name
+            // (Icarus convention); scalars stay bare.
+            let fst_name = if def.width > 1 {
+                format!("{var_name}[{}:0]", def.width - 1)
+            } else {
+                var_name.clone()
+            };
             let id = header
                 .var(
-                    var_name,
+                    &fst_name,
                     FstSignalType::bit_vec(def.width),
                     var_type,
                     FstVarDirection::Implicit,

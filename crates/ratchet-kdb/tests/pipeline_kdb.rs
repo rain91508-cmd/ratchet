@@ -321,21 +321,47 @@ fn pipeline_kdb_format_and_fst_match() {
     let mut fst_signals: HashMap<String, u64> = HashMap::new();
     for v in wave.hierarchy().all_vars() {
         let var = &wave.hierarchy()[v];
-        // wellen renders array elements as `regs.[3]`; KDB/FST path
-        // segments are `regs[3]`.
-        let name = var.full_name(wave.hierarchy()).replace(".[", "[");
+        // wellen renders array elements as `regs.[3]` and parses a
+        // trailing `[msb:lsb]` range out of the stored FST name
+        // into VarIndex; reconstruct the stored name (KDB/FST path
+        // segments are `regs[3]`, range suffix iff msb != lsb).
+        let mut name = var.full_name(wave.hierarchy()).replace(".[", "[");
+        if let Some(index) = var.index() {
+            if index.msb() != index.lsb() {
+                name.push_str(&format!("[{}:{}]", index.msb(), index.lsb()));
+            }
+        }
         let width = var.length(wave.hierarchy()).unwrap_or(0) as u64;
         fst_signals.insert(name, width);
     }
+    // WHAT constructs the waveform name as path + "[msb:lsb]" iff
+    // msb != lsb (scalar bare); the FST leaf name must equal that
+    // construction for every signal, not just the bare KDB name.
+    let what_signals: HashMap<String, u64> = kdb_signals
+        .iter()
+        .map(|(name, (_, width))| {
+            let constructed = if *width > 1 {
+                format!("{name}[{}:0]", width - 1)
+            } else {
+                name.clone()
+            };
+            (constructed, *width)
+        })
+        .collect();
     assert_eq!(
         fst_signals.len(),
-        kdb_signals.len(),
+        what_signals.len(),
         "FST/KDB signal counts differ: only-fst {:?} only-kdb {:?}",
-        fst_signals.keys().filter(|k| !kdb_signals.contains_key(*k)).take(5).collect::<Vec<_>>(),
-        kdb_signals.keys().filter(|k| !fst_signals.contains_key(*k)).take(5).collect::<Vec<_>>(),
+        fst_signals.keys().filter(|k| !what_signals.contains_key(*k)).take(5).collect::<Vec<_>>(),
+        what_signals.keys().filter(|k| !fst_signals.contains_key(*k)).take(5).collect::<Vec<_>>(),
     );
     for (name, width) in &fst_signals {
-        assert_eq!(kdb_signals[name].1, *width, "width of {name}");
+        assert_eq!(
+            what_signals.get(name),
+            Some(width),
+            "FST name {name} has no WHAT-constructed KDB match; only-kdb {:?}",
+            what_signals.keys().filter(|k| !fst_signals.contains_key(*k)).take(5).collect::<Vec<_>>(),
+        );
     }
 
     // Driver chain execute -> redirect -> fetch, by signal name.

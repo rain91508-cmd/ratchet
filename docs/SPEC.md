@@ -1781,7 +1781,12 @@ header's end-time is finalized at finish, as the format requires).
   `sim.add_named("fetch", ..)` / `sim.name_comp(id, "top.fetch")`
   name instances (dots nest scopes); unnamed components trace under
   their type name, duplicates disambiguated with `_0`/`_1` suffixes.
-  Field structure nests below the component scope.
+  Field structure nests below the component scope. A leaf wider
+  than one bit carries its range in the stored FST variable name
+  (`pc[31:0]`, array element `regs[3][63:0]`); a scalar leaf is
+  bare (`valid`) — the WHAT/KDB waveform-name construction
+  (path plus `[msb:lsb]` iff `msb != lsb`), so an FST dump and a
+  KDB of the same design name-match signal for signal.
 - **Signals per field**: `#[state]` and plain fields dump their
   value; `#[pending]` dumps `<name>.valid`, `<name>.consumed`, and
   `<name>.payload…` (payload held stale when invalid, valid bit
