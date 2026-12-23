@@ -225,3 +225,50 @@ fn tap_unbound_caller_is_hard_error() {
     let caller: Caller<u64, ()> = Caller::unbound();
     let _ = sim.tap(&caller, "nope");
 }
+
+#[test]
+fn tap_records_under_parallel_execution() {
+    // Main's parallel execution (TODO 3) runs batch actions on
+    // pool workers; a tapped internal caller records from the
+    // worker thread. Touch sets are disjoint per caller cell, so
+    // events must match the serial run exactly.
+    let run = |parallel: bool| -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+        let mut sim = Sim::new();
+        let mut prods = Vec::new();
+        let mut taps = Vec::new();
+        let mut sinks = Vec::new();
+        for i in 0..4 {
+            let stage = sim.add_named(&format!("stage{i}"), Stage::construct());
+            let sink = sim.add_named(&format!("sink{i}"), Sink::construct());
+            bind(&mut stage.borrow_mut().send, &sink, Sink::recv_ref());
+            let send = stage.borrow().send.clone();
+            taps.push(sim.tap(&send, &format!("stage{i}.send")));
+            let mut prod = Caller::unbound();
+            bind(&mut prod, &stage, Stage::recv_req_ref());
+            sim.declare_external(&prod);
+            prods.push(prod);
+            sinks.push(sink);
+        }
+        sim.elaborate().expect("elaborate");
+        if parallel {
+            sim.set_parallel_threads(4);
+        }
+        for v in 0..8u64 {
+            let prods = prods.clone();
+            sim.tick_with(move || {
+                for (i, prod) in prods.iter().enumerate() {
+                    let _ = prod.try_call(v * 10 + i as u64);
+                }
+            });
+        }
+        sim.tick();
+        sim.tick();
+        (
+            sinks.iter().map(|s| s.borrow().received()).collect(),
+            taps.iter()
+                .map(|t| t.drain().iter().map(|e| e.args).collect())
+                .collect(),
+        )
+    };
+    assert_eq!(run(true), run(false), "parallel tap == serial tap");
+}
