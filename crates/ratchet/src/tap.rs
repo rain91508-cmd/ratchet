@@ -39,6 +39,16 @@ pub struct TapQueue<A, R> {
     total: u64,
 }
 
+/// Recording half of a tap, installed by `Sim::tap` (where the
+/// `A: Clone, R: Clone` bounds live): called with `&args` before the
+/// transfer consumes them, returns a finisher called with `&ret`
+/// after. Keeping the clones inside this closure is what lets
+/// `Caller::call`/`try_call` stay bound-free, so non-`Clone`
+/// argument types (e.g. `PendingBatch`, `Poison`) remain callable
+/// untapped.
+#[doc(hidden)]
+pub type TapRecorder<A, R> = Rc<dyn Fn(&A) -> Box<dyn FnOnce(&R)>>;
+
 impl<A, R> TapQueue<A, R> {
     pub(crate) fn new() -> Self {
         TapQueue {
@@ -66,6 +76,7 @@ impl<A, R> TapQueue<A, R> {
 pub struct TapReceiver<A, R> {
     name: String,
     queue: Rc<RefCell<TapQueue<A, R>>>,
+    recorder: TapRecorder<A, R>,
     caller: Weak<RefCell<CallerInner<A, R>>>,
 }
 
@@ -73,11 +84,13 @@ impl<A, R> TapReceiver<A, R> {
     pub(crate) fn new(
         name: String,
         queue: Rc<RefCell<TapQueue<A, R>>>,
+        recorder: TapRecorder<A, R>,
         caller: Weak<RefCell<CallerInner<A, R>>>,
     ) -> Self {
         TapReceiver {
             name,
             queue,
+            recorder,
             caller,
         }
     }
@@ -141,7 +154,7 @@ impl<A, R> Drop for TapReceiver<A, R> {
             // then leave the queue installed (it records into a
             // queue nobody reads) rather than panic in Drop.
             if let Ok(mut inner) = inner.try_borrow_mut() {
-                inner.taps.retain(|q| !Rc::ptr_eq(q, &self.queue));
+                inner.taps.retain(|q| !Rc::ptr_eq(q, &self.recorder));
             }
         }
     }

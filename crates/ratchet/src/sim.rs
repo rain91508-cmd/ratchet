@@ -13,7 +13,7 @@ use crate::trace::{
     TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
 };
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
-use crate::tap::TapQueue;
+use crate::tap::{TapEvent, TapQueue, TapRecorder};
 use crate::{Caller, ClActions, ClComponent, TapReceiver, Target};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
@@ -1395,14 +1395,30 @@ impl Sim {
             target.method
         );
         let queue = Rc::new(RefCell::new(TapQueue::new()));
-        {
-            let mut inner = caller.inner.borrow_mut();
-            inner.tap_cycle = Some(self.cycle_cell.clone());
-            inner.taps.push(queue.clone());
-        }
+        // The clones tap recording needs live in this closure, so
+        // `Caller::call`/`try_call` carry no `Clone` bounds and
+        // non-`Clone` argument types stay callable untapped.
+        let recorder: TapRecorder<A, R> = {
+            let queue = queue.clone();
+            let cycle_cell = self.cycle_cell.clone();
+            Rc::new(move |args: &A| {
+                let args = args.clone();
+                let cycle = cycle_cell.get();
+                let queue = queue.clone();
+                Box::new(move |ret: &R| {
+                    queue.borrow_mut().push(TapEvent {
+                        cycle,
+                        args,
+                        ret: ret.clone(),
+                    });
+                }) as Box<dyn FnOnce(&R)>
+            })
+        };
+        caller.inner.borrow_mut().taps.push(recorder.clone());
         TapReceiver::new(
             name.to_string(),
             queue,
+            recorder,
             Rc::downgrade(&caller.inner),
         )
     }

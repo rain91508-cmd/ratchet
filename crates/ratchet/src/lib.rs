@@ -32,7 +32,7 @@ pub use sim::{
 };
 pub use tap::{TapEvent, TapReceiver, TapRecv};
 #[doc(hidden)]
-pub use tap::TapQueue;
+pub use tap::{TapQueue, TapRecorder};
 pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
     HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
@@ -47,7 +47,7 @@ pub use trace::{
 #[doc(hidden)]
 pub use trace::{TraceDescribeDispatch, TraceSampleDispatch};
 
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
 
 /// A pending slot (§1): two independent bits, *valid* and *consumed*.
@@ -621,10 +621,7 @@ pub struct CallerInner<A, R> {
     /// Monitor tap queues (ratchet-verify MVP §9); empty = untapped,
     /// call path unchanged. Installed by `Sim::tap`, removed when
     /// the `TapReceiver` drops.
-    pub taps: Vec<Rc<RefCell<TapQueue<A, R>>>>,
-    /// Shared cycle counter of the owning `Sim`, set by `Sim::tap`
-    /// so recorded events carry the cycle in which the call fired.
-    pub tap_cycle: Option<Rc<Cell<u64>>>,
+    pub taps: Vec<TapRecorder<A, R>>,
 }
 
 /// A caller interface field (§3): holds the callee interface of another
@@ -653,7 +650,6 @@ impl<A, R> Caller<A, R> {
                 trace_meta: None,
                 trace_orig_call_fn: None,
                 taps: Vec::new(),
-                tap_cycle: None,
             })),
         }
     }
@@ -671,30 +667,19 @@ impl<A, R> Caller<A, R> {
         }
     }
 
-    /// Record a completed call to any installed monitor taps.
-    /// No-op (one empty-vec check) when untapped.
-    fn record_tap(&self, args: &A, ret: &R)
-    where
-        A: Clone,
-        R: Clone,
-    {
+    /// Begin recording a call to any installed monitor taps:
+    /// each recorder clones the args now (before the transfer
+    /// consumes them) and returns a finisher for the return value.
+    /// Empty when untapped (one empty-vec check), so the untapped
+    /// call path is unchanged and bound-free.
+    fn begin_taps(&self, args: &A) -> Vec<Box<dyn FnOnce(&R)>> {
         let inner = self.inner.borrow();
-        if inner.taps.is_empty() {
-            return;
-        }
-        let cycle = inner.tap_cycle.as_ref().map(|c| c.get()).unwrap_or(0);
-        for q in &inner.taps {
-            q.borrow_mut().push(TapEvent { cycle, args: args.clone(), ret: ret.clone() });
-        }
+        inner.taps.iter().map(|t| t(args)).collect()
     }
 
     /// The transfer. Requires `rdy()` true at the call point; faults in
     /// simulation if it is false (§3).
-    pub fn call(&self, args: A) -> R
-    where
-        A: Clone,
-        R: Clone,
-    {
+    pub fn call(&self, args: A) -> R {
         if !self.rdy() {
             let name = self
                 .inner
@@ -714,24 +699,19 @@ impl<A, R> Caller<A, R> {
             .call_fn
             .clone()
             .expect("bound caller has a call_fn");
-        if self.inner.borrow().taps.is_empty() {
-            f(args)
-        } else {
-            let ret = f(args.clone());
-            self.record_tap(&args, &ret);
-            ret
+        let finishers = self.begin_taps(&args);
+        let ret = f(args);
+        for finish in finishers {
+            finish(&ret);
         }
+        ret
     }
 
     /// Atomic test-and-transfer: if `rdy()`, execute and return
     /// `Some(retval)`; otherwise no side effects and `None`.
     /// (Spec: `bool` for unit methods, `Option<Ret>` otherwise;
     /// this encoding returns `Option<R>` uniformly.)
-    pub fn try_call(&self, args: A) -> Option<R>
-    where
-        A: Clone,
-        R: Clone,
-    {
+    pub fn try_call(&self, args: A) -> Option<R> {
         if self.rdy() {
             let f = self
                 .inner
@@ -739,13 +719,12 @@ impl<A, R> Caller<A, R> {
                 .call_fn
                 .clone()
                 .expect("bound caller has a call_fn");
-            if self.inner.borrow().taps.is_empty() {
-                Some(f(args))
-            } else {
-                let ret = f(args.clone());
-                self.record_tap(&args, &ret);
-                Some(ret)
+            let finishers = self.begin_taps(&args);
+            let ret = f(args);
+            for finish in finishers {
+                finish(&ret);
             }
+            Some(ret)
         } else {
             None
         }
