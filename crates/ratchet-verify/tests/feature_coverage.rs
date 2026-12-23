@@ -1582,3 +1582,143 @@ fn ral_w1c_write_preserves_pending_desired_and_write_value_sanitizes() {
     assert_eq!(reg.mirrored_field("irq"), 0);
     assert_eq!(reg.get_field("mode"), 3, "pending desired preserved");
 }
+
+// ---------- runtime sub-phases + jump ----------
+
+#[test]
+fn runtime_subphases_run_in_uvm_order() {
+    struct Order(Rc<RefCell<Vec<&'static str>>>);
+    impl Component for Order {
+        fn runtime_phase(&mut self, ctx: &Ctx, phase: RuntimePhase) {
+            assert_eq!(ctx.phase(), phase);
+            self.0.borrow_mut().push(phase.name());
+        }
+        fn run(&mut self, _ctx: &Ctx) {
+            self.0.borrow_mut().push("main");
+        }
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut sim = empty_sim();
+    let result = run_test(
+        "phase_order",
+        &mut sim,
+        Order(seen.clone()),
+        RunConfig::default(),
+    );
+    assert!(result.passed, "{}", result.report);
+    let names: Vec<&str> = RuntimePhase::ALL.iter().map(|p| p.name()).collect();
+    assert_eq!(*seen.borrow(), names);
+}
+
+#[test]
+fn phase_waits_for_its_own_objections() {
+    struct Env(Rc<RefCell<Vec<&'static str>>>);
+    impl Component for Env {
+        fn runtime_phase(&mut self, ctx: &Ctx, phase: RuntimePhase) {
+            self.0.borrow_mut().push(phase.name());
+            if phase == RuntimePhase::Configure {
+                let seen = self.0.clone();
+                let ctx2 = ctx.clone();
+                ctx.spawn("cfg", async move {
+                    let _g = ctx2.raise_objection("cfg seq");
+                    ctx2.next_cycle().await;
+                    ctx2.next_cycle().await;
+                    seen.borrow_mut().push("cfg_done");
+                });
+            }
+        }
+        fn run(&mut self, _ctx: &Ctx) {
+            self.0.borrow_mut().push("main");
+        }
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut sim = empty_sim();
+    let result = run_test("phase_obj", &mut sim, Env(seen.clone()), RunConfig::default());
+    assert!(result.passed, "{}", result.report);
+    let v = seen.borrow();
+    let cfg_done = v.iter().position(|x| *x == "cfg_done").unwrap();
+    let post = v.iter().position(|x| *x == "post_configure").unwrap();
+    assert!(cfg_done < post, "configure drained before post_configure: {v:?}");
+}
+
+#[test]
+fn phase_jump_back_reruns_reset_and_main() {
+    // hw_reset_test shape: first Main jumps back to Reset;
+    // second Main completes. run() must be called again.
+    struct Env {
+        seen: Rc<RefCell<Vec<&'static str>>>,
+        mains: Rc<RefCell<usize>>,
+    }
+    impl Component for Env {
+        fn runtime_phase(&mut self, _ctx: &Ctx, phase: RuntimePhase) {
+            self.seen.borrow_mut().push(phase.name());
+        }
+        fn run(&mut self, ctx: &Ctx) {
+            *self.mains.borrow_mut() += 1;
+            self.seen.borrow_mut().push("main");
+            if *self.mains.borrow() == 1 {
+                let ctx2 = ctx.clone();
+                ctx.spawn("jumper", async move {
+                    let _g = ctx2.raise_objection("before jump");
+                    ctx2.next_cycle().await;
+                    ctx2.jump_to(RuntimePhase::Reset);
+                });
+            }
+        }
+    }
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mains = Rc::new(RefCell::new(0));
+    let mut sim = empty_sim();
+    let result = run_test(
+        "jump_back",
+        &mut sim,
+        Env {
+            seen: seen.clone(),
+            mains: mains.clone(),
+        },
+        RunConfig::default(),
+    );
+    assert!(result.passed, "{}", result.report);
+    assert_eq!(*mains.borrow(), 2);
+    let v = seen.borrow();
+    assert_eq!(v.iter().filter(|x| **x == "reset").count(), 2, "{v:?}");
+    assert!(result.report.contains("phase jump: main -> reset"), "{}", result.report);
+}
+
+#[test]
+fn phase_jump_forward_skips_and_limit_errors() {
+    struct Skip;
+    impl Component for Skip {
+        fn runtime_phase(&mut self, ctx: &Ctx, phase: RuntimePhase) {
+            if phase == RuntimePhase::Configure {
+                ctx.jump_to(RuntimePhase::Shutdown);
+            }
+        }
+        fn run(&mut self, ctx: &Ctx) {
+            ctx.error("main must be skipped");
+        }
+    }
+    let mut sim = empty_sim();
+    let result = run_test("jump_fwd", &mut sim, Skip, RunConfig::default());
+    assert!(result.passed, "{}", result.report);
+
+    struct Loop;
+    impl Component for Loop {
+        fn run(&mut self, ctx: &Ctx) {
+            ctx.jump_to(RuntimePhase::Main);
+        }
+    }
+    let mut sim = empty_sim();
+    let result = run_test(
+        "jump_loop",
+        &mut sim,
+        Loop,
+        RunConfig::new().max_phase_jumps(3),
+    );
+    assert!(!result.passed, "{}", result.report);
+    assert!(
+        result.report.contains("phase jump limit exceeded"),
+        "{}",
+        result.report
+    );
+}

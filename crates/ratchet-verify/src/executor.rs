@@ -39,11 +39,70 @@ fn progress_seq() -> u64 {
     PROGRESS_SEQ.with(|c| c.get())
 }
 
+/// UVM runtime sub-phases, in order. Each phase ends when the
+/// objections raised *in that phase* drain; `Component::run`
+/// is the Main phase. Long-lived drivers/monitors should spawn
+/// in an early phase (e.g. PreReset) so sequences in Configure
+/// can use them; drivers spawned in `run` exist from Main on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuntimePhase {
+    PreReset,
+    Reset,
+    PostReset,
+    PreConfigure,
+    Configure,
+    PostConfigure,
+    PreMain,
+    Main,
+    PostMain,
+    PreShutdown,
+    Shutdown,
+    PostShutdown,
+}
+
+impl RuntimePhase {
+    pub const ALL: [RuntimePhase; 12] = [
+        RuntimePhase::PreReset,
+        RuntimePhase::Reset,
+        RuntimePhase::PostReset,
+        RuntimePhase::PreConfigure,
+        RuntimePhase::Configure,
+        RuntimePhase::PostConfigure,
+        RuntimePhase::PreMain,
+        RuntimePhase::Main,
+        RuntimePhase::PostMain,
+        RuntimePhase::PreShutdown,
+        RuntimePhase::Shutdown,
+        RuntimePhase::PostShutdown,
+    ];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            RuntimePhase::PreReset => "pre_reset",
+            RuntimePhase::Reset => "reset",
+            RuntimePhase::PostReset => "post_reset",
+            RuntimePhase::PreConfigure => "pre_configure",
+            RuntimePhase::Configure => "configure",
+            RuntimePhase::PostConfigure => "post_configure",
+            RuntimePhase::PreMain => "pre_main",
+            RuntimePhase::Main => "main",
+            RuntimePhase::PostMain => "post_main",
+            RuntimePhase::PreShutdown => "pre_shutdown",
+            RuntimePhase::Shutdown => "shutdown",
+            RuntimePhase::PostShutdown => "post_shutdown",
+        }
+    }
+
+    fn index(&self) -> usize {
+        RuntimePhase::ALL.iter().position(|p| p == self).unwrap()
+    }
+}
+
 // ---------- objections ----------
 
 struct ObjectionState {
     next_id: usize,
-    holders: Vec<(usize, String, String, u64)>, // id, path, why, since cycle
+    holders: Vec<(usize, String, String, u64, RuntimePhase)>, // id, path, why, since, phase
     trace: Vec<String>,
 }
 
@@ -60,7 +119,7 @@ impl Drop for ObjectionGuard {
     fn drop(&mut self) {
         let cycle = self.inner.cycle.get();
         let mut obj = self.inner.objections.borrow_mut();
-        obj.holders.retain(|(id, _, _, _)| *id != self.id);
+        obj.holders.retain(|(id, _, _, _, _)| *id != self.id);
         let left = obj.holders.len();
         obj.trace.push(format!(
             "[{cycle:>8}] drop  [{}] {} ({left} left)",
@@ -107,6 +166,8 @@ pub(crate) struct CtxInner {
     waits: RefCell<HashMap<usize, String>>,
     last_progress_cycle: Cell<u64>,
     seed: u64,
+    phase: Cell<RuntimePhase>,
+    jump: Cell<Option<RuntimePhase>>,
 }
 
 /// Testbench context handle: reporting, knobs, objections, spawning,
@@ -148,6 +209,28 @@ impl Ctx {
 
     pub fn seed(&self) -> u64 {
         self.inner.seed
+    }
+
+    /// Current runtime sub-phase.
+    pub fn phase(&self) -> RuntimePhase {
+        self.inner.phase.get()
+    }
+
+    /// Jump to `phase` (uvm_phase::jump): all live tasks are
+    /// cancelled, all objections cleared, and execution re-enters
+    /// at the target phase, calling `runtime_phase` (and `run`
+    /// at Main) again. Components must therefore be restartable:
+    /// spawn drivers/monitors per phase entry, not once. The
+    /// classic use is hw_reset_test: Main jumps back to Reset.
+    /// Jumps are capped by `RunConfig::max_phase_jumps`.
+    pub fn jump_to(&self, phase: RuntimePhase) {
+        self.info(format!(
+            "phase jump: {} -> {}",
+            self.phase().name(),
+            phase.name()
+        ));
+        self.inner.jump.set(Some(phase));
+        note_progress();
     }
 
     /// Named RNG stream forked from the master seed.
@@ -296,8 +379,13 @@ impl Ctx {
         let mut obj = self.inner.objections.borrow_mut();
         let id = obj.next_id;
         obj.next_id += 1;
-        obj.holders
-            .push((id, self.path.clone(), why.to_string(), self.cycle()));
+        obj.holders.push((
+            id,
+            self.path.clone(),
+            why.to_string(),
+            self.cycle(),
+            self.inner.phase.get(),
+        ));
         let held = obj.holders.len();
         obj.trace.push(format!(
             "[{:>8}] raise [{}] {} ({held} held)",
@@ -465,6 +553,10 @@ impl Children {
 pub trait Component {
     fn build(&mut self, _ctx: &Ctx, _children: &mut Children) {}
     fn connect(&mut self, _ctx: &Ctx) {}
+    /// Runtime sub-phase entry (all except Main, which is
+    /// `run`). Spawn this phase's sequences here; the phase ends
+    /// when objections raised in it drain.
+    fn runtime_phase(&mut self, _ctx: &Ctx, _phase: RuntimePhase) {}
     fn run(&mut self, _ctx: &Ctx) {}
     fn extract(&mut self, _ctx: &Ctx) {}
     fn check(&mut self, _ctx: &Ctx) {}
@@ -497,6 +589,17 @@ impl Node {
             child.connect(&ctx.child(&child.name.clone()));
         }
         self.comp.connect(ctx);
+    }
+
+    fn runtime_phase(&mut self, ctx: &Ctx, phase: RuntimePhase) {
+        if phase == RuntimePhase::Main {
+            self.comp.run(ctx);
+        } else {
+            self.comp.runtime_phase(ctx, phase);
+        }
+        for child in &mut self.children {
+            child.runtime_phase(&ctx.child(&child.name.clone()), phase);
+        }
     }
 
     fn run(&mut self, ctx: &Ctx) {
@@ -539,6 +642,8 @@ pub struct RunConfig {
     pub knobs: Knobs,
     /// Tick a reset cycle before the run loop (default true).
     pub reset_first: bool,
+    /// Cap on phase jumps before the test errors (default 16).
+    pub max_phase_jumps: usize,
 }
 
 impl Default for RunConfig {
@@ -550,6 +655,7 @@ impl Default for RunConfig {
             verbosity: 1,
             knobs: Knobs::new(),
             reset_first: true,
+            max_phase_jumps: 16,
         }
     }
 }
@@ -582,6 +688,11 @@ impl RunConfig {
 
     pub fn reset_first(mut self, reset_first: bool) -> Self {
         self.reset_first = reset_first;
+        self
+    }
+
+    pub fn max_phase_jumps(mut self, jumps: usize) -> Self {
+        self.max_phase_jumps = jumps;
         self
     }
 
@@ -764,9 +875,10 @@ fn deadlock_report(inner: &Rc<CtxInner>, cycle: u64) -> String {
     if obj.holders.is_empty() {
         out.push_str("  objections: none held\n");
     } else {
-        for (_, path, why, since) in &obj.holders {
+        for (_, path, why, since, phase) in &obj.holders {
             out.push_str(&format!(
-                "  objection held by {path}: {why} (since cycle {since})\n"
+                "  objection held by {path}: {why} (since cycle {since}, phase {})\n",
+                phase.name()
             ));
         }
     }
@@ -797,6 +909,8 @@ pub fn run_test(
         waits: RefCell::new(HashMap::new()),
         last_progress_cycle: Cell::new(sim.cycle()),
         seed: config.seed,
+        phase: Cell::new(RuntimePhase::PreReset),
+        jump: Cell::new(None),
     });
     let ctx = Ctx {
         inner: inner.clone(),
@@ -810,7 +924,6 @@ pub fn run_test(
 
     root.build(&ctx);
     root.connect(&ctx);
-    root.run(&ctx);
 
     if config.reset_first {
         sim.tick_reset();
@@ -819,11 +932,53 @@ pub fn run_test(
 
     let mut deadlock: Option<String> = None;
     let mut drain_deadline: Option<u64> = None;
-    loop {
+    let mut phase_idx = 0usize;
+    let mut jumps = 0usize;
+    'phases: while phase_idx < RuntimePhase::ALL.len() {
+        let phase = RuntimePhase::ALL[phase_idx];
+        inner.phase.set(phase);
+        ctx.info_v(2, format!("phase {}", phase.name()));
+        root.runtime_phase(&ctx, phase);
+        drain_deadline = None;
+        loop {
         poll_free_until_quiescent(&inner, &ctx);
-        let objections = inner.objections.borrow().holders.len();
+        if let Some(target) = inner.jump.take() {
+            jumps += 1;
+            if jumps > config.max_phase_jumps {
+                ctx.error(format!(
+                    "phase jump limit exceeded ({} jumps, max {})",
+                    jumps, config.max_phase_jumps
+                ));
+                deadlock = Some("phase jump limit exceeded".to_string());
+                break 'phases;
+            }
+            // Cancel every live task and clear objections; the
+            // target phase re-spawns what it needs.
+            {
+                let mut tasks = inner.tasks.borrow_mut();
+                for t in tasks.iter_mut() {
+                    t.fut = None;
+                    t.done = true;
+                }
+            }
+            inner.objections.borrow_mut().holders.clear();
+            phase_idx = target.index();
+            continue 'phases;
+        }
+        let objections = inner
+            .objections
+            .borrow()
+            .holders
+            .iter()
+            .filter(|h| h.4 == phase)
+            .count();
         if objections == 0 {
-            let deadline = *drain_deadline.get_or_insert(sim.cycle() + config.drain_cycles);
+            let drain = if phase == RuntimePhase::Main {
+                config.drain_cycles
+            } else {
+                0
+            };
+            let deadline = *drain_deadline.get_or_insert(sim.cycle() + drain);
             if sim.cycle() >= deadline {
                 break;
             }
@@ -834,7 +989,7 @@ pub fn run_test(
             let report = deadlock_report(&inner, sim.cycle());
             ctx.error(format!("test timed out\n{report}"));
             deadlock = Some(report);
-            break;
+            break 'phases;
         }
         // One tick, with interface tasks polled inside their parts.
         inner.cycle.set(sim.cycle());
@@ -860,7 +1015,7 @@ pub fn run_test(
                     panic_msg(&payload)
                 ));
                 deadlock = Some(format!("DUT fault at cycle {cycle}"));
-                break;
+                break 'phases;
             }
         } else {
             let mut closures: Vec<Box<dyn FnMut()>> = exts
@@ -893,10 +1048,12 @@ pub fn run_test(
                     panic_msg(&payload)
                 ));
                 deadlock = Some(format!("DUT fault at cycle {cycle}"));
-                break;
+                break 'phases;
             }
         }
         inner.cycle.set(sim.cycle());
+        }
+        phase_idx += 1;
     }
 
     // Cancel live tasks (drop futures) and name them.

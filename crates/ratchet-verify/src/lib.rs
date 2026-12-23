@@ -51,7 +51,7 @@ pub use coverage::{CoverageDriven, Coverpoint, Cross};
 pub use event::{Barrier, BarrierWait, Event, EventWait};
 pub use executor::{
     run_test, CatchAction, Children, Component, Ctx, NextCycle, ObjectionGuard, RunConfig,
-    TestResult,
+    RuntimePhase, TestResult,
 };
 pub use predictor::Predictor;
 pub use ral::{
@@ -85,7 +85,8 @@ pub mod prelude {
     pub use crate::coverage::{CoverageDriven, Coverpoint, Cross};
     pub use crate::event::{Barrier, Event};
     pub use crate::executor::{
-        run_test, CatchAction, Children, Component, Ctx, ObjectionGuard, RunConfig, TestResult,
+        run_test, CatchAction, Children, Component, Ctx, ObjectionGuard, RunConfig, RuntimePhase,
+        TestResult,
     };
     pub use crate::predictor::Predictor;
     pub use crate::ral::{
