@@ -128,12 +128,26 @@ pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Tier 1 spec reuse: `#[spec]` pure predicate helper
-/// (bool return only), callable from contract/invariant/
-/// property predicates and expanded at census time by the
-/// formal crate from source text. Signature-validated here;
-/// emitted unchanged otherwise.
+/// Spec reuse: `#[spec]` pure helper returning bool (Tier 1
+/// predicate) or an integer value (Tier 2 value spec),
+/// callable from contract/invariant/property predicates and
+/// expanded at census time by the formal crate from source
+/// text. Signature-validated here; emitted unchanged
+/// otherwise.
 #[proc_macro_attribute]
 pub fn spec(_attr: TokenStream, item: TokenStream) -> TokenStream {
     run(item, ratchet_derive::expand_spec_item)
+}
+
+/// Tier 2 ghost update: `ghost!(self.<ghost-field> = <expr>)`
+/// (also `+=`/`-=`/`*=`), the only model-code write to a
+/// `#[ghost]` field. Expands to the plain assignment so the
+/// simulator tracks the ghost value concretely; the derive
+/// expander validates the form inside `#[cl_impl]` (pure RHS,
+/// no schedule touches) and the formal encoder reads it from
+/// source text as the ghost transition at that schedule
+/// point. SV emission strips it.
+#[proc_macro]
+pub fn ghost(input: TokenStream) -> TokenStream {
+    input
 }

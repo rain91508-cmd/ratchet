@@ -226,6 +226,12 @@ pub enum FieldClass {
     /// expression sampled end-of-tick when its layer is enabled.
     /// Never read by checked code, never schedule state.
     Probe,
+    /// Tier 2 ghost state: formal-only history field. Stored
+    /// and updated concretely in the simulator (through
+    /// `ghost!(..)` only) so the test harness can read it;
+    /// never read by model code, never schedule state, and
+    /// excluded from SV emission, FST signals, and KDB.
+    Ghost,
 }
 
 impl FieldClass {
@@ -237,6 +243,7 @@ impl FieldClass {
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
             FieldClass::Probe => "#[probe]",
+            FieldClass::Ghost => "#[ghost]",
         }
     }
 }

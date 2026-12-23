@@ -651,6 +651,12 @@ fn resolve(
                     r.field
                 ))
             }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: control read of #[ghost] field `{}` in model code; ghost state is formal-only history, readable in contracts/invariants/sva! and the test harness",
+                    r.field
+                ))
+            }
         }
     }
     for r in &s.takes {
@@ -730,6 +736,11 @@ fn resolve(
                     "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
                 ))
             }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: read of #[ghost] field `{f}` in model code; ghost state is formal-only history and must not feed design logic (readable in contracts/invariants/sva! and the test harness)",
+                ))
+            }
         }
     }
     for f in &s.field_writes {
@@ -756,6 +767,11 @@ fn resolve(
                     "{ctx}: probe layers (§1): assignment to #[probe] field `{f}`; probe values are computed by the declared expr, sampled end-of-tick"
                 ))
             }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: direct assignment to #[ghost] field `{f}`; ghost fields are written only through ghost!(self.{f} = ..)"
+                ))
+            }
         }
     }
     for f in &s.helper_ref {
@@ -776,6 +792,11 @@ fn resolve(
             FieldClass::Probe => {
                 return err(format!(
                     "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: read of #[ghost] field `{f}` in model code; ghost state is formal-only history and must not feed design logic",
                 ))
             }
         }
@@ -811,6 +832,11 @@ fn resolve(
                     "{ctx}: probe layers (§1): &mut helper reference to #[probe] field `{f}` in checked code; probes are observation only"
                 ))
             }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: &mut helper reference to #[ghost] field `{f}` in model code; ghost fields are written only through ghost!(..)"
+                ))
+            }
         }
     }
     for r in &s.helper_writes {
@@ -836,6 +862,12 @@ fn resolve(
             FieldClass::Probe => {
                 return err(format!(
                     "{ctx}: probe layers (§1): &mut helper write to #[probe] field `{}` in checked code; probes are observation only",
+                    r.field
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: &mut helper write to #[ghost] field `{}` in model code; ghost fields are written only through ghost!(..)",
                     r.field
                 ))
             }

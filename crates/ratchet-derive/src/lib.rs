@@ -159,6 +159,9 @@ struct Derived {
     takes: Vec<(String, ElemKind)>,
     gets: Vec<(String, ElemKind)>,
     field_reads: Vec<String>,
+    // Tier 2 ghost updates: ghost!(self.<field> = ..) targets.
+    // Not summary touches; recorded for the class assertion.
+    ghost_updates: Vec<String>,
     // `self.cfg_<field>()` const reads (§1 Const<T>): non-touching.
     const_reads: Vec<String>,
     field_writes: Vec<String>,
@@ -295,6 +298,10 @@ enum TouchKind {
     /// on a plain (config) own field — never state/pending/next
     /// (simulation-time data), never a handle/caller field.
     Const,
+    /// Tier 2 `ghost!(self.<field> = ..)`: legal only on a
+    /// #[ghost] field; every other touch kind on a ghost
+    /// field is a compile error (ghost is formal-only).
+    Ghost,
 }
 
 impl TouchKind {
@@ -304,6 +311,7 @@ impl TouchKind {
             TouchKind::Control => "control",
             TouchKind::Call => "call",
             TouchKind::Const => "const",
+            TouchKind::Ghost => "ghost",
         }
     }
 }
@@ -352,6 +360,9 @@ impl Derived {
         }
         for f in &self.const_reads {
             push(f, TouchKind::Const);
+        }
+        for f in &self.ghost_updates {
+            push(f, TouchKind::Ghost);
         }
         out
     }
@@ -661,6 +672,9 @@ const MACRO_WHITELIST: &[&str] = &[
     // model's meaning would flip with build profile (spec §1);
     // spell `assert!`.
     "assert", "assert_eq", "assert_ne",
+    // Tier 2 ghost update: ghost!(self.<ghost-field> = expr);
+    // the Deriver special-cases it (pure RHS, no touches).
+    "ghost",
     "panic", "unreachable", "todo", "unimplemented",
     // No `format!` / `vec!`: both materialize a heap temporary
     // (String / Vec), and temporaries are fixed-size plain data
@@ -904,6 +918,176 @@ impl Deriver {
             .push((field.to_string(), elem, op, top, order));
     }
 
+    /// Tier 2 ghost update (also compound-assign forms):
+    /// (also //): the only model-code write to a
+    /// #[ghost] field. The RHS is walked for purity errors but
+    /// records no summary touches (ghost is a sink, like a
+    /// probe expression); interface/slot effects in the RHS
+    /// refuse by name.
+    fn walk_ghost_macro(&mut self, mac: &syn::Macro) {
+        let expr: Expr = match syn::parse2(mac.tokens.clone()) {
+            Ok(e) => e,
+            Err(e) => {
+                self.errors
+                    .push(Error::new_spanned(mac, format!("ghost! argument parse: {e}")));
+                return;
+            }
+        };
+        let (lhs, rhs) = match &expr {
+            Expr::Assign(a) => (&a.left, &a.right),
+            Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ) =>
+            {
+                (&b.left, &b.right)
+            }
+            _ => {
+                self.errors.push(Error::new_spanned(
+                    mac,
+                    "ghost! form is ghost!(self.<ghost-field> = <expr>) (also +=/-=/*=): a single whole-field assignment (Tier 2 ghost state)",
+                ));
+                return;
+            }
+        };
+        let field = match &**lhs {
+            Expr::Field(f) => match (&*f.base, &f.member) {
+                (Expr::Path(p), syn::Member::Named(id)) if p.path.is_ident("self") => {
+                    id.to_string()
+                }
+                _ => {
+                    self.errors.push(Error::new_spanned(
+                        mac,
+                        "ghost! target must be a whole ghost field self.<field> (element/field-of-field ghost updates are outside the Tier 2 surface; named refusal)",
+                    ));
+                    return;
+                }
+            },
+            _ => {
+                self.errors.push(Error::new_spanned(
+                    mac,
+                    "ghost! target must be a whole ghost field self.<field> (named refusal)",
+                ));
+                return;
+            }
+        };
+        Derived::push_unique(&mut self.d.ghost_updates, field);
+        fn scan_effects(e: &Expr, errors: &mut Vec<Error>) {
+            match e {
+                Expr::MethodCall(c) => {
+                    let m = c.method.to_string();
+                    if matches!(
+                        m.as_str(),
+                        "call" | "try_call" | "rdy" | "set" | "consume"
+                            | "try_consume" | "push" | "drain" | "clear"
+                            | "take" | "peek_mut"
+                    ) {
+                        errors.push(Error::new_spanned(
+                            e,
+                            format!(
+                                "ghost! RHS calls `{m}`: ghost updates are pure history writes; interface/slot effects belong in the action body (Tier 2 ghost state)"
+                            ),
+                        ));
+                    }
+                    scan_effects(&c.receiver, errors);
+                    for a in &c.args {
+                        scan_effects(a, errors);
+                    }
+                }
+                Expr::Assign(_) => errors.push(Error::new_spanned(
+                    e,
+                    "assignment inside ghost! RHS: ghost updates are pure history writes (Tier 2 ghost state)",
+                )),
+                Expr::Binary(b) => {
+                    scan_effects(&b.left, errors);
+                    scan_effects(&b.right, errors);
+                }
+                Expr::Unary(u) => scan_effects(&u.expr, errors),
+                Expr::Paren(p) => scan_effects(&p.expr, errors),
+                Expr::Group(g) => scan_effects(&g.expr, errors),
+                Expr::Cast(c) => scan_effects(&c.expr, errors),
+                Expr::Field(f) => scan_effects(&f.base, errors),
+                Expr::Index(ix) => {
+                    scan_effects(&ix.expr, errors);
+                    scan_effects(&ix.index, errors);
+                }
+                Expr::Call(c) => {
+                    scan_effects(&c.func, errors);
+                    for a in &c.args {
+                        scan_effects(a, errors);
+                    }
+                }
+                Expr::If(i) => scan_effects(&i.cond, errors),
+                Expr::Macro(m) => errors.push(Error::new_spanned(
+                    e,
+                    format!(
+                        "macro inside ghost! RHS is outside the Tier 2 ghost surface (named refusal): {}",
+                        m.mac
+                            .path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.to_string())
+                            .unwrap_or_default()
+                    ),
+                )),
+                _ => {}
+            }
+        }
+        scan_effects(rhs, &mut self.errors);
+        // Walk RHS for checked-code errors, then discard every
+        // touch it recorded (ghost reads charge no schedule).
+        // descriptor_refs stay: a pure-helper call in the RHS
+        // must still reference its summary descriptor.
+        let lens = (
+            self.d.valid_tests.len(),
+            self.d.peeks.len(),
+            self.d.consumed_tests.len(),
+            self.d.control_tests.len(),
+            self.d.batch_pushes.len(),
+            self.d.batch_checks.len(),
+            self.d.set_writes.len(),
+            self.d.consume_writes.len(),
+            self.d.payload_writes.len(),
+            self.d.takes.len(),
+            self.d.gets.len(),
+            self.d.field_reads.len(),
+            self.d.const_reads.len(),
+            self.d.field_writes.len(),
+            self.d.helper_mut.len(),
+            self.d.helper_ref.len(),
+            self.d.calls.len(),
+            self.d.helper_calls.len(),
+            self.d.consume_before_set.len(),
+            self.d.op_seq.len(),
+            self.d.order,
+        );
+        self.walk_expr(rhs, false);
+        self.d.valid_tests.truncate(lens.0);
+        self.d.peeks.truncate(lens.1);
+        self.d.consumed_tests.truncate(lens.2);
+        self.d.control_tests.truncate(lens.3);
+        self.d.batch_pushes.truncate(lens.4);
+        self.d.batch_checks.truncate(lens.5);
+        self.d.set_writes.truncate(lens.6);
+        self.d.consume_writes.truncate(lens.7);
+        self.d.payload_writes.truncate(lens.8);
+        self.d.takes.truncate(lens.9);
+        self.d.gets.truncate(lens.10);
+        self.d.field_reads.truncate(lens.11);
+        self.d.const_reads.truncate(lens.12);
+        self.d.field_writes.truncate(lens.13);
+        self.d.helper_mut.truncate(lens.14);
+        self.d.helper_ref.truncate(lens.15);
+        self.d.calls.truncate(lens.16);
+        self.d.helper_calls.truncate(lens.17);
+        self.d.consume_before_set.truncate(lens.18);
+        self.d.op_seq.truncate(lens.19);
+        self.d.order = lens.20;
+    }
+
     fn walk_block(&mut self, block: &syn::Block, top: bool) {
         for stmt in &block.stmts {
             self.walk_stmt(stmt, top);
@@ -932,6 +1116,16 @@ impl Deriver {
     }
 
     fn walk_macro(&mut self, mac: &syn::Macro) {
+        let mac_name = mac
+            .path
+            .segments
+            .last()
+            .map(|seg| seg.ident.to_string())
+            .unwrap_or_default();
+        if mac_name == "ghost" {
+            self.walk_ghost_macro(mac);
+            return;
+        }
         match check_macro(mac) {
             Ok(exprs) => {
                 for e in &exprs {
@@ -1527,6 +1721,10 @@ enum FieldClassKind {
     Caller,
     Plain,
     Probe,
+    /// Tier 2 ghost state: formal-only history field, updated
+    /// only through `ghost!(..)`, never read by model code,
+    /// excluded from SV/FST/KDB.
+    Ghost,
 }
 
 struct CompField {
@@ -1764,6 +1962,29 @@ impl Parse for CompStruct {
                         }
                         probe = Some(ProbeAttr { layer, expr, rw, target });
                     }
+                    Some("ghost") => {
+                        class = FieldClassKind::Ghost;
+                        for (key, value) in parse_attr_args(&attr)? {
+                            match key.to_string().as_str() {
+                                "default" => {
+                                    default = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(
+                                            &key,
+                                            "ghost default requires an expression: #[ghost(default = expr)] is the ghost init value",
+                                        )
+                                    })?);
+                                }
+                                other => {
+                                    return Err(Error::new_spanned(
+                                        &key,
+                                        format!(
+                                            "unknown #[ghost] argument `{other}` (expected default = expr; Tier 2 ghost state)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     Some("next") => class = FieldClassKind::Next,
                     Some("caller") => class = FieldClassKind::Caller,
                     Some("pending") => {
@@ -1790,6 +2011,19 @@ impl Parse for CompStruct {
                     f_name.span(),
                     "#[probe] field must have type Probe<T> (spec §1 probe layers): Probe<T> is not T, carries no arithmetic, and is sampled end-of-tick into a typed ProbeHandle<T>",
                 ));
+            }
+            if class == FieldClassKind::Ghost {
+                let ty_text = ty.to_token_stream().to_string();
+                for banned in ["CompHandle", "Caller", "Pending", "Next <", "Probe", "Poison"] {
+                    if ty_text.contains(banned) {
+                        return Err(Error::new(
+                            f_name.span(),
+                            format!(
+                                "#[ghost] field type holds `{banned}`: ghost state is plain formal-only data, not wiring/slot/probe storage (Tier 2 ghost state)"
+                            ),
+                        ));
+                    }
+                }
             }
             if const_cfg && class != FieldClassKind::Plain {
                 return Err(Error::new(
@@ -2238,6 +2472,11 @@ impl SynthWalker<'_> {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
+        if name == "ghost" {
+            // Tier 2 ghost updates are excluded from SV
+            // emission; the synth subset scan does not see them.
+            return;
+        }
         if name == "assert" || name == "debug_assert" {
             // Side-effecting assert (report §5): the call lowers
             // unconditionally at its program point and `ready` is
@@ -2884,7 +3123,7 @@ fn probe_target_of(
                 ),
             ));
         }
-        FieldClassKind::Caller | FieldClassKind::Probe => {
+        FieldClassKind::Caller | FieldClassKind::Probe | FieldClassKind::Ghost => {
             return Err(Error::new_spanned(
                 target,
                 format!(
@@ -3003,7 +3242,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
         if matches!(
             f.class,
-            FieldClassKind::State | FieldClassKind::Pending | FieldClassKind::Next
+            FieldClassKind::State
+                | FieldClassKind::Pending
+                | FieldClassKind::Next
+                | FieldClassKind::Ghost
         ) {
             if let Some(b) = banned_type_in(&f.ty.to_token_stream()) {
                 return Err(Error::new_spanned(
@@ -3035,7 +3277,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::State
                 | FieldClassKind::Pending
                 | FieldClassKind::Next
-                | FieldClassKind::Probe => true,
+                | FieldClassKind::Probe
+                | FieldClassKind::Ghost => true,
             };
             if bad {
                 return Err(Error::new_spanned(
@@ -3062,7 +3305,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         if comp.synth != SynthKind::None {
             let exempt = (f.class == FieldClassKind::Plain
                 && !handle_types_in(&f.ty.to_token_stream()).is_empty())
-                || f.class == FieldClassKind::Probe;
+                || f.class == FieldClassKind::Probe
+                || f.class == FieldClassKind::Ghost;
             if !exempt {
                 if let Some(b) = synth_banned_in(&f.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
@@ -3109,11 +3353,19 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     ));
                 }
             }
+            FieldClassKind::Ghost => {
+                if f.default.is_none() || f.uninit {
+                    return Err(Error::new_spanned(
+                        &f.name,
+                        "#[ghost] field requires default = expr (Tier 2 ghost state: the default is the ghost init value; uninit ghost state has no meaning)",
+                    ));
+                }
+            }
             _ => {
                 if f.default.is_some() || f.uninit {
                     return Err(Error::new_spanned(
                         &f.name,
-                        "only #[state] fields carry defaults (§1); #[probe] fields carry layer + expr in the attribute",
+                        "only #[state]/#[ghost] fields carry defaults (§1); #[probe] fields carry layer + expr in the attribute",
                     ));
                 }
             }
@@ -3139,6 +3391,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Caller => "caller",
                 FieldClassKind::Plain => "plain",
                 FieldClassKind::Probe => "probe",
+                FieldClassKind::Ghost => "ghost",
             };
             let marker = format_ident!("field_{}", class_name);
             quote!(
@@ -3227,6 +3480,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 quote!(#n)
             }
             FieldClassKind::Probe => quote!(::ratchet::Probe::__cl_new()),
+            FieldClassKind::Ghost => {
+                let d = f.default.as_ref().unwrap();
+                quote!(#d)
+            }
         }
     };
     let inits: Vec<TokenStream2> = comp
@@ -3277,6 +3534,12 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     reset_stmts.push(quote!(for e in self.#n.iter_mut() { e.__cl_invalidate(); }))
                 }
             },
+            FieldClassKind::Ghost => {
+                // Ghost state resets with the design: history
+                // restarts at the declared init value.
+                let d = f.default.as_ref().unwrap();
+                reset_stmts.push(quote!(self.#n = #d;));
+            }
             _ => {}
         }
     }
@@ -3344,6 +3607,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
                 FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
                 FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
+                FieldClassKind::Ghost => quote!(::ratchet::FieldClass::Ghost),
             };
             let fvis = match f.field_vis {
                 Some(v) => {
@@ -3615,6 +3879,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     }
                 }
                 FieldClassKind::Probe => 6,
+                FieldClassKind::Ghost => 7,
             };
             let cname = format_ident!(
                 "__CL_FIELD_CLASS_{}",
@@ -4039,6 +4304,27 @@ pub fn expand_impl_with(
         deriver.finalize(guard_derived.as_ref());
         errors.extend(deriver.errors);
         let derived = deriver.d;
+        // Tier 2 ghost updates live at named schedule points:
+        // callee/once/commit bodies only, never a guard (a
+        // pure test) or a pure helper (no schedule point).
+        if kind == MethodKind::Pure && !derived.ghost_updates.is_empty() {
+            errors.push(Error::new_spanned(
+                &m.sig,
+                format!(
+                    "Tier 2 ghost state: ghost!(..) in pure method `{mname_str}` has no schedule point; ghost updates belong in #[callee]/#[once]/#[commit] bodies"
+                ),
+            ));
+        }
+        if let Some(g) = &guard_derived {
+            if !g.ghost_updates.is_empty() {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "Tier 2 ghost state: ghost!(..) in guard of `{mname_str}`; a guard is a pure test and has no schedule point for a ghost update"
+                    ),
+                ));
+            }
+        }
 
         // Interior-mutability type names anywhere in the body or guard
         // (constructors, casts, turbofish, local annotations):
@@ -4120,7 +4406,7 @@ pub fn expand_impl_with(
             );
             let (cond, msg) = match touch {
                 TouchKind::Touch => (
-                    quote!(Self::#class_const != 5 && Self::#class_const != 3 && Self::#class_const != 6),
+                    quote!(Self::#class_const != 5 && Self::#class_const != 3 && Self::#class_const != 6 && Self::#class_const != 7),
                     format!(
                         "interface-only access (§3): `{mname_str}` touches field \
                          `{field}` directly in an action body, but `{field}` is a \
@@ -4129,7 +4415,7 @@ pub fn expand_impl_with(
                          interface (call/try_call/rdy) — for observability add a \
                          query #[callee] on the child and call it through a caller \
                          field, or read the child from testbench code via borrow(); \
-                         construct/bind code may touch handles; a #[probe] field                          (probe layers, §1) likewise may not be read in checked                          code — probes are observation only and never feed design                          logic; read the sampled value from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample()"
+                         construct/bind code may touch handles; a #[probe] field                          (probe layers, §1) likewise may not be read in checked                          code — probes are observation only and never feed design                          logic; read the sampled value from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample(); a #[ghost]                          field (Tier 2 ghost state) likewise may not be read or                          written in model code outside ghost!(..) — ghost state                          is formal-only history, readable in contracts/                          invariants/sva! and the test harness"
                     ),
                 ),
                 TouchKind::Control => (
@@ -4152,6 +4438,16 @@ pub fn expand_impl_with(
                          (config) fields, const generics, and literals — \
                          state/pending/next fields hold simulation-time \
                          data, and handle/caller fields are wiring"
+                    ),
+                ),
+                TouchKind::Ghost => (
+                    quote!(Self::#class_const == 7),
+                    format!(
+                        "Tier 2 ghost state: `{mname_str}` ghost-updates field \
+                         `{field}` with ghost!(..), but `{field}` is not a \
+                         #[ghost] field; ghost!(..) writes ghost fields only \
+                         (declare #[ghost(default = ..)] or write the field \
+                         directly if it is design state)"
                     ),
                 ),
                 TouchKind::Call => (
@@ -5960,6 +6256,143 @@ mod tests {
             };
             assert!(msg.contains(needle), "{needle}: {msg}");
         }
+    }
+
+    #[test]
+    fn ghost_field_and_update_errors() {
+        // Tier 2 ghost state: field marker + class code 7,
+        // default required, wiring types refused.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub count: u32,
+                #[ghost(default = 0)]
+                pub hist: i64,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("ghost expansion ok")
+            .to_string();
+        assert!(out.contains("field_ghost"), "{out}");
+        assert!(out.contains("__CL_FIELD_CLASS_hist : u8 = 7"), "{out}");
+        assert!(out.contains("Ghost"), "{out}");
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[ghost]
+                        pub hist: i64,
+                    }
+                ),
+                "requires default",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[ghost(default = 0)]
+                        pub hist: Pending<u8>,
+                    }
+                ),
+                "ghost",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[ghost(default = 0, layer = "x")]
+                        pub hist: i64,
+                    }
+                ),
+                "unknown #[ghost] argument",
+            ),
+        ] {
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+        // ghost! in a callee body: summary carries no touch
+        // for the ghost field; the class assertion requires
+        // class 7. A plain read of the field asserts class
+        // != 7 (compile error naming ghost state).
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn inc(&mut self) {
+                        ghost!(self.hist += 1);
+                    }
+                }
+            ),
+        )
+        .expect("ghost update expansion ok")
+        .to_string();
+        assert!(out.contains("__CL_IFC_inc_hist_ghost"), "{out}");
+        assert!(out.contains("== 7"), "{out}");
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn peek_hist(&mut self) -> i64 {
+                        self.hist
+                    }
+                }
+            ),
+        )
+        .expect("read expansion ok (const assertion fires)")
+        .to_string();
+        assert!(out.contains("!= 7"), "{out}");
+        assert!(out.contains("ghost"), "{out}");
+        // ghost! in a pure method / guard: named error.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    pub fn helper(&mut self) {
+                        ghost!(self.hist += 1);
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("pure ghost must fail")
+        .to_string();
+        assert!(msg.contains("pure method"), "{msg}");
+        // Slot effect inside ghost! RHS: named error.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn inc(&mut self) {
+                        ghost!(self.hist = self.req.consume() as i64);
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("ghost RHS effect must fail")
+        .to_string();
+        assert!(msg.contains("ghost! RHS calls"), "{msg}");
+        // Value spec signature: integer return accepted,
+        // non-scalar refused by name.
+        expand_spec_item(quote!(
+            pub fn room(count: u32, cap: u32) -> u32 { cap - count }
+        ))
+        .expect("value spec ok");
+        let msg = expand_spec_item(quote!(
+            pub fn bad(x: u32) -> f32 { x as f32 }
+        ))
+        .err()
+        .expect("bad spec return must fail")
+        .to_string();
+        assert!(msg.contains("value spec"), "{msg}");
     }
 
     #[test]
@@ -8102,7 +8535,10 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
     // signals they compute from are traced as themselves; the
     // probe value is observable via ProbeHandle and named in the
     // design snapshot / KDB layer grouping.
-    if f.class == FieldClassKind::Probe {
+    if f.class == FieldClassKind::Probe || f.class == FieldClassKind::Ghost {
+        // Ghost fields are not FST signals (Tier 2): formal-
+        // only history, readable by the test harness through
+        // the field itself, never traced.
         return None;
     }
     if f.class == FieldClassKind::Plain && type_contains(&f.ty, "CompHandle") {
@@ -8169,6 +8605,7 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
         FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
         FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
         FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
+                FieldClassKind::Ghost => quote!(::ratchet::FieldClass::Ghost),
     };
     Some(quote!(::ratchet::FieldTrace {
         name: ::std::string::String::from(#fname),
@@ -8269,6 +8706,148 @@ fn method_trace_meta_tokens(
 }
 
 // ---------- #[derive(ClTrace)] ----------
+
+/// Macro-time division guard check for sva! arithmetic
+/// predicates (Tier 2): every `/`/`%` denominator must be a
+/// nonzero constant or syntactically guarded nonzero in the
+/// same predicate (`d != 0 && x / d == q`,
+/// `d == 0 || x / d == q`). Unguarded dynamic division and
+/// const-zero divisors refuse by name at macro time; the
+/// formal property parser enforces the identical rule.
+fn check_sva_division_guards(text: &str) -> Result<(), String> {
+    let expr: Expr = syn::parse_str(text)
+        .map_err(|e| format!("sva!: arithmetic predicate parse: {e} (named refusal)"))?;
+    fn text_of(e: &Expr) -> String {
+        e.to_token_stream().to_string()
+    }
+    fn const_val(e: &Expr) -> Option<i128> {
+        match e {
+            Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(v) => v.base10_parse::<i128>().ok(),
+                _ => None,
+            },
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+                const_val(&u.expr).map(|v| -v)
+            }
+            Expr::Paren(p) => const_val(&p.expr),
+            Expr::Group(g) => const_val(&g.expr),
+            _ => None,
+        }
+    }
+    fn test_denom(e: &Expr, nonzero: bool) -> Option<String> {
+        match e {
+            Expr::Paren(p) => test_denom(&p.expr, nonzero),
+            Expr::Group(g) => test_denom(&g.expr, nonzero),
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                test_denom(&u.expr, !nonzero)
+            }
+            Expr::Binary(b) => {
+                use syn::BinOp::*;
+                match (b.op, nonzero) {
+                    (Ne(_), true) | (Eq(_), false) => {
+                        if const_val(&b.right) == Some(0) {
+                            Some(text_of(&b.left))
+                        } else if const_val(&b.left) == Some(0) {
+                            Some(text_of(&b.right))
+                        } else {
+                            None
+                        }
+                    }
+                    (Gt(_), true) if const_val(&b.right) == Some(0) => {
+                        Some(text_of(&b.left))
+                    }
+                    (Lt(_), true) if const_val(&b.left) == Some(0) => {
+                        Some(text_of(&b.right))
+                    }
+                    (Ge(_), true) if const_val(&b.right) == Some(1) => {
+                        Some(text_of(&b.left))
+                    }
+                    (Le(_), true) if const_val(&b.left) == Some(1) => {
+                        Some(text_of(&b.right))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn collect(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Paren(p) => collect(&p.expr, out),
+            Expr::Group(g) => collect(&g.expr, out),
+            Expr::Unary(u) => collect(&u.expr, out),
+            Expr::Binary(b) => {
+                let nonzero = match b.op {
+                    syn::BinOp::And(_) => Some(true),
+                    syn::BinOp::Or(_) => Some(false),
+                    _ => None,
+                };
+                if let Some(nonzero) = nonzero {
+                    for side in [&b.left, &b.right] {
+                        if let Some(d) = test_denom(side, nonzero) {
+                            if !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                    }
+                }
+                collect(&b.left, out);
+                collect(&b.right, out);
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    collect(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk(e: &Expr, guards: &[String]) -> Result<(), String> {
+        match e {
+            Expr::Binary(b) => {
+                if matches!(b.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_)) {
+                    match const_val(&b.right) {
+                        Some(0) => {
+                            return Err(
+                                "sva!: division by const zero in arithmetic predicate (named refusal)"
+                                    .to_string(),
+                            )
+                        }
+                        Some(_) => {}
+                        None if guards.contains(&text_of(&b.right)) => {}
+                        None => {
+                            return Err(format!(
+                                "sva!: unguarded dynamic division by `{}` in arithmetic predicate: guard the denominator nonzero in the predicate (d != 0 && x / d == q) or use a const divisor (named refusal)",
+                                text_of(&b.right)
+                            ))
+                        }
+                    }
+                }
+                walk(&b.left, guards)?;
+                walk(&b.right, guards)
+            }
+            Expr::Unary(u) => walk(&u.expr, guards),
+            Expr::Paren(p) => walk(&p.expr, guards),
+            Expr::Group(g) => walk(&g.expr, guards),
+            Expr::Cast(c) => walk(&c.expr, guards),
+            Expr::Field(f) => walk(&f.base, guards),
+            Expr::Index(ix) => {
+                walk(&ix.expr, guards)?;
+                walk(&ix.index, guards)
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    walk(a, guards)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    let mut guards = Vec::new();
+    collect(&expr, &mut guards);
+    walk(&expr, &guards)
+}
 
 /// Expand `#[derive(ClTrace)]` on a struct or enum: `TraceValue`
 /// impl flattening fields to leaves (enums: tag leaf plus per-variant
@@ -9128,6 +9707,46 @@ impl SvaParser {
         self.primary()
     }
     fn primary(&mut self) -> syn::Result<TokenStream2> {
+        // Tier 2 arithmetic comparison predicate (value
+        // specs, ghost/state leaf arithmetic, guarded
+        // division). $system functions, quantification, and
+        // bare sequence/spec-predicate references keep the
+        // existing paths.
+        if !self.peek_punct('$') {
+            let first_ident = match self.peek() {
+                Some(proc_macro2::TokenTree::Ident(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            let skip = matches!(
+                first_ident.as_deref(),
+                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually")
+            );
+            if !skip {
+                if let Some(end) = self.scan_arith() {
+                    // A lone sequence/spec-predicate reference
+                    // before a boolean boundary is not
+                    // arithmetic (the arithmetic was in a
+                    // later conjunct).
+                    let lone_ref = end == self.pos + 1
+                        || (first_ident
+                            .as_ref()
+                            .is_some_and(|n| {
+                                self.sequences.contains_key(n)
+                                    || self.specs.contains_key(n)
+                            })
+                            && matches!(
+                                self.toks.get(self.pos + 1),
+                                Some(proc_macro2::TokenTree::Group(g))
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Parenthesis
+                            )
+                            && end == self.pos + 2);
+                    if !lone_ref {
+                        return self.arith_primary(end);
+                    }
+                }
+            }
+        }
         // $past/$rose/$fell/$stable
         if self.eat_punct('$') {
             let fname = match self.next() {
@@ -9339,6 +9958,376 @@ impl SvaParser {
             }
             None => quote!(::ratchet_formal::prop::Prop::leaf(#leaf)),
         };
+        self.maybe_repetition(base)
+    }
+
+    /// Tier 2 arithmetic predicate scan: at the current
+    /// position, is there an arithmetic comparison
+    /// (`hist == count`, `room(count, cap) >= 1`,
+    /// `count / 2 == q`, `d != 0 && x / d == q`)? Returns
+    /// the end position of the tokens to collect. A chain
+    /// containing division is collected whole so the
+    /// syntactic nonzero guard stays in the same predicate;
+    /// otherwise collection stops at the first `&&`/`||`
+    /// so boolean precedence is unchanged. Leaf-vs-literal
+    /// comparisons and bare leaves keep the existing paths.
+    fn scan_arith(&self) -> Option<usize> {
+        fn punct_at(toks: &[proc_macro2::TokenTree], i: usize) -> Option<char> {
+            match toks.get(i) {
+                Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
+                _ => None,
+            }
+        }
+        fn group_has_div(g: &proc_macro2::Group) -> bool {
+            g.stream().into_iter().any(|t| match t {
+                proc_macro2::TokenTree::Punct(p) => p.as_char() == '/' || p.as_char() == '%',
+                proc_macro2::TokenTree::Group(inner) => group_has_div(&inner),
+                _ => false,
+            })
+        }
+        let mut spec_cmp = false;
+        if let Some(proc_macro2::TokenTree::Ident(id)) = self.toks.get(self.pos) {
+            if self.specs.contains_key(&id.to_string())
+                && matches!(self.toks.get(self.pos + 1),
+                    Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+            {
+                if let Some(c) = punct_at(&self.toks, self.pos + 2) {
+                    if matches!(c, '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%') {
+                        spec_cmp = true;
+                    }
+                }
+            }
+        }
+        let mut i = self.pos;
+        let mut has_arith = false;
+        let mut has_div = false;
+        let mut cmp_nonlit = false;
+        let mut bool_boundary: Option<usize> = None;
+        while i < self.toks.len() {
+            match &self.toks[i] {
+                proc_macro2::TokenTree::Group(g) => {
+                    if g.delimiter() == proc_macro2::Delimiter::Bracket {
+                        let first = g.stream().into_iter().next();
+                        if matches!(&first, Some(proc_macro2::TokenTree::Punct(p))
+                            if matches!(p.as_char(), '*' | '-' | '='))
+                        {
+                            break;
+                        }
+                    }
+                    if group_has_div(g) {
+                        has_div = true;
+                        has_arith = true;
+                    }
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Punct(p) => {
+                    let c = p.as_char();
+                    match c {
+                        ';' | '#' => break,
+                        '|' => {
+                            if punct_at(&self.toks, i + 1) == Some('|') {
+                                if bool_boundary.is_none() {
+                                    bool_boundary = Some(i);
+                                }
+                                i += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        '&' => {
+                            if punct_at(&self.toks, i + 1) == Some('&') {
+                                if bool_boundary.is_none() {
+                                    bool_boundary = Some(i);
+                                }
+                                i += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        '-' if punct_at(&self.toks, i + 1) == Some('>') => break,
+                        '+' | '*' | '/' | '%' => {
+                            has_arith = true;
+                            if c == '/' || c == '%' {
+                                has_div = true;
+                            }
+                            i += 1;
+                        }
+                        '-' => {
+                            if i > self.pos {
+                                has_arith = true;
+                            }
+                            i += 1;
+                        }
+                        '=' | '!' | '<' | '>' => {
+                            let mut j = i + 1;
+                            if punct_at(&self.toks, j) == Some('=') {
+                                j += 1;
+                            }
+                            match self.toks.get(j) {
+                                Some(proc_macro2::TokenTree::Ident(_))
+                                | Some(proc_macro2::TokenTree::Group(_)) => {
+                                    cmp_nonlit = true;
+                                }
+                                Some(proc_macro2::TokenTree::Punct(q))
+                                    if q.as_char() == '-'
+                                        && matches!(
+                                            self.toks.get(j + 1),
+                                            Some(proc_macro2::TokenTree::Ident(_))
+                                        ) =>
+                                {
+                                    cmp_nonlit = true;
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if !has_arith && !cmp_nonlit && !spec_cmp {
+            return None;
+        }
+        if has_div {
+            Some(i)
+        } else {
+            Some(bool_boundary.unwrap_or(i))
+        }
+    }
+
+    /// Expand in-block spec calls inside collected arithmetic
+    /// tokens (value specs substitute their body; recursion
+    /// and depth refuse by name, as in expand_sva_spec).
+    fn expand_spec_tokens(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+        stack: &mut Vec<String>,
+    ) -> syn::Result<Vec<proc_macro2::TokenTree>> {
+        let mut out: Vec<proc_macro2::TokenTree> = Vec::new();
+        let mut i = 0;
+        let mut prev_dot = false;
+        while i < toks.len() {
+            match &toks[i] {
+                proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                    let name = id.to_string();
+                    let is_call = self.specs.contains_key(&name)
+                        && matches!(toks.get(i + 1),
+                            Some(proc_macro2::TokenTree::Group(g))
+                                if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+                    if is_call {
+                        if stack.iter().any(|n| n == &name) {
+                            return Err(self.err(format!(
+                                "sva!: recursive spec `{name}` (expansion cycle {} -> {name}; named refusal)",
+                                stack.join(" -> ")
+                            )));
+                        }
+                        if stack.len() >= 16 {
+                            return Err(self.err(format!(
+                                "sva!: spec expansion depth cap 16 exceeded at `{name}` (named refusal)"
+                            )));
+                        }
+                        let (params, body) = self.specs.get(&name).cloned().unwrap();
+                        let arg_toks: Vec<proc_macro2::TokenTree> = match &toks[i + 1] {
+                            proc_macro2::TokenTree::Group(g) => {
+                                g.stream().into_iter().collect()
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut args: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+                        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+                        for t in arg_toks {
+                            if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                                args.push(std::mem::take(&mut cur));
+                            } else {
+                                cur.push(t);
+                            }
+                        }
+                        if !cur.is_empty() || !args.is_empty() {
+                            args.push(cur);
+                        }
+                        if args.len() != params.len() {
+                            return Err(self.err(format!(
+                                "sva!: spec `{name}` takes {} argument(s), got {} (named refusal)",
+                                params.len(),
+                                args.len()
+                            )));
+                        }
+                        fn substitute(
+                            toks: &[proc_macro2::TokenTree],
+                            params: &[String],
+                            args: &[Vec<proc_macro2::TokenTree>],
+                            out: &mut Vec<proc_macro2::TokenTree>,
+                        ) {
+                            let mut prev_dot = false;
+                            for t in toks {
+                                match t {
+                                    proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                                        let idname = id.to_string();
+                                        if let Some(k) =
+                                            params.iter().position(|p| p == &idname)
+                                        {
+                                            out.push(proc_macro2::TokenTree::Group(
+                                                proc_macro2::Group::new(
+                                                    proc_macro2::Delimiter::Parenthesis,
+                                                    args[k].iter().cloned().collect(),
+                                                ),
+                                            ));
+                                        } else {
+                                            out.push(t.clone());
+                                        }
+                                        prev_dot = false;
+                                    }
+                                    proc_macro2::TokenTree::Group(g) => {
+                                        let inner: Vec<proc_macro2::TokenTree> =
+                                            g.stream().into_iter().collect();
+                                        let mut sub_out = Vec::new();
+                                        substitute(&inner, params, args, &mut sub_out);
+                                        out.push(proc_macro2::TokenTree::Group(
+                                            proc_macro2::Group::new(
+                                                g.delimiter(),
+                                                sub_out.into_iter().collect(),
+                                            ),
+                                        ));
+                                        prev_dot = false;
+                                    }
+                                    proc_macro2::TokenTree::Punct(punct) => {
+                                        prev_dot = punct.as_char() == '.';
+                                        out.push(t.clone());
+                                    }
+                                    other => {
+                                        prev_dot = false;
+                                        out.push(other.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let mut expanded = Vec::new();
+                        substitute(&body, &params, &args, &mut expanded);
+                        stack.push(name.clone());
+                        let expanded = self.expand_spec_tokens(&expanded, stack)?;
+                        stack.pop();
+                        out.push(proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                            proc_macro2::Delimiter::Parenthesis,
+                            expanded.into_iter().collect(),
+                        )));
+                        i += 2;
+                        prev_dot = false;
+                        continue;
+                    }
+                    out.push(toks[i].clone());
+                    prev_dot = false;
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner: Vec<proc_macro2::TokenTree> =
+                        g.stream().into_iter().collect();
+                    let expanded = self.expand_spec_tokens(&inner, stack)?;
+                    out.push(proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                        g.delimiter(),
+                        expanded.into_iter().collect(),
+                    )));
+                    prev_dot = false;
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Punct(punct) => {
+                    prev_dot = punct.as_char() == '.';
+                    out.push(toks[i].clone());
+                    i += 1;
+                }
+                other => {
+                    prev_dot = false;
+                    out.push(other.clone());
+                    i += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tier 2 arithmetic predicate primary: collect the
+    /// comparison tokens, census-validate root leaves,
+    /// expand in-block value specs, check division guards
+    /// at macro time, and emit a runtime parse through the
+    /// formal property parser (same AST/rules as the
+    /// attribute surface; in-block specs are untyped, so
+    /// arithmetic is unsigned unless a cast spells
+    /// signedness, e.g. `(x as i32) / 2`).
+    fn arith_primary(&mut self, end: usize) -> syn::Result<TokenStream2> {
+        let collected: Vec<proc_macro2::TokenTree> =
+            self.toks[self.pos..end].to_vec();
+        self.pos = end;
+        if !self.census.is_empty() {
+            fn scan(
+                toks: &[proc_macro2::TokenTree],
+                census: &[String],
+                specs: &std::collections::HashMap<
+                    String,
+                    (Vec<String>, Vec<proc_macro2::TokenTree>),
+                >,
+            ) -> Option<String> {
+                let mut prev_dot = false;
+                let mut prev_as = false;
+                for t in toks {
+                    match t {
+                        proc_macro2::TokenTree::Ident(id) => {
+                            let name = id.to_string();
+                            if !prev_dot
+                                && !prev_as
+                                && name != "as"
+                                && name != "true"
+                                && name != "false"
+                                && !specs.contains_key(&name)
+                                && !census.contains(&name)
+                            {
+                                return Some(name);
+                            }
+                            prev_as = name == "as";
+                            prev_dot = false;
+                        }
+                        proc_macro2::TokenTree::Group(g) => {
+                            let inner: Vec<_> = g.stream().into_iter().collect();
+                            if let Some(bad) = scan(&inner, census, specs) {
+                                return Some(bad);
+                            }
+                            prev_dot = false;
+                            prev_as = false;
+                        }
+                        proc_macro2::TokenTree::Punct(punct) => {
+                            prev_dot = punct.as_char() == '.';
+                            prev_as = false;
+                        }
+                        _ => {
+                            prev_dot = false;
+                            prev_as = false;
+                        }
+                    }
+                }
+                None
+            }
+            if let Some(bad) = scan(&collected, &self.census, &self.specs) {
+                return Err(self.err(format!(
+                    "sva!: leaf `{bad}` is not in the declared census ({}) — unknown leaf",
+                    self.census.join(", ")
+                )));
+            }
+        }
+        let mut stack = self.spec_stack.clone();
+        let expanded = self.expand_spec_tokens(&collected, &mut stack)?;
+        let text: TokenStream2 = expanded.into_iter().collect();
+        let text = text.to_string();
+        check_sva_division_guards(&text).map_err(|e| self.err(e))?;
+        let base = quote!({
+            match ::ratchet_formal::prop::parse_prop_str(
+                #text,
+                &::ratchet_formal::spec::SpecRegistry::default(),
+            ) {
+                Ok(p) => p,
+                Err(e) => panic!("sva! arithmetic predicate refused: {e}"),
+            }
+        });
         self.maybe_repetition(base)
     }
 
@@ -10283,18 +11272,23 @@ fn validate_spec_sig(sig: &syn::Signature) -> syn::Result<()> {
     if !sig.generics.params.is_empty() {
         return Err(Error::new_spanned(
             sig,
-            format!("#[spec] `{name}`: generic spec parameters are Tier 2 (named refusal)"),
+            format!("#[spec] `{name}`: generic spec parameters are outside the spec fragment (named refusal)"),
         ));
     }
-    let ret_bool = match &sig.output {
+    // Tier 2 value specs: bool predicate or integer value.
+    let ret_ok = match &sig.output {
         syn::ReturnType::Type(_, ty) => matches!(&**ty, syn::Type::Path(p)
-            if p.path.segments.len() == 1 && p.path.segments[0].ident == "bool"),
+            if p.path.segments.len() == 1 && matches!(
+                p.path.segments[0].ident.to_string().as_str(),
+                "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64"
+                    | "i64" | "u128" | "i128" | "usize" | "isize"
+            )),
         syn::ReturnType::Default => false,
     };
-    if !ret_bool {
+    if !ret_ok {
         return Err(Error::new_spanned(
             sig,
-            format!("#[spec] `{name}` must return bool in Tier 1 (value specs are Tier 2; named refusal)"),
+            format!("#[spec] `{name}` must return bool (predicate spec) or an integer scalar (Tier 2 value spec; named refusal)"),
         ));
     }
     for input in &sig.inputs {
@@ -10336,7 +11330,7 @@ pub fn expand_spec_item(item: TokenStream2) -> syn::Result<TokenStream2> {
             return Err(Error::new_spanned(
                 &f.sig,
                 format!(
-                    "#[spec] `{}` body must be a single predicate expression in Tier 1 (named refusal)",
+                    "#[spec] `{}` body must be a single expression (predicate or value; named refusal)",
                     f.sig.ident
                 ),
             ));
@@ -10360,7 +11354,7 @@ pub fn expand_spec_item(item: TokenStream2) -> syn::Result<TokenStream2> {
         return Err(Error::new_spanned(
             &m.sig,
             format!(
-                "#[spec] `{}` body must be a single predicate expression in Tier 1 (named refusal)",
+                "#[spec] `{}` body must be a single expression (predicate or value; named refusal)",
                 m.sig.ident
             ),
         ));

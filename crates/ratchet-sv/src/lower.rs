@@ -852,6 +852,12 @@ pub enum Shape {
         /// (target field, literal index) for `rw`.
         target: Option<(String, Option<usize>)>,
     },
+    /// Tier 2 ghost state: no SV storage, no ports, no
+    /// emission of any kind; reads/writes in checked code
+    /// refuse by name, `ghost!(..)` statements strip.
+    Ghost {
+        ty: Ty,
+    },
 }
 
 #[derive(Clone)]
@@ -1241,6 +1247,10 @@ pub fn build_model<'w>(
                     rw: pd.rw,
                     target,
                 }
+            }
+            FieldClass::Ghost => {
+                let ty = resolver.resolve_type(&fd.ty, &subst)?;
+                Shape::Ghost { ty }
             }
             FieldClass::Plain => {
                 // Hierarchy check first for a precise P2 message.
@@ -2042,9 +2052,10 @@ pub fn class_filter(sum: &mut BodySummary, model: &CompModel) {
                     ..Default::default()
                 };
             }
-            Some(FieldClass::Probe) => {
-                // Probe touches in a body are rejected at lowering
-                // by name; summaries carry nothing for them.
+            Some(FieldClass::Probe) | Some(FieldClass::Ghost) => {
+                // Probe/ghost touches in a body are rejected at
+                // lowering by name (ghost!(..) strips);
+                // summaries carry nothing for them.
                 *ops = Ops::default();
             }
             Some(FieldClass::State) => {
@@ -3601,6 +3612,10 @@ impl<'w> Emitter<'w> {
                         "probe field {} read in checked code (probe layers, spec §1): probes are observation only",
                         f.name
                     )),
+                    FieldClass::Ghost => err(format!(
+                        "ghost field {} read in checked code (Tier 2 ghost state): ghost state is formal-only history and is not in the SV path",
+                        f.name
+                    )),
                 }
             }
         }
@@ -3649,6 +3664,9 @@ impl<'w> Emitter<'w> {
                         }
                         FieldClass::Probe => err(format!(
                             "probe field {name} read in checked code (probe layers, spec §1): probes are observation only and never feed design logic"
+                        )),
+                        FieldClass::Ghost => err(format!(
+                            "ghost field {name} read in checked code (Tier 2 ghost state): ghost state is formal-only history, readable in contracts/invariants/sva! and the test harness, never in design logic or SV emission"
                         )),
                     };
                 }
@@ -4896,6 +4914,10 @@ impl<'w> Emitter<'w> {
     ) -> Result<Value, EmitError> {
         let name = path_last(&m.mac.path);
         match name.as_str() {
+            // Tier 2 ghost update: stripped from SV emission
+            // (byte-identical output with/without ghost
+            // fields); no shape is recorded.
+            "ghost" => Ok(Value::new("1'b0", Ty::Unit)),
             // const_lit!(expr) (§1 Const<T>): transparent; the
             // argument is a literal/const-generic expression and
             // folds like any elaboration constant.
@@ -6906,6 +6928,10 @@ impl<'w> Emitter<'w> {
                     FieldClass::Next => self.next_op(&field, idx, &method, &args, env),
                     FieldClass::Probe => err(format!(
                         "probe field {} method {method} in checked code (probe layers, spec §1): probes are observation only",
+                        field.name
+                    )),
+                    FieldClass::Ghost => err(format!(
+                        "ghost field {} method {method} in checked code (Tier 2 ghost state): ghost state is formal-only history and is not in the SV path",
                         field.name
                     )),
                     FieldClass::Caller => {
@@ -10327,6 +10353,7 @@ pub fn field_full_ty(f: &Field) -> Ty {
         }
         Shape::Plain { ty, .. } => ty.clone(),
         Shape::Probe { ty, .. } => ty.clone(),
+        Shape::Ghost { ty } => ty.clone(),
     }
 }
 
@@ -10806,7 +10833,7 @@ impl<'w> Emitter<'w> {
                                         }
                                         _ => Ty::Unit,
                                     },
-                                    FieldClass::Caller | FieldClass::Probe => Ty::Unit,
+                                    FieldClass::Caller | FieldClass::Probe | FieldClass::Ghost => Ty::Unit,
                                 });
                             }
                         }
@@ -11207,6 +11234,10 @@ impl<'w> Emitter<'w> {
                 "config field {} is construct-time only and cannot be assigned in an action",
                 f.name
             )),
+            FieldClass::Ghost => err(format!(
+                "ghost field {} assigned in checked code (Tier 2 ghost state): ghost fields are written only through ghost!(..), which strips from SV emission",
+                f.name
+            )),
             _ => err(format!(
                 "assignment to {} field {} is not lowerable here",
                 f.class_name(),
@@ -11275,6 +11306,7 @@ impl Field {
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
             FieldClass::Probe => "#[probe]",
+            FieldClass::Ghost => "#[ghost]",
         }
     }
 }
@@ -15572,6 +15604,10 @@ impl<'w> Emitter<'w> {
                     self.shape("config-specialized");
                 }
                 Shape::Caller { .. } => {}
+                // Tier 2 ghost state declares no SV signal and
+                // records no shape: emission is byte-identical
+                // with/without ghost fields.
+                Shape::Ghost { .. } => {}
                 Shape::Probe { ty, layer, rw, .. } => {
                     if *rw {
                         self.shape("probe-rw");
@@ -17622,7 +17658,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                     }
                 }
             }
-            Shape::Caller { .. } | Shape::Plain { .. } | Shape::Probe { .. } => {}
+            Shape::Caller { .. } | Shape::Plain { .. } | Shape::Probe { .. } | Shape::Ghost { .. } => {}
         }
     }
     if expose {

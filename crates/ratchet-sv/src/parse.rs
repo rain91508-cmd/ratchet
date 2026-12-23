@@ -17,6 +17,9 @@ pub enum FieldClass {
     Caller,
     Plain,
     Probe,
+    /// Tier 2 ghost state: formal-only history, excluded
+    /// from SV emission entirely.
+    Ghost,
 }
 
 #[derive(Clone)]
@@ -204,6 +207,27 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
             "pending" => {
                 class = FieldClass::Pending;
                 vis = parse_vis(&attr_tokens(attr));
+            }
+            "ghost" => {
+                class = FieldClass::Ghost;
+                for part in split_top_level_pub(attr_tokens(attr)) {
+                    let s = part.to_string();
+                    if let Some(rest) = s.split_once('=') {
+                        if rest.0.trim() == "default" {
+                            let toks: Vec<_> = part.into_iter().collect();
+                            let pos = toks.iter().position(|t| {
+                                matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
+                            });
+                            if let Some(pos) = pos {
+                                let rhs: proc_macro2::TokenStream =
+                                    toks[pos + 1..].iter().cloned().collect();
+                                default = Some(syn::parse2::<Expr>(rhs).map_err(|e| {
+                                    EmitError(format!("field {name}: bad ghost default: {e}"))
+                                })?);
+                            }
+                        }
+                    }
+                }
             }
             "next" => class = FieldClass::Next,
             "caller" => class = FieldClass::Caller,
