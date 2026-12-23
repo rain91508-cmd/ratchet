@@ -1558,10 +1558,86 @@ pub struct SlaveRsp {
 
 type MasterPorts = (ExternalId, Caller<DemoBusReq, u64>, Caller<DemoBusReq, u64>);
 
+fn constructive_ubus_transfer(
+    rng: &mut crate::stimulus::Rng,
+    master_idx: usize,
+) -> (UbusTransfer, u64) {
+    let size = *rng.pick(&[1usize, 2, 4, 8]);
+    let slave_base = *rng.pick(&[0u64, 0x1000]);
+    let offset = master_idx as u64 * 128 + rng.range_u64(0, 128 - size as u64);
+    (
+        UbusTransfer {
+            addr: slave_base + offset,
+            write: rng.bool_pct(50),
+            data: (0..size).map(|_| rng.range_u64(0, 255) as u8).collect(),
+            error_pos: None,
+        },
+        0,
+    )
+}
+
 struct UbusEnv {
     masters: Vec<MasterPorts>,
     scoreboard: Rc<RefCell<UbusScoreboard>>,
     transfers: u64,
+    /// Some(seed): master stimulus from declarative CRG
+    /// constraints (original ubus_transfer rand fields);
+    /// None: constructive RNG.
+    crg_seed: Option<u64>,
+}
+
+/// Declarative ubus_transfer: rand size/addr/write/data/delay
+/// with hard constraints (size in {1,2,4,8}, transfer fits the
+/// master's 128-byte partition, transmit_delay <= 10, reads
+/// are at most 4 bytes). Feature `crg`.
+#[cfg(feature = "crg")]
+fn ubus_crg_generator(
+    seed: u64,
+    master_idx: usize,
+) -> crate::crg::CrgGenerator<(UbusTransfer, u64)> {
+    use crate::crg::{cmp, implies, inside, Expr, RandVar, Randomizer};
+    let mut r = Randomizer::new(seed);
+    let size = RandVar::bv_range("size", 8, 1, 8);
+    let slave = RandVar::bv_range("slave", 8, 0, 1);
+    let offset = RandVar::bv_range("offset", 8, 0, 127);
+    let write = RandVar::bv_range("write", 8, 0, 1);
+    let delay = RandVar::bv_range("delay", 8, 0, 10);
+    for v in [&size, &slave, &offset, &write, &delay] {
+        r.add_var(v.clone());
+    }
+    for i in 0..8 {
+        r.add_var(RandVar::bv_range(&format!("data{i}"), 8, 0, 255));
+    }
+    r.add_hard("size_set", inside(&size, &[(1, 1), (2, 2), (4, 4), (8, 8)]));
+    r.add_hard(
+        "fits_partition",
+        Expr::ule(
+            Expr::add(Expr::bv_var("offset", 8), Expr::bv_var("size", 8)),
+            Expr::bv(128, 8),
+        ),
+    );
+    r.add_hard(
+        "reads_small",
+        implies(cmp(&write, "==", 0), cmp(&size, "<=", 4)),
+    );
+    crate::crg::CrgGenerator::new(r, move |sample| {
+        let size = sample["size"] as usize;
+        let addr = sample["slave"] as u64 * 0x1000
+            + master_idx as u64 * 128
+            + sample["offset"] as u64;
+        let data = (0..size)
+            .map(|i| sample[&format!("data{i}")] as u8)
+            .collect();
+        (
+            UbusTransfer {
+                addr,
+                write: sample["write"] != 0,
+                data,
+                error_pos: None,
+            },
+            sample["delay"] as u64,
+        )
+    })
 }
 
 #[derive(Default)]
@@ -1679,23 +1755,30 @@ impl Component for UbusEnv {
                     }
                 });
             let transfers = self.transfers;
+            let crg_seed = self.crg_seed;
             ctx.start_sequence(
                 &format!("master{master_idx}_seq"),
                 seq_fn(
                     move |mut seq: crate::tlm::SeqCtx<UbusTransfer, UbusTransfer>| async move {
+                        #[cfg(feature = "crg")]
+                        let mut crg_gen = crg_seed
+                            .map(|seed| ubus_crg_generator(seed + master_idx as u64, master_idx));
                         for _ in 0..transfers {
-                            let size = *seq.rng.pick(&[1usize, 2, 4, 8]);
-                            let slave_base = *seq.rng.pick(&[0u64, 0x1000]);
-                            let offset =
-                                master_idx as u64 * 128 + seq.rng.range_u64(0, 128 - size as u64);
-                            let write = seq.rng.bool_pct(50);
-                            let data = (0..size).map(|_| seq.rng.range_u64(0, 255) as u8).collect();
-                            let id = seq.finish_item(UbusTransfer {
-                                addr: slave_base + offset,
-                                write,
-                                data,
-                                error_pos: None,
-                            });
+                            #[cfg(feature = "crg")]
+                            let (transfer, delay) = match &mut crg_gen {
+                                Some(gen) => {
+                                    use crate::stimulus::Generator;
+                                    gen.gen(&mut seq.rng)
+                                }
+                                None => constructive_ubus_transfer(&mut seq.rng, master_idx),
+                            };
+                            #[cfg(not(feature = "crg"))]
+                            let (transfer, delay) =
+                                constructive_ubus_transfer(&mut seq.rng, master_idx);
+                            if delay > 0 {
+                                seq.ctx.wait_cycles(delay).await;
+                            }
+                            let id = seq.finish_item(transfer);
                             let _ = seq.get_response(id).await;
                         }
                     },
@@ -1720,6 +1803,17 @@ impl Component for UbusEnv {
 }
 
 pub fn run_ubus_example(seed: u64) -> TestResult {
+    run_ubus(seed, None)
+}
+
+/// ubus with declarative CRG master stimulus (feature `crg`;
+/// needs an SMT solver at runtime).
+#[cfg(feature = "crg")]
+pub fn run_ubus_example_crg(seed: u64) -> TestResult {
+    run_ubus(seed, Some(seed))
+}
+
+fn run_ubus(seed: u64, crg_seed: Option<u64>) -> TestResult {
     let mut sim = Sim::new();
     let slave0 = sim.add_named("slave0", SlaveMemCL::construct());
     let slave1 = sim.add_named("slave1", SlaveMemCL::construct());
@@ -1741,6 +1835,7 @@ pub fn run_ubus_example(seed: u64) -> TestResult {
             masters,
             scoreboard: Rc::new(RefCell::new(UbusScoreboard::default())),
             transfers: 40,
+            crg_seed,
         },
         RunConfig {
             seed,
@@ -2717,6 +2812,44 @@ struct UartEnv {
     tx_sb: Rc<RefCell<Scoreboard<u8>>>,
     rx_sb: Rc<RefCell<Scoreboard<u8>>>,
     intr_ticks: Rc<RefCell<u64>>,
+    crg_seed: Option<u64>,
+}
+
+/// Declarative UART stimulus/config: printable TX/RX bytes and
+/// FIFO watermark levels with rxilvl > txilvl. Feature `crg`.
+#[cfg(feature = "crg")]
+fn uart_crg_stimulus(seed: u64) -> (Vec<u8>, Vec<u8>, u64, u64) {
+    use crate::crg::{cmp, implies, Expr, RandVar, Randomizer};
+    use crate::stimulus::Generator;
+    let mut r = Randomizer::new(seed);
+    for i in 0..10 {
+        r.add_var(RandVar::bv_range(&format!("tx{i}"), 8, 0x20, 0x7e));
+    }
+    for i in 0..7 {
+        r.add_var(RandVar::bv_range(&format!("rx{i}"), 8, 0x20, 0x7e));
+    }
+    let rxilvl = RandVar::bv_range("rxilvl", 8, 1, 3);
+    let txilvl = RandVar::bv_range("txilvl", 8, 0, 2);
+    r.add_var(rxilvl.clone());
+    r.add_var(txilvl.clone());
+    r.add_hard(
+        "rx_watermark_above_tx",
+        Expr::ugt(Expr::bv_var("rxilvl", 8), Expr::bv_var("txilvl", 8)),
+    );
+    let tx0 = RandVar::bv_range("tx0", 8, 0x20, 0x7e);
+    r.add_hard(
+        "lowercase_tx_deep_rx",
+        implies(cmp(&tx0, ">=", 0x61), cmp(&rxilvl, ">=", 2)),
+    );
+    let mut gen = crate::crg::CrgGenerator::new(r, |sample| {
+        (
+            (0..10).map(|i| sample[&format!("tx{i}")] as u8).collect::<Vec<u8>>(),
+            (0..7).map(|i| sample[&format!("rx{i}")] as u8).collect::<Vec<u8>>(),
+            sample["rxilvl"] as u64,
+            sample["txilvl"] as u64,
+        )
+    });
+    gen.gen(&mut crate::stimulus::Rng::new(seed))
 }
 
 impl Component for UartEnv {
@@ -2871,6 +3004,23 @@ impl Component for UartEnv {
         let tx_sb = self.tx_sb.clone();
         let intr_ticks = self.intr_ticks.clone();
         let rx_seqr2 = rx_seqr.clone();
+        #[cfg(feature = "crg")]
+        let (tx_sentence, rx_sentence, rxilvl, txilvl) = match self.crg_seed {
+            Some(seed) => uart_crg_stimulus(seed),
+            None => (
+                UART_TX_SENTENCE.to_vec(),
+                UART_RX_SENTENCE.to_vec(),
+                2,
+                1,
+            ),
+        };
+        #[cfg(not(feature = "crg"))]
+        let (tx_sentence, rx_sentence, rxilvl, txilvl) = (
+            UART_TX_SENTENCE.to_vec(),
+            UART_RX_SENTENCE.to_vec(),
+            2u64,
+            1u64,
+        );
         ctx.start_sequence(
             "uart_test",
             seq_fn(
@@ -2894,8 +3044,8 @@ impl Component for UartEnv {
                         ctrl.set_field("PARITY_EN", 1);
                         ctrl.set_field("NCO", UART_BAUD_TICKS);
                         let fifo = b.find_mut("FIFO_CTRL").unwrap().0;
-                        fifo.set_field("RXILVL", 2);
-                        fifo.set_field("TXILVL", 1);
+                        fifo.set_field("RXILVL", rxilvl);
+                        fifo.set_field("TXILVL", txilvl);
                         let enable = b.find_mut("INTR_ENABLE").unwrap().0;
                         enable.set_field("rx_watermark", 1);
                         enable.set_field("rx_parity_err", 1);
@@ -2908,7 +3058,7 @@ impl Component for UartEnv {
                     .body_boxed(seq.fork_ctx("configure"))
                     .await;
                     // TX sentence via WDATA.
-                    for &byte in UART_TX_SENTENCE {
+                    for &byte in &tx_sentence {
                         let id = seq.finish_item(BusAccess::write(0x1c, byte as u64));
                         let _ = seq.get_response(id).await;
                     }
@@ -2916,21 +3066,21 @@ impl Component for UartEnv {
                     // injected on byte 2).
                     ctx.start_sequence(
                         "uart_rx_sentence",
-                        crate::seqlib::items_seq::<u8, u8>(UART_RX_SENTENCE.to_vec()),
+                        crate::seqlib::items_seq::<u8, u8>(rx_sentence.clone()),
                         rx_seqr2.clone(),
                     );
                     // Pull RDATA as bytes arrive.
                     let mut received = 0usize;
                     for _ in 0..3000 {
-                        if received >= UART_RX_SENTENCE.len()
-                            && tx_sb.borrow().matched() >= UART_TX_SENTENCE.len() as u64
+                        if received >= rx_sentence.len()
+                            && tx_sb.borrow().matched() >= tx_sentence.len() as u64
                         {
                             break;
                         }
                         let id = seq.finish_item(BusAccess::read(0x24));
                         let rsp = seq.get_response(id).await;
                         let rx_lvl = (rsp.data >> 16) & 0xff;
-                        if rx_lvl > 0 && received < UART_RX_SENTENCE.len() {
+                        if rx_lvl > 0 && received < rx_sentence.len() {
                             let id = seq.finish_item(BusAccess::read(0x18));
                             let _ = seq.get_response(id).await;
                             received += 1;
@@ -2938,10 +3088,10 @@ impl Component for UartEnv {
                             ctx.wait_cycles(4).await;
                         }
                     }
-                    if received < UART_RX_SENTENCE.len() {
+                    if received < rx_sentence.len() {
                         ctx.error(format!(
                             "uart: rx received {received}/{}",
-                            UART_RX_SENTENCE.len()
+                            rx_sentence.len()
                         ));
                     }
                     // Interrupt state: parity error latched.
@@ -3001,6 +3151,17 @@ impl Component for UartEnv {
 }
 
 pub fn run_uart_example(seed: u64) -> TestResult {
+    run_uart(seed, None)
+}
+
+/// UART with declarative CRG stimulus/config (feature `crg`;
+/// needs an SMT solver at runtime).
+#[cfg(feature = "crg")]
+pub fn run_uart_example_crg(seed: u64) -> TestResult {
+    run_uart(seed, Some(seed))
+}
+
+fn run_uart(seed: u64, crg_seed: Option<u64>) -> TestResult {
     let mut sim = Sim::new();
     let dut = sim.add_named("uart", UartCL::construct());
     let mut bus = Caller::unbound();
@@ -3024,6 +3185,7 @@ pub fn run_uart_example(seed: u64) -> TestResult {
             tx_sb: Rc::new(RefCell::new(Scoreboard::new("uart_tx"))),
             rx_sb: Rc::new(RefCell::new(Scoreboard::new("uart_rx"))),
             intr_ticks: Rc::new(RefCell::new(0)),
+            crg_seed,
         },
         RunConfig {
             seed,

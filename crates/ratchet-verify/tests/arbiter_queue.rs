@@ -139,3 +139,23 @@ fn opentitan_uart_subset_port_passes() {
         );
     }
 }
+
+#[cfg(feature = "crg")]
+#[test]
+fn ubus_and_uart_crg_stimulus_ports_pass() {
+    if !ratchet_formal::solver_gate("ubus_uart_crg") {
+        return;
+    }
+    for seed in [1u64, 42] {
+        let result = ratchet_verify::example::run_ubus_example_crg(seed);
+        assert!(result.passed, "ubus crg seed {seed}: {}", result.report);
+        assert!(result.report.contains("reads checked"), "{}", result.report);
+        let result = ratchet_verify::example::run_uart_example_crg(seed);
+        assert!(result.passed, "uart crg seed {seed}: {}", result.report);
+        assert!(
+            result.report.contains("interrupt pin asserted"),
+            "{}",
+            result.report
+        );
+    }
+}

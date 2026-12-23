@@ -40,7 +40,8 @@ Status: **done** / **partial** / **missing** / **never** (deliberate).
   reset/mirror/bit-bash/update sequences, randomize-desired.
 - Regression: multi-seed runner, traced runs (FST artifact).
 - Example ports: codec, ubus, vertical_reuse, TinyALU_reg,
-  OpenTitan UART subset.
+  OpenTitan UART subset; ubus and UART also have CRG-stimulus
+  variants (`run_ubus_example_crg`, `run_uart_example_crg`).
 
 ## Partial
 
