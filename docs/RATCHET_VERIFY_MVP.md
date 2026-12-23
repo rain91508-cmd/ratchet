@@ -329,7 +329,10 @@ even if later milestones slip.
   scoreboard latency, objection trace, multi-seed regression runner,
   callbacks, scoreboard latency stats, objection trace, predictor seam, config builders,
   traced runs (FST artifact).
-- **P2**: RAL (G6) — entry condition: a register-mapped DUT.
+- **P2**: RAL landed 2026-12-22 (G6) with a demo register-mapped
+  peripheral as first consumer: fields/access policies,
+  desired/mirrored, adapter, tap-fed predictor, backdoor
+  peek/poke, reset/mirror/bit-bash/update sequences.
   Seams reserved: tap-fed predictor, sequencer frontdoor,
   `borrow()` backdoor.
 - **Never** (investigation §F): literal UVM class hierarchy, field

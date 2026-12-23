@@ -77,3 +77,16 @@ fn unread_cli_knob_is_an_error() {
     assert!(!result.passed);
     assert!(result.report.contains("bogus_knob"), "{}", result.report);
 }
+
+#[test]
+fn ral_demo_example_passes() {
+    for seed in [1u64, 42] {
+        let result = ratchet_verify::example::run_ral_example(seed);
+        assert!(result.passed, "seed {seed}: {}", result.report);
+        assert!(
+            result.report.contains("ral backdoor check clean"),
+            "{}",
+            result.report
+        );
+    }
+}

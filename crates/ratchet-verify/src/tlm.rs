@@ -581,6 +581,15 @@ impl<Req, Rsp> Drop for ArbGuard<Req, Rsp> {
 /// task holding an objection for its duration.
 pub trait Sequence<Req, Rsp = Req> {
     fn body(self: Box<Self>, ctx: SeqCtx<Req, Rsp>) -> Pin<Box<dyn Future<Output = ()>>>;
+
+    /// Run this sequence inline inside another sequence
+    /// (sub-sequence composition; use `SeqCtx::fork_ctx`).
+    fn body_boxed(self, ctx: SeqCtx<Req, Rsp>) -> Pin<Box<dyn Future<Output = ()>>>
+    where
+        Self: Sized,
+    {
+        Box::new(self).body(ctx)
+    }
 }
 
 /// Closure-backed sequence, for small stimulus programs.

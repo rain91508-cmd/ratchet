@@ -528,3 +528,321 @@ pub fn run_pipeline(seed: u64, knobs: Knobs) -> TestResult {
         },
     )
 }
+
+// ---------- RAL demo: register-mapped peripheral ----------
+
+use ratchet::{cl_component, cl_impl, Pending};
+
+use crate::ral::{
+    Access, BitBashSeq, BusAccess, BusRsp, Field, IdentityAdapter, MirrorCheckSeq, RalPredictor,
+    RegBlock, Register, ResetCheckSeq, UpdateSeq,
+};
+use crate::tlm::Sequence;
+
+pub const RAL_ID_VALUE: u64 = 0x5241_5443; // "RATC"
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DemoBusReq {
+    pub addr: u64,
+    pub write: bool,
+    pub data: u64,
+}
+
+/// Demo register-mapped peripheral (RAL first consumer):
+/// CTRL 0x00 enable[0] RW, mode[2:1] RW, busy[3] RO;
+/// STATUS 0x04 irq[0] W1C (hw sets at count==10);
+/// COUNT 0x08 RO counter while enabled;
+/// SCRATCH 0x0c RW 32-bit; ID 0x10 RO constant.
+#[cl_component]
+pub struct RegPeripheralCL {
+    #[pending]
+    pub req: Pending<DemoBusReq>,
+    #[state(default = false)]
+    pub enable: bool,
+    #[state(default = 0)]
+    pub mode: u64,
+    #[state(default = false)]
+    pub busy: bool,
+    #[state(default = false)]
+    pub irq: bool,
+    #[state(default = 0)]
+    pub count: u64,
+    #[state(default = 0)]
+    pub scratch: u64,
+}
+
+impl RegPeripheralCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+
+    pub fn peek(&self, addr: u64) -> u64 {
+        match addr {
+            0x00 => (self.enable as u64) | (self.mode << 1) | ((self.busy as u64) << 3),
+            0x04 => self.irq as u64,
+            0x08 => self.count,
+            0x0c => self.scratch,
+            0x10 => RAL_ID_VALUE,
+            _ => 0,
+        }
+    }
+}
+
+#[cl_impl]
+impl RegPeripheralCL {
+    #[callee]
+    pub fn bus(&mut self, req: DemoBusReq) -> u64 {
+        let rsp = if req.write {
+            0
+        } else {
+            match req.addr {
+                0x00 => (self.enable as u64) | (self.mode << 1) | ((self.busy as u64) << 3),
+                0x04 => self.irq as u64,
+                0x08 => self.count,
+                0x0c => self.scratch,
+                0x10 => RAL_ID_VALUE,
+                _ => 0,
+            }
+        };
+        self.req.set(req);
+        rsp
+    }
+
+    #[commit]
+    pub fn up_regs(&mut self) {
+        if self.req.valid() {
+            let req = self.req.consume();
+            if req.write {
+                match req.addr {
+                    0x00 => {
+                        self.enable = req.data & 1 != 0;
+                        self.mode = (req.data >> 1) & 0x3;
+                    }
+                    0x04 => {
+                        if req.data & 1 != 0 {
+                            self.irq = false;
+                        }
+                    }
+                    0x0c => self.scratch = req.data & 0xffff_ffff,
+                    _ => {}
+                }
+            }
+        }
+        if self.enable {
+            self.count += 1;
+            if self.count == 10 {
+                self.irq = true;
+            }
+        }
+        self.busy = self.enable;
+    }
+}
+
+pub fn demo_reg_block() -> RegBlock {
+    RegBlock::new("demo", 0)
+        .reg(Register::new(
+            "CTRL",
+            0x00,
+            vec![
+                Field::new("enable", 0, 1, Access::Rw, 0),
+                Field::new("mode", 1, 2, Access::Rw, 0),
+                Field::new("busy", 3, 1, Access::Ro, 0),
+            ],
+        ))
+        .reg(Register::new(
+            "STATUS",
+            0x04,
+            vec![Field::new("irq", 0, 1, Access::W1c, 0).no_check()],
+        ))
+        .reg(Register::new(
+            "COUNT",
+            0x08,
+            vec![Field::new("count", 0, 32, Access::Ro, 0)],
+        ))
+        .reg(Register::new(
+            "SCRATCH",
+            0x0c,
+            vec![Field::new("data", 0, 32, Access::Rw, 0)],
+        ))
+        .reg(Register::new(
+            "ID",
+            0x10,
+            vec![Field::new("id", 0, 32, Access::Ro, RAL_ID_VALUE)],
+        ))
+}
+
+struct RalEnv {
+    ext: ExternalId,
+    bus: Caller<DemoBusReq, u64>,
+    tap: Option<ratchet::TapReceiver<DemoBusReq, u64>>,
+    block: Rc<RefCell<RegBlock>>,
+    dut: ratchet::CompHandle<RegPeripheralCL>,
+}
+
+impl Component for RalEnv {
+    fn run(&mut self, ctx: &Ctx) {
+        let seqr = Sequencer::<BusAccess, BusRsp>::new("bus_seqr");
+        let observed = AnalysisPort::<(BusAccess, BusRsp)>::new();
+        let predictor = Rc::new(RefCell::new(RalPredictor::new(self.block.clone())));
+        RalPredictor::attach(&predictor, ctx, &observed);
+
+        // Driver: sequencer -> bus interface, one access/cycle.
+        let port = seqr.port();
+        let bus = self.bus.clone();
+        let ctx_d = ctx.clone();
+        ctx.clone()
+            .spawn_interface("bus_driver", self.ext, async move {
+                loop {
+                    let item = port.get_next_item().await;
+                    let req = DemoBusReq {
+                        addr: item.req.addr,
+                        write: item.req.write,
+                        data: item.req.data,
+                    };
+                    while !bus.rdy() {
+                        ctx_d.next_cycle().await;
+                    }
+                    let data = bus.call(req);
+                    port.item_done(item.id, BusRsp::ok(data));
+                    ctx_d.next_cycle().await;
+                }
+            });
+
+        // Monitor: tap -> analysis -> predictor.
+        if let Some(tap) = self.tap.take() {
+            let observed = observed.clone();
+            ctx.clone().spawn("bus_monitor", async move {
+                loop {
+                    let ev = tap.recv().await;
+                    observed.write(&(
+                        BusAccess {
+                            addr: ev.args.addr,
+                            write: ev.args.write,
+                            data: ev.args.data,
+                            byte_en: 0xff,
+                        },
+                        BusRsp::ok(ev.ret),
+                    ));
+                }
+            });
+        }
+
+        let block = self.block.clone();
+        ctx.start_sequence(
+            "ral_demo",
+            seq_fn(
+                move |mut seq: crate::tlm::SeqCtx<BusAccess, BusRsp>| async move {
+                    let ctx = seq.ctx.clone();
+                    // Reset values.
+                    ResetCheckSeq {
+                        block: block.clone(),
+                        adapter: IdentityAdapter,
+                    }
+                    .body_boxed(seq.fork_ctx("reset_check"))
+                    .await;
+                    // Enable + mode via desired/update.
+                    block
+                        .borrow_mut()
+                        .find_mut("CTRL")
+                        .expect("CTRL")
+                        .0
+                        .set_field("enable", 1);
+                    block
+                        .borrow_mut()
+                        .find_mut("CTRL")
+                        .expect("CTRL")
+                        .0
+                        .set_field("mode", 2);
+                    UpdateSeq {
+                        block: block.clone(),
+                        adapter: IdentityAdapter,
+                    }
+                    .body_boxed(seq.fork_ctx("update_ctrl"))
+                    .await;
+                    // Let COUNT run past the irq threshold.
+                    ctx.wait_cycles(16).await;
+                    // Read STATUS (irq hw-set, no_check), then W1C clear.
+                    for (write, data) in [(false, 0), (true, 1), (false, 0)] {
+                        let id = seq.finish_item(BusAccess {
+                            addr: 0x04,
+                            write,
+                            data,
+                            byte_en: 0xff,
+                        });
+                        let rsp = seq.get_response(id).await;
+                        if !write && data == 0 {
+                            ctx.info(format!("STATUS read {:#x}", rsp.data));
+                        }
+                    }
+                    // Bit-bash RW fields, randomize + update, mirror check.
+                    BitBashSeq {
+                        block: block.clone(),
+                        adapter: IdentityAdapter,
+                    }
+                    .body_boxed(seq.fork_ctx("bit_bash"))
+                    .await;
+                    block.borrow_mut().randomize_desired(&mut seq.rng);
+                    // Keep COUNT stopped for the final checks.
+                    block
+                        .borrow_mut()
+                        .find_mut("CTRL")
+                        .expect("CTRL")
+                        .0
+                        .set_field("enable", 0);
+                    UpdateSeq {
+                        block: block.clone(),
+                        adapter: IdentityAdapter,
+                    }
+                    .body_boxed(seq.fork_ctx("update_rand"))
+                    .await;
+                    ctx.wait_cycles(3).await;
+                    MirrorCheckSeq {
+                        block: block.clone(),
+                        adapter: IdentityAdapter,
+                    }
+                    .body_boxed(seq.fork_ctx("mirror_check"))
+                    .await;
+                },
+            ),
+            seqr,
+        );
+    }
+
+    fn check(&mut self, ctx: &Ctx) {
+        // Backdoor: mirrored vs hardware peek (COUNT stopped).
+        let dut = self.dut.clone();
+        let errors = self
+            .block
+            .borrow()
+            .check_backdoor(ctx, &mut |addr| dut.borrow().peek(addr));
+        if errors == 0 {
+            ctx.info("ral backdoor check clean".to_string());
+        }
+    }
+}
+
+pub fn run_ral_example(seed: u64) -> TestResult {
+    let mut sim = Sim::new();
+    let dut = sim.add_named("peripheral", RegPeripheralCL::construct());
+    let mut bus = Caller::unbound();
+    bind(&mut bus, &dut, RegPeripheralCL::bus_ref());
+    let ext = sim.declare_external(&bus);
+    let tap = sim.tap(&bus, "bus");
+    sim.elaborate().expect("elaborate");
+    run_test(
+        "ral_demo",
+        &mut sim,
+        RalEnv {
+            ext,
+            bus,
+            tap: Some(tap),
+            block: Rc::new(RefCell::new(demo_reg_block())),
+            dut,
+        },
+        RunConfig {
+            seed,
+            drain_cycles: 5,
+            ..Default::default()
+        },
+    )
+}

@@ -42,7 +42,7 @@ What you get:
   callbacks, scoreboard latency stats, objection trace, predictor seam, config builders,
   traced runs (FST artifact), declarative constrained-random
   stimulus via ratchet-formal CRG (feature `crg`, needs SMT
-  solver at runtime, z3 preferred).
+  solver at runtime, z3 preferred), RAL with demo peripheral.
 
 Worked examples (arbiter→queue hierarchy, the template to copy;
 `example::run_pipeline` for TopPipelineCL retire-tap checking):

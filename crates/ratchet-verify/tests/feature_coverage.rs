@@ -1396,3 +1396,189 @@ fn crg_generator_unsat_is_named_error() {
     let err = gen.try_gen().expect_err("contradiction must error");
     assert!(!format!("{err}").is_empty());
 }
+
+// ---------- RAL ----------
+
+fn ral_test_block() -> RegBlock {
+    RegBlock::new("top", 0x1000)
+        .reg(Register::new(
+            "CTRL",
+            0x00,
+            vec![
+                Field::new("enable", 0, 1, Access::Rw, 0),
+                Field::new("mode", 1, 2, Access::Rw, 1),
+                Field::new("busy", 3, 1, Access::Ro, 0),
+                Field::new("kick", 4, 1, Access::Wo, 0),
+            ],
+        ))
+        .reg(Register::new(
+            "STATUS",
+            0x04,
+            vec![
+                Field::new("irq", 0, 1, Access::W1c, 0).no_check(),
+                Field::new("sticky", 1, 1, Access::Rc, 0),
+            ],
+        ))
+        .block(RegBlock::new("sub", 0x100).reg(Register::new(
+            "SCRATCH",
+            0x00,
+            vec![Field::new("data", 0, 32, Access::Rw, 0xdead)],
+        )))
+}
+
+#[test]
+fn ral_model_paths_desired_mirrored() {
+    let mut block = ral_test_block();
+    assert_eq!(
+        block.register_map(),
+        vec![
+            ("CTRL".to_string(), 0x1000),
+            ("STATUS".to_string(), 0x1004),
+            ("sub.SCRATCH".to_string(), 0x1100),
+        ]
+    );
+    let (reg, addr) = block.find_mut("CTRL").unwrap();
+    assert_eq!(addr, 0x1000);
+    assert_eq!(reg.reset_value(), 0b010);
+    reg.set_field("enable", 1);
+    assert_eq!(reg.get_field("enable"), 1);
+    assert_ne!(reg.desired(), reg.mirrored());
+    let (reg, _) = block.find_mut("sub.SCRATCH").unwrap();
+    assert_eq!(reg.mirrored(), 0xdead);
+}
+
+#[test]
+fn ral_access_semantics_predict() {
+    let mut block = ral_test_block();
+    let (ctrl, _) = block.find_mut("CTRL").unwrap();
+    // Write enable=1, mode=3, busy=1 (RO ignored), kick=1 (WO).
+    ctrl.predict_write(0b11111, 0xff);
+    assert_eq!(ctrl.mirrored_field("enable"), 1);
+    assert_eq!(ctrl.mirrored_field("mode"), 3);
+    assert_eq!(ctrl.mirrored_field("busy"), 0, "RO write ignored");
+    assert_eq!(ctrl.mirrored_field("kick"), 1);
+    // Read: busy hw=1 updates mirror, kick reads 0, rest match.
+    let errors = ctrl.predict_read(0b01111);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(ctrl.mirrored_field("busy"), 1);
+    // Mismatch named per field.
+    let errors = ctrl.predict_read(0b01001);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("CTRL.mode"), "{errors:?}");
+
+    let (status, _) = block.find_mut("STATUS").unwrap();
+    status.predict_read(0b11); // irq hw-set (no_check), sticky set
+    assert_eq!(status.mirrored_field("sticky"), 0, "RC clears after read");
+    assert_eq!(status.mirrored_field("irq"), 1, "no_check follows hw");
+    status.predict_write(0b01, 0xff); // W1C irq (already 0 in mirror)
+    status.predict_read(0b01);
+    assert_eq!(status.mirrored_field("irq"), 1, "no_check follows hw");
+    status.predict_write(0b01, 0xff);
+    assert_eq!(status.mirrored_field("irq"), 0, "W1C clears");
+    status.predict_write(0b00, 0xff);
+    assert_eq!(status.mirrored_field("irq"), 0);
+}
+
+#[test]
+fn ral_predictor_and_backdoor() {
+    let block = Rc::new(RefCell::new(ral_test_block()));
+    let predictor = Rc::new(RefCell::new(RalPredictor::new(block.clone())));
+    let result = run_with(
+        "ral_predictor",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let port = AnalysisPort::<(BusAccess, BusRsp)>::new();
+                RalPredictor::attach(&predictor, ctx, &port);
+                port.write(&(BusAccess::write(0x1000, 0b101), BusRsp::ok(0)));
+                port.write(&(BusAccess::read(0x1000), BusRsp::ok(0b101)));
+                assert_eq!(predictor.borrow().accesses, 2);
+                assert_eq!(predictor.borrow().read_errors, 0);
+                // Backdoor peek matches mirror; poke updates it.
+                let mut hw = std::collections::BTreeMap::from([
+                    (0x1000u64, 0b101u64),
+                    (0x1004, 0),
+                    (0x1100, 0xdead),
+                ]);
+                let errors = block
+                    .borrow()
+                    .check_backdoor(ctx, &mut |a| *hw.get(&a).unwrap_or(&0));
+                assert_eq!(errors, 0);
+                block.borrow_mut().poke("sub.SCRATCH", 0x1234, &mut |a, v| {
+                    hw.insert(a, v);
+                });
+                assert_eq!(hw[&0x1100], 0x1234);
+                assert_eq!(
+                    block.borrow().find("sub.SCRATCH").unwrap().0.mirrored(),
+                    0x1234
+                );
+            }),
+        },
+    );
+    assert!(result.passed, "{}", result.report);
+}
+
+#[test]
+fn ral_randomize_desired_respects_access() {
+    let mut block = ral_test_block();
+    let mut rng = Rng::new(9);
+    for _ in 0..50 {
+        block.randomize_desired(&mut rng);
+        let (ctrl, _) = block.find("CTRL").unwrap();
+        assert_eq!(ctrl.get_field("busy"), 0, "RO not randomized");
+    }
+}
+
+#[test]
+fn ral_predictor_read_mismatch_fails() {
+    let block = Rc::new(RefCell::new(ral_test_block()));
+    let predictor = Rc::new(RefCell::new(RalPredictor::new(block)));
+    let result = run_with(
+        "ral_predictor_bad",
+        FnComponent {
+            f: Some(move |ctx: &Ctx| {
+                let port = AnalysisPort::<(BusAccess, BusRsp)>::new();
+                RalPredictor::attach(&predictor, ctx, &port);
+                // CTRL mirrored mode=1 (reset); read mode=0.
+                port.write(&(BusAccess::read(0x1000), BusRsp::ok(0)));
+                assert_eq!(predictor.borrow().read_errors, 1);
+            }),
+        },
+    );
+    assert!(!result.passed, "{}", result.report);
+    assert!(result.report.contains("CTRL.mode"), "{}", result.report);
+}
+
+#[test]
+#[should_panic(expected = "overlaps")]
+fn ral_overlapping_fields_rejected_even_with_zero_reset() {
+    let _ = Register::new(
+        "R",
+        0,
+        vec![
+            Field::new("a", 0, 4, Access::Rw, 0),
+            Field::new("b", 2, 4, Access::Rw, 0),
+        ],
+    );
+}
+
+#[test]
+fn ral_w1c_write_preserves_pending_desired_and_write_value_sanitizes() {
+    // Mixed register: RW config + W1C irq in the same register.
+    let mut reg = Register::new(
+        "MIX",
+        0,
+        vec![
+            Field::new("mode", 0, 2, Access::Rw, 0),
+            Field::new("irq", 2, 1, Access::W1c, 0).no_check(),
+        ],
+    );
+    reg.predict_read(0b100); // hw sets irq
+    assert_eq!(reg.mirrored_field("irq"), 1);
+    reg.set_field("mode", 3); // pending desired, not yet updated
+    // A desired write must not carry the mirrored irq bit back
+    // as a W1C clear.
+    assert_eq!(reg.write_value(), 0b011);
+    reg.predict_write(0b100, 0xff); // explicit W1C clear
+    assert_eq!(reg.mirrored_field("irq"), 0);
+    assert_eq!(reg.get_field("mode"), 3, "pending desired preserved");
+}

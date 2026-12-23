@@ -30,6 +30,7 @@ pub mod coverage;
 pub mod event;
 pub mod executor;
 pub mod predictor;
+pub mod ral;
 pub mod regression;
 pub mod report;
 pub mod scoreboard;
@@ -53,6 +54,10 @@ pub use executor::{
     TestResult,
 };
 pub use predictor::Predictor;
+pub use ral::{
+    Access, BitBashSeq, BusAccess, BusRsp, Field, IdentityAdapter, MirrorCheckSeq, RalPredictor,
+    RegAdapter, RegBlock, RegReadSeq, RegWriteSeq, Register, ResetCheckSeq, UpdateSeq,
+};
 pub use regression::{run_regression, run_test_traced, seed_range, RegressionResult, TracedResult};
 pub use report::{KnobValue, Knobs, Report, Severity};
 pub use scoreboard::{
@@ -83,6 +88,10 @@ pub mod prelude {
         run_test, CatchAction, Children, Component, Ctx, ObjectionGuard, RunConfig, TestResult,
     };
     pub use crate::predictor::Predictor;
+    pub use crate::ral::{
+        Access, BitBashSeq, BusAccess, BusRsp, Field, IdentityAdapter, MirrorCheckSeq,
+        RalPredictor, RegBlock, RegReadSeq, RegWriteSeq, Register, ResetCheckSeq, UpdateSeq,
+    };
     pub use crate::regression::{run_regression, run_test_traced, seed_range};
     pub use crate::report::Knobs;
     pub use crate::scoreboard::{Scoreboard, TaggedScoreboard};
