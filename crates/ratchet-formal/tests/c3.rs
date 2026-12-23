@@ -1914,7 +1914,9 @@ fn c3_g2_refinement_core() {
     }
     // Representative shapes: slot queues, pipe registers,
     // batch FIFO, hierarchy top (forwarded interfaces),
-    // plain state stage.
+    // plain state stage, packed-slice composite callee
+    // argument (CounterCL struct arg) and composite
+    // caller argument + Option return (FetchCL).
     for name in [
         "PipeValidCL",
         "PipeReadyCL",
@@ -1924,6 +1926,8 @@ fn c3_g2_refinement_core() {
         "IncrStage",
         "BufferValidReadyCL",
         "TopCL",
+        "CounterCL",
+        "FetchCL",
     ] {
         match refine_component(name, 180) {
             Ok(lines) => {
@@ -2197,6 +2201,10 @@ fn c3_g2_debug_one() {
     )
     .unwrap_or_else(|e| panic!("miter {name}: {e}"));
     println!("{name} notes={:?}", miter.notes);
+    if let Ok(path) = std::env::var("RATCHET_FORMAL_C3_DUMP") {
+        std::fs::write(&path, &miter.sv).unwrap();
+        println!("miter dumped to {path}");
+    }
     let engine = std::env::var("RATCHET_FORMAL_C3_ENGINE").unwrap_or_else(|_| "z3".into());
     let (v, elapsed, out) = sby_run(&name, &miter.sv, &miter.top, &mode, depth, &engine, 300);
     let verdict = match v {

@@ -215,6 +215,32 @@ fn enum_conditions(suffix: &str) -> Vec<(String, u32)> {
     out
 }
 
+/// Option payload conditions in a leaf suffix: each
+/// `.value` segment contributes the sibling `.is_some`
+/// suffix. A value leaf is only the packed value while
+/// every enclosing Option is present; when absent the
+/// packed bits are stale (not CL-observable), mirroring
+/// the enum payload rule. A struct field spelled `value`
+/// has no sibling `is_some` leaf and is not guarded
+/// (checked at the use site).
+fn option_conditions(suffix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = suffix;
+    let mut base = String::new();
+    while let Some(pos) = rest.find(".value") {
+        let after = &rest[pos + 6..];
+        if after.is_empty() || after.starts_with('.') || after.starts_with('[') {
+            out.push(format!("{}{}.is_some", base, &rest[..pos]));
+            base.push_str(&rest[..pos + 6]);
+            rest = &rest[pos + 6..];
+        } else {
+            base.push_str(&rest[..pos + 6]);
+            rest = &rest[pos + 6..];
+        }
+    }
+    out
+}
+
 /// Match census leaves to port slices. Returns matched
 /// (slice, leaf) pairs and leaves with no slice (only a
 /// single-variant enum tag leaf, which occupies no bits).
@@ -395,10 +421,12 @@ pub fn pack_leaves(
 /// Correspondence clauses comparing a packed DUT port
 /// against computed census leaves, one per slice. Enum
 /// payload slices compare only under their tag condition
-/// (inactive payload bits carry the active variant);
-/// padding bits above a shorter variant are unchecked
-/// (not CL-observable). A single-variant tag leaf, which
-/// has no slice, must be 0.
+/// (inactive payload bits carry the active variant) and
+/// Option value slices only while the sibling `is_some`
+/// leaf is set (absent-Option bits are stale); padding
+/// bits above a shorter variant are unchecked (not
+/// CL-observable). A single-variant tag leaf, which has
+/// no slice, must be 0.
 pub fn slice_compare_clauses(
     ctx: &str,
     port_expr: &str,
@@ -421,19 +449,27 @@ pub fn slice_compare_clauses(
             width_adjust(&leaf.expr, leaf.width, slice.width())
         );
         let conds = enum_conditions(&slice.suffix);
-        if conds.is_empty() {
+        let mut guards = Vec::new();
+        for (tag_suffix, variant) in &conds {
+            let tag = tag_leaf(leaves, tag_suffix).ok_or_else(|| {
+                format!(
+                    "{ctx}: enum payload slice `{}` has no tag leaf `{tag_suffix}` (refused by name)",
+                    slice.suffix
+                )
+            })?;
+            guards.push(format!("({} != {}'d{variant})", tag.expr, tag.width));
+        }
+        for is_some_suffix in option_conditions(&slice.suffix) {
+            // Guard only when the sibling is_some leaf is
+            // part of this port's leaf set (a struct field
+            // spelled `value` has none and compares plainly).
+            if let Some(is_some) = leaves.iter().find(|l| l.suffix == is_some_suffix) {
+                guards.push(format!("({} == 1'b0)", is_some.expr));
+            }
+        }
+        if guards.is_empty() {
             clauses.push(eq);
         } else {
-            let mut guards = Vec::new();
-            for (tag_suffix, variant) in &conds {
-                let tag = tag_leaf(leaves, tag_suffix).ok_or_else(|| {
-                    format!(
-                        "{ctx}: enum payload slice `{}` has no tag leaf `{tag_suffix}` (refused by name)",
-                        slice.suffix
-                    )
-                })?;
-                guards.push(format!("({} != {}'d{variant})", tag.expr, tag.width));
-            }
             clauses.push(format!("({} || {eq})", guards.join(" || ")));
         }
     }
@@ -1574,6 +1610,36 @@ mod packed_tests {
             packed_leaf_expr("t", "ret", &slices, 8, ".tag", 8).unwrap(),
             "8'd0"
         );
+    }
+
+#[test]
+    fn compare_option_value_guarded_by_is_some() {
+        // Option<u8>: is_some [8], value [7:0]. The value
+        // slice compares only while is_some is set; absent
+        // bits are stale. A struct field spelled `value`
+        // with no sibling is_some compares plainly.
+        let slices = vec![slice(".is_some", 8, 8, 0), slice(".value", 7, 0, 0)];
+        let leaves = vec![
+            leaf(".is_some", "out_is_some", 1),
+            leaf(".value", "out_value", 64),
+        ];
+        let clauses =
+            slice_compare_clauses("t", "ret", &slices, 9, &leaves).unwrap();
+        assert!(
+            clauses
+                .iter()
+                .any(|c| c.contains("out_is_some == 1'b0") && c.contains("ret[7:0]")),
+            "{clauses:?}"
+        );
+        assert!(
+            clauses.iter().any(|c| c == "(ret[8] == out_is_some)"),
+            "{clauses:?}"
+        );
+        let slices = vec![slice(".value", 7, 0, 0)];
+        let leaves = vec![leaf(".value", "out_value", 8)];
+        let clauses =
+            slice_compare_clauses("t", "ret", &slices, 8, &leaves).unwrap();
+        assert_eq!(clauses, vec!["(ret == out_value)".to_string()]);
     }
 
     #[test]
