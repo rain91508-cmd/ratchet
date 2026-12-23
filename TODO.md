@@ -143,7 +143,27 @@ repeated caller-site per-instance groups are closed in the
 emitter/driver (ledger §Named holes); residuals stay named
 there (collect/sum/product, zero-length caller array, blackbox
 mutual-exclusion obligation, CL purity whitelist widening for
-local batch/Poison construction). The exploration
+local batch/Poison construction).
+P5 named-holes status (2026-12-22): collect terminals lower
+(bounded array/batch/snapshot + ()/Option<()>; collect_len
+faults), sum/product stay named matching CL (not
+whitelist-admitted, profile-flip); whole-array batch/next
+iter/as_slice/first/last/get + bare element/array snapshots
+lower; sim.add-less registration inferred at unambiguous
+handle uses (ambiguous = named error with fix); D1 unmarked
+mixed diagnostic names path + fixes, D1 not weakened; CL
+purity whitelist admits local PendingBatch/Poison
+construction (fixtures 44/44); tranche 7-13+/RAM/arith
+blocks in SV corpus (tests/corpus_p5.rs, 76 tests) — corpus
+found and fixed FIR emitter panic (128-bit bound overflow)
+and fp_round overflow divergence (helper-call return
+inference), plus turbofish/type-inference/unroll-bound/
+cross-module-pure/associated-const/generic-default/macro-twin
+classes, all moved to Verilator+Icarus equivalence. Remaining
+named: sum/product, heap collect targets, zero-length caller
+array, blackbox mutual-exclusion obligation, float/char/str/
+Box/Vec storage, match guards, recursion, data-dependent
+bounds, usize index domain (clean-rejection fixtures). The exploration
 questions below are kept as the record of what was asked; answers
 are in the report.
 
@@ -191,11 +211,36 @@ Properties already in Ratchet's favor: elaboration-time fixed-size
 storage, no dynamic allocation, derived schedule with ambiguity
 rejected, purity enforced, single clock with synchronous reset.
 
-## 3. Automatic multithreaded execution of independent methods
+## 3. Automatic multithreaded execution of independent methods — LANDED (2026-12-22, toggleable, default off)
 
 Execute independent methods/actions in parallel across threads to
 speed up simulation, automatically — no model annotations, no
 parallelism constructs in model code.
+
+Landed as spec §6 "Parallel execution" (v0.14):
+`Sim::set_parallel_threads(n)` / `set_parallel(bool)`, default
+off, serial path unchanged when off, toggleable between ticks.
+Answers to the questions below, as built: level-synchronous
+execution (longest-path DAG levels, interval batches in schedule
+order with pairwise-disjoint physical touch sets — own component
+plus callee targets, `rdy` included) on a persistent worker pool
+with the caller participating and a barrier per batch; externals
+are serial steps at their schedule position; COMMIT/reset stay
+serial. Granularity gate `set_parallel_min_actions` (default 32
+`#[once]` actions) keeps small models serial; pool spawns lazily.
+`Rc<RefCell>` storage is not redesigned: soundness rests on
+disjoint touch sets + unique calling action + checked-body purity
+(no statics/`unsafe`/interior mutability), documented at the one
+unsafe wrapper (`ExecPtr` in `sim.rs`). Determinism: results,
+cycle counts, and FST samples identical across thread counts
+(tests in `crates/ratchet-stdlib/tests/parallel.rs`); faulting
+batch reports the earliest fault in schedule order, no later
+batch/level runs, cycle neither sampled nor advanced, same-batch
+peers complete (no rollback). Measurement harness:
+`crates/ratchet/examples/parallel_bench.rs` (numbers in the
+landing report). Remaining, if demanded: parallel COMMIT
+(per-component units commute, §6), finer-than-level ready-set
+scheduling, per-action work estimation for the gate.
 
 Why Ratchet is positioned for it: the derived schedule DAG already
 computes action independence, and ambiguity rejection means any

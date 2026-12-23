@@ -86,6 +86,8 @@ pub struct World {
     pub impls: Vec<ImplDef>,
     pub fns: Vec<FnDef>,
     pub consts: BTreeMap<String, (Type, Expr)>,
+    // Associated consts live in `consts` under `Type::NAME`
+    // keys (`FpDivSqrtState::IDLE`); see collect_items.
     pub aliases: BTreeMap<String, Type>,
 }
 
@@ -102,7 +104,7 @@ fn has_attr(attrs: &[Attribute], name: &str) -> bool {
 }
 
 /// Split attribute token stream at top-level commas.
-fn split_top_level(tokens: proc_macro2::TokenStream) -> Vec<proc_macro2::TokenStream> {
+pub fn split_top_level_pub(tokens: proc_macro2::TokenStream) -> Vec<proc_macro2::TokenStream> {
     let mut parts = Vec::new();
     let mut cur = proc_macro2::TokenStream::new();
     for tt in tokens {
@@ -151,7 +153,7 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
         match attr_name(attr).as_str() {
             "state" => {
                 class = FieldClass::State;
-                for part in split_top_level(attr_tokens(attr)) {
+                for part in split_top_level_pub(attr_tokens(attr)) {
                     let s = part.to_string();
                     if s.trim() == "uninit" {
                         uninit = true;
@@ -200,7 +202,7 @@ fn method_def(m: &syn::ImplItemFn) -> Result<MethodDef, EmitError> {
                 let mut guard = None;
                 let mut vis = None;
                 let mut family = false;
-                for part in split_top_level(attr_tokens(attr)) {
+                for part in split_top_level_pub(attr_tokens(attr)) {
                     let s = part.to_string();
                     let t = s.trim();
                     if t == "family" {
@@ -249,7 +251,32 @@ impl World {
         for src in sources {
             let file = syn::parse_file(&src.text)
                 .map_err(|e| EmitError(format!("{}: parse error: {e}", src.name)))?;
-            world.collect_items(&file.items, "")?;
+            // Restricted macro_rules expansion (ident params /
+            // ident args only; see macro_def): expanded items
+            // replace the invocation in place.
+            let mut defs: BTreeMap<String, (Vec<String>, proc_macro2::TokenStream)> =
+                BTreeMap::new();
+            for item in &file.items {
+                if let Item::Macro(m) = item {
+                    if let Some((name, params, body)) = macro_def(m) {
+                        defs.entry(name).or_insert((params, body));
+                    }
+                }
+            }
+            let mut items: Vec<Item> = Vec::new();
+            for item in &file.items {
+                match item {
+                    Item::Macro(m) => {
+                        if let Some(expanded) = expand_macro_invocation(m, &defs)? {
+                            items.extend(expanded);
+                        } else {
+                            items.push(item.clone());
+                        }
+                    }
+                    _ => items.push(item.clone()),
+                }
+            }
+            world.collect_items(&items, "")?;
         }
         Ok(world)
     }
@@ -328,8 +355,19 @@ impl World {
                     if let Some(self_name) = type_name(&im.self_ty) {
                         let mut methods = Vec::new();
                         for it in &im.items {
-                            if let ImplItem::Fn(m) = it {
-                                methods.push(method_def(m)?);
+                            match it {
+                                ImplItem::Fn(m) => methods.push(method_def(m)?),
+                                ImplItem::Const(c) => {
+                                    self.consts
+                                        .entry(format!(
+                                            "{self_name}::{}",
+                                            c.ident
+                                        ))
+                                        .or_insert_with(|| {
+                                            (c.ty.clone(), c.expr.clone())
+                                        });
+                                }
+                                _ => {}
                             }
                         }
                         let _ = has_attr(&im.attrs, "cl_impl");
@@ -359,6 +397,10 @@ impl World {
                         .entry(t.ident.to_string())
                         .or_insert_with(|| (*t.ty).clone());
                 }
+                Item::Macro(_) => {
+                    // Expanded in World::parse (restricted form)
+                    // or unexpanded: defines nothing here.
+                }
                 Item::Mod(m) => {
                     if let Some((_, inner)) = &m.content {
                         let p = if prefix.is_empty() {
@@ -375,6 +417,180 @@ impl World {
         Ok(())
     }
 
+}
+
+/// Restricted `macro_rules!` support: a single-arm macro
+/// whose parameters are all `:ident` fragments, invoked
+/// with single-ident arguments (`macro_ram_1rw!(Name,
+/// synth)`), is expanded by token substitution and the
+/// resulting items collected. Anything richer (expression/
+/// type fragments, repetitions) stays unexpanded, so a
+/// component defined only by such a macro remains a named
+/// not-found rejection rather than a guessed expansion.
+fn macro_def(
+m: &syn::ItemMacro,
+) -> Option<(String, Vec<String>, proc_macro2::TokenStream)> {
+    use proc_macro2::TokenTree;
+    let mac_name = m
+        .mac
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    if mac_name == "macro_rules" {
+        let name = m.ident.as_ref().map(|i| i.to_string())?;
+        // Tokens: ( $p:ident, ... ) => { body } ;
+        let toks: Vec<TokenTree> = m.mac.tokens.clone().into_iter().collect();
+        let mut params = Vec::new();
+        let mut body = None;
+        let mut i = 0;
+        while i < toks.len() {
+            match &toks[i] {
+                TokenTree::Group(g) if body.is_none() && params.is_empty() => {
+                    // Parameter list group.
+                    let inner: Vec<TokenTree> =
+                        g.stream().into_iter().collect();
+                    let mut j = 0;
+                    let mut ok = true;
+                    while j < inner.len() {
+                        match (&inner[j], inner.get(j + 1), inner.get(j + 2)) {
+                            (
+                                TokenTree::Punct(d),
+                                Some(TokenTree::Ident(pname)),
+                                Some(TokenTree::Punct(c)),
+                            ) if d.as_char() == '$' && c.as_char() == ':' => {
+                                match inner.get(j + 3) {
+                                    Some(TokenTree::Ident(frag))
+                                        if frag == "ident" =>
+                                    {
+                                        params.push(pname.to_string());
+                                        j += 4;
+                                        if matches!(
+                                            inner.get(j),
+                                            Some(TokenTree::Punct(p))
+                                                if p.as_char() == ','
+                                        ) {
+                                            j += 1;
+                                        }
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !ok {
+                        return None;
+                    }
+                }
+                TokenTree::Group(g) => {
+                    body = Some(g.stream());
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let body = body?;
+        if params.is_empty() {
+            return None;
+        }
+        return Some((name, params, body));
+    }
+    None
+}
+
+fn expand_macro_invocation(
+m: &syn::ItemMacro,
+defs: &BTreeMap<String, (Vec<String>, proc_macro2::TokenStream)>,
+) -> Result<Option<Vec<Item>>, EmitError> {
+use proc_macro2::TokenTree;
+let mac_name = m
+    .mac
+    .path
+    .segments
+    .last()
+    .map(|s| s.ident.to_string())
+    .unwrap_or_default();
+if mac_name == "macro_rules" {
+    return Ok(None);
+}
+    // Invocation of a known restricted macro.
+    let Some((params, body)) = defs.get(&mac_name).cloned() else {
+        return Ok(None);
+    };
+    let args: Vec<proc_macro2::TokenStream> =
+        split_top_level_pub(m.mac.tokens.clone());
+    if args.len() != params.len() {
+        return Ok(None);
+    }
+    // Every argument must be a single ident.
+    let mut subst: BTreeMap<String, proc_macro2::Ident> = BTreeMap::new();
+    for (param, arg) in params.iter().zip(args.iter()) {
+        let toks: Vec<TokenTree> = arg.clone().into_iter().collect();
+        match toks.as_slice() {
+            [TokenTree::Ident(id)] => {
+                subst.insert(param.clone(), id.clone());
+            }
+            _ => return Ok(None),
+        }
+    }
+    fn expand(
+        toks: proc_macro2::TokenStream,
+        subst: &BTreeMap<String, proc_macro2::Ident>,
+    ) -> proc_macro2::TokenStream {
+        use proc_macro2::TokenTree;
+        let mut out = proc_macro2::TokenStream::new();
+        let mut iter = toks.into_iter().peekable();
+        while let Some(tt) = iter.next() {
+            match tt {
+                TokenTree::Punct(p) if p.as_char() == '$' => {
+                    match iter.next() {
+                        Some(TokenTree::Ident(id)) => {
+                            if let Some(repl) = subst.get(&id.to_string()) {
+                                out.extend([TokenTree::Ident(repl.clone())]);
+                            } else {
+                                out.extend([
+                                    TokenTree::Punct(p),
+                                    TokenTree::Ident(id),
+                                ]);
+                            }
+                        }
+                        other => {
+                            out.extend([TokenTree::Punct(p)]);
+                            if let Some(o) = other {
+                                out.extend([o]);
+                            }
+                        }
+                    }
+                }
+                TokenTree::Group(g) => {
+                    let inner = expand(g.stream(), subst);
+                    out.extend([TokenTree::Group(proc_macro2::Group::new(
+                        g.delimiter(),
+                        inner,
+                    ))]);
+                }
+                other => out.extend([other]),
+            }
+        }
+        out
+    }
+    let expanded = expand(body, &subst);
+    let file = syn::parse_file(&expanded.to_string()).map_err(|e| {
+        EmitError(format!("macro {mac_name} expansion parse error: {e}"))
+    })?;
+    Ok(Some(file.items))
+}
+
+
+impl World {
     /// All methods (callee/once/commit/plain) defined for a type,
     /// in source order across impl blocks.
     pub fn methods_of(&self, type_name: &str) -> Vec<&MethodDef> {
@@ -387,18 +603,77 @@ impl World {
         out
     }
 
+    /// Resolve a call from inside `caller` (qualified fn name
+    /// when inlining a helper): an unqualified call first
+    /// resolves in the caller's own module (`compare` inside
+    /// `pure::minmax` is `pure::compare`, not a same-named
+    /// top-level fn in another supplied source).
+    pub fn find_fn_in(&self, qual: &str, caller: &str) -> Option<&FnDef> {
+        if !qual.contains("::") {
+            let mut module = caller;
+            while let Some((parent, _)) = module.rsplit_once("::") {
+                module = parent;
+                let cand = format!("{module}::{qual}");
+                let hits: Vec<&FnDef> =
+                    self.fns.iter().filter(|f| f.qual == cand).collect();
+                if hits.len() == 1 {
+                    return Some(hits[0]);
+                }
+                if hits.len() > 1 {
+                    return None;
+                }
+            }
+        }
+        self.find_fn(qual)
+    }
+
     pub fn find_fn(&self, qual: &str) -> Option<&FnDef> {
         // Exact qualified match first, then suffix match
         // (`super::pure::f`, `crate::pure::f` call sites).
-        if let Some(f) = self.fns.iter().find(|f| f.qual == qual) {
-            return Some(f);
+        let exact: Vec<&FnDef> =
+            self.fns.iter().filter(|f| f.qual == qual).collect();
+        if exact.len() == 1 {
+            return Some(exact[0]);
+        }
+        if exact.len() > 1 {
+            // Duplicate unqualified definitions across supplied
+            // sources (test harness `compare` vs
+            // `pure::compare`): prefer a unique qualified
+            // suffix hit over guessing among exact duplicates.
+            let suffix = format!("::{qual}");
+            let hits: Vec<&FnDef> = self
+                .fns
+                .iter()
+                .filter(|f| f.qual != qual && f.qual.ends_with(&suffix))
+                .collect();
+            if hits.len() == 1 {
+                return Some(hits[0]);
+            }
+            return None;
         }
         let suffix = format!("::{qual}");
         let mut hits = self.fns.iter().filter(|f| f.qual.ends_with(&suffix));
         match (hits.next(), hits.next()) {
-            (Some(f), None) => Some(f),
-            _ => None,
+            (Some(f), None) => return Some(f),
+            _ => {}
         }
+        // Cross-module call (`crate::crc_ecc::pure::ecc_encode`):
+        // the definition is recorded under its own module path
+        // (`pure::ecc_encode`), so try progressively shorter
+        // suffixes of the call path, longest first, requiring a
+        // unique hit at each length. Ambiguity stays unresolved
+        // (named error at the call site), never a guess.
+        let segs: Vec<&str> = qual.split("::").collect();
+        for start in 1..segs.len() {
+            let cand = segs[start..].join("::");
+            let mut hits = self.fns.iter().filter(|f| f.qual == cand);
+            match (hits.next(), hits.next()) {
+                (Some(f), None) => return Some(f),
+                (Some(_), Some(_)) => return None,
+                _ => {}
+            }
+        }
+        None
     }
 }
 

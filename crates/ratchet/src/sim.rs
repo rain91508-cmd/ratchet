@@ -16,7 +16,8 @@ use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug)]
 pub struct ElabError(pub String);
@@ -863,6 +864,262 @@ enum SchedNode {
                      // external interface (§9, corrected 2026-12-21)
 }
 
+/// One step of the parallel execution plan (TODO 3), precomputed at
+/// elaboration: DAG levels in ascending depth, nodes within a level
+/// in schedule order, partitioned into interval batches whose
+/// physical component touch sets are pairwise disjoint. External
+/// pseudo-actions are serial steps (testbench closures are arbitrary
+/// code and run on the calling thread at their schedule position).
+#[derive(Clone, Debug)]
+enum PlanStep {
+    Batch(Vec<usize>), // action indices, schedule order
+    External(usize),
+}
+
+/// Pointer to an action's exec closure, sent to pool workers.
+///
+/// # Soundness (TODO 3)
+/// `Rc<RefCell<T>>` component storage is neither `Send` nor `Sync`,
+/// so parallel execution rests on the elaborator's proofs, not on
+/// the type system:
+///
+/// - Actions in one batch are pairwise incomparable in the schedule
+///   DAG (same longest-path level), so by ambiguity rejection (§5)
+///   every observable pair between them is already sequenced or
+///   unobservable: their effects commute and neither can observe
+///   the other's writes. This is the same invariance `sched_seed`
+///   permutation relies on.
+/// - Their physical touch sets (own component + every callee target
+///   component named by a call site, `rdy` included) are pairwise
+///   disjoint by plan construction, so no two concurrent actions
+///   `borrow_mut` the same component, call through the same caller
+///   cell (unique calling action, §3), or write the same trace
+///   capture cell (one per interface, unique caller). Callee bodies
+///   make no interface calls (§2), so touch sets do not grow
+///   transitively.
+/// - Checked bodies contain no statics, thread-locals, `unsafe`, or
+///   interior-mutability types (macro + driver), and storage holds
+///   no `Rc`/`RefCell` user data (driver storage walk), so the only
+///   shared mutable locations an action can reach are its touch
+///   set's components and caller cells. The trace gate `Cell` is
+///   read-only during a tick (written only between ticks).
+/// - The pointer is dereferenced only inside the batch barrier:
+///   `tick` holds `&mut Sim`, the registrar outlives the batch, and
+///   no batch action runs after the barrier releases. Component
+///   handles are `!Send`/`!Sync` (`Rc`), so safe user code cannot
+///   touch a component from another thread concurrently either.
+#[derive(Clone, Copy)]
+struct ExecPtr(*const Rc<dyn Fn()>);
+
+// SAFETY: see the soundness argument on `ExecPtr`. Concurrent calls
+// through distinct pointers touch disjoint components; the same
+// pointer is claimed by exactly one thread via the batch work
+// counter.
+unsafe impl Send for ExecPtr {}
+unsafe impl Sync for ExecPtr {}
+
+impl ExecPtr {
+    /// # Safety
+    /// Caller must uphold the batch discipline documented on
+    /// `ExecPtr`: disjoint touch sets, barrier-bounded lifetime.
+    unsafe fn call(&self) {
+        // SAFETY: per the type-level argument; the registrar record
+        // this points into is alive for the whole batch.
+        unsafe { (*self.0)() }
+    }
+}
+
+/// One batch of independent actions shared with pool workers.
+/// Workers and the calling thread claim actions by atomic index
+/// (work stealing for uneven action costs); results are collected
+/// per schedule position so fault reporting is deterministic.
+struct BatchWork {
+    execs: Vec<ExecPtr>,
+    next: AtomicUsize,
+    // One slot per action, written only by the thread that claimed
+    // that index and read only after `remaining` reaches zero
+    // (acquire), so no per-slot lock is needed.
+    results: Vec<ResultSlot>,
+    remaining: AtomicUsize,
+    done: (Mutex<()>, Condvar),
+}
+
+struct ResultSlot(std::cell::UnsafeCell<Option<Result<(), Box<dyn std::any::Any + Send>>>>);
+
+// SAFETY: slot i is written by exactly one thread (the claim
+// winner for index i) and read after the batch barrier, which
+// happens-after every write via the `remaining` atomic.
+unsafe impl Sync for ResultSlot {}
+
+impl BatchWork {
+    fn run(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.execs.len() {
+                return;
+            }
+            let exec = self.execs[i];
+            // SAFETY: batch discipline, see `ExecPtr`.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                exec.call()
+            }));
+            // SAFETY: this thread claimed index i; no other thread
+            // writes slot i, and readers wait for the barrier.
+            unsafe { *self.results[i].0.get() = Some(r) };
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let (lock, cv) = &self.done;
+                let _guard = lock.lock().unwrap();
+                cv.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self) {
+        // Spin briefly (the common case: peers finish within
+        // microseconds), then park on the condvar the last
+        // finisher signals.
+        for _ in 0..4000 {
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let (lock, cv) = &self.done;
+        let mut guard = lock.lock().unwrap();
+        while self.remaining.load(Ordering::Acquire) > 0 {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+}
+
+/// Persistent worker pool for parallel ONCE execution (TODO 3).
+/// `threads - 1` workers; the calling thread participates as the
+/// remaining thread, so a batch of one never leaves the caller.
+/// Wakeup is a generation broadcast: workers spin briefly on the
+/// generation counter (batch cadence in a running simulation is
+/// microseconds; a condvar wake costs more than a light batch),
+/// then park. One lock + `notify_all` per batch regardless.
+struct Pool {
+    shared: Arc<PoolShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+struct PoolShared {
+    generation: AtomicU64,
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+struct PoolState {
+    work: Option<Arc<BatchWork>>,
+    shutdown: bool,
+}
+
+impl Pool {
+    fn new(threads: usize) -> Pool {
+        let workers = threads.saturating_sub(1);
+        let shared = Arc::new(PoolShared {
+            generation: AtomicU64::new(0),
+            state: Mutex::new(PoolState { work: None, shutdown: false }),
+            cv: Condvar::new(),
+        });
+        let mut handles = Vec::new();
+        for w in 0..workers {
+            let shared = shared.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("ratchet-worker-{w}"))
+                    .spawn(move || {
+                        let mut seen = 0u64;
+                        loop {
+                            // Spin, then yield, then park: the
+                            // next batch usually arrives within
+                            // one COMMIT phase.
+                            let mut spins = 0u32;
+                            while shared.generation.load(Ordering::Acquire) == seen {
+                                spins += 1;
+                                if spins < 20_000 {
+                                    std::hint::spin_loop();
+                                } else if spins < 20_100 {
+                                    std::thread::yield_now();
+                                } else {
+                                    let state = shared.state.lock().unwrap();
+                                    if state.shutdown {
+                                        return;
+                                    }
+                                    if shared.generation.load(Ordering::Acquire) == seen {
+                                        drop(shared.cv.wait(state).unwrap());
+                                    }
+                                    spins = 0;
+                                }
+                            }
+                            let (work, shutdown) = {
+                                let state = shared.state.lock().unwrap();
+                                (state.work.clone(), state.shutdown)
+                            };
+                            if shutdown {
+                                return;
+                            }
+                            seen = shared.generation.load(Ordering::Acquire);
+                            if let Some(work) = work {
+                                work.run();
+                            }
+                        }
+                    })
+                    .expect("spawn ratchet worker thread"),
+            );
+        }
+        Pool { shared, handles }
+    }
+
+    /// Run one batch: broadcast to workers, participate, barrier,
+    /// then re-raise the earliest fault in schedule order, if
+    /// any. Later batches/levels do not run after a fault;
+    /// same-batch peers run to completion (no rollback exists for
+    /// component state), the cycle is not sampled and does not
+    /// advance.
+    fn run_batch(&self, execs: Vec<ExecPtr>) {
+        let n = execs.len();
+        let work = Arc::new(BatchWork {
+            execs,
+            next: AtomicUsize::new(0),
+            results: (0..n).map(|_| ResultSlot(std::cell::UnsafeCell::new(None))).collect(),
+            remaining: AtomicUsize::new(n),
+            done: (Mutex::new(()), Condvar::new()),
+        });
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.work = Some(work.clone());
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.cv.notify_all();
+        }
+        work.run();
+        work.wait();
+        for slot in &work.results {
+            // SAFETY: barrier passed; every slot was written by
+            // its claim winner before `remaining` reached zero.
+            let r = unsafe { (*slot.0.get()).take() };
+            if let Some(Err(payload)) = r {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.shutdown = true;
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Handle for one declared external (testbench) interface, returned by
 /// `declare_external`. Used with `tick_parts` to run each interface's
 /// calls at its own pseudo-action position in the schedule.
@@ -890,6 +1147,17 @@ pub struct Sim {
     /// at elaboration when any component is synth/blackbox.
     sv_report: Option<String>,
     seed: Option<u64>,
+    /// Parallel ONCE execution (TODO 3): total threads including
+    /// the caller; 0 = off (default, serial path unchanged).
+    parallel_threads: usize,
+    /// Granularity gate: below this many `#[once]` actions a tick
+    /// stays serial even when parallel mode is on.
+    parallel_min_actions: usize,
+    /// Worker pool, spawned lazily at the first parallel batch so
+    /// toggling on costs nothing for models under the gate.
+    pool: Option<Pool>,
+    /// Precomputed level/batch plan; `None` until elaborated.
+    parallel_plan: Option<Rc<Vec<PlanStep>>>,
     cycle: u64,
     /// Active FST trace (§9.1); `None` = tracing off, zero cost.
     trace: Option<TraceState>,
@@ -939,6 +1207,28 @@ impl TickClosure<'_> {
     }
 }
 
+/// Run the testbench closure(s) for one external interface at its
+/// schedule position (§9). Always on the calling thread, serial
+/// and parallel modes alike.
+fn run_external(closure: &mut TickClosure<'_>, i: usize, single_ran: &mut bool) {
+    match closure {
+        TickClosure::None => {}
+        TickClosure::Single(f) => {
+            if !*single_ran {
+                f();
+                *single_ran = true;
+            }
+        }
+        TickClosure::Parts(parts) => {
+            for (id, f) in parts.iter_mut() {
+                if id.idx == i {
+                    f();
+                }
+            }
+        }
+    }
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -954,6 +1244,10 @@ impl Sim {
             binding_snapshot: Vec::new(),
             sv_report: None,
             seed: None,
+            parallel_threads: 0,
+            parallel_min_actions: 32,
+            pool: None,
+            parallel_plan: None,
             cycle: 0,
             trace: None,
             trace_gate: true,
@@ -1056,6 +1350,61 @@ impl Sim {
         assert!(self.trace.is_none(), "set_sched_seed while tracing; trace_finish() first");
         self.seed = Some(seed);
         self.schedule = None;
+        self.parallel_plan = None;
+    }
+
+    /// Parallel execution of independent `#[once]` actions
+    /// (TODO 3, spec §6): `threads` is the total thread count
+    /// including the calling thread; 0 or 1 turns the mode off.
+    /// Default off; the serial path is unchanged when off.
+    /// Toggleable at any time between ticks (before or after
+    /// `elaborate()`); turning off joins the worker pool.
+    ///
+    /// Semantics are observably identical to serial execution:
+    /// actions run in DAG-level batches of pairwise-independent,
+    /// component-disjoint actions (§5 invariance), external
+    /// testbench closures run serially at their schedule position,
+    /// trace sampling is unchanged, and a faulting batch reports
+    /// the earliest fault in schedule order with no later batch
+    /// or level run and the cycle neither sampled nor advanced.
+    pub fn set_parallel_threads(&mut self, threads: usize) {
+        if threads <= 1 {
+            self.parallel_threads = 0;
+            self.pool = None;
+        } else {
+            if self.parallel_threads != threads {
+                // Respawn lazily at the new size on next batch.
+                self.pool = None;
+            }
+            self.parallel_threads = threads;
+        }
+    }
+
+    /// Turn parallel execution on (thread count =
+    /// `available_parallelism`) or off. See
+    /// [`Sim::set_parallel_threads`].
+    pub fn set_parallel(&mut self, on: bool) {
+        if on {
+            let n = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            self.set_parallel_threads(n.max(2));
+        } else {
+            self.set_parallel_threads(0);
+        }
+    }
+
+    /// Current parallel thread count; 0 = off.
+    pub fn parallel_threads(&self) -> usize {
+        self.parallel_threads
+    }
+
+    /// Granularity gate for parallel execution: ticks with fewer
+    /// than `n` `#[once]` actions stay serial even when the mode
+    /// is on (default 32), so small models pay no synchronization.
+    /// Set to 1 to force parallel batches on a small model (tests).
+    pub fn set_parallel_min_actions(&mut self, n: usize) {
+        self.parallel_min_actions = n;
     }
 
     pub fn cycle(&self) -> u64 {
@@ -1480,6 +1829,12 @@ impl Sim {
         }
         let mut own_rsum: Vec<RSum> = Vec::new();
         let mut merged_rsum: Vec<RSum> = Vec::new();
+        // Physical touch set per action (TODO 3): own component
+        // plus every callee target component named by a call site
+        // (rdy included — the guard evaluation borrows the target).
+        // Callee bodies make no interface calls (§2), so this does
+        // not grow transitively.
+        let mut action_touch: Vec<Vec<usize>> = Vec::new();
         for (ai, a) in reg.actions.iter().enumerate() {
             let display = self.action_display(ai);
             let own = resolve(reg, a.comp, &a.summary, None, &display)?;
@@ -1489,6 +1844,7 @@ impl Sim {
             };
             phase_check(reg, phase, &a.summary, &own, &display)?;
             let mut merged = own.clone();
+            let mut touch: Vec<usize> = vec![a.comp];
             if a.kind == ActionKind::Once {
                 for site in &a.summary.calls {
                     // Resolve call-site targets through bindings.
@@ -1547,6 +1903,9 @@ impl Sim {
                         }
                     };
                     for t in targets {
+                        if !touch.contains(&t.comp) {
+                            touch.push(t.comp);
+                        }
                         let inst = inst_of(&t);
                         merged.extend(&inst.rdy_reads(reg));
                         if site.form != CallForm::Rdy {
@@ -1561,6 +1920,7 @@ impl Sim {
             }
             own_rsum.push(own);
             merged_rsum.push(merged);
+            action_touch.push(touch);
         }
         for (t, callers) in &calling {
             if callers.len() > 1 {
@@ -2152,6 +2512,53 @@ impl Sim {
         };
 
         self.node_names = order.iter().map(|n| node_display[*n].clone()).collect();
+
+        // Parallel plan (TODO 3): longest-path DAG levels; within
+        // a level, schedule order, interval batches with pairwise
+        // disjoint touch sets; externals are serial steps. Same
+        // level => incomparable in the DAG => effects commute by
+        // ambiguity rejection (§5); disjoint touch sets => no two
+        // concurrent actions borrow the same component.
+        {
+            let mut depth = vec![0usize; n_nodes];
+            for &n in &order {
+                for &m in &adj[n] {
+                    depth[m] = depth[m].max(depth[n] + 1);
+                }
+            }
+            let max_depth = depth.iter().max().copied().unwrap_or(0);
+            let mut plan: Vec<PlanStep> = Vec::new();
+            for d in 0..=max_depth {
+                let mut batch: Vec<usize> = Vec::new();
+                let mut batch_touch: Vec<usize> = Vec::new();
+                for &n in &order {
+                    if depth[n] != d {
+                        continue;
+                    }
+                    if n >= once_actions.len() {
+                        if !batch.is_empty() {
+                            plan.push(PlanStep::Batch(std::mem::take(&mut batch)));
+                            batch_touch.clear();
+                        }
+                        plan.push(PlanStep::External(n - once_actions.len()));
+                        continue;
+                    }
+                    let ai = once_actions[n];
+                    let touch = &action_touch[ai];
+                    if touch.iter().any(|c| batch_touch.contains(c)) {
+                        plan.push(PlanStep::Batch(std::mem::take(&mut batch)));
+                        batch_touch.clear();
+                    }
+                    batch_touch.extend(touch.iter().copied());
+                    batch.push(ai);
+                }
+                if !batch.is_empty() {
+                    plan.push(PlanStep::Batch(batch));
+                }
+            }
+            self.parallel_plan = Some(Rc::new(plan));
+        }
+
         self.schedule = Some(
             order
                 .iter()
@@ -2261,6 +2668,26 @@ impl Sim {
         self.tick_inner(TickClosure::Parts(parts));
     }
 
+    /// Run one parallel batch (TODO 3). A singleton batch runs
+    /// inline on the caller (no synchronization, panic propagates
+    /// exactly as serial). Larger batches go to the pool, spawned
+    /// lazily here so toggling the mode on costs nothing until a
+    /// batch actually parallelizes.
+    fn run_batch(&mut self, actions: &[usize]) {
+        if actions.len() == 1 {
+            (self.reg.actions[actions[0]].exec)();
+            return;
+        }
+        if self.pool.is_none() {
+            self.pool = Some(Pool::new(self.parallel_threads));
+        }
+        let execs: Vec<ExecPtr> = actions
+            .iter()
+            .map(|ai| ExecPtr(&self.reg.actions[*ai].exec))
+            .collect();
+        self.pool.as_ref().expect("pool just ensured").run_batch(execs);
+    }
+
     fn tick_inner(&mut self, mut closure: TickClosure<'_>) {
         let schedule = self
             .schedule
@@ -2300,27 +2727,38 @@ impl Sim {
         for comp in &self.reg.comps {
             (comp.clear)();
         }
-        // ONCE
+        // ONCE. Parallel mode (TODO 3) runs the precomputed
+        // level/batch plan when on and over the granularity gate;
+        // otherwise the serial schedule loop below, unchanged.
+        let once_count = schedule
+            .iter()
+            .filter(|n| matches!(n, SchedNode::Action(_)))
+            .count();
+        let use_parallel = self.parallel_threads > 1
+            && once_count >= self.parallel_min_actions
+            && self.parallel_plan.as_ref().is_some_and(|plan| {
+                plan.iter()
+                    .any(|step| matches!(step, PlanStep::Batch(b) if b.len() > 1))
+            });
         let mut single_ran = false;
-        for node in &schedule {
-            match node {
-                SchedNode::Action(ai) => (self.reg.actions[*ai].exec)(),
-                SchedNode::External(i) => match &mut closure {
-                    TickClosure::None => {}
-                    TickClosure::Single(f) => {
-                        if !single_ran {
-                            f();
-                            single_ran = true;
-                        }
+        if use_parallel {
+            let plan = self.parallel_plan.clone().expect("plan checked above");
+            for step in plan.iter() {
+                match step {
+                    PlanStep::Batch(actions) => self.run_batch(actions),
+                    PlanStep::External(i) => {
+                        run_external(&mut closure, *i, &mut single_ran)
                     }
-                    TickClosure::Parts(parts) => {
-                        for (id, f) in parts.iter_mut() {
-                            if id.idx == *i {
-                                f();
-                            }
-                        }
+                }
+            }
+        } else {
+            for node in &schedule {
+                match node {
+                    SchedNode::Action(ai) => (self.reg.actions[*ai].exec)(),
+                    SchedNode::External(i) => {
+                        run_external(&mut closure, *i, &mut single_ran)
                     }
-                },
+                }
             }
         }
         // End-of-tick trace sample (§9.1): after COMMIT + ONCE settle.
