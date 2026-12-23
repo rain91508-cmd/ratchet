@@ -75,6 +75,64 @@ pub fn parse_int_lit(lit: &syn::LitInt) -> Option<i128> {
     i128::from_str_radix(digits, radix).ok()
 }
 
+/// Signed minimum of a `w`-bit integer as an i128 pattern value.
+/// `-(1i128 << (w - 1))` panics at w = 128 (the shift already
+/// yields i128::MIN); this form is exact for every w <= 128.
+pub fn signed_min(w: u32) -> i128 {
+    if w >= 128 {
+        i128::MIN
+    } else {
+        -(1i128 << (w - 1))
+    }
+}
+
+/// SV literal for the min/max bound of a `w`-bit integer,
+/// sign-extended (signed) or zero-extended (unsigned) to
+/// `out_w` bits. Needed beyond `int_literal` at w = 128: the
+/// unsigned max 2^128-1 does not fit i128, and a negative bound
+/// extended past 128 bits loses its sign bits through the u128
+/// cast in `int_literal`.
+pub fn int_bound_literal(w: u32, signed: bool, is_min: bool, out_w: u32) -> String {
+    if out_w <= 128 && w < 128 {
+        let v = match (signed, is_min) {
+            (true, true) => signed_min(w),
+            (true, false) => (1i128 << (w - 1)) - 1,
+            (false, true) => 0,
+            (false, false) => (1i128 << w) - 1,
+        };
+        return int_literal(v, out_w);
+    }
+    // Bit pattern, MSB first: signed min is sign-extended
+    // 100..0, signed max is 011..1, unsigned max is w ones
+    // zero-extended, unsigned min is zero.
+    let mut bits = vec![false; out_w as usize];
+    for (i, b) in bits.iter_mut().enumerate() {
+        let pos = out_w - 1 - i as u32; // bit index from LSB
+        *b = match (signed, is_min) {
+            (true, true) => pos >= w - 1,
+            (true, false) => pos < w - 1,
+            (false, true) => false,
+            (false, false) => pos < w,
+        };
+    }
+    // Pad to a whole number of hex digits on the left;
+    // chunking the raw MSB-first bits misaligns the low
+    // digits when out_w % 4 != 0.
+    let pad = (4 - out_w % 4) % 4;
+    let mut padded = vec![false; pad as usize];
+    padded.extend(bits);
+    let mut hex = String::new();
+    for chunk in padded.chunks(4) {
+        let mut v = 0u32;
+        for b in chunk {
+            v = (v << 1) | (*b as u32);
+        }
+        hex.push(char::from_digit(v, 16).unwrap());
+    }
+    let hex = hex.trim_start_matches('0');
+    format!("{out_w}'h{}", if hex.is_empty() { "0" } else { hex })
+}
+
 fn int_suffix(lit: &syn::LitInt) -> Option<Ty> {
     match lit.suffix() {
         "u8" => Some(Ty::Int {
@@ -134,7 +192,7 @@ impl<'w> Resolver<'w> {
             Expr::Unary(u) => {
                 let v = self.const_eval(&u.expr, subst)?;
                 match u.op {
-                    UnOp::Neg(_) => Some(-v),
+                    UnOp::Neg(_) => v.checked_neg(),
                     UnOp::Not(_) => Some(!v),
                     _ => None,
                 }
@@ -143,25 +201,13 @@ impl<'w> Resolver<'w> {
                 let l = self.const_eval(&b.left, subst)?;
                 let r = self.const_eval(&b.right, subst)?;
                 match b.op {
-                    BinOp::Add(_) => Some(l + r),
-                    BinOp::Sub(_) => Some(l - r),
-                    BinOp::Mul(_) => Some(l * r),
-                    BinOp::Div(_) => {
-                        if r == 0 {
-                            None
-                        } else {
-                            Some(l / r)
-                        }
-                    }
-                    BinOp::Rem(_) => {
-                        if r == 0 {
-                            None
-                        } else {
-                            Some(l % r)
-                        }
-                    }
-                    BinOp::Shl(_) => Some(l << r),
-                    BinOp::Shr(_) => Some(l >> r),
+                    BinOp::Add(_) => l.checked_add(r),
+                    BinOp::Sub(_) => l.checked_sub(r),
+                    BinOp::Mul(_) => l.checked_mul(r),
+                    BinOp::Div(_) => l.checked_div(r),
+                    BinOp::Rem(_) => l.checked_rem(r),
+                    BinOp::Shl(_) => u32::try_from(r).ok().and_then(|r| l.checked_shl(r)),
+                    BinOp::Shr(_) => u32::try_from(r).ok().and_then(|r| l.checked_shr(r)),
                     BinOp::BitAnd(_) => Some(l & r),
                     BinOp::BitOr(_) => Some(l | r),
                     BinOp::BitXor(_) => Some(l ^ r),
@@ -175,6 +221,21 @@ impl<'w> Resolver<'w> {
                 }
             }
             Expr::Path(p) => {
+                // Bits::<W>::ZERO / ONES in constant expressions
+                // (`Bits::<W>::ONES >> (W - 1)` state default).
+                let last = path_last(&p.path);
+                if last == "ZERO" || last == "ONES" {
+                    if p.path.segments.iter().any(|seg| seg.ident == "Bits") {
+                        return Some(if last == "ZERO" {
+                            0
+                        } else {
+                            match self.bits_width(&p.path, subst) {
+                                Some(w) if w < 127 => (1i128 << w) - 1,
+                                _ => -1,
+                            }
+                        });
+                    }
+                }
                 let name = path_last(&p.path);
                 if let Some(v) = subst.consts.get(&name) {
                     return Some(*v as i128);
@@ -452,12 +513,43 @@ impl<'w> Resolver<'w> {
         subst: &Subst,
     ) -> Result<Subst, EmitError> {
         let (tparams, cparams) = generic_params(generics);
+        // Declared generic defaults (`PacketBeat<T, P = ()>`):
+        // a partially-applied type takes the default for the
+        // omitted parameter.
+        let type_defaults: std::collections::BTreeMap<String, Type> = generics
+            .params
+            .iter()
+            .filter_map(|gp| match gp {
+                syn::GenericParam::Type(t) => t
+                    .default
+                    .clone()
+                    .map(|d| (t.ident.to_string(), d)),
+                _ => None,
+            })
+            .collect();
+        let const_defaults: std::collections::BTreeMap<String, Expr> = generics
+            .params
+            .iter()
+            .filter_map(|gp| match gp {
+                syn::GenericParam::Const(c) => c
+                    .default
+                    .clone()
+                    .map(|d| (c.ident.to_string(), d)),
+                _ => None,
+            })
+            .collect();
         let mut sub = Subst::default();
         if args.len() != tparams.len() {
             // Allow cfg-supplied specialization for missing params.
             for (i, p) in tparams.iter().enumerate() {
                 if let Some(a) = args.get(i) {
                     sub.types.insert(p.clone(), a.clone());
+                } else if !args.is_empty() && type_defaults.contains_key(p) {
+                    let mut merged = subst.clone();
+                    merged.types.extend(sub.types.clone());
+                    merged.consts.extend(sub.consts.clone());
+                    let t = self.resolve_type(&type_defaults[p], &merged)?;
+                    sub.types.insert(p.clone(), t);
                 } else if let Some(t) = subst.types.get(p) {
                     // Bare generic struct/enum name inside a
                     // specialized body (`CounterState { .. }`).
@@ -467,6 +559,12 @@ impl<'w> Resolver<'w> {
                         .map_err(|e| EmitError(format!("type_params[{p}] = `{text}`: {e}")))?;
                     sub.types
                         .insert(p.clone(), self.resolve_type(&t, &Subst::default())?);
+                } else if let Some(d) = type_defaults.get(p) {
+                    let mut merged = subst.clone();
+                    merged.types.extend(sub.types.clone());
+                    merged.consts.extend(sub.consts.clone());
+                    let t = self.resolve_type(d, &merged)?;
+                    sub.types.insert(p.clone(), t);
                 } else {
                     return err(format!(
                         "type {name}: generic parameter {p} has no specialization (supply type_params)"
@@ -485,6 +583,16 @@ impl<'w> Resolver<'w> {
                 sub.consts.insert(p.clone(), *c);
             } else if let Some(c) = self.cfg.const_params.get(p) {
                 sub.consts.insert(p.clone(), *c);
+            } else if let Some(d) = const_defaults.get(p) {
+                let mut merged = subst.clone();
+                merged.types.extend(sub.types.clone());
+                merged.consts.extend(sub.consts.clone());
+                let v = self.const_eval(d, &merged).ok_or_else(|| {
+                    EmitError(format!(
+                        "type {name}: const generic {p} default is not elaboration-constant"
+                    ))
+                })?;
+                sub.consts.insert(p.clone(), v as i64);
             } else {
                 return err(format!(
                     "type {name}: const generic {p} has no specialization (supply const_params)"
@@ -1311,6 +1419,51 @@ impl<'w> Scanner<'w> {
             Expr::MethodCall(mc) => {
                 let method = mc.method.to_string();
                 if let Some((field, elem)) = field_ref(&mc.receiver, aliases, family_param) {
+                    // Element-only method on a whole batch/next
+                    // array field (self.batches.drain()): no
+                    // summary charge — lowering rejects it by
+                    // name, and charging e.g. a Whole drain
+                    // would trip the unique-consumer schedule
+                    // check first with the wrong message.
+                    let whole_array_elem_method =
+                        matches!(&*mc.receiver, Expr::Field(_))
+                            && matches!(
+                                method.as_str(),
+                                "push" | "drain" | "clear" | "set"
+                                    | "consume" | "try_consume" | "peek"
+                                    | "peek_mut" | "valid" | "consumed"
+                                    | "take"
+                            )
+                            && self
+                                .world
+                                .structs
+                                .get(&self.comp_name)
+                                .and_then(|sd| {
+                                    sd.fields
+                                        .iter()
+                                        .find(|fd| fd.name == field)
+                                })
+                                .is_some_and(|fd| {
+                                    matches!(
+                                        &fd.ty,
+                                        Type::Array(_)
+                                    ) || matches!(
+                                        &fd.ty,
+                                        Type::Path(p)
+                                            if p.path
+                                                .segments
+                                                .last()
+                                                .is_some_and(|seg| {
+                                                    seg.ident == "Vec"
+                                                })
+                                    )
+                                });
+                    if whole_array_elem_method {
+                        for a in &mc.args {
+                            self.scan_expr(a, aliases, family_param, false, sum);
+                        }
+                        return;
+                    }
                     let ops = sum.op(&field);
                     match method.as_str() {
                         "set" => {
@@ -1375,15 +1528,22 @@ impl<'w> Scanner<'w> {
                             sum.touches
                                 .push((field.clone(), elem, TouchKind::ControlTest));
                         }
-                        "as_slice" | "iter" => {
+                        // Whole-array batch/next reads charge the
+                        // same entry read as an element iter:
+                        // first/last/get/into_iter/map snapshot
+                        // every element (P5).
+                        "as_slice" | "iter" | "into_iter" | "first" | "last"
+                        | "get" | "map" => {
                             ops.entry_read = true;
+                            ops.peek = true;
+                            ops.next_read = true;
                             sum.touches.push((field.clone(), elem, TouchKind::Peek));
                         }
                         "take" => {
                             ops.next_take = true;
                             ops.consume = true;
                         }
-                        "get" | "is_init" => ops.state_read = true,
+                        "is_init" => ops.state_read = true,
                         "call" | "try_call" | "rdy" => ops.caller_call = true,
                         _ => {}
                     }
@@ -1500,8 +1660,18 @@ impl<'w> Scanner<'w> {
                 self.scan_expr(&b.right, aliases, family_param, false, sum);
             }
             Expr::Field(f) => {
-                if let Some((field, _)) = field_ref(e, aliases, family_param) {
-                    sum.op(&field).state_read = true;
+                if let Some((field, elem)) = field_ref(e, aliases, family_param) {
+                    // A bare field value snapshots the whole
+                    // field (batch/next array included, P5), so
+                    // charge the payload read, not only a state
+                    // read; class_filter drops the inapplicable
+                    // charges per field class.
+                    let ops = sum.op(&field);
+                    ops.state_read = true;
+                    ops.entry_read = true;
+                    ops.peek = true;
+                    ops.next_read = true;
+                    sum.touches.push((field, elem, TouchKind::Peek));
                 } else {
                     self.scan_expr(&f.base, aliases, family_param, false, sum);
                 }
@@ -1748,6 +1918,10 @@ pub struct Env {
     pub locals: HashMap<String, Local>,
     pub aliases: HashMap<String, Alias>,
     pub const_locals: HashMap<String, i128>,
+    /// Upper bounds on locals from early-return guards
+    /// (`if i > 64 { return .. }` bounds i <= 64 afterwards),
+    /// for while-unroll bound derivation only.
+    pub upper_bounds: HashMap<String, i128>,
     pub return_var: Option<(String, Ty)>,
     pub done_flag: Option<String>,
     /// (break flag, continue flag) per enclosing loop.
@@ -1767,6 +1941,7 @@ impl Env {
             locals: HashMap::new(),
             aliases: HashMap::new(),
             const_locals: HashMap::new(),
+            upper_bounds: HashMap::new(),
             return_var: None,
             done_flag: None,
             loop_flags: Vec::new(),
@@ -2023,6 +2198,51 @@ impl<'w> Emitter<'w> {
         if v.width() == 0 && expected.width() == 0 {
             return Ok(Value::new("1'b0", expected.clone()));
         }
+        // Packed elementwise coercion: tuple/array elements
+        // that are int-like resize/reinterpret individually
+        // (`(bool,u64,u64,i32)` into `(bool,u64,u64,u32)`,
+        // `(bits<32>,bool)` into `(bits<34>,bool)`).
+        match (&v.ty, expected) {
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
+                let v = self.materialize(v);
+                let mut parts: Vec<(String, u32)> = Vec::new();
+                for (idx, ety) in b.iter().enumerate() {
+                    let (off, aty) = v.ty.tuple_slice(idx).unwrap();
+                    let ev = if aty.width() == 0 {
+                        Value::new("1'b0", aty)
+                    } else {
+                        Value::new(
+                            slice_msb(&v.expr, v.width(), off, aty.width()),
+                            aty,
+                        )
+                    };
+                    let cv = self.coerce(ev, ety)?;
+                    parts.push((cv.expr, ety.width()));
+                }
+                return Ok(Value::new(concat_typed(&parts), expected.clone()));
+            }
+            (Ty::Array(a, n), Ty::Array(b, m)) if n == m => {
+                let (a, b, n) = ((**a).clone(), (**b).clone(), *n);
+                let v = self.materialize(v);
+                let mut parts: Vec<(String, u32)> = Vec::new();
+                // Element 0 at LSB; concat MSB-first.
+                for idx in (0..n).rev() {
+                    let off = idx as u32 * a.width();
+                    let ev = if a.width() == 0 {
+                        Value::new("1'b0", a.clone())
+                    } else {
+                        Value::new(
+                            slice_msb(&v.expr, v.width(), off, a.width()),
+                            a.clone(),
+                        )
+                    };
+                    let cv = self.coerce(ev, &b)?;
+                    parts.push((cv.expr, b.width()));
+                }
+                return Ok(Value::new(concat_typed(&parts), expected.clone()));
+            }
+            _ => {}
+        }
         let ok = (v.ty.is_int_like() || v.ty == Ty::Bool)
             && (expected.is_int_like() || *expected == Ty::Bool);
         if !ok {
@@ -2134,7 +2354,7 @@ impl<'w> Emitter<'w> {
                 &format!(
                     "!((({}) == {}) && (({}) == {}))",
                     lhs.expr,
-                    int_literal(-(1i128 << (w - 1)), w),
+                    int_literal(signed_min(w), w),
                     rhs.expr,
                     int_literal(-1, w)
                 ),
@@ -2276,11 +2496,38 @@ impl<'w> Emitter<'w> {
                     }
                     if segs[0] == "None" {
                         if let Ty::Option(elem) = expected {
+                            if elem.width() == 0 {
+                                return Ok("1'b0".to_string());
+                            }
                             return Ok(format!(
                                 "{{1'b0, {}}}",
-                                int_literal(0, elem.width().max(1))
+                                int_literal(0, elem.width())
                             ));
                         }
+                    }
+                }
+                // Associated const `Type::NAME` / `Self::NAME`.
+                if segs.len() >= 2 {
+                    let type_name = if segs[segs.len() - 2] == "Self" {
+                        match expected {
+                            Ty::Struct { name, .. } | Ty::Enum { name, .. } => {
+                                name.clone()
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        segs[segs.len() - 2].clone()
+                    };
+                    if let Some((_, ce)) = self
+                        .world
+                        .consts
+                        .get(&format!(
+                            "{type_name}::{}",
+                            segs.last().cloned().unwrap_or_default()
+                        ))
+                        .cloned()
+                    {
+                        return self.const_lower(&ce, expected, subst);
                     }
                 }
                 err(format!(
@@ -2850,7 +3097,12 @@ impl<'w> Emitter<'w> {
                 let saved_c = env.const_locals.clone();
                 let v = self.lower_block_value(&b.block, env, expected)?;
                 env.locals = saved;
-                env.const_locals = saved_c;
+                // Keep only consts unchanged inside the block:
+                // an outer const local assigned in a match arm /
+                // if branch (`res_reg_en = true`) must not be
+                // resurrected as its initializer, or a later
+                // `else if res_reg_en` const-prunes away.
+                env.const_locals.retain(|k, v| saved_c.get(k) == Some(v));
                 Ok(v)
             }
             Expr::Assign(a) => {
@@ -2884,6 +3136,24 @@ impl<'w> Emitter<'w> {
             Expr::Reference(r) => {
                 // Value-position reference: read through (helper
                 // &/&mut arguments are handled at the call site).
+                // A &mut batch/next field or element in value
+                // position would snapshot (P5 bare-element /
+                // whole-array values) and silently drop writes
+                // through it: name it instead.
+                if r.mutability.is_some() {
+                    if let Some((field_name, _)) = receiver_field(&r.expr, env) {
+                        if let Some(field) = self.field_clone(&field_name) {
+                            if field.is_batch()
+                                || field.class == FieldClass::Next
+                            {
+                                return err(format!(
+                                    "&mut {} in value position is not lowerable (snapshot would drop writes; spell the element method directly, {}[i].push()/drain()/set(), or pass &mut as a helper argument)",
+                                    field.name, field.name
+                                ));
+                            }
+                        }
+                    }
+                }
                 self.lower_expr(&r.expr, env, expected)
             }
             Expr::Let(_) => err("let-expression outside if-let condition"),
@@ -2899,9 +3169,10 @@ impl<'w> Emitter<'w> {
                 self.lower_for(fl, env)?;
                 Ok(Value::new("1'b0", Ty::Unit))
             }
-            Expr::Loop(_) => err(
-                "unbounded  in synth action: no static unroll bound (data-dependent termination is excluded)",
-            ),
+            Expr::Loop(l) => {
+                self.lower_loop(l, env)?;
+                Ok(Value::new("1'b0", Ty::Unit))
+            }
             _ => err(format!(
                 "expression form `{}` is a named P1 hole",
                 e.to_token_stream()
@@ -2955,8 +3226,14 @@ impl<'w> Emitter<'w> {
             if name == "None" {
                 if let Some(Ty::Option(elem)) = expected {
                     self.shape("option-value");
+                    if elem.width() == 0 {
+                        return Ok(Value::new(
+                            "1'b0",
+                            Ty::Option(elem.clone()),
+                        ));
+                    }
                     return Ok(Value::new(
-                        format!("{{1'b0, {}}}", int_literal(0, elem.width().max(1))),
+                        format!("{{1'b0, {}}}", int_literal(0, elem.width())),
                         Ty::Option(elem.clone()),
                     ));
                 }
@@ -3009,6 +3286,15 @@ impl<'w> Emitter<'w> {
             let s = self.const_lower(&Expr::Path(p.clone()), exp, &env.subst.clone())?;
             self.shape("enum-value");
             return Ok(Value::new(s, exp.clone()));
+        }
+        // Associated const without an expected type: declared
+        // type from the impl (`let mut st = FpDivSqrtState::IDLE`).
+        if segs.len() >= 2 {
+            if let Some(ty) = self.infer_ty(&Expr::Path(p.clone()), env) {
+                let s = self.const_lower(&Expr::Path(p.clone()), &ty, &env.subst.clone())?;
+                self.shape("assoc-const");
+                return Ok(Value::new(s, ty));
+            }
         }
         // Search enums for a unit variant with this name.
         let vname = segs.last().cloned().unwrap_or_default();
@@ -3094,12 +3380,28 @@ impl<'w> Emitter<'w> {
                         }
                         FieldClass::Pending => {
                             if field.is_batch() {
-                                err("bare PendingBatch value (use len()/index/drain)")
+                                // Bare batch / batch-array value:
+                                // per-element {count, entries}
+                                // snapshot (P5). Read uses are
+                                // exact; mutation through the
+                                // snapshot does not write back
+                                // (spell &mut self.field[i] helper
+                                // alias for that).
+                                self.batch_array_value(&field)
                             } else {
                                 self.slot_op(&field, None, "peek", &[], env, None)
                             }
                         }
-                        FieldClass::Next => self.next_op(&field, None, "peek", &[], env),
+                        FieldClass::Next => {
+                            if field.is_single() {
+                                self.next_op(&field, None, "peek", &[], env)
+                            } else {
+                                // Bare next-array value: array of
+                                // per-element {valid, payload}
+                                // snapshots (P5).
+                                self.next_array_value(&field)
+                            }
+                        }
                         FieldClass::Caller => {
                             err("bare caller field value (use call/try_call/rdy)")
                         }
@@ -3212,7 +3514,18 @@ impl<'w> Emitter<'w> {
                 }
             }
         }
-        // self.field[idx] forms first.
+        // self.field[idx] forms first. Nested state/plain
+        // reads (`self.lanes[i][a]`) recurse generically: the
+        // field form would apply the outer index to the field.
+        let nested_state = if matches!(&*ix.expr, Expr::Index(_)) {
+            field_ref(&ix.expr, &alias_field_map(env), None)
+                .and_then(|(n, _)| self.field_clone(&n))
+                .map(|f| matches!(f.class, FieldClass::State | FieldClass::Plain))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !nested_state {
         if let Some((field_name, _)) = field_ref(&ix.expr, &alias_field_map(env), None) {
             if let Some(field) = self.field_clone(&field_name) {
                 let idx = self.lower_expr(&ix.index, env, Some(&Ty::Usize))?;
@@ -3221,15 +3534,25 @@ impl<'w> Emitter<'w> {
                     (FieldClass::Pending, Shape::Pending { .. }) => {
                         self.slot_op(&field, Some(idx), "peek", &[], env, None)
                     }
-                    (FieldClass::Pending, Shape::Batch { .. }) => {
+                    (FieldClass::Pending, Shape::Batch { elem, cap, .. }) => {
                         if field.is_single() {
                             let zero = Value::new(int_literal(0, 32), Ty::Usize);
                             self.batch_entry_read(&field, zero, idx, env)
                         } else {
-                            err(format!(
-                                "bare batch-array element {}[i] as a value is not lowerable (use {}[i].len()/push()/drain()/as_slice() or {}[i][j])",
-                                field.name, field.name, field.name
-                            ))
+                            // Bare batch-array element as a
+                            // value: {count, entries} snapshot
+                            // of element i (P5), bounds-asserted
+                            // like any array index. Read uses
+                            // (len/iter/as_slice/index/helper
+                            // &arg) are exact; mutation through
+                            // the snapshot does not write back.
+                            let (elem, cap) = (elem.clone(), *cap);
+                            let idx = self.elem_idx(&field, Some(idx), env, "index")?;
+                            let ty = Ty::Batch(Box::new(elem.clone()), cap);
+                            let v = self.batch_snapshot(&field, &idx, &elem, cap, ty);
+                            self.shape("pending-batch-array");
+                            self.shape("batch-element-snapshot");
+                            Ok(v)
                         }
                     }
                     (FieldClass::Next, Shape::Next { .. }) => {
@@ -3276,6 +3599,7 @@ impl<'w> Emitter<'w> {
                     )),
                 };
             }
+        }
         }
         let base = self.lower_expr(&ix.expr, env, None)?;
         let idx = self.lower_expr(&ix.index, env, Some(&Ty::Usize))?;
@@ -3426,7 +3750,7 @@ impl<'w> Emitter<'w> {
                                 &format!(
                                     "({} != {})",
                                     vm.expr,
-                                    int_literal(-(1i128 << (w - 1)), w)
+                                    int_literal(signed_min(w), w)
                                 ),
                                 "negation overflow (plain-integer fault, D3)",
                             );
@@ -3744,26 +4068,26 @@ impl<'w> Emitter<'w> {
             &ext_ty,
             Some(&format!("($signed({l_ext}) {op_str} $signed({r_ext}))")),
         );
-        let (min, max) = match ty {
-            Ty::Int { signed: true, .. } => (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1),
-            Ty::Isize => (-(1i128 << 31), (1i128 << 31) - 1),
-            _ => (0, (1i128 << w) - 1),
-        };
+        let signed = ty.is_signed();
         // Signed literals via $signed: a bare unsigned literal
         // would make the comparison unsigned (and constant).
-        let cond = if min == 0 {
+        let cond = if !signed {
+            // Lower bound too: unsigned subtraction underflow
+            // is negative in the extended width.
             format!(
-                "($signed({}) <= $signed({}))",
+                "($signed({}) >= $signed({})) && ($signed({}) <= $signed({}))",
                 ext.expr,
-                int_literal(max, ext_w)
+                int_bound_literal(w, false, true, ext_w),
+                ext.expr,
+                int_bound_literal(w, false, false, ext_w)
             )
         } else {
             format!(
                 "($signed({}) >= $signed({})) && ($signed({}) <= $signed({}))",
                 ext.expr,
-                int_literal(min, ext_w),
+                int_bound_literal(w, true, true, ext_w),
                 ext.expr,
-                int_literal(max, ext_w)
+                int_bound_literal(w, true, false, ext_w)
             )
         };
         self.assert_cond_class(
@@ -3818,6 +4142,19 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    /// Assign an if/match/block result temp, guarded by the
+    /// enclosing helper's done flag: an early `return` inside a
+    /// branch/arm sets done and the return var, and the branch's
+    /// trailing value must not overwrite it (fp_divsqrt_setup
+    /// special-case phase 2 was clobbered by the arm's IDLE
+    /// trailing state).
+    fn assign_result(&mut self, result: &str, value: &str, env: &Env) {
+        match &env.done_flag {
+            Some(done) => self.line(format!("if (!{done}) {result} = {value};")),
+            None => self.line(format!("{result} = {value};")),
+        }
+    }
+
     fn lower_if_expr(
         &mut self,
         i: &syn::ExprIf,
@@ -3838,7 +4175,7 @@ impl<'w> Emitter<'w> {
             let v = self.lower_block_value(&i.then_branch, env, expected)?;
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
-                self.line(format!("{} = {};", result.expr, v.expr));
+                self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
             }
             env.locals = saved;
             self.indent -= 1;
@@ -3848,7 +4185,7 @@ impl<'w> Emitter<'w> {
                 let v = self.lower_expr(els, env, expected)?;
                 if result_ty.width() > 0 {
                     let v = self.coerce(v, &result_ty)?;
-                    self.line(format!("{} = {};", result.expr, v.expr));
+                    self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
                 }
                 self.indent -= 1;
             }
@@ -3856,18 +4193,37 @@ impl<'w> Emitter<'w> {
             self.shape("if-let");
             return Ok(result);
         }
+        // Elaboration-constant condition (const generic flag /
+        // width comparison): lower only the taken branch, so a
+        // dead branch's unlowerable loop/helper never blocks
+        // emission (`if DADDA { dadda_target(..) } else { .. }`).
+        if let Some(cv) = self.eval_const(&i.cond, env) {
+            self.shape("if-expr");
+            if cv != 0 {
+                return self.lower_block_value(&i.then_branch, env, expected);
+            }
+            return match &i.else_branch {
+                Some((_, els)) => self.lower_expr(els, env, expected),
+                None => Ok(Value::new("1'b0", Ty::Unit)),
+            };
+        }
         let cond = self.lower_expr(&i.cond, env, Some(&Ty::Bool))?;
         let cond = self.coerce(cond, &Ty::Bool)?;
         let result_ty = match expected {
             Some(t) => t.clone(),
-            None => self
-                .infer_block_ty(&i.then_branch, env)
-                .or_else(|| {
-                    i.else_branch
-                        .as_ref()
-                        .and_then(|(_, e)| self.infer_ty(e, env))
-                })
-                .unwrap_or(Ty::Unit),
+            None => {
+                // Join branch types: `(0, 0)` vs `(e, m: u128)`
+                // must not take the literal branch's i32s.
+                let then_ty = self.infer_block_ty(&i.then_branch, env);
+                let else_ty = i
+                    .else_branch
+                    .as_ref()
+                    .and_then(|(_, e)| self.infer_ty(e, env));
+                match (then_ty, else_ty) {
+                    (Some(a), Some(b)) => join_ty(&a, &b),
+                    (a, b) => a.or(b).unwrap_or(Ty::Unit),
+                }
+            }
         };
         let branch_expected = if expected.is_some() || result_ty != Ty::Unit {
             Some(result_ty.clone())
@@ -3891,7 +4247,7 @@ impl<'w> Emitter<'w> {
             let v = self.lower_expr(els, env, branch_expected.as_ref())?;
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
-                self.line(format!("{} = {};", result.expr, v.expr));
+                self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
             }
             self.indent -= 1;
         }
@@ -3913,7 +4269,8 @@ impl<'w> Emitter<'w> {
             None => m
                 .arms
                 .iter()
-                .find_map(|a| self.infer_ty(&a.body, env))
+                .filter_map(|a| self.infer_ty(&a.body, env))
+                .reduce(|a, b| join_ty(&a, &b))
                 .unwrap_or(Ty::Unit),
         };
         let arm_expected = if expected.is_some() || result_ty != Ty::Unit {
@@ -3942,7 +4299,7 @@ impl<'w> Emitter<'w> {
             let v = self.lower_expr(&arm.body, env, arm_expected.as_ref())?;
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
-                self.line(format!("{} = {};", result.expr, v.expr));
+                self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
             }
             env.locals = saved;
             self.indent -= 1;
@@ -4134,6 +4491,8 @@ impl<'w> Emitter<'w> {
                     if scrut.width() > 0 {
                         self.line(format!("{sv} = {};", scrut.expr));
                     }
+                    env.const_locals.remove(&name);
+                    env.upper_bounds.remove(&name);
                     env.locals.insert(
                         name,
                         Local {
@@ -4664,6 +5023,132 @@ impl<'w> Emitter<'w> {
         result
     }
 
+    /// Snapshot `{valid, payload}` of one next element.
+    fn next_snapshot(&mut self, f: &Field, idx: &Value, elem: &Ty) -> Value {
+        let (valid_var, value_var) = self.next_vars(f);
+        let len = f.elem_len();
+        let valid_bit = self.elem_select(&valid_var, idx, &Ty::Bool, len);
+        let ty = Ty::Next(Box::new(elem.clone()));
+        let result = self.temp(&ty, None);
+        match &value_var {
+            Some(vv) if elem.width() > 0 => {
+                let sel = self.elem_select(vv, idx, elem, len);
+                self.line(format!("{} = {{{valid_bit}, {sel}}};", result.expr));
+            }
+            _ => {
+                self.line(format!("{} = {valid_bit};", result.expr));
+            }
+        }
+        result
+    }
+
+    /// Pack per-element snapshot values into an array value
+    /// (element 0 at the LSB end, the array packing).
+    fn pack_array_value(&mut self, elem_ty: Ty, items: Vec<Value>) -> Value {
+        let len = items.len();
+        let ty = Ty::Array(Box::new(elem_ty.clone()), len);
+        if elem_ty.width() == 0 || len == 0 {
+            return Value::new("1'b0", ty);
+        }
+        let entries = self.new_var("elem_snaps", &ty);
+        for (k, item) in items.into_iter().enumerate() {
+            let item = self.materialize(item);
+            let idx = Value::new(int_literal(k as i128, 32), Ty::Usize);
+            self.elem_assign(&entries, &idx, &elem_ty, len, &item.expr.clone());
+        }
+        Value::new(entries, ty)
+    }
+
+    /// Bare batch field / batch-array value: one snapshot, or
+    /// an array of per-element snapshots (P5).
+    fn batch_array_value(&mut self, f: &Field) -> Result<Value, EmitError> {
+        let (elem, cap) = match &f.shape {
+            Shape::Batch { elem, cap, .. } => (elem.clone(), *cap),
+            _ => return err(format!("field {} is not a PendingBatch", f.name)),
+        };
+        let batch_ty = Ty::Batch(Box::new(elem.clone()), cap);
+        if f.is_single() {
+            let zero = Value::new(int_literal(0, 32), Ty::Usize);
+            let v = self.batch_snapshot(f, &zero, &elem, cap, batch_ty);
+            self.shape("batch-element-snapshot");
+            return Ok(v);
+        }
+        let mut items = Vec::new();
+        for k in 0..f.elem_len() {
+            let idx = Value::new(int_literal(k as i128, 32), Ty::Usize);
+            items.push(self.batch_snapshot(f, &idx, &elem, cap, batch_ty.clone()));
+        }
+        self.shape("pending-batch-array");
+        self.shape("batch-array-snapshot");
+        Ok(self.pack_array_value(batch_ty, items))
+    }
+
+    /// Bare next-array value: array of per-element snapshots.
+    fn next_array_value(&mut self, f: &Field) -> Result<Value, EmitError> {
+        let elem = match &f.shape {
+            Shape::Next { elem, .. } => elem.clone(),
+            _ => return err(format!("field {} is not a Next field", f.name)),
+        };
+        let next_ty = Ty::Next(Box::new(elem.clone()));
+        let mut items = Vec::new();
+        for k in 0..f.elem_len() {
+            let idx = Value::new(int_literal(k as i128, 32), Ty::Usize);
+            items.push(self.next_snapshot(f, &idx, &elem));
+        }
+        self.shape("next-array");
+        self.shape("next-array-snapshot");
+        Ok(self.pack_array_value(next_ty, items))
+    }
+
+    /// Whole-array iter/as_slice snapshot: Iter/Slice of
+    /// per-element snapshot values, count = element count.
+    fn whole_array_seq(
+        &mut self,
+        elem_ty: Ty,
+        items: Vec<Value>,
+        slice: bool,
+    ) -> Value {
+        let len = items.len();
+        let out = self.seq_out_new(elem_ty.clone(), len);
+        for item in items {
+            let item = self.materialize(item);
+            self.seq_out_append(&out, &item);
+        }
+        let v = self.seq_out_finish(out);
+        let ty = if slice {
+            Ty::Slice(Box::new(elem_ty), len)
+        } else {
+            Ty::Iter(Box::new(elem_ty), len)
+        };
+        Value::new(v.expr, ty)
+    }
+
+    /// `Option<snapshot>` for whole-array first/last/get: the
+    /// snapshot is taken unconditionally (a combinational
+    /// select), the valid bit carries presence.
+    fn option_snapshot(
+        &mut self,
+        snap: Value,
+        present: Option<String>,
+    ) -> Value {
+        let ty = Ty::Option(Box::new(snap.ty.clone()));
+        let result = self.temp(&ty, None);
+        let assign = if snap.width() > 0 {
+            format!("{} = {{1'b1, {}}};", result.expr, snap.expr)
+        } else {
+            format!("{} = 1'b1;", result.expr)
+        };
+        match present {
+            Some(cond) => {
+                self.guard(&cond);
+                self.line(assign);
+                self.end_guard();
+            }
+            None => self.line(assign),
+        }
+        result
+    }
+
     pub fn batch_op(
         &mut self,
         f: &Field,
@@ -4677,8 +5162,16 @@ impl<'w> Emitter<'w> {
             _ => return err(format!("field {} is not a PendingBatch", f.name)),
         };
         // Whole-array shape reads: `self.batches.len()` counts
-        // batches, not entries.
+        // batches, not entries. iter/as_slice/first/last/get
+        // snapshot per element (P5): Iter/Slice/Option of
+        // {count, entries} batch values, so adapters, for, and
+        // element len/iter/entry reads compose over them.
         if !f.is_single() && idx.is_none() {
+            let batch_ty = Ty::Batch(Box::new(elem.clone()), cap);
+            let snap_at = |em: &mut Self, k: usize| {
+                let idx = Value::new(int_literal(k as i128, 32), Ty::Usize);
+                em.batch_snapshot(f, &idx, &elem, cap, batch_ty.clone())
+            };
             match method {
                 "len" => {
                     self.shape("batch-array-len");
@@ -4688,13 +5181,68 @@ impl<'w> Emitter<'w> {
                     self.shape("batch-array-len");
                     return Ok(Value::bool_lit(f.elem_len() == 0));
                 }
-                "iter" | "as_slice" => {
+                "iter" | "into_iter" | "as_slice" => {
+                    let mut items = Vec::new();
+                    for k in 0..f.elem_len() {
+                        items.push(snap_at(self, k));
+                    }
+                    self.shape("pending-batch-array");
+                    self.shape(if method == "as_slice" {
+                        "batch-array-as-slice"
+                    } else {
+                        "batch-array-iter"
+                    });
+                    return Ok(self.whole_array_seq(
+                        batch_ty,
+                        items,
+                        method == "as_slice",
+                    ));
+                }
+                "first" | "last" => {
+                    self.shape("pending-batch-array");
+                    self.shape("batch-array-first-last");
+                    if f.elem_len() == 0 {
+                        let ty = Ty::Option(Box::new(batch_ty));
+                        return Ok(Value::new(
+                            int_literal(0, ty.width().max(1)),
+                            ty,
+                        ));
+                    }
+                    let k = if method == "first" {
+                        0
+                    } else {
+                        f.elem_len() - 1
+                    };
+                    let snap = snap_at(self, k);
+                    return Ok(self.option_snapshot(snap, None));
+                }
+                "get" => {
+                    let arg = args.first().ok_or_else(|| {
+                        EmitError("batch-array get() needs an index".into())
+                    })?;
+                    let i = self.lower_expr(arg, env, Some(&Ty::Usize))?;
+                    let i = self.coerce(i, &Ty::Usize)?;
+                    let i = self.materialize(i);
+                    let snap = self.batch_snapshot(f, &i, &elem, cap, batch_ty);
+                    self.shape("pending-batch-array");
+                    self.shape("batch-array-get");
+                    let cond = if f.elem_len() == 0 {
+                        "1'b0".to_string()
+                    } else {
+                        format!(
+                            "({} < {})",
+                            i.expr,
+                            int_literal(f.elem_len() as i128, 32)
+                        )
+                    };
+                    return Ok(self.option_snapshot(snap, Some(cond)));
+                }
+                _ => {
                     return err(format!(
-                        "iterating array batch field {} as a whole is a named hole (index an element: {}[i].{method}())",
+                        "{method}() on array batch field {} without an element index is not lowerable (the array has no {method}() in CL; index an element: {}[i].{method}() — whole-array len/is_empty/iter/as_slice/first/last/get lower as per-element snapshots)",
                         f.name, f.name
                     ));
                 }
-                _ => {}
             }
         }
         let idx = self.elem_idx(f, idx, env, method)?;
@@ -4805,7 +5353,11 @@ impl<'w> Emitter<'w> {
             Shape::Next { elem, .. } => elem.clone(),
             _ => return err(format!("field {} is not a Next field", f.name)),
         };
+        // Whole-array reads snapshot per element (P5), as for
+        // batch arrays: Iter/Slice/Option of {valid, payload}
+        // next values.
         if !f.is_single() && idx.is_none() {
+            let next_ty = Ty::Next(Box::new(elem.clone()));
             match method {
                 "len" => {
                     self.shape("next-array-len");
@@ -4815,7 +5367,72 @@ impl<'w> Emitter<'w> {
                     self.shape("next-array-len");
                     return Ok(Value::bool_lit(f.elem_len() == 0));
                 }
-                _ => {}
+                "iter" | "into_iter" | "as_slice" => {
+                    let mut items = Vec::new();
+                    for k in 0..f.elem_len() {
+                        let k_idx =
+                            Value::new(int_literal(k as i128, 32), Ty::Usize);
+                        items.push(self.next_snapshot(f, &k_idx, &elem));
+                    }
+                    self.shape("next-array");
+                    self.shape(if method == "as_slice" {
+                        "next-array-as-slice"
+                    } else {
+                        "next-array-iter"
+                    });
+                    return Ok(self.whole_array_seq(
+                        next_ty,
+                        items,
+                        method == "as_slice",
+                    ));
+                }
+                "first" | "last" => {
+                    self.shape("next-array");
+                    self.shape("next-array-first-last");
+                    if f.elem_len() == 0 {
+                        let ty = Ty::Option(Box::new(next_ty));
+                        return Ok(Value::new(
+                            int_literal(0, ty.width().max(1)),
+                            ty,
+                        ));
+                    }
+                    let k = if method == "first" {
+                        0
+                    } else {
+                        f.elem_len() - 1
+                    };
+                    let k_idx =
+                        Value::new(int_literal(k as i128, 32), Ty::Usize);
+                    let snap = self.next_snapshot(f, &k_idx, &elem);
+                    return Ok(self.option_snapshot(snap, None));
+                }
+                "get" => {
+                    let arg = args.first().ok_or_else(|| {
+                        EmitError("next-array get() needs an index".into())
+                    })?;
+                    let i = self.lower_expr(arg, env, Some(&Ty::Usize))?;
+                    let i = self.coerce(i, &Ty::Usize)?;
+                    let i = self.materialize(i);
+                    let snap = self.next_snapshot(f, &i, &elem);
+                    self.shape("next-array");
+                    self.shape("next-array-get");
+                    let cond = if f.elem_len() == 0 {
+                        "1'b0".to_string()
+                    } else {
+                        format!(
+                            "({} < {})",
+                            i.expr,
+                            int_literal(f.elem_len() as i128, 32)
+                        )
+                    };
+                    return Ok(self.option_snapshot(snap, Some(cond)));
+                }
+                _ => {
+                    return err(format!(
+                        "{method}() on array next field {} without an element index is not lowerable (the array has no {method}() in CL; index an element: {}[i].{method}() — whole-array len/is_empty/iter/as_slice/first/last/get lower as per-element snapshots)",
+                        f.name, f.name
+                    ));
+                }
             }
         }
         let idx = self.elem_idx(f, idx, env, method)?;
@@ -5719,11 +6336,75 @@ impl<'w> Emitter<'w> {
                         syn::GenericArgument::Const(e) => {
                             self.resolver.const_eval(e, &env.subst).map(|v| v as u32)
                         }
+                        // Bare const-generic ident (`zext::<WIDTH>()`,
+                        // `slice::<W>(0)`) parses as a type argument.
+                        syn::GenericArgument::Type(Type::Path(tp))
+                            if tp.path.segments.len() == 1 =>
+                        {
+                            let name = tp.path.segments[0].ident.to_string();
+                            env.subst
+                                .consts
+                                .get(&name)
+                                .or_else(|| self.cfg.const_params.get(&name))
+                                .map(|v| *v as u32)
+                        }
                         _ => None,
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // Expected-type fallback for Bits width-changing methods
+        // whose turbofish is absent/unresolvable.
+        let turbo = if turbo.is_empty()
+            && matches!(method.as_str(), "zext" | "sext" | "sign_extend" | "slice")
+        {
+            match expected {
+                Some(Ty::Bits { w }) => vec![*w],
+                _ => turbo,
+            }
+        } else {
+            turbo
+        };
+        // collect::<Target>() turbofish: the bounded target
+        // type (fixed array / PendingBatch snapshot / () /
+        // Option<()>). Heap targets are the CL fixed-size ban,
+        // named as collect targets. `collect::<_>()` defers to
+        // the expected (annotation) type.
+        let collect_target: Option<Ty> = if method == "collect" {
+            match mc.turbofish.as_ref().and_then(|tf| {
+                tf.args.iter().find_map(|a| match a {
+                    syn::GenericArgument::Type(t) => Some(t.clone()),
+                    _ => None,
+                })
+            }) {
+                Some(Type::Infer(_)) | None => None,
+                Some(t) => {
+                    let head = match &t {
+                        Type::Path(p) => p
+                            .path
+                            .segments
+                            .last()
+                            .map(|seg| seg.ident.to_string()),
+                        _ => None,
+                    };
+                    match head.as_deref() {
+                        Some(
+                            "Vec" | "String" | "HashMap" | "HashSet"
+                            | "BTreeMap" | "BTreeSet" | "VecDeque"
+                            | "LinkedList" | "Box",
+                        ) => {
+                            return err(format!(
+                                "iterator collect() into {} is not CL-admitted (heap/growable target, fixed-size rule spec §1; collect into a bounded target: [T; N] / PendingBatch<T, N> snapshot / () / Option<()>, or spell fold)",
+                                head.unwrap()
+                            ));
+                        }
+                        _ => Some(self.resolver.resolve_type(&t, &env.subst)?),
+                    }
+                }
+            }
+        } else {
+            None
+        };
         // Bits::set(i, v) on a place (local / state field).
         if method == "set" && args.len() == 2 {
             if let Some(Ty::Bits { w }) = self.place_ty(&mc.receiver, env) {
@@ -5786,7 +6467,7 @@ impl<'w> Emitter<'w> {
                 )
             {
                 let seq = self.seq_from_expr(&mc.receiver, env, None)?;
-                return self.seq_adapter(seq, &method, &args, env, expected);
+                return self.seq_adapter(seq, &method, &args, env, expected, collect_target.as_ref());
             }
         }
         // Local [Poison<T>; N] element get/is_init/set: the
@@ -6020,7 +6701,7 @@ impl<'w> Emitter<'w> {
                         } else {
                             self.read_state_field(&field, env)
                         };
-                        self.value_method(base, &method, &args, &turbo, env, expected)
+                        self.value_method(base, &method, &args, &turbo, env, expected, collect_target.as_ref())
                     }
                     FieldClass::Plain => {
                         let whole = self.read_state_field(&field, env);
@@ -6029,7 +6710,7 @@ impl<'w> Emitter<'w> {
                         } else {
                             whole
                         };
-                        self.value_method(base, &method, &args, &turbo, env, expected)
+                        self.value_method(base, &method, &args, &turbo, env, expected, collect_target.as_ref())
                     }
                 };
             }
@@ -6048,7 +6729,7 @@ impl<'w> Emitter<'w> {
         }
         // Value receiver.
         let base = self.lower_expr(&mc.receiver, env, None)?;
-        self.value_method(base, &method, &args, &turbo, env, expected)
+        self.value_method(base, &method, &args, &turbo, env, expected, collect_target.as_ref())
     }
 
     /// Count field of a Drain/Slice/Iter snapshot value
@@ -6682,7 +7363,7 @@ impl<'w> Emitter<'w> {
                     self.indent += 1;
                     let v = self.coerce(v, ty)?;
                     if ty.width() > 0 {
-                        self.line(format!("{} = {};", result.expr, v.expr));
+                        self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
                     }
                     self.end_guard();
                     Ok(result)
@@ -6726,6 +7407,7 @@ impl<'w> Emitter<'w> {
         args: &[Expr],
         env: &mut Env,
         expected: Option<&Ty>,
+        collect_target: Option<&Ty>,
     ) -> Result<Value, EmitError> {
         let base = self.materialize(base);
         let (elem, cap, count, entries) = self.seq_parts(&base);
@@ -7209,11 +7891,183 @@ impl<'w> Emitter<'w> {
                 self.end_guard();
                 Ok(result)
             }
-            "collect" => err(
-                "iterator collect() is a named hole (no bounded collect target in the synth subset: Vec is banned storage and arrays do not implement FromIterator; spell fold into a local PendingBatch/array or a bounded for)",
-            ),
+            // collect is CL-whitelisted (purity §2); the target
+            // type decides. CL-admitted bounded targets are ()
+            // and Option<()> (heap targets are banned storage,
+            // fixed arrays/PendingBatch have no FromIterator in
+            // Rust): the array/batch snapshot targets below are
+            // the emitter's bounded form of the same terminal,
+            // with pinned length faults. Length semantics:
+            // array collect faults unless count == N exactly;
+            // batch/snapshot collect faults on count > N (an
+            // entry would be lost, like batch_push).
+            "collect" => {
+                let target = match (collect_target, expected) {
+                    (Some(t), Some(e)) if t != e => {
+                        return err(format!(
+                            "iterator collect() target {} does not match the expected type {} (annotate one bounded target)",
+                            t.describe(),
+                            e.describe()
+                        ));
+                    }
+                    (Some(t), _) => Some(t.clone()),
+                    (None, Some(e)) => Some(e.clone()),
+                    (None, None) => None,
+                };
+                let target = match target {
+                    Some(t) => t,
+                    None => {
+                        return err(
+                            "iterator collect() needs a bounded target type (spell collect::<[T; N]>() / collect::<PendingBatch<T, N>>() / collect::<()>() / collect::<Option<()>>() or annotate the binding; Vec is banned storage and an unannotated collect has no bounded snapshot form)",
+                        );
+                    }
+                };
+                // Element compatibility for array/batch targets.
+                let elem_ok = |telem: &Ty| {
+                    telem == &elem
+                        || ((telem.is_int_like() || *telem == Ty::Bool)
+                            && (elem.is_int_like() || elem == Ty::Bool))
+                };
+                match &target {
+                    Ty::Unit => {
+                        if elem != Ty::Unit && elem != Ty::Tuple(Vec::new()) {
+                            return err(format!(
+                                "iterator collect::<()>() needs () items, got {} (map to () first)",
+                                elem.describe()
+                            ));
+                        }
+                        // Items were evaluated eagerly building
+                        // the snapshot; collect discards them
+                        // (for_each without the closure).
+                        self.shape("iter-collect-unit");
+                        Ok(Value::new("1'b0", Ty::Unit))
+                    }
+                    Ty::Option(inner) if **inner == Ty::Unit => {
+                        if elem != Ty::Option(Box::new(Ty::Unit))
+                            && elem != Ty::Option(Box::new(Ty::Tuple(Vec::new()))) {
+                            return err(format!(
+                                "iterator collect::<Option<()>>() needs Option<()> items, got {} (map to Option<()> first)",
+                                elem.describe()
+                            ));
+                        }
+                        let result = self.flag("collect_ok");
+                        self.line(format!("{result} = 1'b1;"));
+                        for i in 0..cap {
+                            self.guard(&live(i));
+                            let item =
+                                self.seq_item(&entries, &elem, cap, i);
+                            self.guard(&format!("(!{})", item.expr));
+                            self.line(format!("{result} = 1'b0;"));
+                            self.end_guard();
+                            self.end_guard();
+                        }
+                        self.shape("iter-collect-option-unit");
+                        Ok(Value::new(result, target.clone()))
+                    }
+                    Ty::Array(telem, n) => {
+                        let (telem, n) = ((**telem).clone(), *n);
+                        if !elem_ok(&telem) {
+                            return err(format!(
+                                "iterator collect() into [{}; {n}] from {} items is not lowerable (element types must match)",
+                                telem.describe(),
+                                elem.describe()
+                            ));
+                        }
+                        let count_r =
+                            self.resize_value(&count, cw, false, 32);
+                        self.assert_cond_class(
+                            env,
+                            "collect_len",
+                            &format!(
+                                "({count_r} == {})",
+                                int_literal(n as i128, 32)
+                            ),
+                            &format!(
+                                "collect() into [{0}; {n}] with count != {n}",
+                                telem.describe()
+                            ),
+                        );
+                        let mut items = Vec::new();
+                        for i in 0..n.min(cap) {
+                            // Entries beyond the live count stay
+                            // zero; the length fault above is
+                            // the pinned semantics.
+                            let out_i = if telem.width() > 0 {
+                                let v = self.new_var("collect_elem", &telem);
+                                self.guard(&live(i));
+                                let item =
+                                    self.seq_item(&entries, &elem, cap, i);
+                                let item = self.coerce(item, &telem)?;
+                                self.line(format!("{v} = {};", item.expr));
+                                self.end_guard();
+                                Value::new(v, telem.clone())
+                            } else {
+                                Value::new("1'b0", telem.clone())
+                            };
+                            items.push(out_i);
+                        }
+                        while items.len() < n {
+                            items.push(Value::new(
+                                int_literal(0, telem.width().max(1)),
+                                telem.clone(),
+                            ));
+                        }
+                        self.shape("iter-collect-array");
+                        Ok(self.pack_array_value(telem, items))
+                    }
+                    Ty::Batch(telem, n)
+                    | Ty::Drain(telem, n)
+                    | Ty::Slice(telem, n)
+                    | Ty::Iter(telem, n) => {
+                        let (telem, n) = ((**telem).clone(), *n);
+                        if !elem_ok(&telem) {
+                            return err(format!(
+                                "iterator collect() into a bounded {} snapshot from {} items is not lowerable (element types must match)",
+                                telem.describe(),
+                                elem.describe()
+                            ));
+                        }
+                        let count_r =
+                            self.resize_value(&count, cw, false, 32);
+                        self.assert_cond_class(
+                            env,
+                            "collect_len",
+                            &format!(
+                                "({count_r} <= {})",
+                                int_literal(n as i128, 32)
+                            ),
+                            &format!(
+                                "collect() into PendingBatch<{}, {n}> snapshot with count > {n} (entry would be lost)",
+                                telem.describe()
+                            ),
+                        );
+                        let out = self.seq_out_new(telem.clone(), n);
+                        for i in 0..n.min(cap) {
+                            self.guard(&live(i));
+                            let item =
+                                self.seq_item(&entries, &elem, cap, i);
+                            let item = self.coerce(item, &telem)?;
+                            let item = self.materialize(item);
+                            self.seq_out_append(&out, &item);
+                            self.end_guard();
+                        }
+                        let v = self.seq_out_finish(out);
+                        self.shape("iter-collect-batch");
+                        Ok(Value::new(v.expr, target.clone()))
+                    }
+                    _ => err(format!(
+                        "iterator collect() into {} is not a bounded collect target (spell [T; N] / PendingBatch<T, N> snapshot / () / Option<()>; Vec and other heap targets are banned storage)",
+                        target.describe()
+                    )),
+                }
+            }
+            // sum/product are NOT CL-admitted: absent from the
+            // purity whitelist because plain-integer overflow
+            // flips with the overflow-checks profile (spec
+            // §1/§2; the macro rejects them). The emitter
+            // rejects matching CL, never silently wraps/faults.
             "sum" | "product" => err(format!(
-                "iterator {method}() is a named hole (plain-integer fold whose overflow flips with the overflow-checks profile, spec §1; spell fold with a checked/wrapping closure)"
+                "iterator {method}() is not CL-admitted (not in the purity whitelist: plain-integer fold whose overflow flips with the overflow-checks profile, spec §1/§2; spell fold with a checked/wrapping closure, e.g. fold(0, |a, v| a.wrapping_add(v)))"
             )),
             _ => err(format!(
                 "iterator adapter/terminal {method}() is a named hole (map/filter/filter_map/scan/enumerate/zip/chain/rev/take/skip/take_while/skip_while/fold/for_each/any/all/find/position/count/last lower over the snapshot)"
@@ -7395,6 +8249,7 @@ impl<'w> Emitter<'w> {
         turbo: &[u32],
         env: &mut Env,
         expected: Option<&Ty>,
+        collect_target: Option<&Ty>,
     ) -> Result<Value, EmitError> {
         match &base.ty {
             Ty::Option(elem) => {
@@ -7682,27 +8537,32 @@ impl<'w> Emitter<'w> {
                         };
                         let ext =
                             self.temp(&ext_ty, Some(&format!("($signed({l}) {op} $signed({r}))")));
-                        let (min, max) = if signed {
-                            (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
-                        } else {
-                            (0, (1i128 << w) - 1)
-                        };
+                        let min_lit = int_bound_literal(w, signed, true, ext_w);
+                        let max_lit = int_bound_literal(w, signed, false, ext_w);
                         let result = self.temp(&ty, None);
                         self.line(format!(
                             "if ($signed({}) > $signed({})) begin",
                             ext.expr,
-                            int_literal(max, ext_w)
+                            max_lit
                         ));
                         self.indent += 1;
-                        self.line(format!("{} = {};", result.expr, int_literal(max, w)));
+                        self.line(format!(
+                            "{} = {};",
+                            result.expr,
+                            int_bound_literal(w, signed, false, w)
+                        ));
                         self.indent -= 1;
                         self.line(format!(
                             "end else if ($signed({}) < $signed({})) begin",
                             ext.expr,
-                            int_literal(min, ext_w)
+                            min_lit
                         ));
                         self.indent += 1;
-                        self.line(format!("{} = {};", result.expr, int_literal(min, w)));
+                        self.line(format!(
+                            "{} = {};",
+                            result.expr,
+                            int_bound_literal(w, signed, true, w)
+                        ));
                         self.indent -= 1;
                         self.line("end else begin");
                         self.indent += 1;
@@ -7743,7 +8603,7 @@ impl<'w> Emitter<'w> {
                                     rhs.expr,
                                     int_literal(0, w),
                                     base.expr,
-                                    int_literal(-(1i128 << (w - 1)), w),
+                                    int_literal(signed_min(w), w),
                                     rhs.expr,
                                     int_literal(-1, w)
                                 )
@@ -7771,11 +8631,8 @@ impl<'w> Emitter<'w> {
                             };
                             let ext = self
                                 .temp(&ext_ty, Some(&format!("($signed({l}) {op} $signed({r}))")));
-                            let (min, max) = if signed {
-                                (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
-                            } else {
-                                (0, (1i128 << w) - 1)
-                            };
+                            let min_lit = int_bound_literal(w, signed, true, ext_w);
+                            let max_lit = int_bound_literal(w, signed, false, ext_w);
                             // Signed literals via $signed (as in the
                             // overflow assertion): bare unsigned
                             // literals make the comparison unsigned,
@@ -7784,9 +8641,9 @@ impl<'w> Emitter<'w> {
                             self.line(format!(
                                 "if (($signed({}) >= $signed({})) && ($signed({}) <= $signed({}))) begin",
                                 ext.expr,
-                                int_literal(min, ext_w),
+                                min_lit,
                                 ext.expr,
-                                int_literal(max, ext_w)
+                                max_lit
                             ));
                             self.indent += 1;
                             let ext_r = self.resize_value(&ext.expr, ext_w, true, w);
@@ -8055,7 +8912,12 @@ impl<'w> Emitter<'w> {
                             Ok(Value::new(format!("{{{}}}", parts.join(", ")), ty.clone()))
                         }
                     }
-                    _ => err(format!("integer method {method} is a named P1 hole")),
+                    _ => {
+                        err(format!(
+                            "integer method {method} on `{}` is a named P1 hole",
+                            base.ty.describe()
+                        ))
+                    }
                 }
             }
             Ty::Drain(elem, cap) | Ty::Slice(elem, cap) | Ty::Iter(elem, cap) => {
@@ -8137,9 +8999,14 @@ impl<'w> Emitter<'w> {
                         let idx = self.coerce(idx, &Ty::Usize)?;
                         let result_ty = Ty::Option(Box::new(elem.clone()));
                         let result = self.temp(&result_ty, None);
-                        let idx_r = self.resize_value(&idx.expr, 32, false, cw + 1);
-                        let count_r = self.resize_value(&count, cw, false, cw + 1);
-                        self.line(format!("if ({count_r} > {idx_r}) begin"));
+                        // Full-width compare: truncating the
+                        // index to count width would alias
+                        // get(9) onto a live entry.
+                        let count_r = self.resize_value(&count, cw, false, 32);
+                        self.line(format!(
+                            "if ({count_r} > ({})) begin",
+                            idx.expr
+                        ));
                         self.indent += 1;
                         let entries = self.view_entries(&base_m, &elem, cap);
                         let sel = match &entries {
@@ -8212,10 +9079,10 @@ impl<'w> Emitter<'w> {
                     | "chain" | "rev" | "take" | "skip" | "take_while" | "skip_while"
                     | "fold" | "for_each" | "any" | "all" | "find" | "position"
                     | "collect" | "sum" | "product" => {
-                        self.seq_adapter(base_m, method, args, env, expected)
+                        self.seq_adapter(base_m, method, args, env, expected, collect_target)
                     }
                     "last" if kind != "slice" => {
-                        self.seq_adapter(base_m, method, args, env, expected)
+                        self.seq_adapter(base_m, method, args, env, expected, collect_target)
                     }
                     _ => err(format!(
                         "batch {kind} method {method} is a named P1 hole (len/is_empty/next/count/first/last/get/iter/as_slice and the iterator adapters map/filter/filter_map/scan/enumerate/zip/chain/rev/take/skip/take_while/skip_while/fold/for_each/any/all/find/position lower over the snapshot)"
@@ -8224,6 +9091,51 @@ impl<'w> Emitter<'w> {
             }
             Ty::Batch(..) => self.local_batch_method(base, method, args, env, expected),
             Ty::Poison(..) => self.local_poison_method(base, method, args, env),
+            // Local Next/Pending snapshot values (whole-array
+            // iter/as_slice/first/last/get elements, P5): packed
+            // {valid, payload}; reads assert like the field form,
+            // writes through a snapshot are named, never dropped.
+            Ty::Next(elem) | Ty::Pending(elem) => {
+                let elem = (**elem).clone();
+                let is_next = matches!(base.ty, Ty::Next(_));
+                let base_m = self.materialize(base);
+                let valid = slice_msb(&base_m.expr, base_m.width(), 0, 1);
+                match method {
+                    "valid" => {
+                        self.shape(if is_next {
+                            "next-valid-test"
+                        } else {
+                            "slot-valid-test"
+                        });
+                        Ok(Value::new(valid, Ty::Bool))
+                    }
+                    "peek" => {
+                        self.assert_cond_class(
+                            env,
+                            if is_next { "next_peek" } else { "slot_peek" },
+                            &valid,
+                            if is_next {
+                                "peek() on invalid Next snapshot"
+                            } else {
+                                "peek() on invalid Pending snapshot"
+                            },
+                        );
+                        self.shape(if is_next {
+                            "next-peek"
+                        } else {
+                            "slot-peek"
+                        });
+                        Ok(Value::new(
+                            slice_msb(&base_m.expr, base_m.width(), 1, elem.width()),
+                            elem,
+                        ))
+                    }
+                    _ => err(format!(
+                        "{} snapshot method {method} is a named hole (valid/peek lower over the snapshot; set/take/consume write through the field element, not a snapshot value)",
+                        if is_next { "Next" } else { "Pending" }
+                    )),
+                }
+            }
             Ty::Array(elem, len) => {
                 let (elem, len) = ((**elem).clone(), *len);
                 match method {
@@ -8244,14 +9156,14 @@ impl<'w> Emitter<'w> {
                         if method == "as_slice" {
                             Ok(slice)
                         } else {
-                            self.value_method(slice, method, args, turbo, env, expected)
+                            self.value_method(slice, method, args, turbo, env, expected, collect_target)
                         }
                     }
                     "map" => {
                         // [T; N]::map: adapter over the array
                         // snapshot, entries back out as an array.
                         let seq = self.seq_snapshot(base).unwrap();
-                        let mapped = self.seq_adapter(seq, method, args, env, None)?;
+                        let mapped = self.seq_adapter(seq, method, args, env, None, None)?;
                         let (m_elem, m_cap) = match &mapped.ty {
                             Ty::Iter(e, cap) => ((**e).clone(), *cap),
                             _ => unreachable!(),
@@ -8464,7 +9376,7 @@ impl<'w> Emitter<'w> {
             }
             // Free helper fn.
             let qual = segs.join("::");
-            if let Some(f) = self.world.find_fn(&qual).cloned() {
+            if let Some(f) = self.world.find_fn_in(&qual, &env.body_id).cloned() {
                 return self.inline_fn(&f, &args, env, expected, Some(&p.path));
             }
             return err(format!(
@@ -8588,7 +9500,7 @@ impl<'w> Emitter<'w> {
         };
         if let Ty::Struct { fields, .. } = &ty {
             let fields = fields.clone();
-            let mut parts = Vec::new();
+            let mut parts: Vec<(String, u32)> = Vec::new();
             for (fname, fty) in &fields {
                 let fv = s.fields.iter().find(|f| match &f.member {
                     syn::Member::Named(id) => id.to_string() == *fname,
@@ -8598,14 +9510,17 @@ impl<'w> Emitter<'w> {
                     Some(fv) => {
                         let v = self.lower_expr(&fv.expr, env, Some(fty))?;
                         let v = self.coerce(v, fty)?;
-                        parts.push(v.expr.clone());
+                        parts.push((v.expr.clone(), fty.width()));
                     }
                     None => {
                         if let Some(rest) = &s.rest {
                             let base = self.lower_expr(rest, env, Some(&ty))?;
                             let base = self.materialize(base);
                             let (off, _) = ty.field_slice(fname).unwrap();
-                            parts.push(slice_msb(&base.expr, base.width(), off, fty.width()));
+                            parts.push((
+                                slice_msb(&base.expr, base.width(), off, fty.width()),
+                                fty.width(),
+                            ));
                         } else {
                             return err(format!("struct literal {name} missing field {fname}"));
                         }
@@ -8613,7 +9528,8 @@ impl<'w> Emitter<'w> {
                 }
             }
             self.shape("struct-value");
-            return Ok(Value::new(concat_parts(&parts), ty));
+            // Zero-width fields (unit param) contribute no bits.
+            return Ok(Value::new(concat_typed(&parts), ty));
         }
         err(format!("struct literal {name} with non-struct type"))
     }
@@ -8776,11 +9692,15 @@ impl<'w> Emitter<'w> {
         // Evaluate arguments in caller env first (except &mut
         // aliases, which bind by reference).
         enum Bound {
-            Value(String, Value, Ty, Option<i128>),
+            Value(String, Value, Ty, Option<i128>, Option<i128>),
             Alias(String, Alias, Option<(String, Local)>),
         }
         let mut bound: Vec<Bound> = Vec::new();
         let mut subst = env.subst.clone();
+        for g in sig_generic_names(sig) {
+            subst.types.remove(&g);
+            subst.consts.remove(&g);
+        }
         // Explicit turbofish wins over same-named caller consts.
         subst.types.extend(seed.types);
         subst.consts.extend(seed.consts);
@@ -8808,7 +9728,7 @@ impl<'w> Emitter<'w> {
                 // (`crc_reflect(word, W as u32)`) keeps that fact:
                 // while-loop unroll bounds inside the helper are
                 // derived from it (`while i < width`).
-                let const_arg = self.resolver.const_eval(arg, &env.subst).or_else(|| {
+                let const_arg = self.eval_const(arg, env).or_else(|| {
                     if let Expr::Path(p) = arg {
                         if p.path.segments.len() == 1 {
                             return env
@@ -8819,13 +9739,20 @@ impl<'w> Emitter<'w> {
                     }
                     None
                 });
+                let upper_arg = self.expr_upper_bound(arg, env, 0);
                 let v = self.lower_expr(arg, env, None)?;
                 unify_type(pty, &v.ty, &mut subst, self);
                 let resolved = self
                     .resolver
                     .resolve_type(pty, &subst)
                     .unwrap_or_else(|_| v.ty.clone());
-                bound.push(Bound::Value(pname.clone(), v, resolved, const_arg));
+                bound.push(Bound::Value(
+                    pname.clone(),
+                    v,
+                    resolved,
+                    const_arg,
+                    upper_arg,
+                ));
             }
         }
         // Const generics appearing only in the return type
@@ -8846,6 +9773,7 @@ impl<'w> Emitter<'w> {
         let saved_locals = env.locals.clone();
         let saved_aliases = env.aliases.clone();
         let saved_consts = env.const_locals.clone();
+        let saved_upper = env.upper_bounds.clone();
         let saved_return = env.return_var.clone();
         let saved_done = env.done_flag.clone();
         let saved_loops = env.loop_flags.clone();
@@ -8855,6 +9783,7 @@ impl<'w> Emitter<'w> {
         env.locals.clear();
         env.aliases.clear();
         env.const_locals.clear();
+        env.upper_bounds.clear();
         env.loop_flags.clear();
         env.body_id = body_id.to_string();
         env.subst = subst;
@@ -8879,7 +9808,7 @@ impl<'w> Emitter<'w> {
         }
         for b in bound {
             match b {
-                Bound::Value(pname, v, resolved, const_arg) => {
+                Bound::Value(pname, v, resolved, const_arg, upper_arg) => {
                     let v = self.coerce(v.clone(), &resolved).unwrap_or(v);
                     let sv = self.new_var(&pname, &resolved);
                     if resolved.width() > 0 {
@@ -8887,6 +9816,9 @@ impl<'w> Emitter<'w> {
                     }
                     if let Some(cv) = const_arg {
                         env.const_locals.insert(pname.clone(), cv);
+                    }
+                    if let Some(ub) = upper_arg {
+                        env.upper_bounds.insert(pname.clone(), ub);
                     }
                     env.locals.insert(pname, Local { sv, ty: resolved });
                 }
@@ -8911,12 +9843,24 @@ impl<'w> Emitter<'w> {
             self.lower_block_stmts_inner(block, env, false)?;
             if let Some(last) = block.stmts.last() {
                 if let Stmt::Expr(e, None) = last {
-                    if ret_ty.width() > 0 {
+                    if matches!(
+                        e,
+                        Expr::Loop(_) | Expr::While(_) | Expr::ForLoop(_)
+                    ) {
+                        // Unit-valued trailing loop: the result
+                        // arrives via `return` inside it
+                        // (magic_params search loop).
+                        self.line(format!("if (!{done}) begin"));
+                        self.indent += 1;
+                        let _ = self.lower_expr(e, env, None)?;
+                        self.indent -= 1;
+                        self.line("end");
+                    } else if ret_ty.width() > 0 {
                         self.line(format!("if (!{done}) begin"));
                         self.indent += 1;
                         let v = self.lower_expr(e, env, Some(&ret_ty))?;
                         let v = self.coerce(v, &ret_ty)?;
-                        self.line(format!("{ret_var} = {};", v.expr));
+                        self.line(format!("if (!{done}) {ret_var} = {};", v.expr));
                         self.indent -= 1;
                         self.line("end");
                     } else {
@@ -8933,6 +9877,7 @@ impl<'w> Emitter<'w> {
         env.locals = saved_locals;
         env.aliases = saved_aliases;
         env.const_locals = saved_consts;
+        env.upper_bounds = saved_upper;
         env.return_var = saved_return;
         env.done_flag = saved_done;
         env.loop_flags = saved_loops;
@@ -9058,6 +10003,57 @@ pub fn field_full_ty(f: &Field) -> Ty {
         }
         Shape::Plain { ty, .. } => ty.clone(),
     }
+}
+
+/// Join two inferred branch types. Identical types join to
+/// themselves; the unsuffixed-literal default i32 yields to any
+/// other type; same-signedness integers and Bits widen to the
+/// wider; tuples/arrays/options join elementwise. Anything else
+/// keeps the first (source is Rust-typed, so a genuine mismatch
+/// means one side was mis-inferred, and widening is the safe
+/// direction for packed values).
+pub fn join_ty(a: &Ty, b: &Ty) -> Ty {
+    if a == b {
+        return a.clone();
+    }
+    let lit_default = Ty::Int { w: 32, signed: true };
+    if *a == lit_default {
+        return b.clone();
+    }
+    if *b == lit_default {
+        return a.clone();
+    }
+    match (a, b) {
+        (Ty::Int { w: wa, signed: sa }, Ty::Int { w: wb, signed: sb }) if sa == sb => {
+            Ty::Int { w: (*wa).max(*wb), signed: *sa }
+        }
+        (Ty::Bits { w: wa }, Ty::Bits { w: wb }) => Ty::Bits { w: (*wa).max(*wb) },
+        (Ty::Tuple(x), Ty::Tuple(y)) if x.len() == y.len() => {
+            Ty::Tuple(x.iter().zip(y.iter()).map(|(u, v)| join_ty(u, v)).collect())
+        }
+        (Ty::Array(x, n), Ty::Array(y, m)) if n == m => {
+            Ty::Array(Box::new(join_ty(x, y)), *n)
+        }
+        (Ty::Option(x), Ty::Option(y)) => Ty::Option(Box::new(join_ty(x, y))),
+        _ => a.clone(),
+    }
+}
+
+/// Generic parameter names declared by a signature. A callee's
+/// own generics must not inherit same-named caller substitutions
+/// (`compress_3_2`'s `N` inside `csa_reduce<N=32, R=34>` is 34,
+/// from the argument, not the caller's 32); they bind only from
+/// the call turbofish and argument/return unification.
+pub fn sig_generic_names(sig: &syn::Signature) -> Vec<String> {
+    sig.generics
+        .params
+        .iter()
+        .map(|g| match g {
+            syn::GenericParam::Type(t) => t.ident.to_string(),
+            syn::GenericParam::Const(c) => c.ident.to_string(),
+            syn::GenericParam::Lifetime(l) => l.lifetime.ident.to_string(),
+        })
+        .collect()
 }
 
 /// Infer generic substitutions from a parameter type pattern and a
@@ -9268,6 +10264,85 @@ impl<'w> Emitter<'w> {
                 }
             }
         }
+        // Tuple destructuring assignment:
+        // `(levels, occupied) = insert_level(..)`.
+        if compound.is_none() {
+            if let Expr::Tuple(t) = left {
+                let elem_tys: Vec<Option<Ty>> =
+                    t.elems.iter().map(|e| self.place_ty(e, env)).collect();
+                let expected = if elem_tys.iter().all(|t| t.is_some()) {
+                    Some(Ty::Tuple(
+                        elem_tys.iter().map(|t| t.clone().unwrap()).collect(),
+                    ))
+                } else {
+                    None
+                };
+                let v = self.lower_expr(right, env, expected.as_ref())?;
+                let v = match &expected {
+                    Some(et) => self.coerce(v, et)?,
+                    None => v,
+                };
+                let v = self.materialize(v);
+                for (idx, elem_place) in t.elems.iter().enumerate() {
+                    let (off, ety) = v.ty.tuple_slice(idx).ok_or_else(|| {
+                        EmitError("tuple assignment arity mismatch".into())
+                    })?;
+                    let ev = if ety.width() == 0 {
+                        Value::new("1'b0", ety)
+                    } else {
+                        Value::new(
+                            slice_msb(&v.expr, v.width(), off, ety.width()),
+                            ety,
+                        )
+                    };
+                    self.assign_place(elem_place, ev, env)?;
+                }
+                self.shape("tuple-assign");
+                return Ok(());
+            }
+        }
+        // Upper-bound propagation through assignment
+        // (`count = out`, `out += 2`): keeps while bounds
+        // derivable across loop-carried counters.
+        let assign_upper: Option<(String, i128)> = match left {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                let ub = match compound {
+                    None => self.expr_upper_bound(right, env, 0),
+                    Some(op) => {
+                        let old = env.upper_bounds.get(&name).copied();
+                        let c = self.eval_const(right, env);
+                        match (op, old, c) {
+                            (BinOp::AddAssign(_), Some(o), Some(c)) => {
+                                o.checked_add(c)
+                            }
+                            (BinOp::SubAssign(_), Some(o), Some(c))
+                                if c >= 0 =>
+                            {
+                                Some(o)
+                            }
+                            (BinOp::MulAssign(_), Some(o), Some(c))
+                                if o >= 0 && c >= 0 =>
+                            {
+                                o.checked_mul(c)
+                            }
+                            (BinOp::ShlAssign(_), Some(o), Some(c))
+                                if o >= 0 && (0..127).contains(&c) =>
+                            {
+                                o.checked_shl(c as u32)
+                            }
+                            (BinOp::ShrAssign(_), Some(o), _) => Some(o),
+                            (BinOp::DivAssign(_), Some(o), _) => Some(o),
+                            (BinOp::RemAssign(_), _, Some(c)) => Some(c - 1),
+                            (BinOp::BitAndAssign(_), _, Some(c)) => Some(c),
+                            _ => None,
+                        }
+                    }
+                };
+                ub.map(|ub| (name, ub))
+            }
+            _ => None,
+        };
         let value = if let Some(op) = compound {
             let cur = self.lower_expr(left, env, None)?;
             let rhs = self.lower_expr(right, env, Some(&cur.ty))?;
@@ -9294,7 +10369,11 @@ impl<'w> Emitter<'w> {
                 None => v,
             }
         };
-        self.assign_place(left, value, env)
+        self.assign_place(left, value, env)?;
+        if let Some((name, ub)) = assign_upper {
+            env.upper_bounds.insert(name, ub);
+        }
+        Ok(())
     }
 
     fn binary_values(
@@ -9353,6 +10432,13 @@ impl<'w> Emitter<'w> {
 
     pub fn place_ty(&mut self, left: &Expr, env: &Env) -> Option<Ty> {
         match left {
+            Expr::Tuple(t) => {
+                let mut tys = Vec::new();
+                for e in &t.elems {
+                    tys.push(self.place_ty(e, env)?);
+                }
+                Some(Ty::Tuple(tys))
+            }
             Expr::Path(p) if p.path.segments.len() == 1 => {
                 let name = p.path.segments[0].ident.to_string();
                 if let Some(l) = env.locals.get(&name) {
@@ -9470,6 +10556,7 @@ impl<'w> Emitter<'w> {
                         self.line(format!("{} = {};", local.sv, v.expr));
                     }
                     env.const_locals.remove(&name);
+                    env.upper_bounds.remove(&name);
                     return Ok(());
                 }
                 if let Some(alias) = env.aliases.get(&name).cloned() {
@@ -9509,13 +10596,19 @@ impl<'w> Emitter<'w> {
                 self.assign_place(&f.base, cur, env)
             }
             Expr::Index(ix) => {
-                if let Some((field_name, _)) = receiver_field(&ix.expr, env) {
+                // Single index into a state field only; nested
+                // `self.lane_valid[a][lane] = v` goes through
+                // the generic path (read inner row, assign
+                // element, write row back).
+                if matches!(&*ix.expr, Expr::Field(_)) {
+                    if let Some((field_name, _)) = receiver_field(&ix.expr, env) {
                     if let Some(field) = self.field_clone(&field_name) {
                         if field.class == FieldClass::State {
                             let idx = self.lower_expr(&ix.index, env, Some(&Ty::Usize))?;
                             let idx = self.coerce(idx, &Ty::Usize)?;
                             return self.assign_state_elem(&field, idx, value, env);
                         }
+                    }
                     }
                 }
                 let base_ty = self.place_ty(&ix.expr, env).ok_or_else(|| {
@@ -9966,6 +11059,7 @@ impl<'w> Emitter<'w> {
     ) -> Result<(), EmitError> {
         let n = block.stmts.len();
         let mut guards: Vec<String> = Vec::new();
+        let saved_upper = env.upper_bounds.clone();
         for (i, stmt) in block.stmts.iter().enumerate() {
             let is_last_value = i + 1 == n && matches!(stmt, Stmt::Expr(_, None));
             if is_last_value {
@@ -9984,8 +11078,21 @@ impl<'w> Emitter<'w> {
                 }
             } else {
                 self.lower_stmt_guarded(stmt, env, &mut guards)?;
+                self.record_guard(stmt, env);
             }
         }
+        // Merge upper bounds: a bound cleared by assignment
+        // inside the block must not be resurrected, a bound
+        // updated by sound propagation (`count = out`) persists
+        // as max(old, new) (the branch not taken keeps the old
+        // value), and bounds for block-local vars drop.
+        env.upper_bounds.retain(|k, v| match saved_upper.get(k) {
+            Some(old) => {
+                *v = (*v).max(*old);
+                true
+            }
+            None => false,
+        });
         Ok(())
     }
 
@@ -9997,6 +11104,7 @@ impl<'w> Emitter<'w> {
     ) -> Result<Value, EmitError> {
         let n = block.stmts.len();
         let mut guards: Vec<String> = Vec::new();
+        let saved_upper = env.upper_bounds.clone();
         for (i, stmt) in block.stmts.iter().enumerate() {
             if i + 1 == n {
                 if let Stmt::Expr(e, None) = stmt {
@@ -10010,7 +11118,7 @@ impl<'w> Emitter<'w> {
                     let v = self.lower_expr(e, env, expected)?;
                     if result_ty.width() > 0 {
                         let v = self.coerce(v, &result_ty)?;
-                        self.line(format!("{} = {};", result.expr, v.expr));
+                        self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
                     }
                     self.indent -= 1;
                     self.line("end");
@@ -10018,7 +11126,15 @@ impl<'w> Emitter<'w> {
                 }
             }
             self.lower_stmt_guarded(stmt, env, &mut guards)?;
+            self.record_guard(stmt, env);
         }
+        env.upper_bounds.retain(|k, v| match saved_upper.get(k) {
+            Some(old) => {
+                *v = (*v).max(*old);
+                true
+            }
+            None => false,
+        });
         Ok(Value::new("1'b0", Ty::Unit))
     }
 
@@ -10089,8 +11205,7 @@ impl<'w> Emitter<'w> {
                         if init.diverge.is_some() {
                             return err("let-else in synth action is a named P1 hole");
                         }
-                        let const_val =
-                            self.resolver.const_eval(&init.expr, &env.subst);
+                        let const_val = self.eval_const(&init.expr, env);
                         let inferred = match &ann_ty {
                             Some(_) => None,
                             None => self.infer_ty(&init.expr, env),
@@ -10136,10 +11251,15 @@ impl<'w> Emitter<'w> {
                             }
                             (None, None) => v,
                         };
+                        let upper_val =
+                            self.expr_upper_bound(&init.expr, env, 0);
                         let v = self.materialize(v);
                         self.bind_pattern(&pat, &v, env)?;
                         if let (Pat::Ident(id), Some(cv)) = (&pat, const_val) {
                             env.const_locals.insert(id.ident.to_string(), cv);
+                        }
+                        if let (Pat::Ident(id), Some(ub)) = (&pat, upper_val) {
+                            env.upper_bounds.insert(id.ident.to_string(), ub);
                         }
                         Ok(())
                     }
@@ -10179,15 +11299,13 @@ impl<'w> Emitter<'w> {
             }
             Expr::While(w) => self.lower_while(w, env),
             Expr::ForLoop(fl) => self.lower_for(fl, env),
-            Expr::Loop(_) => {
-                err("unbounded `loop` in synth action: no static unroll bound (data-dependent termination is excluded)")
-            }
+            Expr::Loop(l) => self.lower_loop(l, env),
             Expr::Block(b) => {
                 let saved = env.locals.clone();
                 let saved_c = env.const_locals.clone();
                 self.lower_block_stmts(&b.block, env)?;
                 env.locals = saved;
-                env.const_locals = saved_c;
+                env.const_locals.retain(|k, v| saved_c.get(k) == Some(v));
                 Ok(())
             }
             _ => {
@@ -10219,6 +11337,17 @@ impl<'w> Emitter<'w> {
             self.shape("if-let");
             return Ok(());
         }
+        if let Some(cv) = self.eval_const(&i.cond, env) {
+            self.shape("if-stmt");
+            if cv != 0 {
+                let saved = env.locals.clone();
+                self.lower_block_stmts(&i.then_branch, env)?;
+                env.locals = saved;
+            } else if let Some((_, els)) = &i.else_branch {
+                self.lower_expr_stmt(els, env)?;
+            }
+            return Ok(());
+        }
         let cond = self.lower_expr(&i.cond, env, Some(&Ty::Bool))?;
         let cond = self.coerce(cond, &Ty::Bool)?;
         self.line(format!("if ({}) begin", cond.expr));
@@ -10248,8 +11377,440 @@ impl<'w> Emitter<'w> {
         Ok(())
     }
 
+
+    /// `loop {}` unroll: bound from a top-level counter assert
+    /// in the body (`assert!(s <= n)`, s const-init, incremented
+    /// by one each iteration; the magic_params shape). The
+    /// assert is lowered every iteration, so running past the
+    /// bound faults in SV as in CL; returning sets done and
+    /// guards off the remaining unrolled iterations.
+
+    /// Static upper bound of an integer expression, when
+    /// derivable: const exprs, if/match branch maxima, helper
+    /// return maxima (`booth4_digit_count::<N>(sign)`), and
+    /// arithmetic over bounded operands. Used only to bound
+    /// while unrolls; `None` keeps the named rejection.
+    fn expr_upper_bound(&self, e: &Expr, env: &Env, depth: usize) -> Option<i128> {
+        if depth > 6 {
+            return None;
+        }
+        if let Some(c) = self.eval_const(e, env) {
+            return Some(c);
+        }
+        match e {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                env.upper_bounds
+                    .get(&p.path.segments[0].ident.to_string())
+                    .copied()
+            }
+            Expr::Paren(x) => self.expr_upper_bound(&x.expr, env, depth + 1),
+            Expr::Group(x) => self.expr_upper_bound(&x.expr, env, depth + 1),
+            Expr::Cast(c) => self.expr_upper_bound(&c.expr, env, depth + 1),
+            Expr::If(i) => {
+                let then_v = self.block_upper_bound(&i.then_branch, env, depth + 1)?;
+                let (_, else_e) = i.else_branch.as_ref()?;
+                let else_v = self.expr_upper_bound(else_e, env, depth + 1)?;
+                Some(then_v.max(else_v))
+            }
+            Expr::Match(m) => {
+                let mut best: Option<i128> = None;
+                for arm in &m.arms {
+                    let v = self.expr_upper_bound(&arm.body, env, depth + 1)?;
+                    best = Some(best.map_or(v, |b: i128| b.max(v)));
+                }
+                best
+            }
+            Expr::Block(b) => self.block_upper_bound(&b.block, env, depth + 1),
+            Expr::Binary(b) => {
+                let l = self.expr_upper_bound(&b.left, env, depth + 1);
+                let r = self.expr_upper_bound(&b.right, env, depth + 1);
+                match b.op {
+                    BinOp::Add(_) => Some(l?.checked_add(r?)?),
+                    BinOp::Mul(_) => {
+                        let (l, r) = (l?, r?);
+                        if l >= 0 && r >= 0 { l.checked_mul(r) } else { None }
+                    }
+                    BinOp::Sub(_) => {
+                        // l - r <= l when r >= 0: const r, or r
+                        // of unsigned inferred type.
+                        let l = l?;
+                        let r_nonneg = self
+                            .eval_const(&b.right, env)
+                            .map(|c| c >= 0)
+                            .unwrap_or_else(|| {
+                                self.infer_ty(&b.right, env)
+                                    .map(|t| !t.is_signed())
+                                    .unwrap_or(false)
+                            });
+                        if r_nonneg { Some(l) } else { None }
+                    }
+                    BinOp::Div(_) => l,
+                    BinOp::Rem(_) => r.map(|r| r - 1),
+                    BinOp::Shr(_) => {
+                        let l = l?;
+                        let sh = self.eval_const(&b.right, env).unwrap_or(0);
+                        if l >= 0 && (0..127).contains(&sh) {
+                            Some(l >> sh)
+                        } else {
+                            Some(l)
+                        }
+                    }
+                    BinOp::Shl(_) => {
+                        let l = l?;
+                        let sh = self.eval_const(&b.right, env)?;
+                        if l >= 0 && (0..127).contains(&sh) {
+                            l.checked_shl(sh as u32)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Call(c) => {
+                // Helper return maximum with turbofish seeded
+                // and parameter upper bounds from arguments.
+                let Expr::Path(p) = &*c.func else { return None };
+                let qual = path_string(&p.path);
+                let f = self.world.find_fn_in(&qual, &env.body_id)?;
+                let mut env2 = env.clone();
+                let seed = self.turbofish_seed(&f.sig, Some(&p.path), env);
+                env2.subst.types.extend(seed.types);
+                env2.subst.consts.extend(seed.consts);
+                let params: Vec<Option<String>> = f
+                    .sig
+                    .inputs
+                    .iter()
+                    .filter_map(|i| match i {
+                        syn::FnArg::Typed(t) => Some(match &*t.pat {
+                            Pat::Ident(id) => Some(id.ident.to_string()),
+                            _ => None,
+                        }),
+                        syn::FnArg::Receiver(_) => None,
+                    })
+                    .collect();
+                for (param, arg) in params.iter().zip(c.args.iter()) {
+                    if let (Some(pname), Some(ub)) = (
+                        param,
+                        self.expr_upper_bound(arg, env, depth + 1),
+                    ) {
+                        env2.upper_bounds.insert(pname.clone(), ub);
+                    }
+                }
+                fn collect_returns(block: &syn::Block, out: &mut Vec<Expr>) {
+                    for (idx, stmt) in block.stmts.iter().enumerate() {
+                        let is_last = idx + 1 == block.stmts.len();
+                        match stmt {
+                            Stmt::Expr(Expr::Return(r), _) => {
+                                if let Some(e) = &r.expr {
+                                    out.push((**e).clone());
+                                }
+                            }
+                            Stmt::Expr(Expr::If(i), _) => {
+                                collect_returns(&i.then_branch, out);
+                                if let Some((_, els)) = &i.else_branch {
+                                    match &**els {
+                                        Expr::Block(b) => {
+                                            collect_returns(&b.block, out)
+                                        }
+                                        other => out.push(other.clone()),
+                                    }
+                                }
+                            }
+                            Stmt::Expr(Expr::Block(b), _) => {
+                                collect_returns(&b.block, out)
+                            }
+                            Stmt::Expr(e, None) if is_last => {
+                                if !matches!(e, Expr::Return(_) | Expr::If(_)) {
+                                    out.push(e.clone());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut returns = Vec::new();
+                collect_returns(&f.block, &mut returns);
+                if returns.is_empty() {
+                    return None;
+                }
+                let mut best: Option<i128> = None;
+                for r in &returns {
+                    let v = self.expr_upper_bound(r, &env2, depth + 1)?;
+                    best = Some(best.map_or(v, |b: i128| b.max(v)));
+                }
+                best
+            }
+            Expr::MethodCall(mc) => {
+                let name = mc.method.to_string();
+                match name.as_str() {
+                    "wrapping_shr" | "wrapping_div" | "wrapping_rem" => {
+                        self.expr_upper_bound(&mc.receiver, env, depth + 1)
+                    }
+                    "min" => {
+                        let a = self.expr_upper_bound(&mc.receiver, env, depth + 1);
+                        let b = mc
+                            .args
+                            .first()
+                            .and_then(|x| self.expr_upper_bound(x, env, depth + 1));
+                        match (a, b) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn block_upper_bound(
+        &self,
+        block: &syn::Block,
+        env: &Env,
+        depth: usize,
+    ) -> Option<i128> {
+        // Straight-line lets feed upper bounds forward; the
+        // trailing expression's bound is the block's.
+        let mut env2 = env.clone();
+        let mut trailing: Option<&Expr> = None;
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(local) => {
+                    if let (Pat::Ident(id), Some(init)) = (&local.pat, &local.init) {
+                        if let Some(ub) =
+                            self.expr_upper_bound(&init.expr, &env2, depth + 1)
+                        {
+                            env2.upper_bounds
+                                .insert(id.ident.to_string(), ub);
+                        }
+                        if let Some(cv) = self.eval_const(&init.expr, &env2) {
+                            env2.const_locals
+                                .insert(id.ident.to_string(), cv);
+                        }
+                    }
+                    trailing = None;
+                }
+                Stmt::Expr(e, None) => trailing = Some(e),
+                _ => trailing = None,
+            }
+        }
+        self.expr_upper_bound(trailing?, &env2, depth + 1)
+    }
+
+    fn lower_loop(&mut self, l: &syn::ExprLoop, env: &mut Env) -> Result<(), EmitError> {
+        let bound = self.loop_bound(l, env).ok_or_else(|| {
+            EmitError(
+                "unbounded `loop` in synth action: no static unroll bound (data-dependent termination is excluded; a top-level counter assert `assert!(s <= N)` bounds it)"
+                    .into(),
+            )
+        })?;
+        let brk = self.flag("brk");
+        let cont = self.flag("cont");
+        env.loop_flags.push((brk.clone(), cont.clone()));
+        let saved_locals = env.locals.clone();
+        for _ in 0..bound {
+            self.line(format!("{cont} = 1'b0;"));
+            let done_guard = match &env.done_flag {
+                Some(d) => format!(" && (!{d})"),
+                None => String::new(),
+            };
+            self.line(format!("if (!{brk}{done_guard}) begin"));
+            self.indent += 1;
+            let iter_saved = env.locals.clone();
+            self.lower_block_stmts(&l.body, env)?;
+            env.locals = iter_saved;
+            self.indent -= 1;
+            self.line("end");
+        }
+        env.locals = saved_locals;
+        env.loop_flags.pop();
+        self.shape("loop-unroll");
+        Ok(())
+    }
+
+    fn loop_bound(&self, l: &syn::ExprLoop, env: &Env) -> Option<usize> {
+        let mut counter: Option<(String, i128)> = None;
+        let mut increments: Vec<String> = Vec::new();
+        for stmt in &l.body.stmts {
+            match stmt {
+                Stmt::Macro(m) => {
+                    let name = m.mac.path.segments.last()
+                        .map(|s| s.ident.to_string()).unwrap_or_default();
+                    if name != "assert" { continue; }
+                    let parts = crate::parse::split_top_level_pub(m.mac.tokens.clone());
+                    let Some(first) = parts.first() else { continue };
+                    let Ok(cond) = syn::parse2::<Expr>(first.clone()) else { continue };
+                    if let Expr::Binary(b) = &cond {
+                        let var = match &*b.left {
+                            Expr::Path(p) if p.path.segments.len() == 1 =>
+                                p.path.segments[0].ident.to_string(),
+                            _ => continue,
+                        };
+                        let c = self.eval_const(&b.right, env).or_else(|| {
+                            match &*b.right {
+                                Expr::Path(q) if q.path.segments.len() == 1 => env
+                                    .upper_bounds
+                                    .get(&q.path.segments[0].ident.to_string())
+                                    .copied(),
+                                _ => None,
+                            }
+                        });
+                        if let Some(c) = c {
+                            let ub = match b.op {
+                                BinOp::Le(_) => Some(c),
+                                BinOp::Lt(_) => Some(c - 1),
+                                _ => None,
+                            };
+                            if let Some(ub) = ub { counter = Some((var, ub)); }
+                        }
+                    }
+                }
+                Stmt::Expr(Expr::Binary(b), _) => {
+                    if matches!(b.op, BinOp::AddAssign(_)) {
+                        if let Expr::Path(p) = &*b.left {
+                            if p.path.segments.len() == 1
+                                && self.eval_const(&b.right, env) == Some(1) {
+                                increments.push(p.path.segments[0].ident.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (var, ub) = counter?;
+        if increments.iter().filter(|v| **v == var).count() != 1 { return None; }
+        let init = env.const_locals.get(&var).copied()?;
+        // Exactly one assignment to var in the whole body (the
+        // increment): count `var =` / `var op=` token patterns
+        // in the body token stream, excluding `==`/`<=`/`>=`/`!=`.
+        fn flatten(
+            ts: proc_macro2::TokenStream,
+            out: &mut Vec<proc_macro2::TokenTree>,
+        ) {
+            for tt in ts {
+                match tt {
+                    proc_macro2::TokenTree::Group(g) => {
+                        flatten(g.stream(), out)
+                    }
+                    other => out.push(other),
+                }
+            }
+        }
+        let mut toks: Vec<proc_macro2::TokenTree> = Vec::new();
+        flatten(l.body.to_token_stream(), &mut toks);
+        let mut assigns = 0usize;
+        for w in toks.windows(3) {
+            if let proc_macro2::TokenTree::Ident(id) = &w[0] {
+                if id.to_string() != var {
+                    continue;
+                }
+                // Plain `var =` (not `==`: next punct after
+                // `=` would be another `=`), or compound
+                // `var +=` / `var <<=`.
+                match (&w[1], &w[2]) {
+                    (
+                        proc_macro2::TokenTree::Punct(p),
+                        proc_macro2::TokenTree::Punct(q),
+                    ) if p.as_char() == '=' && q.as_char() != '=' => {
+                        assigns += 1;
+                    }
+                    (
+                        proc_macro2::TokenTree::Punct(p),
+                        proc_macro2::TokenTree::Punct(q),
+                    ) if q.as_char() == '='
+                        && matches!(
+                            p.as_char(),
+                            '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+                        ) =>
+                    {
+                        assigns += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if assigns != 1 { return None; }
+        let bound = ub - init + 2;
+        if (0..=4096).contains(&bound) { Some(bound as usize) } else { None }
+    }
+
     fn lower_while(&mut self, w: &syn::ExprWhile, env: &mut Env) -> Result<(), EmitError> {
         let bound = self.while_bound(w, env)?;
+        // Post-loop upper bounds for counters incremented by a
+        // constant step exactly once per iteration
+        // (`while 1<<i < max { i += 1 }` then `while i > from`):
+        // i <= init + bound*step after the loop.
+        let mut post_bounds: Vec<(String, i128)> = Vec::new();
+        {
+            fn scan_assigns(
+                block: &syn::Block,
+                out: &mut Vec<(String, Option<i128>)>,
+                em: &Emitter,
+                env: &Env,
+            ) {
+                for stmt in &block.stmts {
+                    match stmt {
+                        Stmt::Expr(Expr::Binary(b), _)
+                            if matches!(b.op, BinOp::AddAssign(_)) =>
+                        {
+                            if let Expr::Path(p) = &*b.left {
+                                if p.path.segments.len() == 1 {
+                                    out.push((
+                                        p.path.segments[0].ident.to_string(),
+                                        em.eval_const(&b.right, env),
+                                    ));
+                                }
+                            }
+                        }
+                        Stmt::Expr(Expr::Assign(a), _) => {
+                            if let Expr::Path(p) = &*a.left {
+                                if p.path.segments.len() == 1 {
+                                    out.push((
+                                        p.path.segments[0].ident.to_string(),
+                                        None,
+                                    ));
+                                }
+                            }
+                        }
+                        Stmt::Expr(Expr::If(i), _) => {
+                            scan_assigns(&i.then_branch, out, em, env);
+                            if let Some((_, els)) = &i.else_branch {
+                                if let Expr::Block(b) = &**els {
+                                    scan_assigns(&b.block, out, em, env);
+                                }
+                            }
+                        }
+                        Stmt::Expr(Expr::Block(b), _) => {
+                            scan_assigns(&b.block, out, em, env)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut assigns: Vec<(String, Option<i128>)> = Vec::new();
+            scan_assigns(&w.body, &mut assigns, self, env);
+            for (var, step) in &assigns {
+                if assigns.iter().filter(|(v, _)| v == var).count() != 1 {
+                    continue;
+                }
+                let Some(step) = step.filter(|st| *st > 0) else {
+                    continue;
+                };
+                let base = env
+                    .const_locals
+                    .get(var)
+                    .copied()
+                    .or_else(|| env.upper_bounds.get(var).copied());
+                if let Some(base) = base {
+                    post_bounds.push((var.clone(), base + bound as i128 * step));
+                }
+            }
+        }
         let brk = self.flag("brk");
         let cont = self.flag("cont");
         env.loop_flags.push((brk.clone(), cont.clone()));
@@ -10268,63 +11829,174 @@ impl<'w> Emitter<'w> {
         }
         env.locals = saved_locals;
         env.loop_flags.pop();
+        for (var, ub) in post_bounds {
+            let e = env.upper_bounds.entry(var).or_insert(ub);
+            *e = (*e).min(ub);
+        }
         self.shape("while-unroll");
         Ok(())
     }
 
-    fn while_bound(&mut self, w: &syn::ExprWhile, env: &Env) -> Result<usize, EmitError> {
-        if let Expr::Binary(b) = &*w.cond {
-            // Unwrap casts/parens around the loop variable:
-            // .
-            let mut left = &*b.left;
-            loop {
-                match left {
-                    Expr::Cast(c) => left = &c.expr,
-                    Expr::Paren(p) => left = &p.expr,
-                    Expr::Group(g) => left = &g.expr,
-                    _ => break,
+    /// Elaboration-constant evaluation in env: const locals and
+    /// early-return upper bounds are not constants, but a const
+    /// local's value is (`let n = K; while i < n`, `let v = c`).
+    pub fn eval_const(&self, e: &Expr, env: &Env) -> Option<i128> {
+        match e {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                if let Some(v) = env.const_locals.get(&name) {
+                    return Some(*v);
                 }
+                self.resolver.const_eval(e, &env.subst)
             }
-            if let Expr::Path(p) = left {
-                if p.path.segments.len() == 1 {
-                    let var = p.path.segments[0].ident.to_string();
-                    let init = env.const_locals.get(&var).copied();
-                    let rhs = self.resolver.const_eval(&b.right, &env.subst).or_else(|| {
-                        // Bound is a const local / const-bound
-                        // helper parameter (`while i < width`).
-                        let mut r = &*b.right;
-                        loop {
-                            match r {
-                                Expr::Cast(c) => r = &c.expr,
-                                Expr::Paren(p) => r = &p.expr,
-                                Expr::Group(g) => r = &g.expr,
-                                _ => break,
+            Expr::Paren(p) => self.eval_const(&p.expr, env),
+            Expr::Group(g) => self.eval_const(&g.expr, env),
+            Expr::Cast(c) => self.eval_const(&c.expr, env),
+            Expr::Unary(u) => {
+                let v = self.eval_const(&u.expr, env)?;
+                match u.op {
+                    UnOp::Neg(_) => v.checked_neg(),
+                    // Bool `!` is logical: `!true` const-folded
+                    // bitwise to -2 (truthy) made `dw32 = !dw64`
+                    // prune to the dw32 branch in rocket alu.
+                    UnOp::Not(_) => {
+                        // Bool const generics (`!EN_MASK`) have
+                        // no inferred type; a subst const of
+                        // 0/1 under `!` is the bool case (a
+                        // usize `!N` would not fold to -2
+                        // either).
+                        let bool_generic = match &*u.expr {
+                            Expr::Path(p) if p.path.segments.len() == 1 => {
+                                let name =
+                                    p.path.segments[0].ident.to_string();
+                                !env.locals.contains_key(&name)
+                                    && env.subst.consts.contains_key(&name)
+                                    && (v == 0 || v == 1)
                             }
-                        }
-                        if let Expr::Path(p) = r {
-                            if p.path.segments.len() == 1 {
-                                return env
-                                    .const_locals
-                                    .get(&p.path.segments[0].ident.to_string())
-                                    .copied();
-                            }
-                        }
-                        None
-                    });
-                    if let (Some(init), Some(rhs)) = (init, rhs) {
-                        let bound = match b.op {
-                            BinOp::Gt(_) if rhs == 0 => init,
-                            BinOp::Ge(_) if rhs == 1 => init,
-                            BinOp::Lt(_) => rhs - init,
-                            BinOp::Le(_) => rhs - init + 1,
-                            BinOp::Ne(_) => (rhs - init).abs(),
-                            _ => -1,
+                            _ => false,
                         };
-                        if bound >= 0 && bound <= 4096 {
-                            return Ok(bound as usize);
+                        if self.infer_ty(&u.expr, env) == Some(Ty::Bool)
+                            || bool_generic
+                        {
+                            Some((v == 0) as i128)
+                        } else {
+                            Some(!v)
                         }
                     }
+                    _ => None,
                 }
+            }
+            Expr::Binary(b) => {
+                let l = self.eval_const(&b.left, env)?;
+                let r = self.eval_const(&b.right, env)?;
+                match b.op {
+                    BinOp::Add(_) => l.checked_add(r),
+                    BinOp::Sub(_) => l.checked_sub(r),
+                    BinOp::Mul(_) => l.checked_mul(r),
+                    BinOp::Div(_) => l.checked_div(r),
+                    BinOp::Rem(_) => l.checked_rem(r),
+                    BinOp::Shl(_) => u32::try_from(r).ok().and_then(|r| l.checked_shl(r)),
+                    BinOp::Shr(_) => u32::try_from(r).ok().and_then(|r| l.checked_shr(r)),
+                    BinOp::BitAnd(_) => Some(l & r),
+                    BinOp::BitOr(_) => Some(l | r),
+                    BinOp::BitXor(_) => Some(l ^ r),
+                    BinOp::Eq(_) => Some((l == r) as i128),
+                    BinOp::Ne(_) => Some((l != r) as i128),
+                    BinOp::Lt(_) => Some((l < r) as i128),
+                    BinOp::Le(_) => Some((l <= r) as i128),
+                    BinOp::Gt(_) => Some((l > r) as i128),
+                    BinOp::Ge(_) => Some((l >= r) as i128),
+                    BinOp::And(_) => Some(((l != 0) && (r != 0)) as i128),
+                    BinOp::Or(_) => Some(((l != 0) || (r != 0)) as i128),
+                    _ => None,
+                }
+            }
+            Expr::MethodCall(mc) => {
+                let recv = self.eval_const(&mc.receiver, env)?;
+                let arg = mc
+                    .args
+                    .first()
+                    .and_then(|a| self.eval_const(a, env));
+                match (mc.method.to_string().as_str(), arg) {
+                    ("wrapping_shl", Some(a)) => {
+                        u32::try_from(a).ok().and_then(|a| recv.checked_shl(a))
+                    }
+                    ("wrapping_shr", Some(a)) => {
+                        u32::try_from(a).ok().and_then(|a| recv.checked_shr(a))
+                    }
+                    ("wrapping_add", Some(a)) => recv.checked_add(a),
+                    ("wrapping_sub", Some(a)) => recv.checked_sub(a),
+                    ("wrapping_mul", Some(a)) => recv.checked_mul(a),
+                    ("wrapping_div", Some(a)) => recv.checked_div(a),
+                    ("wrapping_rem", Some(a)) => recv.checked_rem(a),
+                    ("wrapping_neg", None) => recv.checked_neg(),
+                    ("min", Some(a)) => Some(recv.min(a)),
+                    ("max", Some(a)) => Some(recv.max(a)),
+                    _ => self.resolver.const_eval(e, &env.subst),
+                }
+            }
+            _ => self.resolver.const_eval(e, &env.subst),
+        }
+    }
+
+    /// Record an upper bound from an early-return guard stmt:
+    /// `if i > 64 { return .. }` (no else) bounds i <= 64 for
+    /// the rest of the enclosing block.
+    fn record_guard(&self, stmt: &Stmt, env: &mut Env) {
+        let Stmt::Expr(Expr::If(i), _) = stmt else {
+            return;
+        };
+        if i.else_branch.is_some() {
+            return;
+        }
+        if !i.then_branch.stmts.iter().any(stmt_may_return) {
+            return;
+        }
+        let Expr::Binary(b) = &*i.cond else { return };
+        // var > c  /  var >= c  /  c < var  /  c <= var
+        fn unwrap<'a>(mut e: &'a Expr) -> &'a Expr {
+            loop {
+                match e {
+                    Expr::Cast(c) => e = &c.expr,
+                    Expr::Paren(p) => e = &p.expr,
+                    Expr::Group(g) => e = &g.expr,
+                    _ => return e,
+                }
+            }
+        }
+        let var_of = |e: &Expr| -> Option<String> {
+            match unwrap(e) {
+                Expr::Path(p) if p.path.segments.len() == 1 => {
+                    Some(p.path.segments[0].ident.to_string())
+                }
+                _ => None,
+            }
+        };
+        let bound = match b.op {
+            BinOp::Gt(_) => var_of(&b.left)
+                .zip(self.eval_const(&b.right, env))
+                .map(|(v, c)| (v, c)),
+            BinOp::Ge(_) => var_of(&b.left)
+                .zip(self.eval_const(&b.right, env))
+                .map(|(v, c)| (v, c - 1)),
+            BinOp::Lt(_) => var_of(&b.right)
+                .zip(self.eval_const(&b.left, env))
+                .map(|(v, c)| (v, c)),
+            BinOp::Le(_) => var_of(&b.right)
+                .zip(self.eval_const(&b.left, env))
+                .map(|(v, c)| (v, c - 1)),
+            _ => None,
+        };
+        if let Some((var, ub)) = bound {
+            let e = env.upper_bounds.entry(var).or_insert(ub);
+            *e = (*e).min(ub);
+        }
+    }
+
+    fn while_bound(&mut self, w: &syn::ExprWhile, env: &Env) -> Result<usize, EmitError> {
+        if let Some(b) = self.cond_bound(&w.cond, &w.body, env) {
+            if b <= 4096 {
+                return Ok(b);
             }
         }
         err(format!(
@@ -10333,18 +12005,936 @@ impl<'w> Emitter<'w> {
         ))
     }
 
+    /// Unroll bound from a while condition. The unrolled body
+    /// re-checks the condition each iteration, so the bound
+    /// only needs to cover the maximum iteration count under
+    /// the subset's countdown/countup discipline (the loop
+    /// variable moves at least one step toward exit per
+    /// iteration, as the original bound derivation assumed).
+    fn cond_bound(&self, cond: &Expr, body: &syn::Block, env: &Env) -> Option<usize> {
+        if let Some(b) = self.done_loop_bound(cond, body, env) {
+            return Some(b);
+        }
+        match cond {
+            Expr::Binary(b) if matches!(b.op, BinOp::And(_)) => {
+                let l = self.cond_bound(&b.left, body, env);
+                let r = self.cond_bound(&b.right, body, env);
+                match (l, r) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
+            Expr::Paren(p) => self.cond_bound(&p.expr, body, env),
+            Expr::Group(g) => self.cond_bound(&g.expr, body, env),
+            Expr::Binary(b) => self.cmp_bound(b, body, env),
+            _ => None,
+        }
+    }
+
+
+    /// `while !done { if 1<<i >= C { ..; done = true; }
+    /// else if .. { done = true; } else { i += 1; } }`:
+    /// every leaf either sets done or increments one counter,
+    /// and a done leaf is guarded by the counter reaching a
+    /// constant threshold, bounding iterations.
+    fn done_loop_bound(
+        &self,
+        cond: &Expr,
+        body: &syn::Block,
+        env: &Env,
+    ) -> Option<usize> {
+        fn unwrap(mut e: &Expr) -> &Expr {
+            loop {
+                match e {
+                    Expr::Cast(c) => e = &c.expr,
+                    Expr::Paren(p) => e = &p.expr,
+                    Expr::Group(g) => e = &g.expr,
+                    _ => return e,
+                }
+            }
+        }
+        let done_var = match unwrap(cond) {
+            Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => match unwrap(&u.expr) {
+                Expr::Path(p) if p.path.segments.len() == 1 => {
+                    p.path.segments[0].ident.to_string()
+                }
+                _ => return None,
+            },
+            Expr::Binary(b) if matches!(b.op, BinOp::Eq(_) | BinOp::Ne(_)) => {
+                match (unwrap(&b.left), unwrap(&b.right)) {
+                    (Expr::Path(p), Expr::Lit(l))
+                        if p.path.segments.len() == 1 =>
+                    {
+                        let is_false =
+                            matches!(&l.lit, syn::Lit::Bool(x) if !x.value);
+                        let is_true =
+                            matches!(&l.lit, syn::Lit::Bool(x) if x.value);
+                        if (matches!(b.op, BinOp::Eq(_)) && is_false)
+                            || (matches!(b.op, BinOp::Ne(_)) && is_true)
+                        {
+                            p.path.segments[0].ident.to_string()
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        // Collect if/else leaves with their guard conditions.
+        fn leaves(
+            block: &syn::Block,
+            guards: &mut Vec<Expr>,
+            out: &mut Vec<(Vec<Expr>, syn::Block)>,
+        ) -> bool {
+            if block.stmts.len() == 1 {
+                if let Stmt::Expr(Expr::If(i), _) = &block.stmts[0] {
+                    guards.push((*i.cond).clone());
+                    if !leaves(&i.then_branch, guards, out) {
+                        return false;
+                    }
+                    guards.pop();
+                    return match &i.else_branch {
+                        Some((_, els)) => match &**els {
+                            Expr::Block(b) => leaves(&b.block, guards, out),
+                            Expr::If(inner) => {
+                                let wrap = syn::Block {
+                                    brace_token: Default::default(),
+                                    stmts: vec![Stmt::Expr(
+                                        Expr::If(inner.clone()),
+                                        None,
+                                    )],
+                                };
+                                leaves(&wrap, guards, out)
+                            }
+                            _ => false,
+                        },
+                        None => {
+                            // Implicit else leaf: empty block.
+                            out.push((
+                                guards.clone(),
+                                syn::Block {
+                                    brace_token: Default::default(),
+                                    stmts: vec![],
+                                },
+                            ));
+                            true
+                        }
+                    };
+                }
+            }
+            out.push((guards.clone(), block.clone()));
+            true
+        }
+        let mut leaf_list = Vec::new();
+        if !leaves(body, &mut Vec::new(), &mut leaf_list) {
+            return None;
+        }
+        let mut counter: Option<String> = None;
+        let mut done_guards: Vec<Expr> = Vec::new();
+        let mut saw_done = false;
+        let mut saw_inc = false;
+        for (guards, block) in &leaf_list {
+            let mut sets_done = false;
+            let mut inc_var: Option<String> = None;
+            for stmt in &block.stmts {
+                let Stmt::Expr(e, _) = stmt else { continue };
+                match e {
+                    Expr::Assign(a) => {
+                        if let Expr::Path(p) = unwrap(&a.left) {
+                            if p.path.segments.len() == 1 {
+                                let name =
+                                    p.path.segments[0].ident.to_string();
+                                if name == done_var {
+                                    if let Expr::Lit(l) = unwrap(&a.right) {
+                                        if matches!(
+                                            &l.lit,
+                                            syn::Lit::Bool(x) if x.value
+                                        ) {
+                                            sets_done = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expr::Binary(b)
+                        if matches!(b.op, BinOp::AddAssign(_)) =>
+                    {
+                        if let Expr::Path(p) = unwrap(&b.left) {
+                            if p.path.segments.len() == 1
+                                && self.eval_const(&b.right, env) == Some(1)
+                            {
+                                inc_var = Some(
+                                    p.path.segments[0].ident.to_string(),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if sets_done {
+                saw_done = true;
+                done_guards.extend(guards.iter().cloned());
+            } else if let Some(v) = inc_var {
+                saw_inc = true;
+                match &counter {
+                    None => counter = Some(v),
+                    Some(c) if *c == v => {}
+                    _ => return None,
+                }
+            } else {
+                // Leaf neither finishes nor progresses.
+                return None;
+            }
+        }
+        if !saw_done || !saw_inc {
+            return None;
+        }
+        let counter = counter?;
+        let init = env.const_locals.get(&counter).copied().unwrap_or(0);
+        // Threshold from a done guard mentioning the counter.
+        for g in &done_guards {
+            let Expr::Binary(b) = unwrap(g) else { continue };
+            if !matches!(b.op, BinOp::Ge(_) | BinOp::Gt(_) | BinOp::Eq(_)) {
+                continue;
+            }
+            let Some(c) = self.eval_const(&b.right, env) else {
+                continue;
+            };
+            // `1 << i >= C` / `1usize.wrapping_shl(i) >= C`.
+            let shl_counter = match unwrap(&b.left) {
+                Expr::MethodCall(mc) if mc.method == "wrapping_shl" => {
+                    self.eval_const(&mc.receiver, env) == Some(1)
+                        && mc.args.first().map(|a| {
+                            matches!(unwrap(a), Expr::Path(p)
+                                if p.path.segments.len() == 1
+                                    && p.path.segments[0].ident == counter)
+                        }) == Some(true)
+                }
+                Expr::Binary(bb) if matches!(bb.op, BinOp::Shl(_)) => {
+                    self.eval_const(&bb.left, env) == Some(1)
+                        && matches!(unwrap(&bb.right), Expr::Path(p)
+                            if p.path.segments.len() == 1
+                                && p.path.segments[0].ident == counter)
+                }
+                _ => false,
+            };
+            if shl_counter && c > 0 {
+                // Smallest i with 2^i >= C (Ge/Eq) or > C (Gt).
+                let mut top = 0i128;
+                while (1i128 << top) < c
+                    || (matches!(b.op, BinOp::Gt(_)) && (1i128 << top) == c)
+                {
+                    top += 1;
+                    if top > 127 {
+                        return None;
+                    }
+                }
+                return usize::try_from((top - init + 2).max(0)).ok();
+            }
+            // `i >= C`.
+            if matches!(unwrap(&b.left), Expr::Path(p)
+                if p.path.segments.len() == 1
+                    && p.path.segments[0].ident == counter)
+            {
+                let top = if matches!(b.op, BinOp::Gt(_)) { c + 1 } else { c };
+                return usize::try_from((top - init + 2).max(0)).ok();
+            }
+        }
+        None
+    }
+
+    fn cmp_bound(
+        &self,
+        b: &syn::ExprBinary,
+        body: &syn::Block,
+        env: &Env,
+    ) -> Option<usize> {
+        fn unwrap(mut e: &Expr) -> &Expr {
+            loop {
+                match e {
+                    Expr::Cast(c) => e = &c.expr,
+                    Expr::Paren(p) => e = &p.expr,
+                    Expr::Group(g) => e = &g.expr,
+                    _ => return e,
+                }
+            }
+        }
+        // `1 << i < max_size` / `1usize.wrapping_shl(i) < n`:
+        // i counts doublings below a constant.
+        let shl_var = |e: &Expr| -> Option<String> {
+            match unwrap(e) {
+                Expr::MethodCall(mc) if mc.method == "wrapping_shl" => {
+                    if self.eval_const(&mc.receiver, env) != Some(1) {
+                        return None;
+                    }
+                    match unwrap(mc.args.first()?) {
+                        Expr::Path(p) if p.path.segments.len() == 1 => {
+                            Some(p.path.segments[0].ident.to_string())
+                        }
+                        _ => None,
+                    }
+                }
+                Expr::Binary(bb) if matches!(bb.op, BinOp::Shl(_)) => {
+                    if self.eval_const(&bb.left, env) != Some(1) {
+                        return None;
+                    }
+                    match unwrap(&bb.right) {
+                        Expr::Path(p) if p.path.segments.len() == 1 => {
+                            Some(p.path.segments[0].ident.to_string())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if matches!(b.op, BinOp::Lt(_) | BinOp::Le(_)) {
+            if let (Some(var), Some(rhs)) =
+                (shl_var(&b.left), self.eval_const(&b.right, env))
+            {
+                let init = env.const_locals.get(&var).copied().unwrap_or(0);
+                if rhs <= 1 {
+                    return Some(0);
+                }
+                // 2^i < rhs (or <= rhs) fails once i reaches
+                // ceil(log2(rhs)) (+1 for <=); count from init.
+                let bits = 128 - (rhs as u128).leading_zeros() as i128;
+                let top = if matches!(b.op, BinOp::Le(_)) {
+                    bits + 1
+                } else {
+                    bits
+                };
+                return usize::try_from((top - init).max(0)).ok();
+            }
+        }
+        // `m.wrapping_shr(127) == 0` / `m >> 127 == 0` with a
+        // doubling body: at most 127 + 2 iterations.
+        if matches!(b.op, BinOp::Eq(_))
+            && self.eval_const(&b.right, env) == Some(0)
+        {
+            let shr_var = match unwrap(&b.left) {
+                Expr::MethodCall(mc) if mc.method == "wrapping_shr" => {
+                    match unwrap(&mc.receiver) {
+                        Expr::Path(p) if p.path.segments.len() == 1 => mc
+                            .args
+                            .first()
+                            .and_then(|a| self.eval_const(a, env))
+                            .map(|c| (p.path.segments[0].ident.to_string(), c)),
+                        _ => None,
+                    }
+                }
+                Expr::Binary(bb) if matches!(bb.op, BinOp::Shr(_)) => {
+                    match unwrap(&bb.left) {
+                        Expr::Path(p) if p.path.segments.len() == 1 => self
+                            .eval_const(&bb.right, env)
+                            .map(|c| (p.path.segments[0].ident.to_string(), c)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some((var, c)) = shr_var {
+                if c >= 0 && self.body_doubles(body, &var, env) {
+                    return usize::try_from(c + 2).ok();
+                }
+            }
+        }
+        // Identify (var, offset, op, const) with var on the left:
+        // `var + c < rhs`, `var - c < rhs`, plain `var < rhs`,
+        // or flipped `rhs > var`.
+        let var_offset = |e: &Expr| -> Option<(String, i128)> {
+            match unwrap(e) {
+                Expr::Path(p) if p.path.segments.len() == 1 => {
+                    Some((p.path.segments[0].ident.to_string(), 0))
+                }
+                Expr::Binary(bb) if matches!(bb.op, BinOp::Add(_)) => {
+                    if let Expr::Path(p) = unwrap(&bb.left) {
+                        if p.path.segments.len() == 1 {
+                            let c = self.eval_const(&bb.right, env).or_else(|| {
+                                // var + other where other is an
+                                // unsigned local (>= 0): offset 0
+                                // is a sound lower offset.
+                                match unwrap(&bb.right) {
+                                    Expr::Path(q) if q.path.segments.len() == 1 => {
+                                        let n = q.path.segments[0].ident.to_string();
+                                        match env.locals.get(&n) {
+                                            Some(l) if !l.ty.is_signed() => Some(0),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                }
+                            })?;
+                            return Some((p.path.segments[0].ident.to_string(), c));
+                        }
+                    }
+                    None
+                }
+                Expr::Binary(bb) if matches!(bb.op, BinOp::Sub(_)) => {
+                    if let Expr::Path(p) = unwrap(&bb.left) {
+                        if p.path.segments.len() == 1 {
+                            let c = self.eval_const(&bb.right, env)?;
+                            return Some((p.path.segments[0].ident.to_string(), -c));
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        let flip = |op: BinOp| -> Option<BinOp> {
+            match op {
+                BinOp::Lt(_) => Some(BinOp::Gt(Default::default())),
+                BinOp::Le(_) => Some(BinOp::Ge(Default::default())),
+                BinOp::Gt(_) => Some(BinOp::Lt(Default::default())),
+                BinOp::Ge(_) => Some(BinOp::Le(Default::default())),
+                BinOp::Ne(_) => Some(BinOp::Ne(Default::default())),
+                BinOp::Eq(_) => Some(BinOp::Eq(Default::default())),
+                _ => None,
+            }
+        };
+        let (var, offset, op, rhs) =
+            if let (Some((v, o)), Some(r)) =
+                (var_offset(&b.left), self.eval_const(&b.right, env))
+            {
+                (v, o, b.op, r)
+            } else if let (Some((v, o)), Some(r)) =
+                (var_offset(&b.right), self.eval_const(&b.left, env))
+            {
+                (v, o, flip(b.op)?, r)
+            } else {
+                // var < other_var with an early-return upper
+                // bound on other_var (`while k < i` after
+                // `if i > 64 { return }`).
+                let (v, o) = var_offset(&b.left)?;
+                let other = match unwrap(&b.right) {
+                    Expr::Path(p) if p.path.segments.len() == 1 => {
+                        p.path.segments[0].ident.to_string()
+                    }
+                    _ => return None,
+                };
+                let ub = env.upper_bounds.get(&other).copied()?;
+                (v, o, b.op, ub)
+            };
+        let init = env
+            .const_locals
+            .get(&var)
+            .copied()
+            .map(|v| v + offset);
+        let unsigned = env
+            .locals
+            .get(&var)
+            .map(|l| !l.ty.is_signed())
+            .unwrap_or(false);
+        let upper = env.upper_bounds.get(&var).copied().map(|v| v + offset);
+        // Halving body over an unsigned variable: value < 2^w
+        // and at least halves per iteration, so w + 2 iterations
+        // always suffice regardless of init (`span >= 1` with
+        // `span >>= 1`, `v != 0` CSD recoding).
+        if matches!(op, BinOp::Gt(_) | BinOp::Ge(_) | BinOp::Ne(_))
+            && rhs >= 0
+            && unsigned
+            && self.body_halves(body, &var, env)
+        {
+            let w = env.locals.get(&var).map(|l| l.ty.width()).unwrap_or(32);
+            let mut best = w as usize + 2;
+            // Tighter: bit-length of a known init / upper
+            // bound (`span` after the up-sweep is <= 2*N).
+            for cand in [init, upper].into_iter().flatten() {
+                if cand > 0 {
+                    let bits =
+                        128 - (cand as u128).leading_zeros() as usize;
+                    best = best.min(bits + 2);
+                }
+            }
+            return Some(best);
+        }
+        // Doubling body: `sig < 2^MAN` with `sig <<= 1`
+        // finishes within bit-length(rhs) + 2 iterations.
+        if matches!(op, BinOp::Lt(_) | BinOp::Le(_))
+            && rhs > 0
+            && unsigned
+            && offset == 0
+            && self.body_doubles(body, &var, env)
+        {
+            if let Some(i) = init {
+                if i > 0 {
+                    // Smallest k with i*2^k >= rhs (Lt) / > rhs
+                    // (Le); one extra iteration of slack.
+                    let mut k = 0usize;
+                    let mut v = i;
+                    while v < rhs
+                        || (matches!(op, BinOp::Le(_)) && v == rhs)
+                    {
+                        v = v.saturating_mul(2);
+                        k += 1;
+                        if k > 130 {
+                            break;
+                        }
+                    }
+                    return Some(k + 1);
+                }
+            }
+            let bits = 128 - (rhs as u128).leading_zeros() as usize;
+            return Some(bits + 1);
+        }
+        let bound: i128 = match op {
+            BinOp::Lt(_) => match init {
+                Some(i) => rhs - i,
+                None if unsigned => rhs - offset.max(0),
+                None => return None,
+            },
+            BinOp::Le(_) => match init {
+                Some(i) => rhs - i + 1,
+                None if unsigned => rhs - offset.max(0) + 1,
+                None => return None,
+            },
+            BinOp::Gt(_) => match init.or(upper) {
+                Some(i) => {
+                    if self.body_halves(body, &var, env) && rhs >= 0 && i > rhs {
+                        return Some((128 - (i as u128).leading_zeros() as usize) + 2);
+                    }
+                    i - rhs
+                }
+                None => return None,
+            },
+            BinOp::Ge(_) => match init.or(upper) {
+                Some(i) => i - rhs + 1,
+                None => return None,
+            },
+            BinOp::Ne(_) => {
+                let i = init?;
+                if rhs == 0 && i > 0 && self.body_halves(body, &var, env) {
+                    return Some((128 - (i as u128).leading_zeros() as usize) + 2);
+                }
+                (rhs - i).abs()
+            }
+            _ => return None,
+        };
+        usize::try_from(bound.max(0)).ok()
+    }
+
+
+    /// Every assignment to `var` at least doubles it
+    /// (`sig = sig.wrapping_shl(1)`, `sig <<= 1`, `sig *= 2`):
+    /// a `var < C` loop then finishes within bit-length(C) + 2
+    /// iterations for any nonzero start (the subnormal
+    /// normalize shape; a zero start never terminates in CL
+    /// either and is outside the subset discipline).
+    fn body_doubles(&self, body: &syn::Block, var: &str, env: &Env) -> bool {
+        fn contains(e: &Expr, var: &str) -> bool {
+            match e {
+                Expr::Path(p) => {
+                    p.path.segments.len() == 1 && p.path.segments[0].ident == var
+                }
+                Expr::Binary(b) => contains(&b.left, var) || contains(&b.right, var),
+                Expr::Unary(u) => contains(&u.expr, var),
+                Expr::Cast(c) => contains(&c.expr, var),
+                Expr::Paren(p) => contains(&p.expr, var),
+                Expr::Group(g) => contains(&g.expr, var),
+                Expr::MethodCall(mc) => {
+                    contains(&mc.receiver, var)
+                        || mc.args.iter().any(|a| contains(a, var))
+                }
+                _ => false,
+            }
+        }
+        fn is_doubling(e: &Expr, var: &str, em: &Emitter, env: &Env) -> bool {
+            match e {
+                Expr::Binary(b) if matches!(b.op, BinOp::Shl(_)) => {
+                    contains(&b.left, var)
+                        && em.eval_const(&b.right, env).map(|c| c >= 1).unwrap_or(false)
+                }
+                Expr::Binary(b) if matches!(b.op, BinOp::Mul(_)) => {
+                    (contains(&b.left, var)
+                        && em.eval_const(&b.right, env).map(|c| c >= 2).unwrap_or(false))
+                        || (contains(&b.right, var)
+                            && em.eval_const(&b.left, env).map(|c| c >= 2).unwrap_or(false))
+                }
+                Expr::MethodCall(mc)
+                    if mc.method == "wrapping_shl" || mc.method == "wrapping_mul" =>
+                {
+                    contains(&mc.receiver, var)
+                        && mc
+                            .args
+                            .first()
+                            .and_then(|a| em.eval_const(a, env))
+                            .map(|c| c >= 1)
+                            .unwrap_or(false)
+                }
+                Expr::Paren(p) => is_doubling(&p.expr, var, em, env),
+                Expr::Group(g) => is_doubling(&g.expr, var, em, env),
+                Expr::Cast(c) => is_doubling(&c.expr, var, em, env),
+                _ => false,
+            }
+        }
+        let mut assigns: Vec<bool> = Vec::new();
+        fn scan_block(
+            block: &syn::Block,
+            var: &str,
+            em: &Emitter,
+            env: &Env,
+            assigns: &mut Vec<bool>,
+        ) {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Local(l) => {
+                        if let Some(init) = &l.init {
+                            scan_expr(&init.expr, var, em, env, assigns);
+                        }
+                    }
+                    Stmt::Expr(e, _) => scan_expr(e, var, em, env, assigns),
+                    _ => {}
+                }
+            }
+        }
+        fn scan_expr(
+            e: &Expr,
+            var: &str,
+            em: &Emitter,
+            env: &Env,
+            assigns: &mut Vec<bool>,
+        ) {
+            match e {
+                Expr::Assign(a) => {
+                    if let Expr::Path(p) = &*a.left {
+                        if p.path.segments.len() == 1
+                            && p.path.segments[0].ident == var
+                        {
+                            assigns.push(is_doubling(&a.right, var, em, env));
+                        }
+                    }
+                    scan_expr(&a.right, var, em, env, assigns);
+                }
+                Expr::Binary(b) => {
+                    let compound = matches!(
+                        b.op,
+                        BinOp::AddAssign(_)
+                            | BinOp::SubAssign(_)
+                            | BinOp::MulAssign(_)
+                            | BinOp::DivAssign(_)
+                            | BinOp::RemAssign(_)
+                            | BinOp::BitAndAssign(_)
+                            | BinOp::BitOrAssign(_)
+                            | BinOp::BitXorAssign(_)
+                            | BinOp::ShlAssign(_)
+                            | BinOp::ShrAssign(_)
+                    );
+                    if compound {
+                        if let Expr::Path(p) = &*b.left {
+                            if p.path.segments.len() == 1
+                                && p.path.segments[0].ident == var
+                            {
+                                let ok = match b.op {
+                                    BinOp::ShlAssign(_) => em
+                                        .eval_const(&b.right, env)
+                                        .map(|c| c >= 1)
+                                        .unwrap_or(false),
+                                    BinOp::MulAssign(_) => em
+                                        .eval_const(&b.right, env)
+                                        .map(|c| c >= 2)
+                                        .unwrap_or(false),
+                                    _ => false,
+                                };
+                                assigns.push(ok);
+                            }
+                        }
+                    }
+                    scan_expr(&b.left, var, em, env, assigns);
+                    scan_expr(&b.right, var, em, env, assigns);
+                }
+                Expr::If(i) => {
+                    scan_block(&i.then_branch, var, em, env, assigns);
+                    if let Some((_, els)) = &i.else_branch {
+                        scan_expr(els, var, em, env, assigns);
+                    }
+                }
+                Expr::Block(b) => scan_block(&b.block, var, em, env, assigns),
+                Expr::While(w) => scan_block(&w.body, var, em, env, assigns),
+                Expr::ForLoop(f) => scan_block(&f.body, var, em, env, assigns),
+                Expr::Match(m) => {
+                    for arm in &m.arms {
+                        scan_expr(&arm.body, var, em, env, assigns);
+                    }
+                }
+                _ => {}
+            }
+        }
+        scan_block(body, var, self, env, &mut assigns);
+        !assigns.is_empty() && assigns.iter().all(|a| *a)
+    }
+
+    /// Does every assignment to `var` in the loop body at
+    /// least halve it (`var >>= 1`, `var = var >> 1`,
+    /// `var = next` where `next` destructures a helper call
+    /// whose corresponding return element shifts its argument
+    /// right)? Then a `var != 0` / `var > c` loop from a
+    /// constant init finishes within bit-length + 2 iterations
+    /// (the CSD recoding shape: `v = (v +/- 1) >> 1`).
+    fn body_halves(&self, body: &syn::Block, var: &str, env: &Env) -> bool {
+        fn expr_contains_var(e: &Expr, var: &str) -> bool {
+            match e {
+                Expr::Path(p) => {
+                    p.path.segments.len() == 1
+                        && p.path.segments[0].ident == var
+                }
+                Expr::Binary(b) => {
+                    expr_contains_var(&b.left, var) || expr_contains_var(&b.right, var)
+                }
+                Expr::Unary(u) => expr_contains_var(&u.expr, var),
+                Expr::Cast(c) => expr_contains_var(&c.expr, var),
+                Expr::Paren(p) => expr_contains_var(&p.expr, var),
+                Expr::Group(g) => expr_contains_var(&g.expr, var),
+                Expr::MethodCall(mc) => {
+                    expr_contains_var(&mc.receiver, var)
+                        || mc.args.iter().any(|a| expr_contains_var(a, var))
+                }
+                Expr::Call(c) => c.args.iter().any(|a| expr_contains_var(a, var)),
+                _ => false,
+            }
+        }
+        fn is_halving(e: &Expr, var: &str, em: &Emitter, env: &Env) -> bool {
+            match e {
+                Expr::Binary(b) if matches!(b.op, BinOp::Shr(_)) => {
+                    expr_contains_var(&b.left, var)
+                        && em.eval_const(&b.right, env).map(|c| c >= 1).unwrap_or(false)
+                }
+                Expr::Binary(b) if matches!(b.op, BinOp::Div(_)) => {
+                    expr_contains_var(&b.left, var)
+                        && em.eval_const(&b.right, env).map(|c| c >= 2).unwrap_or(false)
+                }
+                Expr::MethodCall(mc)
+                    if mc.method == "wrapping_shr" || mc.method == "wrapping_div" =>
+                {
+                    expr_contains_var(&mc.receiver, var)
+                }
+                Expr::Paren(p) => is_halving(&p.expr, var, em, env),
+                Expr::Group(g) => is_halving(&g.expr, var, em, env),
+                Expr::Cast(c) => is_halving(&c.expr, var, em, env),
+                _ => false,
+            }
+        }
+        // Collect assignments to var and destructure sources.
+        let mut assigns: Vec<Option<Expr>> = Vec::new(); // None = compound halving
+        let mut destructure: Vec<(String, Expr, usize)> = Vec::new();
+        fn scan_block(
+            block: &syn::Block,
+            var: &str,
+            assigns: &mut Vec<Option<Expr>>,
+            destructure: &mut Vec<(String, Expr, usize)>,
+        ) {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Local(l) => {
+                        if let Some(init) = &l.init {
+                            if let Pat::Tuple(t) = &l.pat {
+                                for (idx, pat) in t.elems.iter().enumerate() {
+                                    if let Pat::Ident(id) = pat {
+                                        destructure.push((
+                                            id.ident.to_string(),
+                                            (*init.expr).clone(),
+                                            idx,
+                                        ));
+                                    }
+                                }
+                            }
+                            scan_expr(&init.expr, var, assigns, destructure);
+                        }
+                    }
+                    Stmt::Expr(e, _) => scan_expr(e, var, assigns, destructure),
+                    _ => {}
+                }
+            }
+        }
+        fn scan_expr(
+            e: &Expr,
+            var: &str,
+            assigns: &mut Vec<Option<Expr>>,
+            destructure: &mut Vec<(String, Expr, usize)>,
+        ) {
+            match e {
+                Expr::Assign(a) => {
+                    if let Expr::Path(p) = &*a.left {
+                        if p.path.segments.len() == 1
+                            && p.path.segments[0].ident == var
+                        {
+                            assigns.push(Some((*a.right).clone()));
+                        }
+                    }
+                    scan_expr(&a.right, var, assigns, destructure);
+                }
+                Expr::Binary(b) => {
+                    let compound = matches!(
+                        b.op,
+                        BinOp::AddAssign(_)
+                            | BinOp::SubAssign(_)
+                            | BinOp::MulAssign(_)
+                            | BinOp::DivAssign(_)
+                            | BinOp::RemAssign(_)
+                            | BinOp::BitAndAssign(_)
+                            | BinOp::BitOrAssign(_)
+                            | BinOp::BitXorAssign(_)
+                            | BinOp::ShlAssign(_)
+                            | BinOp::ShrAssign(_)
+                    );
+                    if compound {
+                        if let Expr::Path(p) = &*b.left {
+                            if p.path.segments.len() == 1
+                                && p.path.segments[0].ident == var
+                            {
+                                if matches!(b.op, BinOp::ShrAssign(_) | BinOp::DivAssign(_)) {
+                                    assigns.push(None);
+                                } else {
+                                    assigns.push(Some(Expr::Path(syn::ExprPath {
+                                        attrs: vec![],
+                                        qself: None,
+                                        path: syn::parse_str("__not_halving").unwrap(),
+                                    })));
+                                }
+                            }
+                        }
+                    }
+                    scan_expr(&b.left, var, assigns, destructure);
+                    scan_expr(&b.right, var, assigns, destructure);
+                }
+                Expr::If(i) => {
+                    scan_block(&i.then_branch, var, assigns, destructure);
+                    if let Some((_, els)) = &i.else_branch {
+                        scan_expr(els, var, assigns, destructure);
+                    }
+                }
+                Expr::Block(b) => scan_block(&b.block, var, assigns, destructure),
+                Expr::While(w) => scan_block(&w.body, var, assigns, destructure),
+                Expr::ForLoop(f) => scan_block(&f.body, var, assigns, destructure),
+                Expr::Match(m) => {
+                    for arm in &m.arms {
+                        scan_expr(&arm.body, var, assigns, destructure);
+                    }
+                }
+                _ => {}
+            }
+        }
+        scan_block(body, var, &mut assigns, &mut destructure);
+        if assigns.is_empty() {
+            return false;
+        }
+        assigns.iter().all(|a| match a {
+            None => true,
+            Some(e) => {
+                if is_halving(e, var, self, env) {
+                    return true;
+                }
+                // var = next, next destructured from helper(var)
+                if let Expr::Path(p) = e {
+                    if p.path.segments.len() == 1 {
+                        let name = p.path.segments[0].ident.to_string();
+                        for (dname, src, idx) in &destructure {
+                            if *dname == name {
+                                if let Expr::Call(c) = src {
+                                    if c.args.iter().any(|a| expr_contains_var(a, var)) {
+                                        if let Expr::Path(fp) = &*c.func {
+                                            let qual = fp
+                                                .path
+                                                .segments
+                                                .iter()
+                                                .map(|s| s.ident.to_string())
+                                                .collect::<Vec<_>>()
+                                                .join("::");
+                                            if let Some(f) = self.world.find_fn_in(&qual, &env.body_id) {
+                                                return self.helper_elem_halves(f, *idx);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        })
+    }
+
+    /// Every return expression of helper `f` has tuple element
+    /// `idx` in halving form (shift/divide of an expression
+    /// mentioning some parameter).
+    fn helper_elem_halves(&self, f: &FnDef, idx: usize) -> bool {
+        fn collect_returns(block: &syn::Block, out: &mut Vec<Expr>) {
+            for (idx, stmt) in block.stmts.iter().enumerate() {
+                let is_last = idx + 1 == block.stmts.len();
+                match stmt {
+                    Stmt::Expr(Expr::Return(r), _) => {
+                        if let Some(e) = &r.expr {
+                            out.push((**e).clone());
+                        }
+                    }
+                    Stmt::Expr(Expr::If(i), _) => {
+                        collect_returns(&i.then_branch, out);
+                        if let Some((_, els)) = &i.else_branch {
+                            match &**els {
+                                Expr::Block(b) => collect_returns(&b.block, out),
+                                Expr::If(inner) => {
+                                    let wrap = syn::Block {
+                                        brace_token: Default::default(),
+                                        stmts: vec![Stmt::Expr(
+                                            Expr::If(inner.clone()),
+                                            None,
+                                        )],
+                                    };
+                                    collect_returns(&wrap, out);
+                                }
+                                other => out.push(other.clone()),
+                            }
+                        }
+                    }
+                    Stmt::Expr(Expr::Block(b), _) => collect_returns(&b.block, out),
+                    // Trailing value of a branch block.
+                    Stmt::Expr(e, None) if is_last => out.push(e.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let mut rets = Vec::new();
+        collect_returns(&f.block, &mut rets);
+        if let Some(Stmt::Expr(e, None)) = f.block.stmts.last() {
+            // Trailing value, unless it is itself a return/if
+            // already collected.
+            if !matches!(e, Expr::Return(_) | Expr::If(_)) {
+                rets.push(e.clone());
+            }
+        }
+        if rets.is_empty() {
+            return false;
+        }
+        rets.iter().all(|r| {
+            let elem = match r {
+                Expr::Tuple(t) => t.elems.iter().nth(idx),
+                _ => None,
+            };
+            match elem {
+                Some(Expr::Binary(b)) => {
+                    matches!(b.op, BinOp::Shr(_) | BinOp::Div(_))
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn lower_for(&mut self, fl: &syn::ExprForLoop, env: &mut Env) -> Result<(), EmitError> {
         if let Expr::Range(r) = &*fl.expr {
             let start = match &r.start {
                 Some(s) => self
-                    .resolver
-                    .const_eval(s, &env.subst)
+                    .eval_const(s, env)
                     .ok_or_else(|| EmitError("for range start not constant".into()))?,
                 None => 0,
             };
             let (end, inclusive) = match &r.end {
                 Some(e) => {
-                    let v = self.resolver.const_eval(e, &env.subst).ok_or_else(|| {
+                    let v = self.eval_const(e, env).ok_or_else(|| {
                         EmitError(
                             "for range end is not constant (data-dependent bound is a named P1 hole unless over batch drain/len)"
                                 .into(),
@@ -10620,8 +13210,43 @@ impl<'w> Emitter<'w> {
 
 impl<'w> Emitter<'w> {
     pub fn infer_block_ty(&self, block: &syn::Block, env: &Env) -> Option<Ty> {
+        // Bind let-pattern locals from inferred initializer
+        // types first: an else block `{ let (e, m, ..) = f(..);
+        // (e, m) }` otherwise infers nothing and the if-join
+        // falls back to the literal branch's i32 tuple.
+        let mut env2 = env.clone();
+        fn bind(pat: &Pat, ty: &Ty, env: &mut Env) {
+            match pat {
+                Pat::Ident(id) => {
+                    env.locals.insert(
+                        id.ident.to_string(),
+                        Local { sv: String::new(), ty: ty.clone() },
+                    );
+                }
+                Pat::Tuple(t) => {
+                    if let Ty::Tuple(es) = ty {
+                        for (p, e) in t.elems.iter().zip(es.iter()) {
+                            bind(p, e, env);
+                        }
+                    }
+                }
+                Pat::Type(pt) => bind(&pt.pat, ty, env),
+                Pat::Paren(p) => bind(&p.pat, ty, env),
+                Pat::Reference(r) => bind(&r.pat, ty, env),
+                _ => {}
+            }
+        }
+        for stmt in &block.stmts {
+            if let Stmt::Local(l) = stmt {
+                if let Some(init) = &l.init {
+                    if let Some(ty) = self.infer_ty(&init.expr, &env2) {
+                        bind(&l.pat, &ty, &mut env2);
+                    }
+                }
+            }
+        }
         match block.stmts.last() {
-            Some(Stmt::Expr(e, None)) => self.infer_ty(e, env),
+            Some(Stmt::Expr(e, None)) => self.infer_ty(e, &env2),
             _ => None,
         }
     }
@@ -10637,6 +13262,7 @@ impl<'w> Emitter<'w> {
             locals: env.locals.clone(),
             aliases: env.aliases.clone(),
             const_locals: env.const_locals.clone(),
+            upper_bounds: env.upper_bounds.clone(),
             return_var: env.return_var.clone(),
             done_flag: env.done_flag.clone(),
             loop_flags: env.loop_flags.clone(),
@@ -10679,6 +13305,46 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    /// Declared return type of a helper/associated fn, with the
+    /// substitution seeded by the call turbofish and unified
+    /// from inferred argument types. Without this, a value
+    /// produced by a helper call inside an if/match/let with no
+    /// annotation inferred as unit and its branch assignments
+    /// were silently dropped (fp_round overflow-to-inf).
+    fn infer_sig_ret(
+        &self,
+        sig: &syn::Signature,
+        path: Option<&syn::Path>,
+        args: &[Expr],
+        env: &Env,
+    ) -> Option<Ty> {
+        let mut subst = env.subst.clone();
+        for g in sig_generic_names(sig) {
+            subst.types.remove(&g);
+            subst.consts.remove(&g);
+        }
+        let seed = self.turbofish_seed(sig, path, env);
+        subst.types.extend(seed.types);
+        subst.consts.extend(seed.consts);
+        let params: Vec<&Type> = sig
+            .inputs
+            .iter()
+            .filter_map(|i| match i {
+                syn::FnArg::Typed(t) => Some(&*t.ty),
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        for (pty, arg) in params.iter().zip(args.iter()) {
+            if let Some(at) = self.infer_ty(arg, env) {
+                unify_type(pty, &at, &mut subst, self);
+            }
+        }
+        match &sig.output {
+            syn::ReturnType::Default => Some(Ty::Unit),
+            syn::ReturnType::Type(_, t) => self.resolver.resolve_type(t, &subst).ok(),
+        }
+    }
+
     pub fn infer_ty(&self, e: &Expr, env: &Env) -> Option<Ty> {
         match e {
             Expr::Lit(l) => match &l.lit {
@@ -10707,6 +13373,33 @@ impl<'w> Emitter<'w> {
                         .bits_width(&p.path, &env.subst)
                         .map(|w| Ty::Bits { w });
                 }
+                if segs.len() >= 2 {
+                    let type_name = if segs[segs.len() - 2] == "Self" {
+                        env.self_type.clone().unwrap_or_default()
+                    } else {
+                        segs[segs.len() - 2].clone()
+                    };
+                    if let Some((ty, _)) = self.world.consts.get(&format!(
+                        "{type_name}::{}",
+                        segs.last().cloned().unwrap_or_default()
+                    ))
+                    {
+                        // `Self` declared type resolves to the
+                        // owning type.
+                        if let Type::Path(tp) = ty {
+                            if tp.path.is_ident("Self") {
+                                let owner = if segs[segs.len() - 2] == "Self" {
+                                    env.self_type.clone().unwrap_or_default()
+                                } else {
+                                    segs[segs.len() - 2].clone()
+                                };
+                                let t: Type = syn::parse_str(&owner).ok()?;
+                                return self.resolver.resolve_type(&t, &env.subst).ok();
+                            }
+                        }
+                        return self.resolver.resolve_type(ty, &env.subst).ok();
+                    }
+                }
                 if segs.len() == 1 {
                     let name = &segs[0];
                     if let Some(local) = env.locals.get(name) {
@@ -10731,6 +13424,35 @@ impl<'w> Emitter<'w> {
             Expr::Struct(s) => {
                 let name = path_last(&s.path);
                 let ty: Type = syn::parse_str(&name).ok()?;
+                // Generic parameters bind from field values, not
+                // from same-named caller subst entries:
+                // `PacketBeat { payload: self.chunks, .. }` is
+                // PacketBeat<[Option<T>; N], P> inside PackCL<T,P>.
+                if let Some(sd) = self.world.structs.get(&name) {
+                    let (type_params, const_params) =
+                        crate::parse::generic_params(&sd.generics);
+                    if !type_params.is_empty() || !const_params.is_empty() {
+                        let mut subst = env.subst.clone();
+                        for tp in &type_params {
+                            subst.types.remove(tp);
+                        }
+                        for cp in &const_params {
+                            subst.consts.remove(cp);
+                        }
+                        for fd in &sd.fields {
+                            if let Some(fv) = s.fields.iter().find(|f| {
+                                matches!(&f.member, syn::Member::Named(id) if id.to_string() == fd.name)
+                            }) {
+                                if let Some(ft) = self.infer_ty(&fv.expr, env) {
+                                    unify_type(&fd.ty, &ft, &mut subst, self);
+                                }
+                            }
+                        }
+                        if let Ok(t) = self.resolver.resolve_type(&ty, &subst) {
+                            return Some(t);
+                        }
+                    }
+                }
                 self.resolver.resolve_type(&ty, &env.subst).ok()
             }
             Expr::Cast(c) => self.resolver.resolve_type(&c.ty, &env.subst).ok(),
@@ -10768,6 +13490,11 @@ impl<'w> Emitter<'w> {
                                     t => t.clone(),
                                 }),
                                 Shape::Plain { ty, .. } => Some(ty.clone()),
+                                // Bare batch/next (array) value:
+                                // per-element snapshots (P5).
+                                Shape::Batch { .. } | Shape::Next { .. } => {
+                                    Some(field_full_ty(field))
+                                }
                                 _ => None,
                             };
                         }
@@ -10784,7 +13511,43 @@ impl<'w> Emitter<'w> {
             Expr::Index(ix) => {
                 if let Some((member, _)) = receiver_field(&ix.expr, env) {
                     if let Some(field) = self.model.field(&member) {
+                        // State/plain array field: apply one
+                        // index step per nesting level
+                        // (`self.lanes[i][a]`, `self.lane_valid[a]`).
+                        if let Shape::State { ty, .. } | Shape::Plain { ty, .. } =
+                            &field.shape
+                        {
+                            let mut steps = 1usize;
+                            let mut base = &*ix.expr;
+                            while let Expr::Index(inner) = base {
+                                steps += 1;
+                                base = &inner.expr;
+                            }
+                            let mut t = ty.clone();
+                            for _ in 0..steps {
+                                t = match t {
+                                    Ty::Array(elem, _) => match *elem {
+                                        Ty::Poison(inner) => *inner,
+                                        other => other,
+                                    },
+                                    _ => return None,
+                                };
+                            }
+                            return Some(t);
+                        }
                         return match &field.shape {
+                            // Bare batch-array element snapshot
+                            // (P5); batches[i][j] entry read and
+                            // single-batch entry read are elem.
+                            Shape::Batch { elem, cap, single, .. }
+                                if !single
+                                    && !matches!(&*ix.expr, Expr::Index(_)) =>
+                            {
+                                Some(Ty::Batch(
+                                    Box::new(elem.clone()),
+                                    *cap,
+                                ))
+                            }
                             Shape::Pending { elem, .. }
                             | Shape::Batch { elem, .. }
                             | Shape::Next { elem, .. } => Some(elem.clone()),
@@ -10821,18 +13584,21 @@ impl<'w> Emitter<'w> {
                     .else_branch
                     .as_ref()
                     .and_then(|(_, e)| self.infer_ty(e, env));
-                // An unsuffixed literal branch (`if c { 0 } else
-                // { v }`) takes the other branch's type in Rust.
+                // Branch types join: an unsuffixed literal branch
+                // (`if c { 0 } else { v }`, `(0, 0)` vs `(e, m)`)
+                // takes the other branch's type in Rust; taking
+                // the literal branch's i32 default truncated the
+                // u128 mantissa in fp_addmul's `(ea, ma)` select.
                 match (then_ty, else_ty) {
-                    (Some(Ty::Int { w: 32, signed: true }), Some(other))
-                        if other != Ty::Int { w: 32, signed: true } =>
-                    {
-                        Some(other)
-                    }
+                    (Some(a), Some(b)) => Some(join_ty(&a, &b)),
                     (then_ty, else_ty) => then_ty.or(else_ty),
                 }
             }
-            Expr::Match(m) => m.arms.iter().find_map(|a| self.infer_ty(&a.body, env)),
+            Expr::Match(m) => m
+                .arms
+                .iter()
+                .filter_map(|a| self.infer_ty(&a.body, env))
+                .reduce(|a, b| join_ty(&a, &b)),
             Expr::Block(b) => self.infer_block_ty(&b.block, env),
             Expr::Call(c) => {
                 if let Expr::Path(p) = &*c.func {
@@ -10864,6 +13630,74 @@ impl<'w> Emitter<'w> {
                                 .ok();
                         }
                     }
+                    let args: Vec<Expr> = c.args.iter().cloned().collect();
+                    let last = segs.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                    // Bits::<N>::from_u64/zero/ones constructors.
+                    if matches!(
+                        last.as_str(),
+                        "from_u64" | "from_u128" | "from_bool" | "zero" | "ones"
+                    ) && segs.iter().any(|s| s.ident == "Bits")
+                    {
+                        return self
+                            .resolver
+                            .bits_width(&p.path, &env.subst)
+                            .map(|w| Ty::Bits { w });
+                    }
+                    // Enum tuple variant (unique enum containing it).
+                    {
+                        let mut cands: Vec<String> = Vec::new();
+                        if segs.len() >= 2 {
+                            let ename = segs[segs.len() - 2].ident.to_string();
+                            if self.world.enums.contains_key(&ename) {
+                                cands.push(ename);
+                            }
+                        }
+                        if cands.is_empty() {
+                            for (ename, ed) in &self.world.enums {
+                                if ed.variants.iter().any(|(n, _)| *n == last) {
+                                    cands.push(ename.clone());
+                                }
+                            }
+                        }
+                        if cands.len() == 1 {
+                            let ty: Type = syn::parse_str(&cands[0]).ok()?;
+                            if let Ok(t) = self.resolver.resolve_type(&ty, &env.subst) {
+                                return Some(t);
+                            }
+                        }
+                    }
+                    // Tuple struct construction.
+                    if segs.len() == 1 && self.world.structs.contains_key(&last) {
+                        let ty: Type = syn::parse_str(&last).ok()?;
+                        if let Ok(t) = self.resolver.resolve_type(&ty, &env.subst) {
+                            return Some(t);
+                        }
+                    }
+                    // Associated helper Type::f / Self::f.
+                    if segs.len() >= 2 {
+                        let type_name = if segs[segs.len() - 2].ident == "Self" {
+                            env.self_type.clone().unwrap_or_default()
+                        } else {
+                            segs[segs.len() - 2].ident.to_string()
+                        };
+                        if let Some(m) = self
+                            .world
+                            .methods_of(&type_name)
+                            .into_iter()
+                            .find(|m| m.name == last && matches!(m.kind, MethodKind::Plain))
+                        {
+                            return self.infer_sig_ret(&m.sig, Some(&p.path), &args, env);
+                        }
+                    }
+                    // Free helper fn (incl. cross-module pure call).
+                    let qual = segs
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    if let Some(f) = self.world.find_fn_in(&qual, &env.body_id) {
+                        return self.infer_sig_ret(&f.sig, Some(&p.path), &args, env);
+                    }
                 }
                 None
             }
@@ -10874,6 +13708,49 @@ impl<'w> Emitter<'w> {
                     | "is_init" | "rdy" => return Some(Ty::Bool),
                     "len" | "capacity" | "count" => return Some(Ty::Usize),
                     _ => {}
+                }
+                // collect::<Target>() infers the target; a bare
+                // collect() infers nothing (annotation decides).
+                if method == "collect" {
+                    return mc.turbofish.as_ref().and_then(|tf| {
+                        tf.args.iter().find_map(|a| match a {
+                            syn::GenericArgument::Type(t)
+                                if !matches!(t, Type::Infer(_)) =>
+                            {
+                                self.resolver
+                                    .resolve_type(t, &env.subst)
+                                    .ok()
+                            }
+                            _ => None,
+                        })
+                    });
+                }
+                // Poison state/plain field get/is_init
+                // (`self.param_state.get()`, `self.mem[a].get()`).
+                if matches!(method.as_str(), "get" | "is_init") {
+                    if let Some((member, _)) = receiver_field(&mc.receiver, env) {
+                        if let Some(field) = self.model.field(&member) {
+                            if let Shape::State { ty, .. } | Shape::Plain { ty, .. } =
+                                &field.shape
+                            {
+                                let inner = match ty {
+                                    Ty::Poison(e) => Some((**e).clone()),
+                                    Ty::Array(elem, _) => match &**elem {
+                                        Ty::Poison(e) => Some((**e).clone()),
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                                if let Some(inner) = inner {
+                                    return Some(if method == "is_init" {
+                                        Ty::Bool
+                                    } else {
+                                        inner
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 // self.<field>[i].<method>(..) mechanism results.
                 if let Some((member, _)) = receiver_field(&mc.receiver, env) {
@@ -10892,11 +13769,76 @@ impl<'w> Emitter<'w> {
                             (Shape::Batch { elem, cap, .. }, "drain") => {
                                 Some(Ty::Drain(Box::new(elem.clone()), *cap))
                             }
-                            (Shape::Batch { elem, cap, .. }, "as_slice") => {
+                            (Shape::Batch { elem, cap, single, .. }, "as_slice")
+                                if *single
+                                    || !matches!(
+                                        &*mc.receiver,
+                                        Expr::Field(_)
+                                    ) =>
+                            {
                                 Some(Ty::Slice(Box::new(elem.clone()), *cap))
                             }
-                            (Shape::Batch { elem, cap, .. }, "iter") => {
+                            (Shape::Batch { elem, cap, single, .. }, "iter")
+                                if *single
+                                    || !matches!(
+                                        &*mc.receiver,
+                                        Expr::Field(_)
+                                    ) =>
+                            {
                                 Some(Ty::Iter(Box::new(elem.clone()), *cap))
+                            }
+                            // Whole-array batch/next snapshot
+                            // reads (P5): receiver is the array
+                            // field itself, not an element.
+                            (Shape::Batch { elem, cap, len, single }, m)
+                                if !single
+                                    && matches!(
+                                        &*mc.receiver,
+                                        Expr::Field(_)
+                                    ) =>
+                            {
+                                let batch_ty = Ty::Batch(
+                                    Box::new(elem.clone()),
+                                    *cap,
+                                );
+                                match m {
+                                    "iter" | "into_iter" => Some(Ty::Iter(
+                                        Box::new(batch_ty),
+                                        *len,
+                                    )),
+                                    "as_slice" => Some(Ty::Slice(
+                                        Box::new(batch_ty),
+                                        *len,
+                                    )),
+                                    "first" | "last" | "get" => {
+                                        Some(Ty::Option(Box::new(batch_ty)))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            (Shape::Next { elem, len, single, .. }, m)
+                                if !single
+                                    && matches!(
+                                        &*mc.receiver,
+                                        Expr::Field(_)
+                                    ) =>
+                            {
+                                let next_ty =
+                                    Ty::Next(Box::new(elem.clone()));
+                                match m {
+                                    "iter" | "into_iter" => Some(Ty::Iter(
+                                        Box::new(next_ty),
+                                        *len,
+                                    )),
+                                    "as_slice" => Some(Ty::Slice(
+                                        Box::new(next_ty),
+                                        *len,
+                                    )),
+                                    "first" | "last" | "get" => {
+                                        Some(Ty::Option(Box::new(next_ty)))
+                                    }
+                                    _ => None,
+                                }
                             }
                             (Shape::Caller { ret, .. }, "call") => Some(ret.clone()),
                             (Shape::Caller { ret, .. }, "try_call") => {
@@ -11013,15 +13955,92 @@ impl<'w> Emitter<'w> {
                 }
                 // Value methods with obvious result types.
                 match method.as_str() {
-                    "unwrap" => match self.infer_ty(&mc.receiver, env) {
-                        Some(Ty::Option(elem)) => Some(*elem),
+                    "unwrap" | "unwrap_or" | "expect" => {
+                        match self.infer_ty(&mc.receiver, env) {
+                            Some(Ty::Option(elem)) => Some(*elem),
+                            _ => None,
+                        }
+                    }
+                    "to_u64" => Some(Ty::Int {
+                        w: 64,
+                        signed: false,
+                    }),
+                    "to_u128" => Some(Ty::Int {
+                        w: 128,
+                        signed: false,
+                    }),
+                    "to_i128" => Some(Ty::Int {
+                        w: 128,
+                        signed: true,
+                    }),
+                    "to_bool" | "is_zero" => Some(Ty::Bool),
+                    "width" => Some(Ty::Usize),
+                    // Bits width-changing methods: turbofish M
+                    // (literal or bare const ident).
+                    "zext" | "sext" | "sign_extend" | "slice" => mc
+                        .turbofish
+                        .as_ref()
+                        .and_then(|tf| tf.args.first())
+                        .and_then(|a| match a {
+                            syn::GenericArgument::Const(e) => {
+                                self.resolver.const_eval(e, &env.subst)
+                            }
+                            syn::GenericArgument::Type(Type::Path(tp))
+                                if tp.path.segments.len() == 1 =>
+                            {
+                                let name = tp.path.segments[0].ident.to_string();
+                                env.subst
+                                    .consts
+                                    .get(&name)
+                                    .or_else(|| self.cfg.const_params.get(&name))
+                                    .map(|v| *v as i128)
+                            }
+                            _ => None,
+                        })
+                        .map(|m| Ty::Bits { w: m as u32 }),
+                    "concat" => {
+                        let a = self.infer_ty(&mc.receiver, env)?;
+                        let b = mc.args.first().and_then(|x| self.infer_ty(x, env))?;
+                        match (a, b) {
+                            (Ty::Bits { w: x }, Ty::Bits { w: y }) => {
+                                Some(Ty::Bits { w: x + y })
+                            }
+                            _ => None,
+                        }
+                    }
+                    "get" => match self.infer_ty(&mc.receiver, env) {
+                        Some(Ty::Bits { .. }) => Some(Ty::Bool),
+                        Some(Ty::Array(elem, _)) => Some(Ty::Option(elem)),
                         _ => None,
                     },
-                    "unwrap_or" => match self.infer_ty(&mc.receiver, env) {
-                        Some(Ty::Option(elem)) => Some(*elem),
-                        _ => None,
-                    },
-                    _ => self.infer_ty(&mc.receiver, env),
+                    // Plain method on a struct/enum value:
+                    // declared return type.
+                    _ => {
+                        if let Some(rt) = self.infer_ty(&mc.receiver, env) {
+                            let tname = match &rt {
+                                Ty::Struct { name, .. } | Ty::Enum { name, .. } => {
+                                    Some(name.clone())
+                                }
+                                _ => None,
+                            };
+                            if let Some(tname) = tname {
+                                if let Some(m) = self
+                                    .world
+                                    .methods_of(&tname)
+                                    .into_iter()
+                                    .find(|m| {
+                                        m.name == method
+                                            && matches!(m.kind, MethodKind::Plain)
+                                    })
+                                {
+                                    let args: Vec<Expr> =
+                                        mc.args.iter().cloned().collect();
+                                    return self.infer_sig_ret(&m.sig, None, &args, env);
+                                }
+                            }
+                        }
+                        self.infer_ty(&mc.receiver, env)
+                    }
                 }
             }
             _ => None,

@@ -467,7 +467,11 @@ fn descriptor_path(func: &Expr) -> Option<TokenStream2> {
 /// (`Cursor::At(idx)` — payload enums in either spelling, tuple or
 /// struct variant), and tuple structs (`Point(x, y)`); the driver
 /// verifies the resolved target really is a constructor, not a
-/// capitalized function. Anything
+/// capitalized function. Plain-data runtime constructors are
+/// likewise exempt: `Bits<N>` (§1) and the local
+/// `PendingBatch::new`/`::default` / `Poison::uninit` /
+/// `Default::default` forms the SV emitter lowers with packed
+/// occupancy/init bits. Anything
 /// else — a bare free function, a bare `Msg::decode(...)`, `std::...`,
 /// a closure variable — is rejected: the helper must be macro-visible,
 /// and the path shape is what makes that a syntactic question. (Before
@@ -486,6 +490,31 @@ fn check_call_target(func: &Expr) -> Option<Error> {
             }
             if segs.len() == 2 && segs[0] == "Bits" {
                 return None; // Bits<N> constructors: plain-data value construction (§1)
+            }
+            // Local PendingBatch/Poison construction (§1/§2): the
+            // emitter lowers these values with packed occupancy /
+            // init bits (SV P4), so a checked body may mint one as a
+            // fixed-size temporary, exactly as it mints Bits<N>.
+            // Admitted spellings mirror the emitter's constructor
+            // forms, any module prefix included
+            // (`ratchet::PendingBatch::new()`): PendingBatch::new /
+            // ::default, Poison::uninit, and Default::default (the
+            // batch form; Poison has no Default impl). Name-based
+            // like Bits: a local type spelled PendingBatch whose
+            // `new` is an unchecked body is the syntactic ceiling —
+            // the driver recurses the resolved local call and
+            // rejects static/interior-mutability effects, and its
+            // temporaries walk rejects a heap/interior-mutability
+            // result type (so Default::default cannot launder a
+            // Vec/Box/RefCell temporary past the driver).
+            if segs.len() >= 2 {
+                let (ty, ctor) = (&segs[segs.len() - 2], segs[segs.len() - 1].as_str());
+                if (ty == "PendingBatch" && matches!(ctor, "new" | "default"))
+                    || (ty == "Poison" && ctor == "uninit")
+                    || (ty == "Default" && ctor == "default")
+                {
+                    return None;
+                }
             }
             err(format!(
                 "purity (§2): call `{}` in a CL body must be spelled \
@@ -525,8 +554,15 @@ const READ_METHODS: &[&str] = &[
     "ilog2", "count_ones", "count_zeros", "leading_zeros",
     "trailing_zeros", "rotate_left", "rotate_right", "swap_bytes",
     "to_be", "to_le", "from_be", "from_le",
-    // container / slice queries
-    "len", "is_empty", "contains", "starts_with", "ends_with", "first",
+    // container / slice queries. `is_full`/`capacity` are the
+    // PendingBatch occupancy queries (§1 ruling A) and `is_init`
+    // the Poison init test, admitted on plain locals exactly as
+    // `len`/`is_empty`/`get` already were; on a `self` field they
+    // charge control/get reads in the Deriver arm below, never
+    // this plain-value tier. `size_hint` is the drain/iter
+    // snapshot query the emitter lowers.
+    "len", "is_empty", "is_full", "capacity", "is_init", "size_hint",
+    "contains", "starts_with", "ends_with", "first",
     "last", "get", "as_slice", "iter",
     // Option / Result queries
     "is_some", "is_none", "is_ok", "is_err", "unwrap", "expect",
@@ -550,7 +586,14 @@ const READ_METHODS: &[&str] = &[
 /// (never on a `self` field or the tracked parameter, where the
 /// mutation would be invisible to the derived summary).
 const LOCAL_MUT_METHODS: &[&str] = &[
-    "push", "pop", "insert", "remove", "clear", "truncate", "extend",
+    // `drain` is the local PendingBatch consume (§1 ruling A) and
+    // `next` advances a local drain/iter snapshot; both mutate
+    // only the plain local receiver, like `push`/`clear`. On a
+    // `self` field drain charges the consume-write in the Deriver
+    // arm below (this tier is never reached for field receivers,
+    // and a self-rooted deep path gets the read tier only).
+    "push", "pop", "insert", "remove", "clear", "drain", "next",
+    "truncate", "extend",
     "append", "sort", "sort_by_key", "reverse", "swap", "fill", "resize",
     "retain", "dedup", "set", // Bits<N>::set on a plain local (§1)
 ];
@@ -972,7 +1015,9 @@ impl Deriver {
                         "take" => {
                             Derived::push_unique(&mut self.d.takes, (field, elem));
                         }
-                        "get" => {
+                        // Poison get / init test (§1): both read the
+                        // state cell, so both charge a get.
+                        "get" | "is_init" => {
                             Derived::push_unique(&mut self.d.gets, (field, elem));
                         }
                         "call" | "try_call" | "rdy" => {
@@ -1759,6 +1804,37 @@ fn while_is_bounded(cond: &Expr) -> bool {
     }
 }
 
+/// A range bound with a statically evident value: a literal, a
+/// const / const-generic path (SCREAMING, `Type::CONST`, or a
+/// single uppercase letter), or arithmetic/casts over those. A
+/// field read (`self.n`), a local, or a call (`batch.len()`) is
+/// data-dependent: the emitter unrolls only const ranges and
+/// batch drain/as_slice/iter views, so a data-dependent range
+/// bound is a named subset exclusion, not a silent truncation.
+fn range_bound_is_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Path(p) => match p.path.segments.last() {
+            Some(seg) => {
+                let n = seg.ident.to_string();
+                is_screaming(&n)
+                    || (n.len() == 1
+                        && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    || (p.path.segments.len() >= 2 && is_capitalized(&n))
+            }
+            None => false,
+        },
+        Expr::Paren(p) => range_bound_is_const(&p.expr),
+        Expr::Group(g) => range_bound_is_const(&g.expr),
+        Expr::Unary(u) => range_bound_is_const(&u.expr),
+        Expr::Binary(b) => {
+            range_bound_is_const(&b.left) && range_bound_is_const(&b.right)
+        }
+        Expr::Cast(c) => range_bound_is_const(&c.expr),
+        _ => false,
+    }
+}
+
 struct SynthWalker<'a> {
     method: &'a str,
     scan: SynthScan,
@@ -1850,6 +1926,28 @@ impl SynthWalker<'_> {
                 self.block(&w.body);
             }
             Expr::ForLoop(f) => {
+                if let Expr::Range(r) = &*f.expr {
+                    let start_ok = r
+                        .start
+                        .as_deref()
+                        .map(range_bound_is_const)
+                        .unwrap_or(true);
+                    let end_ok = r
+                        .end
+                        .as_deref()
+                        .map(range_bound_is_const)
+                        .unwrap_or(false);
+                    if !start_ok || !end_ok {
+                        self.scan.findings.push(format!(
+                            "data-dependent `for` range bound in synth action `{}`; \
+                             the loop must unroll statically — spell a const range, \
+                             a fixed array, or batch drain/as_slice/iter (live \
+                             occupancy rides the packed count, capacity is the \
+                             static bound)",
+                            self.method
+                        ));
+                    }
+                }
                 self.expr(&f.expr);
                 self.block(&f.body);
             }
@@ -4416,7 +4514,15 @@ impl PureWalk<'_> {
                         ),
                     ));
                 }
-                if self.is_tracked(&mc.receiver) {
+                let tracked_recv = self.tracked_root(&mc.receiver);
+                if tracked_recv {
+                    // Rooted at the tracked parameter through
+                    // index/field/deref steps (`a[i].set(..)`,
+                    // `(*batch).push(..)`): the op charges the
+                    // tracked field exactly as the bare-parameter
+                    // form does. (Exact-path-only matching left
+                    // indexed batch/poison ops uncharged once the
+                    // plain-local tier admitted their names.)
                     let op = match method.as_str() {
                         "set" => Some("Set"),
                         // Batch ops (§1 ruling A) through the tracked
@@ -4433,8 +4539,12 @@ impl PureWalk<'_> {
                         "consumed" => Some("ConsumedTest"),
                         "peek_mut" => Some("PayloadWrite"),
                         "take" => Some("Take"),
-                        "get" => Some("Get"),
+                        "get" | "is_init" => Some("Get"),
                         _ if is_read_method(&method) => Some("Read"),
+                        // Any other mutating container method rooted
+                        // at the tracked parameter is a whole-field
+                        // write charge, not an invisible mutation.
+                        _ if is_local_mut_method(&method) => Some("Write"),
                         _ => None,
                     };
                     match op {
@@ -4480,6 +4590,26 @@ impl PureWalk<'_> {
                         ));
                     }
                     self.expr(&mc.receiver, false)?;
+                }
+                // Index expressions inside a tracked receiver
+                // (`a[pure::idx()].set(..)`) are checked like any
+                // other subexpression. (A plain receiver was
+                // already walked whole above.)
+                if tracked_recv {
+                    let mut recv = &*mc.receiver;
+                    loop {
+                        match recv {
+                            Expr::Index(ix) => {
+                                self.expr(&ix.index, false)?;
+                                recv = &ix.expr;
+                            }
+                            Expr::Field(f) => recv = &f.base,
+                            Expr::Paren(p) => recv = &p.expr,
+                            Expr::Group(g) => recv = &g.expr,
+                            Expr::Unary(u) => recv = &u.expr,
+                            _ => break,
+                        }
+                    }
                 }
                 for a in &mc.args {
                     self.call_arg(a, None)?;
@@ -5432,6 +5562,164 @@ mod tests {
     }
 
     #[test]
+    fn local_batch_poison_construction_and_ops_accepted() {
+        // SV P4 emitter lowers local PendingBatch/Poison values
+        // (packed occupancy/init); the purity whitelist admits
+        // minting and operating on them as fixed-size temporaries
+        // in action bodies, guards' bodies, component pure
+        // methods, and #[cl_pure] helpers.
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[callee(rdy = {
+                    let mut g: PendingBatch<u64, 4> = PendingBatch::new();
+                    g.push(0);
+                    self.batch.len() + g.len() < 5
+                })]
+                pub fn recv(&mut self, v: u64) -> u64 {
+                    let mut b: PendingBatch<u64, 4> = PendingBatch::new();
+                    b.push(v);
+                    let mut c = PendingBatch::<u64, 2>::default();
+                    c.push(b[0]);
+                    let mut d: PendingBatch<u64, 2> = Default::default();
+                    d.push(c[0]);
+                    let mut e: PendingBatch<u64, 2> =
+                        ratchet::PendingBatch::new();
+                    e.push(d[0]);
+                    let meta = b.len() as u64
+                        + b.capacity() as u64
+                        + if b.is_empty() { 1 } else { 0 }
+                        + if b.is_full() { 2 } else { 0 }
+                        + if e.is_full() { 4 } else { 0 };
+                    let slice_sum = b.as_slice()[0];
+                    let iter_sum = b
+                        .iter()
+                        .copied()
+                        .fold(0u64, |acc, x| acc.wrapping_add(x));
+                    let mut drained = b.drain();
+                    let first = drained.next().unwrap_or(0);
+                    let rest = drained.count() as u64;
+                    c.clear();
+                    let mut p: Poison<u64> = Poison::uninit();
+                    let was_init = p.is_init();
+                    p.set(v.wrapping_add(1));
+                    let mut a = [Poison::<u64>::uninit(), Poison::uninit()];
+                    a[0].set(p.get());
+                    a[1].set(if a[0].is_init() { a[0].get() } else { 0 });
+                    self.batch.push(v);
+                    meta + slice_sum + iter_sum + first + rest
+                        + if was_init { 8 } else { 0 }
+                        + a[1].get()
+                }
+                #[once]
+                pub fn up(&mut self) {
+                    let mut b: PendingBatch<u64, 2> = PendingBatch::new();
+                    b.push(self.x);
+                    for v in b.drain() {
+                        self.x_next.set(v);
+                    }
+                    let mut p = Poison::<u64>::uninit();
+                    p.set(self.x);
+                    if p.is_init() {
+                        self.x_next.set(p.get());
+                    }
+                }
+                pub fn helper(&self, v: u64) -> u64 {
+                    let mut b: PendingBatch<u64, 2> = PendingBatch::new();
+                    b.push(v);
+                    let mut p: Poison<u64> = Poison::uninit();
+                    p.set(b[0]);
+                    p.get()
+                }
+            }
+        ))
+        .expect("parse");
+        expand_impl(&item).expect("local batch/poison in bodies ok");
+
+        // #[cl_pure] helpers mint, return, and operate on locals,
+        // including indexed tracked-parameter element ops.
+        let m: syn::ItemMod = syn::parse2(quote!(
+            pub mod pure {
+                pub fn empty_batch() -> PendingBatch<u64, 4> {
+                    PendingBatch::new()
+                }
+                pub fn poison_array() -> [Poison<u64>; 2] {
+                    [Poison::uninit(), Poison::uninit()]
+                }
+                pub fn digest(v: u64) -> u64 {
+                    let mut b = empty_batch();
+                    b.push(v);
+                    let mut a = poison_array();
+                    a[0].set(b[0]);
+                    let mut d = b.drain();
+                    d.next().unwrap_or(0) + a[0].get()
+                        + if a[1].is_init() { 1 } else { 0 }
+                        + if b.is_full() { 2 } else { 0 }
+                        + b.capacity() as u64
+                }
+                pub fn fill(a: &mut [Poison<u64>; 2], v: u64) -> u64 {
+                    a[0].set(v);
+                    a[1].set(a[0].get());
+                    if a[1].is_init() { a[1].get() } else { 0 }
+                }
+                pub fn drain_all(b: &mut PendingBatch<u64, 4>) -> u64 {
+                    let n = b.len() as u64 + b.capacity() as u64
+                        + if b.is_full() { 1 } else { 0 };
+                    b.drain().fold(n, |acc, x| acc.wrapping_add(x))
+                }
+            }
+        ))
+        .expect("parse mod");
+        let out = expand_pure(&m).expect("local batch/poison in pure ok").to_string();
+        // Indexed tracked ops charge the tracked field (Set/Get),
+        // they do not fall through the plain-local tier uncharged.
+        assert!(out.contains("HelperOp :: Set"), "{out}");
+        assert!(out.contains("HelperOp :: Get"), "{out}");
+        assert!(out.contains("HelperOp :: Drain"), "{out}");
+        assert!(out.contains("HelperOp :: ControlTest"), "{out}");
+    }
+
+    #[test]
+    fn local_batch_poison_escape_spellings_still_rejected() {
+        // Widening construction does not admit escape/storage
+        // channels: heap boxing, Vec minting, statics, and
+        // unchecked associated constructors stay rejected by name.
+        for body in [
+            "let mut b: PendingBatch<u64, 2> = PendingBatch::new(); \
+             b.push(self.x); let _boxed = Box::new(b);",
+            "let mut b: PendingBatch<u64, 2> = PendingBatch::new(); \
+             b.push(self.x); let mut v = Vec::new(); v.push(b);",
+            "let mut p: Poison<u64> = Poison::uninit(); \
+             p.set(self.x); SAVED.store(p.get());",
+            "let _b = PendingBatch::evil();",
+            "let _p = Poison::new();",
+            "let _n = Next::new();",
+            "let _s = Pending::new();",
+        ] {
+            let src = format!(
+                "impl C {{ #[once] pub fn up(&mut self) {{ {body} }} }}"
+            );
+            let item: ItemImpl = syn::parse_str(&src).expect("parse");
+            let msg = expand_impl(&item).expect_err("must reject").to_string();
+            assert!(
+                msg.contains("purity"),
+                "{body}: {msg}"
+            );
+        }
+        // Same in a #[cl_pure] helper.
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub fn f(v: u64) -> u64 {
+                    let mut b: PendingBatch<u64, 2> = PendingBatch::new();
+                    b.push(v);
+                    let _boxed = Box::new(b);
+                    v
+                }
+            }
+        ));
+        assert!(msg.contains("pure::foo"), "{msg}");
+    }
+
+    #[test]
     fn impure_closure_rejected() {
         let msg = impl_err(quote!(
             impl C {
@@ -6106,6 +6394,45 @@ mod tests {
         // call-graph check (fixture synth-recursion).
         assert!(out.contains("__CL_SYNTH_up_2"), "{out}");
         assert!(!out.contains("__CL_SYNTH_up_3"), "{out}");
+    }
+
+    #[test]
+    fn synth_data_dependent_for_range_finding() {
+        // Data-dependent range bounds are a named subset
+        // exclusion (static unroll only); const ranges, const
+        // generics, and batch drain views produce no finding.
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    for i in 0..self.n {
+                        self.x += i as u64;
+                    }
+                    for i in 0..4 {
+                        self.x += i as u64;
+                    }
+                    for i in 0..N {
+                        self.x += i as u64;
+                    }
+                    for i in 0..MAX_ENTRIES {
+                        self.x += i as u64;
+                    }
+                    for v in self.batch.drain() {
+                        self.x += v;
+                    }
+                    while self.flag {
+                        self.x -= 1;
+                    }
+                }
+            }
+        ))
+        .expect("parse impl");
+        let out = expand_impl(&item).expect("expansion ok").to_string();
+        assert!(out.contains("data-dependent `for` range bound"), "{out}");
+        assert!(out.contains("unbounded `while`"), "{out}");
+        // Exactly two findings (data range + unbounded while).
+        assert!(out.contains("__CL_SYNTH_up_1"), "{out}");
+        assert!(!out.contains("__CL_SYNTH_up_2"), "{out}");
     }
 
     #[test]

@@ -143,7 +143,27 @@ repeated caller-site per-instance groups are closed in the
 emitter/driver (ledger §Named holes); residuals stay named
 there (collect/sum/product, zero-length caller array, blackbox
 mutual-exclusion obligation, CL purity whitelist widening for
-local batch/Poison construction). The exploration
+local batch/Poison construction).
+P5 named-holes status (2026-12-22): collect terminals lower
+(bounded array/batch/snapshot + ()/Option<()>; collect_len
+faults), sum/product stay named matching CL (not
+whitelist-admitted, profile-flip); whole-array batch/next
+iter/as_slice/first/last/get + bare element/array snapshots
+lower; sim.add-less registration inferred at unambiguous
+handle uses (ambiguous = named error with fix); D1 unmarked
+mixed diagnostic names path + fixes, D1 not weakened; CL
+purity whitelist admits local PendingBatch/Poison
+construction (fixtures 44/44); tranche 7-13+/RAM/arith
+blocks in SV corpus (tests/corpus_p5.rs, 76 tests) — corpus
+found and fixed FIR emitter panic (128-bit bound overflow)
+and fp_round overflow divergence (helper-call return
+inference), plus turbofish/type-inference/unroll-bound/
+cross-module-pure/associated-const/generic-default/macro-twin
+classes, all moved to Verilator+Icarus equivalence. Remaining
+named: sum/product, heap collect targets, zero-length caller
+array, blackbox mutual-exclusion obligation, float/char/str/
+Box/Vec storage, match guards, recursion, data-dependent
+bounds, usize index domain (clean-rejection fixtures). The exploration
 questions below are kept as the record of what was asked; answers
 are in the report.
 

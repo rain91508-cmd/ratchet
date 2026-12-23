@@ -25,12 +25,20 @@
 //! fields identify child instances), and `bind`/`bind_declared`
 //! calls, with `for` loops unrolled when bounds are elaboration
 //! constants — or supplied explicitly via `DesignConfig::binds`
-//! when the wiring code is not in the supplied sources. Anything
-//! the parser cannot resolve is a named error, never a silent
-//! skip: conditional wiring, instances created without `sim.add`,
-//! unassigned child fields, duplicate binds, and two callers
-//! bound to one callee (unique-calling-action rule) all fail
-//! naming the site.
+//! when the wiring code is not in the supplied sources. An
+//! instance created without `sim.add` is registered by inference
+//! when its use as a handle is unambiguous — assigned to a
+//! `CompHandle` field (directly, via a local, `Some(..)`, an
+//! array/`Vec` element, or a construct argument), or used as a
+//! `bind` endpoint — and noted in `EmittedDesign::notes`;
+//! identity is tracked per creation site evaluation, so aliasing
+//! the same local shares one instance exactly like a handle.
+//! Anything the parser cannot resolve is a named error, never a
+//! silent skip: conditional wiring, a created instance that is
+//! never used as a handle, unassigned child fields, duplicate
+//! binds, and two callers bound to one callee
+//! (unique-calling-action rule) all fail naming the site and
+//! the fix spelling.
 
 use crate::lower::{caller_sites_in, emit_component, type_head, Resolver, Subst};
 use crate::parse::{generic_params, FieldClass, MethodKind, StructDef, World};
@@ -71,6 +79,10 @@ enum ArgVal {
     /// config. The hint names the local/field it was bound to,
     /// for errors targeting the absent child.
     Absent(Option<String>),
+    /// Created but not yet registered, passed as a construct
+    /// argument; registration is inferred where the receiving
+    /// construct assigns it to a handle field / bind endpoint.
+    Pending(PendingInst),
     Const(i128),
     Unknown,
 }
@@ -89,7 +101,13 @@ enum Val {
 
 #[derive(Clone)]
 struct PendingInst {
+    /// Creation identity: clones/aliases of one evaluated
+    /// creation share it, so inferred registration dedups to a
+    /// single instance (handle aliasing semantics).
+    id: u64,
     component: String,
+    /// Scope instance whose construct evaluated the creation.
+    owner: usize,
     type_args: Vec<Type>,
     const_args: Vec<Expr>,
     args: Vec<ArgVal>,
@@ -119,6 +137,9 @@ struct Inst {
     absent_fields: BTreeMap<String, String>,
     captured_config: BTreeMap<String, String>,
     inferred_lengths: BTreeMap<String, usize>,
+    /// Created without `sim.add`; registration was inferred
+    /// from an unambiguous handle use (noted at emission).
+    inferred: bool,
     external: bool,
     expanded: bool,
     cfg: EmitConfig,
@@ -139,6 +160,7 @@ impl Inst {
             absent_fields: BTreeMap::new(),
             captured_config: BTreeMap::new(),
             inferred_lengths: BTreeMap::new(),
+            inferred: false,
             external: false,
             expanded: false,
             cfg: EmitConfig::new(component),
@@ -443,6 +465,8 @@ struct ChildField {
     const_args: Vec<Expr>,
     len: Option<usize>,
     single: bool,
+    /// `Option<CompHandle<..>>`: presence is topology config.
+    is_option: bool,
 }
 
 struct Elab<'w> {
@@ -454,6 +478,13 @@ struct Elab<'w> {
     /// Expanded caller-instance counts, keyed by (instance,
     /// field, the instance's method_sites at count time).
     caller_count_cache: HashMap<(usize, String, Vec<(String, usize)>), usize>,
+    /// Next pending-creation identity.
+    next_pending: u64,
+    /// Every non-self creation evaluated, for the
+    /// never-used-as-a-handle diagnostic.
+    pending_created: Vec<PendingInst>,
+    /// Pending creation identity -> registered instance id.
+    pending_registered: HashMap<u64, usize>,
 }
 
 pub fn emit_design(world: &World, cfg: &DesignConfig) -> Result<EmittedDesign, EmitError> {
@@ -464,11 +495,15 @@ pub fn emit_design(world: &World, cfg: &DesignConfig) -> Result<EmittedDesign, E
         binds: Vec::new(),
         notes: Vec::new(),
         caller_count_cache: HashMap::new(),
+        next_pending: 0,
+        pending_created: Vec::new(),
+        pending_registered: HashMap::new(),
     };
     let mut top = Inst::new(&cfg.top.component, None);
     top.cfg = cfg.top.clone();
     elab.insts.push(top);
     elab.expand(0)?;
+    elab.check_unregistered_pending()?;
     for spec in &cfg.binds {
         let caller = elab.resolve_spec_endpoint(&spec.caller)?;
         let callee = elab.resolve_spec_endpoint(&spec.callee)?;
@@ -487,6 +522,93 @@ impl<'w> Elab<'w> {
                 "component `{component}` not found in supplied sources"
             ))
         })
+    }
+
+    /// Record one evaluated `Comp::construct(..)` /
+    /// `Comp::cl_new(..)` creation (not yet registered).
+    fn new_pending(
+        &mut self,
+        component: String,
+        owner: usize,
+        type_args: Vec<Type>,
+        const_args: Vec<Expr>,
+        args: Vec<ArgVal>,
+        is_self: bool,
+    ) -> PendingInst {
+        let id = self.next_pending;
+        self.next_pending += 1;
+        let p = PendingInst {
+            id,
+            component,
+            owner,
+            type_args,
+            const_args,
+            args,
+            is_self,
+        };
+        if !is_self {
+            self.pending_created.push(p.clone());
+        }
+        p
+    }
+
+    /// Register a pending creation as an instance, deduped by
+    /// creation identity: aliasing one local shares the
+    /// instance, exactly like aliasing a `CompHandle`.
+    /// `inferred` is false only for the explicit `sim.add` /
+    /// `add_named` spelling.
+    fn register_pending(&mut self, p: &PendingInst, inferred: bool) -> usize {
+        if p.is_self {
+            return p.owner;
+        }
+        if let Some(&id) = self.pending_registered.get(&p.id) {
+            return id;
+        }
+        let mut inst = Inst::new(&p.component, Some(p.owner));
+        inst.type_args = p.type_args.clone();
+        inst.const_args = p.const_args.clone();
+        inst.args = p.args.clone();
+        inst.inferred = inferred;
+        let id = self.insts.len();
+        self.insts.push(inst);
+        self.pending_registered.insert(p.id, id);
+        id
+    }
+
+    /// A marked component created in a construct but never used
+    /// as a handle (field assignment, bind endpoint, array
+    /// element, `sim.add`) has no unambiguous identity in the
+    /// design: named error, never a silent drop. Unmarked /
+    /// unknown creations are left alone (plain value structs
+    /// with a `construct` associated fn are not instances).
+    fn is_marked(&self, component: &str) -> bool {
+        self.world
+            .structs
+            .get(component)
+            .is_some_and(|d| d.component.is_some())
+    }
+
+    fn check_unregistered_pending(&self) -> Result<(), EmitError> {
+        for p in &self.pending_created {
+            if self.pending_registered.contains_key(&p.id) {
+                continue;
+            }
+            if !self.is_marked(&p.component) {
+                continue;
+            }
+            let owner = &self.insts[p.owner];
+            return err(format!(
+                "hierarchy: instance of {} created in construct of {} ({}) without sim.add was never assigned to a CompHandle field or used as a bind endpoint, so its identity in the design is ambiguous; fix: register it explicitly — `let inst = sim.add({}::construct(..));` (or sim.add_named) and assign/bind `inst` — or assign the creation directly to the handle field, e.g. `{}::cl_new({}::construct(sim))` / `self.<field> = {}::construct(sim)`, where registration is inferred",
+                p.component,
+                owner.display_path(),
+                owner.component,
+                p.component,
+                owner.component,
+                p.component,
+                p.component
+            ));
+        }
+        Ok(())
     }
 
     fn child_fields(&self, component: &str) -> Result<Vec<ChildField>, EmitError> {
@@ -518,9 +640,13 @@ impl<'w> Elab<'w> {
             // not exist in this config (no instance, module,
             // ports, or tied-off stub), decided where the
             // assignment is evaluated in construct.
+            let mut is_option = false;
             let (head, args) = if head == "Option" {
                 match args.first().and_then(|t| type_head(t)) {
-                    Some((inner, iargs, _)) if inner == "CompHandle" => (inner, iargs),
+                    Some((inner, iargs, _)) if inner == "CompHandle" => {
+                        is_option = true;
+                        (inner, iargs)
+                    }
                     _ => continue,
                 }
             } else {
@@ -548,6 +674,7 @@ impl<'w> Elab<'w> {
                 const_args: cargs,
                 len,
                 single,
+                is_option,
             });
         }
         Ok(out)
@@ -663,6 +790,7 @@ impl<'w> Elab<'w> {
                         Some(ArgVal::Handle(id)) => Val::Handle(*id),
                         Some(ArgVal::Handles(ids)) => Val::Handles(ids.clone()),
                         Some(ArgVal::Absent(hint)) => Val::Absent(hint.clone()),
+                        Some(ArgVal::Pending(p)) => Val::Pending(p.clone()),
                         Some(ArgVal::Const(c)) => Val::Const(*c),
                         _ => Val::Unknown,
                     };
@@ -671,9 +799,16 @@ impl<'w> Elab<'w> {
                 self.walk_block(&method.block, inst_id, &mut env)?;
                 for cf in &child_fields {
                     if !self.insts[inst_id].child_fields.contains_key(&cf.field) {
+                        let path = join_path(&self.insts[inst_id].path, &cf.field);
+                        if cf.is_option {
+                            return err(format!(
+                                "hierarchy: optional child field {path} ({component}.{}, Option<CompHandle<{}>>) was not assigned in construct, so its presence is not decided by an elaboration constant (topology is config, ruled (a) 2026-12-22); fix: assign `Some(sim.add({}::construct(..)))` (or `Some({}::construct(sim))`) for present, `None` for absent, or select between them with an elaboration-constant condition, e.g. `if ENABLE != 0 {{ Some(..) }} else {{ None }}` with ENABLE a const generic/config value",
+                                cf.field, cf.component, cf.component, cf.component
+                            ));
+                        }
                         return err(format!(
-                            "hierarchy: child field {}.{} ({}) was not assigned an instance in construct (cl_new argument or struct field); cannot determine instance identity from the supplied sources — supply the construct code or remove the field",
-                            component, cf.field, cf.component
+                            "hierarchy: child field {path} ({component}.{}, CompHandle<{}>) was not assigned an instance in construct (cl_new argument or struct field); cannot determine instance identity from the supplied sources — fix: assign `sim.add({}::construct(..))` (or `{}::construct(sim)`, registration inferred) in construct, supply the construct code, or remove the field",
+                            cf.field, cf.component, cf.component, cf.component
                         ));
                     }
                 }
@@ -696,6 +831,17 @@ impl<'w> Elab<'w> {
             self.expand(id)?;
         }
         Ok(())
+    }
+
+    /// One element of a handle collection / push / index
+    /// assignment: a registered handle, or a pending creation
+    /// whose registration is inferred from the collection use.
+    fn handle_element(&mut self, v: Val) -> Option<usize> {
+        match v {
+            Val::Handle(id) => Some(id),
+            Val::Pending(p) if !p.is_self => Some(self.register_pending(&p, true)),
+            _ => None,
+        }
     }
 
     fn walk_block(
@@ -854,9 +1000,10 @@ impl<'w> Elab<'w> {
                 let mut ids = Vec::new();
                 let mut all_handles = true;
                 for elem in &a.elems {
-                    match self.eval_expr(elem, scope, env)? {
-                        Val::Handle(id) => ids.push(id),
-                        _ => all_handles = false,
+                    let v = self.eval_expr(elem, scope, env)?;
+                    match self.handle_element(v) {
+                        Some(id) => ids.push(id),
+                        None => all_handles = false,
                     }
                 }
                 if all_handles && !ids.is_empty() {
@@ -868,8 +1015,8 @@ impl<'w> Elab<'w> {
             Expr::Repeat(r) => {
                 let v = self.eval_expr(&r.expr, scope, env)?;
                 let n = self.eval_const(&r.len, scope, env);
-                match (v, n) {
-                    (Val::Handle(id), Some(n)) if n >= 0 => Ok(Val::Handles(vec![id; n as usize])),
+                match (self.handle_element(v), n) {
+                    (Some(id), Some(n)) if n >= 0 => Ok(Val::Handles(vec![id; n as usize])),
                     _ => Ok(Val::Unknown),
                 }
             }
@@ -889,9 +1036,10 @@ impl<'w> Elab<'w> {
                         let mut ids = Vec::new();
                         let mut all_handles = true;
                         for a in &args {
-                            match self.eval_expr(a, scope, env)? {
-                                Val::Handle(id) => ids.push(id),
-                                _ => all_handles = false,
+                            let v = self.eval_expr(a, scope, env)?;
+                            match self.handle_element(v) {
+                                Some(id) => ids.push(id),
+                                None => all_handles = false,
                             }
                         }
                         if all_handles && !ids.is_empty() {
@@ -912,19 +1060,38 @@ impl<'w> Elab<'w> {
                 }
             }
             Expr::Field(f) => {
-                if let Expr::Path(p) = &*f.base {
-                    if p.path.is_ident("self") {
-                        if let syn::Member::Named(id) = &f.member {
-                            let field = id.to_string();
-                            if self.insts[scope].absent_fields.contains_key(&field) {
-                                return Ok(Val::Absent(Some(field)));
-                            }
-                            if let Some(ids) = self.insts[scope].child_fields.get(&field) {
-                                if ids.len() == 1 {
-                                    return Ok(Val::Handle(ids[0]));
+                if let syn::Member::Named(id) = &f.member {
+                    let field = id.to_string();
+                    let base_inst = if let Expr::Path(p) = &*f.base {
+                        if p.path.is_ident("self") {
+                            Some(scope)
+                        } else {
+                            match self.eval_expr(&f.base, scope, env)? {
+                                Val::Handle(inst) => Some(inst),
+                                Val::Pending(p) if !p.is_self && self.is_marked(&p.component) => {
+                                    Some(self.register_pending(&p, true))
                                 }
-                                return Ok(Val::Handles(ids.clone()));
+                                _ => None,
                             }
+                        }
+                    } else {
+                        match self.eval_expr(&f.base, scope, env)? {
+                            Val::Handle(inst) => Some(inst),
+                            Val::Pending(p) if !p.is_self && self.is_marked(&p.component) => {
+                                Some(self.register_pending(&p, true))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(inst) = base_inst {
+                        if self.insts[inst].absent_fields.contains_key(&field) {
+                            return Ok(Val::Absent(Some(field)));
+                        }
+                        if let Some(ids) = self.insts[inst].child_fields.get(&field) {
+                            if ids.len() == 1 {
+                                return Ok(Val::Handle(ids[0]));
+                            }
+                            return Ok(Val::Handles(ids.clone()));
                         }
                     }
                 }
@@ -958,8 +1125,17 @@ impl<'w> Elab<'w> {
                     },
                     None => {
                         if expr_contains_wiring(e) {
+                            let text = e.to_token_stream().to_string();
+                            if text.contains("Some") || text.contains("None") {
+                                return err(format!(
+                                    "hierarchy: optional child presence in construct of {} ({}) is not decided by an elaboration constant (Some/None selection under a runtime/data-dependent `if` condition; topology is config, ruled (a) 2026-12-22); fix: select with an elaboration-constant condition, e.g. `if ENABLE != 0 {{ Some(sim.add(Comp::construct(..))) }} else {{ None }}` with ENABLE a const generic/config value, or assign Some(..)/None unconditionally",
+                                    self.insts[scope].display_path(),
+                                    self.insts[scope].component
+                                ));
+                            }
                             return err(format!(
-                                "hierarchy: conditional wiring in construct of {} is not lowerable (bind/add inside `if` with a condition that is not an elaboration constant); make the condition a const generic/config value, or wire unconditionally",
+                                "hierarchy: conditional wiring in construct of {} ({}) is not lowerable (bind/add inside `if` with a condition that is not an elaboration constant); fix: make the condition a const generic/config value, e.g. `if ENABLE != 0 {{ bind(..) }}`, or wire unconditionally",
+                                self.insts[scope].display_path(),
                                 self.insts[scope].component
                             ));
                         }
@@ -987,17 +1163,20 @@ impl<'w> Elab<'w> {
                     for field in &s.fields {
                         if let syn::Member::Named(id) = &field.member {
                             let name = id.to_string();
-                            let v = self.eval_expr(&field.expr, scope, env)?;
+                            let r = self.eval_expr(&field.expr, scope, env);
+                            let v = self.field_ctx(scope, &name, r)?;
                             self.assign_plain_field(scope, &name, v, Some(&field.expr))?;
                         }
                     }
-                    return Ok(Val::Pending(PendingInst {
-                        component: self.insts[scope].component.clone(),
-                        type_args: Vec::new(),
-                        const_args: Vec::new(),
-                        args: Vec::new(),
-                        is_self: true,
-                    }));
+                    let comp = self.insts[scope].component.clone();
+                    return Ok(Val::Pending(self.new_pending(
+                        comp,
+                        scope,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        true,
+                    )));
                 }
                 Ok(Val::Unknown)
             }
@@ -1089,29 +1268,30 @@ impl<'w> Elab<'w> {
                 let comp_seg = segs[segs.len() - 2];
                 let comp = comp_seg.ident.to_string();
                 let (targs, cargs) = segment_generic_args(comp_seg);
+                if comp == "Self" || comp == self.insts[scope].component {
+                    // assign_cl_new evaluates each argument once;
+                    // pre-evaluating here would create every
+                    // nested instance twice.
+                    let mut args = Vec::new();
+                    if last == "cl_new" {
+                        self.assign_cl_new(scope, &c.args, env)?;
+                    } else {
+                        for a in &c.args {
+                            args.push(arg_val(self.eval_expr(a, scope, env)?));
+                        }
+                    }
+                    let comp = self.insts[scope].component.clone();
+                    return Ok(Val::Pending(
+                        self.new_pending(comp, scope, targs, cargs, args, true),
+                    ));
+                }
                 let mut args = Vec::new();
                 for a in &c.args {
                     args.push(arg_val(self.eval_expr(a, scope, env)?));
                 }
-                if comp == "Self" || comp == self.insts[scope].component {
-                    if last == "cl_new" {
-                        self.assign_cl_new(scope, &c.args, env)?;
-                    }
-                    return Ok(Val::Pending(PendingInst {
-                        component: self.insts[scope].component.clone(),
-                        type_args: targs,
-                        const_args: cargs,
-                        args,
-                        is_self: true,
-                    }));
-                }
-                Ok(Val::Pending(PendingInst {
-                    component: comp,
-                    type_args: targs,
-                    const_args: cargs,
-                    args,
-                    is_self: false,
-                }))
+                Ok(Val::Pending(
+                    self.new_pending(comp, scope, targs, cargs, args, false),
+                ))
             }
             _ => {
                 for a in &c.args {
@@ -1153,15 +1333,13 @@ impl<'w> Elab<'w> {
                 match v {
                     Val::Pending(p) if p.is_self => Ok(Val::Handle(scope)),
                     Val::Pending(p) => {
-                        let mut inst = Inst::new(&p.component, Some(scope));
-                        inst.type_args = p.type_args;
-                        inst.const_args = p.const_args;
-                        inst.args = p.args;
+                        let id = self.register_pending(&p, false);
                         if let Some(name) = name {
-                            inst.path = join_path(&self.insts[scope].path, &name);
+                            if self.insts[id].path.is_empty() {
+                                let base = self.insts[scope].path.clone();
+                                self.insts[id].path = join_path(&base, &name);
+                            }
                         }
-                        let id = self.insts.len();
-                        self.insts.push(inst);
                         Ok(Val::Handle(id))
                     }
                     Val::Handle(id) => Ok(Val::Handle(id)),
@@ -1180,10 +1358,15 @@ impl<'w> Elab<'w> {
                     hint.as_deref().unwrap_or("<absent>")
                 )),
                 v @ Val::Handle(_) => Ok(v),
+                Val::Pending(p) if !p.is_self => {
+                    Ok(Val::Handle(self.register_pending(&p, true)))
+                }
                 _ => Ok(Val::Unknown),
             },
             "is_some" | "is_none" => match self.eval_expr(&mc.receiver, scope, env)? {
-                Val::Handle(_) => Ok(Val::Const((method == "is_some") as i128)),
+                Val::Handle(_) | Val::Pending(_) => {
+                    Ok(Val::Const((method == "is_some") as i128))
+                }
                 Val::Absent(_) => Ok(Val::Const((method == "is_none") as i128)),
                 _ => Ok(Val::Unknown),
             },
@@ -1192,13 +1375,15 @@ impl<'w> Elab<'w> {
                     Some(a) => self.eval_expr(a, scope, env)?,
                     None => Val::Unknown,
                 };
-                if let (Expr::Path(p), Val::Handle(id)) = (&*mc.receiver, v) {
+                if let Expr::Path(p) = &*mc.receiver {
                     if p.path.segments.len() == 1 {
-                        let name = p.path.segments[0].ident.to_string();
-                        match env.get_mut(&name) {
-                            Some(Val::Handles(ids)) => ids.push(id),
-                            _ => {
-                                env.insert(name, Val::Handles(vec![id]));
+                        if let Some(id) = self.handle_element(v) {
+                            let name = p.path.segments[0].ident.to_string();
+                            match env.get_mut(&name) {
+                                Some(Val::Handles(ids)) => ids.push(id),
+                                _ => {
+                                    env.insert(name, Val::Handles(vec![id]));
+                                }
                             }
                         }
                     }
@@ -1221,9 +1406,10 @@ impl<'w> Elab<'w> {
                                     if let Some(Pat::Ident(id)) = cl.inputs.first() {
                                         inner.insert(id.ident.to_string(), Val::Const(i));
                                     }
-                                    match self.eval_expr(&cl.body, scope, &mut inner)? {
-                                        Val::Handle(id) => ids.push(id),
-                                        _ => all_handles = false,
+                                    let v = self.eval_expr(&cl.body, scope, &mut inner)?;
+                                    match self.handle_element(v) {
+                                        Some(id) => ids.push(id),
+                                        None => all_handles = false,
                                     }
                                 }
                                 if all_handles && !ids.is_empty() {
@@ -1236,7 +1422,13 @@ impl<'w> Elab<'w> {
                 }
                 Ok(Val::Unknown)
             }
-            "borrow" | "borrow_mut" => Ok(Val::Unknown),
+            "borrow" | "borrow_mut" => match self.eval_expr(&mc.receiver, scope, env)? {
+                v @ Val::Handle(_) => Ok(v),
+                Val::Pending(p) if !p.is_self && self.is_marked(&p.component) => {
+                    Ok(Val::Handle(self.register_pending(&p, true)))
+                }
+                _ => Ok(Val::Unknown),
+            },
             _ => {
                 self.eval_expr(&mc.receiver, scope, env)?;
                 for a in &mc.args {
@@ -1259,7 +1451,8 @@ impl<'w> Elab<'w> {
                 if let Some(n) = self.frozen_len_of(&a.right, scope, env) {
                     self.insts[scope].inferred_lengths.insert(field.clone(), n);
                 }
-                let v = self.eval_expr(&a.right, scope, env)?;
+                let r = self.eval_expr(&a.right, scope, env);
+                let v = self.field_ctx(scope, &field, r)?;
                 let comp = self.insts[scope].component.clone();
                 let is_child = self.child_fields(&comp)?.iter().any(|cf| cf.field == field);
                 if is_child {
@@ -1270,6 +1463,10 @@ impl<'w> Elab<'w> {
         }
         if let Expr::Index(ix) = &*a.left {
             let v = self.eval_expr(&a.right, scope, env)?;
+            let v = match self.handle_element(v) {
+                Some(id) => Val::Handle(id),
+                None => Val::Unknown,
+            };
             if let (Expr::Path(p), Val::Handle(id)) = (&*ix.expr, v) {
                 if p.path.segments.len() == 1 {
                     let name = p.path.segments[0].ident.to_string();
@@ -1399,6 +1596,26 @@ impl<'w> Elab<'w> {
         Ok(())
     }
 
+    /// Append the destination field to an error raised while
+    /// evaluating a field value (e.g. an undecided optional
+    /// presence inside a `cl_new` argument), so the diagnostic
+    /// names the field as well as the remedy.
+    fn field_ctx<T>(
+        &self,
+        scope: usize,
+        field: &str,
+        r: Result<T, EmitError>,
+    ) -> Result<T, EmitError> {
+        r.map_err(|e| {
+            let comp = &self.insts[scope].component;
+            if e.0.contains(&format!("{comp}.{field}")) {
+                e
+            } else {
+                EmitError(format!("{} [assigning field {comp}.{field}]", e.0))
+            }
+        })
+    }
+
     fn assign_cl_new(
         &mut self,
         scope: usize,
@@ -1414,10 +1631,13 @@ impl<'w> Elab<'w> {
             .map(|f| f.name.clone())
             .collect();
         for (i, arg) in args.iter().enumerate() {
-            let v = self.eval_expr(arg, scope, env)?;
             if let Some(field) = plain_fields.get(i) {
                 let field = field.clone();
+                let r = self.eval_expr(arg, scope, env);
+                let v = self.field_ctx(scope, &field, r)?;
                 self.assign_plain_field(scope, &field, v, Some(arg))?;
+            } else {
+                self.eval_expr(arg, scope, env)?;
             }
         }
         Ok(())
@@ -1437,13 +1657,8 @@ impl<'w> Elab<'w> {
             .find(|cf| cf.field == field);
         match child {
             Some(cf) => {
-                let is_option_field = self
-                    .def(&component)
-                    .ok()
-                    .and_then(|d| d.fields.iter().find(|f| f.name == field))
-                    .is_some_and(|f| {
-                        type_head(&f.ty).is_some_and(|(h, _, _)| h == "Option")
-                    });
+                let is_option_field = cf.is_option;
+                let field_path = join_path(&self.insts[scope].path, field);
                 if let Val::Absent(_) = v {
                     if is_option_field && cf.single {
                         // Absent child: does not exist in this
@@ -1460,20 +1675,38 @@ impl<'w> Elab<'w> {
                         return Ok(());
                     }
                     return err(format!(
-                        "hierarchy: child field {component}.{field} assigned None but is not a scalar Option<CompHandle<..>> field; only an optional child may be absent (topology is config)"
+                        "hierarchy: child field {field_path} ({component}.{field}) assigned None but is not a scalar Option<CompHandle<{}>> field; only an optional child may be absent (topology is config) — fix: declare the field `Option<CompHandle<{}>>`, or assign an instance: `sim.add({}::construct(..))` / `{}::construct(sim)`",
+                        cf.component, cf.component, cf.component, cf.component
                     ));
                 }
                 let ids = match v {
                     Val::Handle(id) => vec![id],
                     Val::Handles(ids) => ids,
+                    // Created without sim.add and assigned to the
+                    // handle field: identity is unambiguous, so
+                    // registration is inferred (noted at
+                    // emission). Covers `Child::construct(sim)`,
+                    // `Child::cl_new(..)`, a local holding either,
+                    // and `Some(..)` of either.
+                    Val::Pending(p) if !p.is_self => {
+                        vec![self.register_pending(&p, true)]
+                    }
+                    Val::Pending(p) => {
+                        return err(format!(
+                            "hierarchy: child field {field_path} ({component}.{field}, CompHandle<{}>) assigned the enclosing {} instance itself; a component cannot be its own child — fix: create the child explicitly, `sim.add({}::construct(..))` or `{}::construct(sim)`, and assign that handle",
+                            cf.component, p.component, cf.component, cf.component
+                        ));
+                    }
                     _ => {
                         if is_option_field {
                             return err(format!(
-                                "hierarchy: child field {component}.{field} is Option<CompHandle<..>> whose presence in construct is not decided by an elaboration constant (topology is config, ruled (a) 2026-12-22); assign Some(handle) or None under an elaboration-constant condition"
+                                "hierarchy: optional child field {field_path} ({component}.{field}, Option<CompHandle<{}>>) has presence in construct that is not decided by an elaboration constant (topology is config, ruled (a) 2026-12-22); fix: assign `Some(sim.add({}::construct(..)))` (or `Some({}::construct(sim))`) for present, `None` for absent, or select between them with an elaboration-constant condition, e.g. `if ENABLE != 0 {{ Some(..) }} else {{ None }}` with ENABLE a const generic/config value — a runtime/data-dependent condition cannot decide whether the child exists",
+                                cf.component, cf.component, cf.component
                             ));
                         }
                         return err(format!(
-                            "hierarchy: child field {component}.{field} assigned a value that is not a recognizable component handle in construct; cannot determine instance identity"
+                            "hierarchy: child field {field_path} ({component}.{field}, CompHandle<{}>) assigned a value that is not a recognizable component handle in construct, so instance identity is ambiguous; fix: assign `sim.add({}::construct(..))`, `{}::construct(sim)` (registration inferred from the field assignment), or a local/array element holding one of those",
+                            cf.component, cf.component, cf.component
                         ));
                     }
                 };
@@ -1492,8 +1725,12 @@ impl<'w> Elab<'w> {
                     }
                     if self.insts[id].component != cf.component {
                         return err(format!(
-                            "hierarchy: child field {component}.{field} holds {} but the assigned instance is {}",
-                            cf.component, self.insts[id].component
+                            "hierarchy: child field {field_path} ({component}.{field}) holds CompHandle<{}> but the assigned instance is {}; fix: assign a {} instance (`sim.add({}::construct(..))` / `{}::construct(sim)`) or change the field type",
+                            cf.component,
+                            self.insts[id].component,
+                            cf.component,
+                            cf.component,
+                            cf.component
                         ));
                     }
                     let base = join_path(&self.insts[scope].path, field);
@@ -1516,6 +1753,16 @@ impl<'w> Elab<'w> {
                 Ok(())
             }
             None => {
+                if let Val::Pending(p) = &v {
+                    let marked = !p.is_self && self.is_marked(&p.component);
+                    if marked {
+                        let field_path = join_path(&self.insts[scope].path, field);
+                        return err(format!(
+                            "hierarchy: instance of {} created without sim.add is assigned to {field_path} ({component}.{field}), which is not a CompHandle<{}> field, so registration cannot be inferred; fix: declare `pub {field}: CompHandle<{}>` and assign `sim.add({}::construct(..))` / `{}::construct(sim)`, or remove the creation",
+                            p.component, p.component, p.component, p.component, p.component
+                        ));
+                    }
+                }
                 if let Some(e) = arg_expr {
                     if let Some(text) = literal_config_text(e) {
                         self.insts[scope]
@@ -1546,7 +1793,8 @@ impl<'w> Elab<'w> {
         let caller = self.parse_caller_endpoint(args[0], scope, env)?;
         let callee_inst = self.parse_handle_expr(args[1], scope, env)?.ok_or_else(|| {
             EmitError(format!(
-                "hierarchy: bind target handle in construct of {} is not a recognizable component handle",
+                "hierarchy: bind target handle in construct of {} ({}) is not a recognizable component handle, so the callee instance is ambiguous; fix: bind to a handle from `sim.add(Comp::construct(..))`, `Comp::construct(sim)` (registration inferred), a CompHandle field (`self.<field>`), or a local/array element holding one of those",
+                self.insts[scope].display_path(),
                 self.insts[scope].component
             ))
         })?;
@@ -1722,6 +1970,9 @@ impl<'w> Elab<'w> {
                 }
                 match self.eval_expr(e, scope, env)? {
                     Val::Handle(id) => Ok(Some(id)),
+                    Val::Pending(p) if !p.is_self => {
+                        Ok(Some(self.register_pending(&p, true)))
+                    }
                     Val::Absent(hint) => err(format!(
                         "hierarchy: bind/caller targets absent optional child `{}` in construct of {} (topology is config)",
                         hint.as_deref().unwrap_or("<absent>"),
@@ -1751,11 +2002,17 @@ impl<'w> Elab<'w> {
                 }
                 match self.eval_expr(e, scope, env)? {
                     Val::Handle(id) => Ok(Some(id)),
+                    Val::Pending(p) if !p.is_self => {
+                        Ok(Some(self.register_pending(&p, true)))
+                    }
                     _ => Ok(None),
                 }
             }
             _ => match self.eval_expr(e, scope, env)? {
                 Val::Handle(id) => Ok(Some(id)),
+                Val::Pending(p) if !p.is_self => {
+                    Ok(Some(self.register_pending(&p, true)))
+                }
                 Val::Absent(hint) => err(format!(
                     "hierarchy: bind/caller targets absent optional child `{}` in construct of {} (topology is config, ruled (a) 2026-12-22) — guard the wiring with the same elaboration-constant condition or instantiate the child",
                     hint.as_deref().unwrap_or("<absent>"),
@@ -1882,6 +2139,7 @@ fn arg_val(v: Val) -> ArgVal {
         Val::Handle(id) => ArgVal::Handle(id),
         Val::Handles(ids) => ArgVal::Handles(ids),
         Val::Absent(hint) => ArgVal::Absent(hint),
+        Val::Pending(p) if !p.is_self => ArgVal::Pending(p),
         Val::Const(c) => ArgVal::Const(c),
         _ => ArgVal::Unknown,
     }
@@ -2030,6 +2288,14 @@ impl<'w> Elab<'w> {
                 self.insts[id].path = join_path(&owner_path, &name);
                 self.notes.push(format!(
                     "instance {} ({}) was created in construct but never assigned to a handle field; instantiated under a synthesized name",
+                    self.insts[id].path, self.insts[id].component
+                ));
+            }
+        }
+        for id in 1..self.insts.len() {
+            if self.insts[id].inferred {
+                self.notes.push(format!(
+                    "instance {} ({}) was created without sim.add; registration inferred from its unambiguous use as a handle (CompHandle field assignment, bind endpoint, or handle-collection element)",
                     self.insts[id].path, self.insts[id].component
                 ));
             }
@@ -2518,11 +2784,36 @@ impl<'w> Elab<'w> {
                     has_module[id] = true;
                 }
                 _ => {
+                    // D1 opt-in is not weakened: an unmarked
+                    // component with own logic is refused whether
+                    // or not it also holds children; the message
+                    // names the component path and the exact
+                    // fixes (mark synth / externalize / split).
+                    let path = self.insts[id].display_path();
+                    let mixed = !self.insts[id].child_fields.is_empty();
+                    let what = if mixed {
+                        "has own logic and child instances (mixed logic+children)"
+                    } else {
+                        "has own logic"
+                    };
+                    let externalize = if self.insts[id].path.is_empty() {
+                        "externalize is not available for the top component".to_string()
+                    } else {
+                        format!(
+                            "externalize it with DesignConfig::externalize(\"{}\") so its interfaces become top ports and it is not instantiated",
+                            self.insts[id].path
+                        )
+                    };
+                    let split = if mixed {
+                        format!(
+                            "; or (3) split {comp}: move the own logic into a marked #[cl_component(synth)] child component and keep only the child CompHandle fields and wiring in {comp} (or move the children out and keep {comp} as the marked logic component)"
+                        )
+                    } else {
+                        String::new()
+                    };
                     return err(format!(
-                        "hierarchy: instance {} ({comp}) has own logic but is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); mark it, or externalize it (DesignConfig::externalize(\"{}\")) so its interfaces become top ports",
-                        self.insts[id].display_path(),
-                        self.insts[id].path
-                    ))
+                        "hierarchy: instance {path} ({comp}) {what} but {comp} is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); fix one of: (1) mark it #[cl_component(synth)] if the logic is in the synthesizable subset (#[cl_component(blackbox)] if the body is external); (2) {externalize}{split}"
+                    ));
                 }
             }
         }
@@ -2584,6 +2875,9 @@ impl<'w> Elab<'w> {
         }
         if self.insts.iter().any(|i| i.external) {
             shapes.insert("externalized-instance".to_string());
+        }
+        if self.insts.iter().any(|i| i.inferred) {
+            shapes.insert("inferred-registration".to_string());
         }
         for id in 1..self.insts.len() {
             if !self.insts[id].external
