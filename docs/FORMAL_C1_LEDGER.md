@@ -438,3 +438,37 @@ BypassQueueCL/CcFifoCL/ArbiterCL (+ hierarchy tops).
 Census unchanged: 55/56 encode, FpDivSqrtCL the only
 refusal. Refusals by name: dynamic quantification range,
 bound-variable shadowing, range cap 1024, unbound index.
+
+
+## Tier 2 ghost state + value specs / guarded division — 2026-12-23
+
+Ghost fields (`#[ghost(default = ..)]`, updated only via
+`ghost!(self.<field> = ..)` at named schedule points) are
+extra boundary state leaves with init + update
+constraints; excluded from SV emission (byte-identical
+asserted), FST, and KDB; model reads/writes refuse by
+name at derive/elaboration/encoder/SV layers; contract
+composition is callee-private (ghost ensures
+dropped-named, ghost requires named residue). New shapes:
+`ghost-field`, `ghost-update`, `ghost-read`. Corpus
+demonstration: BypassQueueCL `hist` (accepted enq minus
+accepted deq) history invariant proven inductive + BMC;
+encoding diff scoped to BypassQueueCL/TopCL/
+TopPipelineCL (one added state leaf each). Census
+unchanged: 55/56 encode, FpDivSqrtCL the only refusal.
+
+Value specs: integer-returning `#[spec]` helpers; closed
+form is a `define-fun` with BV/Int return sort
+(`Expr::App` carries its return sort), captured-leaf
+form expands; arithmetic comparisons in
+invariant/property/`sva!` predicates. Guarded division
+in contract/spec predicates: const divisor, syntactic
+nonzero guard, or named guard obligation (caller
+obligation or named residue; ensures obligations proven
+as discharge legs); Rust truncation semantics, BV
+`bvsdiv`/`bvsrem`, Int truncation encoded over absolute
+values (Euclidean SMT `div` never spelled for a Rust
+`/`). Refusals by name: model reads ghost, ghost in
+SV/FST path, unguarded dynamic division in
+property/invariant/`sva!`, const zero divisor, const
+`INT_MIN / -1`, value-spec recursion, sort misuse.

@@ -496,3 +496,121 @@ quantified projection/residue naming at a caller site.
 Gates: `crates/ratchet-formal/tests/spec_tier2.rs`
 (9 tests). No verdict moves: corpus contract discharge
 reproduces proven + non-vacuous on both solvers.
+
+## Tier 2 ghost state + value specs / guarded division addendum (2026-12-23)
+
+**Ghost state.** `#[ghost(default = <expr>)] pub hist: i64`
+declares a history field; `ghost!(self.hist = <expr>);`
+(also `+=`/`-=`/`*=`, whole-field target only) updates it
+at a named schedule point in a `#[callee]`/`#[once]`/
+`#[commit]` body. Binding is by textual program point: the
+update executes under its enclosing control-flow condition
+and the action's called/attempt condition, the RHS reads
+the SSA values current at that point (pre-update ghost,
+state/pending as of that schedule position, locals,
+arguments), and the write is visible to later ghost
+updates in the same tick and to the post-call snapshot. A
+bare ghost leaf in a contract ensures is the call-point
+value, `post(self.hist)` the after-body value; in an
+invariant/property it is the tick-boundary value. The RHS
+is pure (interface calls and slot mutations inside
+`ghost!` refuse by name) and charges no schedule touches:
+ghost is a sink, like a probe expression.
+
+Ghost is a real Rust field, so the simulator tracks it
+concretely and the test harness can read it; reset
+restores the default. Model code reading or writing ghost
+outside `ghost!` is an error by name at every layer
+(derive field-class touch assertion, elaboration summary
+backstop, formal encoder, SV emitter). Ghost is excluded
+from SV emission (byte-identical with/without, asserted),
+FST, and KDB signal sets; the design snapshot names it
+with class `#[ghost]` and no trace definitions. The
+formal encoder carries it as an extra boundary state leaf
+with init = declared default and update constraints from
+each `ghost!` point. Composition is callee-private: a
+ghost ensures conjunct is dropped-and-named
+(`ghost-private ensures: ...`) at a caller site, a ghost
+requires conjunct is named residue
+(`ghost-private requires: ...`); the caller can neither
+assume nor discharge ghost facts. Monitor/refinement
+binding of a ghost leaf refuses by name (no SV
+counterpart).
+
+Corpus demonstration: `BypassQueueCL` gains
+`#[ghost(default = 0)] hist: i64`, incremented on accepted
+enqueue, decremented on accepted dequeue; enq/deq ensures
+gain `post(self.hist) == self.hist +/- 1`. The history
+invariant `hist == count + (accepted uncommitted enq) -
+(accepted uncommitted deq)` (a bypassed pair nets zero)
+is proven inductive (base + step UNSAT, both solvers)
+and by BMC to depth 8; enq/deq contracts discharge
+proven + non-vacuous with the ghost conjuncts. Simulator
+differential: 1,280 cycles of concrete ghost replay agree
+with the encoding; planted ghost-update divergence
+(`+= 2`) is caught by the invariant step (SAT) and a
+planted ensures divergence does not discharge. Encoding
+diff over the 56 corpus entries: exactly BypassQueueCL
+and its hierarchy tops TopCL/TopPipelineCL change (one
+added state leaf each: 18->19, 30->31, 283->284); every
+other entry is hash-identical. Census unchanged 55/56,
+FpDivSqrtCL the only refusal.
+
+**Value specs.** `#[spec]` helpers may return an integer
+type in addition to `bool`. A closed value spec is a
+named `define-fun` with BV/Int return sort (`Expr::App`
+carries its return sort); a captured-leaf value spec
+expands. Callable in contract, invariant, and `sva!`
+arithmetic: property predicates gain arithmetic
+comparisons (`hist == count`, `room(count, cap) >= 1`)
+with a typed context carrying the spec's declared
+signedness/width. Sort misuse refuses by name (value spec
+as bare predicate, predicate spec as value, bool/int
+equality). Define-fun vs expansion agreement is xor-UNSAT
+on both solvers. The corpus demonstration adds
+`queue_room(count, cap) -> u32` to the BypassQueueCL enq
+ensures (`queue_room(self.count, N as u32) >= 1`).
+
+**Guarded division.** `/` and `%` are admitted in
+contract/spec predicates only (model-body rules
+unchanged), with Rust truncation semantics: quotient
+truncates toward zero, remainder takes the dividend's
+sign. Admission: a const nonzero divisor; a denominator
+guarded nonzero by the enclosing predicate (a nonzero
+test as a `&&` conjunct, or a zero test as a `||`
+disjunct — the totalized value at zero is masked by the
+guard, sound under negation); otherwise a named guard
+obligation `!(denom == 0)` returned with the predicate.
+Requires obligations project to the caller when they
+mention only arg/ret/ok and are named residue
+(`division guard: ...`) otherwise; ensures obligations
+are never assumed — discharge proves each as a leg.
+Spec-body obligations bubble to the use site after
+parameter substitution (a syntactic guard at the use site
+discharges them); quantified bodies collect per unrolled
+instance. Signed `INT_MIN / -1` raises a second named
+obligation; the const form refuses by name. Const zero
+divisors refuse by name. In property/invariant/`sva!`
+predicates, which have no obligation channel, a dynamic
+denominator must be syntactically guarded in the same
+predicate or refuses by name; signed `INT_MIN / -1` there
+wraps in BV (named totalization).
+
+Encoding: BV uses `bvsdiv`/`bvsrem` (signed) or
+`bvudiv`/`bvurem` (unsigned), which already truncate.
+SMT-LIB Int `div`/`mod` are Euclidean, so Int truncation
+is encoded explicitly over absolute values
+(`q = sign * (|a| div |b|)`, `r = a - q*b`); queries
+carrying Int division/remainder or variable-variable
+multiplication upgrade to the nonlinear logics
+(`QF_NIA`/`QF_AUFBVNIA`). Negative Int literals are
+spelled `(- n)`. Directed differential vs Rust concrete
+evaluation covers negative operands in BV and Int sorts;
+the guard obligation excludes the division-by-zero
+totalization from every proof.
+
+Gates: `crates/ratchet-formal/tests/spec_tier2_ghost_value.rs`
+(12 tests, solvers-required), simulator ghost test,
+derive ghost error test, driver fixtures `clean-ghost`
+(accept) / `ghost-wiring` (reject). Totality and axioms
+remain later Tier 2 components.

@@ -1,5 +1,19 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.18)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.19)
 
+v0.19 (2026-12-23): formal Tier 2 ghost state + value
+specs/guarded division (§12 formal contract surface):
+`#[ghost(default = expr)]` history fields updated only
+through `ghost!(self.<field> = expr)` (`+=`/`-=`/`*=`),
+never read by model code, excluded from SV/FST/KDB,
+encoded as extra boundary state leaves, callee-private in
+contract composition; `#[spec]` integer value helpers in
+contract/invariant/property/`sva!` arithmetic (closed =
+define-fun, captured-leaf expands); division/modulo in
+contract/spec predicates with const divisor or
+guarded-nonzero denominator (named obligation), Rust
+truncation semantics. Totality and axioms remain later
+Tier 2 components. Additive: existing models compile
+unchanged.
 v0.18 (2026-12-23): probe force/release (§1, ruled Q7
 follow-up): `#[probe(rw, layer = "...", target = self.<field>)]`
 names one storage field (`#[state]`/`#[pending]` slot/`#[next]`,
@@ -2219,9 +2233,10 @@ grammar, no type-directed analysis needed.
 The formal direction is **noted, not com
 ### Formal contract surface — `#[spec]` Tier 1 + Tier 2 **[ruled 2026-12-23]**
 
-A `#[spec]` function is a pure predicate helper: bool
-return only, scalar/bool parameters, single
-predicate-expression body. It is callable from
+A `#[spec]` function is a pure helper: bool return
+(predicate spec, Tier 1) or scalar-integer return (value
+spec, Tier 2), scalar/bool parameters, single-expression
+body. It is callable from
 `#[requires]`/`#[ensures]`, `#[invariant]`, and property
 predicates, and expands at census time into the existing
 contract fragment by substitution: parameters bind to
@@ -2242,6 +2257,99 @@ keep expansion. Bounded quantification
 over const ranges is part of the contract, invariant,
 property, and `sva!` surfaces, unrolled at census/parse
 time; dynamic ranges and bound-variable shadowing
-refuse by name. Value-returning specs, ghost state,
-division, totality, and axioms remain later Tier 2
+refuse by name. Totality and axioms remain later Tier 2
 components, not part of this surface.
+
+Tier 2 (ghost state, ruled 2026-12-23): a
+`#[ghost(default = <expr>)]` field is formal-only history
+state. The default is required and is the ghost init
+value; ghost storage is plain data (wiring/slot/probe
+types refuse by name). The only model-code write is a
+ghost update statement `ghost!(self.<field> = <expr>)`
+(also `+=`/`-=`/`*=`, whole-field only) in a
+`#[callee]`/`#[once]`/`#[commit]` body — never in a guard
+or pure helper. Binding is by program point, unambiguous
+against pre/post snapshots: the update executes at its
+textual schedule point under the enclosing control-flow
+condition and the action called/attempt condition; the
+right-hand side is a pure expression (interface/slot
+effects refuse by name) reading ghost/state/plain values,
+slot/batch queries, locals, and arguments as of that
+point (the pre-update ghost value for compound/self
+reads); the write is visible to later ghost updates in
+the tick and to the post-call snapshot. In contracts a
+bare ghost leaf is the call-point (pre) value and
+`post(self.<field>)` the after-body value; in an
+invariant/property the leaf is the tick-boundary value.
+Model code reading or directly writing a ghost field is
+a compile/elaboration error by name (macro field-class
+assertion, elaboration backstop, formal-encoder and
+SV-emitter refusals); ghost state is readable only in
+contracts, invariants, properties/`sva!`, ghost-update
+right-hand sides, and the test harness (the field itself,
+via `borrow()`). Ghost updates charge no schedule touches
+(ghost is a sink, like a probe expression), so the derived
+schedule is unchanged. The simulator stores and updates
+the field concretely and resets it to its default with
+the design; it is excluded from SV emission (byte-identical
+output with/without ghost fields, asserted; `ghost!(..)`
+strips, any other ghost access in checked code refuses
+emission by name), from FST signals, and from KDB (whose
+signal set is the FST set; the design snapshot names the
+field with class `#[ghost]` and no trace definitions).
+Formally a ghost field encodes as extra boundary state
+leaves with init from the default and update constraints
+at the ghost-update schedule points. Composition is
+callee-private: a ghost conjunct in a callee `#[ensures]`
+is dropped from the caller projection and named
+`ghost-private ensures`, and a ghost `#[requires]`
+conjunct is named residue `ghost-private requires` — a
+caller can neither assume nor discharge callee ghost
+state. A ghost leaf has no SV counterpart: monitor/
+refinement binding of a ghost leaf refuses by name.
+
+Tier 2 (value specs + guarded division, ruled
+2026-12-23): a value spec returns a scalar integer and is
+callable in arithmetic positions of contract, invariant,
+property, and `sva!` predicates (in `sva!` declared
+in-block like predicate specs, untyped: arithmetic is
+unsigned unless a cast spells signedness, e.g.
+`(x as i32) / 2`). Closed value specs are `define-fun`
+objects with the declared return sort; captured-leaf
+value specs expand. Using a value spec as a predicate or
+a predicate spec as a value refuses by name, as do
+recursion and non-scalar returns. Property/invariant/
+`sva!` predicates admit arithmetic comparisons over
+leaves, value specs, `+`/`-`/`*`, casts, and guarded
+division; leaf-vs-constant comparisons keep their
+existing form. Division/modulo is admitted in
+contract/spec predicates only (model-body division rules
+are unchanged) under one of: a const nonzero divisor; a
+syntactic nonzero guard in the same predicate (nonzero
+test as an `&&` conjunct, zero test as an `||`
+disjunct); or a named guard obligation
+(denominator != 0) discharged at the use site — a
+`#[requires]` guard over argument/return/ok leaves
+becomes a caller obligation, over state/ghost leaves
+named residue (`division guard:` / `ghost-private
+division guard:`); an `#[ensures]` guard is a proof
+obligation leg of the callee discharge, never assumed.
+Division inside a spec body bubbles its obligation to
+the use site, where a syntactic guard drops it. A const
+zero divisor refuses by name. Property/invariant/`sva!`
+predicates have no obligation channel: dynamic division
+there must be syntactically guarded or refuses by name.
+Semantics is Rust integer division: truncation toward
+zero, `%` takes the sign of the dividend, in both
+bit-vector encoding (`bvsdiv`/`bvsrem` signed,
+`bvudiv`/`bvurem` unsigned) and Int encoding (truncation
+built explicitly over absolute values; SMT-LIB Euclidean
+`div`/`mod` never leaks). Signed `INT_MIN / -1` (and
+`% -1`) in a contract/spec predicate raises a second
+named obligation unless the divisor is a const other
+than -1 or the numerator a const other than INT_MIN; the
+const/const form refuses by name. On the
+property/invariant surface the same corner wraps in
+bit-vector arithmetic (named totalization); the guard
+obligation covers division by zero wherever an
+obligation channel exists.
