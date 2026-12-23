@@ -4,7 +4,7 @@
 //! (ghost state is formal-only history data).
 use ratchet::{cl_component, cl_impl, Caller, Pending};
 
-pub type Link = Caller<u8, ()>;
+pub type Link = Option<Caller<u8, ()>>;
 
 #[cl_component(synth)]
 pub struct Counter {
@@ -12,7 +12,7 @@ pub struct Counter {
     pub count: u32,
     #[pending(vis = bypass)]
     pub req: Pending<u8>,
-    #[ghost(default = Caller::unbound())]
+    #[ghost(default = None)]
     pub hist: Link,
 }
 
