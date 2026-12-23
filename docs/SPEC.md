@@ -1,4 +1,10 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.13)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.14)
+
+v0.14 (2026-12-22): parallel execution mode (TODO 3, user-ordered
+toggleable): `Sim::set_parallel_threads(n)` / `set_parallel(bool)`,
+default off, serial path unchanged when off; ONCE actions execute
+in DAG-level batches of pairwise-independent, component-disjoint
+actions, observably identical to serial (§6 "Parallel execution").
 
 v0.13 (2026-12-22): topology is config **[both ruled (a),
 2026-12-22]** (§3 "Topology is config", §11 item 1):
@@ -1432,6 +1438,51 @@ request that arrives in cycle N's ONCE phase affects `#[state]` in
 cycle N+1, exactly PyMTL3's pending-buffer latency. The two-phase
 structure replaces PyMTL3's double-buffer flip and its two
 assignment operators.
+
+### Parallel execution (TODO 3)
+
+Parallel execution is a simulator mode, not a language feature:
+no model annotations, no parallelism constructs in model code.
+`Sim::set_parallel_threads(n)` sets the total thread count
+including the caller (0 or 1 = off; `set_parallel(bool)` uses
+`available_parallelism`); the default is **off**, and the serial
+path is unchanged when off. The mode is toggleable between ticks.
+
+When on, the ONCE phase executes the elaborated plan instead of
+the serial schedule: actions are grouped by longest-path level in
+the schedule DAG (§5) — same level means incomparable, so effects
+commute by ambiguity rejection, the same invariance the
+`sched_seed` hook (§5.4) relies on — and each level is partitioned
+in schedule order into interval batches whose physical touch sets
+(own component plus every callee target component named by a call
+site, `rdy` included; callee bodies make no interface calls, §2)
+are pairwise disjoint. Batches run on a persistent worker pool
+with a barrier per batch; the calling thread participates.
+External testbench closures are serial steps at their schedule
+position, on the calling thread. COMMIT and reset stay serial.
+A granularity gate (`set_parallel_min_actions`, default 32) keeps
+ticks with fewer `#[once]` actions serial even when the mode is
+on, so small models pay no synchronization; the pool spawns
+lazily at the first parallel batch.
+
+Observable equivalence: results, cycle counts, and end-of-tick
+trace/FST samples are identical to serial execution for every
+thread count. A faulting batch reports the earliest fault in
+schedule order; no later batch or level runs, and the cycle is
+neither sampled nor advanced. Same-batch peers of a faulting
+action run to completion — there is no rollback of component
+state — so post-fault state is not part of the equivalence claim
+(the serial fault likewise leaves earlier actions' effects in
+place). Panic payloads are identical; the default panic hook
+names the worker thread.
+
+Soundness rests on elaboration, not on `Send` bounds: component
+storage is `Rc<RefCell<T>>`, and concurrent actions never borrow
+the same component (disjoint touch sets), never call through the
+same caller cell (unique calling action, §3), and checked bodies
+contain no statics, thread-locals, `unsafe`, or
+interior-mutability types (macro + driver), so the only shared
+mutable locations reachable from an action are its touch set's.
 
 ## 7. Standard CL components (stdlib equivalents)
 

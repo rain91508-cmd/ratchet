@@ -191,11 +191,36 @@ Properties already in Ratchet's favor: elaboration-time fixed-size
 storage, no dynamic allocation, derived schedule with ambiguity
 rejected, purity enforced, single clock with synchronous reset.
 
-## 3. Automatic multithreaded execution of independent methods
+## 3. Automatic multithreaded execution of independent methods — LANDED (2026-12-22, toggleable, default off)
 
 Execute independent methods/actions in parallel across threads to
 speed up simulation, automatically — no model annotations, no
 parallelism constructs in model code.
+
+Landed as spec §6 "Parallel execution" (v0.14):
+`Sim::set_parallel_threads(n)` / `set_parallel(bool)`, default
+off, serial path unchanged when off, toggleable between ticks.
+Answers to the questions below, as built: level-synchronous
+execution (longest-path DAG levels, interval batches in schedule
+order with pairwise-disjoint physical touch sets — own component
+plus callee targets, `rdy` included) on a persistent worker pool
+with the caller participating and a barrier per batch; externals
+are serial steps at their schedule position; COMMIT/reset stay
+serial. Granularity gate `set_parallel_min_actions` (default 32
+`#[once]` actions) keeps small models serial; pool spawns lazily.
+`Rc<RefCell>` storage is not redesigned: soundness rests on
+disjoint touch sets + unique calling action + checked-body purity
+(no statics/`unsafe`/interior mutability), documented at the one
+unsafe wrapper (`ExecPtr` in `sim.rs`). Determinism: results,
+cycle counts, and FST samples identical across thread counts
+(tests in `crates/ratchet-stdlib/tests/parallel.rs`); faulting
+batch reports the earliest fault in schedule order, no later
+batch/level runs, cycle neither sampled nor advanced, same-batch
+peers complete (no rollback). Measurement harness:
+`crates/ratchet/examples/parallel_bench.rs` (numbers in the
+landing report). Remaining, if demanded: parallel COMMIT
+(per-component units commute, §6), finer-than-level ready-set
+scheduling, per-action work estimation for the gate.
 
 Why Ratchet is positioned for it: the derived schedule DAG already
 computes action independence, and ambiguity rejection means any
