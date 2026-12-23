@@ -99,14 +99,21 @@ pub struct Register {
 impl Register {
     pub fn new(name: &str, offset: u64, fields: Vec<Field>) -> Self {
         let mut reset = 0u64;
-        let mut seen = 0u64;
-        for f in &fields {
-            assert!(
-                seen & f.mask() == 0,
-                "register {name}: field {} overlaps another field",
-                f.name
-            );
-            seen |= f.mask();
+        // WO/RO field pairs may share bits (e.g. TxRx data
+        // register); all other overlaps are refused.
+        for (i, f) in fields.iter().enumerate() {
+            for g in &fields[..i] {
+                let wo_ro = matches!(
+                    (f.access, g.access),
+                    (Access::Wo, Access::Ro) | (Access::Ro, Access::Wo)
+                );
+                assert!(
+                    wo_ro || f.mask() & g.mask() == 0,
+                    "register {name}: field {} overlaps {}",
+                    f.name,
+                    g.name
+                );
+            }
             reset |= f.reset << f.lsb;
         }
         Register {
@@ -132,6 +139,13 @@ impl Register {
 
     pub fn mirrored(&self) -> u64 {
         self.mirrored
+    }
+
+    /// Set mirrored (and desired) directly: side-effect
+    /// prediction from a predictor write callback.
+    pub fn set_mirrored(&mut self, value: u64) {
+        self.mirrored = value & self.field_mask();
+        self.desired = self.mirrored;
     }
 
     /// Value to drive on a frontdoor write of `desired`: W1C
@@ -184,7 +198,7 @@ impl Register {
     pub fn check_mask(&self) -> u64 {
         self.fields
             .iter()
-            .filter(|f| f.access != Access::Ro && f.check)
+            .filter(|f| !matches!(f.access, Access::Ro | Access::Wo) && f.check)
             .fold(0, |v, f| v | f.mask())
     }
 
@@ -230,7 +244,7 @@ impl Register {
         let check = self.check_mask();
         if data & check != expected & check {
             for f in &self.fields {
-                if f.access == Access::Ro || !f.check {
+                if matches!(f.access, Access::Ro | Access::Wo) || !f.check {
                     continue;
                 }
                 let exp = f.extract(expected);
@@ -509,11 +523,15 @@ impl RegAdapter<BusAccess, BusRsp> for IdentityAdapter {
 
 /// Predictor: observes (access, response) pairs from a monitor
 /// analysis port, updates the mirror on writes, checks reads.
+/// Predictor write side-effect callback: (block, addr, data).
+pub type WriteCallback = Box<dyn FnMut(&mut RegBlock, u64, u64)>;
+
 pub struct RalPredictor {
     pub block: Rc<RefCell<RegBlock>>,
     pub check_reads: bool,
     pub accesses: u64,
     pub read_errors: u64,
+    write_cb: Option<WriteCallback>,
 }
 
 impl RalPredictor {
@@ -523,7 +541,16 @@ impl RalPredictor {
             check_reads: true,
             accesses: 0,
             read_errors: 0,
+            write_cb: None,
         }
+    }
+
+    /// Register a write side-effect callback (UVM reg
+    /// callback analogue): called after mirror update for
+    /// every observed write, may adjust other registers'
+    /// mirrored state.
+    pub fn on_write(&mut self, cb: impl FnMut(&mut RegBlock, u64, u64) + 'static) {
+        self.write_cb = Some(Box::new(cb));
     }
 
     pub fn observe(&mut self, ctx: &Ctx, access: &BusAccess, rsp: &BusRsp) {
@@ -546,6 +573,11 @@ impl RalPredictor {
         }
         if access.write {
             reg.predict_write(access.data, access.byte_en);
+            drop(block);
+            if let Some(cb) = &mut self.write_cb {
+                let mut block = self.block.borrow_mut();
+                cb(&mut block, access.addr, access.data);
+            }
         } else {
             let errors = reg.predict_read(rsp.data);
             if self.check_reads {
@@ -682,6 +714,15 @@ where
             let map = self.block.borrow().register_map();
             let mut adapter = self.adapter;
             for (path, addr) in map {
+                // Skip data registers (WO field): reading them
+                // has side effects / no reset value to check.
+                {
+                    let block = self.block.borrow();
+                    let (reg, _) = block.find(&path).expect("reg exists");
+                    if reg.fields.iter().any(|f| f.access == Access::Wo) {
+                        continue;
+                    }
+                }
                 let rsp = bus_op(&mut seq, &mut adapter, BusAccess::read(addr)).await;
                 let mut block = self.block.borrow_mut();
                 let (reg, _) = block.find_mut(&path).expect("reg exists");

@@ -90,3 +90,52 @@ fn ral_demo_example_passes() {
         );
     }
 }
+
+#[test]
+fn codec_uvm_example_port_passes() {
+    for seed in [1u64, 42] {
+        let result = ratchet_verify::example::run_codec_example(seed);
+        assert!(result.passed, "seed {seed}: {}", result.report);
+        assert!(
+            result.report.contains("alignment acquired"),
+            "{}",
+            result.report
+        );
+    }
+}
+
+#[test]
+fn ubus_uvm_example_port_passes() {
+    for seed in [1u64, 42] {
+        let result = ratchet_verify::example::run_ubus_example(seed);
+        assert!(result.passed, "seed {seed}: {}", result.report);
+        assert!(result.report.contains("reads checked"), "{}", result.report);
+    }
+}
+
+#[test]
+fn tinyalu_reg_pyuvm_example_port_passes() {
+    for seed in [1u64, 42] {
+        let result = ratchet_verify::example::run_tinyalu_example(seed);
+        assert!(result.passed, "seed {seed}: {}", result.report);
+    }
+}
+
+#[test]
+fn vertical_reuse_uvm_example_port_passes() {
+    let result = ratchet_verify::example::run_vertical_example(1);
+    assert!(result.passed, "{}", result.report);
+}
+
+#[test]
+fn opentitan_uart_subset_port_passes() {
+    for seed in [1u64, 42] {
+        let result = ratchet_verify::example::run_uart_example(seed);
+        assert!(result.passed, "seed {seed}: {}", result.report);
+        assert!(
+            result.report.contains("interrupt pin asserted"),
+            "{}",
+            result.report
+        );
+    }
+}

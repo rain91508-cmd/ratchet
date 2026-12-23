@@ -641,6 +641,30 @@ impl Ctx {
             body.await;
         });
     }
+
+    /// Start a reactive sequence (e.g. slave response
+    /// sequence) without an objection: it does not own test
+    /// lifetime and is cancelled at end of test.
+    pub fn start_reactive_sequence<Req: 'static, Rsp: 'static>(
+        &self,
+        name: &str,
+        seq: impl Sequence<Req, Rsp> + 'static,
+        sequencer: Sequencer<Req, Rsp>,
+    ) {
+        let rng = self.rng(name);
+        let owner = sequencer.next_owner();
+        let seq_ctx = SeqCtx {
+            ctx: self.clone(),
+            sequencer,
+            rng,
+            owner,
+            priority: 0,
+        };
+        let body = Box::new(seq).body(seq_ctx);
+        self.spawn(name, async move {
+            body.await;
+        });
+    }
 }
 
 // ---------- blocking transport ----------
