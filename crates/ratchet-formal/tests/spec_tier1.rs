@@ -1,7 +1,9 @@
-//! Tier 1 spec reuse gates: `#[spec]` predicate helpers
-//! expanded at census time into contract/invariant/property
-//! predicates. Differential: expanded encoding byte-identical
-//! to the hand-inlined contract. Negatives: recursion,
+//! Tier 1 spec reuse gates, re-gated for Tier 2: closed
+//! `#[spec]` helpers are named define-fun applications;
+//! captured-leaf specs keep Tier 1 expansion. Differential:
+//! define-fun form expanded back (`expand_apps`) is
+//! byte-identical to the hand-inlined contract, and spec
+//! identity is named on the contract. Negatives: recursion,
 //! division in spec body, wrong arity/type, capture, unknown
 //! spec — all refused by name.
 
@@ -12,7 +14,26 @@ use ratchet_formal::smt::{Expr, Sort};
 use ratchet_formal::{encode, EncodeConfig};
 
 fn contracts_debug(enc: &ratchet_formal::Encoded) -> String {
-    format!("{:?}", enc.contracts)
+    // Tier 2 re-gate: compare predicates with spec
+    // applications expanded back to the Tier 1 form.
+    let mut out = String::new();
+    for c in &enc.contracts {
+        let defs: std::collections::BTreeMap<String, ratchet_formal::FunDef> = c
+            .spec_defs
+            .iter()
+            .map(|d| (d.name.clone(), d.clone()))
+            .collect();
+        out.push_str(&format!(
+            "{}.{} req={:?} ens={:?} arg={:?} ret={:?}\n",
+            c.component,
+            c.method,
+            c.requires.expand_apps(&defs),
+            c.ensures.expand_apps(&defs),
+            c.arg_shape,
+            c.ret_shape
+        ));
+    }
+    out
 }
 
 /// Corpus differential: BypassQueue / CcFifo / Arbiter
@@ -76,14 +97,22 @@ fn spec_corpus_differential_byte_identical() {
         assert_eq!(
             contracts_debug(&spec_enc),
             contracts_debug(&inline_enc),
-            "{name}: spec-expanded contracts differ from hand-inlined"
+            "{name}: spec contracts (expanded back) differ from hand-inlined"
+        );
+        // Spec identity is named on the spec-form contracts.
+        assert!(
+            spec_enc
+                .contracts
+                .iter()
+                .any(|c| !c.specs_used.is_empty() && !c.spec_defs.is_empty()),
+            "{name}: spec identity/defs not recorded"
         );
         assert_eq!(
             format!("{:?}", spec_enc.ts.step),
             format!("{:?}", inline_enc.ts.step),
             "{name}: transition step differs"
         );
-        println!("{name}: spec differential byte-identical");
+        println!("{name}: spec differential (define-fun expanded back) byte-identical");
     }
 }
 
@@ -247,12 +276,26 @@ fn spec_combinator_form() {
         Expr::ult(Expr::bv_var("count", 32), Expr::bv_var("cap", 32)),
     )
     .expect("spec predicate");
-    let expanded = room
+    let app = room
         .call(vec![
             Expr::bv_var("pre:count", 32),
             Expr::bv(4, 32),
         ])
         .expect("spec call");
+    // Tier 2: call is a named application of the definition.
+    assert_eq!(
+        app,
+        Expr::App(
+            room.fun_def().name,
+            vec![Expr::bv_var("pre:count", 32), Expr::bv(4, 32)]
+        )
+    );
+    let expanded = room
+        .expand(vec![
+            Expr::bv_var("pre:count", 32),
+            Expr::bv(4, 32),
+        ])
+        .expect("spec expand");
     assert_eq!(
         expanded,
         Expr::ult(Expr::bv_var("pre:count", 32), Expr::bv(4, 32))
@@ -263,5 +306,5 @@ fn spec_combinator_form() {
         .call(vec![Expr::Bool(true), Expr::bv(4, 32)])
         .unwrap_err();
     assert!(e.contains("parameter `count`"), "{e}");
-    println!("spec combinator form: substitution + refusals");
+    println!("spec combinator form: named application + expansion + refusals");
 }

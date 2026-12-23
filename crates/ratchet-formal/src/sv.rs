@@ -1284,6 +1284,9 @@ pub fn expr_to_sv(
                 ))
             }
         }
+        Expr::App(name, _) => Err(format!(
+            "spec application `{name}` in SV emission (refused by name; expand_apps first)"
+        )),
         Expr::Concat(a, b) => {
             let (sa, wa) = expr_to_sv(a, vars, None)?;
             let (sb, wb) = expr_to_sv(b, vars, None)?;

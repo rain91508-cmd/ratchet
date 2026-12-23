@@ -622,7 +622,9 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
     #[requires(index_in_range(idx, N as usize) && slot_free(self.req[idx].valid(), self.req[idx].consumed()))]
-    #[ensures(ok && post(self.req[idx].valid()))]
+    // Tier 2 quantified frame: every other request slot is
+    // unchanged by recv (valid/consumed), for all i in 0..N.
+    #[ensures(ok && post(self.req[idx].valid()) && forall(i, 0..N, i == idx || (post(self.req[i].valid()) == self.req[i].valid() && post(self.req[i].consumed()) == self.req[i].consumed())))]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);
     }

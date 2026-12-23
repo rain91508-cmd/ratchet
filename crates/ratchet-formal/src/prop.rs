@@ -421,14 +421,28 @@ fn parse_prop_inner(
     spec_stack: &mut Vec<String>,
 ) -> Result<Prop, String> {
     match e {
+        // Bool literal (also the constant-folded form of a
+        // bound-variable comparison after quantification
+        // unrolling): empty conjunction/disjunction.
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Bool(b) => Ok(if b.value {
+                Prop::And(vec![])
+            } else {
+                Prop::Or(vec![])
+            }),
+            _ => Err("literal in property".into()),
+        },
         syn::Expr::Paren(p) => parse_prop_inner(&p.expr, specs, spec_stack),
         syn::Expr::Group(g) => parse_prop_inner(&g.expr, specs, spec_stack),
         syn::Expr::Path(p) => {
             let id = p.path.segments.last().unwrap().ident.to_string();
             Ok(Prop::leaf(&id))
         }
-        syn::Expr::Field(f) => {
-            // self.count / count.valid style leaf names: join path
+        syn::Expr::Field(_) | syn::Expr::Index(_) => {
+            // self.count / count.valid / req[0].valid style
+            // leaf names: join path (Tier 2 family leaves;
+            // the index is a literal after quantification
+            // unrolling).
             fn path_of(e: &syn::Expr) -> Option<String> {
                 match e {
                     syn::Expr::Path(p) => {
@@ -442,6 +456,12 @@ fn parse_prop_inner(
                             None
                         }
                     }
+                    syn::Expr::Index(ix) => {
+                        let base = path_of(&ix.expr)?;
+                        let k = const_int(&ix.index).ok()?;
+                        Some(format!("{base}[{k}]"))
+                    }
+                    syn::Expr::Paren(p) => path_of(&p.expr),
                     _ => None,
                 }
             }
@@ -462,6 +482,25 @@ fn parse_prop_inner(
                 And(_) => Ok(Prop::And(vec![parse_prop_inner(&b.left, specs, spec_stack)?, parse_prop_inner(&b.right, specs, spec_stack)?])),
                 Or(_) => Ok(Prop::Or(vec![parse_prop_inner(&b.left, specs, spec_stack)?, parse_prop_inner(&b.right, specs, spec_stack)?])),
                 Eq(_) | Ne(_) | Lt(_) | Le(_) | Gt(_) | Ge(_) => {
+                    // Constant comparison (bound variable
+                    // substituted by a literal): fold.
+                    if let (Ok(l), Ok(r)) =
+                        (const_int(&b.left), const_int(&b.right))
+                    {
+                        let v = match b.op {
+                            Eq(_) => l == r,
+                            Ne(_) => l != r,
+                            Lt(_) => l < r,
+                            Le(_) => l <= r,
+                            Gt(_) => l > r,
+                            _ => l >= r,
+                        };
+                        return Ok(if v {
+                            Prop::And(vec![])
+                        } else {
+                            Prop::Or(vec![])
+                        });
+                    }
                     let op = match b.op {
                         Eq(_) => "==",
                         Ne(_) => "!=",
@@ -511,6 +550,9 @@ fn parse_prop_inner(
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
                 "always" => Ok(Prop::Always(prop_arg(0)?)),
+                "forall" | "exists" => {
+                    expand_prop_quantifier(fname.as_str(), &args, specs, spec_stack)
+                }
                 other if specs.get(other).is_some() => {
                     expand_prop_spec(other, &args, specs, spec_stack)
                 }
@@ -656,4 +698,138 @@ fn expand_prop_spec(
         .map_err(|e| format!("in spec `{name}`: {e}"));
     spec_stack.pop();
     out
+}
+
+/// Bounded quantification in property predicates (Tier 2):
+/// `forall(i, lo..hi, pred)` / `exists(i, lo..hi, pred)`,
+/// also `lo..=hi`. The property surface has no census const
+/// parameters, so range bounds are integer literals only; a
+/// named/dynamic bound refuses by name. Unrolls by
+/// substituting the bound variable with each literal and
+/// parsing each instance (family leaves `req[i].valid`
+/// become `req[0].valid`, census-validated at bind time).
+/// Nested quantification reusing the same bound variable
+/// (shadowing) refuses by name. Empty range: forall is the
+/// empty conjunction, exists the empty disjunction.
+fn expand_prop_quantifier(
+    kind: &str,
+    args: &[&syn::Expr],
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+) -> Result<Prop, String> {
+    if args.len() != 3 {
+        return Err(format!(
+            "{kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
+            args.len()
+        ));
+    }
+    let var = match args[0] {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            p.path.segments[0].ident.to_string()
+        }
+        _ => {
+            return Err(format!(
+                "{kind} bound variable must be an identifier (named refusal)"
+            ))
+        }
+    };
+    if matches!(var.as_str(), "forall" | "exists" | "self" | "true" | "false")
+        || specs.get(&var).is_some()
+    {
+        return Err(format!(
+            "{kind} bound variable `{var}` shadows an existing binding (named refusal)"
+        ));
+    }
+    // Shadowing scan: a nested forall/exists binding the same
+    // variable anywhere in the body refuses by name.
+    fn shadows(e: &syn::Expr, var: &str) -> bool {
+        match e {
+            syn::Expr::Call(c) => {
+                let fname = match &*c.func {
+                    syn::Expr::Path(p) => {
+                        p.path.segments.last().map(|s| s.ident.to_string())
+                    }
+                    _ => None,
+                };
+                if matches!(fname.as_deref(), Some("forall") | Some("exists")) {
+                    if let Some(syn::Expr::Path(p)) = c.args.first() {
+                        if p.path.segments.len() == 1
+                            && p.path.segments[0].ident == var
+                        {
+                            return true;
+                        }
+                    }
+                }
+                c.args.iter().any(|a| shadows(a, var))
+            }
+            syn::Expr::Binary(b) => shadows(&b.left, var) || shadows(&b.right, var),
+            syn::Expr::Unary(u) => shadows(&u.expr, var),
+            syn::Expr::Paren(p) => shadows(&p.expr, var),
+            syn::Expr::Group(g) => shadows(&g.expr, var),
+            syn::Expr::Field(f) => shadows(&f.base, var),
+            syn::Expr::Index(ix) => shadows(&ix.expr, var) || shadows(&ix.index, var),
+            syn::Expr::MethodCall(mc) => {
+                shadows(&mc.receiver, var) || mc.args.iter().any(|a| shadows(a, var))
+            }
+            _ => false,
+        }
+    }
+    if shadows(args[2], &var) {
+        return Err(format!(
+            "{kind} bound variable `{var}` is shadowed by a nested quantification (named refusal)"
+        ));
+    }
+    let bound = |e: &syn::Expr| -> Result<i128, String> {
+        const_int(e).map_err(|_| {
+            format!(
+                "dynamic quantification range bound in {kind} (property ranges are integer literals only; named refusal)"
+            )
+        })
+    };
+    let (lo, hi) = match args[1] {
+        syn::Expr::Range(r) => {
+            let lo = match &r.start {
+                Some(e) => bound(e)?,
+                None => 0,
+            };
+            let end = match &r.end {
+                Some(e) => bound(e)?,
+                None => {
+                    return Err(format!(
+                        "{kind} range needs a literal end bound (named refusal)"
+                    ))
+                }
+            };
+            let hi = match r.limits {
+                syn::RangeLimits::HalfOpen(_) => end,
+                syn::RangeLimits::Closed(_) => end + 1,
+            };
+            (lo, hi)
+        }
+        _ => {
+            return Err(format!(
+                "{kind} range must be lo..hi or lo..=hi with literal bounds (named refusal)"
+            ))
+        }
+    };
+    if hi - lo > crate::contract::MAX_QUANT_RANGE {
+        return Err(format!(
+            "{kind} range size {} exceeds the named cap {} (named refusal)",
+            hi - lo,
+            crate::contract::MAX_QUANT_RANGE
+        ));
+    }
+    let mut terms = Vec::new();
+    for k in lo..hi {
+        let lit: syn::Expr = syn::parse_quote!(#k);
+        let mut subst = BTreeMap::new();
+        subst.insert(var.clone(), lit);
+        let instance = substitute_params(args[2], &subst);
+        terms.push(parse_prop_inner(&instance, specs, spec_stack)?);
+    }
+    Ok(if kind == "forall" {
+        Prop::And(terms)
+    } else {
+        Prop::Or(terms)
+    })
 }

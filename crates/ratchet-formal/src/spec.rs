@@ -1,7 +1,14 @@
-//! Tier 1 spec reuse: `#[spec]` pure predicate helpers
-//! (bool return only) callable from `#[requires]` /
-//! `#[ensures]` / invariant / property predicates, expanded
-//! at census time into the existing contract fragment.
+//! Spec reuse: `#[spec]` pure predicate helpers (bool
+//! return only) callable from `#[requires]` / `#[ensures]` /
+//! invariant / property predicates. Tier 1 expanded them at
+//! census time; Tier 2 makes closed specs (body roots only
+//! parameters, other specs, const parameters) named formal
+//! objects — a `FunDef` emitted as SMT-LIB `define-fun`,
+//! referenced by `Expr::App` — while captured-leaf specs
+//! keep the Tier 1 expansion form. Invariant/property/`sva!`
+//! predicates keep expansion (the Prop AST has no
+//! application node); bounded quantification there unrolls
+//! at parse time.
 //!
 //! A spec is a free function in the model source:
 //!
@@ -27,7 +34,7 @@
 //! naming the spec. Value-returning specs are Tier 2 and
 //! refuse by name here.
 
-use crate::smt::{Expr, Sort};
+use crate::smt::{Expr, FunDef, Sort};
 use std::collections::BTreeMap;
 
 /// Maximum nested spec-expansion depth (named cap).
@@ -356,10 +363,12 @@ pub fn substitute_params(
 // ---------- combinator form ----------
 
 /// Programmatic spec predicate (combinator form): a named
-/// bool predicate over parameter leaves, referenced from a
-/// `Contract` by `call(..)`, which substitutes argument
-/// expressions for parameter leaves — the same expansion
-/// semantics as the source `#[spec]` form.
+/// bool predicate over parameter leaves. Tier 2: `call(..)`
+/// is a named application (`Expr::App`) and `fun_def()`
+/// is the definition to register on the contract/query —
+/// the same define-fun form as a closed source `#[spec]`.
+/// `expand(..)` keeps the Tier 1 substitution form for
+/// differential checks.
 #[derive(Clone, Debug)]
 pub struct SpecPredicate {
     pub name: String,
@@ -387,9 +396,7 @@ impl SpecPredicate {
         })
     }
 
-    /// Spec-reference node: expand this spec at a contract
-    /// site with argument expressions.
-    pub fn call(&self, args: Vec<Expr>) -> Result<Expr, String> {
+    fn check_args(&self, args: &[Expr]) -> Result<(), String> {
         if args.len() != self.params.len() {
             return Err(format!(
                 "spec `{}` takes {} argument(s), got {} (named refusal)",
@@ -398,8 +405,7 @@ impl SpecPredicate {
                 args.len()
             ));
         }
-        let mut subst = BTreeMap::new();
-        for ((pname, sort, _), arg) in self.params.iter().zip(args) {
+        for ((pname, sort, _), arg) in self.params.iter().zip(args.iter()) {
             if arg.sort() != *sort {
                 return Err(format!(
                     "spec `{}` parameter `{pname}`: argument sort {:?} != parameter sort {:?} (named refusal)",
@@ -408,8 +414,42 @@ impl SpecPredicate {
                     sort
                 ));
             }
-            subst.insert(pname.clone(), arg);
         }
+        Ok(())
+    }
+
+    /// The named definition (define-fun form) for this spec.
+    pub fn fun_def(&self) -> FunDef {
+        let params: Vec<(String, Sort)> = self
+            .params
+            .iter()
+            .map(|(n, sort, _)| (n.clone(), *sort))
+            .collect();
+        FunDef {
+            name: FunDef::mangled_name(&self.name, &params, &self.body),
+            params,
+            body: self.body.clone(),
+        }
+    }
+
+    /// Spec-reference node: named application of this spec
+    /// at a contract site. Register `fun_def()` on the
+    /// contract (or query) alongside it.
+    pub fn call(&self, args: Vec<Expr>) -> Result<Expr, String> {
+        self.check_args(&args)?;
+        Ok(Expr::App(self.fun_def().name, args))
+    }
+
+    /// Tier 1 expansion form: substitute argument
+    /// expressions for parameter leaves.
+    pub fn expand(&self, args: Vec<Expr>) -> Result<Expr, String> {
+        self.check_args(&args)?;
+        let subst: BTreeMap<String, Expr> = self
+            .params
+            .iter()
+            .map(|(pname, _, _)| pname.clone())
+            .zip(args)
+            .collect();
         Ok(self.body.subst(&subst))
     }
 }

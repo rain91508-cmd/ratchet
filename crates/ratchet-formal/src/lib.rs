@@ -24,7 +24,10 @@ pub use encode::{
     ScheduleDag,
 };
 pub use prop::Prop;
-pub use smt::{solver_gate, solvers_available, Expr, Query, Solver, SolverResult, Sort, Verdict};
+pub use smt::{
+    solver_gate, solvers_available, Expr, FunDef, Query, Solver, SolverResult, Sort,
+    Verdict,
+};
 pub use solver::{
     AgreementPolicy, EngineCapabilities, EngineConfig, EngineKind, QueryNeeds, SolverConfig,
 };

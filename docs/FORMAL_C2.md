@@ -415,3 +415,84 @@ and combinator substitution are pinned in
 `crates/ratchet-formal/tests/spec_tier1.rs` (6 tests).
 No verdict changes: expansion is encoding-identical by
 construction and by differential.
+
+## Tier 2 spec definitions + bounded quantification addendum (2026-12-23)
+
+Components 1-2 of the Tier 2 plan (ghost state, value
+specs, division, totality, axioms remain separate rulings).
+
+**Named spec definitions.** A closed `#[spec]` — body roots
+only its parameters, other specs, and const parameters —
+is now a formal object: the body lowers once over
+parameter variables and registers as a `FunDef`, emitted
+as SMT-LIB `define-fun` on every discharge query that
+references it; call sites are `Expr::App` over the
+argument expressions, so substitution, renaming, and
+caller-projection classification see call-site leaves
+through the argument list. Definition names are mangled
+`spec__<source>__<body-hash>` (FNV-1a over params+body),
+so same-named specs with different bodies (different
+specializations, Int- vs BV-bound batch parameters) never
+collide in one query. A spec whose body captures
+call-site leaves (`self.`/`ok`/`ret`/`old(..)`/`post(..)`,
+or an enclosing bound variable) keeps the Tier 1
+expansion form, byte-identical to hand-inlined. Spec
+identity is named in verdicts: `Contract.specs_used`,
+`ContractProof.specs_used`, and the proof summary
+(`specs [queue_has_room]`). The combinator form mirrors
+this: `SpecPredicate::call` is a named application,
+`fun_def()` the definition, `expand()` the Tier 1 form.
+Invariant/property/`sva!` predicates keep expansion (the
+Prop AST has no application node).
+
+Differential re-gate (encoding form changed, verdicts
+must not move): define-fun form vs expansion form agree
+under both solvers (xor UNSAT) for every corpus contract
+predicate; expanded-back contracts byte-identical to
+hand-inlined (Tier 1 differential, re-gated). Solver
+measurement: discharge legs 0.02-0.06 s per solver, same
+band as the Tier 1 expansion form — define-fun sharing
+introduces no Unknowns, so no expansion+CSE fallback.
+Encoding diff over the 56-entry corpus: define-fun form
+appears exactly on BypassQueueCL/CcFifoCL/ArbiterCL
+contracts (plus TopCL/TopPipelineCL through hierarchy
+flattening); every other contract is application-free
+and unchanged. Census unchanged 55/56.
+
+**Bounded quantification.** `forall(i, lo..hi, pred)` /
+`exists(i, lo..hi, pred)` (also `lo..=hi`) in
+requires/ensures, invariant/property predicates, and
+`sva!`. Contract ranges are const (literals, const
+parameters, casts, `+`/`-`/`*` of consts); property/`sva!`
+ranges are integer literals only (no census consts
+there). Unrolling at census/parse time keeps encoding in
+the QF logics. The bound variable is an unsigned literal
+per element; it may index family leaves
+(`self.req[i].valid()`, `req[i].valid`) and appear in
+comparisons (constant-folded in property surfaces).
+Hygiene: shadowing a spec parameter, enclosing bound
+variable, method argument, family index, const
+parameter, spec name, or contract leaf root refuses by
+name; dynamic range bounds and range size over the
+named cap (1024) refuse by name. Empty range: forall
+true, exists false. Composition: quantified conjuncts
+classify per unrolled instance — arg/ret/ok-only
+instances project to the caller; state-mentioning
+instances are named residue (requires) / dropped-and-
+named (ensures), one per element. Non-vacuity legs are
+unchanged per use site.
+
+ArbiterCL recv is rewritten with a quantified frame
+ensures: every other request slot's valid/consumed is
+unchanged, `forall(i, 0..N, ...)`. Verdict identical to
+the pre-quantification contract (4 per-index legs,
+proven + non-vacuous, both solvers); planted frame
+mutation SATs on all legs. Negative controls also pin:
+planted spec-definition mutation (`batch_grew` +2) SAT,
+planted quantified invariant broken at one index SAT
+(BMC + concrete evaluator), dynamic/shadowed/cap/unbound
+refusals by name in contract and invariant surfaces,
+quantified projection/residue naming at a caller site.
+Gates: `crates/ratchet-formal/tests/spec_tier2.rs`
+(9 tests). No verdict moves: corpus contract discharge
+reproduces proven + non-vacuous on both solvers.

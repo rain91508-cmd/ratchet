@@ -47,6 +47,43 @@ pub enum Expr {
     /// Extract bits [hi:lo].
     Extract(Box<Expr>, u32, u32),
     Concat(Box<Expr>, Box<Expr>),
+    /// Tier 2 named spec application: `spec__name__hash(args)`,
+    /// Bool-sorted, defined by a `FunDef` carried on the query
+    /// and emitted as SMT-LIB `define-fun`. The definition is
+    /// closed (body free variables are exactly its parameters,
+    /// plus nested spec applications); call-site leaves ride
+    /// as arguments, so substitution/renaming/projection
+    /// classification see them through the argument list.
+    App(String, Vec<Expr>),
+}
+
+/// One named spec definition (Tier 2 formal object): a
+/// parameterized Bool predicate emitted as SMT-LIB
+/// `define-fun`. `name` is the mangled definition name
+/// (`spec__<source>__<body-hash>`), unique per body so two
+/// same-named specs with different bodies (different
+/// specializations) never collide in one query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunDef {
+    pub name: String,
+    pub params: Vec<(String, Sort)>,
+    pub body: Expr,
+}
+
+impl FunDef {
+    /// Mangled definition name for a source spec name + body.
+    pub fn mangled_name(source: &str, params: &[(String, Sort)], body: &Expr) -> String {
+        // FNV-1a over the Debug form: deterministic across runs
+        // and processes (unlike DefaultHasher), which verdict
+        // reproducibility requires.
+        let text = format!("{params:?}{body:?}");
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("spec__{source}__{h:016x}")
+    }
 }
 
 impl Expr {
@@ -61,7 +98,8 @@ impl Expr {
             | Expr::Or(_)
             | Expr::Implies(..)
             | Expr::Eq(..)
-            | Expr::BvCmp(..) => Sort::Bool,
+            | Expr::BvCmp(..)
+            | Expr::App(..) => Sort::Bool,
             Expr::Ite(_, a, _) => a.sort(),
             Expr::BvBin(_, a, _) => a.sort(),
             Expr::BvNot(a) | Expr::BvNeg(a) => a.sort(),
@@ -312,6 +350,9 @@ impl Expr {
             Expr::Concat(a, b) => {
                 Expr::Concat(Box::new(a.rename(f)), Box::new(b.rename(f)))
             }
+            Expr::App(name, args) => {
+                Expr::App(name.clone(), args.iter().map(|a| a.rename(f)).collect())
+            }
         }
     }
     /// Substitute variables by expressions (SSA inlining).
@@ -341,6 +382,103 @@ impl Expr {
             Expr::Concat(a, b) => {
                 Expr::Concat(Box::new(a.subst(map)), Box::new(b.subst(map)))
             }
+            Expr::App(name, args) => {
+                Expr::App(name.clone(), args.iter().map(|a| a.subst(map)).collect())
+            }
+        }
+    }
+    /// Spec application names referenced by this expression.
+    pub fn app_names(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::App(name, args) => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+                for a in args {
+                    a.app_names(out);
+                }
+            }
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _)
+            | Expr::Extract(a, ..) => a.app_names(out),
+            Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| e.app_names(out)),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b)
+            | Expr::Concat(a, b) => {
+                a.app_names(out);
+                b.app_names(out);
+            }
+            Expr::Ite(c, a, b) => {
+                c.app_names(out);
+                a.app_names(out);
+                b.app_names(out);
+            }
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
+        }
+    }
+    /// Expand spec applications by substitution of their
+    /// definitions (the Tier 1 form). Differential gate
+    /// against the define-fun form; also the concrete-eval
+    /// path. Definitions must be acyclic (validated at
+    /// lowering); a missing definition is an encoder bug.
+    pub fn expand_apps(&self, defs: &BTreeMap<String, FunDef>) -> Expr {
+        match self {
+            Expr::App(name, args) => {
+                let def = defs
+                    .get(name)
+                    .unwrap_or_else(|| panic!("expand_apps: no definition for `{name}`"));
+                assert_eq!(
+                    def.params.len(),
+                    args.len(),
+                    "expand_apps: arity mismatch for `{name}`"
+                );
+                let subst: BTreeMap<String, Expr> = def
+                    .params
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .zip(args.iter().map(|a| a.expand_apps(defs)))
+                    .collect();
+                def.body.expand_apps(defs).subst(&subst)
+            }
+            Expr::Not(a) => a.expand_apps(defs).not(),
+            Expr::And(v) => Expr::and(v.iter().map(|e| e.expand_apps(defs)).collect()),
+            Expr::Or(v) => Expr::or(v.iter().map(|e| e.expand_apps(defs)).collect()),
+            Expr::Implies(a, b) => {
+                Expr::implies(a.expand_apps(defs), b.expand_apps(defs))
+            }
+            Expr::Eq(a, b) => Expr::eq(a.expand_apps(defs), b.expand_apps(defs)),
+            Expr::Ite(c, a, b) => Expr::ite(
+                c.expand_apps(defs),
+                a.expand_apps(defs),
+                b.expand_apps(defs),
+            ),
+            Expr::BvBin(op, a, b) => Expr::BvBin(
+                op,
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::BvCmp(op, a, b) => Expr::BvCmp(
+                op,
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::BvNot(a) => Expr::BvNot(Box::new(a.expand_apps(defs))),
+            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.expand_apps(defs))),
+            Expr::ZExt(a, w) => a.expand_apps(defs).zext(*w),
+            Expr::SExt(a, w) => a.expand_apps(defs).sext(*w),
+            Expr::Extract(a, hi, lo) => {
+                Expr::Extract(Box::new(a.expand_apps(defs)), *hi, *lo)
+            }
+            Expr::Concat(a, b) => Expr::Concat(
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => self.clone(),
         }
     }
     pub fn free_vars(&self, out: &mut BTreeMap<String, Sort>) {
@@ -366,6 +504,11 @@ impl Expr {
                 c.free_vars(out);
                 a.free_vars(out);
                 b.free_vars(out);
+            }
+            Expr::App(_, args) => {
+                for a in args {
+                    a.free_vars(out);
+                }
             }
         }
     }
@@ -555,6 +698,9 @@ impl Expr {
                 }
             }
             Expr::Extract(a, hi, lo) => (a.eval(env) >> lo) & mask(hi - lo + 1),
+            Expr::App(name, _) => {
+                panic!("eval: spec application `{name}` has no definition in concrete evaluation (expand_apps first)")
+            }
             Expr::Concat(a, b) => {
                 let bw = match b.sort() {
                     Sort::Bv(w) => w,
@@ -661,6 +807,19 @@ impl Expr {
                 a.write_smt(out);
                 out.push(')');
             }
+            Expr::App(name, args) => {
+                if args.is_empty() {
+                    out.push_str(&smt_name(name));
+                } else {
+                    out.push('(');
+                    out.push_str(&smt_name(name));
+                    for a in args {
+                        out.push(' ');
+                        a.write_smt(out);
+                    }
+                    out.push(')');
+                }
+            }
             Expr::Concat(a, b) => {
                 out.push_str("(concat ");
                 a.write_smt(out);
@@ -698,10 +857,12 @@ pub fn smt_name(n: &str) -> String {
 }
 
 /// One solver query: declarations are derived from the free
-/// variables of the assertions.
+/// variables of the assertions. Tier 2 spec definitions ride
+/// on the query and emit as `define-fun` before the asserts.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub asserts: Vec<Expr>,
+    pub defs: Vec<FunDef>,
 }
 
 impl Query {
@@ -712,10 +873,53 @@ impl Query {
         assert_eq!(e.sort(), Sort::Bool);
         self.asserts.push(e);
     }
+    /// Register a spec definition. Re-registering the identical
+    /// definition is a no-op; the same mangled name with a
+    /// different body is an encoder bug (the name carries a
+    /// body hash, so this cannot arise from lowering).
+    pub fn define(&mut self, def: FunDef) {
+        if let Some(existing) = self.defs.iter().find(|d| d.name == def.name) {
+            assert_eq!(
+                existing, &def,
+                "define: conflicting definitions for `{}`",
+                def.name
+            );
+            return;
+        }
+        self.defs.push(def);
+    }
+    pub fn define_all(&mut self, defs: &[FunDef]) {
+        for d in defs {
+            self.define(d.clone());
+        }
+    }
     pub fn to_smtlib(&self) -> String {
+        // Every spec application must have its definition on
+        // the query; a missing one is an encoder bug, named.
+        let mut used = Vec::new();
+        for a in &self.asserts {
+            a.app_names(&mut used);
+        }
+        for d in &self.defs {
+            d.body.app_names(&mut used);
+        }
+        for name in &used {
+            assert!(
+                self.defs.iter().any(|d| &d.name == name),
+                "query: spec application `{name}` has no definition on the query (encoder bug)"
+            );
+        }
         let mut vars = BTreeMap::new();
         for a in &self.asserts {
             a.free_vars(&mut vars);
+        }
+        for d in &self.defs {
+            let mut body_vars = BTreeMap::new();
+            d.body.free_vars(&mut body_vars);
+            for (pname, _) in &d.params {
+                body_vars.remove(pname);
+            }
+            vars.extend(body_vars);
         }
         // Logic from every subterm sort, not only free
         // variables: a sliced query can carry BV literals
@@ -752,12 +956,27 @@ impl Query {
                     scan(x, has_int, has_bv);
                     scan(y, has_int, has_bv);
                 }
+                Expr::App(_, args) => {
+                    for a in args {
+                        scan(a, has_int, has_bv);
+                    }
+                }
                 Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
             }
         }
         let (mut has_int, mut has_bv) = (false, false);
         for a in &self.asserts {
             scan(a, &mut has_int, &mut has_bv);
+        }
+        for d in &self.defs {
+            for (_, sort) in &d.params {
+                match sort {
+                    Sort::Int => has_int = true,
+                    Sort::Bv(_) => has_bv = true,
+                    Sort::Bool => {}
+                }
+            }
+            scan(&d.body, &mut has_int, &mut has_bv);
         }
         // Batch occupancy is Int-sorted (count-like state) while
         // payload/width state stays BV; mixed queries need the
@@ -783,6 +1002,54 @@ impl Query {
                     s.push_str(&format!("(declare-const {} Int)\n", smt_name(name)))
                 }
             }
+        }
+        // define-fun in dependency order (a body may apply
+        // specs defined earlier in the list; lowering registers
+        // nested definitions before their users, and the sort
+        // below makes any registration order safe). Cycles are
+        // refused at lowering; a cycle here is an encoder bug.
+        let mut ordered: Vec<&FunDef> = Vec::new();
+        let mut pending: Vec<&FunDef> = self.defs.iter().collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|d| {
+                let mut deps = Vec::new();
+                d.body.app_names(&mut deps);
+                if deps
+                    .iter()
+                    .all(|n| ordered.iter().any(|o| &o.name == n))
+                {
+                    ordered.push(d);
+                    false
+                } else {
+                    true
+                }
+            });
+            assert!(
+                pending.len() < before,
+                "query: cyclic spec definitions {:?} (encoder bug)",
+                pending.iter().map(|d| &d.name).collect::<Vec<_>>()
+            );
+        }
+        for d in ordered {
+            let params: Vec<String> = d
+                .params
+                .iter()
+                .map(|(pname, sort)| {
+                    let sort_s = match sort {
+                        Sort::Bool => "Bool".to_string(),
+                        Sort::Bv(w) => format!("(_ BitVec {w})"),
+                        Sort::Int => "Int".to_string(),
+                    };
+                    format!("({} {sort_s})", smt_name(pname))
+                })
+                .collect();
+            s.push_str(&format!(
+                "(define-fun {} ({}) Bool {})\n",
+                smt_name(&d.name),
+                params.join(" "),
+                d.body.to_smt()
+            ));
         }
         for a in &self.asserts {
             s.push_str("(assert ");

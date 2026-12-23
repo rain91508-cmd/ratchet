@@ -8689,6 +8689,8 @@ pub fn expand_pure_item(item: TokenStream2) -> syn::Result<TokenStream2> {
 // leaf census at bind time.
 
 const FORMAL_COMBINATORS: &[&str] = &[
+    "forall",
+    "exists",
     "next",
     "delay",
     "delay_range",
@@ -8788,6 +8790,12 @@ pub fn expand_formal_attr_item(
     let named = kind != "invariant";
     let mut seen_first_ident = false;
     let mut prev_was_dot = false;
+    // Tier 2 bounded quantification: the ident after
+    // `forall(` / `exists(` is a bound variable; it joins
+    // the census for the rest of the attribute (the formal
+    // crate refuses shadowing/dynamic ranges by name).
+    let mut bound_vars: Vec<String> = Vec::new();
+    let mut expect_bound_var = false;
     for (idx, t) in flat.iter().enumerate() {
         match t {
             proc_macro2::TokenTree::Ident(id) => {
@@ -8807,10 +8815,20 @@ pub fn expand_formal_attr_item(
                     Some(proc_macro2::TokenTree::Ident(m))
                         if m.to_string() == "__formal_lparen"
                 ) && !FORMAL_COMBINATORS.contains(&name.as_str());
+                if expect_bound_var {
+                    bound_vars.push(name.clone());
+                    expect_bound_var = false;
+                    prev_was_dot = false;
+                    continue;
+                }
+                if name == "forall" || name == "exists" {
+                    expect_bound_var = true;
+                }
                 if prev_was_dot
                     || is_spec_call
                     || name.starts_with("__formal_")
                     || FORMAL_COMBINATORS.contains(&name.as_str())
+                    || bound_vars.contains(&name)
                     || name == "self"
                     || name == "true"
                     || name == "false"
@@ -9162,6 +9180,37 @@ impl SvaParser {
             let inner = sub.prop()?;
             return self.maybe_repetition(inner);
         }
+        // integer literal comparison: constant fold (bound
+        // variable substituted by a literal in forall/exists)
+        if matches!(self.peek(), Some(proc_macro2::TokenTree::Literal(_))) {
+            let l = self.int_lit()?;
+            let op = if self.eat_punct('=') && self.eat_punct('=') {
+                "=="
+            } else if self.eat_punct('!') && self.eat_punct('=') {
+                "!="
+            } else if self.eat_punct('<') {
+                if self.eat_punct('=') { "<=" } else { "<" }
+            } else if self.eat_punct('>') {
+                if self.eat_punct('=') { ">=" } else { ">" }
+            } else {
+                return Err(self.err("expected comparison after literal in sva! DSL".into()));
+            };
+            let r = self.int_lit()?;
+            let v = match op {
+                "==" => l == r,
+                "!=" => l != r,
+                "<" => l < r,
+                "<=" => l <= r,
+                ">" => l > r,
+                _ => l >= r,
+            };
+            let folded = if v {
+                quote!(::ratchet_formal::prop::Prop::And(vec![]))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::Or(vec![]))
+            };
+            return self.maybe_repetition(folded);
+        }
         // leaf / sequence reference / predicate
         let name = match self.next() {
             Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
@@ -9175,6 +9224,23 @@ impl SvaParser {
         if ["strong", "weak", "s_until", "until", "s_eventually"].contains(&name.as_str()) {
             return Err(self.refused(&name));
         }
+        if name == "true" || name == "false" {
+            let folded = if name == "true" {
+                quote!(::ratchet_formal::prop::Prop::And(vec![]))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::Or(vec![]))
+            };
+            return self.maybe_repetition(folded);
+        }
+        // Tier 2 bounded quantification:
+        // forall(i, lo..hi, pred) / exists(i, lo..hi, pred),
+        // unrolled at macro time over literal bounds.
+        if (name == "forall" || name == "exists")
+            && matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+        {
+            return self.expand_sva_quantifier(&name);
+        }
         // Tier 1 spec call: name(args) with name declared by
         // an in-block `spec` declaration. Expand by token
         // substitution and parse the result as a property.
@@ -9184,15 +9250,42 @@ impl SvaParser {
         {
             return self.expand_sva_spec(&name);
         }
-        // field path a.b.c
+        // field path a.b.c, with Tier 2 family index a[0].b
+        // (bracket group holding an integer literal; `[*n]`
+        // repetition brackets are left for maybe_repetition).
         let mut leaf = name.clone();
-        while self.peek_punct('.') {
-            self.pos += 1;
-            match self.next() {
-                Some(proc_macro2::TokenTree::Ident(id)) => {
-                    leaf = format!("{leaf}.{}", id);
+        loop {
+            if self.peek_punct('.') {
+                self.pos += 1;
+                match self.next() {
+                    Some(proc_macro2::TokenTree::Ident(id)) => {
+                        leaf = format!("{leaf}.{}", id);
+                    }
+                    _ => return Err(self.err("bad field path in sva! DSL".into())),
                 }
-                _ => return Err(self.err("bad field path in sva! DSL".into())),
+            } else if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket
+                    && matches!(g.stream().into_iter().next(),
+                        Some(proc_macro2::TokenTree::Literal(_))))
+            {
+                let mut sub = match self.next() {
+                    Some(proc_macro2::TokenTree::Group(g)) => SvaParser {
+                        toks: g.stream().into_iter().collect(),
+                        pos: 0,
+                        census: self.census.clone(),
+                        sequences: self.sequences.clone(),
+                        specs: self.specs.clone(),
+                        spec_stack: self.spec_stack.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                let k = sub.int_lit()?;
+                if sub.peek().is_some() || k < 0 {
+                    return Err(self.err("bad family index in sva! DSL".into()));
+                }
+                leaf = format!("{leaf}[{k}]");
+            } else {
+                break;
             }
         }
         // sequence reference (no comparison following)
@@ -9372,6 +9465,203 @@ impl SvaParser {
             )));
         }
         self.maybe_repetition(inner)
+    }
+    /// Expand `forall(i, lo..hi, pred)` / `exists(..)` by
+    /// unrolling: substitute the bound variable with each
+    /// literal in the range and parse each instance as a
+    /// property. Bounds are integer literals only (dynamic
+    /// bound refuses by name); nested quantification reusing
+    /// the bound variable (shadowing) refuses by name; range
+    /// size is capped. Family leaves `req[i].valid` become
+    /// `req[0].valid`, census-validated by root.
+    fn expand_sva_quantifier(&mut self, kind: &str) -> syn::Result<TokenStream2> {
+        let mut arg_parser = self.group()?;
+        let mut parts: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+        while let Some(t) = arg_parser.next() {
+            if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                parts.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(t);
+            }
+        }
+        if !cur.is_empty() || !parts.is_empty() {
+            parts.push(cur);
+        }
+        if parts.len() != 3 {
+            return Err(self.err(format!(
+                "sva!: {kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
+                parts.len()
+            )));
+        }
+        let var = match parts[0].as_slice() {
+            [proc_macro2::TokenTree::Ident(id)] => id.to_string(),
+            _ => {
+                return Err(self.err(format!(
+                    "sva!: {kind} bound variable must be an identifier (named refusal)"
+                )))
+            }
+        };
+        if self.specs.contains_key(&var) || self.census.contains(&var) {
+            return Err(self.err(format!(
+                "sva!: {kind} bound variable `{var}` shadows an existing binding (named refusal)"
+            )));
+        }
+        // Range: int .. int | int ..= int
+        let range = &parts[1];
+        let int_at = |toks: &[proc_macro2::TokenTree], i: usize| -> Option<i128> {
+            match toks.get(i) {
+                Some(proc_macro2::TokenTree::Literal(l)) => l
+                    .to_string()
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                    .parse()
+                    .ok(),
+                _ => None,
+            }
+        };
+        let is_punct = |toks: &[proc_macro2::TokenTree], i: usize, c: char| {
+            matches!(toks.get(i), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == c)
+        };
+        let (lo, hi) = if range.len() == 4
+            && is_punct(range, 1, '.')
+            && is_punct(range, 2, '.')
+        {
+            match (int_at(range, 0), int_at(range, 3)) {
+                (Some(lo), Some(hi)) => (lo, hi),
+                _ => {
+                    return Err(self.err(format!(
+                        "sva!: dynamic quantification range bound in {kind} (literal bounds only; named refusal)"
+                    )))
+                }
+            }
+        } else if range.len() == 5
+            && is_punct(range, 1, '.')
+            && is_punct(range, 2, '.')
+            && is_punct(range, 3, '=')
+        {
+            match (int_at(range, 0), int_at(range, 4)) {
+                (Some(lo), Some(hi)) => (lo, hi + 1),
+                _ => {
+                    return Err(self.err(format!(
+                        "sva!: dynamic quantification range bound in {kind} (literal bounds only; named refusal)"
+                    )))
+                }
+            }
+        } else {
+            return Err(self.err(format!(
+                "sva!: {kind} range must be lo..hi or lo..=hi with literal bounds (named refusal)"
+            )));
+        };
+        if hi - lo > 1024 {
+            return Err(self.err(format!(
+                "sva!: {kind} range size {} exceeds the named cap 1024 (named refusal)",
+                hi - lo
+            )));
+        }
+        // Shadowing scan over body tokens (recursive).
+        fn shadows(toks: &[proc_macro2::TokenTree], var: &str) -> bool {
+            let mut i = 0;
+            while i < toks.len() {
+                match &toks[i] {
+                    proc_macro2::TokenTree::Ident(id)
+                        if id.to_string() == "forall" || id.to_string() == "exists" =>
+                    {
+                        if let Some(proc_macro2::TokenTree::Group(g)) = toks.get(i + 1) {
+                            let inner: Vec<_> = g.stream().into_iter().collect();
+                            if matches!(inner.first(),
+                                Some(proc_macro2::TokenTree::Ident(v)) if v.to_string() == var)
+                            {
+                                return true;
+                            }
+                            if shadows(&inner, var) {
+                                return true;
+                            }
+                        }
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner: Vec<_> = g.stream().into_iter().collect();
+                        if shadows(&inner, var) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            false
+        }
+        if shadows(&parts[2], &var) {
+            return Err(self.err(format!(
+                "sva!: {kind} bound variable `{var}` is shadowed by a nested quantification (named refusal)"
+            )));
+        }
+        fn substitute_var(
+            toks: &[proc_macro2::TokenTree],
+            var: &str,
+            lit: &proc_macro2::TokenTree,
+            out: &mut Vec<proc_macro2::TokenTree>,
+        ) {
+            let mut prev_dot = false;
+            for t in toks {
+                match t {
+                    proc_macro2::TokenTree::Ident(id)
+                        if !prev_dot && id.to_string() == var =>
+                    {
+                        out.push(lit.clone());
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner: Vec<_> = g.stream().into_iter().collect();
+                        let mut sub_out = Vec::new();
+                        substitute_var(&inner, var, lit, &mut sub_out);
+                        out.push(proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                g.delimiter(),
+                                sub_out.into_iter().collect(),
+                            ),
+                        ));
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Punct(punct) => {
+                        prev_dot = punct.as_char() == '.';
+                        out.push(t.clone());
+                    }
+                    other => {
+                        prev_dot = false;
+                        out.push(other.clone());
+                    }
+                }
+            }
+        }
+        let mut terms = Vec::new();
+        for k in lo..hi {
+            let lit = proc_macro2::TokenTree::Literal(
+                proc_macro2::Literal::i128_unsuffixed(k),
+            );
+            let mut expanded = Vec::new();
+            substitute_var(&parts[2], &var, &lit, &mut expanded);
+            let mut sub = SvaParser {
+                toks: expanded,
+                pos: 0,
+                census: self.census.clone(),
+                sequences: self.sequences.clone(),
+                specs: self.specs.clone(),
+                spec_stack: self.spec_stack.clone(),
+            };
+            let inner = sub.prop()?;
+            if sub.peek().is_some() {
+                return Err(self.err(format!(
+                    "sva!: trailing tokens in {kind} body instance (named refusal)"
+                )));
+            }
+            terms.push(inner);
+        }
+        let combined = if kind == "forall" {
+            quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*]))
+        } else {
+            quote!(::ratchet_formal::prop::Prop::Or(vec![#(#terms),*]))
+        };
+        self.maybe_repetition(combined)
     }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
     /// `[*]` unbounded and `[->n]`/`[=n]` goto are refused.
@@ -9635,7 +9925,7 @@ fn validate_contract_attr(
         }
     }
     let mut roots = Vec::new();
-    collect_contract_roots(&expr, &mut roots);
+    collect_contract_roots(&expr, &mut roots, &[]);
     for root in roots {
         let is_const = root.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             && root
@@ -9654,46 +9944,81 @@ fn validate_contract_attr(
     Ok(())
 }
 
-fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>) {
+fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>, bound: &[String]) {
     match e {
         syn::Expr::Path(p) => {
             if let Some(seg) = p.path.segments.first() {
-                out.push(seg.ident.to_string());
+                let name = seg.ident.to_string();
+                if !bound.contains(&name) {
+                    out.push(name);
+                }
             }
         }
-        syn::Expr::Field(f) => collect_contract_roots(&f.base, out),
+        syn::Expr::Field(f) => collect_contract_roots(&f.base, out, bound),
         syn::Expr::Index(ix) => {
-            collect_contract_roots(&ix.expr, out);
-            collect_contract_roots(&ix.index, out);
+            collect_contract_roots(&ix.expr, out, bound);
+            collect_contract_roots(&ix.index, out, bound);
         }
         syn::Expr::MethodCall(mc) => {
-            collect_contract_roots(&mc.receiver, out);
+            collect_contract_roots(&mc.receiver, out, bound);
             for a in &mc.args {
-                collect_contract_roots(a, out);
+                collect_contract_roots(a, out, bound);
+            }
+        }
+        syn::Expr::Range(r) => {
+            if let Some(start) = &r.start {
+                collect_contract_roots(start, out, bound);
+            }
+            if let Some(end) = &r.end {
+                collect_contract_roots(end, out, bound);
             }
         }
         syn::Expr::Call(c) => {
             // old(..) / post(..) are phase wrappers, not leaves.
-            // Any other plain call is a Tier 1 #[spec] reference:
-            // the formal crate verifies the spec exists and
-            // expands it; argument roots are census-checked.
-            let is_plain_call = matches!(&*c.func, syn::Expr::Path(p)
-                if p.path.segments.len() == 1);
-            if !is_plain_call {
-                collect_contract_roots(&c.func, out);
-            }
-            for a in &c.args {
-                collect_contract_roots(a, out);
+            // forall(var, lo..hi, pred) / exists(..) bind var
+            // for the predicate; range roots are census-checked
+            // (the formal crate refuses dynamic ranges by name).
+            // Any other plain call is a #[spec] reference: the
+            // formal crate verifies the spec exists; argument
+            // roots are census-checked.
+            let fname = match &*c.func {
+                syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                    Some(p.path.segments[0].ident.to_string())
+                }
+                _ => None,
+            };
+            match fname.as_deref() {
+                Some("forall") | Some("exists") if c.args.len() == 3 => {
+                    collect_contract_roots(&c.args[1], out, bound);
+                    let mut inner = bound.to_vec();
+                    if let syn::Expr::Path(p) = &c.args[0] {
+                        if p.path.segments.len() == 1 {
+                            inner.push(p.path.segments[0].ident.to_string());
+                        }
+                    }
+                    collect_contract_roots(&c.args[2], out, &inner);
+                }
+                Some(_) => {
+                    for a in &c.args {
+                        collect_contract_roots(a, out, bound);
+                    }
+                }
+                None => {
+                    collect_contract_roots(&c.func, out, bound);
+                    for a in &c.args {
+                        collect_contract_roots(a, out, bound);
+                    }
+                }
             }
         }
         syn::Expr::Binary(b) => {
-            collect_contract_roots(&b.left, out);
-            collect_contract_roots(&b.right, out);
+            collect_contract_roots(&b.left, out, bound);
+            collect_contract_roots(&b.right, out, bound);
         }
-        syn::Expr::Unary(u) => collect_contract_roots(&u.expr, out),
-        syn::Expr::Paren(p) => collect_contract_roots(&p.expr, out),
-        syn::Expr::Group(g) => collect_contract_roots(&g.expr, out),
-        syn::Expr::Cast(c) => collect_contract_roots(&c.expr, out),
+        syn::Expr::Unary(u) => collect_contract_roots(&u.expr, out, bound),
+        syn::Expr::Paren(p) => collect_contract_roots(&p.expr, out, bound),
+        syn::Expr::Group(g) => collect_contract_roots(&g.expr, out, bound),
+        syn::Expr::Cast(c) => collect_contract_roots(&c.expr, out, bound),
         _ => {}
     }
 }

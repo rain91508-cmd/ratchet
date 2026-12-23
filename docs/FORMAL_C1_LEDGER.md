@@ -418,3 +418,23 @@ depth cap 16, wrong arity/type, method-argument capture,
 unknown spec, out-of-fragment body at use site,
 value-returning spec (Tier 2).
 
+
+## Tier 2 spec definitions + bounded quantification — 2026-12-23
+
+Closed `#[spec]` helpers are named formal objects
+(`FunDef`, SMT-LIB `define-fun`, `Expr::App` call sites,
+body-hash-mangled names); captured-leaf specs keep Tier 1
+expansion. Bounded `forall`/`exists` over const ranges
+unrolls at census/parse time in contracts, invariants,
+properties, and `sva!` (see `docs/FORMAL_C2.md`
+addendum). Shape ledger: new encoding shape is the spec
+application node; differential define-fun vs expansion
+agreement (xor UNSAT, both solvers) on all corpus
+contract predicates, discharge legs 0.02-0.06 s — no
+solver degradation, no fallback. ArbiterCL recv gains a
+quantified frame ensures, verdict identical (4 legs
+proven). Encoding diff scoped to
+BypassQueueCL/CcFifoCL/ArbiterCL (+ hierarchy tops).
+Census unchanged: 55/56 encode, FpDivSqrtCL the only
+refusal. Refusals by name: dynamic quantification range,
+bound-variable shadowing, range cap 1024, unbound index.

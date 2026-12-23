@@ -2217,7 +2217,7 @@ derivation is a syntactic computation over a restricted body
 grammar, no type-directed analysis needed.
 
 The formal direction is **noted, not com
-### Formal contract surface — `#[spec]` Tier 1 **[ruled 2026-12-23]**
+### Formal contract surface — `#[spec]` Tier 1 + Tier 2 **[ruled 2026-12-23]**
 
 A `#[spec]` function is a pure predicate helper: bool
 return only, scalar/bool parameters, single
@@ -2230,6 +2230,18 @@ call-site arguments; free `self.`/`ok`/`ret`/`old(..)`/
 Capturing a method argument by name, recursion, and
 out-of-fragment bodies refuse by name. In `sva!`, specs
 are declared in-block (`spec name(params) = <prop>;`)
-with the same expansion semantics. Value-returning
-specs, bounded quantification, and ghost state are
-Tier 2, not part of this surface.
+with the same expansion semantics.
+
+Tier 2 (components 1-2, ruled 2026-12-23): a closed
+spec (body roots only parameters, other specs, const
+parameters) is a named formal object, discharged as an
+SMT `define-fun` referenced by name at call sites, with
+spec identity named in verdicts; captured-leaf specs
+keep expansion. Bounded quantification
+`forall(i, lo..hi, pred)` / `exists(i, lo..hi, pred)`
+over const ranges is part of the contract, invariant,
+property, and `sva!` surfaces, unrolled at census/parse
+time; dynamic ranges and bound-variable shadowing
+refuse by name. Value-returning specs, ghost state,
+division, totality, and axioms remain later Tier 2
+components, not part of this surface.

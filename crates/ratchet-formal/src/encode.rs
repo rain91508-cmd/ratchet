@@ -8902,14 +8902,24 @@ fn build_contracts(
             }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let requires = match &m.requires {
+        let (requires, mut spec_defs, mut specs_used) = match &m.requires {
             Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
-            None => Expr::Bool(true),
+            None => (Expr::Bool(true), Vec::new(), Vec::new()),
         };
-        let ensures = match &m.ensures {
+        let (ensures, ens_defs, ens_used) = match &m.ensures {
             Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-            None => Expr::Bool(true),
+            None => (Expr::Bool(true), Vec::new(), Vec::new()),
         };
+        for d in ens_defs {
+            if !spec_defs.iter().any(|x| x.name == d.name) {
+                spec_defs.push(d);
+            }
+        }
+        for n in ens_used {
+            if !specs_used.contains(&n) {
+                specs_used.push(n);
+            }
+        }
         let arg_shape: Vec<(String, Sort)> = census
             .args
             .values()
@@ -8929,6 +8939,8 @@ fn build_contracts(
             ensures,
             arg_shape: Some(arg_shape),
             ret_shape: Some(ret_shape),
+            spec_defs,
+            specs_used,
         });
     }
     Ok(out)

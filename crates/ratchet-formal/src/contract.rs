@@ -60,7 +60,7 @@
 
 use crate::encode::{CallerSite, Encoded, MethodSummary};
 use crate::spec::{expr_roots, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
-use crate::smt::{check_both, Expr, Query, SolverResult, Sort};
+use crate::smt::{check_both, Expr, FunDef, Query, SolverResult, Sort};
 use std::collections::BTreeMap;
 
 /// One callee contract, as parsed from source attributes or
@@ -77,6 +77,14 @@ pub struct Contract {
     /// its predicates do not mention the mismatched leaves.
     pub arg_shape: Option<Vec<(String, Sort)>>,
     pub ret_shape: Option<Vec<(String, Sort)>>,
+    /// Tier 2 spec definitions referenced by the predicates
+    /// (define-fun form). Empty for combinator contracts that
+    /// use no specs, and for captured-leaf specs, which keep
+    /// the Tier 1 expansion form.
+    pub spec_defs: Vec<FunDef>,
+    /// Source `#[spec]` names used by the predicates, in
+    /// first-use order (spec identity in verdicts).
+    pub specs_used: Vec<String>,
 }
 
 impl Contract {
@@ -88,6 +96,8 @@ impl Contract {
             ensures,
             arg_shape: None,
             ret_shape: None,
+            spec_defs: Vec::new(),
+            specs_used: Vec::new(),
         }
     }
     pub fn name(&self) -> String {
@@ -257,6 +267,8 @@ pub struct ContractProof {
     /// `R ∧ I ∧ ¬E` with pre/post/ret/ok abstracted free.
     /// SAT = ensures not implied by requires alone.
     pub ensures_nontrivial: Leg,
+    /// Source spec names the contract predicates reference.
+    pub specs_used: Vec<String>,
 }
 
 impl ContractProof {
@@ -277,8 +289,13 @@ impl ContractProof {
             .iter()
             .map(|(n, l)| format!("{n} {}", leg_summary(l)))
             .collect();
+        let specs = if self.specs_used.is_empty() {
+            String::new()
+        } else {
+            format!(" specs [{}]", self.specs_used.join(", "))
+        };
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
@@ -324,6 +341,7 @@ pub fn discharge_contract(
     for summary in &summaries {
         let subst = callee_subst(summary, contract)?;
         let mut q = Query::new();
+        q.define_all(&contract.spec_defs);
         ts.unroll_tick(&mut q, 0);
         inv_at(&mut q, 0);
         q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
@@ -348,6 +366,7 @@ pub fn discharge_contract(
     let mut cover = None;
     for depth in [1usize, 2, 4] {
         let mut q = Query::new();
+        q.define_all(&contract.spec_defs);
         ts.unroll(&mut q, depth);
         let mut covers = Vec::new();
         for t in 0..depth {
@@ -376,12 +395,14 @@ pub fn discharge_contract(
         inv.subst(&map)
     });
     let mut q = Query::new();
+    q.define_all(&contract.spec_defs);
     if let Some(inv) = &abstract_inv {
         q.assert(inv.clone());
     }
     q.assert(contract.requires.clone().not());
     let requires_violable = check_both(&q);
     let mut q = Query::new();
+    q.define_all(&contract.spec_defs);
     if let Some(inv) = &abstract_inv {
         q.assert(inv.clone());
     }
@@ -393,6 +414,7 @@ pub fn discharge_contract(
         cover,
         requires_violable,
         ensures_nontrivial,
+        specs_used: contract.specs_used.clone(),
     })
 }
 
@@ -416,6 +438,11 @@ pub struct SiteContract {
     /// Ensures conjuncts dropped from the caller projection
     /// because they mention callee state.
     pub ensures_dropped: Vec<String>,
+    /// Tier 2 spec definitions the projected predicates
+    /// reference; registered on the caller query.
+    pub spec_defs: Vec<FunDef>,
+    /// Source spec names used by the contract.
+    pub specs_used: Vec<String>,
 }
 
 fn site_subst(site: &CallerSite, contract: &Contract) -> Result<BTreeMap<String, Expr>, String> {
@@ -566,6 +593,8 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
         ensures_assumption: Expr::implies(attempt, Expr::and(ens_parts)),
         requires_residue: residue,
         ensures_dropped: dropped,
+        spec_defs: contract.spec_defs.clone(),
+        specs_used: contract.specs_used.clone(),
     })
 }
 
@@ -587,6 +616,9 @@ pub fn caller_discharge_bad(
 ) -> Leg {
     let ts = &enc.ts;
     let mut q = Query::new();
+    for s in sites {
+        q.define_all(&s.spec_defs);
+    }
     ts.unroll_tick(&mut q, 0);
     if let Some(inv) = invariant {
         q.assert(ts.at_cycle(inv, 0));
@@ -653,19 +685,55 @@ fn coerce_lit(a: Lowered, b: &Lowered) -> Lowered {
     a
 }
 
+/// Lowering state threaded through contract-expression
+/// lowering: spec expansion stack (cycle/depth), Tier 2 spec
+/// definitions registered by closed spec calls, source spec
+/// names used, and bound quantification variables in scope.
+#[derive(Default)]
+struct LowerState {
+    stack: Vec<String>,
+    defs: Vec<FunDef>,
+    used: Vec<String>,
+    bound: Vec<String>,
+}
+
+impl LowerState {
+    fn note_used(&mut self, name: &str) {
+        if !self.used.iter().any(|n| n == name) {
+            self.used.push(name.to_string());
+        }
+    }
+    fn register(&mut self, def: FunDef) {
+        if !self.defs.iter().any(|d| d.name == def.name) {
+            self.defs.push(def);
+        }
+    }
+}
+
+/// Maximum bounded-quantification range size (named cap).
+pub const MAX_QUANT_RANGE: i128 = 1024;
+
 /// Lower one `#[requires]`/`#[ensures]` expression to the
 /// abstract-leaf predicate. Fragment: literals, arg/ret/ok
 /// leaves, `self.` state leaves (bare = pre, `old(..)` =
 /// pre, `post(..)` = post), slot `valid()`/`consumed()`,
 /// batch `len()`, family `self.f[idx].valid()`, casts to
 /// integer types, `!`/`-`, `&&`/`||`, comparisons,
-/// `+`/`-`/`*`. Everything else refuses by name.
+/// `+`/`-`/`*`, `#[spec]` predicate calls (Tier 2:
+/// closed specs become named define-fun applications,
+/// captured-leaf specs keep Tier 1 expansion), and bounded
+/// quantification `forall(i, lo..hi, pred)` /
+/// `exists(i, lo..hi, pred)` unrolled over a const range.
+/// Everything else refuses by name. Returns the predicate,
+/// the spec definitions it references, and the source spec
+/// names used.
 pub fn lower_contract_expr(
     e: &syn::Expr,
     census: &ContractCensus,
     allow_ok: bool,
     ctx: &str,
-) -> Result<Expr, String> {
+) -> Result<(Expr, Vec<FunDef>, Vec<String>), String> {
+    let mut state = LowerState::default();
     let out = lower_expr(
         e,
         census,
@@ -673,7 +741,7 @@ pub fn lower_contract_expr(
         ctx,
         None,
         &BTreeMap::new(),
-        &mut Vec::new(),
+        &mut state,
     )?;
     if out.expr.sort() != Sort::Bool {
         return Err(format!(
@@ -681,7 +749,7 @@ pub fn lower_contract_expr(
             out.expr.sort()
         ));
     }
-    Ok(out.expr)
+    Ok((out.expr, state.defs, state.used))
 }
 
 fn lower_expr(
@@ -691,11 +759,11 @@ fn lower_expr(
     ctx: &str,
     phase: Option<&str>, // "pre:" / "post:" for self leaves
     env: &BTreeMap<String, Lowered>, // spec parameters
-    spec_stack: &mut Vec<String>,    // expansion stack (cycle/depth)
+    state: &mut LowerState,
 ) -> Result<Lowered, String> {
     match e {
-        syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase, env, spec_stack),
-        syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase, env, spec_stack),
+        syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase, env, state),
+        syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => {
                 let v: i128 = i
@@ -763,7 +831,7 @@ fn lower_expr(
         syn::Expr::MethodCall(mc) => {
             let mname = mc.method.to_string();
             // self.<slot>.valid() / consumed(), self.<batch>.len()
-            if let Some((field, elem)) = self_field_place(&mc.receiver, census) {
+            if let Some((field, elem)) = self_field_place(&mc.receiver, census, env) {
                 let phase = phase.unwrap_or("pre:");
                 let leaf = match mname.as_str() {
                     "valid" | "consumed" if census.slot_fields.contains(&field) => {
@@ -792,6 +860,22 @@ fn lower_expr(
                 };
                 return state_leaf(census, &leaf, phase, ctx);
             }
+            // Indexed self place with an unbound index names
+            // the dynamic index, not the method.
+            if let syn::Expr::Index(ix) = &*mc.receiver {
+                if let syn::Expr::Path(p) = &*ix.index {
+                    if p.path.segments.len() == 1 {
+                        let id = p.path.segments[0].ident.to_string();
+                        if Some(&id) != census.family_param.as_ref()
+                            && !matches!(env.get(&id).map(|l| &l.expr), Some(Expr::Bv(_, 64)))
+                        {
+                            return Err(format!(
+                                "{ctx}: dynamic index `{id}` in contract leaf (only the family index or a bound quantification variable; named refusal)"
+                            ));
+                        }
+                    }
+                }
+            }
             Err(format!(
                 "{ctx}: method call `{mname}` outside contract fragment (named refusal)"
             ))
@@ -809,18 +893,21 @@ fn lower_expr(
             match fname.as_str() {
                 "old" | "post" if c.args.len() == 1 => {
                     let ph = if fname == "old" { "pre:" } else { "post:" };
-                    lower_expr(&c.args[0], census, allow_ok, ctx, Some(ph), env, spec_stack)
+                    lower_expr(&c.args[0], census, allow_ok, ctx, Some(ph), env, state)
+                }
+                "forall" | "exists" => {
+                    lower_quantifier(&fname, c, census, allow_ok, ctx, phase, env, state)
                 }
                 _ if census.specs.get(&fname).is_some() => {
-                    lower_spec_call(&fname, c, census, allow_ok, ctx, phase, env, spec_stack)
+                    lower_spec_call(&fname, c, census, allow_ok, ctx, phase, env, state)
                 }
                 _ => Err(format!(
-                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..) and #[spec] predicates; named refusal)"
+                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..), forall/exists, and #[spec] predicates; named refusal)"
                 )),
             }
         }
         syn::Expr::Unary(u) => {
-            let v = lower_expr(&u.expr, census, allow_ok, ctx, phase, env, spec_stack)?;
+            let v = lower_expr(&u.expr, census, allow_ok, ctx, phase, env, state)?;
             match u.op {
                 syn::UnOp::Not(_) => {
                     if v.expr.sort() != Sort::Bool {
@@ -846,8 +933,8 @@ fn lower_expr(
         }
         syn::Expr::Binary(b) => {
             use syn::BinOp::*;
-            let l = lower_expr(&b.left, census, allow_ok, ctx, phase, env, spec_stack)?;
-            let r = lower_expr(&b.right, census, allow_ok, ctx, phase, env, spec_stack)?;
+            let l = lower_expr(&b.left, census, allow_ok, ctx, phase, env, state)?;
+            let r = lower_expr(&b.right, census, allow_ok, ctx, phase, env, state)?;
             let l = coerce_lit(l, &r);
             let r = coerce_lit(r, &l);
             let signed = l.signed || r.signed;
@@ -901,7 +988,7 @@ fn lower_expr(
             }
         }
         syn::Expr::Cast(c) => {
-            let v = lower_expr(&c.expr, census, allow_ok, ctx, phase, env, spec_stack)?;
+            let v = lower_expr(&c.expr, census, allow_ok, ctx, phase, env, state)?;
             let ty = match &*c.ty {
                 syn::Type::Path(p) => p
                     .path
@@ -995,7 +1082,11 @@ fn state_leaf(
 
 /// `self.<field>` or `self.<field>[idx]` / `[const]` place:
 /// returns (field, elem-suffix) for slot/batch method forms.
-fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, String)> {
+fn self_field_place(
+    e: &syn::Expr,
+    census: &ContractCensus,
+    env: &BTreeMap<String, Lowered>,
+) -> Option<(String, String)> {
     match e {
         syn::Expr::Field(f) => {
             if let syn::Expr::Path(p) = &*f.base {
@@ -1008,7 +1099,7 @@ fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, S
             None
         }
         syn::Expr::Index(ix) => {
-            let (field, _) = self_field_place(&ix.expr, census)?;
+            let (field, _) = self_field_place(&ix.expr, census, env)?;
             let elem = match &*ix.index {
                 syn::Expr::Lit(l) => match &l.lit {
                     syn::Lit::Int(i) => format!("[{}]", i.base10_digits()),
@@ -1018,6 +1109,13 @@ fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, S
                     let id = p.path.segments.last()?.ident.to_string();
                     if Some(&id) == census.family_param.as_ref() {
                         "[idx]".to_string()
+                    } else if let Some(Expr::Bv(v, 64)) =
+                        env.get(&id).map(|l| &l.expr)
+                    {
+                        // Bound quantification variable (or a
+                        // spec parameter bound to a literal):
+                        // the index is this unrolled element.
+                        format!("[{v}]")
                     } else {
                         return None;
                     }
@@ -1026,7 +1124,7 @@ fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, S
             };
             Some((field, elem))
         }
-        syn::Expr::Paren(p) => self_field_place(&p.expr, census),
+        syn::Expr::Paren(p) => self_field_place(&p.expr, census, env),
         _ => None,
     }
 }
@@ -1045,6 +1143,7 @@ fn lower_place(
         e: &syn::Expr,
         census: &ContractCensus,
         ctx: &str,
+        env: &BTreeMap<String, Lowered>,
     ) -> Result<(String, String), String> {
         match e {
             syn::Expr::Path(p) => {
@@ -1057,7 +1156,7 @@ fn lower_place(
                 Ok((name, String::new()))
             }
             syn::Expr::Field(f) => {
-                let (root, suffix) = flatten(&f.base, census, ctx)?;
+                let (root, suffix) = flatten(&f.base, census, ctx, env)?;
                 let member = match &f.member {
                     syn::Member::Named(id) => format!(".{id}"),
                     syn::Member::Unnamed(i) => format!(".{}", i.index),
@@ -1065,7 +1164,7 @@ fn lower_place(
                 Ok((root, format!("{suffix}{member}")))
             }
             syn::Expr::Index(ix) => {
-                let (root, suffix) = flatten(&ix.expr, census, ctx)?;
+                let (root, suffix) = flatten(&ix.expr, census, ctx, env)?;
                 let elem = match &*ix.index {
                     syn::Expr::Lit(l) => match &l.lit {
                         syn::Lit::Int(i) => format!("[{}]", i.base10_digits()),
@@ -1084,9 +1183,13 @@ fn lower_place(
                             .unwrap_or_default();
                         if Some(&id) == census.family_param.as_ref() {
                             "[idx]".to_string()
+                        } else if let Some(Expr::Bv(v, 64)) =
+                            env.get(&id).map(|l| &l.expr)
+                        {
+                            format!("[{v}]")
                         } else {
                             return Err(format!(
-                                "{ctx}: dynamic index `{id}` in contract leaf (only the family index; named refusal)"
+                                "{ctx}: dynamic index `{id}` in contract leaf (only the family index or a bound quantification variable; named refusal)"
                             ));
                         }
                     }
@@ -1098,13 +1201,13 @@ fn lower_place(
                 };
                 Ok((root, format!("{suffix}{elem}")))
             }
-            syn::Expr::Paren(p) => flatten(&p.expr, census, ctx),
+            syn::Expr::Paren(p) => flatten(&p.expr, census, ctx, env),
             _ => Err(format!(
                 "{ctx}: leaf place outside contract fragment (named refusal)"
             )),
         }
     }
-    let (root, suffix) = flatten(e, census, ctx)?;
+    let (root, suffix) = flatten(e, census, ctx, env)?;
     if let Some(v) = env.get(&root) {
         if suffix.is_empty() {
             return Ok(v.clone());
@@ -1138,13 +1241,179 @@ fn lower_place(
     }
 }
 
-/// Expand one `#[spec]` predicate call at a contract site:
+/// Const-evaluate a quantification range bound: integer
+/// literal, const parameter, cast, negation, or `+`/`-`/`*`
+/// of const bounds. Anything else (argument, state leaf,
+/// call) is a dynamic range and refuses by name.
+fn const_bound(e: &syn::Expr, census: &ContractCensus, ctx: &str) -> Result<i128, String> {
+    let dynamic = |what: &str| {
+        format!(
+            "{ctx}: dynamic quantification range bound `{what}` (only literals and const parameters; named refusal)"
+        )
+    };
+    match e {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i
+                .base10_digits()
+                .parse::<i128>()
+                .map_err(|_| dynamic("literal")),
+            _ => Err(dynamic("literal")),
+        },
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            let name = p.path.segments[0].ident.to_string();
+            census
+                .consts
+                .get(&name)
+                .map(|v| *v as i128)
+                .ok_or_else(|| dynamic(&name))
+        }
+        syn::Expr::Cast(c) => const_bound(&c.expr, census, ctx),
+        syn::Expr::Paren(p) => const_bound(&p.expr, census, ctx),
+        syn::Expr::Group(g) => const_bound(&g.expr, census, ctx),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+            Ok(-const_bound(&u.expr, census, ctx)?)
+        }
+        syn::Expr::Binary(b) => {
+            let l = const_bound(&b.left, census, ctx)?;
+            let r = const_bound(&b.right, census, ctx)?;
+            match b.op {
+                syn::BinOp::Add(_) => Ok(l + r),
+                syn::BinOp::Sub(_) => Ok(l - r),
+                syn::BinOp::Mul(_) => Ok(l * r),
+                _ => Err(dynamic("operator")),
+            }
+        }
+        _ => Err(dynamic("expression")),
+    }
+}
+
+/// Bounded quantification (Tier 2): `forall(i, lo..hi, pred)`
+/// / `exists(i, lo..hi, pred)`, also `lo..=hi`. The range is
+/// const (literals / const parameters), known at census, and
+/// unrolls to a conjunction/disjunction over the elements —
+/// encoding stays in the QF logics. The bound variable is an
+/// unsigned integer literal per unrolled element; it may
+/// index family leaves (`self.req[i].valid()`) and appear in
+/// comparisons. Hygiene: the bound variable may not shadow a
+/// spec parameter, an enclosing bound variable, a method
+/// argument, the family index, a const parameter, or a
+/// contract leaf root (`self`/`ok`/`ret`/`result`/`old`/
+/// `post`); shadowing refuses by name. An empty range is
+/// `true` for forall, `false` for exists.
+#[allow(clippy::too_many_arguments)]
+fn lower_quantifier(
+    kind: &str,
+    c: &syn::ExprCall,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    if c.args.len() != 3 {
+        return Err(format!(
+            "{ctx}: {kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
+            c.args.len()
+        ));
+    }
+    let var = match &c.args[0] {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            p.path.segments[0].ident.to_string()
+        }
+        _ => {
+            return Err(format!(
+                "{ctx}: {kind} bound variable must be an identifier (named refusal)"
+            ))
+        }
+    };
+    let shadowed = env.contains_key(&var)
+        || state.bound.contains(&var)
+        || census.args.contains_key(&var)
+        || Some(&var) == census.family_param.as_ref()
+        || census.consts.contains_key(&var)
+        || census.specs.get(&var).is_some()
+        || matches!(
+            var.as_str(),
+            "self" | "ok" | "ret" | "result" | "old" | "post" | "forall" | "exists"
+        );
+    if shadowed {
+        return Err(format!(
+            "{ctx}: {kind} bound variable `{var}` shadows an existing binding (named refusal)"
+        ));
+    }
+    let (lo, hi) = match &c.args[1] {
+        syn::Expr::Range(r) => {
+            let lo = match &r.start {
+                Some(e) => const_bound(e, census, ctx)?,
+                None => 0,
+            };
+            let end = match &r.end {
+                Some(e) => const_bound(e, census, ctx)?,
+                None => {
+                    return Err(format!(
+                        "{ctx}: {kind} range needs a const end bound (named refusal)"
+                    ))
+                }
+            };
+            let hi = match r.limits {
+                syn::RangeLimits::HalfOpen(_) => end,
+                syn::RangeLimits::Closed(_) => end + 1,
+            };
+            (lo, hi)
+        }
+        _ => {
+            return Err(format!(
+                "{ctx}: {kind} range must be lo..hi or lo..=hi with const bounds (named refusal)"
+            ))
+        }
+    };
+    if hi - lo > MAX_QUANT_RANGE {
+        return Err(format!(
+            "{ctx}: {kind} range size {} exceeds the named cap {MAX_QUANT_RANGE} (named refusal)",
+            hi - lo
+        ));
+    }
+    let mut terms = Vec::new();
+    for k in lo..hi {
+        let mut body_env = env.clone();
+        body_env.insert(var.clone(), lit_expr(k));
+        state.bound.push(var.clone());
+        let out = lower_expr(&c.args[2], census, allow_ok, ctx, phase, &body_env, state);
+        state.bound.pop();
+        let out = out?;
+        if out.expr.sort() != Sort::Bool {
+            return Err(format!(
+                "{ctx}: {kind} body must be bool, got {:?} (named refusal)",
+                out.expr.sort()
+            ));
+        }
+        terms.push(out.expr);
+    }
+    Ok(Lowered {
+        expr: if kind == "forall" {
+            Expr::and(terms)
+        } else {
+            Expr::or(terms)
+        },
+        signed: false,
+    })
+}
+
+/// Lower one `#[spec]` predicate call at a contract site.
+///
+/// Tier 2: a *closed* spec — body roots are only its
+/// parameters, other specs, and const parameters — becomes a
+/// named formal object: the body lowers once over parameter
+/// variables, registers as a `FunDef` (emitted `define-fun`),
+/// and the call site is an `Expr::App` over the argument
+/// expressions. A spec whose body captures call-site leaves
+/// (`self.`/`ok`/`ret`/`old(..)`/`post(..)`, or an enclosing
+/// bound variable) keeps the Tier 1 expansion form:
 /// arguments lower in the call-site census/phase/`ok`
-/// permission and bind to parameters (sort-checked against
-/// the declared parameter types); the body then lowers with
-/// those bindings, so free `self.`/`ok`/`ret`/`old(..)`/
-/// `post(..)` leaves in the body bind at the call site.
-/// Recursion and depth overflow refuse by name; a body
+/// permission and bind to parameters (sort-checked), free
+/// leaves in the body bind at the call site. Recursion and
+/// depth overflow refuse by name in both forms; a body
 /// capturing a method argument by name refuses by name.
 #[allow(clippy::too_many_arguments)]
 fn lower_spec_call(
@@ -1155,16 +1424,16 @@ fn lower_spec_call(
     ctx: &str,
     phase: Option<&str>,
     env: &BTreeMap<String, Lowered>,
-    spec_stack: &mut Vec<String>,
+    state: &mut LowerState,
 ) -> Result<Lowered, String> {
     let def = census.specs.get(fname).expect("spec checked by caller");
-    if spec_stack.iter().any(|n| n == fname) {
+    if state.stack.iter().any(|n| n == fname) {
         return Err(format!(
             "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; named refusal)",
-            spec_stack.join(" -> ")
+            state.stack.join(" -> ")
         ));
     }
-    if spec_stack.len() >= MAX_SPEC_DEPTH {
+    if state.stack.len() >= MAX_SPEC_DEPTH {
         return Err(format!(
             "{ctx}: spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{fname}` (named refusal)"
         ));
@@ -1190,14 +1459,104 @@ fn lower_spec_call(
             ));
         }
     }
-    let mut body_env: BTreeMap<String, Lowered> = BTreeMap::new();
+    // Arguments lower in the call-site context either way.
+    let mut arg_exprs: Vec<Expr> = Vec::new();
+    let mut checked_args: Vec<Lowered> = Vec::new();
     for ((pname, pty), arg) in def.params.iter().zip(c.args.iter()) {
-        let lowered = lower_expr(arg, census, allow_ok, ctx, phase, env, spec_stack)?;
+        let lowered = lower_expr(arg, census, allow_ok, ctx, phase, env, state)?;
         let checked = check_spec_arg(fname, pname, *pty, lowered, ctx)?;
-        body_env.insert(pname.clone(), checked);
+        arg_exprs.push(checked.expr.clone());
+        checked_args.push(checked);
     }
+    state.note_used(fname);
+    let closed = roots.iter().all(|root| {
+        def.params.iter().any(|(n, _)| n == root)
+            || census.specs.get(root).is_some()
+            || census.consts.contains_key(root)
+    });
     let body_ctx = format!("{ctx} (in spec `{fname}`)");
-    spec_stack.push(fname.to_string());
+    if closed {
+        // Parameter sorts for the definition: the declared
+        // sort, except an Int-sorted argument (batch
+        // occupancy) binds a 64-bit integer parameter as Int,
+        // matching the expansion form. Different bindings are
+        // different definitions (body hash in the name).
+        let params: Vec<(String, Sort)> = def
+            .params
+            .iter()
+            .zip(checked_args.iter())
+            .map(|((pname, pty), arg)| {
+                let sort = match (pty, arg.expr.sort()) {
+                    (SpecParamTy::Int { width: 64, .. }, Sort::Int) => Sort::Int,
+                    _ => pty.sort(),
+                };
+                (pname.clone(), sort)
+            })
+            .collect();
+        let body_env: BTreeMap<String, Lowered> = def
+            .params
+            .iter()
+            .zip(params.iter())
+            .map(|((pname, pty), (_, sort))| {
+                (
+                    pname.clone(),
+                    Lowered {
+                        expr: Expr::var(pname.clone(), *sort),
+                        signed: pty.signed(),
+                    },
+                )
+            })
+            .collect();
+        state.stack.push(fname.to_string());
+        let out = lower_expr(
+            &def.body,
+            census,
+            allow_ok,
+            &body_ctx,
+            phase,
+            &body_env,
+            state,
+        );
+        state.stack.pop();
+        let out = out?;
+        if out.expr.sort() != Sort::Bool {
+            return Err(format!(
+                "{body_ctx}: spec body must be bool, got {:?} (named refusal)",
+                out.expr.sort()
+            ));
+        }
+        // Closedness audit: body free variables are exactly
+        // the parameters (nested spec applications carry
+        // theirs as arguments). Anything else is a lowering
+        // bug, named rather than silently captured.
+        let mut free = BTreeMap::new();
+        out.expr.free_vars(&mut free);
+        for name in free.keys() {
+            if !params.iter().any(|(p, _)| p == name) {
+                return Err(format!(
+                    "{body_ctx}: closed spec body references free leaf `{name}` (named refusal)"
+                ));
+            }
+        }
+        let mangled = FunDef::mangled_name(fname, &params, &out.expr);
+        state.register(FunDef {
+            name: mangled.clone(),
+            params,
+            body: out.expr,
+        });
+        return Ok(Lowered {
+            expr: Expr::App(mangled, arg_exprs),
+            signed: false,
+        });
+    }
+    // Tier 1 expansion form for captured-leaf specs.
+    let body_env: BTreeMap<String, Lowered> = def
+        .params
+        .iter()
+        .map(|(pname, _)| pname.clone())
+        .zip(checked_args)
+        .collect();
+    state.stack.push(fname.to_string());
     let out = lower_expr(
         &def.body,
         census,
@@ -1205,9 +1564,9 @@ fn lower_spec_call(
         &body_ctx,
         phase,
         &body_env,
-        spec_stack,
+        state,
     );
-    spec_stack.pop();
+    state.stack.pop();
     let out = out?;
     if out.expr.sort() != Sort::Bool {
         return Err(format!(
