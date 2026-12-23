@@ -19,7 +19,9 @@ pub use ratchet_macros::{
 };
 
 mod bits;
+pub mod design;
 mod sim;
+mod tap;
 pub mod sv;
 mod summary;
 pub mod trace;
@@ -28,6 +30,9 @@ pub use bits::{Bits, MAX_BITS};
 pub use sim::{
     bind, bind_declared, CompHandle, DeclaredSummary, ElabError, ExternalId, MethodRef, Sim,
 };
+pub use tap::{TapEvent, TapReceiver, TapRecv};
+#[doc(hidden)]
+pub use tap::{TapQueue, TapRecorder};
 pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
     HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
@@ -613,6 +618,10 @@ pub struct CallerInner<A, R> {
     /// restored by `trace_finish`, so the untraced call path is
     /// literally the pre-tracing one.
     pub trace_orig_call_fn: Option<Rc<dyn Fn(A) -> R>>,
+    /// Monitor tap queues (ratchet-verify MVP §9); empty = untapped,
+    /// call path unchanged. Installed by `Sim::tap`, removed when
+    /// the `TapReceiver` drops.
+    pub taps: Vec<TapRecorder<A, R>>,
 }
 
 /// A caller interface field (§3): holds the callee interface of another
@@ -640,6 +649,7 @@ impl<A, R> Caller<A, R> {
                 declared: None,
                 trace_meta: None,
                 trace_orig_call_fn: None,
+                taps: Vec::new(),
             })),
         }
     }
@@ -655,6 +665,16 @@ impl<A, R> Caller<A, R> {
             Some(f) => f(),
             None => panic!("CL hard error: rdy() on an unbound Caller interface"),
         }
+    }
+
+    /// Begin recording a call to any installed monitor taps:
+    /// each recorder clones the args now (before the transfer
+    /// consumes them) and returns a finisher for the return value.
+    /// Empty when untapped (one empty-vec check), so the untapped
+    /// call path is unchanged and bound-free.
+    fn begin_taps(&self, args: &A) -> Vec<Box<dyn FnOnce(&R)>> {
+        let inner = self.inner.borrow();
+        inner.taps.iter().map(|t| t(args)).collect()
     }
 
     /// The transfer. Requires `rdy()` true at the call point; faults in
@@ -679,7 +699,12 @@ impl<A, R> Caller<A, R> {
             .call_fn
             .clone()
             .expect("bound caller has a call_fn");
-        f(args)
+        let finishers = self.begin_taps(&args);
+        let ret = f(args);
+        for finish in finishers {
+            finish(&ret);
+        }
+        ret
     }
 
     /// Atomic test-and-transfer: if `rdy()`, execute and return
@@ -694,7 +719,12 @@ impl<A, R> Caller<A, R> {
                 .call_fn
                 .clone()
                 .expect("bound caller has a call_fn");
-            Some(f(args))
+            let finishers = self.begin_taps(&args);
+            let ret = f(args);
+            for finish in finishers {
+                finish(&ret);
+            }
+            Some(ret)
         } else {
             None
         }

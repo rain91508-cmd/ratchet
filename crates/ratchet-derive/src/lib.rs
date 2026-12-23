@@ -6870,7 +6870,16 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
             ),
         )
     };
+    let class_tokens = match f.class {
+        FieldClassKind::State => quote!(::ratchet::FieldClass::State),
+        FieldClassKind::Pending => quote!(::ratchet::FieldClass::Pending),
+        FieldClassKind::Next => quote!(::ratchet::FieldClass::Next),
+        FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
+        FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
+    };
     Some(quote!(::ratchet::FieldTrace {
+        name: ::std::string::String::from(#fname),
+        class: #class_tokens,
         describe: ::std::rc::Rc::new({
             let rc = rc.clone();
             move |path: &mut ::std::vec::Vec<::std::string::String>,

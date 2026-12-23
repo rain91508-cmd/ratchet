@@ -1,0 +1,148 @@
+# KDB generation for WHAT integration (TODO 4)
+
+`ratchet-kdb` emits a KDB design database from a live, elaborated
+`Sim`, for WHAT to load alongside an FST waveform: hierarchy
+browsing, signal/driver tracing, waveform display.
+
+```rust
+let mut sim = Sim::new();
+// ... construct, bind, declare externals ...
+sim.elaborate()?;
+ratchet_kdb::write_kdb(&sim, "my_design", "my_design.kdb")?;
+sim.trace_fst("my_design.fst")?;
+```
+
+`emit_kdb(&Sim, project) -> Vec<u8>` and
+`emit_kdb_snapshot(&DesignSnapshot, project)` are the in-memory
+forms. Example: `cargo run -p ratchet-kdb --example pipeline_kdb`
+emits the stdlib pipeline's KDB + FST pair.
+
+## Answers to the TODO 4 questions
+
+- **Format contract.** Container: `CWDK` magic + u32 LE
+  uncompressed size + a zstd frame of a proto3 `KnowledgeBase`
+  payload (header, file infos/contents, modules, one hierarchy,
+  signal instances, driver locations, type definitions). Field
+  numbers and loader invariants were recovered from WHAT's loader
+  and cross-checked against reference samples produced by the
+  Icarus `tgt-kdb` target. Two loader behaviors shape the emitter:
+  protobuf decode failure silently substitutes a mock design (so
+  verification must parse the payload, never just "load" it), and
+  unknown fields are silently ignored (driver kind / edge-triggered
+  fields 3/4 are emitted for forward compatibility; a loader
+  without them drops them harmlessly).
+- **Source of truth.** The elaborated CL design, v1: components,
+  fields, pending/batch/next slots, caller/callee wiring, derived
+  summaries — exported as owned structs by `Sim::design_snapshot()`
+  (`ratchet::design`). The emitted-SV layer (schedule-versioned
+  wires, per-site port groups) is a follow-on; it needs a mapping
+  back to CL names and is not required for WHAT to browse and trace
+  the CL design. Generation is from the live `Sim`, not source
+  text: specialization (generic payloads, frozen vec lengths,
+  family indices) is already resolved there.
+- **Driver information.** Field-level, derived from summaries:
+  - a field write (`set` / `consume` / payload-write / assignment)
+    is driven by the writing action's or method's field reads,
+    role-refined (`set` drives `valid`/`consumed`/`payload`,
+    `consume` drives `consumed` and reads `payload`, a peek reads
+    `payload`, a valid-test reads `valid`, batch push/drain drive
+    `len`/`entries`, …);
+  - callee argument leaves and the `call` strobe are driven by the
+    unique calling action's reads (plus `ret`/`rdy` values it
+    consumed from other calls); `ret` is driven by the method's
+    reads plus its argument;
+  - `rdy` is driven by the guard reads plus the derived-rdy slot
+    equation (validity/consumed, or batch occupancy, of set-write
+    slots not freed on every path before their set);
+  - `#[next]` auto-commit drives the paired `#[state]` field
+    (nonblocking, edge-triggered); pending invalidation drives
+    `valid` from `consumed` at COMMIT;
+  - signals with no derived driver (plain configuration,
+    testbench-driven arguments, constants) carry the
+    constant-driver sentinel record (driver gid 0).
+  Driver kind: 1 blocking (`#[once]`/callee writes), 2 nonblocking
+  (`#[commit]`, auto-commit, invalidation), 4 port (argument /
+  `ret` / `rdy` / `call`), 0 constant. `edge_triggered` marks the
+  COMMIT-phase drivers. Loads/fanout are not stored; WHAT derives
+  them by inverting the driver records.
+- **Name stability.** One naming pass feeds both outputs:
+  `Sim::trace_layout` builds component scope paths (instance
+  names, `_0`/`_1` dedup) and field/interface leaf paths for
+  `trace_fst` and `design_snapshot` alike, so KDB signal paths
+  match FST paths exactly across specialization configs. The one
+  addition is structural: when the scope tree has several roots, a
+  synthetic root module named `TOP` parents them; WHAT strips a
+  leading `TOP.` when matching waveform names. A single-root
+  design gets no synthetic root.
+- **Delivery form.** A separate `ratchet-kdb` crate depending only
+  on `ratchet`, plus the `ratchet::design` snapshot export in the
+  core crate (the enabling piece any design-database consumer
+  needs). Encoding is dependency-free: hand-rolled protobuf writer
+  and a raw-block (uncompressed) zstd frame — the payload is
+  loaded once, and no compression crate enters the workspace.
+- **Verification.** `crates/ratchet-kdb/tests/pipeline_kdb.rs`
+  parses the emitted payload with an independent generic protobuf
+  decoder and raw-frame zstd reader (and the system `zstd` when
+  present), then asserts: container magic/size and frame
+  round-trip; header and placeholder file; definition/instance
+  structure and parent/child consistency; exactly one hierarchy;
+  the signal-instance range partition in module order and
+  definition/instance parallelism; the driver-pool partition;
+  global signal 0 driving nothing; every FST signal of the same
+  `Sim` present in the KDB with matching path and width (FST read
+  back with wellen); the execute → redirect → fetch driver chain
+  by name, derived-`rdy` and auto-commit edges included; enum
+  literals surviving via type definitions. Loading the pair in
+  WHAT itself remains the manual end-to-end check.
+
+## Mapping details
+
+- Every waveform scope is a module instance and every trace leaf
+  is one signal: component scopes, field scopes (`redir.valid`),
+  struct/array-element scopes (`imem[3].op`), and interface scopes
+  (`redirect.rdy`, `.call`, argument, `ret`). No signal name
+  contains a dot, so the constructed full name
+  (`parent.chain.signal`, plus `[msb:lsb]` iff `msb != lsb`) is the
+  FST path. Struct members and array elements are therefore
+  separate signals, not `members`/`array_dims` entries.
+- Definition modules (`work@<label>`) come first, parentless, and
+  group instances with identical signal shapes (name, width, type,
+  direction, enum literals); the label is the component type for
+  component scopes, `<type>_<method>` for interface scopes, and
+  the scope segment otherwise. Same-label different-shape
+  definitions get `_1`, `_2`, … suffixes (generic specializations
+  of one type share its bare name). Instance signal order parallels
+  definition order exactly. Full driver sets live on instance
+  signals; definition-module signals carry none — which also keeps
+  global signal 0, aliased with the constant-driver sentinel,
+  driving nothing.
+- Signal types: trace `Logic` → LOGIC, `Bit` → BIT, `Signed` →
+  LOGIC + `is_signed`, `Enum` → ENUM with a synthesized
+  `__ratchet_enum_N` type name and a type definition carrying the
+  literals (literals on the signal def alone do not survive WHAT's
+  client storage). Widths are `[width-1:0]`. Interface argument /
+  `call` leaves are inputs, `ret` / `rdy` outputs; field leaves
+  have no direction.
+- Source locations: the live records carry none. The KDB carries
+  one placeholder source file, `<project>.ratchet.txt`, a
+  generated listing of components, fields, actions, methods, and
+  schedule order. Declaration lines point at the field/method in
+  the listing; driver lines point at the driving action/method
+  (the file is derived from the driver signal's definition, and
+  the single placeholder file keeps every line valid in it). No
+  source line is ever invented. Real locations wait for a
+  source-text layer.
+
+## Known gaps / follow-ons
+
+- SV-layer database (schedule-versioned wires, port groups) with a
+  CL↔SV name mapping.
+- Real source locations (needs registration to carry file/line, or
+  a source-text pass like the SV emitter's).
+- Driver granularity is field-level with role refinement, not
+  expression-level: within a field pair, edges are the cartesian
+  product of the participating leaves (element-index refinement
+  applies where summaries name a literal element).
+- Payload is stored uncompressed inside the zstd frame (raw
+  blocks); a compressing encoder is a drop-in if file size starts
+  to matter.

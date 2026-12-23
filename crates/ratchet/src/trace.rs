@@ -24,6 +24,7 @@
 //! see the bound syntactically), which is how the stdlib queues
 //! flatten their payloads.
 
+use crate::summary::FieldClass;
 use crate::Bits;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -384,6 +385,11 @@ dispatch_tuple!(A, B, C, D);
 /// `#[cl_component]` at registration. Describe and sample must agree
 /// on leaf order; both closures capture the component handle.
 pub struct FieldTrace {
+    /// Field name, for joining trace leaves back to the field's
+    /// `FieldInfo` (design snapshot, TODO 4).
+    pub name: String,
+    /// Field class, same join.
+    pub class: FieldClass,
     pub describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
     pub sample: Rc<dyn Fn(&mut Vec<TraceLeaf>)>,
 }
