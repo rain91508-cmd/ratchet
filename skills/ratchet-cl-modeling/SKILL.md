@@ -174,6 +174,12 @@ bind(&mut stage.borrow_mut().send, &sink, Sink::recv_ref());
 ```
 
 - `Caller<A, R>`: `A` argument type (`()` for none), `R` return type.
+- API/impl contract (spec §3): `#[cl_interface] trait QueueIfc<T> { #[callee(vis = bypass, sets = 1, calls = 0)] fn enq(&mut self, msg: T); .. }`
+  declares signatures + per-method summary bounds. Impl declares
+  `#[cl_impl(implements = QueueIfc<T>)]` (shim generated, bound checked at elaboration);
+  contract-typed caller field is `#[caller] enq: ContractCaller<QueueIfcEnq<T>>`
+  (alias `queue_ifc::Enq<T>`), bound with `bind_contract(..)`. Backend selection is
+  cfg in construct only — no post-elaboration choice.
 - Bind with the generated `<method>_ref()` constructor; indexed family entries take the index:
 `ArbiterCL::recv_ref(i)`.
 - Every caller field must be bound before `elaborate()`. Bindings are frozen at elaboration;

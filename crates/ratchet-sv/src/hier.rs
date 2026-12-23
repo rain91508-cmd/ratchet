@@ -3402,6 +3402,7 @@ impl<'w> Elab<'w> {
             fns: self.world.fns.clone(),
             consts: self.world.consts.clone(),
             aliases: self.world.aliases.clone(),
+            interfaces: self.world.interfaces.clone(),
         })
     }
 
@@ -3997,12 +3998,6 @@ impl<'w> Elab<'w> {
             }
         };
         let (head, args, _) = type_head(&elem).unwrap_or_default();
-        if head != "Caller" || args.len() != 2 {
-            return err(format!(
-                "hierarchy: caller field {}.{field} is not Caller<A, R>",
-                self.insts[inst].display_path()
-            ));
-        }
         let cfg = &self.insts[inst].cfg;
         let resolver = Resolver {
             world: self.world,
@@ -4015,8 +4010,21 @@ impl<'w> Elab<'w> {
                 e.0
             ))
         })?;
-        let arg = resolver.resolve_type(&args[0], &subst)?;
-        let ret = resolver.resolve_type(&args[1], &subst)?;
+        // Contract-typed caller (§3 API/impl) resolves arg/ret from
+        // the interface declaration; chosen impl emits (Q1).
+        let (arg, ret) = if head == "ContractCaller" && args.len() == 1 {
+            resolver.contract_arg_ret(&args[0], &subst)?
+        } else if head == "Caller" && args.len() == 2 {
+            (
+                resolver.resolve_type(&args[0], &subst)?,
+                resolver.resolve_type(&args[1], &subst)?,
+            )
+        } else {
+            return err(format!(
+                "hierarchy: caller field {}.{field} is not Caller<A, R> or ContractCaller<Marker>",
+                self.insts[inst].display_path()
+            ));
+        };
         let expose = self.cfg.expose_versions;
         Ok((
             arg.width(),

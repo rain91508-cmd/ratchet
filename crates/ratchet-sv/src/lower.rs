@@ -397,6 +397,73 @@ impl<'w> Resolver<'w> {
         Ok((tys, consts))
     }
 
+    /// Resolve a contract marker type (`QueueIfcEnq<u64>` or
+    /// `queue_ifc::Enq<u64>`) to (arg, ret) types via the
+    /// `#[cl_interface]` declaration in the world (§3 API/impl).
+    /// Named error when the interface is not in the source set.
+    pub fn contract_arg_ret(
+        &self,
+        marker: &Type,
+        subst: &Subst,
+    ) -> Result<(Ty, Ty), EmitError> {
+        let (segs, args) = match marker {
+            Type::Path(p) => {
+                let segs: Vec<String> =
+                    p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let (_, tys, _) = type_head(marker).unwrap_or_default();
+                (segs, tys)
+            }
+            _ => return err("ContractCaller<Marker> marker must be a type path (§3 API/impl)"),
+        };
+        let camel = |m: &str| -> String {
+            m.split('_')
+                .filter(|x| !x.is_empty())
+                .map(|x| {
+                    let mut c = x.chars();
+                    match c.next() {
+                        Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect()
+        };
+        for (iname, idef) in &self.world.interfaces {
+            for (mname, margs, mret) in &idef.methods {
+                let flat = format!("{iname}{}", camel(mname));
+                let last = segs.last().cloned().unwrap_or_default();
+                let module_form = segs.len() >= 2 && last == camel(mname);
+                if last != flat && !module_form {
+                    continue;
+                }
+                // Trait params := marker args (resolved in caller subst).
+                let (tparams, _) = generic_params(&idef.generics);
+                let mut sub = subst.clone();
+                for (i, tp) in tparams.iter().enumerate() {
+                    if let Some(a) = args.get(i) {
+                        sub.types
+                            .insert(tp.clone(), self.resolve_type(a, subst)?);
+                    }
+                }
+                let arg = match margs.len() {
+                    0 => Ty::Unit,
+                    1 => self.resolve_type(&margs[0], &sub)?,
+                    _ => Ty::Tuple(
+                        margs
+                            .iter()
+                            .map(|a| self.resolve_type(a, &sub))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    ),
+                };
+                let ret = self.resolve_type(mret, &sub)?;
+                return Ok((arg, ret));
+            }
+        }
+        err(format!(
+            "ContractCaller marker `{}` does not resolve to a #[cl_interface] method in the source set (§3 API/impl: include the interface declaration file)",
+            segs.join("::")
+        ))
+    }
+
     pub fn resolve_type(&self, ty: &Type, subst: &Subst) -> Result<Ty, EmitError> {
         match ty {
             Type::Paren(p) => self.resolve_type(&p.elem, subst),
@@ -466,6 +533,30 @@ impl<'w> Resolver<'w> {
                 }
                 if let Some(t) = subst.types.get(&name) {
                     return Ok(t.clone());
+                }
+                if name == "ContractCaller" {
+                    // Contract-typed caller (§3 API/impl) lowers as
+                    // Caller<Arg, Ret> of the contract method; the
+                    // chosen impl is what emits (Q1).
+                    let marker = match &seg.arguments {
+                        syn::PathArguments::AngleBracketed(ab) => ab
+                            .args
+                            .iter()
+                            .find_map(|a| match a {
+                                syn::GenericArgument::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                EmitError("ContractCaller<Marker> needs a marker type".into())
+                            })?,
+                        _ => {
+                            return err(
+                                "ContractCaller<Marker> needs a marker type (§3 API/impl)",
+                            )
+                        }
+                    };
+                    let (arg, ret) = self.contract_arg_ret(&marker, subst)?;
+                    return Ok(Ty::Caller(Box::new(arg), Box::new(ret)));
                 }
                 let (args, consts) = self.generic_args(seg, subst)?;
                 match name.as_str() {
@@ -1030,7 +1121,23 @@ pub fn build_model<'w>(
                     }
                 };
                 let (head, args, _) = type_head(&elem_ty).unwrap_or_default();
-                if head == "Caller" && args.len() == 2 {
+                if head == "ContractCaller" && args.len() == 1 {
+                    if len == 0 {
+                        return err(format!(
+                            "caller field {}: caller array length must be >= 1",
+                            fd.name
+                        ));
+                    }
+                    let (arg, ret) = resolver.contract_arg_ret(&args[0], &subst)?;
+                    check_no_usize(&arg, &format!("caller field {} argument", fd.name))?;
+                    check_no_usize(&ret, &format!("caller field {} return", fd.name))?;
+                    Shape::Caller {
+                        arg,
+                        ret,
+                        len,
+                        single,
+                    }
+                } else if head == "Caller" && args.len() == 2 {
                     if len == 0 {
                         return err(format!(
                             "caller field {}: caller array length must be >= 1",
@@ -1049,7 +1156,7 @@ pub fn build_model<'w>(
                     }
                 } else {
                     return err(format!(
-                        "caller field {}: type must be Caller<A, R>, [Caller<A, R>; N], or Vec<Caller<A, R>>",
+                        "caller field {}: type must be Caller<A, R>, ContractCaller<Marker>, or an array/Vec of either",
                         fd.name
                     ));
                 }

@@ -406,6 +406,12 @@ struct World {
     enums: BTreeMap<String, EnumDef>,
     fns: Vec<FnDef>,
     consts: BTreeMap<String, syn::Expr>,
+    /// `#[cl_interface]` contracts (§3 API/impl): interface name ->
+    /// (type params, methods (name, arg types, ret type)). A
+    /// contract caller encodes as Caller<Arg, Ret>; the bound is
+    /// the assume/guarantee boundary checked at elaboration, not
+    /// re-proved here.
+    interfaces: BTreeMap<String, (Vec<String>, Vec<(String, Vec<syn::Type>, syn::Type)>)>,
 }
 
 fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
@@ -489,6 +495,34 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     variants,
                     variant_fields,
                 });
+            }
+            syn::Item::Trait(t)
+                if t.attrs.iter().any(|a| attr_name(a) == "cl_interface") =>
+            {
+                let (tp, _) = generic_names(&t.generics);
+                let mut methods = Vec::new();
+                for it in &t.items {
+                    if let syn::TraitItem::Fn(m) = it {
+                        let args: Vec<syn::Type> = m
+                            .sig
+                            .inputs
+                            .iter()
+                            .filter_map(|a| match a {
+                                syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let ret: syn::Type = match &m.sig.output {
+                            syn::ReturnType::Default => syn::parse_quote!(()),
+                            syn::ReturnType::Type(_, ty) => (**ty).clone(),
+                        };
+                        methods.push((m.sig.ident.to_string(), args, ret));
+                    }
+                }
+                world
+                    .interfaces
+                    .entry(t.ident.to_string())
+                    .or_insert((tp, methods));
             }
             syn::Item::Fn(f) => {
                 let (tp, cp) = generic_names(&f.sig.generics);
@@ -2082,6 +2116,62 @@ fn parse_pending_field(
     }
 }
 
+fn contract_arg_ret(
+    marker: &syn::Type,
+    cfg: &EncodeConfig,
+    subst: &Subst,
+    world: &World,
+) -> EncResult<(Ty, Ty)> {
+    let segs: Vec<String> = match marker {
+        syn::Type::Path(p) => p.path.segments.iter().map(|s| s.ident.to_string()).collect(),
+        _ => return err("ContractCaller marker must be a type path (§3 API/impl)"),
+    };
+    let (_, marker_args, _) = generic_parts(marker).unwrap_or_default();
+    let camel = |m: &str| -> String {
+        m.split('_')
+            .filter(|x| !x.is_empty())
+            .map(|x| {
+                let mut c = x.chars();
+                match c.next() {
+                    Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect()
+    };
+    for (iname, (tparams, methods)) in &world.interfaces {
+        for (mname, margs, mret) in methods {
+            let flat = format!("{iname}{}", camel(mname));
+            let last = segs.last().cloned().unwrap_or_default();
+            if last != flat && !(segs.len() >= 2 && last == camel(mname)) {
+                continue;
+            }
+            let mut sub = subst.clone();
+            for (i, tp) in tparams.iter().enumerate() {
+                if let Some(a) = marker_args.get(i) {
+                    sub.types.insert(tp.clone(), resolve_ty(a, cfg, subst, world)?);
+                }
+            }
+            let arg = match margs.len() {
+                0 => Ty::Unit,
+                1 => resolve_ty(&margs[0], cfg, &sub, world)?,
+                _ => Ty::Tuple(
+                    margs
+                        .iter()
+                        .map(|a| resolve_ty(a, cfg, &sub, world))
+                        .collect::<EncResult<Vec<_>>>()?,
+                ),
+            };
+            let ret = resolve_ty(mret, cfg, &sub, world)?;
+            return Ok((arg, ret));
+        }
+    }
+    err(format!(
+        "ContractCaller marker `{}` does not resolve to a #[cl_interface] method in the source set (§3 API/impl)",
+        segs.join("::")
+    ))
+}
+
 fn parse_caller_field(
     name: &str,
     ty: &syn::Type,
@@ -2110,9 +2200,19 @@ fn parse_caller_field(
     };
     let (outer, tys, _) = generic_parts(&inner_ty)
         .ok_or_else(|| format!("field {name}: caller type"))?;
+    if outer == "ContractCaller" {
+        // Contract-typed caller (§3 API/impl): arg/ret from the
+        // interface declaration; encodes as Caller<Arg, Ret>.
+        let marker = tys
+            .first()
+            .ok_or_else(|| format!("field {name}: ContractCaller<Marker> needs a marker"))?;
+        let (arg, ret) = contract_arg_ret(marker, cfg, subst, world)
+            .map_err(|e| format!("field {name}: {e}"))?;
+        return Ok(FieldKind::Caller { arg, ret, family });
+    }
     if outer != "Caller" {
         return err(format!(
-            "field {name}: expected Caller<A,R>, got {outer} (named refusal)"
+            "field {name}: expected Caller<A,R> or ContractCaller<Marker>, got {outer} (named refusal)"
         ));
     }
     let arg = match tys.first() {

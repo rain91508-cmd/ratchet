@@ -16,6 +16,7 @@ use crate::trace::{
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
 use crate::tap::{TapEvent, TapQueue, TapRecorder};
 use crate::{Caller, ClActions, ClComponent, Const, ProbeHandle, TapReceiver, Target};
+use crate::interface::{check_contract, ContractInfo};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -146,7 +147,18 @@ impl<T> CompHandle<T> {
 
 /// Connect a caller interface to a callee method (§3 `bind`).
 pub fn bind<T: 'static, A: 'static, R: 'static>(caller: &mut Caller<A, R>, comp: &CompHandle<T>, m: MethodRef<T, A, R>) {
-    bind_inner(caller, comp, m, None);
+    bind_inner(caller, comp, m, None, None);
+}
+
+/// `bind` under an interface contract (§3 API/impl); called by
+/// `bind_contract` after its bind-time bound check.
+pub(crate) fn bind_contract_inner<T: 'static, A: 'static, R: 'static>(
+    caller: &mut Caller<A, R>,
+    comp: &CompHandle<T>,
+    m: MethodRef<T, A, R>,
+    contract: ContractInfo,
+) {
+    bind_inner(caller, comp, m, None, Some(contract));
 }
 
 /// Conditional wiring (§3 topology is config, §1 `Const<T>`):
@@ -201,7 +213,7 @@ pub fn bind_declared<T: 'static, A: 'static, R: 'static>(
     m: MethodRef<T, A, R>,
     declared: DeclaredSummary,
 ) {
-    bind_inner(caller, comp, m, Some(declared));
+    bind_inner(caller, comp, m, Some(declared), None);
 }
 
 thread_local! {
@@ -237,6 +249,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     comp: &CompHandle<T>,
     m: MethodRef<T, A, R>,
     declared: Option<DeclaredSummary>,
+    contract: Option<ContractInfo>,
 ) {
     register_bound_caller(
         &(caller.inner.clone() as Rc<dyn CallerState>),
@@ -260,6 +273,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     inner.rdy_fn = Some(Rc::new(move || rdy_fn(&rc1)));
     inner.call_fn = Some(Rc::new(move |a| call_fn(&rc2, a)));
     inner.declared = declared;
+    inner.contract = contract;
     inner.trace_meta = Some(m.trace_meta);
 }
 
@@ -1916,12 +1930,17 @@ impl Sim {
         let mut bindings: HashMap<(usize, String, Option<usize>), Target> = HashMap::new();
         let mut declared_map: HashMap<(usize, String, Option<usize>), DeclaredSummary> =
             HashMap::new();
+        let mut contract_map: HashMap<(usize, String, Option<usize>), ContractInfo> =
+            HashMap::new();
         for cf in &reg.caller_fields {
             match cf.state.target() {
                 Some(t) => {
                     bindings.insert((cf.comp, cf.name.clone(), cf.elem), t);
                     if let Some(d) = cf.state.declared() {
                         declared_map.insert((cf.comp, cf.name.clone(), cf.elem), d);
+                    }
+                    if let Some(c) = cf.state.contract() {
+                        contract_map.insert((cf.comp, cf.name.clone(), cf.elem), c);
                     }
                 }
                 None => {
@@ -2052,6 +2071,43 @@ impl Sim {
             reads.extend(inst.rsum.consumed_tests.iter().cloned());
             reads.extend(inst.rsum.control_tests.iter().cloned());
             check("read", &reads, &declared.reads)?;
+        }
+
+        // ---- interface contracts (§3 API/impl, ruled Q2) ----
+        // Caller side: bound method summary refines the per-method
+        // bound. Impl side: every declared interface method exists
+        // on the component and refines its bound, bound or not.
+        for (key, contract) in &contract_map {
+            let t = &bindings[key];
+            let def = &reg.methods[method_def(t)?];
+            if def.name != contract.method {
+                return err(format!(
+                    "bind: contract caller {}.{} for {}.{} bound to method `{}` (contract method name must match) (§3 API/impl)",
+                    self.comp_name(key.0), key.1, contract.interface, contract.method, def.name
+                ));
+            }
+            let display = format!("{}.{}", self.comp_name(t.comp), def.name);
+            if let Err(e) = check_contract(contract, &display, &def.summary, def.vis) {
+                return err(e);
+            }
+        }
+        for (ci, comp) in reg.comps.iter().enumerate() {
+            for contract in &comp.interfaces {
+                let Some(def) = reg
+                    .methods
+                    .iter()
+                    .find(|m| m.comp == ci && m.name == contract.method)
+                else {
+                    return err(format!(
+                        "implements: {}.{} declares interface {} but has no #[callee] method `{}` (§3 API/impl)",
+                        comp.name, contract.method, contract.interface, contract.method
+                    ));
+                };
+                let display = format!("{}.{}", comp.name, def.name);
+                if let Err(e) = check_contract(contract, &display, &def.summary, def.vis) {
+                    return err(e);
+                }
+            }
         }
 
         for state in &self.external_states {
@@ -3304,6 +3360,7 @@ impl Sim {
                 synth: comp.synth,
                 instance_name: comp.instance_name.clone(),
                 scope_path: layout.comp_paths[ci].clone(),
+                interfaces: comp.interfaces.clone(),
                 fields: comp
                     .fields
                     .iter()
@@ -3353,6 +3410,7 @@ impl Sim {
                     name: cf.name.clone(),
                     elem: cf.elem,
                     target: cf.state.target(),
+                    contract: cf.state.contract(),
                 })
                 .collect(),
             externals: self.externals.clone(),

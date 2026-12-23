@@ -365,6 +365,7 @@ impl<'tcx> Checker<'tcx> {
                         }
                         "Caller" | "CallerInner" => push("Caller", out),
                         "Probe" | "ProbeHandle" => push("Probe", out),
+                        "Caller" | "CallerInner" | "ContractCaller" => push("Caller", out),
                         _ => {}
                     }
                     for arg in args.iter() {
@@ -512,7 +513,7 @@ impl<'tcx> Checker<'tcx> {
                     && matches!(
                         name.as_str(),
                         "Pending" | "PendingBatch" | "Next" | "Poison" | "Caller"
-                            | "Bits" | "Probe"
+                            | "ContractCaller" | "Bits" | "Probe"
                     ))
                     || matches!(name.as_str(), "Option" | "Result" | "Vec")
                         && matches!(krate.as_str(), "core" | "alloc" | "std");
@@ -717,6 +718,13 @@ impl<'tcx> Checker<'tcx> {
                                 .map(|t| self.layout_of(*t, stack).0)
                                 .unwrap_or("?".into());
                             return (format!("caller<{a},{r}>"), Some(0));
+                        }
+                        "ContractCaller" => {
+                            let m = type_args
+                                .first()
+                                .map(|t| format!("{t}"))
+                                .unwrap_or("?".into());
+                            return (format!("contract-caller<{m}>"), Some(0));
                         }
                         "CompHandle" | "MethodRef" => {
                             let inner = type_args
@@ -1095,6 +1103,7 @@ impl<'tcx> Checker<'tcx> {
                             | "Next"
                             | "Poison"
                             | "Caller"
+                            | "ContractCaller"
                             | "CompHandle"
                             | "MethodRef"
                             | "Probe"
@@ -1127,7 +1136,7 @@ impl<'tcx> Checker<'tcx> {
                             self.crate_name(eadt.did()) == "ratchet"
                                 && matches!(
                                     self.tcx.item_name(eadt.did()).to_string().as_str(),
-                                    "Pending" | "PendingBatch" | "Next" | "Caller"
+                                    "Pending" | "PendingBatch" | "Next" | "Caller" | "ContractCaller"
                                         | "CompHandle"
                                 )
                         }
@@ -1358,6 +1367,7 @@ impl<'tcx> Checker<'tcx> {
                             | "Next"
                             | "Poison"
                             | "Caller"
+                            | "ContractCaller"
                             | "CompHandle"
                             | "MethodRef"
                             | "Probe"

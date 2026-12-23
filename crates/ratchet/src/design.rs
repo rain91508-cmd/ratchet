@@ -27,6 +27,7 @@
 //! need locations must synthesize a placeholder or wait for a
 //! source-text layer.
 
+use crate::interface::ContractInfo;
 use crate::summary::{ActionKind, FieldInfo, Summary, Vis};
 use crate::sv::SynthClass;
 use crate::trace::TraceSignalDef;
@@ -62,6 +63,8 @@ pub struct ComponentSnapshot {
     /// suffix applied when several components resolve to the same
     /// path. Field and interface leaf paths start with this path.
     pub scope_path: Vec<String>,
+    /// Declared interface contracts (§3 API/impl), if any.
+    pub interfaces: Vec<ContractInfo>,
     /// Fields in declaration order.
     pub fields: Vec<FieldSnapshot>,
 }
@@ -100,6 +103,8 @@ pub struct CallerFieldSnapshot {
     /// Array element index; `None` for a single caller field.
     pub elem: Option<usize>,
     pub target: Option<Target>,
+    /// Interface contract bound via `bind_contract`, if any.
+    pub contract: Option<ContractInfo>,
 }
 
 /// Which part of a bound interface a trace leaf belongs to. The

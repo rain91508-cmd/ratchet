@@ -8,6 +8,7 @@ use crate::trace::{
     FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
 };
 use crate::sv::{DivModSite, SynthClass, TypeLayout};
+use crate::interface::ContractInfo;
 use crate::{CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -367,6 +368,10 @@ pub enum ActionKind {
 pub trait CallerState {
     fn target(&self) -> Option<Target>;
     fn declared(&self) -> Option<DeclaredSummary>;
+    /// Interface contract bound via `bind_contract` (§3 API/impl).
+    fn contract(&self) -> Option<ContractInfo> {
+        None
+    }
     /// Argument/return describe closures from the bound method's
     /// trace metadata, if bound.
     fn trace_describe(
@@ -394,6 +399,9 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
     }
     fn declared(&self) -> Option<DeclaredSummary> {
         self.borrow().declared.clone()
+    }
+    fn contract(&self) -> Option<ContractInfo> {
+        self.borrow().contract.clone()
     }
     fn trace_describe(
         &self,
@@ -463,6 +471,11 @@ pub struct CompRecord {
     /// `Sim::add_named` / `Sim::name_comp`; `None` traces under the
     /// type name.
     pub instance_name: Option<String>,
+    /// Interface contracts declared via
+    /// `#[cl_component(implements = Ifc<..>)]` (§3 API/impl):
+    /// elaboration checks each named method exists and its derived
+    /// summary refines the per-method bound.
+    pub interfaces: Vec<ContractInfo>,
     pub fields: Vec<FieldInfo>,
     /// Per-field trace metadata (§9.1), in field order; caller
     /// fields and `CompHandle` plain fields contribute none.
@@ -557,6 +570,7 @@ impl Registrar {
             name: name.to_string(),
             synth,
             instance_name: None,
+            interfaces: Vec::new(),
             fields,
             trace_fields,
             reset,
@@ -564,6 +578,13 @@ impl Registrar {
             clear,
         });
         id
+    }
+
+    /// Record declared interface contracts for a component
+    /// (§3 API/impl); called by macro-generated registration when
+    /// `implements = ..` is present.
+    pub fn interfaces(&mut self, comp: usize, contracts: Vec<ContractInfo>) {
+        self.comps[comp].interfaces.extend(contracts);
     }
 
     pub fn action(

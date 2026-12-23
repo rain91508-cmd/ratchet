@@ -85,8 +85,18 @@ pub struct FnDef {
     pub block: syn::Block,
 }
 
+/// One `#[cl_interface]` trait (§3 API/impl): method signatures for
+/// resolving `ContractCaller<Marker<..>>` field types to arg/ret.
+#[derive(Clone)]
+pub struct InterfaceDef {
+    pub generics: Generics,
+    /// Method name -> (arg types, return type).
+    pub methods: Vec<(String, Vec<Type>, Type)>,
+}
+
 #[derive(Default)]
 pub struct World {
+    pub interfaces: BTreeMap<String, InterfaceDef>,
     pub structs: BTreeMap<String, StructDef>,
     pub enums: BTreeMap<String, EnumDef>,
     pub impls: Vec<ImplDef>,
@@ -386,6 +396,33 @@ impl World {
                         fields,
                         component,
                     });
+                }
+                Item::Trait(t) if has_attr(&t.attrs, "cl_interface") => {
+                    let mut methods = Vec::new();
+                    for it in &t.items {
+                        if let syn::TraitItem::Fn(m) = it {
+                            let args: Vec<Type> = m
+                                .sig
+                                .inputs
+                                .iter()
+                                .filter_map(|a| match a {
+                                    syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            let ret: Type = match &m.sig.output {
+                                syn::ReturnType::Default => syn::parse_quote!(()),
+                                syn::ReturnType::Type(_, ty) => (**ty).clone(),
+                            };
+                            methods.push((m.sig.ident.to_string(), args, ret));
+                        }
+                    }
+                    self.interfaces
+                        .entry(t.ident.to_string())
+                        .or_insert(InterfaceDef {
+                            generics: t.generics.clone(),
+                            methods,
+                        });
                 }
                 Item::Enum(e) => {
                     let name = e.ident.to_string();

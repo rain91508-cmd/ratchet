@@ -31,8 +31,18 @@ pub fn cl_component(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 #[proc_macro_attribute]
-pub fn cl_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    run(item, ratchet_derive::expand_impl_item)
+pub fn cl_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_impl_item(attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// API/impl split (spec §3): interface contract trait with
+/// per-method summary bounds.
+#[proc_macro_attribute]
+pub fn cl_interface(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    run(item, ratchet_derive::expand_interface_item)
 }
 
 #[proc_macro_attribute]

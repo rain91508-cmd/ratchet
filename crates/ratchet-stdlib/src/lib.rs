@@ -42,7 +42,35 @@ pub mod rs;
 pub mod systolic;
 pub mod saturating;
 pub mod sync_fifo;
-use ratchet::{cl_component, cl_impl};
+use ratchet::{cl_component, cl_impl, cl_interface};
+
+// ============================ queue interface (§3 API/impl) ============================
+//
+// Named contract both queue impls below declare. Per-method summary
+// bounds (ruled Q2): enq sets exactly one pending slot and makes no
+// interface calls; deq may set one of two markers (pop/bypassed);
+// peek is pure. vis = bypass on enq admits both the bypass impl
+// (same-cycle deq) and the pipe impl (registered) — a caller that
+// needs pipe timing declares its own interface with vis = pipe and
+// only PipeQueueCL can implement it.
+#[cl_interface]
+pub trait QueueIfc<T> {
+    #[callee(vis = bypass, sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn enq(&mut self, msg: T);
+    #[callee(sets = 2, consumes = 0, calls = 0)]
+    fn deq(&mut self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn peek(&self) -> T;
+}
+
+/// Backend selection is elaboration-time cfg (ruled Q1): construct
+/// picks the impl component; the elaborated design contains exactly
+/// the chosen one. No post-elaboration selection exists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueueBackend {
+    Bypass,
+    Pipe,
+}
 
 // ============================ queues (§7) ============================
 //
@@ -79,7 +107,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     }
 }
 
-#[cl_impl]
+#[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
     #[requires(self.count < N as u32)]
@@ -155,7 +183,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     }
 }
 
-#[cl_impl]
+#[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = pipe)]
     pub fn enq(&mut self, msg: T) {

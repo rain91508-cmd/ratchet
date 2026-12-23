@@ -1,5 +1,17 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.16)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.17)
 
+v0.17 (2026-12-23): API/impl split (§3, ruled Q1/Q2/Q3):
+`#[cl_interface]` named contract traits with per-method summary
+bounds (Q2), `implements = Ifc<T>` on `#[cl_impl]` (shim +
+registration) or `#[cl_component]` (record only), elaboration
+refinement check per declared method, contract-typed
+`ContractCaller<IfcMethod<T>>` caller fields additive beside
+signature `Caller<A, R>` (Q3), elaboration-time backend selection
+only — post-elaboration InstanceChoice-style selection rejected
+(Q1). SV resolves contract arg/ret from the declaration and emits
+the chosen impl; formal encodes contract caller as Caller<Arg,Ret>;
+snapshot records contracts. Additive: existing models compile
+unchanged.
 v0.16 (2026-12-23): probe layers (§1, ruled Q6–Q9): separate
 computed probe fields `#[probe(layer = "...", expr = ...)]
 name: Probe<T>` sampled end-of-tick, typed `ProbeHandle<T>` via
@@ -1073,6 +1085,75 @@ derived summary (§4) and checks **declared ⊇ derived** — the
 declaration must cover everything the target may do; a target
 whose derived summary exceeds the declaration is a `bind` error.
 Scheduling then uses the derived summary (the tighter one).
+
+### API/impl split — named interface contracts **[ruled Q1/Q2/Q3, 2026-12-22]**
+
+An interface is a named trait declaring callee signatures plus a
+**per-method summary bound** (Q2 — bounds are per method over the
+derived summary parts, not a footprint class):
+
+```rust
+#[cl_interface]
+pub trait QueueIfc<T> {
+    #[callee(vis = bypass, sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn enq(&mut self, msg: T);
+    #[callee(sets = 2, consumes = 0, calls = 0)]
+    fn deq(&mut self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn peek(&self) -> T;
+}
+```
+
+Bound keys: `vis` (strongest visibility class allowed; `pipe`
+rejects a bypass impl, `bypass` admits either), `sets`,
+`consumes`, `payload`, `valid`, `peeks`, `consumed`, `control`,
+`pushes`, `gets`, `takes`, `field_reads`, `field_writes`, `calls`,
+and the totals `reads` / `writes`. Counts are over syntactic
+summary entries (§4 may-set: setting slot A or slot B counts 2).
+An omitted part is unbounded. The bound cannot name the impl's
+fields — it bounds the *shape* of the effect, which is what a
+caller compiled against the contract may rely on; scheduling still
+uses the impl's derived summary (the tighter one), never the bound.
+
+A component declares it implements the interface on its impl block,
+`#[cl_impl(implements = QueueIfc<T>)]`: the macro generates the
+trait-impl shim forwarding every `#[callee]` method (signatures
+rustc-checked against the contract) and records the contracts at
+registration. Elaboration then checks, for every declared
+interface method, that the component has that `#[callee]` method
+and its derived summary refines the bound — bound or not, whether
+or not any caller is bound through the contract. A violation is a
+named elaboration error (`bind: PipeQueueCL.enq summary exceeds
+QueueIfc.enq contract (set-writes=2, contract allows 1)`). The
+component-side spelling `#[cl_component(implements = QueueIfc<T>)]`
+records the same contracts without generating the shim, for an
+interface declaring a subset of the component's callees (trait
+impl written manually); both spellings may appear.
+
+The contract-typed caller field (Q3, additive — signature
+`Caller<A, R>` is unchanged and ported models compile as before)
+is `#[caller] enq: ContractCaller<QueueIfcEnq<T>>` (marker type per
+method, aliased `queue_ifc::Enq<T>`). The marker fixes the
+argument/return types and the bound; `bind_contract` checks the
+method name and bound at bind time and elaboration re-checks
+against the registered summary.
+
+Selection is **elaboration-time only** (Q1): cfg in `construct`
+picks the impl component (stdlib pattern: a `QueueBackend` enum),
+and the elaborated design contains exactly the chosen impl — SV
+emission emits the chosen impl only, resolving a contract caller's
+arg/ret types from the interface declaration in the source set
+(absent declaration is a named emission error, never a guessed
+width). Post-elaboration selection (InstanceChoice-style define
+choice among elaborated cases) is **rejected**: it would break
+topology-is-config — the elaborated design would no longer be a
+function of cfg alone, and schedule/formal/FST/KDB would become
+per-case. Synthesis-time IP swap is served by blackbox + cfg
+selection. Formal encoding treats a contract caller as
+`Caller<Arg, Ret>`; the bound is the assume/guarantee boundary
+checked at elaboration, not re-proved. The design snapshot records
+declared contracts per component and per bound caller field, so
+KDB/docs can name the interface an instance implements.
 
 ### Interface-only subcomponent access **[ruled 2026-12-22]**
 

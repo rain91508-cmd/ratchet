@@ -1,6 +1,6 @@
 //! CL (cycle-level) hardware modeling in plain Rust.
 //!
-//! Implements the Ratchet CL spec (docs/SPEC.md v0.16, §12 Rust base):
+//! Implements the Ratchet CL spec (docs/SPEC.md v0.17, §12 Rust base):
 //! phase discipline checked at elaboration, `Pending<T>` two-bit slots
 //! and `PendingBatch<T, N>` occupancy-as-control batches (ruling A),
 //! `Next<T>` valid-bit fields with auto-commit, derived callee `rdy`,
@@ -14,12 +14,13 @@
 //! makes every effect a syntactic field path or an interface call).
 
 pub use ratchet_macros::{
-    assert_prop, assume_prop, cl_component, cl_impl, cl_pure, cover_prop, ensures, invariant,
-    requires, sva, ClTrace,
+    assert_prop, assume_prop, cl_component, cl_impl, cl_interface, cl_pure, cover_prop, ensures,
+    invariant, requires, sva, ClTrace,
 };
 
 mod bits;
 mod const_val;
+pub mod interface;
 pub mod design;
 mod probe;
 mod sim;
@@ -31,6 +32,7 @@ pub mod trace;
 pub use bits::{Bits, MAX_BITS};
 pub use const_val::Const;
 pub use probe::{Probe, ProbeHandle};
+pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};
 pub use sim::{
     bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
     ExternalId, MethodRef, Sim,
@@ -616,6 +618,10 @@ pub struct CallerInner<A, R> {
     pub rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     pub call_fn: Option<Rc<dyn Fn(A) -> R>>,
     pub declared: Option<DeclaredSummary>,
+    /// Interface contract this caller was bound under (§3 API/impl),
+    /// via `bind_contract`; elaboration re-checks the bound against
+    /// the registered method summary.
+    pub contract: Option<ContractInfo>,
     /// Argument/return trace metadata from the bound `MethodRef`
     /// (§9.1); `None` until bound.
     pub trace_meta: Option<MethodTraceMeta<A, R>>,
@@ -652,6 +658,7 @@ impl<A, R> Caller<A, R> {
                 rdy_fn: None,
                 call_fn: None,
                 declared: None,
+                contract: None,
                 trace_meta: None,
                 trace_orig_call_fn: None,
                 taps: Vec::new(),
