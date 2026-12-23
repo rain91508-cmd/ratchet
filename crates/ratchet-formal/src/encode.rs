@@ -323,6 +323,74 @@ impl Val {
     }
 }
 
+/// Expand a `None` placeholder value (Option<()>, is_some
+/// leaf only) to the resolved Option<T> shape, zero-filling
+/// the don't-care value leaves. Recurses through struct /
+/// tuple / array fields so `AllocReq { data: None, .. }`
+/// carries the full leaf set of AllocReq<T>. Any other
+/// shape mismatch is left untouched for the caller's
+/// missing-leaf refusal to name.
+fn expand_none(val: &Val, ty: &Ty) -> Val {
+    match (ty, &val.ty) {
+        (Ty::Option(inner), Ty::Option(vinner)) => {
+            if **vinner == Ty::Unit {
+                let mut leaves = BTreeMap::new();
+                leaves.insert(
+                    ".is_some".to_string(),
+                    val.leaves
+                        .get(".is_some")
+                        .cloned()
+                        .unwrap_or(Expr::Bool(false)),
+                );
+                Val::zero((**inner).clone()).with_prefix(".value", &mut leaves);
+                Val { ty: ty.clone(), leaves }
+            } else {
+                let sub = val.sub(".value", (**vinner).clone());
+                let sub = expand_none(&sub, inner);
+                let mut leaves = BTreeMap::new();
+                leaves.insert(
+                    ".is_some".to_string(),
+                    val.leaves
+                        .get(".is_some")
+                        .cloned()
+                        .unwrap_or(Expr::Bool(false)),
+                );
+                sub.with_prefix(".value", &mut leaves);
+                Val { ty: ty.clone(), leaves }
+            }
+        }
+        (Ty::Struct(_, fields), Ty::Struct(_, _)) => {
+            let mut leaves = BTreeMap::new();
+            for (fname, fty) in fields {
+                let sub = val.sub(&format!(".{fname}"), fty.clone());
+                // sub() loses the value's own type; only
+                // recurse when the leaf shape is Option-like.
+                let sub = if matches!(fty, Ty::Option(_))
+                    && !sub.leaves.contains_key(".value")
+                    && sub.leaves.contains_key(".is_some")
+                {
+                    expand_none(
+                        &Val {
+                            ty: Ty::Option(Box::new(Ty::Unit)),
+                            leaves: sub.leaves.clone(),
+                        },
+                        fty,
+                    )
+                } else {
+                    sub
+                };
+                sub.with_prefix(&format!(".{fname}"), &mut leaves);
+            }
+            // Preserve auxiliary leaves.
+            for (k, v) in &val.leaves {
+                leaves.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Val { ty: ty.clone(), leaves }
+        }
+        _ => val.clone(),
+    }
+}
+
 fn zero_expr(sort: Sort) -> Expr {
     match sort {
         Sort::Bool => Expr::Bool(false),
@@ -968,12 +1036,19 @@ fn infer_subst(
                 if let (Some(syn::GenericArgument::Type(t)), Ty::Option(inner)) =
                     (args.first(), arg)
                 {
-                    infer_subst(t, inner, cfg, subst, world);
+                    // `None` placeholder: Option<()> carries no
+                    // payload type information.
+                    if **inner != Ty::Unit {
+                        infer_subst(t, inner, cfg, subst, world);
+                    }
                 }
             }
             _ => {
                 if args.is_empty() && p.path.segments.len() == 1 {
-                    // Bare type parameter.
+                    // Bare type parameter: a unit value binds
+                    // () (e.g. PacketBeat param: ()); the None
+                    // placeholder is Option<()> and is skipped
+                    // in the Option arm above, not here.
                     subst.types.entry(name).or_insert_with(|| arg.clone());
                     return;
                 }
@@ -4991,7 +5066,21 @@ impl<'a> Lower<'a> {
         if a.ty == Ty::Unit && b.ty == Ty::Unit {
             return Val::unit();
         }
-        let ty = if a.ty == Ty::Unit { b.ty.clone() } else { a.ty.clone() };
+        // The wider type wins: a `None` placeholder
+        // (Option<()>, is_some leaf only) merged with
+        // Option<T> must not shrink the result to
+        // Option<()> and drop the value leaf (find_free's
+        // `return Some(idx)` merged with tail `None` made
+        // the bound idx a unit, silently zero-filled at
+        // the AllocReq literal).
+        let ty = match (&a.ty, &b.ty) {
+            (Ty::Unit, _) => b.ty.clone(),
+            (_, Ty::Unit) => a.ty.clone(),
+            (Ty::Option(x), Ty::Option(_)) if **x == Ty::Unit => {
+                b.ty.clone()
+            }
+            _ => a.ty.clone(),
+        };
         let mut spec = Vec::new();
         ty.leaves(&mut spec);
         let leaves = spec
@@ -5556,14 +5645,80 @@ impl<'a> Lower<'a> {
             .map(|seg| seg.ident.to_string())
             .unwrap_or_default();
         self.shape("struct-value");
-        // Resolve struct type (generic args from path).
+        // Evaluate field values first: a bare struct literal
+        // (`PacketBeat { payload: self.chunks, .. }`) carries
+        // no generic arguments, so the struct's type
+        // parameters must be inferred from the field values
+        // exactly as Rust infers them. Resolving the bare
+        // path alone substitutes same-named component/config
+        // parameters (payload: T -> u64), producing a value
+        // whose type drops the array leaves on any local
+        // round-trip (PackCL deq returning None chunks in the
+        // reference encoding while peek, inline, was right).
+        let mut field_vals: Vec<(String, Val)> = Vec::new();
+        for f in &s.fields {
+            let fname = match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            };
+            let v = self.expr(&f.expr, cond)?;
+            field_vals.push((fname, v));
+        }
+        let rest_base = match &s.rest {
+            Some(rest) => Some(self.expr(rest, cond)?),
+            None => None,
+        };
+        let mut subst = self.subst.clone();
+        if let Some(def) = self.world.structs.get(&name).cloned() {
+            let mut inferred = Subst::default();
+            for (fname, v) in &field_vals {
+                if let Some((_, fty)) =
+                    def.fields.iter().find(|(n, _)| n == fname)
+                {
+                    infer_subst(fty, &v.ty, self.cfg, &mut inferred, self.world);
+                }
+            }
+            if let Some(base) = &rest_base {
+                if let Ty::Struct(_, bfields) = &base.ty {
+                    for (fname, fty) in &def.fields {
+                        if let Some((_, aty)) =
+                            bfields.iter().find(|(n, _)| n == fname)
+                        {
+                            infer_subst(
+                                fty,
+                                aty,
+                                self.cfg,
+                                &mut inferred,
+                                self.world,
+                            );
+                        }
+                    }
+                }
+            }
+            // Inferred bindings for the struct's own parameters
+            // override same-named ambient substitutions;
+            // explicit generic arguments in the path still win
+            // inside resolve_ty.
+            for tp in &def.type_params {
+                if let Some(t) = inferred.types.get(tp) {
+                    subst.types.insert(tp.clone(), t.clone());
+                }
+            }
+            for cp in &def.const_params {
+                if let Some(v) = inferred.consts.get(cp) {
+                    subst.consts.insert(cp.clone(), *v);
+                }
+            }
+        }
+        // Resolve struct type (generic args from path, else
+        // inferred from field values above).
         let ty = resolve_ty(
             &syn::Type::Path(syn::TypePath {
                 qself: None,
                 path: s.path.clone(),
             }),
             self.cfg,
-            &self.subst,
+            &subst,
             self.world,
         )?;
         let fields = match &ty {
@@ -5572,17 +5727,15 @@ impl<'a> Lower<'a> {
         };
         let mut leaves = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        for f in &s.fields {
-            let fname = match &f.member {
-                syn::Member::Named(id) => id.to_string(),
-                syn::Member::Unnamed(i) => i.index.to_string(),
-            };
-            let v = self.expr(&f.expr, cond)?;
+        for (fname, v) in &field_vals {
             seen.insert(fname.clone());
+            let v = match fields.iter().find(|(n, _)| n == fname) {
+                Some((_, fty)) => expand_none(v, fty),
+                None => v.clone(),
+            };
             v.with_prefix(&format!(".{fname}"), &mut leaves);
         }
-        if let Some(rest) = &s.rest {
-            let base = self.expr(rest, cond)?;
+        if let Some(base) = &rest_base {
             for (fname, _) in &fields {
                 if !seen.contains(fname) {
                     let sub = base.sub(
@@ -5598,13 +5751,35 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // Fill any missing leaves with zero (shorthand forms
-        // are covered above; missing = encoder gap, zero is
-        // the documented default only for ..rest).
+        // Every leaf of the resolved type must be present.
+        // A missing leaf means the resolved type is not the
+        // value's type (generic inference gap); zero-filling
+        // here silently encoded a wrong value, so refuse by
+        // name instead. Extra leaves are retained: operand
+        // merging carries auxiliary leaves (e.g. drain
+        // `.len`) that spec-keyed consumers ignore.
         let mut spec = Vec::new();
         ty.leaves(&mut spec);
-        for (suffix, sort) in spec {
-            leaves.entry(suffix).or_insert_with(|| zero_expr(sort));
+        let missing: Vec<&str> = spec
+            .iter()
+            .map(|(suffix, _)| suffix.as_str())
+            .filter(|suffix| !leaves.contains_key(*suffix))
+            .collect();
+        if !missing.is_empty() {
+            let field_desc: Vec<String> = field_vals
+                .iter()
+                .map(|(fname, v)| {
+                    format!(
+                        "{fname}: {} leaves {:?}",
+                        v.ty.describe(),
+                        v.leaves.keys().collect::<Vec<_>>()
+                    )
+                })
+                .collect();
+            return err(format!(
+                "struct literal {name}: leaves {missing:?} of resolved type {} missing from field values [{field_desc:?}] (named refusal)",
+                ty.describe()
+            ));
         }
         Ok(Val { ty, leaves })
     }
@@ -9728,11 +9903,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 let ret = lower.finish_value(tail);
                 let mut ret_exprs = Vec::new();
                 for (suffix, sort) in leaf_spec(&m.ret) {
-                    let leaf = ret
-                        .leaves
-                        .get(&suffix)
-                        .cloned()
-                        .unwrap_or_else(|| zero_expr(sort));
+                    // A missing return leaf is an encoder gap
+                    // (value type narrower than the declared
+                    // return type); zero-filling silently
+                    // encoded a wrong return value (PackCL
+                    // deq payload), so refuse by name.
+                    let leaf = ret.leaves.get(&suffix).cloned().ok_or_else(|| {
+                        format!(
+                            "{}: callee return leaf `{suffix}` missing from lowered value of type {} (named refusal)",
+                            m.name,
+                            ret.ty.describe()
+                        )
+                    })?;
                     let out_expr = Expr::ite(
                         called.clone(),
                         coerce(leaf, sort),

@@ -340,6 +340,21 @@ lists above unrewritten):
   harness-only, Gearbox/LRU Unknown, FpDivSqrtCL
   encode-refused: unchanged.
 
+PackCL deq/peek resolution (2026-12-23; detail in
+`docs/FORMAL_C3.md` PackCL addendum): the tabled BMC FAIL
+was a formal-encoder divergence, not SV/model/correspondence.
+Bare struct-literal generic parameters were resolved from
+ambient config instead of inferred from field values,
+dropping array leaves on a local round-trip; missing
+return leaves were silently zero-filled. Fixed by
+field-value inference plus named refusal on missing
+struct-literal/return leaves. The refusal also exposed StorageManager
+AllocReq.idx silently zero-filled (Option<()> merge
+shrinkage in find_free); merge keeps the wider type,
+SM full step 2,679 → 2,686. Encoding diff: only PackCL
+of 56 corpus entries changes. PackCL proves both engines + BMC; proven
+31 → 32, BMC FAIL 1 → 0.
+
 ## C4 — schedule-invariance shapes
 
 Per-design schedule invariance (verdict in

@@ -505,3 +505,65 @@ PrimArbiterFixedCL BMC base, PackCL deq/peek
 correspondence, ArbiterCL site-count,
 SyncFifoBufferedCL invariant, Gearbox/LRU Unknowns,
 enum-payload property-leaf binding.
+
+## PackCL deq/peek addendum — 2026-12-23
+
+The tabled PackCL BMC FAIL is resolved. It was neither a
+correspondence mismatch nor ambiguous model semantics: it
+was a real divergence in the formal reference encoding.
+Concrete replay of the counterexample shape (single-beat
+packet enqueued with `last`, then same-cycle refill
+enqueue + deq + peek) decides it: the CL simulator returns
+deq = peek = `[Some(42), None, None, None]`, param 7, and
+the emitted SV DUT under identical stimulus returns
+identical deq/peek beats with payload[0] `Some(42)`. Only
+the reference encoding returned deq payload all-`None`
+(constant zero in the generated reference module) while
+its peek was correct.
+
+Root cause, encoder layer: `deq` builds its beat in a
+local (`let beat = PacketBeat { payload: self.chunks,
+.. }; beat`) while `peek` returns the literal inline. The
+bare literal carries no generic arguments, and the encoder
+resolved `PacketBeat` without inferring its parameters
+from the field values, substituting the config `T = u64`
+for the payload type. The chunk-array leaves were present
+in the literal's value but dropped on the local round-trip
+(the local's recorded type had a scalar payload), and the
+missing callee return leaves were silently zero-filled.
+
+Fix: struct-literal lowering infers the struct's own
+type/const parameters from field values (and `..rest`
+base), overriding same-named ambient substitutions;
+explicit generic arguments still win. Two silent-zero
+paths on this route now refuse by name: a struct literal
+whose field values lack a leaf of the resolved type, and
+a callee return leaf missing from the lowered value.
+Regression fixture `c3_packcl_deq_peek_encoder_replay`
+(concrete encoder replay, fails pre-fix) plus PackCL in
+the refinement core list.
+
+The new missing-leaf refusal immediately exposed a
+second silent-zero victim outside the corpus:
+StorageManager's `AllocReq { idx: free_idx, .. }`, where
+`free_idx` bound from `match find_free()` was a unit —
+merging `return Some(idx)` with the tail `None`
+(Option<()> placeholder) shrank the helper return type to
+Option<()> and dropped the value leaf, so `idx` had been
+silently zero-filled in the full encoding. `merge_val`
+now keeps the wider type (Option<T> over Option<()>),
+inference does not bind parameters from the None
+placeholder, and None field values expand to the resolved
+Option<T> leaf shape. StorageManager full encoding step
+2,679 → 2,686 assignments with the real idx; discharge
+remains over the count projection, whose verdicts are
+re-run in the formal suite.
+
+Encoding diff over all 56 corpus entries (state, inputs,
+step, outputs, constraints, obligations, next/post
+snapshots): only PackCL's encoding changes, so no other
+C1–C4/CRG corpus verdict is touched. PackCL refinement now
+proves on both engines (z3, cvc5) with BMC base pass.
+Verdict counts: proven 31 → 32, BMC FAIL 1 → 0; all other
+classes unchanged. The PackCL deq/peek open item is
+closed; correspondence was not weakened.

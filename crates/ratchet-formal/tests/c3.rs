@@ -1928,6 +1928,10 @@ fn c3_g2_refinement_core() {
         "TopCL",
         "CounterCL",
         "FetchCL",
+        // PackCL: bare struct-literal generic inference
+        // regression (deq via a local `beat`, peek inline;
+        // both must return the accumulated chunks).
+        "PackCL",
     ] {
         match refine_component(name, 180) {
             Ok(lines) => {
@@ -1936,6 +1940,75 @@ fn c3_g2_refinement_core() {
                 }
             }
             Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Regression (2026-12-23): PackCL deq constructs its beat
+/// in a local (`let beat = PacketBeat { payload:
+/// self.chunks, .. }; beat`) while peek returns the literal
+/// inline. The bare literal carries no generic arguments;
+/// resolving it without inferring `PacketBeat`'s parameters
+/// from the field values substituted the config `T = u64`
+/// for the payload type, dropping the chunk-array leaves
+/// on the local round-trip, and the missing return leaves
+/// were silently zero-filled — reference deq payload was
+/// all-None while CL simulator and emitted SV both return
+/// the accumulated chunks. Concrete encoder replay of the
+/// BMC counterexample shape: single-beat packet, then
+/// same-cycle enq refill + deq + peek.
+#[test]
+fn c3_packcl_deq_peek_encoder_replay() {
+    let (enc, _) = corpus_enc("PackCL");
+    let ts = &enc.ts;
+    let mut state = ts.initial_state();
+    let cycle = |state: &BTreeMap<String, u128>,
+                 inputs: &[(&str, u128)]|
+     -> (BTreeMap<String, u128>, BTreeMap<String, u128>) {
+        let inputs: BTreeMap<String, u128> =
+            inputs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let (_, next, outputs, legal, violated) =
+            ts.eval_tick(state, &inputs);
+        assert!(legal, "PackCL replay cycle must be legal");
+        assert!(violated.is_empty(), "obligations violated: {violated:?}");
+        (next, outputs)
+    };
+    // Enqueue a single-beat packet: payload 42, param 7.
+    let (next, _) = cycle(
+        &state,
+        &[
+            ("enq_called", 1),
+            ("enq_arg0.first", 1),
+            ("enq_arg0.last", 1),
+            ("enq_arg0.payload", 42),
+            ("enq_arg0.param", 7),
+        ],
+    );
+    state = next;
+    // Same-cycle refill enqueue + deq + peek.
+    let (_, outputs) = cycle(
+        &state,
+        &[
+            ("enq_called", 1),
+            ("enq_arg0.first", 1),
+            ("enq_arg0.last", 0),
+            ("enq_arg0.payload", 2),
+            ("enq_arg0.param", 9),
+            ("deq_called", 1),
+            ("peek_called", 1),
+        ],
+    );
+    assert_eq!(outputs["deq_ret.payload[0].is_some"], 1);
+    assert_eq!(outputs["deq_ret.payload[0].value"], 42);
+    assert_eq!(outputs["deq_ret.payload[1].is_some"], 0);
+    assert_eq!(outputs["deq_ret.param"], 7);
+    for (name, v) in &outputs {
+        if let Some(suffix) = name.strip_prefix("deq_ret") {
+            assert_eq!(
+                outputs[&format!("peek_ret{suffix}")],
+                *v,
+                "deq/peek return leaf {suffix} must agree"
+            );
         }
     }
 }
