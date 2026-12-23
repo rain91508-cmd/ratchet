@@ -1,5 +1,9 @@
 //! Elaborator (§3–§5 checks + schedule construction) and tick simulator (§6).
 
+use crate::design::{
+    ActionSnapshot, CallerFieldSnapshot, ComponentSnapshot, DesignSnapshot, FieldSnapshot,
+    InterfacePart, InterfaceSignal, InterfaceSnapshot, MethodSnapshot, ScheduleStep,
+};
 use crate::summary::{
     ActionKind, CallForm, CallerState, Elem, EmbeddedRef, FieldClass, Registrar, SlotRef,
     Summary, Vis,
@@ -1180,6 +1184,31 @@ pub struct Sim {
 struct IfaceTrace {
     capture: SharedCapture,
     rdy_fn: Option<Rc<dyn Fn() -> bool>>,
+    arg_widths: Vec<u32>,
+    ret_widths: Vec<u32>,
+}
+
+/// Output of the shared naming/layout pass (`Sim::trace_layout`):
+/// everything FST tracing and the design snapshot need, built once
+/// so both name signals identically.
+struct TraceLayout {
+    comp_paths: Vec<Vec<String>>,
+    scope_component: HashMap<Vec<String>, String>,
+    /// All leaf definitions in FST sample order (fields, then
+    /// interfaces).
+    defs: Vec<TraceSignalDef>,
+    /// Per component, per traced field: (field name, class, leaves).
+    field_defs: Vec<Vec<(String, FieldClass, Vec<TraceSignalDef>)>>,
+    field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>>,
+    /// Distinct bound caller cells (registered fields + externals).
+    cells: Vec<Rc<dyn CallerState>>,
+    interfaces: Vec<IfaceLayout>,
+}
+
+/// One bound interface's layout: target plus part-tagged leaves.
+struct IfaceLayout {
+    target: Target,
+    signals: Vec<InterfaceSignal>,
     arg_widths: Vec<u32>,
     ret_widths: Vec<u32>,
 }
@@ -2833,6 +2862,264 @@ impl Sim {
         self.cycle += 1;
     }
 
+
+    /// Shared naming/layout pass for FST tracing and the design
+    /// snapshot (TODO 4): component scope paths (instance names,
+    /// `_0`/`_1` dedup), field leaf definitions joined to field
+    /// names, and bound-interface leaf definitions tagged by part,
+    /// all in FST sample order. `trace_fst_filtered` and
+    /// `design_snapshot` both consume this, so a design database
+    /// built from the snapshot names signals exactly as the FST
+    /// trace of the same `Sim` does.
+    fn trace_layout(&self) -> TraceLayout {
+        // Component scope paths: instance name (dots nest) or type
+        // name; duplicate paths are disambiguated with _0/_1 suffixes.
+        let base_paths: Vec<Vec<String>> = self
+            .reg
+            .comps
+            .iter()
+            .map(|c| {
+                let name = c.instance_name.as_deref().unwrap_or(&c.name);
+                name.split('.').map(|s| s.to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        let mut path_counts: HashMap<Vec<String>, usize> = HashMap::new();
+        for p in &base_paths {
+            *path_counts.entry(p.clone()).or_default() += 1;
+        }
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+        let comp_paths: Vec<Vec<String>> = base_paths
+            .iter()
+            .map(|p| {
+                if path_counts[p] > 1 {
+                    let i = seen.entry(p.clone()).or_default();
+                    let mut q = p.clone();
+                    if let Some(last) = q.last_mut() {
+                        *last = format!("{last}_{i}");
+                    }
+                    *i += 1;
+                    q
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        // Scope-path -> component type annotation for the header.
+        let mut scope_component: HashMap<Vec<String>, String> = HashMap::new();
+        for (c, p) in self.reg.comps.iter().zip(&comp_paths) {
+            scope_component.insert(p.clone(), c.name.clone());
+        }
+
+        // Signal definitions in sample order: fields, then interfaces.
+        let mut defs: Vec<TraceSignalDef> = Vec::new();
+        let mut field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>> = Vec::new();
+        let mut field_defs: Vec<Vec<(String, FieldClass, Vec<TraceSignalDef>)>> =
+            Vec::new();
+        for (ci, comp) in self.reg.comps.iter().enumerate() {
+            let mut comp_field_defs = Vec::new();
+            for f in &comp.trace_fields {
+                let mut p = comp_paths[ci].clone();
+                let start = defs.len();
+                (f.describe)(&mut p, &mut defs);
+                comp_field_defs.push((
+                    f.name.clone(),
+                    f.class,
+                    defs[start..].to_vec(),
+                ));
+                field_samples.push(f.sample.clone());
+            }
+            field_defs.push(comp_field_defs);
+        }
+
+        // Bound callee method instances: distinct targets reached
+        // through registered caller fields or declared externals.
+        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
+        let mut cell_ids: HashSet<usize> = HashSet::new();
+        for cf in &self.reg.caller_fields {
+            if cell_ids.insert(cf.state.cell_id()) {
+                cells.push(cf.state.clone());
+            }
+        }
+        for st in &self.external_states {
+            if cell_ids.insert(st.cell_id()) {
+                cells.push(st.clone());
+            }
+        }
+        let mut targets: Vec<Target> = Vec::new();
+        for cell in &cells {
+            if let Some(t) = cell.target() {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+        targets.sort_by(|a, b| {
+            (a.comp, &a.method, a.index).cmp(&(b.comp, &b.method, b.index))
+        });
+
+        let mut interfaces: Vec<IfaceLayout> = Vec::new();
+        for t in &targets {
+            let mut p = comp_paths[t.comp].clone();
+            p.push(match t.index {
+                Some(i) => format!("{}[{}]", t.method, i),
+                None => t.method.clone(),
+            });
+            let mut signals: Vec<InterfaceSignal> = Vec::new();
+            let mut rdy_def = TraceSignalDef::new(
+                [p.clone(), vec!["rdy".to_string()]].concat(),
+                1,
+            );
+            rdy_def.kind = TraceKind::Bit;
+            signals.push(InterfaceSignal { part: InterfacePart::Rdy, def: rdy_def });
+            let mut call_def = TraceSignalDef::new(
+                [p.clone(), vec!["call".to_string()]].concat(),
+                1,
+            );
+            call_def.kind = TraceKind::Bit;
+            signals.push(InterfaceSignal { part: InterfacePart::Call, def: call_def });
+            let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
+            let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
+                Some((arg_describe, ret_describe)) => {
+                    let mut arg_defs = Vec::new();
+                    let mut ap = p.clone();
+                    arg_describe(&mut ap, &mut arg_defs);
+                    let arg_widths: Vec<u32> =
+                        arg_defs.iter().map(|d| d.width).collect();
+                    signals.extend(arg_defs.into_iter().map(|def| InterfaceSignal {
+                        part: InterfacePart::Arg,
+                        def,
+                    }));
+                    let mut ret_defs = Vec::new();
+                    let mut rp = p.clone();
+                    ret_describe(&mut rp, &mut ret_defs);
+                    let ret_widths: Vec<u32> =
+                        ret_defs.iter().map(|d| d.width).collect();
+                    signals.extend(ret_defs.into_iter().map(|def| InterfaceSignal {
+                        part: InterfacePart::Ret,
+                        def,
+                    }));
+                    (arg_widths, ret_widths)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            defs.extend(signals.iter().map(|sig| sig.def.clone()));
+            interfaces.push(IfaceLayout {
+                target: t.clone(),
+                signals,
+                arg_widths,
+                ret_widths,
+            });
+        }
+
+        TraceLayout {
+            comp_paths,
+            scope_component,
+            defs,
+            field_defs,
+            field_samples,
+            cells,
+            interfaces,
+        }
+    }
+
+    /// Owned snapshot of the elaborated design (TODO 4): components
+    /// with resolved scope paths and per-field trace leaves, actions
+    /// and methods with derived summaries, caller wiring, externals,
+    /// schedule order, and the full trace signal list — the input
+    /// design-database emitters (e.g. `ratchet-kdb`) consume. Naming
+    /// is the shared FST naming pass, so snapshot paths match an
+    /// FST trace of this `Sim` exactly. Take after `elaborate()`;
+    /// see [`crate::design`] for the contract.
+    pub fn design_snapshot(&self) -> DesignSnapshot {
+        let layout = self.trace_layout();
+        let components = self
+            .reg
+            .comps
+            .iter()
+            .enumerate()
+            .map(|(ci, comp)| ComponentSnapshot {
+                id: ci,
+                type_name: comp.name.clone(),
+                synth: comp.synth,
+                instance_name: comp.instance_name.clone(),
+                scope_path: layout.comp_paths[ci].clone(),
+                fields: comp
+                    .fields
+                    .iter()
+                    .map(|info| FieldSnapshot {
+                        trace_defs: layout.field_defs[ci]
+                            .iter()
+                            .find(|(name, _, _)| name == &info.name)
+                            .map(|(_, _, defs)| defs.clone())
+                            .unwrap_or_default(),
+                        info: info.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        DesignSnapshot {
+            components,
+            actions: self
+                .reg
+                .actions
+                .iter()
+                .map(|a| ActionSnapshot {
+                    comp: a.comp,
+                    name: a.name.clone(),
+                    kind: a.kind,
+                    summary: a.summary.clone(),
+                })
+                .collect(),
+            methods: self
+                .reg
+                .methods
+                .iter()
+                .map(|m| MethodSnapshot {
+                    comp: m.comp,
+                    name: m.name.clone(),
+                    summary: m.summary.clone(),
+                    guard: m.guard.clone(),
+                    vis: m.vis,
+                    family: m.family,
+                })
+                .collect(),
+            caller_fields: self
+                .reg
+                .caller_fields
+                .iter()
+                .map(|cf| CallerFieldSnapshot {
+                    comp: cf.comp,
+                    name: cf.name.clone(),
+                    elem: cf.elem,
+                    target: cf.state.target(),
+                })
+                .collect(),
+            externals: self.externals.clone(),
+            interfaces: layout
+                .interfaces
+                .iter()
+                .map(|iface| InterfaceSnapshot {
+                    target: iface.target.clone(),
+                    signals: iface.signals.clone(),
+                })
+                .collect(),
+            schedule: self
+                .schedule
+                .as_ref()
+                .map(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|n| match n {
+                            SchedNode::Action(ai) => ScheduleStep::Action(*ai),
+                            SchedNode::External(i) => ScheduleStep::External(*i),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            trace_signals: layout.defs.clone(),
+        }
+    }
+
     // ---------- FST waveform tracing (§9.1) ----------
 
     /// Start dumping an FST waveform to `path`: every registered
@@ -2876,124 +3163,20 @@ impl Sim {
         }
         let patterns: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
 
-        // Component scope paths: instance name (dots nest) or type
-        // name; duplicate paths are disambiguated with _0/_1 suffixes.
-        let base_paths: Vec<Vec<String>> = self
-            .reg
-            .comps
-            .iter()
-            .map(|c| {
-                let name = c.instance_name.as_deref().unwrap_or(&c.name);
-                name.split('.').map(|s| s.to_string()).collect::<Vec<_>>()
-            })
-            .collect();
-        let mut path_counts: HashMap<Vec<String>, usize> = HashMap::new();
-        for p in &base_paths {
-            *path_counts.entry(p.clone()).or_default() += 1;
-        }
-        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
-        let comp_paths: Vec<Vec<String>> = base_paths
-            .iter()
-            .map(|p| {
-                if path_counts[p] > 1 {
-                    let i = seen.entry(p.clone()).or_default();
-                    let mut q = p.clone();
-                    if let Some(last) = q.last_mut() {
-                        *last = format!("{last}_{i}");
-                    }
-                    *i += 1;
-                    q
-                } else {
-                    p.clone()
-                }
-            })
-            .collect();
-        // Scope-path -> component type annotation for the header.
-        let mut scope_component: HashMap<Vec<String>, String> = HashMap::new();
-        for (c, p) in self.reg.comps.iter().zip(&comp_paths) {
-            scope_component.insert(p.clone(), c.name.clone());
-        }
-
-        // Signal definitions in sample order: fields, then interfaces.
-        let mut defs: Vec<TraceSignalDef> = Vec::new();
-        let mut field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>> = Vec::new();
-        for (ci, comp) in self.reg.comps.iter().enumerate() {
-            for f in &comp.trace_fields {
-                let mut p = comp_paths[ci].clone();
-                (f.describe)(&mut p, &mut defs);
-                field_samples.push(f.sample.clone());
-            }
-        }
-
-        // Bound callee method instances: distinct targets reached
-        // through registered caller fields or declared externals.
-        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
-        let mut cell_ids: HashSet<usize> = HashSet::new();
-        for cf in &self.reg.caller_fields {
-            if cell_ids.insert(cf.state.cell_id()) {
-                cells.push(cf.state.clone());
-            }
-        }
-        for st in &self.external_states {
-            if cell_ids.insert(st.cell_id()) {
-                cells.push(st.clone());
-            }
-        }
-        let mut targets: Vec<Target> = Vec::new();
-        for cell in &cells {
-            if let Some(t) = cell.target() {
-                if !targets.contains(&t) {
-                    targets.push(t);
-                }
-            }
-        }
-        targets.sort_by(|a, b| {
-            (a.comp, &a.method, a.index).cmp(&(b.comp, &b.method, b.index))
-        });
+        // Shared naming/layout pass (also feeds design_snapshot).
+        let layout = self.trace_layout();
+        let TraceLayout { scope_component, defs, field_samples, cells, interfaces: iface_layouts, .. } =
+            layout;
 
         let gate: TraceGate = Rc::new(Cell::new(self.trace_gate));
         let mut interfaces: Vec<IfaceTrace> = Vec::new();
         let mut installed: Vec<Rc<dyn CallerState>> = Vec::new();
-        for t in &targets {
-            let mut p = comp_paths[t.comp].clone();
-            p.push(match t.index {
-                Some(i) => format!("{}[{}]", t.method, i),
-                None => t.method.clone(),
-            });
-            let mut rdy_def = TraceSignalDef::new(
-                [p.clone(), vec!["rdy".to_string()]].concat(),
-                1,
-            );
-            rdy_def.kind = TraceKind::Bit;
-            defs.push(rdy_def);
-            let mut call_def = TraceSignalDef::new(
-                [p.clone(), vec!["call".to_string()]].concat(),
-                1,
-            );
-            call_def.kind = TraceKind::Bit;
-            defs.push(call_def);
+        for iface in &iface_layouts {
+            let t = &iface.target;
             let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
-            let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
-                Some((arg_describe, ret_describe)) => {
-                    let mut arg_defs = Vec::new();
-                    let mut ap = p.clone();
-                    arg_describe(&mut ap, &mut arg_defs);
-                    let arg_widths: Vec<u32> =
-                        arg_defs.iter().map(|d| d.width).collect();
-                    defs.extend(arg_defs);
-                    let mut ret_defs = Vec::new();
-                    let mut rp = p.clone();
-                    ret_describe(&mut rp, &mut ret_defs);
-                    let ret_widths: Vec<u32> =
-                        ret_defs.iter().map(|d| d.width).collect();
-                    defs.extend(ret_defs);
-                    (arg_widths, ret_widths)
-                }
-                None => (Vec::new(), Vec::new()),
-            };
             let capture: SharedCapture = Rc::new(RefCell::new(CallCapture {
-                arg: arg_widths.iter().map(|w| leaf_x(*w)).collect(),
-                ret: ret_widths.iter().map(|w| leaf_x(*w)).collect(),
+                arg: iface.arg_widths.iter().map(|w| leaf_x(*w)).collect(),
+                ret: iface.ret_widths.iter().map(|w| leaf_x(*w)).collect(),
                 fired: false,
             }));
             for cell in cells.iter().filter(|c| c.target().as_ref() == Some(t)) {
@@ -3003,8 +3186,8 @@ impl Sim {
             interfaces.push(IfaceTrace {
                 capture,
                 rdy_fn: cell.and_then(|c| c.rdy_fn()),
-                arg_widths,
-                ret_widths,
+                arg_widths: iface.arg_widths.clone(),
+                ret_widths: iface.ret_widths.clone(),
             });
         }
 

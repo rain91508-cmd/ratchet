@@ -1,0 +1,17 @@
+[package]
+name = "ratchet-kdb"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "KDB design-database emitter for WHAT integration: hierarchy, signals, and driver relations from a live Ratchet Sim, naming-identical to the FST trace"
+
+[dependencies]
+ratchet = { path = "../ratchet" }
+
+[dev-dependencies]
+ratchet-stdlib = { path = "../ratchet-stdlib" }
+# Independent FST reader for the KDB/FST name-matching test.
+wellen = "=0.25.7"
+
+[lints]
+workspace = true

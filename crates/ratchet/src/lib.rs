@@ -19,6 +19,7 @@ pub use ratchet_macros::{
 };
 
 mod bits;
+pub mod design;
 mod sim;
 mod tap;
 pub mod sv;

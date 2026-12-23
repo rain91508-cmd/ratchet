@@ -104,6 +104,11 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
 - `skills/ratchet-uvm-verify/SKILL.md` — UVM-style verification skill
   (ratchet-verify: agents, sequences, scoreboards, coverage, CRG, RAL),
   with detailed references under `skills/ratchet-uvm-verify/references/`.
+- `crates/ratchet-kdb` — KDB design-database emitter for WHAT
+  integration (TODO 4, `docs/KDB.md`): hierarchy, signals, and
+  field-level driver relations from a live elaborated `Sim` (via the
+  `ratchet::design` snapshot export), naming-identical to the FST
+  trace; dependency-free protobuf + raw-block zstd encoding.
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
   `DelayPipeDeqCL<D>`/`DelayPipeDeq0CL`, `DelayPipeSendCL<D>`/`DelayPipeSend0CL`,
   `ArbiterCL<N>` (fixed-priority + round-robin over indexed family `recv[i]`),

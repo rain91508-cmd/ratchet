@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ratchet", "crates/ratchet-derive", "crates/ratchet-macros", "crates/ratchet-stdlib", "crates/ratchet-sv", "crates/ratchet-formal", "crates/ratchet-verify"]
+members = ["crates/ratchet", "crates/ratchet-derive", "crates/ratchet-macros", "crates/ratchet-stdlib", "crates/ratchet-sv", "crates/ratchet-formal", "crates/ratchet-verify", "crates/ratchet-kdb"]
 resolver = "2"
 
 [workspace.package]

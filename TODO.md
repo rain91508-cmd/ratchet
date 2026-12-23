@@ -276,7 +276,29 @@ Questions to answer when taken up:
 
 P1 gate criteria (user concern 2026-12-22: testcase coverage): shape-coverage ledger (lowering shapes exercised vs enumerated, holes named) — DONE (`docs/SV_P1_LEDGER.md`); mutation checks (break vis wiring / refill bubble / slot equation / reset-commit, fixture must catch) — DONE (emitter mutation flags, all four caught; pure-state commit-transform hole closed by reset-phase commit comb, ledger §Named holes); model fuzzer (random in-subset components, CL-vs-SV cycle compare) — DONE (`crates/ratchet-sv/src/fuzz.rs`, campaign 240 models x 220 cycles, 78 shapes, 2 emitter bugs found+fixed; ledger §Model fuzzer); Nova StorageManager in corpus at next pin bump — OPEN; translated basic-library blocks (tranche 1-6) in the SV equivalence corpus — DONE (`tests/corpus_tranche.rs`; BufferValidReadyCL via hierarchy emission).
 
-## 4. KDB generation for WHAT integration (logged 2026-12-22)
+## 4. KDB generation for WHAT integration — CL layer landed (2026-12-22)
+
+Landed as the `ratchet-kdb` crate (`emit_kdb` / `write_kdb` from a
+live elaborated `Sim`, `emit_kdb_snapshot` from the new
+`ratchet::design` snapshot export), with the contract, mapping, and
+answers to the questions below recorded in `docs/KDB.md`. In short:
+CL layer is the v1 source of truth (SV layer is a follow-on);
+naming is the shared FST naming pass, so KDB paths match the FST
+trace exactly (synthetic `TOP` root only when the design has
+several top-level scopes); drivers are field-level from derived
+summaries (action/method reads drive writes, argument/`ret`/`rdy`
+through the interface equations, auto-commit and pending
+invalidation explicit, constant sentinel otherwise); delivery is a
+separate crate with dependency-free encoding (hand-rolled protobuf
++ raw-block zstd frame); source locations are a generated
+placeholder listing, since the live records carry none.
+Verification parses the payload with an independent decoder (the
+WHAT loader silently substitutes a mock on decode failure) and
+asserts format invariants plus exact KDB/FST signal match and the
+execute → redirect → fetch driver chain on the pipeline
+(`crates/ratchet-kdb/tests/pipeline_kdb.rs`); loading the pair in
+WHAT itself remains the manual end-to-end check. The original item
+text follows as the record of what was asked.
 
 Support generating a KDB (design database with driver information,
 KDB-compatible format) from a Ratchet design, to prepare integration

@@ -219,6 +219,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratchet-kdb"
+version = "0.1.0"
+dependencies = [
+ "ratchet",
+ "ratchet-stdlib",
+ "wellen",
+]
+
+[[package]]
 name = "ratchet-macros"
 version = "0.1.0"
 dependencies = [
