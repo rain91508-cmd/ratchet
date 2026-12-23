@@ -4806,6 +4806,7 @@ fn equiv_prim_lfsr() {
             .const_param("W", 16).const_param("FIB", 0)
             .const_param("ENTROPY_W", 8).const_param("OUT_W", 16)
             .const_param("PERM", 0)
+            .config_value("nonlinear_out", "1'b0")
             .config_value("default_seed", "16'h1")
             .config_value("coeffs", "16'hb400")
             .config_value("perm", &perm_lit)

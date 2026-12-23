@@ -375,3 +375,16 @@ orders refuse by name.
   recorded in assumptions): no order-dependent component
   constructible inside the grammar was found; observable
   unordered pairs are elaboration/encoder refusals.
+
+## Census maintenance — 2026-12-23 (stdlib leftovers)
+
+Library leftovers added a `nonlinear_out` config field to
+PrimLfsrCL (SBox output, legal only at W>=16 power-of-two);
+the corpus specialization (W=8) now supplies
+`nonlinear_out=false`, the only legal value there. Census
+unchanged: 55/56 encode, FpDivSqrtCL the only refusal.
+New stdlib components not yet in the corpus, classified by
+probe encode at corpus-like specialization: DownConverterCL,
+UnpackCL, SeqPlruCL, SetAssocLruCL all encode (the latter
+two with large step terms, 6,530 / 21,729 assignments);
+corpus admission awaits discharge sweeps, separable.

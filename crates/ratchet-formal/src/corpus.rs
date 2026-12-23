@@ -313,6 +313,10 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
         .config_value("limit", "16")
         .config_value("param", "0")
         .config_value("mode", "CcArbMode::RoundRobin")
+        // PrimLfsrCL SBox output config: corpus width W=8,
+        // nonlinear_out requires W>=16 power-of-two, so
+        // false is the only legal specialization here.
+        .config_value("nonlinear_out", "false")
         .config_value("default_seed", "Bits::<8>::ZERO")
         .config_value("coeffs", "Bits::<8>::ZERO")
         .config_value("perm", "[0u16; 4]")
