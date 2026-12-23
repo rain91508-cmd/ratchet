@@ -5,7 +5,7 @@ use crate::parse::{generic_params, FieldClass, FnDef, MethodDef, MethodKind, Str
 use crate::ty::{int_literal, logic_decl, resize, slice_msb, Ty};
 use crate::{
     err, EmitConfig, EmitError, Emitted, LeafClass, PhaseSignal, PortGroup, PortKind,
-    VersionSignal,
+    PortSlice, VersionSignal,
 };
 use quote::ToTokens;
 use ratchet::sv::{CostReport, DivModOp, DivModSite, SynthClass};
@@ -5652,6 +5652,8 @@ impl<'w> Emitter<'w> {
                     arg_type: arg_ty.describe(),
                     ret_type: ret_ty.describe(),
                     rdy_only: form == CallForm::Rdy,
+                    arg_slices: port_slices(&arg_ty, self.cfg.expose_versions),
+                    ret_slices: port_slices(&ret_ty, self.cfg.expose_versions),
                 });
                 prefixes.push(prefix);
             }
@@ -16243,6 +16245,8 @@ fn emit_component_pass(
                     arg_type: arg_ty.describe(),
                     ret_type: ret_ty.describe(),
                     rdy_only: false,
+                    arg_slices: port_slices(&arg_ty, cfg.expose_versions),
+                    ret_slices: port_slices(&ret_ty, cfg.expose_versions),
                 });
                 prefixes.push(prefix);
             }
@@ -16392,6 +16396,8 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
                     arg_type: arg_ty.describe(),
                     ret_type: ret_ty.describe(),
                     rdy_only: false,
+                    arg_slices: port_slices(&arg_ty, cfg.expose_versions),
+                    ret_slices: port_slices(&ret_ty, cfg.expose_versions),
                 });
             }
         }
@@ -16457,6 +16463,8 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
                         arg_type: arg.describe(),
                         ret_type: ret.describe(),
                         rdy_only: site.form == CallForm::Rdy,
+                        arg_slices: port_slices(arg, cfg.expose_versions),
+                        ret_slices: port_slices(ret, cfg.expose_versions),
                     });
                 }
             }
@@ -16533,22 +16541,27 @@ fn slice_expr(signal: &str, hi: u32, lo: u32, total: u32) -> String {
 }
 
 /// Leaves of a packed value type within `signal[hi:lo]`:
-/// (suffix, expression, width). Zero-width leaves are omitted,
-/// matching the formal census.
+/// (suffix, expression, width, leaf hi, leaf lo, enum
+/// variant count on a tag leaf else 0). Zero-width leaves
+/// are omitted, matching the formal census, except a
+/// single-variant enum tag, which is carried as a
+/// constant-zero leaf with `lo == hi + 1` (no packed bits).
+type LeafPart = (String, String, u32, u32, u32, u32);
+
 fn ty_leaves(
     ty: &Ty,
     signal: &str,
     hi: u32,
     lo: u32,
     total: u32,
-    out: &mut Vec<(String, String, u32)>,
+    out: &mut Vec<LeafPart>,
 ) {
     let w = hi + 1 - lo;
     match ty {
         Ty::Unit | Ty::Caller(..) => {}
         Ty::Bool | Ty::Int { .. } | Ty::Bits { .. } | Ty::Usize | Ty::Isize => {
             if w > 0 {
-                out.push((String::new(), slice_expr(signal, hi, lo, total), w));
+                out.push((String::new(), slice_expr(signal, hi, lo, total), w, hi, lo, 0));
             }
         }
         Ty::Struct { fields, .. } => {
@@ -16558,8 +16571,8 @@ fn ty_leaves(
                 if fw > 0 {
                     let mut sub = Vec::new();
                     ty_leaves(ft, signal, hi - off, hi - off + 1 - fw, total, &mut sub);
-                    for (sfx, e, sw) in sub {
-                        out.push((format!(".{name}{sfx}"), e, sw));
+                    for (sfx, e, sw, shi, slo, sv) in sub {
+                        out.push((format!(".{name}{sfx}"), e, sw, shi, slo, sv));
                     }
                 }
                 off += fw;
@@ -16572,8 +16585,8 @@ fn ty_leaves(
                 if ew > 0 {
                     let mut sub = Vec::new();
                     ty_leaves(et, signal, hi - off, hi - off + 1 - ew, total, &mut sub);
-                    for (sfx, e, sw) in sub {
-                        out.push((format!(".{i}{sfx}"), e, sw));
+                    for (sfx, e, sw, shi, slo, sv) in sub {
+                        out.push((format!(".{i}{sfx}"), e, sw, shi, slo, sv));
                     }
                 }
                 off += ew;
@@ -16588,19 +16601,19 @@ fn ty_leaves(
                 let elo = lo + i as u32 * ew;
                 let mut sub = Vec::new();
                 ty_leaves(elem, signal, elo + ew - 1, elo, total, &mut sub);
-                for (sfx, e, sw) in sub {
-                    out.push((format!("[{i}]{sfx}"), e, sw));
+                for (sfx, e, sw, shi, slo, sv) in sub {
+                    out.push((format!("[{i}]{sfx}"), e, sw, shi, slo, sv));
                 }
             }
         }
         Ty::Option(elem) => {
-            out.push((".is_some".into(), slice_expr(signal, hi, hi, total), 1));
+            out.push((".is_some".into(), slice_expr(signal, hi, hi, total), 1, hi, hi, 0));
             let ew = elem.width();
             if ew > 0 {
                 let mut sub = Vec::new();
                 ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
-                for (sfx, e, sw) in sub {
-                    out.push((format!(".value{sfx}"), e, sw));
+                for (sfx, e, sw, shi, slo, sv) in sub {
+                    out.push((format!(".value{sfx}"), e, sw, shi, slo, sv));
                 }
             }
         }
@@ -16611,11 +16624,14 @@ fn ty_leaves(
                     ".tag".into(),
                     slice_expr(signal, hi, hi + 1 - tag_w, total),
                     tag_w,
+                    hi,
+                    hi + 1 - tag_w,
+                    variants.len() as u32,
                 ));
             } else {
                 // Single variant: no tag bits in SV; the formal
                 // census still carries an 8-bit tag leaf (0).
-                out.push((".tag".into(), "1'b0".into(), 1));
+                out.push((".tag".into(), "1'b0".into(), 1, hi, hi + 1, 1));
             }
             for (i, (_, payload)) in variants.iter().enumerate() {
                 let used: u32 = payload.iter().map(|t| t.width()).sum();
@@ -16626,8 +16642,8 @@ fn ty_leaves(
                     if pw > 0 {
                         let mut sub = Vec::new();
                         ty_leaves(pt, signal, hi - off, hi - off + 1 - pw, total, &mut sub);
-                        for (sfx, e, sw) in sub {
-                            out.push((format!(".v{i}.{j}{sfx}"), e, sw));
+                        for (sfx, e, sw, shi, slo, sv) in sub {
+                            out.push((format!(".v{i}.{j}{sfx}"), e, sw, shi, slo, sv));
                         }
                     }
                     off += pw;
@@ -16635,35 +16651,35 @@ fn ty_leaves(
             }
         }
         Ty::Pending(elem) => {
-            out.push((".valid".into(), slice_expr(signal, hi, hi, total), 1));
+            out.push((".valid".into(), slice_expr(signal, hi, hi, total), 1, hi, hi, 0));
             let ew = elem.width();
             if ew > 0 {
                 let mut sub = Vec::new();
                 ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
-                for (sfx, e, sw) in sub {
-                    out.push((format!(".payload{sfx}"), e, sw));
+                for (sfx, e, sw, shi, slo, sv) in sub {
+                    out.push((format!(".payload{sfx}"), e, sw, shi, slo, sv));
                 }
             }
         }
         Ty::Next(elem) => {
-            out.push((".valid".into(), slice_expr(signal, hi, hi, total), 1));
+            out.push((".valid".into(), slice_expr(signal, hi, hi, total), 1, hi, hi, 0));
             let ew = elem.width();
             if ew > 0 {
                 let mut sub = Vec::new();
                 ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
-                for (sfx, e, sw) in sub {
-                    out.push((format!(".value{sfx}"), e, sw));
+                for (sfx, e, sw, shi, slo, sv) in sub {
+                    out.push((format!(".value{sfx}"), e, sw, shi, slo, sv));
                 }
             }
         }
         Ty::Poison(elem) => {
-            out.push((".init".into(), slice_expr(signal, hi, hi, total), 1));
+            out.push((".init".into(), slice_expr(signal, hi, hi, total), 1, hi, hi, 0));
             let ew = elem.width();
             if ew > 0 {
                 let mut sub = Vec::new();
                 ty_leaves(elem, signal, hi - 1, lo, total, &mut sub);
-                for (sfx, e, sw) in sub {
-                    out.push((format!(".value{sfx}"), e, sw));
+                for (sfx, e, sw, shi, slo, sv) in sub {
+                    out.push((format!(".value{sfx}"), e, sw, shi, slo, sv));
                 }
             }
         }
@@ -16674,6 +16690,9 @@ fn ty_leaves(
                 ".len".into(),
                 slice_expr(signal, hi, hi + 1 - cw, total),
                 cw,
+                hi,
+                hi + 1 - cw,
+                0,
             ));
             let ew = elem.width();
             for j in 0..*cap {
@@ -16683,12 +16702,35 @@ fn ty_leaves(
                 let elo = lo + j as u32 * ew;
                 let mut sub = Vec::new();
                 ty_leaves(elem, signal, elo + ew - 1, elo, total, &mut sub);
-                for (sfx, e, sw) in sub {
-                    out.push((format!(".entry[{j}]{sfx}"), e, sw));
+                for (sfx, e, sw, shi, slo, sv) in sub {
+                    out.push((format!(".entry[{j}]{sfx}"), e, sw, shi, slo, sv));
                 }
             }
         }
     }
+}
+
+/// Leaf slices of a packed port type, for packed-slice
+/// binding. Empty unless `expose` (the `expose_versions`
+/// additive mode) and for a unit type. A single-variant
+/// enum tag occupies no bits and gets no slice.
+pub fn port_slices(ty: &Ty, expose: bool) -> Vec<PortSlice> {
+    let w = ty.width();
+    if !expose || w == 0 {
+        return Vec::new();
+    }
+    let mut leaves = Vec::new();
+    ty_leaves(ty, "port", w - 1, 0, w, &mut leaves);
+    leaves
+        .into_iter()
+        .filter(|(_, _, _, hi, lo, _)| lo <= hi)
+        .map(|(suffix, _, _, hi, lo, enum_variants)| PortSlice {
+            suffix,
+            hi,
+            lo,
+            enum_variants,
+        })
+        .collect()
 }
 
 fn phase_signal(expr: String, width: u32) -> Option<PhaseSignal> {
@@ -16711,7 +16753,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                 let w = payload_ty.width();
                 if w > 0 {
                     // Leaves per phase signal; suffix sets agree.
-                    let mut per_phase: Vec<Vec<(String, String, u32)>> = Vec::new();
+                    let mut per_phase: Vec<Vec<LeafPart>> = Vec::new();
                     for sig in [
                         format!("{}_q", field.name),
                         format!("{}_c", field.name),
@@ -16721,7 +16763,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                         ty_leaves(&payload_ty, &sig, w - 1, 0, w, &mut leaves);
                         per_phase.push(leaves);
                     }
-                    for (idx, (sfx, qe, qw)) in per_phase[0].iter().enumerate() {
+                    for (idx, (sfx, qe, qw, _, _, _)) in per_phase[0].iter().enumerate() {
                         let ce = per_phase[1][idx].1.clone();
                         let de = per_phase[2][idx].1.clone();
                         out.push(VersionSignal {
@@ -16813,7 +16855,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                     if ew > 0 {
                         let total = ew * *len as u32;
                         let elo = i as u32 * ew;
-                        let mut per_phase: Vec<Vec<(String, String, u32)>> = Vec::new();
+                        let mut per_phase: Vec<Vec<LeafPart>> = Vec::new();
                         for sig in [
                             format!("{}_payload_q", field.name),
                             format!("{}_payload_v", field.name),
@@ -16824,7 +16866,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                             ty_leaves(elem, &sig, elo + ew - 1, elo, total, &mut leaves);
                             per_phase.push(leaves);
                         }
-                        for (idx, (sfx, qe, qw)) in per_phase[0].iter().enumerate() {
+                        for (idx, (sfx, qe, qw, _, _, _)) in per_phase[0].iter().enumerate() {
                             out.push(VersionSignal {
                                 leaf: format!("{prefix}.payload{sfx}"),
                                 class: LeafClass::SlotPayload,
@@ -16867,7 +16909,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                         let total = ew * *cap as u32 * *len as u32;
                         for j in 0..*cap {
                             let elo = (i * *cap + j) as u32 * ew;
-                            let mut per_phase: Vec<Vec<(String, String, u32)>> =
+                            let mut per_phase: Vec<Vec<LeafPart>> =
                                 Vec::new();
                             for sig in [
                                 format!("{}_entries_q", field.name),
@@ -16886,7 +16928,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                                 );
                                 per_phase.push(leaves);
                             }
-                            for (idx, (sfx, qe, qw)) in
+                            for (idx, (sfx, qe, qw, _, _, _)) in
                                 per_phase[0].iter().enumerate()
                             {
                                 out.push(VersionSignal {
@@ -16938,7 +16980,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                     if ew > 0 {
                         let total = ew * *len as u32;
                         let elo = i as u32 * ew;
-                        let mut per_phase: Vec<Vec<(String, String, u32)>> = Vec::new();
+                        let mut per_phase: Vec<Vec<LeafPart>> = Vec::new();
                         for sig in [
                             format!("{}_value_v", field.name),
                             format!("{}_value_c", field.name),
@@ -16947,7 +16989,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                             ty_leaves(elem, &sig, elo + ew - 1, elo, total, &mut leaves);
                             per_phase.push(leaves);
                         }
-                        for (idx, (sfx, ve, vw)) in per_phase[0].iter().enumerate() {
+                        for (idx, (sfx, ve, vw, _, _, _)) in per_phase[0].iter().enumerate() {
                             out.push(VersionSignal {
                                 leaf: format!("{prefix}.value{sfx}"),
                                 class: LeafClass::NextValue,

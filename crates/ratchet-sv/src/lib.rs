@@ -344,6 +344,35 @@ pub enum PortKind {
     Caller,
 }
 
+/// One leaf slice of a packed port value (C3 packed-slice
+/// binding): the leaf suffix spelled as the formal encoder
+/// spells it (`` for a scalar, `.field`, `.0`, `[i]`,
+/// `.is_some` / `.value...`, `.tag` / `.v<variant>.<j>...`)
+/// and the inclusive bit range it occupies in the packed
+/// port. Struct/tuple/option fields pack MSB-first in
+/// declaration order, array element 0 sits at the LSB end,
+/// and enum variant payloads overlay right-aligned below
+/// the tag, so payload slices of different variants overlap.
+/// The tag slice width is the SV tag width (the formal
+/// census carries an 8-bit tag leaf, which truncates to
+/// it); a single-variant enum has no tag bits and no tag
+/// slice. `enum_variants` is the variant count on a tag
+/// slice (0 on every other slice), so a consumer can state
+/// the representable tag range exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortSlice {
+    pub suffix: String,
+    pub hi: u32,
+    pub lo: u32,
+    pub enum_variants: u32,
+}
+
+impl PortSlice {
+    pub fn width(&self) -> u32 {
+        self.hi + 1 - self.lo
+    }
+}
+
 /// One ready/valid port group on the emitted module. Port names are
 /// `<prefix>_valid`, `<prefix>_ready`, and `<prefix>_arg` /
 /// `<prefix>_ret` when the corresponding width is nonzero. A
@@ -366,6 +395,16 @@ pub struct PortGroup {
     pub ret_type: String,
     /// Caller `rdy`-only site: only the ready input exists.
     pub rdy_only: bool,
+    /// Leaf slices of the packed `arg` / `ret` ports
+    /// (packed-slice binding substrate). Populated only
+    /// when `expose_versions` was set for the emission
+    /// (additive, default off, like the observation ports);
+    /// empty otherwise, and empty for a unit arg/ret.
+    /// A multi-argument callee packs its arguments as a
+    /// tuple, so leaf suffixes carry the argument index
+    /// (`.0...`, `.1...`).
+    pub arg_slices: Vec<PortSlice>,
+    pub ret_slices: Vec<PortSlice>,
 }
 
 /// The result of one emission.

@@ -40,12 +40,11 @@
 //! (unique-calling-action rule) all fail naming the site and
 //! the fix spelling.
 
-use crate::lower::{caller_sites_in, emit_component, type_head, Resolver, Subst};
+use crate::lower::{caller_sites_in, emit_component, port_slices, type_head, Resolver, Subst};
 use crate::parse::{generic_params, FieldClass, MethodKind, StructDef, World};
 use crate::{
     err, DesignConfig, EmitConfig, EmitError, Emitted, EmittedDesign, InstanceInfo, PortGroup,
-    VersionSignal,
-    PortKind,
+    PortKind, PortSlice, VersionSignal,
 };
 use quote::ToTokens;
 use ratchet::sv::{CostReport, SynthClass};
@@ -3222,7 +3221,7 @@ impl<'w> Elab<'w> {
                 // Forwarded into an externalized instance:
                 // feedthrough pair preserving exact semantics.
                 w.shapes.insert("feedthrough".to_string());
-                let (arg_w, ret_w, arg_t, ret_t) =
+                let (arg_w, ret_w, arg_t, ret_t, arg_slices, ret_slices) =
                     self.caller_field_types(caller.inst, &caller.name)?;
                 let req = PortGroup {
                     prefix: format!("{base}_req"),
@@ -3236,6 +3235,8 @@ impl<'w> Elab<'w> {
                     arg_type: arg_t.clone(),
                     ret_type: ret_t.clone(),
                     rdy_only: false,
+                    arg_slices: arg_slices.clone(),
+                    ret_slices: ret_slices.clone(),
                 };
                 let ext = PortGroup {
                     prefix: format!("{base}_ext"),
@@ -3249,6 +3250,8 @@ impl<'w> Elab<'w> {
                     arg_type: arg_t,
                     ret_type: ret_t,
                     rdy_only: false,
+                    arg_slices,
+                    ret_slices,
                 };
                 w.assign(&format!("{base}_ext_valid"), &format!("{base}_req_valid"))?;
                 w.assign(&format!("{base}_req_ready"), &format!("{base}_ext_ready"))?;
@@ -3315,6 +3318,8 @@ impl<'w> Elab<'w> {
                         arg_type: kg.arg_type.clone(),
                         ret_type: kg.ret_type.clone(),
                         rdy_only: false,
+                        arg_slices: kg.arg_slices.clone(),
+                        ret_slices: kg.ret_slices.clone(),
                     })?;
                 } else {
                     self.tie_callee_site(w, callee.inst, kg)?;
@@ -3393,6 +3398,8 @@ impl<'w> Elab<'w> {
                     arg_type: cg.arg_type.clone(),
                     ret_type: cg.ret_type.clone(),
                     rdy_only: cg.rdy_only,
+                    arg_slices: cg.arg_slices.clone(),
+                    ret_slices: cg.ret_slices.clone(),
                 })?;
             }
             return Ok(());
@@ -3632,7 +3639,8 @@ impl<'w> Elab<'w> {
                     if bound_callers.contains(&ep) {
                         continue;
                     }
-                    let (arg_w, ret_w, arg_t, ret_t) = self.caller_field_types(id, &field)?;
+                    let (arg_w, ret_w, arg_t, ret_t, arg_slices, ret_slices) =
+                        self.caller_field_types(id, &field)?;
                     let base = if id == 0 {
                         field.clone()
                     } else {
@@ -3663,6 +3671,8 @@ impl<'w> Elab<'w> {
                         arg_type: arg_t,
                         ret_type: ret_t,
                         rdy_only: false,
+                        arg_slices,
+                        ret_slices,
                     })?;
                 }
             }
@@ -3670,12 +3680,13 @@ impl<'w> Elab<'w> {
         Ok(())
     }
 
-    /// Arg/ret widths and type names of a caller field.
+    /// Arg/ret widths, type names, and packed leaf slices
+    /// (populated under `expose_versions`) of a caller field.
     fn caller_field_types(
         &self,
         inst: usize,
         field: &str,
-    ) -> Result<(u32, u32, String, String), EmitError> {
+    ) -> Result<(u32, u32, String, String, Vec<PortSlice>, Vec<PortSlice>), EmitError> {
         let comp = &self.insts[inst].component;
         let def = self.def(comp)?;
         let fd = def.fields.iter().find(|f| f.name == field).ok_or_else(|| {
@@ -3716,7 +3727,15 @@ impl<'w> Elab<'w> {
         })?;
         let arg = resolver.resolve_type(&args[0], &subst)?;
         let ret = resolver.resolve_type(&args[1], &subst)?;
-        Ok((arg.width(), ret.width(), arg.describe(), ret.describe()))
+        let expose = self.cfg.expose_versions;
+        Ok((
+            arg.width(),
+            ret.width(),
+            arg.describe(),
+            ret.describe(),
+            port_slices(&arg, expose),
+            port_slices(&ret, expose),
+        ))
     }
 
     fn assemble_wrapper(

@@ -26,19 +26,25 @@
 //!   uninit state leaves refuse by name (no init tracking
 //!   exists to condition on).
 //! - Inputs: callee `valid` is the TS `called` input and
-//!   `arg` the TS argument input (scalar arguments only;
-//!   composite arguments refuse by name); caller `ready` /
-//!   `ret` inputs are the TS caller-environment ok/ret
-//!   inputs per site. Unbound child callees exposed at a
+//!   `arg` the packed TS argument leaves (packed-slice
+//!   binding over the emitter's slice table; scalar is the
+//!   one-slice case); caller `ready` / `ret` inputs are
+//!   the TS caller-environment ok input and the packed
+//!   ret leaves per site. Environment enum tags are
+//!   assumed representable (below the variant count; a
+//!   single-variant tag leaf is 0), as CL values are by
+//!   construction. Unbound child callees exposed at a
 //!   hierarchy top are tied valid=0, matching the encoder
 //!   assumption that they are not callable.
 //! - Outputs: callee `ready` equals the encoder readiness
-//!   formula at the schedule point, scalar `ret` equals
-//!   the TS output under the fire condition (ret/arg are
-//!   0-driven when not firing/attempting, glitch-free port
-//!   assign), caller `valid` equals the TS caller-site
-//!   attempt expression and `arg` the argument expression
-//!   under the attempt. A DUT
+//!   formula at the schedule point, each `ret` slice
+//!   equals the corresponding TS output leaf under the
+//!   fire condition (ret/arg are 0-driven when not
+//!   firing/attempting, glitch-free port assign; enum
+//!   payload slices compare only under their tag, padding
+//!   bits are unchecked), caller `valid` equals the TS
+//!   caller-site attempt expression and each `arg` slice
+//!   the argument leaf expression under the attempt. A DUT
 //!   caller group with no TS site refuses by name.
 //! - Reset/init: BMC base from edge-aligned async reset
 //!   (rst held one cycle) establishes the correspondence;
@@ -63,7 +69,7 @@
 
 use crate::encode::Encoded;
 use crate::smt::{Expr, Sort};
-use crate::sv::{expr_to_sv, sanitize};
+use crate::sv::{expr_to_sv, pack_leaves, sanitize, slice_compare_clauses, PackedLeaf};
 use ratchet_sv::{LeafClass, PortGroup, PortKind, VersionSignal};
 use std::collections::BTreeMap;
 
@@ -102,6 +108,11 @@ fn width_adjust(expr: &str, from: u32, to: u32) -> String {
         let mask = if to >= 128 { u128::MAX } else { (1u128 << to) - 1 };
         format!("({expr} & {from}'h{mask:x})")
     }
+}
+
+/// Reference wire carrying one caller-site argument leaf.
+fn arg_leaf_wire(ok_input: &str, suffix: &str) -> String {
+    format!("arg_{}{}", sanitize(ok_input), sanitize(suffix))
 }
 
 fn sort_width(sort: Sort) -> Option<u32> {
@@ -257,19 +268,17 @@ pub fn emit_miter(
                 "    output logic attempt_{}",
                 sanitize(&site.ok_input)
             ));
-            if site.arg_leaves.len() == 1 && site.arg_leaves[0].0.is_empty() {
-                let w = sort_width(site.arg_leaves[0].1.sort()).ok_or_else(|| {
-                    format!("{}: Int caller argument (refused by name)", ts.name)
+            for (suffix, e) in &site.arg_leaves {
+                let w = sort_width(e.sort()).ok_or_else(|| {
+                    format!(
+                        "{}: Int caller argument leaf `{suffix}` at {} site {} (refused by name)",
+                        ts.name, site.field, site.site
+                    )
                 })?;
                 out_decls.push(format!(
-                    "    output {} arg_{}",
+                    "    output {} {}",
                     logic_decl(w),
-                    sanitize(&site.ok_input)
-                ));
-            } else if !site.arg_leaves.is_empty() {
-                return Err(format!(
-                    "{}: composite caller argument at {} site {} (packed-slice binding refused by name)",
-                    ts.name, site.field, site.site
+                    arg_leaf_wire(&site.ok_input, suffix)
                 ));
             }
         }
@@ -381,12 +390,12 @@ pub fn emit_miter(
             "    assign attempt_{} = {s};\n",
             sanitize(&site.ok_input)
         ));
-        if site.arg_leaves.len() == 1 && site.arg_leaves[0].0.is_empty() {
-            let w = sort_width(site.arg_leaves[0].1.sort()).unwrap();
-            let (s, sw) = gen.expr(&site.arg_leaves[0].1, Some(w))?;
+        for (suffix, e) in &site.arg_leaves {
+            let w = sort_width(e.sort()).unwrap();
+            let (s, sw) = gen.expr(e, Some(w))?;
             sv.push_str(&format!(
-                "    assign arg_{} = {};\n",
-                sanitize(&site.ok_input),
+                "    assign {} = {};\n",
+                arg_leaf_wire(&site.ok_input, suffix),
                 width_adjust(&s, sw, w)
             ));
         }
@@ -560,7 +569,13 @@ pub fn emit_miter(
         }
     }
     // Ready / ret / caller clauses + DUT drive mapping.
+    // Packed drives: port prefix -> packed expression from
+    // environment leaves; representability assumptions on
+    // those leaves (enum tags) are assumed beside `legal`.
     let mut io_clauses: Vec<String> = Vec::new();
+    let mut arg_drives: BTreeMap<String, String> = BTreeMap::new();
+    let mut ret_drives: BTreeMap<String, String> = BTreeMap::new();
+    let mut assume_clauses: Vec<String> = Vec::new();
     for m in &enc.methods {
         let prefix = m
             .called_input
@@ -580,67 +595,100 @@ pub fn emit_miter(
             "({prefix}_ready == rdy_{})",
             sanitize(&prefix)
         ));
-        // Scalar arg check.
-        for (arg_name, leaves) in &m.arg_inputs {
-            if leaves.len() != 1 || !leaves[0].0.is_empty() {
+        // Argument: pack the census leaves into the port.
+        // A multi-argument callee packs as a tuple, so leaf
+        // suffixes carry the argument index.
+        if group.arg_width > 0 {
+            if m.arg_inputs.is_empty() {
                 return Err(format!(
-                    "{}: composite argument `{arg_name}` of method `{}` (packed-slice binding refused by name)",
+                    "{}: method `{}` port takes an argument the encoding does not (refused by name)",
                     ts.name, m.name
                 ));
             }
-            let input = &leaves[0].1;
-            let sort = m.input_sorts.get(input).copied().unwrap_or(Sort::Bool);
-            let w = sort_width(sort).ok_or_else(|| {
-                format!("{}: Int argument `{input}` (refused by name)", ts.name)
-            })?;
-            if group.arg_width != w {
-                return Err(format!(
-                    "{}: argument `{input}` width {w} != port width {} (refused by name)",
-                    ts.name, group.arg_width
-                ));
+            let multi = m.arg_inputs.len() > 1;
+            let mut leaves: Vec<PackedLeaf> = Vec::new();
+            for (arg_i, (_arg_name, arg_leaves)) in m.arg_inputs.iter().enumerate() {
+                for (suffix, input) in arg_leaves {
+                    let sort = m.input_sorts.get(input).copied().unwrap_or(Sort::Bool);
+                    let w = sort_width(sort).ok_or_else(|| {
+                        format!("{}: Int argument `{input}` (refused by name)", ts.name)
+                    })?;
+                    leaves.push(PackedLeaf {
+                        suffix: if multi {
+                            format!(".{arg_i}{suffix}")
+                        } else {
+                            suffix.clone()
+                        },
+                        expr: format!("in_{}", sanitize(input)),
+                        width: w,
+                    });
+                }
             }
-        }
-        if m.arg_inputs.is_empty() && group.arg_width > 0 {
+            let packed = pack_leaves(
+                &format!("{}: argument of method `{}`", ts.name, m.name),
+                &group.arg_slices,
+                group.arg_width,
+                &leaves,
+            )?;
+            assume_clauses.extend(packed.assumptions);
+            arg_drives.insert(group.prefix.clone(), packed.expr);
+        } else if m.arg_inputs.iter().any(|(_, l)| !l.is_empty()) {
             return Err(format!(
-                "{}: method `{}` port takes an argument the encoding does not (refused by name)",
+                "{}: method `{}` encoding takes an argument the port does not (refused by name)",
                 ts.name, m.name
             ));
         }
-        // Ret: TS output <prefix>_ret when present.
+        // Ret: TS output leaves `<prefix>_ret<suffix>`,
+        // compared per packed slice under the fire
+        // condition (ret is 0-driven when not firing).
         let ret_name = format!("{prefix}_ret");
-        if let Some((_, e)) = ts.outputs.iter().find(|(n, _)| *n == ret_name) {
-            let w = sort_width(e.sort()).ok_or_else(|| {
-                format!("{}: Int return `{ret_name}` (refused by name)", ts.name)
-            })?;
-            if group.ret_width != w {
-                return Err(format!(
-                    "{}: return `{ret_name}` width {w} != port width {} (refused by name)",
-                    ts.name, group.ret_width
+        let ret_leaves: Vec<PackedLeaf> = ts
+            .outputs
+            .iter()
+            .filter_map(|(n, e)| {
+                let suffix = n.strip_prefix(&ret_name)?;
+                if suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with('[') {
+                    Some((suffix.to_string(), n.clone(), e.sort()))
+                } else {
+                    None
+                }
+            })
+            .map(|(suffix, n, sort)| {
+                let w = sort_width(sort).ok_or_else(|| {
+                    format!("{}: Int return leaf `{n}` (refused by name)", ts.name)
+                })?;
+                Ok(PackedLeaf {
+                    suffix,
+                    expr: format!("out_{}", sanitize(&n)),
+                    width: w,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        if group.ret_width > 0 {
+            if ret_leaves.is_empty() {
+                notes.push(format!(
+                    "method {} ret port unchecked (no TS output {ret_name})",
+                    m.name
                 ));
+            } else {
+                let clauses = slice_compare_clauses(
+                    &format!("{}: return of method `{}`", ts.name, m.name),
+                    &format!("{prefix}_ret"),
+                    &group.ret_slices,
+                    group.ret_width,
+                    &ret_leaves,
+                )?;
+                for clause in clauses {
+                    io_clauses.push(format!(
+                        "(in_{} == 1'b0 || {clause})",
+                        sanitize(&m.called_input)
+                    ));
+                }
             }
-            // Ret is driven 0 when the site does not fire
-            // (glitch-free port assign); equality is stated
-            // under the fire condition.
-            io_clauses.push(format!(
-                "(in_{} == 1'b0 || {prefix}_ret == out_{})",
-                sanitize(&m.called_input),
-                sanitize(&ret_name)
-            ));
-        } else if group.ret_width > 0 {
-            // Composite or unnamed return.
-            let composite = ts
-                .outputs
-                .iter()
-                .any(|(n, _)| n.starts_with(&format!("{ret_name}.")));
-            if composite {
-                return Err(format!(
-                    "{}: composite return of method `{}` (packed-slice binding refused by name)",
-                    ts.name, m.name
-                ));
-            }
-            notes.push(format!(
-                "method {} ret port unchecked (no TS output {ret_name})",
-                m.name
+        } else if !ret_leaves.is_empty() {
+            return Err(format!(
+                "{}: method `{}` encoding returns leaves the port does not (refused by name)",
+                ts.name, m.name
             ));
         }
     }
@@ -687,26 +735,79 @@ pub fn emit_miter(
                 group.prefix,
                 sanitize(&site.ok_input)
             ));
-            if site.arg_leaves.len() == 1 && site.arg_leaves[0].0.is_empty() {
-                let w = sort_width(site.arg_leaves[0].1.sort()).unwrap();
-                if group.arg_width != w {
+            // Arg slices vs argument leaf expressions under
+            // the attempt (arg is 0-driven otherwise).
+            if group.arg_width > 0 {
+                if site.arg_leaves.is_empty() {
                     return Err(format!(
-                        "{}: caller argument width {w} != port width {} at {} site {} (refused by name)",
-                        ts.name, group.arg_width, site.field, site.site
+                        "{}: caller port {} takes an argument the encoding does not (refused by name)",
+                        ts.name, group.prefix
                     ));
                 }
-                // Arg is driven 0 when not attempting.
-                io_clauses.push(format!(
-                    "(attempt_{} == 1'b0 || {}_arg == arg_{})",
-                    sanitize(&site.ok_input),
-                    group.prefix,
-                    sanitize(&site.ok_input)
-                ));
-            } else if group.arg_width > 0 && site.arg_leaves.is_empty() {
+                let leaves: Vec<PackedLeaf> = site
+                    .arg_leaves
+                    .iter()
+                    .map(|(suffix, e)| PackedLeaf {
+                        suffix: suffix.clone(),
+                        expr: arg_leaf_wire(&site.ok_input, suffix),
+                        width: sort_width(e.sort()).unwrap(),
+                    })
+                    .collect();
+                let clauses = slice_compare_clauses(
+                    &format!(
+                        "{}: caller argument at {} site {}",
+                        ts.name, site.field, site.site
+                    ),
+                    &format!("{}_arg", group.prefix),
+                    &group.arg_slices,
+                    group.arg_width,
+                    &leaves,
+                )?;
+                for clause in clauses {
+                    io_clauses.push(format!(
+                        "(attempt_{} == 1'b0 || {clause})",
+                        sanitize(&site.ok_input)
+                    ));
+                }
+            } else if !site.arg_leaves.is_empty() {
                 return Err(format!(
-                    "{}: caller port {} takes an argument the encoding does not (refused by name)",
-                    ts.name, group.prefix
+                    "{}: caller site {} of `{}` encoding passes an argument the port does not (refused by name)",
+                    ts.name, site.site, site.field
                 ));
+            }
+            // Ret drive: pack the environment ret leaves.
+            if group.ret_width > 0 && !group.rdy_only {
+                if site.ret_inputs.is_empty() {
+                    return Err(format!(
+                        "{}: caller port {} returns a value the encoding does not (refused by name)",
+                        ts.name, group.prefix
+                    ));
+                }
+                let mut leaves: Vec<PackedLeaf> = Vec::new();
+                for (suffix, input, sort) in &site.ret_inputs {
+                    let w = sort_width(*sort).ok_or_else(|| {
+                        format!(
+                            "{}: Int caller return leaf `{input}` (refused by name)",
+                            ts.name
+                        )
+                    })?;
+                    leaves.push(PackedLeaf {
+                        suffix: suffix.clone(),
+                        expr: format!("in_{}", sanitize(input)),
+                        width: w,
+                    });
+                }
+                let packed = pack_leaves(
+                    &format!(
+                        "{}: caller return at {} site {}",
+                        ts.name, site.field, site.site
+                    ),
+                    &group.ret_slices,
+                    group.ret_width,
+                    &leaves,
+                )?;
+                assume_clauses.extend(packed.assumptions);
+                ret_drives.insert(group.prefix.clone(), packed.expr);
             }
         }
     }
@@ -833,12 +934,12 @@ pub fn emit_miter(
                 "    logic attempt_{};\n",
                 sanitize(&site.ok_input)
             ));
-            if site.arg_leaves.len() == 1 && site.arg_leaves[0].0.is_empty() {
-                let w = sort_width(site.arg_leaves[0].1.sort()).unwrap();
+            for (suffix, e) in &site.arg_leaves {
+                let w = sort_width(e.sort()).unwrap();
                 m.push_str(&format!(
-                    "    {} arg_{};\n",
+                    "    {} {};\n",
                     logic_decl(w),
-                    sanitize(&site.ok_input)
+                    arg_leaf_wire(&site.ok_input, suffix)
                 ));
             }
         }
@@ -868,18 +969,21 @@ pub fn emit_miter(
                     m.push_str(&format!("    assign {}_valid = 1'b0;\n", g.prefix));
                 }
                 if g.arg_width > 0 {
-                    let arg = format!("{}_arg0", g.prefix);
-                    if ts.inputs.iter().any(|v| v.name == arg) {
-                        m.push_str(&format!(
-                            "    assign {}_arg = in_{};\n",
-                            g.prefix,
-                            sanitize(&arg)
-                        ));
-                    } else {
-                        m.push_str(&format!(
-                            "    assign {}_arg = {}'b0;\n",
-                            g.prefix, g.arg_width
-                        ));
+                    match arg_drives.get(&g.prefix) {
+                        Some(expr) => {
+                            m.push_str(&format!(
+                                "    assign {}_arg = {expr};\n",
+                                g.prefix
+                            ));
+                        }
+                        // Unbound child callee: valid tied 0
+                        // above, arg tied 0 with it.
+                        None => {
+                            m.push_str(&format!(
+                                "    assign {}_arg = {}'b0;\n",
+                                g.prefix, g.arg_width
+                            ));
+                        }
                     }
                 }
             }
@@ -899,24 +1003,19 @@ pub fn emit_miter(
                             sanitize(&site.ok_input)
                         ));
                         if g.ret_width > 0 && !g.rdy_only {
-                            if site.ret_inputs.len() == 1
-                                && site.ret_inputs[0].0.is_empty()
-                            {
-                                m.push_str(&format!(
-                                    "    assign {}_ret = in_{};\n",
-                                    g.prefix,
-                                    sanitize(&site.ret_inputs[0].1)
-                                ));
-                            } else if site.ret_inputs.is_empty() {
-                                m.push_str(&format!(
-                                    "    assign {}_ret = {}'b0;\n",
-                                    g.prefix, g.ret_width
-                                ));
-                            } else {
-                                return Err(format!(
-                                    "{}: composite caller return at {} site {} (packed-slice binding refused by name)",
-                                    ts.name, site.field, site.site
-                                ));
+                            match ret_drives.get(&g.prefix) {
+                                Some(expr) => {
+                                    m.push_str(&format!(
+                                        "    assign {}_ret = {expr};\n",
+                                        g.prefix
+                                    ));
+                                }
+                                None => {
+                                    m.push_str(&format!(
+                                        "    assign {}_ret = {}'b0;\n",
+                                        g.prefix, g.ret_width
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1000,12 +1099,9 @@ pub fn emit_miter(
                 sanitize(&site.ok_input),
                 sanitize(&site.ok_input)
             ));
-            if site.arg_leaves.len() == 1 && site.arg_leaves[0].0.is_empty() {
-                m.push_str(&format!(
-                    ", .arg_{}(arg_{})",
-                    sanitize(&site.ok_input),
-                    sanitize(&site.ok_input)
-                ));
+            for (suffix, _) in &site.arg_leaves {
+                let wire = arg_leaf_wire(&site.ok_input, suffix);
+                m.push_str(&format!(", .{wire}({wire})"));
             }
         }
     }
@@ -1037,6 +1133,16 @@ pub fn emit_miter(
     m.push_str(&format!("    wire corr_r = {r_expr};\n"));
     m.push_str(&format!("    wire corr_rnext = {rnext_expr};\n"));
     m.push_str(&format!("    wire corr_io = {io_expr};\n"));
+    let assume_expr = if assume_clauses.is_empty() {
+        "1'b1".to_string()
+    } else {
+        notes.push(format!(
+            "packed-slice representability assumed on environment leaves: {}",
+            assume_clauses.join(" && ")
+        ));
+        format!("({})", assume_clauses.join(" && "))
+    };
+    m.push_str(&format!("    wire packed_assume = {assume_expr};\n"));
     m.push_str(
         "`ifdef RATCHET_FORMAL_ASSERT\n    reg past_valid = 0;\n    always @(posedge clk) past_valid <= 1;\n    always @(posedge clk) begin\n        if (!past_valid) assume (rst); else assume (!rst);\n",
     );
@@ -1052,7 +1158,7 @@ pub fn emit_miter(
         m.push_str("            assert (inv);\n");
     }
     m.push_str(
-        "        end\n        if (!rst) begin\n            assume (legal);\n            assume (!obligations_bad);\n            assert (corr_io);\n            assert (corr_rnext);\n        end\n    end\n`endif\n",
+        "        end\n        if (!rst) begin\n            assume (legal);\n            assume (packed_assume);\n            assume (!obligations_bad);\n            assert (corr_io);\n            assert (corr_rnext);\n        end\n    end\n`endif\n",
     );
     m.push_str("endmodule\n`default_nettype wire\n");
     Ok(Miter {
