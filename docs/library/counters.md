@@ -23,8 +23,11 @@ Input structs: `DeltaCounterInputs<W> { clr, en, load, down: bool, delta: Bits<W
   wires; a second `step` call in the same cycle is not ready. Queries read registered
   state, so a query in the `step` cycle returns the pre-step value; the new value is
   visible from the next cycle. No `step` call in a cycle = hold (enable low); for
-  `WrapCounterCL` the wrap return is then simply not observed that cycle. No ready
-  class is stated in the source header.
+  `WrapCounterCL` the wrap return is then simply not observed that cycle.
+  Ready class **E** under this mapping: no ready signal upstream to mask —
+  `step` is always accepted once per cycle and outputs are registered, cycle-exact
+  (`DeltaCounterCL`/`CounterCL` replay-exact against the SV; `WrapCounterCL`
+  against the source-read Chisel spec, see Equivalence).
 - `DeltaCounterCL`/`CounterCL` priority: clear > load > enable. The count register is
   `W+1` bits internally. With `STICKY = false`, `overflow()` is the extra accumulator
   bit: asserted from the wrap/underflow crossing until the accumulator crosses back.

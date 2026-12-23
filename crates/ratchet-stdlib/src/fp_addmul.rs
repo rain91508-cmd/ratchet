@@ -84,8 +84,8 @@
 //! sampling plus randomized pairs against the exact golden. No
 //! SAT miter (no SV emission of pure helpers yet; exhaustive-H
 //! foundation coverage plus exact-golden sampling is the judge,
-//! as recorded in `fp_foundation`). Result at landing: see the
-//! tranche report.
+//! as recorded in `fp_foundation`). Result at landing: 5/5
+//! tests in `tests/fp_addmul.rs` pass.
 
 pub use pure::{
     f16_add, f16_fmadd, f16_fmsub, f16_fnmadd, f16_fnmsub, f16_mul, f16_sub, f32_add,

@@ -23,8 +23,11 @@ explicitly named `PrimFifoPassthroughCL` (P).
 
 Throughput is 1 push + 1 pop per cycle (subject to full/empty) for the
 storage forms. Depth is arbitrary, not just power-of-two.
-`PrimFifoSyncCL` parameters map `Width/Pass/Depth/OutputZeroIfEmpty/Secure`
-in the order `W, DEPTH, PASS, OUTPUT_ZERO, SECURE` as declared; payload is
+`PrimFifoSyncCL<W, DEPTH, PASS, OUTPUT_ZERO, SECURE>` maps upstream
+`Width`/`Depth`/`Pass`/`OutputZeroIfEmpty`/`Secure` to
+`W`/`DEPTH`/`PASS`/`OUTPUT_ZERO`/`SECURE` respectively — note `DEPTH`
+precedes `PASS` here, unlike the upstream parameter order
+(`Width/Pass/Depth/OutputZeroIfEmpty/Secure`); payload is
 `Bits<W>` (not generic `T`) because `OutputZeroIfEmpty` and the stale-storage
 `rdata_o` need a concrete zero. `NeverClears` is not a parameter: it only
 asserts `clr_i` stays low, so leaving `clr()` unused is the same design.

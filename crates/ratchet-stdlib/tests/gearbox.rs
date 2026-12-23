@@ -1,13 +1,16 @@
 //! Tests for `ratchet_stdlib::gearbox`: directed contract
 //! tests, randomized tests against independent golden
 //! models (bitstream queue for Gearbox, accumulation
-//! models for Pack/UpConverter), schedule-seed invariance,
-//! and replay of stimulus/expected traces captured from
-//! the original LiteX blocks (Migen-generated Verilog,
+//! models for Pack/UpConverter, holding-slot models for
+//! DownConverter/Unpack), schedule-seed invariance, and
+//! replay of stimulus/expected traces captured from the
+//! original LiteX blocks (Migen-generated Verilog,
 //! Icarus Verilog). See the module docs in
 //! `src/gearbox.rs` for the judge method and contracts
-//! (all E-class; stale Pack chunks / UpConverter slices
-//! beyond the token count masked in replay).
+//! (Gearbox/Pack/UpConverter E-class, stale Pack chunks /
+//! UpConverter slices beyond the token count masked in
+//! replay; DownConverter/Unpack P-class, `enq` ready
+//! masked in replay).
 //!
 //! Replay result (2026-12-22): PASS — Gearbox 8->12
 //! msb-first, 12->8 lsb-first, 10->2 lsb-first, 3->5
@@ -16,10 +19,18 @@
 //! orders 240 cycles each; Converter 8->24 both chunk
 //! orders 240 cycles each (token counts 1/2/3 exercised),
 //! all matching the CL replay cycle by cycle, ready
-//! included.
+//! included. Down/Unpack replay (2026-12-23): PASS —
+//! Converter 24->8 both chunk orders and Unpack n=3 both
+//! chunk orders, 240 cycles each (41/44 wide beats
+//! completed, source stalls 87/83 cycles, sink
+//! valid-with-ready-low 171 cycles each masked as
+//! P-class), source presentation/framing/token-count/
+//! param and transfer cycles matching cycle by cycle.
 
 use ratchet::{bind, Bits, Caller, ExternalId, Sim};
-use ratchet_stdlib::gearbox::{gearbox_lcm, GearboxCL, PackCL, UpConverterCL};
+use ratchet_stdlib::gearbox::{
+    gearbox_lcm, DownConverterCL, GearboxCL, PackCL, UnpackCL, UpConverterCL,
+};
 use ratchet_stdlib::packet::PacketBeat;
 use std::collections::VecDeque;
 
@@ -781,6 +792,507 @@ fn sched_seed_invariant() {
     assert_eq!(run_pack(None), run_pack(Some(7)));
 }
 
+// ============================ down-converter harness ============================
+
+/// Presented slice as `(first, last, data, valid_token_count)`.
+type SliceObs = (bool, bool, u64, u32);
+
+struct DownH<const FROM: usize, const TO: usize, const RATIO: usize, const REV: bool> {
+    sim: Sim,
+    enq: Caller<PacketBeat<Bits<FROM>>, ()>,
+    enq_id: ExternalId,
+    deq: Caller<(), PacketBeat<Bits<TO>, u32>>,
+    deq_id: ExternalId,
+    peek: Caller<(), PacketBeat<Bits<TO>, u32>>,
+    peek_id: ExternalId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownObs {
+    ready: bool,
+    accepted: bool,
+    peek: Option<SliceObs>,
+    deq: Option<SliceObs>,
+}
+
+fn slice_obs<const TO: usize>(b: PacketBeat<Bits<TO>, u32>) -> SliceObs {
+    (b.first, b.last, b.payload.to_u64(), b.param)
+}
+
+impl<const FROM: usize, const TO: usize, const RATIO: usize, const REV: bool>
+    DownH<FROM, TO, RATIO, REV>
+{
+    fn new(seed: Option<u64>) -> Self {
+        let mut sim = Sim::new();
+        if let Some(s) = seed {
+            sim.set_sched_seed(s);
+        }
+        let comp = sim.add(DownConverterCL::<FROM, TO, RATIO, REV>::construct());
+        let mut enq = Caller::unbound();
+        bind(&mut enq, &comp, DownConverterCL::<FROM, TO, RATIO, REV>::enq_ref());
+        let enq_id = sim.declare_external(&enq);
+        let mut deq = Caller::unbound();
+        bind(&mut deq, &comp, DownConverterCL::<FROM, TO, RATIO, REV>::deq_ref());
+        let deq_id = sim.declare_external(&deq);
+        let mut peek = Caller::unbound();
+        bind(&mut peek, &comp, DownConverterCL::<FROM, TO, RATIO, REV>::peek_ref());
+        let peek_id = sim.declare_external(&peek);
+        sim.elaborate().expect("elaborate down-converter");
+        DownH {
+            sim,
+            enq,
+            enq_id,
+            deq,
+            deq_id,
+            peek,
+            peek_id,
+        }
+    }
+
+    fn cycle(&mut self, valid: Option<(bool, bool, u64)>, ready: bool) -> DownObs {
+        let mut obs = DownObs {
+            ready: false,
+            accepted: false,
+            peek: None,
+            deq: None,
+        };
+        {
+            let enq = &self.enq;
+            let deq = &self.deq;
+            let peek = &self.peek;
+            let mut pe = || {
+                obs.ready = enq.rdy();
+                if let Some((first, last, data)) = valid {
+                    obs.accepted = enq
+                        .try_call(PacketBeat::no_param(
+                            first,
+                            last,
+                            Bits::<FROM>::from_u64(data),
+                        ))
+                        .is_some();
+                }
+            };
+            let mut pd = || {
+                if ready {
+                    obs.deq = deq.try_call(()).map(slice_obs);
+                }
+            };
+            let mut pp = || obs.peek = peek.try_call(()).map(slice_obs);
+            self.sim.tick_parts(&mut [
+                (self.enq_id, &mut pe),
+                (self.deq_id, &mut pd),
+                (self.peek_id, &mut pp),
+            ]);
+        }
+        obs
+    }
+}
+
+#[test]
+fn down_converter_slices_framing_and_p_ready() {
+    // Forward 24 -> 8: slice 0 presents in the enq cycle
+    // (bypass slot, upstream latency 0); first gated to
+    // slice 0, token count 1 only on the final slice.
+    let mut h = DownH::<24, 8, 3, false>::new(None);
+    let o = h.cycle(Some((true, false, 0x030201)), true);
+    assert_eq!(
+        (o.ready, o.accepted, o.peek, o.deq),
+        (true, true, Some((true, false, 0x01, 0)), Some((true, false, 0x01, 0)))
+    );
+    // P-class ready: the slot is occupied, so the next
+    // beat is refused mid-word (upstream ready is also 0
+    // here, but for the combinational reason); a
+    // downstream stall holds slice 1 presented.
+    let o = h.cycle(Some((false, true, 0x060504)), false);
+    assert_eq!(
+        (o.ready, o.accepted, o.peek, o.deq),
+        (false, false, Some((false, false, 0x02, 0)), None)
+    );
+    let o = h.cycle(None, false);
+    assert_eq!(o.peek, Some((false, false, 0x02, 0)), "stall holds slice");
+    let o = h.cycle(None, true);
+    assert_eq!(o.deq, Some((false, false, 0x02, 0)));
+    // Final slice: token count 1; last follows the input
+    // beat's last (false here).
+    let o = h.cycle(None, true);
+    assert_eq!(o.deq, Some((false, false, 0x03, 1)));
+    // The slot freed at that edge: the next beat is
+    // accepted and presents slice 0 in this cycle.
+    let o = h.cycle(Some((false, true, 0x060504)), true);
+    assert_eq!(
+        (o.ready, o.accepted, o.deq),
+        (true, true, Some((false, false, 0x04, 0)))
+    );
+    assert_eq!(h.cycle(None, true).deq, Some((false, false, 0x05, 0)));
+    assert_eq!(h.cycle(None, true).deq, Some((false, true, 0x06, 1)));
+    let o = h.cycle(None, true);
+    assert_eq!((o.ready, o.peek, o.deq), (true, None, None));
+
+    // Reverse chunk order; a single-beat packet gates
+    // first to slice 0 and last to the final slice, and
+    // still emits all RATIO slices.
+    let mut h = DownH::<24, 8, 3, true>::new(None);
+    assert_eq!(
+        h.cycle(Some((true, true, 0x030201)), true).deq,
+        Some((true, false, 0x03, 0))
+    );
+    assert_eq!(h.cycle(None, true).deq, Some((false, false, 0x02, 0)));
+    assert_eq!(h.cycle(None, true).deq, Some((false, true, 0x01, 1)));
+
+    // Ratio 2, non-byte widths: 10 -> 5.
+    let mut h = DownH::<10, 5, 2, false>::new(None);
+    assert_eq!(
+        h.cycle(Some((true, true, 0b10101_01010)), true).deq,
+        Some((true, false, 0b01010, 0))
+    );
+    assert_eq!(h.cycle(None, true).deq, Some((false, true, 0b10101, 1)));
+}
+
+// ============================ unpack harness ============================
+
+struct UnpackH<const N: usize, const REV: bool> {
+    sim: Sim,
+    enq: Caller<PacketBeat<[u64; N], u64>, ()>,
+    enq_id: ExternalId,
+    deq: Caller<(), PacketBeat<u64, u64>>,
+    deq_id: ExternalId,
+    peek: Caller<(), PacketBeat<u64, u64>>,
+    peek_id: ExternalId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnpackObs {
+    ready: bool,
+    accepted: bool,
+    peek: Option<PacketBeat<u64, u64>>,
+    deq: Option<PacketBeat<u64, u64>>,
+}
+
+impl<const N: usize, const REV: bool> UnpackH<N, REV> {
+    fn new(seed: Option<u64>) -> Self {
+        let mut sim = Sim::new();
+        if let Some(s) = seed {
+            sim.set_sched_seed(s);
+        }
+        let comp = sim.add(UnpackCL::<u64, u64, N, REV>::construct());
+        let mut enq = Caller::unbound();
+        bind(&mut enq, &comp, UnpackCL::<u64, u64, N, REV>::enq_ref());
+        let enq_id = sim.declare_external(&enq);
+        let mut deq = Caller::unbound();
+        bind(&mut deq, &comp, UnpackCL::<u64, u64, N, REV>::deq_ref());
+        let deq_id = sim.declare_external(&deq);
+        let mut peek = Caller::unbound();
+        bind(&mut peek, &comp, UnpackCL::<u64, u64, N, REV>::peek_ref());
+        let peek_id = sim.declare_external(&peek);
+        sim.elaborate().expect("elaborate unpack");
+        UnpackH {
+            sim,
+            enq,
+            enq_id,
+            deq,
+            deq_id,
+            peek,
+            peek_id,
+        }
+    }
+
+    fn cycle(&mut self, valid: Option<PacketBeat<[u64; N], u64>>, ready: bool) -> UnpackObs {
+        let mut obs = UnpackObs {
+            ready: false,
+            accepted: false,
+            peek: None,
+            deq: None,
+        };
+        {
+            let enq = &self.enq;
+            let deq = &self.deq;
+            let peek = &self.peek;
+            let mut pe = || {
+                obs.ready = enq.rdy();
+                if let Some(b) = valid {
+                    obs.accepted = enq.try_call(b).is_some();
+                }
+            };
+            let mut pd = || {
+                if ready {
+                    obs.deq = deq.try_call(());
+                }
+            };
+            let mut pp = || obs.peek = peek.try_call(());
+            self.sim.tick_parts(&mut [
+                (self.enq_id, &mut pe),
+                (self.deq_id, &mut pd),
+                (self.peek_id, &mut pp),
+            ]);
+        }
+        obs
+    }
+}
+
+#[test]
+fn unpack_slices_param_and_p_ready() {
+    // Forward n = 3: param carried on every slice
+    // (combinational through upstream), first/last gated
+    // to the first/final slice.
+    let mut h = UnpackH::<3, false>::new(None);
+    let o = h.cycle(Some(PacketBeat::new(true, true, [10, 11, 12], 7)), true);
+    assert_eq!(
+        (o.ready, o.accepted, o.deq),
+        (true, true, Some(PacketBeat::new(true, false, 10, 7)))
+    );
+    // Mid-word: next beat refused (slot occupied), stall
+    // holds slice 1.
+    let o = h.cycle(Some(PacketBeat::new(true, true, [20, 21, 22], 8)), false);
+    assert_eq!(
+        (o.ready, o.accepted, o.peek, o.deq),
+        (false, false, Some(PacketBeat::new(false, false, 11, 7)), None)
+    );
+    assert_eq!(
+        h.cycle(None, true).deq,
+        Some(PacketBeat::new(false, false, 11, 7))
+    );
+    assert_eq!(
+        h.cycle(None, true).deq,
+        Some(PacketBeat::new(false, true, 12, 7))
+    );
+    // Next beat presents slice 0 in its enq cycle.
+    let o = h.cycle(Some(PacketBeat::new(true, true, [20, 21, 22], 8)), true);
+    assert_eq!(o.deq, Some(PacketBeat::new(true, false, 20, 8)));
+
+    // Reverse chunk order.
+    let mut h = UnpackH::<3, true>::new(None);
+    assert_eq!(
+        h.cycle(Some(PacketBeat::new(true, true, [10, 11, 12], 7)), true).deq,
+        Some(PacketBeat::new(true, false, 12, 7))
+    );
+    assert_eq!(
+        h.cycle(None, true).deq,
+        Some(PacketBeat::new(false, false, 11, 7))
+    );
+    assert_eq!(
+        h.cycle(None, true).deq,
+        Some(PacketBeat::new(false, true, 10, 7))
+    );
+
+    // N = 1: the same 1-deep slot (P-class passthrough);
+    // first and last both pass on the only slice.
+    let mut h = UnpackH::<1, false>::new(None);
+    let o = h.cycle(Some(PacketBeat::new(true, true, [42], 3)), false);
+    assert_eq!(
+        (o.ready, o.accepted, o.peek),
+        (true, true, Some(PacketBeat::new(true, true, 42, 3)))
+    );
+    let o = h.cycle(Some(PacketBeat::new(false, false, [43], 3)), true);
+    assert_eq!(
+        (o.ready, o.accepted, o.deq),
+        (false, false, Some(PacketBeat::new(true, true, 42, 3)))
+    );
+    let o = h.cycle(Some(PacketBeat::new(false, false, [43], 3)), true);
+    assert_eq!(o.deq, Some(PacketBeat::new(false, false, 43, 3)));
+}
+
+// ============================ down/unpack randomized golden ============================
+//
+// Golden model of the documented P-class contract: a
+// 1-deep slot captured on presentation, slices presented
+// in mux order (slice 0 in the capture cycle), slot
+// freed at the final-slice transfer edge. The producer
+// holds each beat until accepted (valid-hold), with
+// random gaps between beats; downstream ready is random.
+
+fn down_randomized<const FROM: usize, const TO: usize, const RATIO: usize, const REV: bool>(
+    rng_seed: u64,
+    sched_seed: Option<u64>,
+) -> Vec<DownObs> {
+    let mut h = DownH::<FROM, TO, RATIO, REV>::new(sched_seed);
+    let mut rng = Lcg(rng_seed);
+    let mask = if FROM >= 64 { u64::MAX } else { (1u64 << FROM) - 1 };
+    // Packet-shaped beat queue: (gap, first, last, data).
+    let mut queue: VecDeque<(u64, bool, bool, u64)> = VecDeque::new();
+    for _ in 0..40 {
+        let len = 1 + rng.below(4);
+        for i in 0..len {
+            queue.push_back((
+                rng.below(3),
+                i == 0,
+                i == len - 1,
+                rng.next() & mask,
+            ));
+        }
+    }
+    let mut slot: Option<((bool, bool, u64), usize)> = None;
+    let mut gap = 0u64;
+    let mut log = Vec::new();
+    let mut cycles = 0;
+    while (!queue.is_empty() || slot.is_some()) && cycles < 5000 {
+        cycles += 1;
+        let attempt = if gap == 0 {
+            queue.front().map(|&(_, f, l, d)| (f, l, d))
+        } else {
+            gap -= 1;
+            None
+        };
+        let ready = rng.pct(60);
+        // Model this cycle.
+        let exp_ready = slot.is_none();
+        let mut exp_accepted = false;
+        if let Some(beat) = attempt {
+            if slot.is_none() {
+                slot = Some((beat, 0));
+                exp_accepted = true;
+            }
+        }
+        let exp_peek = slot.map(|((first, last, data), mux)| {
+            let chunk = if REV { RATIO - 1 - mux } else { mux };
+            let slice = (data >> (chunk * TO)) & ((1u64 << TO) - 1);
+            (
+                first && mux == 0,
+                last && mux == RATIO - 1,
+                slice,
+                (mux == RATIO - 1) as u32,
+            )
+        });
+        let exp_deq = if ready { exp_peek } else { None };
+        let obs = h.cycle(attempt, ready);
+        assert_eq!(
+            (obs.ready, obs.accepted, obs.peek, obs.deq),
+            (exp_ready, exp_accepted, exp_peek, exp_deq),
+            "FROM={FROM} TO={TO} REV={REV} cycle {cycles}"
+        );
+        log.push(obs);
+        if exp_accepted {
+            let (g, _, _, _) = queue.pop_front().unwrap();
+            gap = g;
+        }
+        if exp_deq.is_some() {
+            let (_, mux) = slot.unwrap();
+            if mux == RATIO - 1 {
+                slot = None;
+            } else {
+                slot.as_mut().unwrap().1 = mux + 1;
+            }
+        }
+    }
+    assert!(queue.is_empty() && slot.is_none(), "drained");
+    log
+}
+
+#[test]
+fn down_converter_randomized_golden() {
+    down_randomized::<24, 8, 3, false>(0xD001, None);
+    down_randomized::<24, 8, 3, true>(0xD002, None);
+    down_randomized::<32, 8, 4, false>(0xD003, None);
+    down_randomized::<12, 4, 3, true>(0xD004, None);
+    down_randomized::<10, 5, 2, false>(0xD005, None);
+}
+
+fn unpack_randomized<const N: usize, const REV: bool>(
+    rng_seed: u64,
+    sched_seed: Option<u64>,
+) -> Vec<UnpackObs> {
+    let mut h = UnpackH::<N, REV>::new(sched_seed);
+    let mut rng = Lcg(rng_seed);
+    let mut queue: VecDeque<(u64, PacketBeat<[u64; N], u64>)> = VecDeque::new();
+    let mut ctr = 0u64;
+    for _ in 0..40 {
+        let len = 1 + rng.below(4);
+        let tag = rng.below(16);
+        for i in 0..len {
+            let mut payload = [0u64; N];
+            for chunk in payload.iter_mut() {
+                *chunk = ctr & 0xff;
+                ctr += 1;
+            }
+            queue.push_back((
+                rng.below(3),
+                PacketBeat::new(i == 0, i == len - 1, payload, tag),
+            ));
+        }
+    }
+    let mut slot: Option<(PacketBeat<[u64; N], u64>, usize)> = None;
+    let mut gap = 0u64;
+    let mut log = Vec::new();
+    let mut cycles = 0;
+    while (!queue.is_empty() || slot.is_some()) && cycles < 5000 {
+        cycles += 1;
+        let attempt = if gap == 0 {
+            queue.front().map(|&(_, b)| b)
+        } else {
+            gap -= 1;
+            None
+        };
+        let ready = rng.pct(60);
+        let exp_ready = slot.is_none();
+        let mut exp_accepted = false;
+        if let Some(beat) = attempt {
+            if slot.is_none() {
+                slot = Some((beat, 0));
+                exp_accepted = true;
+            }
+        }
+        let exp_peek = slot.map(|(beat, mux)| {
+            let chunk = if REV { N - 1 - mux } else { mux };
+            PacketBeat::new(
+                beat.first && mux == 0,
+                beat.last && mux == N - 1,
+                beat.payload[chunk],
+                beat.param,
+            )
+        });
+        let exp_deq = if ready { exp_peek } else { None };
+        let obs = h.cycle(attempt, ready);
+        assert_eq!(
+            (obs.ready, obs.accepted, obs.peek, obs.deq),
+            (exp_ready, exp_accepted, exp_peek, exp_deq),
+            "N={N} REV={REV} cycle {cycles}"
+        );
+        log.push(obs);
+        if exp_accepted {
+            let (g, _) = queue.pop_front().unwrap();
+            gap = g;
+        }
+        if exp_deq.is_some() {
+            let (_, mux) = slot.unwrap();
+            if mux == N - 1 {
+                slot = None;
+            } else {
+                slot.as_mut().unwrap().1 = mux + 1;
+            }
+        }
+    }
+    assert!(queue.is_empty() && slot.is_none(), "drained");
+    log
+}
+
+#[test]
+fn unpack_randomized_golden() {
+    unpack_randomized::<3, false>(0xA001, None);
+    unpack_randomized::<3, true>(0xA002, None);
+    unpack_randomized::<1, false>(0xA003, None);
+    unpack_randomized::<2, true>(0xA004, None);
+    unpack_randomized::<5, false>(0xA005, None);
+}
+
+#[test]
+fn down_unpack_sched_seed_invariant() {
+    assert_eq!(
+        down_randomized::<24, 8, 3, true>(0xD00D, None),
+        down_randomized::<24, 8, 3, true>(0xD00D, Some(42))
+    );
+    assert_eq!(
+        down_randomized::<24, 8, 3, true>(0xD00D, None),
+        down_randomized::<24, 8, 3, true>(0xD00D, Some(7))
+    );
+    assert_eq!(
+        unpack_randomized::<3, false>(0xA00D, None),
+        unpack_randomized::<3, false>(0xA00D, Some(42))
+    );
+    assert_eq!(
+        unpack_randomized::<3, false>(0xA00D, None),
+        unpack_randomized::<3, false>(0xA00D, Some(7))
+    );
+}
+
 // ============================ RTL replay fixtures ============================
 //
 // Packed per cycle (u64). Gearbox: {sink_valid,
@@ -1451,4 +1963,384 @@ const UPR: &[u64] = &[
     0x0000000000001a32, 0x0000000000000a32, 0x0000000000001a32, 0x0000000000000a32,
     0x0000000000000a32, 0x0000000000001a32, 0x0000000000001a32, 0x0000000000000a32,
     0x0000000000001a32, 0x0000000000001a32, 0x0000000000001a32, 0x0000000000001a32,
+];
+
+// DownConverter/Unpack replay packing (u64 per cycle).
+// Down: sink {valid,ready,first,last,data[23:0]} at
+// shifts 0,1,2,3,4, then {source_ready,source_valid,
+// source_first,source_last,data[7:0],
+// valid_token_count} at shifts 28,29,30,31,32,40.
+// Unpack: sink {valid,ready,first,last,chunk0,chunk1,
+// chunk2 [7:0] each,tag[3:0]} at shifts
+// 0,1,2,3,4,12,20,28, then {source_ready,source_valid,
+// source_first,source_last,data[7:0],tag[3:0]} at
+// shifts 32,33,34,35,36,44.
+//
+// P-class replay mapping: upstream holds the wide beat
+// on `sink` until the final-slice transfer
+// (`sink.ready`); the CL captures it into the slot on
+// its first presentation cycle. The replay therefore
+// attempts `enq` only on a beat's first presentation
+// cycle (sink valid after an idle cycle or a sink
+// transfer) and masks upstream `sink.ready`; source
+// valid/data/framing/token-count/param and transfer
+// cycles are compared exactly.
+
+fn replay_down<const REV: bool>(vec: &[u64]) {
+    let mut h = DownH::<24, 8, 3, REV>::new(None);
+    let mut prev_valid = false;
+    let mut prev_ready = false;
+    for (cycle, &v) in vec.iter().enumerate() {
+        let svalid = v & 1 != 0;
+        let sready = v & 2 != 0;
+        let sbeat = (v & 4 != 0, v & 8 != 0, (v >> 4) & 0xffffff);
+        let source_ready = v & (1 << 28) != 0;
+        let source_valid = v & (1 << 29) != 0;
+        let source = (
+            v & (1 << 30) != 0,
+            v & (1 << 31) != 0,
+            (v >> 32) & 0xff,
+            ((v >> 40) & 1) as u32,
+        );
+        let beat_start = svalid && !(prev_valid && !prev_ready);
+        let obs = h.cycle(if beat_start { Some(sbeat) } else { None }, source_ready);
+        if beat_start {
+            assert!(
+                obs.ready && obs.accepted,
+                "REV={REV} cycle {cycle} slot capture on presentation"
+            );
+        }
+        assert_eq!(
+            obs.peek,
+            if source_valid { Some(source) } else { None },
+            "REV={REV} cycle {cycle} source valid/data/framing/token"
+        );
+        assert_eq!(
+            obs.deq,
+            if source_ready && source_valid {
+                Some(source)
+            } else {
+                None
+            },
+            "REV={REV} cycle {cycle} transfer"
+        );
+        prev_valid = svalid;
+        prev_ready = sready;
+    }
+}
+
+#[test]
+fn rtl_replay_down_converter() {
+    replay_down::<false>(DOWN);
+    replay_down::<true>(DOWNR);
+}
+
+fn replay_unpack<const REV: bool>(vec: &[u64]) {
+    let mut h = UnpackH::<3, REV>::new(None);
+    let mut prev_valid = false;
+    let mut prev_ready = false;
+    for (cycle, &v) in vec.iter().enumerate() {
+        let svalid = v & 1 != 0;
+        let sready = v & 2 != 0;
+        let sbeat = PacketBeat::new(
+            v & 4 != 0,
+            v & 8 != 0,
+            [(v >> 4) & 0xff, (v >> 12) & 0xff, (v >> 20) & 0xff],
+            (v >> 28) & 0xf,
+        );
+        let source_ready = v & (1 << 32) != 0;
+        let source_valid = v & (1 << 33) != 0;
+        let source = PacketBeat::new(
+            v & (1 << 34) != 0,
+            v & (1 << 35) != 0,
+            (v >> 36) & 0xff,
+            (v >> 44) & 0xf,
+        );
+        let beat_start = svalid && !(prev_valid && !prev_ready);
+        let obs = h.cycle(if beat_start { Some(sbeat) } else { None }, source_ready);
+        if beat_start {
+            assert!(
+                obs.ready && obs.accepted,
+                "REV={REV} cycle {cycle} slot capture on presentation"
+            );
+        }
+        assert_eq!(
+            obs.peek,
+            if source_valid { Some(source) } else { None },
+            "REV={REV} cycle {cycle} source valid/data/framing/param"
+        );
+        assert_eq!(
+            obs.deq,
+            if source_ready && source_valid {
+                Some(source)
+            } else {
+                None
+            },
+            "REV={REV} cycle {cycle} transfer"
+        );
+        prev_valid = svalid;
+        prev_ready = sready;
+    }
+}
+
+#[test]
+fn rtl_replay_unpack() {
+    replay_unpack::<false>(UNPACK);
+    replay_unpack::<true>(UNPACKR);
+}
+// DOWN: 240 cycles
+#[rustfmt::skip]
+const DOWN: &[u64] = &[
+    0x0000004543ed4454, 0x0000004553ed4454, 0x0000004563ed4455, 0x0000004563ed4455,
+    0x0000004563ed4455, 0x0000004563ed4455, 0x0000004563ed4455, 0x0000004573ed4455,
+    0x000000d433ed4455, 0x0000013e33ed4457, 0x0000009a23d079a1, 0x0000009a23d079a1,
+    0x0000009a23d079a1, 0x0000009a33d079a1, 0x0000000723d079a1, 0x0000000733d079a1,
+    0x0000013d33d079a3, 0x0000003912c5f390, 0x0000003932c5f391, 0x0000005f32c5f391,
+    0x0000012c32c5f393, 0x0000003309b41338, 0x0000003339b41339, 0x0000004139b41339,
+    0x0000019bb9b4133b, 0x0000007e647817e5, 0x0000007e747817e5, 0x00000081247817e5,
+    0x00000081347817e5, 0x00000147347817e7, 0x00000096380f1969, 0x000000f1380f1969,
+    0x00000180a80f1969, 0x00000180a80f1969, 0x00000180a80f1969, 0x00000180b80f196b,
+    0x0000009e6f22a9ed, 0x0000009e6f22a9ed, 0x0000009e7f22a9ed, 0x0000002a2f22a9ed,
+    0x0000002a3f22a9ed, 0x000001f2af22a9ed, 0x000001f2bf22a9ef, 0x0000005b5933a5b4,
+    0x0000005b5933a5b4, 0x0000005b7933a5b5, 0x0000003a3933a5b5, 0x000001932933a5b5,
+    0x000001933933a5b7, 0x000000a93e176a91, 0x000000762e176a91, 0x000000763e176a91,
+    0x000001e12e176a91, 0x000001e13e176a93, 0x000000f509900f50, 0x000000f539900f51,
+    0x0000000029900f51, 0x0000000039900f51, 0x0000019939900f53, 0x0000007327c7b739,
+    0x0000007337c7b739, 0x0000007b27c7b739, 0x0000007b27c7b739, 0x0000007b37c7b739,
+    0x0000017cb7c7b73b, 0x0000007b591627bc, 0x0000007b491627bc, 0x0000007b791627bd,
+    0x00000062291627bd, 0x00000062391627bd, 0x00000191b91627bf, 0x0000009a7875e9a5,
+    0x0000005e3875e9a5, 0x000001872875e9a5, 0x000001873875e9a7, 0x000000b63e56ab69,
+    0x0000006a2e56ab69, 0x0000006a2e56ab69, 0x0000006a2e56ab69, 0x0000006a2e56ab69,
+    0x0000006a2e56ab69, 0x0000006a2e56ab69, 0x0000006a3e56ab69, 0x000001e5be56ab6b,
+    0x0000009d42ef09d4, 0x0000009d72ef09d5, 0x000000f022ef09d5, 0x000000f032ef09d5,
+    0x0000012e22ef09d5, 0x0000012e32ef09d7, 0x000000553cff7551, 0x000000f72cff7551,
+    0x000000f73cff7551, 0x000001cf2cff7551, 0x000001cf2cff7551, 0x000001cf3cff7553,
+    0x000000ec3479eec9, 0x0000009e3479eec9, 0x00000147b479eecb, 0x0000009177786915,
+    0x0000008637786915, 0x0000017737786917, 0x000000f73f14ef79, 0x0000004e2f14ef79,
+    0x0000004e3f14ef79, 0x000001f1bf14ef7b, 0x000000dd4cc95dd4, 0x000000dd7cc95dd5,
+    0x000000953cc95dd5, 0x000001cc2cc95dd5, 0x000001cc2cc95dd5, 0x000001cc2cc95dd5,
+    0x000001cc3cc95dd7, 0x000000712c787711, 0x000000713c787711, 0x000000873c787711,
+    0x000001c72c787711, 0x000001c73c787713, 0x000000350034f350, 0x000000352034f351,
+    0x000000352034f351, 0x000000352034f351, 0x000000352034f351, 0x000000352034f351,
+    0x000000353034f351, 0x0000004f3034f351, 0x000001032034f351, 0x000001033034f353,
+    0x000000e82d2b4e89, 0x000000e83d2b4e89, 0x000000b43d2b4e89, 0x000001d2ad2b4e89,
+    0x000001d2bd2b4e8b, 0x00000016594cd16c, 0x00000016494cd16c, 0x00000016694cd16d,
+    0x00000016794cd16d, 0x000000cd394cd16d, 0x00000194a94cd16d, 0x00000194b94cd16f,
+    0x000000196b860195, 0x000000197b860195, 0x000000603b860195, 0x000001b83b860197,
+    0x0000006c117896c0, 0x0000006c317896c1, 0x00000089217896c1, 0x00000089217896c1,
+    0x00000089217896c1, 0x00000089217896c1, 0x00000089317896c1, 0x00000117317896c3,
+    0x000000b23e7ebb21, 0x000000eb2e7ebb21, 0x000000eb3e7ebb21, 0x000001e73e7ebb23,
+    0x000000993cb66999, 0x000000662cb66999, 0x000000663cb66999, 0x000001cbacb66999,
+    0x000001cbbcb6699b, 0x0000005353fb1534, 0x0000005363fb1535, 0x0000005373fb1535,
+    0x000000b133fb1535, 0x0000013f23fb1535, 0x0000013f33fb1537, 0x000000800ebe6808,
+    0x000000803ebe6809, 0x000000e62ebe6809, 0x000000e62ebe6809, 0x000000e63ebe6809,
+    0x000001ebbebe680b, 0x0000007f4d1aa7f4, 0x0000007f4d1aa7f4, 0x0000007f7d1aa7f5,
+    0x000000aa2d1aa7f5, 0x000000aa3d1aa7f5, 0x000001d13d1aa7f7, 0x0000008a144608a8,
+    0x0000008a244608a9, 0x0000008a344608a9, 0x00000060344608a9, 0x00000144a44608a9,
+    0x00000144b44608ab, 0x0000006856e28684, 0x0000006856e28684, 0x0000006866e28685,
+    0x0000006866e28685, 0x0000006866e28685, 0x0000006876e28685, 0x0000002836e28685,
+    0x0000016e36e28687, 0x000000810e20f810, 0x000000812e20f811, 0x000000813e20f811,
+    0x0000000f2e20f811, 0x0000000f3e20f811, 0x000001e22e20f811, 0x000001e23e20f813,
+    0x000000e63a8f6e69, 0x000000f62a8f6e69, 0x000000f63a8f6e69, 0x000001a8aa8f6e69,
+    0x000001a8ba8f6e6b, 0x0000006758873674, 0x0000006748873674, 0x0000006778873675,
+    0x0000007338873675, 0x0000018828873675, 0x0000018838873677, 0x000000de29cf9de1,
+    0x000000de39cf9de1, 0x000000f939cf9de1, 0x0000019c39cf9de3, 0x0000000a1a1fb0a0,
+    0x0000000a2a1fb0a1, 0x0000000a2a1fb0a1, 0x0000000a3a1fb0a1, 0x000000fb3a1fb0a1,
+    0x000001a13a1fb0a3, 0x0000003e3c0a23e9, 0x000000a23c0a23e9, 0x000001c0bc0a23eb,
+    0x0000002949c1a294, 0x0000002949c1a294, 0x0000002979c1a295, 0x0000001a29c1a295,
+    0x0000001a29c1a295, 0x0000001a29c1a295, 0x0000001a39c1a295, 0x0000019c29c1a295,
+    0x0000019c39c1a297, 0x0000009731951979, 0x0000005121951979, 0x0000005131951979,
+    0x00000119b195197b, 0x0000006a739256ad, 0x00000025239256ad, 0x00000025339256ad,
+];
+// DOWNR: 240 cycles
+#[rustfmt::skip]
+const DOWNR: &[u64] = &[
+    0x0000003e43ed4454, 0x0000003e53ed4454, 0x0000003e63ed4455, 0x0000003e63ed4455,
+    0x0000003e63ed4455, 0x0000003e63ed4455, 0x0000003e63ed4455, 0x0000003e73ed4455,
+    0x000000d433ed4455, 0x0000014533ed4457, 0x0000003d23d079a1, 0x0000003d23d079a1,
+    0x0000003d23d079a1, 0x0000003d33d079a1, 0x0000000723d079a1, 0x0000000733d079a1,
+    0x0000019a33d079a3, 0x0000002c12c5f390, 0x0000002c32c5f391, 0x0000005f32c5f391,
+    0x0000013932c5f393, 0x0000009b09b41338, 0x0000009b39b41339, 0x0000004139b41339,
+    0x00000133b9b4133b, 0x00000047647817e5, 0x00000047747817e5, 0x00000081247817e5,
+    0x00000081347817e5, 0x0000017e347817e7, 0x00000080380f1969, 0x000000f1380f1969,
+    0x00000196a80f1969, 0x00000196a80f1969, 0x00000196a80f1969, 0x00000196b80f196b,
+    0x000000f26f22a9ed, 0x000000f26f22a9ed, 0x000000f27f22a9ed, 0x0000002a2f22a9ed,
+    0x0000002a3f22a9ed, 0x0000019eaf22a9ed, 0x0000019ebf22a9ef, 0x000000935933a5b4,
+    0x000000935933a5b4, 0x000000937933a5b5, 0x0000003a3933a5b5, 0x0000015b2933a5b5,
+    0x0000015b3933a5b7, 0x000000e13e176a91, 0x000000762e176a91, 0x000000763e176a91,
+    0x000001a92e176a91, 0x000001a93e176a93, 0x0000009909900f50, 0x0000009939900f51,
+    0x0000000029900f51, 0x0000000039900f51, 0x000001f539900f53, 0x0000007c27c7b739,
+    0x0000007c37c7b739, 0x0000007b27c7b739, 0x0000007b27c7b739, 0x0000007b37c7b739,
+    0x00000173b7c7b73b, 0x00000091591627bc, 0x00000091491627bc, 0x00000091791627bd,
+    0x00000062291627bd, 0x00000062391627bd, 0x0000017bb91627bf, 0x000000877875e9a5,
+    0x0000005e3875e9a5, 0x0000019a2875e9a5, 0x0000019a3875e9a7, 0x000000e53e56ab69,
+    0x0000006a2e56ab69, 0x0000006a2e56ab69, 0x0000006a2e56ab69, 0x0000006a2e56ab69,
+    0x0000006a2e56ab69, 0x0000006a2e56ab69, 0x0000006a3e56ab69, 0x000001b6be56ab6b,
+    0x0000002e42ef09d4, 0x0000002e72ef09d5, 0x000000f022ef09d5, 0x000000f032ef09d5,
+    0x0000019d22ef09d5, 0x0000019d32ef09d7, 0x000000cf3cff7551, 0x000000f72cff7551,
+    0x000000f73cff7551, 0x000001552cff7551, 0x000001552cff7551, 0x000001553cff7553,
+    0x000000473479eec9, 0x0000009e3479eec9, 0x000001ecb479eecb, 0x0000007777786915,
+    0x0000008637786915, 0x0000019137786917, 0x000000f13f14ef79, 0x0000004e2f14ef79,
+    0x0000004e3f14ef79, 0x000001f7bf14ef7b, 0x000000cc4cc95dd4, 0x000000cc7cc95dd5,
+    0x000000953cc95dd5, 0x000001dd2cc95dd5, 0x000001dd2cc95dd5, 0x000001dd2cc95dd5,
+    0x000001dd3cc95dd7, 0x000000c72c787711, 0x000000c73c787711, 0x000000873c787711,
+    0x000001712c787711, 0x000001713c787713, 0x000000030034f350, 0x000000032034f351,
+    0x000000032034f351, 0x000000032034f351, 0x000000032034f351, 0x000000032034f351,
+    0x000000033034f351, 0x0000004f3034f351, 0x000001352034f351, 0x000001353034f353,
+    0x000000d22d2b4e89, 0x000000d23d2b4e89, 0x000000b43d2b4e89, 0x000001e8ad2b4e89,
+    0x000001e8bd2b4e8b, 0x00000094594cd16c, 0x00000094494cd16c, 0x00000094694cd16d,
+    0x00000094794cd16d, 0x000000cd394cd16d, 0x00000116a94cd16d, 0x00000116b94cd16f,
+    0x000000b86b860195, 0x000000b87b860195, 0x000000603b860195, 0x000001193b860197,
+    0x00000017117896c0, 0x00000017317896c1, 0x00000089217896c1, 0x00000089217896c1,
+    0x00000089217896c1, 0x00000089217896c1, 0x00000089317896c1, 0x0000016c317896c3,
+    0x000000e73e7ebb21, 0x000000eb2e7ebb21, 0x000000eb3e7ebb21, 0x000001b23e7ebb23,
+    0x000000cb3cb66999, 0x000000662cb66999, 0x000000663cb66999, 0x00000199acb66999,
+    0x00000199bcb6699b, 0x0000003f53fb1534, 0x0000003f63fb1535, 0x0000003f73fb1535,
+    0x000000b133fb1535, 0x0000015323fb1535, 0x0000015333fb1537, 0x000000eb0ebe6808,
+    0x000000eb3ebe6809, 0x000000e62ebe6809, 0x000000e62ebe6809, 0x000000e63ebe6809,
+    0x00000180bebe680b, 0x000000d14d1aa7f4, 0x000000d14d1aa7f4, 0x000000d17d1aa7f5,
+    0x000000aa2d1aa7f5, 0x000000aa3d1aa7f5, 0x0000017f3d1aa7f7, 0x00000044144608a8,
+    0x00000044244608a9, 0x00000044344608a9, 0x00000060344608a9, 0x0000018aa44608a9,
+    0x0000018ab44608ab, 0x0000006e56e28684, 0x0000006e56e28684, 0x0000006e66e28685,
+    0x0000006e66e28685, 0x0000006e66e28685, 0x0000006e76e28685, 0x0000002836e28685,
+    0x0000016836e28687, 0x000000e20e20f810, 0x000000e22e20f811, 0x000000e23e20f811,
+    0x0000000f2e20f811, 0x0000000f3e20f811, 0x000001812e20f811, 0x000001813e20f813,
+    0x000000a83a8f6e69, 0x000000f62a8f6e69, 0x000000f63a8f6e69, 0x000001e6aa8f6e69,
+    0x000001e6ba8f6e6b, 0x0000008858873674, 0x0000008848873674, 0x0000008878873675,
+    0x0000007338873675, 0x0000016728873675, 0x0000016738873677, 0x0000009c29cf9de1,
+    0x0000009c39cf9de1, 0x000000f939cf9de1, 0x000001de39cf9de3, 0x000000a11a1fb0a0,
+    0x000000a12a1fb0a1, 0x000000a12a1fb0a1, 0x000000a13a1fb0a1, 0x000000fb3a1fb0a1,
+    0x0000010a3a1fb0a3, 0x000000c03c0a23e9, 0x000000a23c0a23e9, 0x0000013ebc0a23eb,
+    0x0000009c49c1a294, 0x0000009c49c1a294, 0x0000009c79c1a295, 0x0000001a29c1a295,
+    0x0000001a29c1a295, 0x0000001a29c1a295, 0x0000001a39c1a295, 0x0000012929c1a295,
+    0x0000012939c1a297, 0x0000001931951979, 0x0000005121951979, 0x0000005131951979,
+    0x00000197b195197b, 0x00000039739256ad, 0x00000025239256ad, 0x00000025339256ad,
+];
+// UNPACK: 240 cycles
+#[rustfmt::skip]
+const UNPACK: &[u64] = &[
+    0x0000d006d0201005, 0x0000d006d0201005, 0x0000d007d0201005, 0x0000d013d0201005,
+    0x0000d022d0201005, 0x0000d023d0201007, 0x0000d033d0504031, 0x0000d043d0504031,
+    0x0000d053d0504033, 0x0000d063d0807069, 0x0000d073d0807069, 0x0000d08bd080706b,
+    0x0000a097a0b0a09d, 0x0000a0a3a0b0a09d, 0x0000a0bba0b0a09f, 0x000000c600e0d0c5,
+    0x000000c700e0d0c5, 0x000000d300e0d0c5, 0x000000e200e0d0c5, 0x000000e300e0d0c7,
+    0x000000f0011100f8, 0x000000f2011100f9, 0x000000f3011100f9, 0x00000102011100f9,
+    0x00000103011100f9, 0x0000011b011100fb, 0x0000812781413125, 0x0000813381413125,
+    0x0000814281413125, 0x0000814281413125, 0x0000814281413125, 0x0000814281413125,
+    0x0000814381413127, 0x0000815381716159, 0x0000816381716159, 0x0000817b8171615b,
+    0x0000e185e1a19184, 0x0000e185e1a19184, 0x0000e186e1a19185, 0x0000e186e1a19185,
+    0x0000e187e1a19185, 0x0000e193e1a19185, 0x0000e1a3e1a19187, 0x0000e1b2e1d1c1b1,
+    0x0000e1b2e1d1c1b1, 0x0000e1b2e1d1c1b1, 0x0000e1b3e1d1c1b1, 0x0000e1c3e1d1c1b1,
+    0x0000e1d3e1d1c1b3, 0x0000e1e1e201f1e0, 0x0000e1e3e201f1e1, 0x0000e1f3e201f1e1,
+    0x0000e203e201f1e3, 0x0000e210e2322218, 0x0000e212e2322219, 0x0000e213e2322219,
+    0x0000e223e2322219, 0x0000e23be232221b, 0x000052445262524c, 0x000052465262524d,
+    0x000052465262524d, 0x000052475262524d, 0x000052525262524d, 0x000052535262524d,
+    0x0000526b5262524f, 0x0000227522928274, 0x0000227622928275, 0x0000227622928275,
+    0x0000227722928275, 0x0000228322928275, 0x0000229222928275, 0x0000229322928277,
+    0x000022a022c2b2a0, 0x000022a322c2b2a1, 0x000022b322c2b2a1, 0x000022c222c2b2a1,
+    0x000022c222c2b2a1, 0x000022c222c2b2a1, 0x000022c222c2b2a1, 0x000022c322c2b2a3,
+    0x000022d122f2e2d8, 0x000022d322f2e2d9, 0x000022e322f2e2d9, 0x000022fb22f2e2db,
+    0x0000530653231305, 0x0000530753231305, 0x0000531353231305, 0x0000532253231305,
+    0x0000532353231307, 0x0000533053534330, 0x0000533253534331, 0x0000533353534331,
+    0x0000534253534331, 0x0000534353534331, 0x0000535253534331, 0x0000535353534333,
+    0x0000536253837361, 0x0000536353837361, 0x0000537353837361, 0x0000538353837363,
+    0x0000539353b3a399, 0x000053a253b3a399, 0x000053a353b3a399, 0x000053bb53b3a39b,
+    0x0000d3c7d3e3d3c5, 0x0000d3d3d3e3d3c5, 0x0000d3e3d3e3d3c7, 0x0000d3f1d41403f0,
+    0x0000d3f3d41403f1, 0x0000d403d41403f1, 0x0000d413d41403f3, 0x0000d420d4443420,
+    0x0000d422d4443421, 0x0000d423d4443421, 0x0000d433d4443421, 0x0000d443d4443423,
+    0x0000d450d4746458, 0x0000d453d4746459, 0x0000d462d4746459, 0x0000d462d4746459,
+    0x0000d462d4746459, 0x0000d462d4746459, 0x0000d462d4746459, 0x0000d463d4746459,
+    0x0000d47ad4746459, 0x0000d47ad4746459, 0x0000d47bd474645b, 0x0000648464a49484,
+    0x0000648664a49485, 0x0000648764a49485, 0x0000649364a49485, 0x000064a264a49485,
+    0x000064a364a49487, 0x000064b364d4c4b9, 0x000064c264d4c4b9, 0x000064c264d4c4b9,
+    0x000064c364d4c4b9, 0x000064da64d4c4b9, 0x000064da64d4c4b9, 0x000064db64d4c4bb,
+    0x000074e67504f4e5, 0x000074e77504f4e5, 0x000074f37504f4e5, 0x000075027504f4e5,
+    0x000075027504f4e5, 0x000075027504f4e5, 0x000075037504f4e7, 0x0000751375352519,
+    0x0000752375352519, 0x0000753a75352519, 0x0000753b7535251b, 0x0000054505655544,
+    0x0000054705655545, 0x0000055305655545, 0x0000056205655545, 0x0000056305655547,
+    0x0000057005958578, 0x0000057205958579, 0x0000057205958579, 0x0000057205958579,
+    0x0000057305958579, 0x0000058305958579, 0x0000059b0595857b, 0x000045a745c5b5a5,
+    0x000045b345c5b5a5, 0x000045c245c5b5a5, 0x000045c245c5b5a5, 0x000045c245c5b5a5,
+    0x000045c245c5b5a5, 0x000045c245c5b5a5, 0x000045c245c5b5a5, 0x000045c345c5b5a7,
+    0x000045d145f5e5d0, 0x000045d245f5e5d1, 0x000045d245f5e5d1, 0x000045d345f5e5d1,
+    0x000045e345f5e5d1, 0x000045f345f5e5d3, 0x0000460046261600, 0x0000460246261601,
+    0x0000460246261601, 0x0000460346261601, 0x0000461346261601, 0x0000462346261603,
+    0x0000463046564638, 0x0000463346564639, 0x0000464246564639, 0x0000464246564639,
+    0x0000464346564639, 0x0000465b4656463b, 0x0000c667c686766d, 0x0000c673c686766d,
+    0x0000c68ac686766d, 0x0000c68bc686766f, 0x0000b695b6b6a694, 0x0000b697b6b6a695,
+    0x0000b6a2b6b6a695, 0x0000b6a2b6b6a695, 0x0000b6a3b6b6a695, 0x0000b6b3b6b6a697,
+    0x0000b6c3b6e6d6c1, 0x0000b6d3b6e6d6c1, 0x0000b6e3b6e6d6c3, 0x0000b6f1b71706f0,
+    0x0000b6f3b71706f1, 0x0000b702b71706f1, 0x0000b702b71706f1, 0x0000b703b71706f1,
+    0x0000b713b71706f3, 0x0000b723b7473729, 0x0000b733b7473729, 0x0000b74bb747372b,
+    0x000067566777675d, 0x000067566777675d, 0x000067576777675d, 0x000067636777675d,
+    0x0000677a6777675d, 0x0000677a6777675d, 0x0000677b6777675f, 0x0000778577a79784,
+    0x0000778577a79784, 0x0000778777a79785, 0x0000779377a79785, 0x000077a377a79787,
+    0x000077b377d7c7b1, 0x000077c377d7c7b1, 0x000077d277d7c7b1, 0x000077d377d7c7b3,
+    0x000077e17807f7e0, 0x000077e37807f7e1, 0x000077f27807f7e1, 0x000077f37807f7e1,
+    0x000078037807f7e3, 0x0000781378382819, 0x0000782378382819, 0x0000783a78382819,
+    0x0000783a78382819, 0x0000783a78382819, 0x0000783b7838281b, 0x0000f844f868584c,
+];
+// UNPACKR: 240 cycles
+#[rustfmt::skip]
+const UNPACKR: &[u64] = &[
+    0x0000d026d0201005, 0x0000d026d0201005, 0x0000d027d0201005, 0x0000d013d0201005,
+    0x0000d002d0201005, 0x0000d003d0201007, 0x0000d053d0504031, 0x0000d043d0504031,
+    0x0000d033d0504033, 0x0000d083d0807069, 0x0000d073d0807069, 0x0000d06bd080706b,
+    0x0000a0b7a0b0a09d, 0x0000a0a3a0b0a09d, 0x0000a09ba0b0a09f, 0x000000e600e0d0c5,
+    0x000000e700e0d0c5, 0x000000d300e0d0c5, 0x000000c200e0d0c5, 0x000000c300e0d0c7,
+    0x00000110011100f8, 0x00000112011100f9, 0x00000113011100f9, 0x00000102011100f9,
+    0x00000103011100f9, 0x000000fb011100fb, 0x0000814781413125, 0x0000813381413125,
+    0x0000812281413125, 0x0000812281413125, 0x0000812281413125, 0x0000812281413125,
+    0x0000812381413127, 0x0000817381716159, 0x0000816381716159, 0x0000815b8171615b,
+    0x0000e1a5e1a19184, 0x0000e1a5e1a19184, 0x0000e1a6e1a19185, 0x0000e1a6e1a19185,
+    0x0000e1a7e1a19185, 0x0000e193e1a19185, 0x0000e183e1a19187, 0x0000e1d2e1d1c1b1,
+    0x0000e1d2e1d1c1b1, 0x0000e1d2e1d1c1b1, 0x0000e1d3e1d1c1b1, 0x0000e1c3e1d1c1b1,
+    0x0000e1b3e1d1c1b3, 0x0000e201e201f1e0, 0x0000e203e201f1e1, 0x0000e1f3e201f1e1,
+    0x0000e1e3e201f1e3, 0x0000e230e2322218, 0x0000e232e2322219, 0x0000e233e2322219,
+    0x0000e223e2322219, 0x0000e21be232221b, 0x000052645262524c, 0x000052665262524d,
+    0x000052665262524d, 0x000052675262524d, 0x000052525262524d, 0x000052535262524d,
+    0x0000524b5262524f, 0x0000229522928274, 0x0000229622928275, 0x0000229622928275,
+    0x0000229722928275, 0x0000228322928275, 0x0000227222928275, 0x0000227322928277,
+    0x000022c022c2b2a0, 0x000022c322c2b2a1, 0x000022b322c2b2a1, 0x000022a222c2b2a1,
+    0x000022a222c2b2a1, 0x000022a222c2b2a1, 0x000022a222c2b2a1, 0x000022a322c2b2a3,
+    0x000022f122f2e2d8, 0x000022f322f2e2d9, 0x000022e322f2e2d9, 0x000022db22f2e2db,
+    0x0000532653231305, 0x0000532753231305, 0x0000531353231305, 0x0000530253231305,
+    0x0000530353231307, 0x0000535053534330, 0x0000535253534331, 0x0000535353534331,
+    0x0000534253534331, 0x0000534353534331, 0x0000533253534331, 0x0000533353534333,
+    0x0000538253837361, 0x0000538353837361, 0x0000537353837361, 0x0000536353837363,
+    0x000053b353b3a399, 0x000053a253b3a399, 0x000053a353b3a399, 0x0000539b53b3a39b,
+    0x0000d3e7d3e3d3c5, 0x0000d3d3d3e3d3c5, 0x0000d3c3d3e3d3c7, 0x0000d411d41403f0,
+    0x0000d413d41403f1, 0x0000d403d41403f1, 0x0000d3f3d41403f3, 0x0000d440d4443420,
+    0x0000d442d4443421, 0x0000d443d4443421, 0x0000d433d4443421, 0x0000d423d4443423,
+    0x0000d470d4746458, 0x0000d473d4746459, 0x0000d462d4746459, 0x0000d462d4746459,
+    0x0000d462d4746459, 0x0000d462d4746459, 0x0000d462d4746459, 0x0000d463d4746459,
+    0x0000d45ad4746459, 0x0000d45ad4746459, 0x0000d45bd474645b, 0x000064a464a49484,
+    0x000064a664a49485, 0x000064a764a49485, 0x0000649364a49485, 0x0000648264a49485,
+    0x0000648364a49487, 0x000064d364d4c4b9, 0x000064c264d4c4b9, 0x000064c264d4c4b9,
+    0x000064c364d4c4b9, 0x000064ba64d4c4b9, 0x000064ba64d4c4b9, 0x000064bb64d4c4bb,
+    0x000075067504f4e5, 0x000075077504f4e5, 0x000074f37504f4e5, 0x000074e27504f4e5,
+    0x000074e27504f4e5, 0x000074e27504f4e5, 0x000074e37504f4e7, 0x0000753375352519,
+    0x0000752375352519, 0x0000751a75352519, 0x0000751b7535251b, 0x0000056505655544,
+    0x0000056705655545, 0x0000055305655545, 0x0000054205655545, 0x0000054305655547,
+    0x0000059005958578, 0x0000059205958579, 0x0000059205958579, 0x0000059205958579,
+    0x0000059305958579, 0x0000058305958579, 0x0000057b0595857b, 0x000045c745c5b5a5,
+    0x000045b345c5b5a5, 0x000045a245c5b5a5, 0x000045a245c5b5a5, 0x000045a245c5b5a5,
+    0x000045a245c5b5a5, 0x000045a245c5b5a5, 0x000045a245c5b5a5, 0x000045a345c5b5a7,
+    0x000045f145f5e5d0, 0x000045f245f5e5d1, 0x000045f245f5e5d1, 0x000045f345f5e5d1,
+    0x000045e345f5e5d1, 0x000045d345f5e5d3, 0x0000462046261600, 0x0000462246261601,
+    0x0000462246261601, 0x0000462346261601, 0x0000461346261601, 0x0000460346261603,
+    0x0000465046564638, 0x0000465346564639, 0x0000464246564639, 0x0000464246564639,
+    0x0000464346564639, 0x0000463b4656463b, 0x0000c687c686766d, 0x0000c673c686766d,
+    0x0000c66ac686766d, 0x0000c66bc686766f, 0x0000b6b5b6b6a694, 0x0000b6b7b6b6a695,
+    0x0000b6a2b6b6a695, 0x0000b6a2b6b6a695, 0x0000b6a3b6b6a695, 0x0000b693b6b6a697,
+    0x0000b6e3b6e6d6c1, 0x0000b6d3b6e6d6c1, 0x0000b6c3b6e6d6c3, 0x0000b711b71706f0,
+    0x0000b713b71706f1, 0x0000b702b71706f1, 0x0000b702b71706f1, 0x0000b703b71706f1,
+    0x0000b6f3b71706f3, 0x0000b743b7473729, 0x0000b733b7473729, 0x0000b72bb747372b,
+    0x000067766777675d, 0x000067766777675d, 0x000067776777675d, 0x000067636777675d,
+    0x0000675a6777675d, 0x0000675a6777675d, 0x0000675b6777675f, 0x000077a577a79784,
+    0x000077a577a79784, 0x000077a777a79785, 0x0000779377a79785, 0x0000778377a79787,
+    0x000077d377d7c7b1, 0x000077c377d7c7b1, 0x000077b277d7c7b1, 0x000077b377d7c7b3,
+    0x000078017807f7e0, 0x000078037807f7e1, 0x000077f27807f7e1, 0x000077f37807f7e1,
+    0x000077e37807f7e3, 0x0000783378382819, 0x0000782378382819, 0x0000781a78382819,
+    0x0000781a78382819, 0x0000781a78382819, 0x0000781b7838281b, 0x0000f864f868584c,
 ];

@@ -89,7 +89,11 @@
 //! # `prim_fifo_sync` contract (E for `DEPTH >= 1`)
 //!
 //! `PrimFifoSyncCL<W, DEPTH, PASS, OUTPUT_ZERO, SECURE>` maps
-//! `Width/Pass/Depth/OutputZeroIfEmpty/Secure` in order.
+//! upstream `Width` to `W`, `Depth` to `DEPTH`, `Pass` to
+//! `PASS`, `OutputZeroIfEmpty` to `OUTPUT_ZERO`, and `Secure`
+//! to `SECURE`. Note the declared order puts `DEPTH` before
+//! `PASS`, unlike the upstream parameter order
+//! (`Width/Pass/Depth/OutputZeroIfEmpty/Secure`).
 //! `NeverClears` is not a parameter: it only asserts `clr_i`
 //! stays low, so tying `clr()` unused is the same design.
 //!

@@ -9,7 +9,10 @@
 
 use ratchet::{bind, Bits, Caller, Sim};
 use ratchet_stdlib::replacement::pure;
-use ratchet_stdlib::replacement::{PseudoLruCL, ReorderEnq, ReorderQueueCamCL, TrueLruCL};
+use ratchet_stdlib::replacement::{
+    PseudoLruCL, ReorderEnq, ReorderQueueCamCL, SeqPlruCL, SeqPlruUpdate, SetAssocAccess,
+    SetAssocLruCL, TrueLruCL,
+};
 
 // ============================ LRU stateful replay ============================
 
@@ -590,6 +593,360 @@ fn randomized_reorder_golden_and_seed() {
         assert_eq!(obs, run_roq(&stim, Some(42)), "sched-seed invariance");
         assert_eq!(obs, run_roq(&stim, Some(7)), "sched-seed invariance");
     }
+}
+
+// ============================ SeqPLRU ============================
+
+struct SeqH<const SETS: usize, const WAYS: usize> {
+    sim: Sim,
+    access: Caller<u32, ()>,
+    update: Caller<SeqPlruUpdate, ()>,
+    way: Caller<(), u32>,
+    cur: Caller<(), Bits<32>>,
+}
+
+impl<const SETS: usize, const WAYS: usize> SeqH<SETS, WAYS> {
+    fn new(seed: Option<u64>) -> Self {
+        let mut sim = Sim::new();
+        if let Some(seed) = seed {
+            sim.set_sched_seed(seed);
+        }
+        let dut = sim.add(SeqPlruCL::<SETS, WAYS>::construct());
+        let mut access = Caller::unbound();
+        bind(&mut access, &dut, SeqPlruCL::<SETS, WAYS>::access_ref());
+        let mut update = Caller::unbound();
+        bind(&mut update, &dut, SeqPlruCL::<SETS, WAYS>::update_ref());
+        let mut way = Caller::unbound();
+        bind(&mut way, &dut, SeqPlruCL::<SETS, WAYS>::way_ref());
+        let mut cur = Caller::unbound();
+        bind(&mut cur, &dut, SeqPlruCL::<SETS, WAYS>::current_state_ref());
+        sim.declare_external(&access);
+        sim.declare_external(&update);
+        sim.declare_external(&way);
+        sim.declare_external(&cur);
+        sim.elaborate().expect("elaborate SeqPlruCL");
+        SeqH { sim, access, update, way, cur }
+    }
+
+    /// One cycle: observe (way, current_state), then present
+    /// the optional access / update.
+    fn cycle(
+        &mut self,
+        access: Option<u32>,
+        update: Option<SeqPlruUpdate>,
+    ) -> (u32, u32) {
+        let mut obs = (0u32, 0u32);
+        let access_c = &self.access;
+        let update_c = &self.update;
+        let way_c = &self.way;
+        let cur_c = &self.cur;
+        self.sim.tick_with(|| {
+            obs.0 = way_c.try_call(()).expect("way query");
+            obs.1 = cur_c.try_call(()).expect("current_state query").to_u64() as u32;
+            if let Some(set) = access {
+                assert!(access_c.try_call(set).is_some(), "access accepted");
+            }
+            if let Some(msg) = update {
+                assert!(update_c.try_call(msg).is_some(), "update accepted");
+            }
+        });
+        obs
+    }
+}
+
+fn seq_update(valid: bool, hit: bool, set: u32, way: u32) -> SeqPlruUpdate {
+    SeqPlruUpdate { valid, hit, set, way }
+}
+
+#[test]
+fn directed_seq_plru_latency_update_and_hazard() {
+    let mut h = SeqH::<4, 4>::new(None);
+    // Cycle 0: reset current_state = 0, victim way 0.
+    // access(0) lands at the edge, not combinationally.
+    assert_eq!(h.cycle(Some(0), None), (0, 0));
+    // Cycle 1: current_state = state[0] = 0. Miss update
+    // writes plru_next(0, victim 0) = 0b101 to set 0, and a
+    // same-cycle access(0) captures the pre-write state 0
+    // (read-under-write = old, no bypass).
+    assert_eq!(
+        h.cycle(Some(0), Some(seq_update(true, false, 0, 0))),
+        (0, 0)
+    );
+    // Cycle 2: stale current_state 0 / victim 0, where the
+    // fresh state 0b101 would give victim 2. A hit update
+    // for way 2 computed from the stale state writes
+    // plru_next(0, 2) = 0b010, losing the cycle-1 update
+    // (fresh would be plru_next(0b101, 2) = 0b011).
+    // access(0) this cycle captures state[0] = 0b101.
+    assert_eq!(
+        h.cycle(Some(0), Some(seq_update(true, true, 0, 2))),
+        (0, 0),
+        "same-set back-to-back access sees stale state"
+    );
+    // Cycle 3: current_state = 0b101, victim 2.
+    // valid = false writes nothing; access(0) captures the
+    // cycle-2 write 0b010.
+    assert_eq!(
+        h.cycle(Some(0), Some(seq_update(false, true, 0, 3))),
+        (2, 0b101)
+    );
+    // Cycle 4: current_state = 0b010 (first update lost),
+    // victim 0. No access: current_state holds next cycle.
+    assert_eq!(h.cycle(None, None), (0, 0b010));
+    assert_eq!(h.cycle(None, None), (0, 0b010), "current_state holds");
+    // Set isolation: set 1 was never written.
+    assert_eq!(h.cycle(Some(1), None), (0, 0b010));
+    assert_eq!(h.cycle(None, None), (0, 0), "set 1 still reset state");
+}
+
+#[test]
+fn randomized_seq_plru_golden_and_seed() {
+    // Golden model of the module-doc contract, built on the
+    // SV-verified pure helpers. Non-power-of-two sets/ways.
+    fn run(seed: Option<u64>, stim_seed: u64) -> Vec<(u32, u32)> {
+        let mut h = SeqH::<5, 5>::new(seed);
+        let mut rng = Lcg(stim_seed);
+        let mut mem = [Bits::<32>::ZERO; 5];
+        let mut cur = Bits::<32>::ZERO;
+        let mut obs = Vec::new();
+        for cyc in 0..500 {
+            let access = if rng.next() % 100 < 70 {
+                Some((rng.next() % 5) as u32)
+            } else {
+                None
+            };
+            let update = if rng.next() % 100 < 70 {
+                Some(seq_update(
+                    rng.next() % 100 < 80,
+                    rng.next() % 2 == 0,
+                    (rng.next() % 5) as u32,
+                    (rng.next() % 8) as u32,
+                ))
+            } else {
+                None
+            };
+            let expected = (
+                pure::plru_way::<5>(cur),
+                cur.to_u64() as u32,
+            );
+            let got = h.cycle(access, update);
+            assert_eq!(got, expected, "cycle {cyc}");
+            obs.push(got);
+            // Golden edge: capture pre-write, then write.
+            let captured = access.map(|set| mem[set as usize]);
+            if let Some(msg) = update {
+                if msg.valid {
+                    let touch = if msg.hit {
+                        msg.way
+                    } else {
+                        pure::plru_way::<5>(cur)
+                    };
+                    mem[msg.set as usize] = pure::plru_next::<5>(cur, touch);
+                }
+            }
+            if let Some(v) = captured {
+                cur = v;
+            }
+        }
+        obs
+    }
+    let obs = run(None, 20261223);
+    assert_eq!(obs, run(Some(42), 20261223), "sched-seed invariance");
+    assert_eq!(obs, run(Some(7), 20261223), "sched-seed invariance");
+    run(None, 99);
+}
+
+// ============================ SetAssocLRU ============================
+
+struct SetAssocH<const SETS: usize, const WAYS: usize, const PLRU: bool, const LANES: usize> {
+    sim: Sim,
+    access: Caller<SetAssocAccess, ()>,
+    lanes: Vec<Caller<Option<SetAssocAccess>, ()>>,
+    way: Caller<u32, u32>,
+    state: Caller<u32, Bits<32>>,
+}
+
+impl<const SETS: usize, const WAYS: usize, const PLRU: bool, const LANES: usize>
+    SetAssocH<SETS, WAYS, PLRU, LANES>
+{
+    fn new(seed: Option<u64>) -> Self {
+        let mut sim = Sim::new();
+        if let Some(seed) = seed {
+            sim.set_sched_seed(seed);
+        }
+        let dut = sim.add(SetAssocLruCL::<SETS, WAYS, PLRU, LANES>::construct());
+        let mut access = Caller::unbound();
+        bind(
+            &mut access,
+            &dut,
+            SetAssocLruCL::<SETS, WAYS, PLRU, LANES>::access_ref(),
+        );
+        let mut lanes = Vec::new();
+        for i in 0..LANES {
+            let mut lane = Caller::unbound();
+            bind(
+                &mut lane,
+                &dut,
+                SetAssocLruCL::<SETS, WAYS, PLRU, LANES>::access_lane_ref(i),
+            );
+            lanes.push(lane);
+        }
+        let mut way = Caller::unbound();
+        bind(
+            &mut way,
+            &dut,
+            SetAssocLruCL::<SETS, WAYS, PLRU, LANES>::way_ref(),
+        );
+        let mut state = Caller::unbound();
+        bind(
+            &mut state,
+            &dut,
+            SetAssocLruCL::<SETS, WAYS, PLRU, LANES>::state_read_ref(),
+        );
+        sim.declare_external(&access);
+        for lane in &lanes {
+            sim.declare_external(lane);
+        }
+        sim.declare_external(&way);
+        sim.declare_external(&state);
+        sim.elaborate().expect("elaborate SetAssocLruCL");
+        SetAssocH { sim, access, lanes, way, state }
+    }
+
+    /// One cycle: observe (way(query), state_read(query)),
+    /// then present the optional single access and lanes.
+    fn cycle(
+        &mut self,
+        query: u32,
+        access: Option<SetAssocAccess>,
+        lanes: &[Option<SetAssocAccess>],
+    ) -> (u32, u32) {
+        assert_eq!(lanes.len(), LANES);
+        let mut obs = (0u32, 0u32);
+        let access_c = &self.access;
+        let lanes_c = &self.lanes;
+        let way_c = &self.way;
+        let state_c = &self.state;
+        self.sim.tick_with(|| {
+            obs.0 = way_c.try_call(query).expect("way query");
+            obs.1 = state_c.try_call(query).expect("state query").to_u64() as u32;
+            if let Some(msg) = access {
+                assert!(access_c.try_call(msg).is_some(), "access accepted");
+            }
+            for (i, lane) in lanes.iter().enumerate() {
+                assert!(
+                    lanes_c[i].try_call(*lane).is_some(),
+                    "lane {i} accepted"
+                );
+            }
+        });
+        obs
+    }
+}
+
+fn sa(set: u32, touch_way: u32) -> SetAssocAccess {
+    SetAssocAccess { set, touch_way }
+}
+
+#[test]
+fn directed_set_assoc_plru_and_lru() {
+    // PLRU: single access folds before the lane touches
+    // (pinned order); invalid lane is a no-op; way() in the
+    // access cycle is the pre-access victim.
+    let mut h = SetAssocH::<2, 4, true, 3>::new(None);
+    let obs = h.cycle(
+        0,
+        Some(sa(0, 0)),
+        &[Some(sa(0, 2)), None, Some(sa(1, 3))],
+    );
+    assert_eq!(obs, (0, 0), "pre-access victim/state");
+    // set 0: plru_next(plru_next(0, 0) = 0b101, 2) = 0b011,
+    // victim 1. set 1: plru_next(0, 3) = 0, victim 0.
+    assert_eq!(h.cycle(0, None, &[None, None, None]), (1, 0b011));
+    assert_eq!(h.cycle(1, None, &[None, None, None]), (0, 0));
+
+    // TrueLRU: reset victim is the highest way; two lanes
+    // touching the same set fold in lane order (3 then 0),
+    // leaving way 2 the victim.
+    let mut h = SetAssocH::<2, 4, false, 3>::new(None);
+    let obs = h.cycle(0, None, &[Some(sa(0, 3)), Some(sa(0, 0)), None]);
+    assert_eq!(obs, (3, 0), "reset victim is highest way");
+    let expected_state = pure::lru_next::<4>(
+        pure::lru_next::<4>(Bits::<32>::ZERO, 3),
+        0,
+    )
+    .to_u64() as u32;
+    assert_eq!(
+        h.cycle(0, None, &[None, None, None]),
+        (2, expected_state)
+    );
+    assert_eq!(h.cycle(1, None, &[None, None, None]), (3, 0));
+}
+
+#[test]
+fn randomized_set_assoc_golden_and_seed() {
+    fn run<const SETS: usize, const WAYS: usize, const PLRU: bool>(
+        seed: Option<u64>,
+        stim_seed: u64,
+    ) -> Vec<(u32, u32)> {
+        let mut h = SetAssocH::<SETS, WAYS, PLRU, 3>::new(seed);
+        let mut rng = Lcg(stim_seed);
+        let mut mem = vec![Bits::<32>::ZERO; SETS];
+        let mut obs = Vec::new();
+        for cyc in 0..500 {
+            let query = (rng.next() % SETS as u64) as u32;
+            let access = if rng.next() % 100 < 40 {
+                Some(sa(
+                    (rng.next() % SETS as u64) as u32,
+                    (rng.next() % 8) as u32,
+                ))
+            } else {
+                None
+            };
+            let mut lanes = [None; 3];
+            for lane in lanes.iter_mut() {
+                if rng.next() % 100 < 60 {
+                    *lane = Some(sa(
+                        (rng.next() % SETS as u64) as u32,
+                        (rng.next() % 8) as u32,
+                    ));
+                }
+            }
+            let q = mem[query as usize];
+            let expected = (
+                if PLRU {
+                    pure::plru_way::<WAYS>(q)
+                } else {
+                    pure::lru_way::<WAYS>(q)
+                },
+                q.to_u64() as u32,
+            );
+            let got = h.cycle(query, access, &lanes);
+            assert_eq!(got, expected, "PLRU={PLRU} cycle {cyc}");
+            obs.push(got);
+            // Golden edge: single first, then lane fold.
+            let apply = |mem: &mut Vec<Bits<32>>, msg: SetAssocAccess| {
+                let s = msg.set as usize;
+                mem[s] = if PLRU {
+                    pure::plru_next::<WAYS>(mem[s], msg.touch_way)
+                } else {
+                    pure::lru_next::<WAYS>(mem[s], msg.touch_way)
+                };
+            };
+            if let Some(msg) = access {
+                apply(&mut mem, msg);
+            }
+            for lane in lanes.iter().flatten() {
+                apply(&mut mem, *lane);
+            }
+        }
+        obs
+    }
+    // Non-power-of-two sets/ways for PLRU; TrueLRU ways cap.
+    let obs = run::<5, 5, true>(None, 20261223);
+    assert_eq!(obs, run::<5, 5, true>(Some(42), 20261223), "sched-seed invariance");
+    run::<3, 4, false>(None, 99);
+    run::<4, 8, false>(None, 7);
 }
 
 // ============================ firtool SV fixtures ============================

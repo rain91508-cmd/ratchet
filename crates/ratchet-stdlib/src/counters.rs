@@ -38,7 +38,10 @@
 //!   value is visible from the next cycle — the same edge timing as
 //!   the SV/Chisel registers. No `step` call in a cycle = hold
 //!   (enable low), except `WrapCounterCL` where it also means the
-//!   wrap return is simply not observed that cycle.
+//!   wrap return is simply not observed that cycle. Ready class E under
+//!   this mapping: no ready signal upstream to mask — `step` is always
+//!   accepted once per cycle and outputs are registered, cycle-exact
+//!   (replay-exact for the cc forms; source-read spec for `WrapCounterCL`).
 //! - Reset is the CL state default (all-zero / range head), applied
 //!   synchronously under edge-aligned reset (synth D9); the SV async
 //!   active-low `rst_ni` has no separate port.

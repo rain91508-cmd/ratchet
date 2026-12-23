@@ -107,8 +107,7 @@ combinations in F and D; (3) randomized F/D vectors against host
 `f32`/`f64` arithmetic (RNE) for conversions, plus F→D→F
 round-trip cross-checks. No SAT miter: the pure helpers have no SV
 emission yet, and exhaustive-H plus exact-golden sampling is the
-stronger judge at these widths. Result: 5/5 tests pass (verified
-at this revision; the module header defers to the tranche report).
+stronger judge at these widths. Result: 5/5 tests pass.
 
 ## Source / license
 
