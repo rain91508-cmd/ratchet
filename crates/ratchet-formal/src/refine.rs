@@ -189,14 +189,71 @@ pub fn emit_miter(
     signals: &[VersionSignal],
     invariant: Option<&Expr>,
 ) -> Result<Miter, String> {
-    let ts = &enc.ts;
+    // Ghost state (Tier 2) has no SV counterpart: the miter
+    // refines observable behavior only, so ghost leaves and
+    // their update assignments are excluded from the
+    // reference module (named note). Model code cannot read
+    // ghost, so no observable expression mentions it; an
+    // invariant that does refuses by name, like monitor
+    // binding.
+    let mentions_ghost = |e: &Expr| -> bool {
+        if enc.ghost_leaves.is_empty() {
+            return false;
+        }
+        let mut vars = BTreeMap::new();
+        e.free_vars(&mut vars);
+        vars.keys().any(|n| {
+            let base = n.split(['#', '@']).next().unwrap_or(n);
+            enc.ghost_leaves.iter().any(|g| g == base)
+        })
+    };
+    if let Some(inv) = invariant {
+        if mentions_ghost(inv) {
+            return Err(format!(
+                "{}: invariant mentions ghost leaf (refused by name; ghost has no SV counterpart)",
+                enc.ts.name
+            ));
+        }
+    }
+    let mut filtered = enc.ts.clone();
+    let mut ghost_notes: Vec<String> = Vec::new();
+    if !enc.ghost_leaves.is_empty() {
+        let is_ghost = |name: &str| {
+            let base = name.split('#').next().unwrap_or(name);
+            enc.ghost_leaves.iter().any(|g| g == base)
+        };
+        filtered.state.retain(|v| !is_ghost(&v.name));
+        filtered.init.retain(|(n, _)| !is_ghost(n));
+        filtered.next_state.retain(|(n, _)| !is_ghost(n));
+        filtered.post_commit.retain(|(n, _)| !is_ghost(n));
+        filtered.step.retain(|a| !is_ghost(&a.target));
+        filtered.leaves.retain(|n, _| !is_ghost(n));
+        let before = filtered.constraints.len();
+        filtered.constraints.retain(|c| !mentions_ghost(c));
+        let dropped_c = before - filtered.constraints.len();
+        let before = filtered.obligations.len();
+        filtered.obligations.retain(|(_, e)| !mentions_ghost(e));
+        let dropped_o = before - filtered.obligations.len();
+        if filtered
+            .auto_invariant
+            .as_ref()
+            .is_some_and(|e| mentions_ghost(e))
+        {
+            filtered.auto_invariant = None;
+        }
+        ghost_notes.push(format!(
+            "ghost leaves {:?} excluded from refinement (no SV counterpart); {} ghost constraints, {} ghost obligations dropped",
+            enc.ghost_leaves, dropped_c, dropped_o
+        ));
+    }
+    let ts = &filtered;
     if ts.post_commit.is_empty() {
         return Err(format!(
             "{}: transition system has no post-COMMIT snapshot (refused by name)",
             ts.name
         ));
     }
-    let mut notes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = ghost_notes;
     // Step wire widths (Int targets take the leaf's v width).
     let mut widths: BTreeMap<String, u32> = BTreeMap::new();
     for a in &ts.step {

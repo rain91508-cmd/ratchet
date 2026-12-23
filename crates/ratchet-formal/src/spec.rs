@@ -1,5 +1,6 @@
-//! Spec reuse: `#[spec]` pure predicate helpers (bool
-//! return only) callable from `#[requires]` / `#[ensures]` /
+//! Spec reuse: `#[spec]` pure helpers (bool predicate or
+//! integer value return) callable from `#[requires]` /
+//! `#[ensures]` /
 //! invariant / property predicates. Tier 1 expanded them at
 //! census time; Tier 2 makes closed specs (body roots only
 //! parameters, other specs, const parameters) named formal
@@ -31,8 +32,9 @@
 //! capped. After expansion the existing fragment validation
 //! runs unchanged, so an out-of-fragment body (division,
 //! non-spec calls, dynamic index) refuses at the use site
-//! naming the spec. Value-returning specs are Tier 2 and
-//! refuse by name here.
+//! naming the spec. Value-returning specs (integer return)
+//! are the Tier 2 ghost/value component: callable wherever
+//! an integer expression is, same closed/captured split.
 
 use crate::smt::{Expr, FunDef, Sort};
 use std::collections::BTreeMap;
@@ -95,6 +97,9 @@ impl SpecParamTy {
 pub struct SpecDef {
     pub name: String,
     pub params: Vec<(String, SpecParamTy)>,
+    /// Return type: Bool for predicate specs, Int for value
+    /// specs (Tier 2).
+    pub ret: SpecParamTy,
     pub body: syn::Expr,
 }
 
@@ -103,6 +108,7 @@ impl std::fmt::Debug for SpecDef {
         f.debug_struct("SpecDef")
             .field("name", &self.name)
             .field("params", &self.params)
+            .field("ret", &self.ret)
             .finish_non_exhaustive()
     }
 }
@@ -138,22 +144,18 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
             "{ctx}: generic spec parameters are Tier 2 (named refusal)"
         ));
     }
-    match &f.sig.output {
-        syn::ReturnType::Type(_, ty) => {
-            let is_bool = matches!(&**ty, syn::Type::Path(p)
-                if p.path.segments.len() == 1 && p.path.segments[0].ident == "bool");
-            if !is_bool {
-                return Err(format!(
-                    "{ctx}: spec must return bool in Tier 1 (value specs are Tier 2; named refusal)"
-                ));
-            }
-        }
+    let ret = match &f.sig.output {
+        syn::ReturnType::Type(_, ty) => SpecParamTy::parse(ty, &ctx).map_err(|_| {
+            format!(
+                "{ctx}: spec return type outside bool/integer fragment (value specs return a scalar integer; named refusal)"
+            )
+        })?,
         syn::ReturnType::Default => {
             return Err(format!(
-                "{ctx}: spec must return bool in Tier 1 (named refusal)"
+                "{ctx}: spec must return bool or a scalar integer (named refusal)"
             ))
         }
-    }
+    };
     let mut params = Vec::new();
     for input in &f.sig.inputs {
         match input {
@@ -192,11 +194,11 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
         [syn::Stmt::Expr(e, None)] => e.clone(),
         _ => {
             return Err(format!(
-                "{ctx}: spec body must be a single predicate expression in Tier 1 (named refusal)"
+                "{ctx}: spec body must be a single expression (named refusal)"
             ))
         }
     };
-    Ok(SpecDef { name, params, body })
+    Ok(SpecDef { name, params, ret, body })
 }
 
 fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), String> {
@@ -362,8 +364,8 @@ pub fn substitute_params(
 
 // ---------- combinator form ----------
 
-/// Programmatic spec predicate (combinator form): a named
-/// bool predicate over parameter leaves. Tier 2: `call(..)`
+/// Programmatic spec (combinator form): a named predicate
+/// or value function over parameter leaves. Tier 2: `call(..)`
 /// is a named application (`Expr::App`) and `fun_def()`
 /// is the definition to register on the contract/query —
 /// the same define-fun form as a closed source `#[spec]`.
@@ -384,11 +386,8 @@ impl SpecPredicate {
         params: Vec<(String, Sort, bool)>,
         body: Expr,
     ) -> Result<SpecPredicate, String> {
-        if body.sort() != Sort::Bool {
-            return Err(format!(
-                "spec `{name}`: body must be bool in Tier 1 (named refusal)"
-            ));
-        }
+        // Bool body = predicate spec; BV/Int body = value
+        // spec (Tier 2). Both are named formal objects.
         Ok(SpecPredicate {
             name: name.into(),
             params,
@@ -437,7 +436,7 @@ impl SpecPredicate {
     /// contract (or query) alongside it.
     pub fn call(&self, args: Vec<Expr>) -> Result<Expr, String> {
         self.check_args(&args)?;
-        Ok(Expr::App(self.fun_def().name, args))
+        Ok(Expr::App(self.fun_def().name, args, self.body.sort()))
     }
 
     /// Tier 1 expansion form: substitute argument
@@ -453,3 +452,9 @@ impl SpecPredicate {
         Ok(self.body.subst(&subst))
     }
 }
+
+/// Value-spec combinator form (Tier 2): same named-object
+/// machinery as `SpecPredicate`, with an integer-sorted
+/// body. The alias keeps call sites readable; `call(..)`
+/// carries the return sort on the application node.
+pub type SpecValue = SpecPredicate;

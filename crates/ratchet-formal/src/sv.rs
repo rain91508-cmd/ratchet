@@ -547,6 +547,14 @@ pub fn bind_leaf(
         )
     })?;
     let sort = leaf_expr.sort();
+    // Tier 2 ghost state has no SV counterpart: binding a
+    // ghost leaf to the SV path refuses by name (ghost is
+    // formal-only history, excluded from emission).
+    if enc.ghost_leaves.iter().any(|g| g == leaf) {
+        return Err(format!(
+            "ghost leaf `{leaf}` has no SV binding (Tier 2 ghost state): ghost state is formal-only history, excluded from SV emission/monitor/refinement (refused by name)"
+        ));
+    }
     // Boundary-state leaf: version-signal table.
     if let Some(sig) = signals.iter().find(|s| s.leaf == leaf) {
         let v = sig.v.as_ref().ok_or_else(|| {
@@ -789,7 +797,7 @@ pub struct Monitor {
 
 fn past_depth(prop: &Prop) -> u32 {
     match prop {
-        Prop::Leaf { .. } => 0,
+        Prop::Leaf { .. } | Prop::ArithCmp { .. } => 0,
         Prop::Past(p) => 1 + past_depth(p),
         Prop::Not(p)
         | Prop::Next(p)
@@ -897,6 +905,65 @@ pub fn emit_monitor(
                 } else {
                     format!("({v} {op} {})", lit(*value as u128, b.width))
                 }
+            }
+            Prop::ArithCmp { lhs, op, rhs } => {
+                // Arithmetic comparison monitor (Tier 2):
+                // SV arithmetic truncates like Rust; signed
+                // context (value-spec return type / cast)
+                // spells $signed so division/remainder and
+                // comparisons take the signed reading. A
+                // ghost leaf never reaches here: it has no
+                // SV binding and bind_prop refuses it by
+                // name (ghost state is not in the SV path).
+                fn arith(
+                    e: &crate::prop::PropExpr,
+                    d: i64,
+                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                    leaf_at: &dyn Fn(&str, i64) -> String,
+                    ctx: Option<(bool, u32)>,
+                ) -> Result<(String, u32, bool), String> {
+                    use crate::prop::PropExpr;
+                    match e {
+                        PropExpr::Leaf(name) => {
+                            let b = by_leaf.get(name.as_str()).ok_or_else(|| {
+                                format!("monitor leaf `{name}` has no binding (refused by name)")
+                            })?;
+                            Ok((leaf_at(name, d), b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
+                        }
+                        PropExpr::Const(v) => {
+                            let w = ctx.map(|(_, w)| w).unwrap_or(64);
+                            Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
+                        }
+                        PropExpr::Neg(inner) => {
+                            let (x, w, signed) = arith(inner, d, by_leaf, leaf_at, ctx)?;
+                            Ok((format!("(-{x})"), w, signed))
+                        }
+                        PropExpr::Typed(inner, signed, w) => {
+                            let (x, _, _) =
+                                arith(inner, d, by_leaf, leaf_at, Some((*signed, *w)))?;
+                            Ok((x, *w, *signed))
+                        }
+                        PropExpr::Bin(bop, a, b) => {
+                            let (x, wx, sx) = arith(a, d, by_leaf, leaf_at, ctx)?;
+                            let (y, wy, sy) = arith(b, d, by_leaf, leaf_at, ctx)?;
+                            let signed = sx || sy;
+                            let (x, y) = if signed {
+                                (format!("$signed({x})"), format!("$signed({y})"))
+                            } else {
+                                (x, y)
+                            };
+                            Ok((format!("({x} {bop} {y})"), wx.max(wy), signed))
+                        }
+                    }
+                }
+                let (x, _, sx) = arith(lhs, d, by_leaf, leaf_at, None)?;
+                let (y, _, sy) = arith(rhs, d, by_leaf, leaf_at, None)?;
+                let (x, y) = if sx || sy {
+                    (format!("$signed({x})"), format!("$signed({y})"))
+                } else {
+                    (x, y)
+                };
+                format!("({x} {op} {y})")
             }
             Prop::Not(p) => format!("(!{})", prop_expr(p, d, by_leaf, leaf_at)?),
             Prop::And(v) => {
@@ -1284,7 +1351,7 @@ pub fn expr_to_sv(
                 ))
             }
         }
-        Expr::App(name, _) => Err(format!(
+        Expr::App(name, _, _) => Err(format!(
             "spec application `{name}` in SV emission (refused by name; expand_apps first)"
         )),
         Expr::Concat(a, b) => {

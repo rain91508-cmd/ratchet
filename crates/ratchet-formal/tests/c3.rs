@@ -149,8 +149,16 @@ fn c3_g1_leaf_binding_census() {
                 .collect::<Vec<_>>()
         );
         // Every boundary-state leaf must bind through the
-        // version-signal table.
+        // version-signal table, except Tier 2 ghost leaves:
+        // ghost state has no SV counterpart and binding it
+        // refuses by name.
         for v in &enc.ts.state {
+            if enc.ghost_leaves.contains(&v.name) {
+                let e = bind_leaf(&enc, &dut.signals, &dut.ports, &v.name)
+                    .unwrap_err();
+                assert!(e.contains("ghost leaf"), "{name} {}: {e}", v.name);
+                continue;
+            }
             let b = bind_leaf(&enc, &dut.signals, &dut.ports, &v.name)
                 .unwrap_or_else(|e| panic!("{name} state leaf {}: {e}", v.name));
             assert_eq!(b.timing, Timing::Registered, "{name} {}", v.name);

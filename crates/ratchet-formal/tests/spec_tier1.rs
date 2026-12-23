@@ -149,9 +149,18 @@ fn spec_negative_controls_refuse_by_name() {
         "#[requires(a_spec(self.count))]",
     ));
     assert!(e.contains("recursive spec `a_spec`"), "{e}");
-    // Division in spec body: refuses at use site naming spec.
+    // Tier 2 division in spec body: const divisor admitted;
+    // const-zero divisor refuses at use site naming spec.
+    encode(
+        &[&plant(
+            "#[spec] pub fn div_spec(x: u32) -> bool { x / 2 > 0 }",
+            "#[requires(div_spec(self.count))]",
+        )],
+        &EncodeConfig::new("PlantCL"),
+    )
+    .expect("const-divisor division in spec admitted (Tier 2)");
     let e = encode_err(&plant(
-        "#[spec] pub fn div_spec(x: u32) -> bool { x / 2 > 0 }",
+        "#[spec] pub fn div_spec(x: u32) -> bool { x / 0 > 0 }",
         "#[requires(div_spec(self.count))]",
     ));
     assert!(e.contains("in spec `div_spec`") && e.contains("division"), "{e}");
@@ -188,12 +197,21 @@ fn spec_negative_controls_refuse_by_name() {
         "#[requires(ok_spec(self.count))]",
     ));
     assert!(e.contains("ok"), "{e}");
-    // Value-returning spec definition refuses (Tier 2).
+    // Tier 2 value spec definition admitted; a non-scalar
+    // return type refuses by name.
+    encode(
+        &[&plant(
+            "#[spec] pub fn val_spec(x: u32) -> u32 { x + 1 }",
+            "#[requires(val_spec(self.count) > 0)]",
+        )],
+        &EncodeConfig::new("PlantCL"),
+    )
+    .expect("value spec admitted (Tier 2)");
     let e = encode_err(&plant(
-        "#[spec] pub fn val_spec(x: u32) -> u32 { x + 1 }",
+        "#[spec] pub fn val_spec(x: u32) -> f32 { x as f32 }",
         "#[requires(self.count > 0)]",
     ));
-    assert!(e.contains("Tier 2"), "{e}");
+    assert!(e.contains("val_spec"), "{e}");
     println!("spec negative controls: all refused by name");
 }
 
@@ -287,7 +305,8 @@ fn spec_combinator_form() {
         app,
         Expr::App(
             room.fun_def().name,
-            vec![Expr::bv_var("pre:count", 32), Expr::bv(4, 32)]
+            vec![Expr::bv_var("pre:count", 32), Expr::bv(4, 32)],
+            ratchet_formal::smt::Sort::Bool
         )
     );
     let expanded = room

@@ -85,6 +85,24 @@ pub struct Contract {
     /// Source `#[spec]` names used by the predicates, in
     /// first-use order (spec identity in verdicts).
     pub specs_used: Vec<String>,
+    /// Ghost-state leaf names (Tier 2 ghost state): conjuncts
+    /// mentioning `pre:`/`post:` ghost leaves are callee-
+    /// private — a caller cannot assume ghost ensures, and a
+    /// ghost requires is a named residue, never projected.
+    pub ghost_leaves: Vec<String>,
+    /// Division-guard obligations from `requires` (Tier 2
+    /// guarded division): denominator-nonzero (and signed
+    /// INT_MIN/-1) predicates over abstract leaves that no
+    /// syntactic guard in the predicate discharges. The
+    /// caller discharges the arg-only part at the site; the
+    /// state part is named residue. Callee-side discharge
+    /// assumes them (they are part of the precondition's
+    /// well-definedness).
+    pub requires_div_guards: Vec<Expr>,
+    /// Division-guard obligations from `ensures`: discharged
+    /// callee-side from invariant + requires + called (an
+    /// obligation leg per guard), never assumed.
+    pub ensures_div_guards: Vec<Expr>,
 }
 
 impl Contract {
@@ -98,6 +116,9 @@ impl Contract {
             ret_shape: None,
             spec_defs: Vec::new(),
             specs_used: Vec::new(),
+            ghost_leaves: Vec::new(),
+            requires_div_guards: Vec::new(),
+            ensures_div_guards: Vec::new(),
         }
     }
     pub fn name(&self) -> String {
@@ -140,6 +161,16 @@ fn mentions_state(e: &Expr) -> bool {
     free_var_names(e)
         .iter()
         .any(|n| n.starts_with("pre:") || n.starts_with("post:"))
+}
+
+fn mentions_ghost(e: &Expr, ghost_leaves: &[String]) -> bool {
+    free_var_names(e).iter().any(|n| {
+        let leaf = n
+            .strip_prefix("pre:")
+            .or_else(|| n.strip_prefix("post:"))
+            .unwrap_or(n);
+        ghost_leaves.iter().any(|g| g == leaf)
+    })
 }
 
 /// Substitution map for callee-side discharge of one method
@@ -269,11 +300,17 @@ pub struct ContractProof {
     pub ensures_nontrivial: Leg,
     /// Source spec names the contract predicates reference.
     pub specs_used: Vec<String>,
+    /// Ensures division-guard obligation legs (Tier 2):
+    /// `I ∧ auto ∧ called ∧ R ∧ ¬guard` per summary per
+    /// guard. UNSAT = guard discharged callee-side.
+    pub div_guard_legs: Vec<(String, Leg)>,
 }
 
 impl ContractProof {
     pub fn proven(&self) -> bool {
-        !self.ensures_legs.is_empty() && self.ensures_legs.iter().all(|(_, l)| leg_unsat(l))
+        !self.ensures_legs.is_empty()
+            && self.ensures_legs.iter().all(|(_, l)| leg_unsat(l))
+            && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
     }
     pub fn non_vacuous(&self) -> bool {
         // Cover + nontrivial are the vacuity legs. The
@@ -294,8 +331,20 @@ impl ContractProof {
         } else {
             format!(" specs [{}]", self.specs_used.join(", "))
         };
+        let guards = if self.div_guard_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " div-guards [{}]",
+                self.div_guard_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}{specs}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
@@ -351,8 +400,43 @@ pub fn discharge_contract(
             }
         }
         q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+        // Requires division guards are precondition
+        // well-definedness: assumed callee-side, discharged
+        // by the caller at the site (or named residue).
+        for g in &contract.requires_div_guards {
+            q.assert(ts.at_cycle(&g.subst(&subst), 0));
+        }
         q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
         ensures_legs.push((summary.base.clone(), check_both(&q)));
+    }
+    // Ensures division guards: obligation legs, proved from
+    // invariant + requires (+ its guards) + called, per
+    // summary. A guard that does not discharge is a SAT leg
+    // naming the denominator predicate, never assumed.
+    let mut div_guard_legs = Vec::new();
+    for summary in &summaries {
+        let subst = callee_subst(summary, contract)?;
+        for (gi, g) in contract.ensures_div_guards.iter().enumerate() {
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            ts.unroll_tick(&mut q, 0);
+            inv_at(&mut q, 0);
+            q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+            for other in &enc.methods {
+                if other.called_input != summary.called_input {
+                    q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
+                }
+            }
+            q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+            for rg in &contract.requires_div_guards {
+                q.assert(ts.at_cycle(&rg.subst(&subst), 0));
+            }
+            q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
+            div_guard_legs.push((
+                format!("{} guard{gi} {g}", summary.base),
+                check_both(&q),
+            ));
+        }
     }
     // Cover: bounded unroll from init, method called under R
     // at some tick (first summary; family index 0).
@@ -415,6 +499,7 @@ pub fn discharge_contract(
         requires_violable,
         ensures_nontrivial,
         specs_used: contract.specs_used.clone(),
+        div_guard_legs,
     })
 }
 
@@ -554,7 +639,11 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
     let mut residue = Vec::new();
     for c in conjuncts(&contract.requires) {
         if mentions_state(&c) {
-            residue.push(format!("{c}"));
+            if mentions_ghost(&c, &contract.ghost_leaves) {
+                residue.push(format!("ghost-private requires: {c}"));
+            } else {
+                residue.push(format!("{c}"));
+            }
         } else {
             for name in free_var_names(&c) {
                 if !subst.contains_key(&name) {
@@ -569,11 +658,40 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
             req_parts.push(c.subst(&subst));
         }
     }
+    // Requires division guards (Tier 2): arg/ret/ok-only
+    // guards are caller obligations at the site; state (or
+    // ghost) guards are named residue.
+    for g in &contract.requires_div_guards {
+        if mentions_state(g) {
+            let kind = if mentions_ghost(g, &contract.ghost_leaves) {
+                "ghost-private division guard"
+            } else {
+                "division guard"
+            };
+            residue.push(format!("{kind}: {g}"));
+        } else {
+            for name in free_var_names(g) {
+                if !subst.contains_key(&name) {
+                    return Err(format!(
+                        "contract {} at site {}.{}: division guard leaf `{name}` does not match the site argument/return shape (wrong contract at site; named refusal)",
+                        contract.name(),
+                        site.field,
+                        site.site
+                    ));
+                }
+            }
+            req_parts.push(g.subst(&subst));
+        }
+    }
     let mut ens_parts = Vec::new();
     let mut dropped = Vec::new();
     for c in conjuncts(&contract.ensures) {
         if mentions_state(&c) {
-            dropped.push(format!("{c}"));
+            if mentions_ghost(&c, &contract.ghost_leaves) {
+                dropped.push(format!("ghost-private ensures: {c}"));
+            } else {
+                dropped.push(format!("{c}"));
+            }
         } else {
             for name in free_var_names(&c) {
                 if !subst.contains_key(&name) {
@@ -652,6 +770,9 @@ pub struct ContractCensus {
     pub family_param: Option<String>,
     pub batch_fields: Vec<String>,
     pub slot_fields: Vec<String>,
+    /// Ghost-state leaf names in the census (Tier 2): state
+    /// leaves that are callee-private at composition.
+    pub ghost_leaves: Vec<String>,
     /// Tier 1 `#[spec]` predicate helpers visible at this
     /// contract site, expanded during lowering.
     pub specs: SpecRegistry,
@@ -695,6 +816,15 @@ struct LowerState {
     defs: Vec<FunDef>,
     used: Vec<String>,
     bound: Vec<String>,
+    /// Denominator expressions known nonzero from syntactic
+    /// guards in the enclosing predicate (`d != 0 && ..`,
+    /// `d == 0 || ..`): division by one of these needs no
+    /// obligation.
+    guards: Vec<Expr>,
+    /// Division-guard obligations accumulated while lowering
+    /// (denominator-nonzero / INT_MIN/-1 predicates over
+    /// abstract leaves), in first-use order, deduplicated.
+    obligations: Vec<Expr>,
 }
 
 impl LowerState {
@@ -708,6 +838,11 @@ impl LowerState {
             self.defs.push(def);
         }
     }
+    fn obligate(&mut self, guard: Expr) {
+        if !self.obligations.contains(&guard) {
+            self.obligations.push(guard);
+        }
+    }
 }
 
 /// Maximum bounded-quantification range size (named cap).
@@ -715,25 +850,30 @@ pub const MAX_QUANT_RANGE: i128 = 1024;
 
 /// Lower one `#[requires]`/`#[ensures]` expression to the
 /// abstract-leaf predicate. Fragment: literals, arg/ret/ok
-/// leaves, `self.` state leaves (bare = pre, `old(..)` =
-/// pre, `post(..)` = post), slot `valid()`/`consumed()`,
-/// batch `len()`, family `self.f[idx].valid()`, casts to
-/// integer types, `!`/`-`, `&&`/`||`, comparisons,
-/// `+`/`-`/`*`, `#[spec]` predicate calls (Tier 2:
-/// closed specs become named define-fun applications,
-/// captured-leaf specs keep Tier 1 expansion), and bounded
-/// quantification `forall(i, lo..hi, pred)` /
-/// `exists(i, lo..hi, pred)` unrolled over a const range.
-/// Everything else refuses by name. Returns the predicate,
-/// the spec definitions it references, and the source spec
-/// names used.
+/// leaves, `self.` state/ghost leaves (bare = pre,
+/// `old(..)` = pre, `post(..)` = post), slot
+/// `valid()`/`consumed()`, batch `len()`, family
+/// `self.f[idx].valid()`, casts to integer types, `!`/`-`,
+/// `&&`/`||`, comparisons, `+`/`-`/`*`, guarded division
+/// `/`/`%` (Tier 2: const divisor, syntactically guarded
+/// denominator, or a named guard obligation returned to the
+/// caller; Rust truncation semantics), `#[spec]` predicate
+/// and value calls (Tier 2: closed specs become named
+/// define-fun applications, captured-leaf specs keep Tier 1
+/// expansion), and bounded quantification
+/// `forall(i, lo..hi, pred)` / `exists(i, lo..hi, pred)`
+/// unrolled over a const range. Everything else refuses by
+/// name. Returns the predicate, the spec definitions it
+/// references, the source spec names used, and the
+/// division-guard obligations it raised.
 pub fn lower_contract_expr(
     e: &syn::Expr,
     census: &ContractCensus,
     allow_ok: bool,
     ctx: &str,
-) -> Result<(Expr, Vec<FunDef>, Vec<String>), String> {
+) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>), String> {
     let mut state = LowerState::default();
+    collect_guards(e, census, allow_ok, ctx, None, &BTreeMap::new(), &mut state);
     let out = lower_expr(
         e,
         census,
@@ -749,7 +889,162 @@ pub fn lower_contract_expr(
             out.expr.sort()
         ));
     }
-    Ok((out.expr, state.defs, state.used))
+    Ok((out.expr, state.defs, state.used, state.obligations))
+}
+
+/// Collect syntactic division guards from a predicate: a
+/// nonzero test (`d != 0`, `!(d == 0)`, `d > 0`, `0 < d`,
+/// `d >= 1`, `1 <= d`) as a conjunct of an `&&` guards
+/// divisions in the sibling conjuncts, and a zero test
+/// (`d == 0`, `!(d != 0)`, `d <= 0` for unsigned reading is
+/// not used) as a disjunct of an `||` guards divisions in
+/// the sibling disjuncts — in both cases the division
+/// subterm's totalized value at `d == 0` is masked by the
+/// guard, so no obligation is owed. Guards are denominator
+/// expressions lowered in the current census/env/phase;
+/// a guard denominator containing division itself is not
+/// collected (its own obligation stands).
+#[allow(clippy::too_many_arguments)]
+fn collect_guards(
+    e: &syn::Expr,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) {
+    fn contains_div(e: &syn::Expr) -> bool {
+        match e {
+            syn::Expr::Binary(b) => {
+                matches!(b.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_))
+                    || contains_div(&b.left)
+                    || contains_div(&b.right)
+            }
+            syn::Expr::Unary(u) => contains_div(&u.expr),
+            syn::Expr::Paren(p) => contains_div(&p.expr),
+            syn::Expr::Group(g) => contains_div(&g.expr),
+            syn::Expr::Cast(c) => contains_div(&c.expr),
+            syn::Expr::Call(c) => c.args.iter().any(contains_div),
+            syn::Expr::MethodCall(mc) => {
+                contains_div(&mc.receiver) || mc.args.iter().any(contains_div)
+            }
+            _ => false,
+        }
+    }
+    fn is_zero(e: &syn::Expr) -> bool {
+        match e {
+            syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Int(i) if i.base10_digits() == "0"),
+            syn::Expr::Paren(p) => is_zero(&p.expr),
+            syn::Expr::Group(g) => is_zero(&g.expr),
+            syn::Expr::Cast(c) => is_zero(&c.expr),
+            _ => false,
+        }
+    }
+    fn is_one(e: &syn::Expr) -> bool {
+        match e {
+            syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Int(i) if i.base10_digits() == "1"),
+            syn::Expr::Paren(p) => is_one(&p.expr),
+            syn::Expr::Group(g) => is_one(&g.expr),
+            syn::Expr::Cast(c) => is_one(&c.expr),
+            _ => false,
+        }
+    }
+    // Denominator expression a test proves nonzero (for
+    // `&&`) or zero (for `||`), if it is such a test.
+    fn test_denom(e: &syn::Expr, nonzero: bool) -> Option<syn::Expr> {
+        match e {
+            syn::Expr::Paren(p) => test_denom(&p.expr, nonzero),
+            syn::Expr::Group(g) => test_denom(&g.expr, nonzero),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                test_denom(&u.expr, !nonzero)
+            }
+            syn::Expr::Binary(b) => {
+                use syn::BinOp::*;
+                match (b.op, nonzero) {
+                    (Ne(_), true) | (Eq(_), false) => {
+                        if is_zero(&b.right) {
+                            Some((*b.left).clone())
+                        } else if is_zero(&b.left) {
+                            Some((*b.right).clone())
+                        } else {
+                            None
+                        }
+                    }
+                    (Gt(_), true) if is_zero(&b.right) => Some((*b.left).clone()),
+                    (Lt(_), true) if is_zero(&b.left) => Some((*b.right).clone()),
+                    (Ge(_), true) if is_one(&b.right) => Some((*b.left).clone()),
+                    (Le(_), true) if is_one(&b.left) => Some((*b.right).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    match e {
+        syn::Expr::Paren(p) => {
+            collect_guards(&p.expr, census, allow_ok, ctx, phase, env, state)
+        }
+        syn::Expr::Group(g) => {
+            collect_guards(&g.expr, census, allow_ok, ctx, phase, env, state)
+        }
+        syn::Expr::Unary(u) => {
+            collect_guards(&u.expr, census, allow_ok, ctx, phase, env, state)
+        }
+        syn::Expr::Binary(b) => {
+            let nonzero = match b.op {
+                syn::BinOp::And(_) => Some(true),
+                syn::BinOp::Or(_) => Some(false),
+                _ => None,
+            };
+            if let Some(nonzero) = nonzero {
+                for side in [&b.left, &b.right] {
+                    if let Some(denom) = test_denom(side, nonzero) {
+                        if !contains_div(&denom) {
+                            // Lower in a scratch state so guard
+                            // collection itself raises no
+                            // obligations/definitions.
+                            let mut scratch = LowerState {
+                                stack: state.stack.clone(),
+                                ..Default::default()
+                            };
+                            if let Ok(lowered) =
+                                lower_expr(&denom, census, allow_ok, ctx, phase, env, &mut scratch)
+                            {
+                                if !state.guards.contains(&lowered.expr) {
+                                    state.guards.push(lowered.expr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            collect_guards(&b.left, census, allow_ok, ctx, phase, env, state);
+            collect_guards(&b.right, census, allow_ok, ctx, phase, env, state);
+        }
+        syn::Expr::Call(c) => {
+            // old(..)/post(..) phase wrappers: guards inside
+            // bind at that phase.
+            let fname = match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let inner_phase = match fname.as_str() {
+                "old" => Some("pre:"),
+                "post" => Some("post:"),
+                _ => phase,
+            };
+            for a in &c.args {
+                collect_guards(a, census, allow_ok, ctx, inner_phase, env, state);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn lower_expr(
@@ -770,7 +1065,25 @@ fn lower_expr(
                     .base10_digits()
                     .parse()
                     .map_err(|_| format!("{ctx}: bad integer literal"))?;
-                Ok(lit_expr(v))
+                // A typed suffix fixes width/signedness
+                // (`2147483648i32` is BV32, so INT_MIN / -1
+                // is recognized); unsuffixed literals keep
+                // the BV64 default and coerce to context.
+                let (w, signed) = match i.suffix() {
+                    "i8" => (8, true),
+                    "i16" => (16, true),
+                    "i32" => (32, true),
+                    "i64" | "isize" => (64, true),
+                    "u8" => (8, false),
+                    "u16" => (16, false),
+                    "u32" => (32, false),
+                    "u64" | "usize" => (64, false),
+                    _ => return Ok(lit_expr(v)),
+                };
+                Ok(Lowered {
+                    expr: Expr::bv(v as u128, w),
+                    signed,
+                })
             }
             syn::Lit::Bool(b) => Ok(Lowered {
                 expr: Expr::Bool(b.value),
@@ -942,6 +1255,44 @@ fn lower_expr(
                 expr,
                 signed: false,
             };
+            // Sort discipline by name (a value spec in a
+            // bool position, or a predicate spec in an
+            // arithmetic position, refuses here rather than
+            // panicking in an Expr constructor).
+            let bool_op = matches!(
+                b.op,
+                And(_) | Or(_)
+            );
+            if bool_op && (l.expr.sort() != Sort::Bool || r.expr.sort() != Sort::Bool) {
+                return Err(format!(
+                    "{ctx}: boolean operator on non-bool operand(s) {:?}/{:?} (a value spec is not a predicate; named refusal)",
+                    l.expr.sort(),
+                    r.expr.sort()
+                ));
+            }
+            let arith_op = matches!(
+                b.op,
+                Add(_) | Sub(_) | Mul(_) | Div(_) | Rem(_)
+                | Lt(_) | Le(_) | Gt(_) | Ge(_) | Eq(_) | Ne(_)
+            );
+            if arith_op
+                && !matches!(b.op, Eq(_) | Ne(_))
+                && (l.expr.sort() == Sort::Bool || r.expr.sort() == Sort::Bool)
+            {
+                return Err(format!(
+                    "{ctx}: arithmetic/comparison operator on bool operand(s) (a predicate spec is not a value; named refusal)"
+                ));
+            }
+            if matches!(b.op, Eq(_) | Ne(_)) && l.expr.sort() != r.expr.sort() {
+                // Literal-width repair is coerce_pair's job
+                // inside Expr::eq; a Bool vs integer equality
+                // is a sort error by name.
+                if l.expr.sort() == Sort::Bool || r.expr.sort() == Sort::Bool {
+                    return Err(format!(
+                        "{ctx}: equality between bool and integer operand(s) (named refusal)"
+                    ));
+                }
+            }
             match b.op {
                 And(_) => Ok(bool_out(Expr::and(vec![l.expr, r.expr]))),
                 Or(_) => Ok(bool_out(Expr::or(vec![l.expr, r.expr]))),
@@ -979,9 +1330,104 @@ fn lower_expr(
                     expr: Expr::mul(l.expr, r.expr),
                     signed,
                 }),
-                Div(_) | Rem(_) => Err(format!(
-                    "{ctx}: division/remainder in contract predicate outside fragment (named refusal)"
-                )),
+                Div(_) | Rem(_) => {
+                    // Guarded division (Tier 2): Rust
+                    // truncation semantics (toward zero, %
+                    // sign of dividend). Admission: const
+                    // nonzero divisor, denominator guarded
+                    // nonzero by the enclosing predicate, or
+                    // a named guard obligation returned with
+                    // the predicate (discharged at the use
+                    // site or named residue). A const zero
+                    // divisor refuses by name. Signed
+                    // INT_MIN / -1 (Rust overflow panic) is
+                    // a second obligation unless the divisor
+                    // is a const other than -1.
+                    let is_div = matches!(b.op, Div(_));
+                    // Const divisor: a closed denominator
+                    // (literal / const-parameter arithmetic)
+                    // evaluates concretely. App nodes are not
+                    // closed for this purpose (eval refuses
+                    // them), so a spec-valued denominator
+                    // takes the obligation path.
+                    let closed_const = |e: &Expr| -> Option<u128> {
+                        let mut vars = BTreeMap::new();
+                        e.free_vars(&mut vars);
+                        let mut apps = Vec::new();
+                        e.app_names(&mut apps);
+                        if vars.is_empty() && apps.is_empty() {
+                            Some(e.eval(&BTreeMap::new()))
+                        } else {
+                            None
+                        }
+                    };
+                    let denom_const: Option<i128> =
+                        closed_const(&r.expr).map(|v| v as i128);
+                    if denom_const == Some(0) {
+                        return Err(format!(
+                            "{ctx}: division by const zero in contract/spec predicate (named refusal)"
+                        ));
+                    }
+                    if denom_const.is_none() && !state.guards.contains(&r.expr) {
+                        let zero = match r.expr.sort() {
+                            Sort::Int => Expr::int(0),
+                            Sort::Bv(w) => Expr::bv(0, w),
+                            Sort::Bool => {
+                                return Err(format!(
+                                    "{ctx}: division by bool operand (named refusal)"
+                                ))
+                            }
+                        };
+                        state.obligate(Expr::eq(r.expr.clone(), zero).not());
+                    }
+                    if signed {
+                        if let Sort::Bv(w) = l.expr.sort() {
+                            // Const values compare modulo the
+                            // operand width: an unsuffixed -1
+                            // literal lowers at BV64 and
+                            // coerces into the division width.
+                            let mask = (1u128 << w) - 1;
+                            let denom_may_be_minus_one = match denom_const {
+                                Some(v) => (v as u128) & mask == mask,
+                                None => true,
+                            };
+                            if denom_may_be_minus_one && w >= 2 {
+                                let min = Expr::bv(1u128 << (w - 1), w);
+                                let minus_one = Expr::bv((1u128 << w) - 1, w);
+                                // Only obligate when the
+                                // numerator is not a const
+                                // other than INT_MIN.
+                                let numer_const = closed_const(&l.expr)
+                                    .map(|v| v & mask);
+                                if numer_const != Some(1u128 << (w - 1))
+                                    && numer_const.is_none()
+                                {
+                                    state.obligate(
+                                        Expr::and(vec![
+                                            Expr::eq(l.expr.clone(), min),
+                                            Expr::eq(r.expr.clone(), minus_one),
+                                        ])
+                                        .not(),
+                                    );
+                                } else if numer_const == Some(1u128 << (w - 1))
+                                    && denom_const.is_some()
+                                {
+                                    return Err(format!(
+                                        "{ctx}: INT_MIN / -1 division overflow in contract/spec predicate (named refusal)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Lowered {
+                        expr: if is_div {
+                            Expr::div_trunc(l.expr, r.expr, signed)
+                        } else {
+                            Expr::rem_trunc(l.expr, r.expr, signed)
+                        },
+                        signed,
+                    })
+                }
                 _ => Err(format!(
                     "{ctx}: binary op outside contract fragment (named refusal)"
                 )),
@@ -1378,6 +1824,7 @@ fn lower_quantifier(
     for k in lo..hi {
         let mut body_env = env.clone();
         body_env.insert(var.clone(), lit_expr(k));
+        collect_guards(&c.args[2], census, allow_ok, ctx, phase, &body_env, state);
         state.bound.push(var.clone());
         let out = lower_expr(&c.args[2], census, allow_ok, ctx, phase, &body_env, state);
         state.bound.pop();
@@ -1400,7 +1847,73 @@ fn lower_quantifier(
     })
 }
 
-/// Lower one `#[spec]` predicate call at a contract site.
+/// Expected body sort for a spec return type, given the
+/// lowered body sort: a 64-bit integer return over an
+/// Int-sorted body (batch-occupancy binding) is Int-sorted;
+/// a literal body resizes to the return width.
+fn spec_ret_sort(def_ret: SpecParamTy, body: &Expr) -> Option<Sort> {
+    match def_ret {
+        SpecParamTy::Bool => {
+            if body.sort() == Sort::Bool {
+                Some(Sort::Bool)
+            } else {
+                None
+            }
+        }
+        SpecParamTy::Int { width, .. } => match body.sort() {
+            Sort::Int if width == 64 => Some(Sort::Int),
+            Sort::Bv(w) if w == width => Some(Sort::Bv(width)),
+            Sort::Bv(64) if matches!(body, Expr::Bv(..)) => Some(Sort::Bv(width)),
+            _ => None,
+        },
+    }
+}
+
+fn check_spec_body_sort(
+    body_ctx: &str,
+    def: &crate::spec::SpecDef,
+    out: Lowered,
+) -> Result<Lowered, String> {
+    match spec_ret_sort(def.ret, &out.expr) {
+        Some(sort) => {
+            let expr = match (&out.expr, sort) {
+                (Expr::Bv(v, _), Sort::Bv(w)) => Expr::bv(*v, w),
+                _ => out.expr,
+            };
+            Ok(Lowered {
+                expr,
+                signed: def.ret.signed(),
+            })
+        }
+        None => Err(format!(
+            "{body_ctx}: spec body sort {:?} does not match declared return type {:?} (named refusal)",
+            out.expr.sort(),
+            def.ret
+        )),
+    }
+}
+
+/// Drop division obligations whose denominator is guarded
+/// nonzero in the outer predicate. Obligation form is
+/// `!(denom == 0)`; the INT_MIN/-1 form always stands.
+fn retain_unguarded(obligations: Vec<Expr>, guards: &[Expr]) -> Vec<Expr> {
+    obligations
+        .into_iter()
+        .filter(|o| match o {
+            Expr::Not(inner) => match &**inner {
+                Expr::Eq(denom, zero)
+                    if matches!(&**zero, Expr::Bv(0, _)) =>
+                {
+                    !guards.contains(denom)
+                }
+                _ => true,
+            },
+            _ => true,
+        })
+        .collect()
+}
+
+/// Lower one `#[spec]` predicate/value call at a contract site.
 ///
 /// Tier 2: a *closed* spec — body roots are only its
 /// parameters, other specs, and const parameters — becomes a
@@ -1507,6 +2020,9 @@ fn lower_spec_call(
                 )
             })
             .collect();
+        let outer_guards = state.guards.clone();
+        let oblig_snapshot = state.obligations.len();
+        collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
         state.stack.push(fname.to_string());
         let out = lower_expr(
             &def.body,
@@ -1518,12 +2034,24 @@ fn lower_spec_call(
             state,
         );
         state.stack.pop();
-        let out = out?;
-        if out.expr.sort() != Sort::Bool {
-            return Err(format!(
-                "{body_ctx}: spec body must be bool, got {:?} (named refusal)",
-                out.expr.sort()
-            ));
+        state.guards = outer_guards.clone();
+        let out = check_spec_body_sort(&body_ctx, def, out?)?;
+        // Division obligations raised in the body are over
+        // parameter variables; substitute the call arguments
+        // and drop any the call-site predicate guards.
+        let body_obligations: Vec<Expr> =
+            state.obligations.drain(oblig_snapshot..).collect();
+        let subst: BTreeMap<String, Expr> = def
+            .params
+            .iter()
+            .map(|(pname, _)| pname.clone())
+            .zip(arg_exprs.iter().cloned())
+            .collect();
+        for o in retain_unguarded(
+            body_obligations.iter().map(|o| o.subst(&subst)).collect(),
+            &outer_guards,
+        ) {
+            state.obligate(o);
         }
         // Closedness audit: body free variables are exactly
         // the parameters (nested spec applications carry
@@ -1539,14 +2067,15 @@ fn lower_spec_call(
             }
         }
         let mangled = FunDef::mangled_name(fname, &params, &out.expr);
+        let ret_sort = out.expr.sort();
         state.register(FunDef {
             name: mangled.clone(),
             params,
             body: out.expr,
         });
         return Ok(Lowered {
-            expr: Expr::App(mangled, arg_exprs),
-            signed: false,
+            expr: Expr::App(mangled, arg_exprs, ret_sort),
+            signed: def.ret.signed(),
         });
     }
     // Tier 1 expansion form for captured-leaf specs.
@@ -1556,6 +2085,9 @@ fn lower_spec_call(
         .map(|(pname, _)| pname.clone())
         .zip(checked_args)
         .collect();
+    let outer_guards = state.guards.clone();
+    let oblig_snapshot = state.obligations.len();
+    collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
     state.stack.push(fname.to_string());
     let out = lower_expr(
         &def.body,
@@ -1567,12 +2099,12 @@ fn lower_spec_call(
         state,
     );
     state.stack.pop();
-    let out = out?;
-    if out.expr.sort() != Sort::Bool {
-        return Err(format!(
-            "{body_ctx}: spec body must be bool, got {:?} (named refusal)",
-            out.expr.sort()
-        ));
+    state.guards = outer_guards.clone();
+    let out = check_spec_body_sort(&body_ctx, def, out?)?;
+    let body_obligations: Vec<Expr> =
+        state.obligations.drain(oblig_snapshot..).collect();
+    for o in retain_unguarded(body_obligations, &outer_guards) {
+        state.obligate(o);
     }
     Ok(out)
 }

@@ -1114,6 +1114,15 @@ enum FieldKind {
     /// force is a testbench action, not modeled as an input;
     /// proofs are stated under no-force (named exclusion).
     Probe { ty: Ty, rw: bool },
+    /// Ghost field (Tier 2 ghost state): formal-only history
+    /// state. Encoded as extra boundary-state leaves with
+    /// init from its default and updates only through
+    /// `ghost!(self.<field> = ..)` statements at their
+    /// program points; readable in contracts/invariants/
+    /// properties and by the test harness, never by model
+    /// code (a read outside `ghost!` refuses by name), and
+    /// excluded from SV/FST/KDB by the other layers.
+    Ghost { ty: Ty },
 }
 
 #[derive(Clone)]
@@ -1194,6 +1203,11 @@ pub struct Encoded {
     pub methods: Vec<MethodSummary>,
     /// Derived schedule DAG + executed order (C4).
     pub schedule_dag: ScheduleDag,
+    /// Tier 2 ghost state leaves (boundary leaf names):
+    /// formal-only history with no SV/FST/KDB counterpart.
+    /// Refinement/monitor binding excludes/refuses these by
+    /// name; they are never design-observable.
+    pub ghost_leaves: Vec<String>,
 }
 
 /// One textual caller-field site (per family element when
@@ -2060,6 +2074,22 @@ fn parse_field(
             }
             "next" => class = "next",
             "caller" => class = "caller",
+            "ghost" => {
+                class = "ghost";
+                if let syn::Meta::List(l) = &a.meta {
+                    let toks: Vec<_> = l.tokens.clone().into_iter().collect();
+                    if let Some(pos) = toks.iter().position(|t| {
+                        matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
+                    }) {
+                        let rhs: proc_macro2::TokenStream =
+                            toks[pos + 1..].iter().cloned().collect();
+                        default = Some(
+                            syn::parse2::<syn::Expr>(rhs)
+                                .map_err(|e| format!("field {name} ghost default: {e}"))?,
+                        );
+                    }
+                }
+            }
             "probe" => {
                 class = "probe";
                 if let syn::Meta::List(l) = &a.meta {
@@ -2106,6 +2136,28 @@ fn parse_field(
             FieldKind::Next { ty: resolve_ty(inner, cfg, subst, world)? }
         }
         "caller" => parse_caller_field(&name, &f.ty, cfg, subst, world)?,
+        "ghost" => {
+            if default.is_none() {
+                return err(format!(
+                    "field {name}: #[ghost] requires default = <expr> (the ghost init value; named refusal)"
+                ));
+            }
+            let text = ty_text(&f.ty);
+            if text.contains("CompHandle")
+                || text.contains("Caller")
+                || text.contains("Pending")
+                || text.contains("Next<")
+                || text.contains("Probe")
+                || text.contains("Poison")
+            {
+                return err(format!(
+                    "field {name}: ghost type `{text}` is wiring/slot/probe storage, not ghost data (named refusal)"
+                ));
+            }
+            FieldKind::Ghost {
+                ty: resolve_ty(&f.ty, cfg, subst, world)?,
+            }
+        }
         "probe" => {
             let (outer, tys, _) = generic_parts(&f.ty)
                 .ok_or_else(|| format!("field {name}: probe type"))?;
@@ -2981,6 +3033,12 @@ impl<'a> Scanner<'a> {
             }
             syn::Expr::Let(l) => self.scan_expr(&l.expr, sum),
             syn::Expr::Macro(m) => {
+                // ghost!(..) updates carry no schedule touches:
+                // ghost state is a sink, its RHS reads charge
+                // nothing (like a probe expression).
+                if m.mac.path.segments.last().is_some_and(|seg| seg.ident == "ghost") {
+                    return;
+                }
                 // assert!(expr, "msg") and friends: the token
                 // stream is a comma-separated expression list,
                 // not a single expression. Missing these
@@ -3293,6 +3351,9 @@ impl<'a> RdyWalk<'a> {
                 }
             }
             syn::Expr::Macro(m) => {
+                if m.mac.path.segments.last().is_some_and(|seg| seg.ident == "ghost") {
+                    return;
+                }
                 if let Ok(e) = syn::parse2::<syn::Expr>(m.mac.tokens.clone()) {
                     self.walk_expr(&e, dominating);
                 }
@@ -3377,6 +3438,9 @@ struct Lower<'a> {
     oblig_prefix: String,
     suppress_obligations: bool,
     in_guard: bool,
+    /// Inside a `ghost!(..)` update RHS: ghost fields are
+    /// readable there (and only there, in model code).
+    in_ghost: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -5430,6 +5494,16 @@ impl<'a> Lower<'a> {
                     FieldKind::Probe { .. } => err(format!(
                         "probe field {member} read in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
                     )),
+                    FieldKind::Ghost { ty } => {
+                        if self.in_ghost {
+                            self.shape("ghost-read");
+                            Ok(self.read_leaves(&member, ty))
+                        } else {
+                            err(format!(
+                                "ghost field {member} read in model code (Tier 2 ghost state): ghost state is readable only in ghost!(..) updates, contracts, invariants, properties, and the test harness, never by design logic (named refusal)"
+                            ))
+                        }
+                    }
                 };
             }
         }
@@ -5807,6 +5881,196 @@ impl<'a> Lower<'a> {
         Ok(Val { ty, leaves })
     }
 
+    /// Tier 2 ghost update lowering: `ghost!(self.<ghost>
+    /// = expr)` and compound `+=`/`-=`/`*=`. The target must
+    /// be a whole `#[ghost]` field; the RHS is a pure
+    /// expression over ghost/state/plain reads, slot/batch
+    /// queries, locals, and arguments — interface calls and
+    /// slot mutations inside `ghost!` refuse by name, since
+    /// a ghost update must not move design state or the
+    /// schedule. Binding is the program point: RHS values
+    /// are the SSA values current here, the write lands
+    /// under the enclosing condition.
+    fn ghost_update(&mut self, inner: &syn::Expr, cond: &Expr) -> EncResult<()> {
+        fn rhs_purity(e: &syn::Expr) -> Result<(), String> {
+            match e {
+                syn::Expr::MethodCall(mc) => {
+                    let mname = mc.method.to_string();
+                    if matches!(
+                        mname.as_str(),
+                        "call" | "try_call" | "rdy" | "set" | "consume"
+                        | "try_consume" | "push" | "drain" | "clear"
+                        | "take" | "peek_mut"
+                    ) {
+                        return Err(format!(
+                            "ghost! update RHS calls .{mname}() (Tier 2 ghost state): a ghost update is a pure expression and must not move design state, call an interface, or consume a slot (named refusal)"
+                        ));
+                    }
+                    rhs_purity(&mc.receiver)?;
+                    for a in &mc.args {
+                        rhs_purity(a)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Assign(_) => Err(
+                    "ghost! update RHS contains an assignment (Tier 2 ghost state; named refusal)"
+                        .to_string(),
+                ),
+                syn::Expr::Binary(b) => {
+                    if matches!(
+                        b.op,
+                        syn::BinOp::AddAssign(_)
+                            | syn::BinOp::SubAssign(_)
+                            | syn::BinOp::MulAssign(_)
+                            | syn::BinOp::DivAssign(_)
+                            | syn::BinOp::RemAssign(_)
+                    ) {
+                        return Err(
+                            "ghost! update RHS contains a compound assignment (Tier 2 ghost state; named refusal)"
+                                .to_string(),
+                        );
+                    }
+                    rhs_purity(&b.left)?;
+                    rhs_purity(&b.right)
+                }
+                syn::Expr::Unary(u) => rhs_purity(&u.expr),
+                syn::Expr::Paren(p) => rhs_purity(&p.expr),
+                syn::Expr::Group(g) => rhs_purity(&g.expr),
+                syn::Expr::Cast(c) => rhs_purity(&c.expr),
+                syn::Expr::Field(f) => rhs_purity(&f.base),
+                syn::Expr::Index(ix) => {
+                    rhs_purity(&ix.expr)?;
+                    rhs_purity(&ix.index)
+                }
+                syn::Expr::Call(c) => {
+                    for a in &c.args {
+                        rhs_purity(a)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::If(i) => {
+                    rhs_purity(&i.cond)?;
+                    for stmt in &i.then_branch.stmts {
+                        if let syn::Stmt::Expr(e, _) = stmt {
+                            rhs_purity(e)?;
+                        }
+                    }
+                    if let Some((_, els)) = &i.else_branch {
+                        rhs_purity(els)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Tuple(t) => {
+                    for e in &t.elems {
+                        rhs_purity(e)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Array(a) => {
+                    for e in &a.elems {
+                        rhs_purity(e)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Struct(st) => {
+                    for f in &st.fields {
+                        rhs_purity(&f.expr)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Macro(m) => Err(format!(
+                    "ghost! update RHS contains macro {}! (Tier 2 ghost state; named refusal)",
+                    m.mac
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| seg.ident.to_string())
+                        .unwrap_or_default()
+                )),
+                _ => Ok(()),
+            }
+        }
+        let (left, right, op) = match inner {
+            syn::Expr::Assign(a) => (&*a.left, &*a.right, None),
+            syn::Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ) =>
+            {
+                (&*b.left, &*b.right, Some(b.op))
+            }
+            _ => {
+                return err(
+                    "ghost! takes one update: ghost!(self.<ghost-field> = expr) or +=/-=/*= (Tier 2 ghost state; named refusal)",
+                )
+            }
+        };
+        let field_name = match left {
+            syn::Expr::Field(f) => match (&*f.base, &f.member) {
+                (syn::Expr::Path(p), syn::Member::Named(id))
+                    if p.path.is_ident("self") =>
+                {
+                    id.to_string()
+                }
+                _ => {
+                    return err(
+                        "ghost! target must be self.<ghost-field> (Tier 2 ghost state; named refusal)",
+                    )
+                }
+            },
+            _ => {
+                return err(
+                    "ghost! target must be a whole self.<ghost-field> (element updates are not in the Tier 2 surface; named refusal)",
+                )
+            }
+        };
+        let field = self.field(&field_name)?.clone();
+        let ty = match &field.kind {
+            FieldKind::Ghost { ty } => ty.clone(),
+            _ => {
+                return err(format!(
+                    "ghost! target self.{field_name} is not a #[ghost] field (Tier 2 ghost state; named refusal)"
+                ))
+            }
+        };
+        rhs_purity(right)?;
+        let saved = self.in_ghost;
+        self.in_ghost = true;
+        let rhs = self.expr(right, cond);
+        self.in_ghost = saved;
+        let rhs = rhs?;
+        let v = match op {
+            None => rhs,
+            Some(o) => {
+                let plain_op = match o {
+                    syn::BinOp::AddAssign(_) => syn::BinOp::Add(Default::default()),
+                    syn::BinOp::SubAssign(_) => syn::BinOp::Sub(Default::default()),
+                    syn::BinOp::MulAssign(_) => syn::BinOp::Mul(Default::default()),
+                    _ => unreachable!(),
+                };
+                let cur = self.read_leaves(&field_name, &ty);
+                self.scalar_binary(&plain_op, cur, rhs, cond)?
+            }
+        };
+        // Coerce scalar RHS to the ghost type where the
+        // shapes line up (literal width repair).
+        let v = if v.ty != ty {
+            match (ty.scalar_sort(), v.ty.scalar_sort()) {
+                (Some(sort), Some(_)) => {
+                    Val::scalar(ty.clone(), coerce_signed(v.expr(), v.ty.is_signed(), sort))
+                }
+                _ => v,
+            }
+        } else {
+            v
+        };
+        self.write_leaves(&field_name, &v, cond);
+        Ok(())
+    }
+
     fn macro_expr(&mut self, m: &syn::ExprMacro, cond: &Expr) -> EncResult<Val> {
         let name = m
             .mac
@@ -5816,6 +6080,26 @@ impl<'a> Lower<'a> {
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
         match name.as_str() {
+            // ghost!(self.<ghost> = expr) / += / -= / *= :
+            // Tier 2 ghost update at this program point. The
+            // RHS reads SSA values current at the point
+            // (pre-update ghost value, state/pending as of
+            // this schedule position, method arguments); the
+            // write is conditional on the enclosing control
+            // flow and action attempt condition, and visible
+            // to later ghost updates in the tick and to the
+            // post-call snapshot. No schedule touch, no
+            // obligation class of its own: RHS arithmetic
+            // obligations (overflow/div-zero) ride the usual
+            // classes, since the simulator evaluates the same
+            // expression concretely.
+            "ghost" => {
+                self.shape("ghost-update");
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("ghost! parse: {e} (named refusal)"))?;
+                self.ghost_update(&inner, cond)?;
+                Ok(Val::unit())
+            }
             // const_lit!(expr) (§1 Const<T>): transparent.
             "const_lit" => {
                 let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
@@ -6451,6 +6735,11 @@ impl<'a> Lower<'a> {
                         "probe field {field} method {mname} in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
                     ));
                 }
+                FieldKind::Ghost { .. } => {
+                    return err(format!(
+                        "ghost field {field} method {mname} in model code (Tier 2 ghost state): ghost state is readable only in ghost!(..) updates, contracts, invariants, properties, and the test harness (named refusal)"
+                    ));
+                }
             }
         }
         // Local place receiver (for mutating Bits/Option methods).
@@ -6899,6 +7188,7 @@ impl<'a> Lower<'a> {
                     oblig_prefix: String::new(),
                     suppress_obligations: false,
                     in_guard: false,
+                    in_ghost: false,
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -7725,6 +8015,9 @@ impl<'a> Lower<'a> {
                                     )?;
                                     Ok(())
                                 }
+                                FieldKind::Ghost { .. } => err(format!(
+                                    "assign to ghost field {name} outside ghost!(..) (Tier 2 ghost state): ghost updates are spelled ghost!(self.{name} = ..) at a named schedule point (named refusal)"
+                                )),
                                 _ => err(format!(
                                     "assign to field {name} outside formal subset (named refusal)"
                                 )),
@@ -8876,6 +9169,13 @@ fn contract_census(
                     );
                 }
             }
+            FieldKind::Ghost { ty } => {
+                for (suffix, sort, signed) in leaf_spec_signed(ty) {
+                    let leaf = format!("{}{suffix}", f.name);
+                    census.ghost_leaves.push(leaf.clone());
+                    census.state.insert(leaf, (sort, signed));
+                }
+            }
             FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
@@ -8902,13 +9202,14 @@ fn build_contracts(
             }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let (requires, mut spec_defs, mut specs_used) = match &m.requires {
-            Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
-            None => (Expr::Bool(true), Vec::new(), Vec::new()),
-        };
-        let (ensures, ens_defs, ens_used) = match &m.ensures {
+        let (requires, mut spec_defs, mut specs_used, requires_div_guards) =
+            match &m.requires {
+                Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
+                None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
+            };
+        let (ensures, ens_defs, ens_used, ensures_div_guards) = match &m.ensures {
             Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-            None => (Expr::Bool(true), Vec::new(), Vec::new()),
+            None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
         };
         for d in ens_defs {
             if !spec_defs.iter().any(|x| x.name == d.name) {
@@ -8941,6 +9242,9 @@ fn build_contracts(
             ret_shape: Some(ret_shape),
             spec_defs,
             specs_used,
+            ghost_leaves: census.ghost_leaves.clone(),
+            requires_div_guards,
+            ensures_div_guards,
         });
     }
     Ok(out)
@@ -9212,6 +9516,17 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     );
                 }
             }
+            FieldKind::Ghost { ty } => {
+                for (suffix, sort) in leaf_spec(ty) {
+                    add_state(
+                        &mut ts,
+                        &mut env,
+                        format!("{}{suffix}", f.name),
+                        sort,
+                        zero_expr(sort),
+                    );
+                }
+            }
             FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
@@ -9244,6 +9559,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         oblig_prefix: String::new(),
         suppress_obligations: false,
         in_guard: false,
+        in_ghost: false,
     };
 
     // Plain config fields: specialized from config values;
@@ -9296,9 +9612,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         }
     }
 
-    // State defaults: fold literal defaults into init.
+    // State/ghost defaults: fold literal defaults into init.
     for f in &comp.fields {
-        if let (FieldKind::State { ty, .. }, Some(default)) = (&f.kind, &f.default) {
+        let default_ty = match &f.kind {
+            FieldKind::State { ty, .. } => Some(ty),
+            FieldKind::Ghost { ty } => Some(ty),
+            _ => None,
+        };
+        if let (Some(ty), Some(default)) = (default_ty, &f.default) {
             lower.subst = owner_subst(&comp, &f.name);
             lower.suppress_obligations = true;
             if let Ok(v) = lower.expr(default, &Expr::Bool(true)) {
@@ -10019,6 +10340,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Plain { .. } => "plain-config-field",
             FieldKind::Probe { rw: true, .. } => "probe-rw",
             FieldKind::Probe { .. } => "probe-field",
+            FieldKind::Ghost { .. } => "ghost-field",
         };
         lower.shapes.insert(shape.to_string());
     }
@@ -10065,6 +10387,21 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+    let mut ghost_leaves: Vec<String> = Vec::new();
+    for f in &comp.fields {
+        if let FieldKind::Ghost { ty } = &f.kind {
+            for (suffix, _) in leaf_spec(ty) {
+                ghost_leaves.push(format!("{}{suffix}", f.name));
+            }
+        }
+    }
+    if !comp.instances.is_empty() {
+        for leaf in &mut ghost_leaves {
+            for inst in &comp.instances {
+                *leaf = leaf.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
     Ok(Encoded {
         ts,
         invariant: comp.invariant,
@@ -10075,6 +10412,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         caller_sites,
         methods: method_summaries,
         schedule_dag,
+        ghost_leaves,
     })
 }
 

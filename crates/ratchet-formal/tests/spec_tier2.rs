@@ -347,7 +347,12 @@ fn tier2_quantified_projection_at_site() {
         "residue names the spec application: {:?}",
         sc.requires_residue
     );
-    assert_eq!(sc.specs_used, vec!["queue_has_room".to_string()]);
+    // queue_room is the Tier 2 value-spec demonstration in
+    // the enq ensures; queue_has_room is the requires spec.
+    assert_eq!(
+        sc.specs_used,
+        vec!["queue_has_room".to_string(), "queue_room".to_string()]
+    );
 
     // Quantified conjuncts: arg-only projects, state-mentioning
     // instances are named residue (requires) / dropped
