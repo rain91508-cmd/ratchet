@@ -5,6 +5,8 @@ import RatchetFormalLean.Arbiter
 import RatchetFormalLean.Top
 import RatchetFormalLean.Proofs
 import RatchetFormalLean.GeneratedVc
+import RatchetFormalLean.BreadthProofs
+import RatchetFormalLean.GeneratedBreadthVc
 import RatchetFormalLean.GeneratedVcGate
 import RatchetFormalLean.GeneratedSpecSurface
 import RatchetFormalLean.Schedule

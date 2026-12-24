@@ -45,9 +45,8 @@ TopCL.send          lean-proven (addendum below)
   generic: Proofs.top_send_vc_generic, any base/limit
   vc: GeneratedVc.Top.send_vc_generated
   smt: callee contract also proven (pair-required)
-Remaining corpus    tabled by name: semantics
-  instantiations landed (corpus stream); per-component
-  contract binding tables + proofs pending.
+Remaining corpus    tabled by name at this tranche;
+  closed by the breadth addendum below (11/11).
 ```
 
 ## Negative controls
@@ -66,7 +65,8 @@ Remaining corpus    tabled by name: semantics
 ## Remaining
 
 Per-component binding tables + proofs over the landed
-corpus instantiations; generic-parameter proofs where
+corpus instantiations (done, breadth addendum below);
+generic-parameter proofs where
 SMT discharge is per-instance (the generic theorems here
 cover depth/N/base/limit variation the SMT side checks
 at the corpus specialization only).
@@ -101,3 +101,73 @@ never conflated. Negative controls:
 `Proofs.top_send_mutated_ensures_false` (hist - 2) and
 the generated-goal mutation assertion in
 `vcgen_mutation_negative_control`.
+
+## Addendum 2026-12-24: binding/proofs breadth (remaining contracts)
+
+All remaining corpus contracts now have census-computed
+binding tables, generated VCs, and Lean proofs.
+Binding tables live in `crates/ratchet-formal/tests/tier3_breadth.rs`:
+leaf indices are computed from the encoder
+state/input/output census (extended-census order), the
+action-body index from the encoder action programs, and
+the transcribed readiness (`ok`) formula is gated
+against the encoder method-summary readiness string
+exactly (drift fails the suite naming the contract).
+Generated VCs: `formal-lean/RatchetFormalLean/GeneratedBreadthVc.lean`
+(byte-compared); proofs: `BreadthProofs.lean` (generic
+readiness algebra over snapshot leaves — generic in
+count/capacity/slot bits — plus per-component
+action-body post lemmas over the differential-gated
+per-action corpus bodies). Snapshot `s` is the
+extended-census state at the callee schedule point,
+`post` immediately after the callee action body;
+`called` binds through the callee input leaf, never a
+free Bool (the CcFifo binding-defect shape).
+
+```text
+PipeValidCL.enq     lean-proven (generated VC)
+PipeValidCL.deq     lean-proven (generated VC, ret = payload)
+PipeReadyCL.enq     lean-proven (generated VC)
+PipeReadyCL.deq     lean-proven (generated VC, ret = payload)
+PipeQueueCL.deq     lean-proven (generated VC, ok ↔ count > 0)
+NormalQueueCL.enq   lean-proven (generated VC, ok ↔ count < 4 ∨ pop valid)
+NormalQueueCL.deq   lean-proven (generated VC, ok ↔ count > 0)
+IncrStage.recv_req  lean-proven (generated VC, ok ↔ req free)
+SinkCL.recv         lean-proven (generated VC, ok under ready + req free)
+FetchCL.redirect    lean-proven (generated VC, ok under redir free)
+RetireSinkCL.recv   lean-proven (generated VC, ok under req free)
+```
+
+Ledger reconciles: 15 contracts on the
+contract-carrying corpus components = 4 previously
+lean-proven (BypassQueue enq/deq, CcFifo enq, Arbiter
+recv; TopCL.send is the forwarded BypassQueue deq
+contract, not a sixteenth) + 11 breadth. No contract
+tabled. Discharge class `lean`, axiom gate extended
+(generic theorems, negative controls, and all 11
+generated VCs; allowlist unchanged). Same contracts
+SMT-proven pair-required + non-vacuous in
+`breadth_differential_smt_vs_generated`; counts never
+conflated.
+
+Schedule-point invariants are VC hypotheses, with
+reachability discharged SMT-side in the differential
+leg: queue pop/push slot-free and sink/retire req-free
+follow from auto-invariant + COMMIT snapshot equations
+(discharge with no extra invariant), sink `ready` is
+the named invariant, fetch redir coherence
+(`valid → consumed`) is inductive (C2 gate). The Lean
+VCs are conditional on exactly those facts, as the
+CcFifo batch-capacity and Top snapshot invariants are.
+
+Machinery fix en route: vcgen refused Bool/Prop
+equality ensures (`ok == (count > 0)`) as a type
+mismatch; it now emits the iff form
+`(ok = true) ↔ prop`, asserted in the differential
+test for the four readiness-characterization contracts.
+
+Negative controls: mutated ensures false in Lean
+(slot-set post-invalid, consume ret payload+1, queue
+deq ok ↔ count = 0, sink ok = false) and mutated
+PipeValid enq ensures SAT SMT-side with the generated
+goal changed.
