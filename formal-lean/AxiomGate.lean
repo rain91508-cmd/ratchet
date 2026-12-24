@@ -34,3 +34,9 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Proofs.arbiter_recv_mutated_ensures_false
 #print axioms RatchetFormalLean.GeneratedVc.CcFifo.enq_vc_generated
 #print axioms RatchetFormalLean.GeneratedVc.Arbiter.recv_vc_generated
+#print axioms RatchetFormalLean.Top.step_deq_decomp
+#print axioms RatchetFormalLean.Top.preSend_preserves
+#print axioms RatchetFormalLean.Top.preSend_queueInvariant
+#print axioms RatchetFormalLean.Proofs.top_send_vc_generic
+#print axioms RatchetFormalLean.Proofs.top_send_mutated_ensures_false
+#print axioms RatchetFormalLean.GeneratedVc.Top.send_vc_generated
