@@ -9,6 +9,7 @@ pub mod corpus;
 pub mod coverage;
 pub mod crg;
 pub mod encode;
+pub mod leanspec;
 pub mod prop;
 pub mod solver;
 pub mod spec;
@@ -17,6 +18,7 @@ pub mod schedule;
 pub mod sv;
 pub mod smt;
 pub mod ts;
+pub mod lean_corpus;
 pub mod vcgen;
 
 pub use contract::Contract;

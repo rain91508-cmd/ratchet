@@ -814,6 +814,13 @@ fn parse_prop_inner(
                 "forall" | "exists" => {
                     expand_prop_quantifier(fname.as_str(), &args, specs, spec_stack, guards)
                 }
+                "lean_spec" => Err(
+                    "lean_spec(..) in sva! property: the property surface has \
+                     no application node and no Lean discharge for temporal \
+                     properties yet (named refusal; reference Lean specs from \
+                     #[requires]/#[ensures])"
+                        .to_string(),
+                ),
                 other if specs.get(other).is_some() => {
                     expand_prop_spec(other, &args, specs, spec_stack, guards)
                 }

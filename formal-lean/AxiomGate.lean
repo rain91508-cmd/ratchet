@@ -19,3 +19,4 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.GeneratedVcGate.queueRoomSpec_eq
 #print axioms RatchetFormalLean.GeneratedVcGate.queueNonemptySpec_iff
 #print axioms RatchetFormalLean.GeneratedVcGate.enq_mutated_ensures_false
+#print axioms RatchetFormalLean.GeneratedSpecSurface.BypassQueue.enq_queue_invariant_vc

@@ -1,0 +1,62 @@
+import RatchetFormalLean.Corpus.BypassQueueCL
+import RatchetFormalLean.Corpus.PipeQueueCL
+import RatchetFormalLean.Corpus.NormalQueueCL
+import RatchetFormalLean.Corpus.IncrStage
+import RatchetFormalLean.Corpus.DelayPipeDeqCL
+import RatchetFormalLean.Corpus.DelayPipeDeq0CL
+import RatchetFormalLean.Corpus.DelayPipeSendCL
+import RatchetFormalLean.Corpus.DelayPipeSend0CL
+import RatchetFormalLean.Corpus.ArbiterCL
+import RatchetFormalLean.Corpus.SinkCL
+import RatchetFormalLean.Corpus.SourceCL
+import RatchetFormalLean.Corpus.TopCL
+import RatchetFormalLean.Corpus.SpillRegisterCL
+import RatchetFormalLean.Corpus.StreamRegisterCL
+import RatchetFormalLean.Corpus.FallThroughRegisterCL
+import RatchetFormalLean.Corpus.PipeValidCL
+import RatchetFormalLean.Corpus.PipeReadyCL
+import RatchetFormalLean.Corpus.BufferValidReadyCL
+import RatchetFormalLean.Corpus.DelayCL
+import RatchetFormalLean.Corpus.DeltaCounterCL
+import RatchetFormalLean.Corpus.CounterCL
+import RatchetFormalLean.Corpus.WrapCounterCL
+import RatchetFormalLean.Corpus.CrcProcessorCL
+import RatchetFormalLean.Corpus.CcFifoCL
+import RatchetFormalLean.Corpus.CcFifoFallThroughCL
+import RatchetFormalLean.Corpus.CcStreamFifoCL
+import RatchetFormalLean.Corpus.CcStreamFifoFallThroughCL
+import RatchetFormalLean.Corpus.PrimFifoSyncCL
+import RatchetFormalLean.Corpus.PrimFifoPassthroughCL
+import RatchetFormalLean.Corpus.GearboxCL
+import RatchetFormalLean.Corpus.PackCL
+import RatchetFormalLean.Corpus.UpConverterCL
+import RatchetFormalLean.Corpus.PrimLfsrCL
+import RatchetFormalLean.Corpus.ChiselArbiterCL
+import RatchetFormalLean.Corpus.ChiselRrArbiterCL
+import RatchetFormalLean.Corpus.ChiselLockingArbiterCL
+import RatchetFormalLean.Corpus.ChiselLockingRrArbiterCL
+import RatchetFormalLean.Corpus.ChiselLockUntilReleaseRrArbiterCL
+import RatchetFormalLean.Corpus.CcStreamArbiterCL
+import RatchetFormalLean.Corpus.PrimArbiterFixedCL
+import RatchetFormalLean.Corpus.PacketArbiterCL
+import RatchetFormalLean.Corpus.PacketDispatcherCL
+import RatchetFormalLean.Corpus.PacketFifoCL
+import RatchetFormalLean.Corpus.FetchCL
+import RatchetFormalLean.Corpus.DecodeCL
+import RatchetFormalLean.Corpus.ExecuteCL
+import RatchetFormalLean.Corpus.RetireSinkCL
+import RatchetFormalLean.Corpus.TopPipelineCL
+import RatchetFormalLean.Corpus.PseudoLruCL
+import RatchetFormalLean.Corpus.TrueLruCL
+import RatchetFormalLean.Corpus.ReorderQueueCamCL
+import RatchetFormalLean.Corpus.SyncFifoCL
+import RatchetFormalLean.Corpus.SyncFifoBufferedCL
+import RatchetFormalLean.Corpus.MultiplierCL
+import RatchetFormalLean.Corpus.SerDivCL
+
+namespace RatchetFormalLean.Corpus
+
+def components : List CorpusComp := [comp_BypassQueueCL, comp_PipeQueueCL, comp_NormalQueueCL, comp_IncrStage, comp_DelayPipeDeqCL, comp_DelayPipeDeq0CL, comp_DelayPipeSendCL, comp_DelayPipeSend0CL, comp_ArbiterCL, comp_SinkCL, comp_SourceCL, comp_TopCL, comp_SpillRegisterCL, comp_StreamRegisterCL, comp_FallThroughRegisterCL, comp_PipeValidCL, comp_PipeReadyCL, comp_BufferValidReadyCL, comp_DelayCL, comp_DeltaCounterCL, comp_CounterCL, comp_WrapCounterCL, comp_CrcProcessorCL, comp_CcFifoCL, comp_CcFifoFallThroughCL, comp_CcStreamFifoCL, comp_CcStreamFifoFallThroughCL, comp_PrimFifoSyncCL, comp_PrimFifoPassthroughCL, comp_GearboxCL, comp_PackCL, comp_UpConverterCL, comp_PrimLfsrCL, comp_ChiselArbiterCL, comp_ChiselRrArbiterCL, comp_ChiselLockingArbiterCL, comp_ChiselLockingRrArbiterCL, comp_ChiselLockUntilReleaseRrArbiterCL, comp_CcStreamArbiterCL, comp_PrimArbiterFixedCL, comp_PacketArbiterCL, comp_PacketDispatcherCL, comp_PacketFifoCL, comp_FetchCL, comp_DecodeCL, comp_ExecuteCL, comp_RetireSinkCL, comp_TopPipelineCL, comp_PseudoLruCL, comp_TrueLruCL, comp_ReorderQueueCamCL, comp_SyncFifoCL, comp_SyncFifoBufferedCL, comp_MultiplierCL, comp_SerDivCL]
+-- refused-named: FpDivSqrtCL: while loop unroll bound exceeded at `while sig < 1u64 . wrapping_shl (MAN as u32)`: data-dependent loop outside formal subset (named refusal)
+
+end RatchetFormalLean.Corpus

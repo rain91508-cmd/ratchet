@@ -67,13 +67,17 @@ use std::collections::BTreeMap;
 /// history and batch occupancy, `Bool` for slot validity
 /// and `ok`, `Prop` for spec predicates, `BitVec w` when
 /// width semantics must be kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LeanTy {
     Prop,
     Bool,
     Nat,
     Int,
     BitVec(u32),
+    /// A named Lean type outside the leaf classes
+    /// (e.g. a semantics State), for Lean spec
+    /// parameters bound to snapshot terms (step 4).
+    Custom(String),
 }
 
 impl LeanTy {
@@ -84,6 +88,7 @@ impl LeanTy {
             LeanTy::Nat => "Nat".into(),
             LeanTy::Int => "Int".into(),
             LeanTy::BitVec(w) => format!("BitVec {w}"),
+            LeanTy::Custom(t) => t.clone(),
         }
     }
 }
@@ -118,6 +123,9 @@ impl LeafBinding {
     pub fn bitvec(term: impl Into<String>, w: u32) -> LeafBinding {
         LeafBinding::new(term, LeanTy::BitVec(w))
     }
+    pub fn custom(term: impl Into<String>, ty: impl Into<String>) -> LeafBinding {
+        LeafBinding::new(term, LeanTy::Custom(ty.into()))
+    }
 }
 
 /// Binding for a Tier 2 spec application: the Lean
@@ -143,6 +151,20 @@ impl SpecBinding {
         self.param_tys = param_tys;
         self
     }
+}
+
+/// Binding for a Lean spec reference (step 4): the
+/// census-validated signature and verdict identity
+/// (`<qualified name>@<definition hash>`, from
+/// `leanspec::LeanSpecRegistry::validate`). VC generation
+/// emits the reference by qualified name; the identity is
+/// recorded on the generated VC so a mutated definition
+/// invalidates the verdict by name.
+#[derive(Clone, Debug)]
+pub struct LeanSpecBinding {
+    pub param_tys: Vec<LeanTy>,
+    pub return_ty: LeanTy,
+    pub identity: String,
 }
 
 /// Whether the generated VC is a theorem (proof supplied)
@@ -179,6 +201,8 @@ pub struct VcConfig {
     pub bindings: BTreeMap<String, LeafBinding>,
     /// Spec bindings by mangled name or source name.
     pub specs: BTreeMap<String, SpecBinding>,
+    /// Lean spec bindings by qualified name (step 4).
+    pub lean_specs: BTreeMap<String, LeanSpecBinding>,
     /// Proof script (tactic block, without `by`) for
     /// `VcForm::Theorem`.
     pub proof: Option<String>,
@@ -196,6 +220,7 @@ impl VcConfig {
             tick_invariant: None,
             bindings: BTreeMap::new(),
             specs: BTreeMap::new(),
+            lean_specs: BTreeMap::new(),
             proof: None,
         }
     }
@@ -205,6 +230,10 @@ impl VcConfig {
     }
     pub fn spec(mut self, source: &str, binding: SpecBinding) -> VcConfig {
         self.specs.insert(source.to_string(), binding);
+        self
+    }
+    pub fn lean_spec(mut self, qualified: &str, binding: LeanSpecBinding) -> VcConfig {
+        self.lean_specs.insert(qualified.to_string(), binding);
         self
     }
 }
@@ -231,6 +260,10 @@ pub struct GeneratedVc {
     /// State/ghost ensures conjuncts dropped from the
     /// caller projection, named.
     pub ensures_dropped: Vec<String>,
+    /// Lean spec verdict identities referenced by the
+    /// contract predicates (`<qualified>@<hash>`, step 4),
+    /// first-use order.
+    pub lean_specs_used: Vec<String>,
 }
 
 fn free_var_names(e: &Expr) -> Vec<String> {
@@ -334,19 +367,19 @@ impl<'a> Emitter<'a> {
                         "vcgen: unbound leaf `{name}` in census leaf binding table (named refusal)"
                     )
                 })?;
-                let ok = match (sort, b.ty) {
-                    (Sort::Bool, LeanTy::Bool | LeanTy::Prop) => true,
-                    (Sort::Int, LeanTy::Int | LeanTy::Nat) => true,
-                    (Sort::Bv(_), LeanTy::Nat | LeanTy::Int | LeanTy::BitVec(_)) => true,
-                    _ => false,
-                };
+                let ok = matches!(
+                    (sort, &b.ty),
+                    (Sort::Bool, LeanTy::Bool | LeanTy::Prop)
+                        | (Sort::Int, LeanTy::Int | LeanTy::Nat | LeanTy::Custom(_))
+                        | (Sort::Bv(_), LeanTy::Nat | LeanTy::Int | LeanTy::BitVec(_))
+                );
                 if !ok {
                     return Err(format!(
                         "vcgen: leaf `{name}` sort {sort:?} bound as {} (named refusal)",
                         b.ty.lean_name()
                     ));
                 }
-                Ok((format!("({})", b.term), b.ty))
+                Ok((format!("({})", b.term), b.ty.clone()))
             }
             Expr::Not(a) => Ok((format!("(¬ {})", self.prop(a)?), LeanTy::Prop)),
             Expr::And(v) => {
@@ -370,11 +403,11 @@ impl<'a> Emitter<'a> {
             Expr::Eq(a, b) => self.emit_eq(a, b),
             Expr::Ite(c, a, b) => {
                 let cond = self.prop(c)?;
-                let (ta, tya) = self.emit(a, expected)?;
-                let (tb, tyb) = self.emit(b, Some(tya).or(expected))?;
+                let (ta, tya) = self.emit(a, expected.clone())?;
+                let (tb, tyb) = self.emit(b, Some(tya.clone()).or(expected))?;
                 if tya != tyb {
                     // Literal branch may need re-coercion.
-                    let (ta, tya) = self.emit(a, Some(tyb))?;
+                    let (ta, tya) = self.emit(a, Some(tyb.clone()))?;
                     if tya != tyb {
                         return Err(format!(
                             "vcgen: ite branch type mismatch {} vs {} (named refusal)",
@@ -448,7 +481,7 @@ impl<'a> Emitter<'a> {
             Expr::Concat(a, b) => {
                 let (ta, tya) = self.emit(a, None)?;
                 let (tb, tyb) = self.emit(b, None)?;
-                match (tya, tyb) {
+                match (&tya, &tyb) {
                     (LeanTy::BitVec(x), LeanTy::BitVec(y)) => Ok((
                         format!("(BitVec.append {ta} {tb})"),
                         LeanTy::BitVec(x + y),
@@ -461,6 +494,40 @@ impl<'a> Emitter<'a> {
                 }
             }
             Expr::App(name, args, _sort) => {
+                if let Some(qualified) = crate::leanspec::lean_spec_qualified(name) {
+                    let binding = self.cfg.lean_specs.get(&qualified).ok_or_else(|| {
+                        format!(
+                            "vcgen: lean spec `{qualified}` has no census-validated \
+                             binding in VcConfig (named refusal)"
+                        )
+                    })?;
+                    if binding.param_tys.len() != args.len() {
+                        return Err(format!(
+                            "vcgen: lean spec `{qualified}` arity {} vs binding {} \
+                             (named refusal)",
+                            args.len(),
+                            binding.param_tys.len()
+                        ));
+                    }
+                    let mut parts = vec![qualified.clone()];
+                    for (i, arg) in args.iter().enumerate() {
+                        let exp = binding.param_tys[i].clone();
+                        let (text, ty) = self.emit(arg, Some(exp.clone()))?;
+                        if ty != exp {
+                            return Err(format!(
+                                "vcgen: lean spec `{qualified}` argument {i} type {} \
+                                 vs binding {} (named refusal)",
+                                ty.lean_name(),
+                                exp.lean_name()
+                            ));
+                        }
+                        parts.push(text);
+                    }
+                    return Ok((
+                        format!("({})", parts.join(" ")),
+                        binding.return_ty.clone(),
+                    ));
+                }
                 let spec = self.lookup_spec(name).ok_or_else(|| {
                     format!(
                         "vcgen: spec application `{name}` has no Lean spec binding (named refusal)"
@@ -475,8 +542,8 @@ impl<'a> Emitter<'a> {
                 }
                 let mut parts = vec![spec.lean_name.clone()];
                 for (i, arg) in args.iter().enumerate() {
-                    let exp = spec.param_tys.get(i).copied();
-                    let (text, ty) = self.emit(arg, exp)?;
+                    let exp = spec.param_tys.get(i).cloned();
+                    let (text, ty) = self.emit(arg, exp.clone())?;
                     if let Some(exp) = exp {
                         if ty != exp {
                             return Err(format!(
@@ -488,7 +555,7 @@ impl<'a> Emitter<'a> {
                     }
                     parts.push(text);
                 }
-                Ok((format!("({})", parts.join(" ")), spec.return_ty))
+                Ok((format!("({})", parts.join(" ")), spec.return_ty.clone()))
             }
         }
     }
@@ -505,9 +572,9 @@ impl<'a> Emitter<'a> {
             }
         }
         let (ta, tya) = self.emit(a, None)?;
-        let (tb, tyb) = self.emit(b, Some(tya))?;
+        let (tb, tyb) = self.emit(b, Some(tya.clone()))?;
         if tya != tyb {
-            let (ta, tya) = self.emit(a, Some(tyb))?;
+            let (ta, tya) = self.emit(a, Some(tyb.clone()))?;
             if tya != tyb {
                 return Err(format!(
                     "vcgen: equality type mismatch {} vs {} (named refusal)",
@@ -531,9 +598,9 @@ impl<'a> Emitter<'a> {
         expected: Option<LeanTy>,
     ) -> Result<(String, LeanTy), String> {
         let (ta, tya) = self.emit(a, expected)?;
-        let (tb, tyb) = self.emit(b, Some(tya))?;
+        let (tb, tyb) = self.emit(b, Some(tya.clone()))?;
         let (ta, tb, ty) = if tya != tyb {
-            let (ta, tya) = self.emit(a, Some(tyb))?;
+            let (ta, tya) = self.emit(a, Some(tyb.clone()))?;
             if tya != tyb {
                 return Err(format!(
                     "vcgen: `{op}` operand type mismatch {} vs {} (named refusal)",
@@ -545,8 +612,8 @@ impl<'a> Emitter<'a> {
         } else {
             (ta, tb, tya)
         };
-        let infix = |sym: &str| Ok((format!("({ta} {sym} {tb})"), ty));
-        match (ty, op) {
+        let infix = |sym: &str| Ok((format!("({ta} {sym} {tb})"), ty.clone()));
+        match (&ty, op) {
             (_, "bvadd" | "+") => infix("+"),
             (_, "bvsub" | "-") => infix("-"),
             (_, "bvmul" | "*") => infix("*"),
@@ -562,17 +629,17 @@ impl<'a> Emitter<'a> {
             (LeanTy::BitVec(_), "bvand") => infix("&&&"),
             (LeanTy::BitVec(_), "bvor") => infix("|||"),
             (LeanTy::BitVec(_), "bvxor") => infix("^^^"),
-            (LeanTy::BitVec(_), "bvshl") => Ok((format!("(BitVec.shiftLeft {ta} {tb}.toNat)"), ty)),
+            (LeanTy::BitVec(_), "bvshl") => Ok((format!("(BitVec.shiftLeft {ta} {tb}.toNat)"), ty.clone())),
             (LeanTy::BitVec(_), "bvlshr") => {
-                Ok((format!("(BitVec.ushiftRight {ta} {tb}.toNat)"), ty))
+                Ok((format!("(BitVec.ushiftRight {ta} {tb}.toNat)"), ty.clone()))
             }
             (LeanTy::BitVec(_), "bvashr") => {
-                Ok((format!("(BitVec.sshiftRight {ta} {tb}.toNat)"), ty))
+                Ok((format!("(BitVec.sshiftRight {ta} {tb}.toNat)"), ty.clone()))
             }
-            (LeanTy::BitVec(_), "bvudiv") => Ok((format!("(BitVec.udiv {ta} {tb})"), ty)),
-            (LeanTy::BitVec(_), "bvurem") => Ok((format!("(BitVec.umod {ta} {tb})"), ty)),
-            (LeanTy::BitVec(_), "bvsdiv") => Ok((format!("(BitVec.sdiv {ta} {tb})"), ty)),
-            (LeanTy::BitVec(_), "bvsrem") => Ok((format!("(BitVec.srem {ta} {tb})"), ty)),
+            (LeanTy::BitVec(_), "bvudiv") => Ok((format!("(BitVec.udiv {ta} {tb})"), ty.clone())),
+            (LeanTy::BitVec(_), "bvurem") => Ok((format!("(BitVec.umod {ta} {tb})"), ty.clone())),
+            (LeanTy::BitVec(_), "bvsdiv") => Ok((format!("(BitVec.sdiv {ta} {tb})"), ty.clone())),
+            (LeanTy::BitVec(_), "bvsrem") => Ok((format!("(BitVec.srem {ta} {tb})"), ty.clone())),
             _ => Err(format!(
                 "vcgen: `{op}` on {} abstraction (named refusal)",
                 ty.lean_name()
@@ -582,9 +649,9 @@ impl<'a> Emitter<'a> {
 
     fn emit_cmp(&self, op: &str, a: &Expr, b: &Expr) -> Result<(String, LeanTy), String> {
         let (ta, tya) = self.emit(a, None)?;
-        let (tb, tyb) = self.emit(b, Some(tya))?;
+        let (tb, tyb) = self.emit(b, Some(tya.clone()))?;
         let (ta, tb, ty) = if tya != tyb {
-            let (ta, tya) = self.emit(a, Some(tyb))?;
+            let (ta, tya) = self.emit(a, Some(tyb.clone()))?;
             if tya != tyb {
                 return Err(format!(
                     "vcgen: `{op}` operand type mismatch {} vs {} (named refusal)",
@@ -667,14 +734,14 @@ pub fn spec_def_to_lean(
     for ((pname, _sort), ty) in def.params.iter().zip(param_tys) {
         // Parameter names in FunDef bodies are the source
         // parameter names; bind them to themselves.
-        locals.insert(pname.clone(), LeafBinding::new(pname.clone(), *ty));
+        locals.insert(pname.clone(), LeafBinding::new(pname.clone(), ty.clone()));
         binders.push(format!("({pname} : {})", ty.lean_name()));
     }
     let em = Emitter { cfg, locals };
     let body = match return_ty {
         LeanTy::Prop => em.prop(&def.body)?,
         _ => {
-            let (text, ty) = em.emit(&def.body, Some(return_ty))?;
+            let (text, ty) = em.emit(&def.body, Some(return_ty.clone()))?;
             if ty != return_ty {
                 return Err(format!(
                     "vcgen: spec `{}` body type {} vs return {} (named refusal)",
@@ -699,6 +766,51 @@ fn conjunct_lean(parts: &[Expr], cfg: &VcConfig) -> Result<String, String> {
     }
     let texts: Result<Vec<String>, String> = parts.iter().map(|c| expr_to_lean(c, cfg)).collect();
     Ok(format!("({})", texts?.join(" ∧ ")))
+}
+
+fn collect_lean_specs(
+    e: &Expr,
+    cfg: &VcConfig,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    match e {
+        Expr::App(name, args, _) => {
+            if let Some(qualified) = crate::leanspec::lean_spec_qualified(name) {
+                let binding = cfg.lean_specs.get(&qualified).ok_or_else(|| {
+                    format!(
+                        "vcgen: lean spec `{qualified}` has no census-validated \
+                         binding in VcConfig (named refusal)"
+                    )
+                })?;
+                if !out.contains(&binding.identity) {
+                    out.push(binding.identity.clone());
+                }
+            }
+            for a in args {
+                collect_lean_specs(a, cfg, out)?;
+            }
+            Ok(())
+        }
+        Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) | Expr::ZExt(a, _)
+        | Expr::SExt(a, _) | Expr::Extract(a, _, _) => collect_lean_specs(a, cfg, out),
+        Expr::And(v) | Expr::Or(v) => {
+            for c in v {
+                collect_lean_specs(c, cfg, out)?;
+            }
+            Ok(())
+        }
+        Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::BvBin(_, a, b)
+        | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+            collect_lean_specs(a, cfg, out)?;
+            collect_lean_specs(b, cfg, out)
+        }
+        Expr::Ite(c, a, b) => {
+            collect_lean_specs(c, cfg, out)?;
+            collect_lean_specs(a, cfg, out)?;
+            collect_lean_specs(b, cfg, out)
+        }
+        Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => Ok(()),
+    }
 }
 
 /// Generate the VC for one contract under `cfg`, with the
@@ -794,6 +906,10 @@ pub fn generate_vc(contract: &Contract, cfg: &VcConfig) -> Result<GeneratedVc, S
         }
     };
 
+    let mut lean_specs_used: Vec<String> = Vec::new();
+    for e in [&contract.requires, &contract.ensures] {
+        collect_lean_specs(e, cfg, &mut lean_specs_used)?;
+    }
     Ok(GeneratedVc {
         lean,
         requires_lean,
@@ -802,5 +918,6 @@ pub fn generate_vc(contract: &Contract, cfg: &VcConfig) -> Result<GeneratedVc, S
         requires_residue: residue,
         caller_ensures_lean: conjunct_lean(&caller_ens, cfg)?,
         ensures_dropped: dropped,
+        lean_specs_used,
     })
 }
