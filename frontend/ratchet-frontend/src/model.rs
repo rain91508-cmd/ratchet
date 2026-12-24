@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use crate::layouts::rust_type;
+use serde::{Deserialize, Serialize};
+use syn::spanned::Spanned;
 use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,6 +23,8 @@ pub struct FieldDef {
     pub name: String,
     pub ty: Ty,
     pub class: FieldClass,
+    pub probe_expr: Option<syn::Expr>,
+    pub probe_target: Option<syn::Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +62,8 @@ pub enum ActionKind {
     Callee,
     Once,
     Commit,
+    Latency,
+    Probe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,11 +84,15 @@ pub struct ActionDef {
     pub body: syn::Block,
     pub vis: syn::Visibility,
     pub sig: syn::Signature,
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct ComponentDef {
     pub name: String,
+    pub module_path: Vec<String>,
+    pub rust_path: String,
     pub fields: Vec<FieldDef>,
     pub actions: Vec<ActionDef>,
     pub synth: bool,
@@ -116,7 +126,7 @@ pub struct HelperDef {
     pub const_param_types: Vec<(String, Ty)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HelperInstance {
     pub wrapper_name: String,
     pub module: Option<String>,
@@ -148,6 +158,9 @@ pub struct Model {
     pub plain_fns: Vec<syn::ItemFn>,
     pub inline_mods: Vec<syn::ItemMod>,
     pub helper_fns: BTreeMap<String, HelperDef>,
+    pub helper_overloads: BTreeMap<String, Vec<HelperDef>>,
+    pub module_items: Vec<(Vec<String>, syn::Item)>,
+    pub pure_paths: HashSet<Vec<String>>,
     pub generic_structs: BTreeMap<String, GenericStructInfo>,
     pub type_aliases: HashMap<String, String>,
     pub spec_fns: Vec<syn::ItemFn>,
@@ -168,7 +181,9 @@ fn attr_tokens(attr: &syn::Attribute) -> proc_macro2::TokenStream {
 }
 
 fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
-    attrs.iter().any(|a| a.path().is_ident(name))
+    attrs
+        .iter()
+        .any(|a| a.path().segments.last().map(|s| s.ident == name).unwrap_or(false))
 }
 
 fn type_name(ty: &syn::Type) -> Option<String> {
@@ -213,8 +228,35 @@ fn parse_action_kind(attrs: &[syn::Attribute]) -> Option<ActionKind> {
         if a.path().is_ident("commit") {
             return Some(ActionKind::Commit);
         }
+        if a.path().is_ident("latency") {
+            return Some(ActionKind::Latency);
+        }
     }
     None
+}
+
+fn parse_probe_attrs(attrs: &[syn::Attribute]) -> (Option<syn::Expr>, Option<syn::Expr>) {
+    let mut expr = None;
+    let mut target = None;
+    for a in attrs {
+        if a.path().is_ident("probe") {
+            let _ = a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("expr") {
+                    if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
+                        expr = Some(e);
+                    }
+                } else if meta.path.is_ident("target") {
+                    if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
+                        target = Some(e);
+                    }
+                } else if meta.input.peek(syn::Token![=]) {
+                    let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
+                }
+                Ok(())
+            });
+        }
+    }
+    (expr, target)
 }
 
 fn parse_self_kind(sig: &syn::Signature) -> SelfKind {
@@ -455,7 +497,9 @@ fn collect_items(
     path: &Path,
     recurse_mods: bool,
     seen: &mut HashSet<PathBuf>,
-    items: &mut Vec<syn::Item>,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, syn::Item)>,
+    pure_paths: &mut HashSet<Vec<String>>,
 ) -> Result<(), String> {
     let canon = path
         .canonicalize()
@@ -473,11 +517,38 @@ fn collect_items(
     } else {
         parent.join(stem)
     };
-    for item in file.items {
-        if recurse_mods {
-            if let syn::Item::Mod(m) = &item {
-                if m.content.is_none() {
-                    let name = m.ident.to_string();
+    collect_mod_items(
+        file.items,
+        recurse_mods,
+        seen,
+        prefix,
+        &mod_dir,
+        out,
+        pure_paths,
+    )
+}
+
+fn collect_mod_items(
+    items: Vec<syn::Item>,
+    recurse_mods: bool,
+    seen: &mut HashSet<PathBuf>,
+    prefix: &[String],
+    mod_dir: &Path,
+    out: &mut Vec<(Vec<String>, syn::Item)>,
+    pure_paths: &mut HashSet<Vec<String>>,
+) -> Result<(), String> {
+    for item in items {
+        match item {
+            syn::Item::Mod(m) => {
+                let name = m.ident.to_string();
+                let mut child = prefix.to_vec();
+                child.push(name.clone());
+                if let Some((_, sub_items)) = m.content {
+                    if has_attr(&m.attrs, "cl_pure") {
+                        pure_paths.insert(child.clone());
+                    }
+                    collect_mod_items(sub_items, recurse_mods, seen, &child, mod_dir, out, pure_paths)?;
+                } else if recurse_mods {
                     let cand1 = mod_dir.join(format!("{name}.rs"));
                     let cand2 = mod_dir.join(&name).join("mod.rs");
                     let target = if cand1.exists() {
@@ -488,13 +559,16 @@ fn collect_items(
                         None
                     };
                     if let Some(t) = target {
-                        collect_items(&t, recurse_mods, seen, items)?;
-                        continue;
+                        collect_items(&t, recurse_mods, seen, &child, out, pure_paths)?;
+                    } else {
+                        out.push((prefix.to_vec(), syn::Item::Mod(m)));
                     }
+                } else {
+                    out.push((prefix.to_vec(), syn::Item::Mod(m)));
                 }
             }
+            other => out.push((prefix.to_vec(), other)),
         }
-        items.push(item);
     }
     Ok(())
 }
@@ -678,11 +752,23 @@ fn specialize_generic_structs(
                 name: f.name.clone(),
                 ty: subst_ty(&f.ty, &type_map, &const_map),
                 class: f.class,
+                probe_expr: f.probe_expr.clone(),
+                probe_target: f.probe_target.clone(),
             })
             .collect();
         for f in &fields {
             collect_struct_insts_ty(&f.ty, &mut work);
         }
+        let inst_rust_path = if let Some(orig) = structs.get(&name) {
+            if orig.rust_path.contains("::") {
+                let base = orig.rust_path.rsplit_once("::").map(|(p, _)| p.to_string()).unwrap_or_default();
+                format!("{base}::{}", rust_name)
+            } else {
+                rust_name.clone()
+            }
+        } else {
+            rust_name.clone()
+        };
         structs.insert(
             mangled.clone(),
             StructDef {
@@ -690,7 +776,7 @@ fn specialize_generic_structs(
                 is_component: false,
                 fields,
                 rust_name,
-                rust_path: mangled.clone(),
+                rust_path: inst_rust_path,
                 is_generic: false,
                 generics: syn::Generics::default(),
                 type_params: Vec::new(),
@@ -735,10 +821,11 @@ fn specialize_generic_structs(
 }
 
 fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, String> {
-    let mut items: Vec<syn::Item> = Vec::new();
+    let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
+    let mut pure_paths: HashSet<Vec<String>> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for p in paths {
-        collect_items(p, recurse_mods, &mut seen, &mut items)?;
+        collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut pure_paths)?;
     }
 
     let mut struct_items: Vec<syn::ItemStruct> = Vec::new();
@@ -746,7 +833,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut const_items: Vec<syn::ItemConst> = Vec::new();
     let mut type_items: Vec<syn::ItemType> = Vec::new();
     let mut plain_fns: Vec<syn::ItemFn> = Vec::new();
-    let mut inline_mods: Vec<syn::ItemMod> = Vec::new();
+    let inline_mods: Vec<syn::ItemMod> = Vec::new();
     let mut raw_helpers: Vec<(Option<String>, syn::ItemFn)> = Vec::new();
     let mut spec_fns: Vec<syn::ItemFn> = Vec::new();
     let mut interface_traits: Vec<syn::ItemTrait> = Vec::new();
@@ -756,65 +843,53 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut cl_impls: Vec<syn::ItemImpl> = Vec::new();
     let mut struct_names: HashSet<String> = HashSet::new();
     let mut enum_names: HashSet<String> = HashSet::new();
-    let mut nested_enum_items: Vec<(String, syn::ItemEnum)> = Vec::new();
-    let mut nested_struct_items: Vec<(String, syn::ItemStruct)> = Vec::new();
 
-    for item in items {
+    let mut item_paths: HashMap<String, Vec<String>> = HashMap::new();
+    let mut helper_paths: Vec<(Vec<String>, syn::ItemFn)> = Vec::new();
+    for (path, item) in &module_items {
         match item {
             syn::Item::Struct(s) => {
-                struct_names.insert(s.ident.to_string());
-                struct_items.push(s);
+                let name = s.ident.to_string();
+                struct_names.insert(name.clone());
+                item_paths.entry(name).or_insert_with(|| path.clone());
+                struct_items.push(s.clone());
             }
             syn::Item::Enum(e) => {
-                enum_names.insert(e.ident.to_string());
-                enum_items.push(e);
+                let name = e.ident.to_string();
+                enum_names.insert(name.clone());
+                item_paths.entry(name).or_insert_with(|| path.clone());
+                enum_items.push(e.clone());
             }
-            syn::Item::Const(c) => const_items.push(c),
-            syn::Item::Type(t) => type_items.push(t),
+            syn::Item::Const(c) => const_items.push(c.clone()),
+            syn::Item::Type(t) => type_items.push(t.clone()),
             syn::Item::Fn(f) => {
                 if has_attr(&f.attrs, "spec") {
-                    spec_fns.push(f);
+                    spec_fns.push(f.clone());
                 } else {
-                    raw_helpers.push((None, f.clone()));
-                    plain_fns.push(f);
-                }
-            }
-            syn::Item::Mod(m) => {
-                if let Some((_, items)) = &m.content {
-                    inline_mods.push(m.clone());
-                    let mname = m.ident.to_string();
-                    for it in items {
-                        match it {
-                            syn::Item::Fn(f) => {
-                                raw_helpers.push((Some(mname.clone()), f.clone()));
-                            }
-                            syn::Item::Enum(e) => {
-                                enum_names.insert(e.ident.to_string());
-                                nested_enum_items.push((mname.clone(), e.clone()));
-                            }
-                            syn::Item::Struct(s) => {
-                                struct_names.insert(s.ident.to_string());
-                                nested_struct_items.push((mname.clone(), s.clone()));
-                            }
-                            _ => {}
-                        }
-                    }
+                    let module = if path.is_empty() {
+                        None
+                    } else {
+                        Some(format!("crate::{}", path.join("::")))
+                    };
+                    raw_helpers.push((module, f.clone()));
+                    helper_paths.push((path.clone(), f.clone()));
+                    plain_fns.push(f.clone());
                 }
             }
             syn::Item::Trait(t) => {
                 if has_attr(&t.attrs, "cl_interface") {
-                    interface_traits.push(t);
+                    interface_traits.push(t.clone());
                 } else {
-                    plain_traits.push(t);
+                    plain_traits.push(t.clone());
                 }
             }
             syn::Item::Impl(imp) => {
                 if has_attr(&imp.attrs, "cl_impl") {
-                    cl_impls.push(imp);
+                    cl_impls.push(imp.clone());
                 } else if imp.trait_.is_none() {
-                    inherent_impls.push(imp);
+                    inherent_impls.push(imp.clone());
                 } else {
-                    trait_impls.push(imp);
+                    trait_impls.push(imp.clone());
                 }
             }
             _ => {}
@@ -876,14 +951,12 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     }
 
     let mut enums: BTreeMap<String, EnumDef> = BTreeMap::new();
-    let mut all_enum_items: Vec<(Option<String>, syn::ItemEnum)> = Vec::new();
+    let mut all_enum_items: Vec<(Vec<String>, syn::ItemEnum)> = Vec::new();
     for e in &enum_items {
-        all_enum_items.push((None, e.clone()));
+        let path = item_paths.get(&e.ident.to_string()).cloned().unwrap_or_default();
+        all_enum_items.push((path, e.clone()));
     }
-    for (m, e) in &nested_enum_items {
-        all_enum_items.push((Some(m.clone()), e.clone()));
-    }
-    for (module, e) in &all_enum_items {
+    for (path, e) in &all_enum_items {
         let name = e.ident.to_string();
         let (type_params, const_params) = generic_params(&e.generics);
         let tp_set: HashSet<String> = type_params.iter().cloned().collect();
@@ -928,9 +1001,10 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
             variant_fields.insert(vname, fields);
         }
         if ok {
-            let rust_path = match module {
-                Some(m) => format!("{m}::{name}"),
-                None => name.clone(),
+            let rust_path = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("crate::{}::{}", path.join("::"), name)
             };
             enums.insert(
                 name.clone(),
@@ -962,14 +1036,12 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut supported_enum_items: Vec<syn::ItemEnum> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 
-    let mut all_struct_items: Vec<(Option<String>, syn::ItemStruct)> = Vec::new();
+    let mut all_struct_items: Vec<(Vec<String>, syn::ItemStruct)> = Vec::new();
     for s in &struct_items {
-        all_struct_items.push((None, s.clone()));
+        let path = item_paths.get(&s.ident.to_string()).cloned().unwrap_or_default();
+        all_struct_items.push((path, s.clone()));
     }
-    for (m, s) in &nested_struct_items {
-        all_struct_items.push((Some(m.clone()), s.clone()));
-    }
-    for (module, s) in &all_struct_items {
+    for (path, s) in &all_struct_items {
         let name = s.ident.to_string();
         let is_component = has_attr(&s.attrs, "cl_component");
         let (type_params, const_params) = generic_params(&s.generics);
@@ -999,19 +1071,23 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     break;
                 }
             };
+            let (probe_expr, probe_target) = parse_probe_attrs(&f.attrs);
             fields.push(FieldDef {
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
+                probe_expr,
+                probe_target,
             });
         }
         if !ok {
             skipped.push(name);
             continue;
         }
-        let rust_path = match module {
-            Some(m) => format!("{m}::{name}"),
-            None => name.clone(),
+        let rust_path = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("crate::{}::{}", path.join("::"), name)
         };
         structs.insert(
             name.clone(),
@@ -1027,7 +1103,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 const_params,
             },
         );
-        if !is_component && module.is_none() {
+        if !is_component && path.is_empty() {
             supported_struct_items.push(s.clone());
         }
     }
@@ -1075,10 +1151,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     break;
                 }
             };
+            let (probe_expr, probe_target) = parse_probe_attrs(&f.attrs);
             fields.push(FieldDef {
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
+                probe_expr,
+                probe_target,
             });
         }
         if !ok {
@@ -1168,6 +1247,10 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 let Some(kind) = parse_action_kind(&f.attrs) else {
                     continue;
                 };
+                let is_generic_comp = !tp_set.is_empty() || !cp_set.is_empty();
+                if kind == ActionKind::Latency && is_generic_comp {
+                    continue;
+                }
                 let self_kind = parse_self_kind(&f.sig);
                 let args = match parse_args(
                     &f.sig,
@@ -1181,6 +1264,9 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 ) {
                     Ok(a) => a,
                     Err(e) => {
+                        if kind == ActionKind::Latency {
+                            continue;
+                        }
                         return Err(format!("component {name} action {}: {e}", f.sig.ident));
                     }
                 };
@@ -1196,9 +1282,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 ) {
                     Ok(r) => r,
                     Err(e) => {
+                        if kind == ActionKind::Latency {
+                            continue;
+                        }
                         return Err(format!("component {name} action {}: {e}", f.sig.ident));
                     }
                 };
+                let pos = f.sig.ident.span().start();
                 actions.push(ActionDef {
                     name: f.sig.ident.to_string(),
                     kind,
@@ -1208,14 +1298,189 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     body: f.block.clone(),
                     vis: f.vis.clone(),
                     sig: f.sig.clone(),
+                    line: pos.line,
+                    col: pos.column + 1,
                 });
             }
         }
+        let is_generic_comp = !tp_set.is_empty() || !cp_set.is_empty();
+        if !is_generic_comp {
+            for f in &sd.fields {
+                if f.class != FieldClass::Probe {
+                    continue;
+                }
+                let Ty::Probe(inner) = &f.ty else {
+                    continue;
+                };
+                let aname = format!("__cl_probe_{}", f.name);
+                let ident = syn::Ident::new(&aname, proc_macro2::Span::call_site());
+                let sig: syn::Signature = syn::parse_quote!(fn #ident(&self));
+                if let Some(expr) = &f.probe_expr {
+                    let body: syn::Block = syn::parse_quote!({ #expr });
+                    let pos = expr.span().start();
+                    actions.push(ActionDef {
+                        name: aname,
+                        kind: ActionKind::Probe,
+                        self_kind: SelfKind::Ref,
+                        args: Vec::new(),
+                        ret: (**inner).clone(),
+                        body,
+                        vis: syn::Visibility::Inherited,
+                        sig,
+                        line: pos.line,
+                        col: pos.column + 1,
+                    });
+                } else if let Some(target) = &f.probe_target {
+                    let parsed = match target {
+                        syn::Expr::Field(fe) => match (&*fe.base, &fe.member) {
+                            (syn::Expr::Path(p), syn::Member::Named(n))
+                                if p.path.is_ident("self") =>
+                            {
+                                Some((n.to_string(), None))
+                            }
+                            _ => None,
+                        },
+                        syn::Expr::Index(ie) => {
+                            let idx = match &*ie.index {
+                                syn::Expr::Lit(l) => match &l.lit {
+                                    syn::Lit::Int(i) => i.base10_parse::<usize>().ok(),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            match (&*ie.expr, idx) {
+                                (syn::Expr::Field(fe), Some(idx)) => match (&*fe.base, &fe.member) {
+                                    (syn::Expr::Path(p), syn::Member::Named(n))
+                                        if p.path.is_ident("self") =>
+                                    {
+                                        Some((n.to_string(), Some(idx)))
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some((tname, tidx)) = parsed else {
+                        continue;
+                    };
+                    let Some(tf) = sd.fields.iter().find(|x| x.name == tname) else {
+                        continue;
+                    };
+                    let tident = syn::Ident::new(&tname, proc_macro2::Span::call_site());
+                    let elem_ty = if let Some(idx) = tidx {
+                        match &tf.ty {
+                            Ty::Array(elem, _) => {
+                                let lit = syn::LitInt::new(&idx.to_string(), proc_macro2::Span::call_site());
+                                let place: syn::Expr = syn::parse_quote!(self.#tident[#lit]);
+                                let (body, ret) = match &**elem {
+                                    Ty::Poison(inner) => (
+                                        syn::parse_quote!({
+                                            if #place.is_init() {
+                                                Some(#place.get())
+                                            } else {
+                                                None
+                                            }
+                                        }),
+                                        Ty::Option(inner.clone()),
+                                    ),
+                                    Ty::Pending(inner) | Ty::Next(inner) => (
+                                        syn::parse_quote!({
+                                            if #place.valid() {
+                                                Some(#place.peek())
+                                            } else {
+                                                None
+                                            }
+                                        }),
+                                        Ty::Option(inner.clone()),
+                                    ),
+                                    Ty::Probe(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                                        continue;
+                                    }
+                                    other => (
+                                        syn::parse_quote!({ Some(#place) }),
+                                        Ty::Option(Box::new(other.clone())),
+                                    ),
+                                };
+                                let pos = target.span().start();
+                                actions.push(ActionDef {
+                                    name: aname,
+                                    kind: ActionKind::Probe,
+                                    self_kind: SelfKind::Ref,
+                                    args: Vec::new(),
+                                    ret,
+                                    body,
+                                    vis: syn::Visibility::Inherited,
+                                    sig,
+                                    line: pos.line,
+                                    col: pos.column + 1,
+                                });
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    } else {
+                        tf.ty.clone()
+                    };
+                    let (body, ret) = match &elem_ty {
+                        Ty::Poison(inner) => (
+                            syn::parse_quote!({
+                                if self.#tident.is_init() {
+                                    Some(self.#tident.get())
+                                } else {
+                                    None
+                                }
+                            }),
+                            Ty::Option(inner.clone()),
+                        ),
+                        Ty::Pending(inner) | Ty::Next(inner) => (
+                            syn::parse_quote!({
+                                if self.#tident.valid() {
+                                    Some(self.#tident.peek())
+                                } else {
+                                    None
+                                }
+                            }),
+                            Ty::Option(inner.clone()),
+                        ),
+                        Ty::Probe(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                            continue;
+                        }
+                        other => (
+                            syn::parse_quote!({ Some(self.#tident) }),
+                            Ty::Option(Box::new(other.clone())),
+                        ),
+                    };
+                    let pos = target.span().start();
+                    actions.push(ActionDef {
+                        name: aname,
+                        kind: ActionKind::Probe,
+                        self_kind: SelfKind::Ref,
+                        args: Vec::new(),
+                        ret,
+                        body,
+                        vis: syn::Visibility::Inherited,
+                        sig,
+                        line: pos.line,
+                        col: pos.column + 1,
+                    });
+                }
+            }
+        }
         let synth = s_has_synth(&component_struct_items, name);
+        let comp_path = item_paths.get(name).cloned().unwrap_or_default();
+        let comp_rust_path = if comp_path.is_empty() {
+            name.clone()
+        } else {
+            format!("crate::{}::{}", comp_path.join("::"), name)
+        };
         components.insert(
             name.clone(),
             ComponentDef {
                 name: name.clone(),
+                module_path: comp_path,
+                rust_path: comp_rust_path,
                 fields: sd.fields.clone(),
                 actions,
                 synth,
@@ -1351,6 +1616,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 name: f.name.clone(),
                 ty: subst_ty(&f.ty, &type_map, &const_map),
                 class: f.class,
+                probe_expr: f.probe_expr.clone(),
+                probe_target: f.probe_target.clone(),
             })
             .collect();
         let actions: Vec<ActionDef> = gcomp
@@ -1369,6 +1636,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 body: a.body.clone(),
                 vis: a.vis.clone(),
                 sig: a.sig.clone(),
+                line: a.line,
+                col: a.col,
             })
             .collect();
         let mut arg_strs: Vec<String> = inst
@@ -1387,6 +1656,12 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         let rust_name = format!("{}<{}>", inst.comp_name, arg_strs.join(", "));
         let scomp = ComponentDef {
             name: inst.mangled.clone(),
+            module_path: gcomp.module_path.clone(),
+            rust_path: if gcomp.module_path.is_empty() {
+                rust_name.clone()
+            } else {
+                format!("crate::{}::{}", gcomp.module_path.join("::"), rust_name)
+            },
             fields: fields.clone(),
             actions,
             synth: gcomp.synth,
@@ -1404,12 +1679,17 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 .zip(inst.type_args.iter().cloned())
                 .collect(),
         };
+        let sdef_rust_path = if gcomp.module_path.is_empty() {
+            rust_name.clone()
+        } else {
+            format!("crate::{}::{}", gcomp.module_path.join("::"), rust_name)
+        };
         let sdef = StructDef {
             name: inst.mangled.clone(),
             is_component: true,
             fields,
             rust_name,
-            rust_path: inst.mangled.clone(),
+            rust_path: sdef_rust_path,
             is_generic: false,
             generics: syn::Generics::default(),
             type_params: Vec::new(),
@@ -1546,6 +1826,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     raw_helpers.extend(foreign_helpers);
 
     let mut helper_fns: BTreeMap<String, HelperDef> = BTreeMap::new();
+    let mut helper_overloads: BTreeMap<String, Vec<HelperDef>> = BTreeMap::new();
     for (module, f) in &raw_helpers {
         let name = f.sig.ident.to_string();
         let (tps, cps) = generic_params(&f.sig.generics);
@@ -1631,15 +1912,17 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 Err(_) => continue,
             },
         };
-        helper_fns.entry(name.clone()).or_insert_with(|| HelperDef {
-            name,
+        let hdef = HelperDef {
+            name: name.clone(),
             module: module.clone(),
             args,
             ret,
             is_generic: !tps.is_empty() || !cps.is_empty(),
             generic_order,
             const_param_types,
-        });
+        };
+        helper_overloads.entry(name.clone()).or_default().push(hdef.clone());
+        helper_fns.entry(name).or_insert(hdef);
     }
 
     specialize_generic_structs(
@@ -1663,6 +1946,9 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         plain_fns,
         inline_mods,
         helper_fns,
+        helper_overloads,
+        module_items,
+        pure_paths,
         generic_structs,
         type_aliases,
         spec_fns,
@@ -1680,7 +1966,7 @@ fn s_has_synth(items: &[syn::ItemStruct], name: &str) -> bool {
     for s in items {
         if s.ident == name {
             for a in &s.attrs {
-                if a.path().is_ident("cl_component") {
+                if a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false) {
                     let toks = attr_tokens(a).to_string();
                     if toks.contains("synth") {
                         return true;
