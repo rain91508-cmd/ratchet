@@ -645,3 +645,67 @@ expression in the reference, refused by name;
 materialize first). Old->new: miter-refused ->
 miter-refused. Coverage counts unchanged; the
 slice-offset asterisk on MultiplierCL is retired.
+
+## Unknowns sliced-proving addendum (2026-12-24)
+
+Sliced refinement miters (`emit_miter_sliced`, new):
+the asserted conjunction decomposes by correspondence
+group (`corr_r`, `corr_rnext`, `corr_io`, `auto_inv`,
+`inv`) or clause (`corr_r[i]`, `corr_rnext[i]`,
+`corr_io[i]`), assumptions identical to the full miter.
+State-correspondence and invariant assertions are kept
+in every slice — they are the k-induction hypothesis;
+dropping them makes slice FAILs spurious (measured:
+CrcProcessorCL `corr_io`-only prove FAIL z3 9.3 s from
+an unreachable state, full miter z3 PASS; with the
+hypothesis retained, `corr_io` z3 PASS 14.9 s). A
+`corr_r[i]` clause slice asserts that clause plus
+`auto_inv`/`inv` instead of full `corr_r`; measured
+GearboxCL `corr_r[0]` z3 Unknown / cvc5 FAIL 28.7 s —
+partial-hypothesis induction failure, tabled as such,
+not a reachable counterexample. Conjunction of slice
+PASS verdicts (prove + BMC base per slice) is exactly
+the full-miter PASS. Original 60 s/engine cap per
+query, pair-required; original tables unrewritten.
+Sweep harness: `unknowns_c3_sliced_sweep` in
+`crates/ratchet-formal/tests/unknowns_sliced.rs`,
+env-gated like the C3 sweep. Slice-name refusals and
+full-miter assertion completeness are asserted in the
+suite (negative controls).
+
+Measured group slices under parallel load (load
+24-72; BMC-base z3 legs that previously passed timed
+out at 60 s under load and are tabled load-sensitive,
+not verdict changes):
+
+- **CrcProcessorCL** (was z3-only): `corr_rnext` prove
+  PASS both engines (z3 9.5 s / cvc5 4.6 s) — the
+  next-boundary correspondence is pair-proven sliced.
+  `corr_r`, `corr_io`, `auto_inv` prove z3 PASS
+  (8.9/14.9/9.1 s), cvc5 Unknown at cap each. The
+  remaining cvc5 obligation is the state-correspondence
+  induction itself; decomposition does not shrink that
+  cone because the hypothesis assertions are retained.
+  Verdict unchanged: z3-only, not proven pair-required.
+- **GearboxCL**: `corr_r` prove Unknown both engines
+  at cap, group and clause[0] alike. Remaining group
+  legs in the env-gated sweep. Verdict unchanged:
+  Unknown, tabled.
+- **ExecuteCL**: `corr_rnext` prove Unknown both
+  engines at cap, BMC base Unknown under load.
+  **SeqPlruCL / SetAssocLruCL**: group slice legs in
+  the env-gated sweep; no PASS claimed beyond measured
+  legs recorded there. Verdicts unchanged: Unknown,
+  tabled.
+- **Arbiter family**: C1 sliced safety is UNSAT per
+  class (see FORMAL_C1.md addendum); C3 arbiter-family
+  Unknowns (ChiselRr/Locking/LockingRr/LockUntil/
+  CcStream/Packet) were not re-swept sliced here —
+  separable, same harness.
+
+Coverage counts unchanged: proven 33, Unknown 12,
+prove-only 2, z3-only 2, harness-only 1, refused at
+miter build 5, refused at SV emission 4, encode-refused
+1; total 60. No FAIL verdict and no correspondence
+weakening: slice FAILs above are named
+partial-hypothesis induction failures.

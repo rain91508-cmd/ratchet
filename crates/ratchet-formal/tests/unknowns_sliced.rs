@@ -38,7 +38,11 @@ fn set_c1_cap() {
 
 fn assert_unsat(what: &str, p: &SlicedProof) {
     println!("{what}: {}", p.summary());
-    assert!(p.proven(), "{what} must be UNSAT both solvers: {}", p.summary());
+    assert!(
+        p.proven(),
+        "{what} must be UNSAT both solvers: {}",
+        p.summary()
+    );
 }
 
 fn assert_sat(what: &str, p: &SlicedProof) {
@@ -99,7 +103,10 @@ fn unknowns_bmc_sliced_differential() {
     // planted unreachable bad (false) is UNSAT sliced.
     let (enc, _) = corpus_enc("BypassQueueCL");
     assert_sat("planted true bad", &enc.ts.bmc_sliced(6, &Expr::Bool(true)));
-    assert_unsat("planted false bad", &enc.ts.bmc_sliced(6, &Expr::Bool(false)));
+    assert_unsat(
+        "planted false bad",
+        &enc.ts.bmc_sliced(6, &Expr::Bool(false)),
+    );
 }
 
 /// C1 sliced legs for the tabled Unknowns. ExecuteCL and
@@ -175,11 +182,7 @@ fn unknowns_c1_sliced_legs() {
     // Arbiter family + CrcProcessorCL: per-class sliced
     // safety UNSAT under the auto-invariant where the
     // class is safety-provable (no BMC needed).
-    for name in [
-        "ChiselArbiterCL",
-        "ChiselRrArbiterCL",
-        "PrimArbiterFixedCL",
-    ] {
+    for name in ["ChiselArbiterCL", "ChiselRrArbiterCL", "PrimArbiterFixedCL"] {
         let (enc, _) = corpus_enc(name);
         let inv = inv_of(&enc);
         for (class, e) in &enc.ts.obligations {
@@ -191,12 +194,9 @@ fn unknowns_c1_sliced_legs() {
     }
     let (enc, _) = corpus_enc("CrcProcessorCL");
     let inv = inv_of(&enc);
-    let p = enc.ts.prove_safety_sliced(
-        &BTreeMap::new(),
-        &[inv],
-        &[],
-        class_expr(&enc, "assert"),
-    );
+    let p = enc
+        .ts
+        .prove_safety_sliced(&BTreeMap::new(), &[inv], &[], class_expr(&enc, "assert"));
     assert_unsat("CrcProcessorCL sliced safety[assert]", &p);
 }
 
@@ -310,7 +310,9 @@ fn sby_run(
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let path = format!(
         "{}:{}",
-        sby.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         std::env::var("PATH").unwrap_or_default()
     );
     let run = run_tool_env(
@@ -327,7 +329,11 @@ fn sby_run(
     } else {
         "FAIL"
     };
-    (v.to_string(), run.elapsed, format!("{}\n{}", run.stdout, run.stderr))
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
 }
 
 /// Slice-name refusal + full-miter text unchanged by the
@@ -338,14 +344,30 @@ fn unknowns_miter_slice_refusals() {
     let (enc, _) = corpus_enc("PipeValidCL");
     let dut = emit_dut("PipeValidCL");
     let full = ratchet_formal::refine::emit_miter(
-        &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None,
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
     )
     .unwrap();
-    for w in ["assert (corr_r)", "assert (auto_inv)", "assert (corr_io)", "assert (corr_rnext)"] {
+    for w in [
+        "assert (corr_r)",
+        "assert (auto_inv)",
+        "assert (corr_io)",
+        "assert (corr_rnext)",
+    ] {
         assert!(full.sv.contains(w), "full miter must contain {w}");
     }
     let sliced = ratchet_formal::refine::emit_miter_sliced(
-        &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None, "corr_io",
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "corr_io",
     )
     .unwrap();
     assert!(sliced.sv.contains("assert (corr_io)"));
@@ -355,7 +377,13 @@ fn unknowns_miter_slice_refusals() {
     assert!(sliced.sv.contains("assume (corr_r)"));
     for bad in ["corr_x", "corr_r[999]", "corr_r[abc]", "inv"] {
         let err = ratchet_formal::refine::emit_miter_sliced(
-            &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None, bad,
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            None,
+            bad,
         )
         .err()
         .unwrap_or_else(|| panic!("slice {bad} must refuse by name"));
@@ -409,7 +437,10 @@ fn unknowns_c3_sliced_sweep() {
                     engine,
                     60,
                 );
-                println!("{name} slice={slice} prove {engine} {v} {:.1}s", t.as_secs_f64());
+                println!(
+                    "{name} slice={slice} prove {engine} {v} {:.1}s",
+                    t.as_secs_f64()
+                );
                 assert_ne!(v, "FAIL", "{name} {slice} {engine} FAIL\n{out}");
             }
             let (v, t, out) = sby_run(
