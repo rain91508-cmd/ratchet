@@ -1,0 +1,1772 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use syn::{Attribute, Expr, FnArg, GenericArgument, Item, Pat, PathArguments, Signature, Stmt, Type};
+
+#[derive(Clone)]
+struct FieldInfo {
+    name: String,
+    ty: Type,
+    class: String,
+    probe_exprs: Vec<Expr>,
+    probe_targets: Vec<Expr>,
+}
+
+#[derive(Clone)]
+struct ComponentInfo {
+    name: String,
+    synth: bool,
+    fields: Vec<FieldInfo>,
+}
+
+#[derive(Clone)]
+struct StructInfo {
+    fields: Vec<(String, Type)>,
+    tuple_fields: Vec<Type>,
+}
+
+#[derive(Clone)]
+struct EnumInfo {
+    variants: Vec<(String, Vec<Type>)>,
+}
+
+#[derive(Clone)]
+struct FnInfo {
+    name: String,
+    self_ty: Option<String>,
+    is_pure: bool,
+    is_action: bool,
+    sig: Signature,
+    block: syn::Block,
+    guards: Vec<Expr>,
+}
+
+struct Checker {
+    components: HashMap<String, ComponentInfo>,
+    structs: HashMap<String, StructInfo>,
+    enums: HashMap<String, EnumInfo>,
+    aliases: HashMap<String, Type>,
+    statics: HashSet<String>,
+    foreign_components: HashSet<String>,
+    enum_variants: HashSet<String>,
+    tuple_structs: HashSet<String>,
+    fns: Vec<FnInfo>,
+    free_fns: HashMap<String, Vec<usize>>,
+    free_fns_qualified: HashMap<String, Vec<usize>>,
+    inherent_methods: HashMap<(String, String), Vec<usize>>,
+    trait_methods: HashMap<(String, String), Vec<usize>>,
+    trait_impls: HashMap<(String, String), Vec<usize>>,
+    overflow_pin: bool,
+}
+
+fn attr_name(attr: &Attribute) -> Option<String> {
+    attr.path().segments.last().map(|s| s.ident.to_string())
+}
+
+fn has_attr(attrs: &[Attribute], name: &str) -> bool {
+    attrs.iter().any(|a| attr_name(a).as_deref() == Some(name))
+}
+
+fn attr_tokens(attrs: &[Attribute], name: &str) -> String {
+    attrs
+        .iter()
+        .find(|a| attr_name(a).as_deref() == Some(name))
+        .map(|a| a.meta.to_token_stream().to_string())
+        .unwrap_or_default()
+}
+
+use quote::ToTokens;
+
+fn field_class(attrs: &[Attribute]) -> String {
+    for n in ["state", "next", "pending", "caller", "probe", "ghost"] {
+        if has_attr(attrs, n) {
+            return n.to_string();
+        }
+    }
+    "plain".to_string()
+}
+
+fn parse_probe_attr(attrs: &[Attribute], exprs: &mut Vec<Expr>, targets: &mut Vec<Expr>) {
+    for a in attrs {
+        if attr_name(a).as_deref() != Some("probe") {
+            continue;
+        }
+        let _ = a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("expr") {
+                if let Ok(e) = meta.value().and_then(|v| v.parse::<Expr>()) {
+                    exprs.push(e);
+                }
+            } else if meta.path.is_ident("target") {
+                if let Ok(e) = meta.value().and_then(|v| v.parse::<Expr>()) {
+                    targets.push(e);
+                }
+            } else if meta.input.peek(syn::Token![=]) {
+                let _ = meta.value().and_then(|v| v.parse::<Expr>());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn parse_guard_attrs(attrs: &[Attribute]) -> Vec<Expr> {
+    let mut out = Vec::new();
+    for a in attrs {
+        let n = attr_name(a).unwrap_or_default();
+        if n != "callee" && n != "callee_family" {
+            continue;
+        }
+        let _ = a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rdy") {
+                if let Ok(e) = meta.value().and_then(|v| v.parse::<Expr>()) {
+                    out.push(e);
+                }
+            } else if meta.input.peek(syn::Token![=]) {
+                let _ = meta.value().and_then(|v| v.parse::<Expr>());
+            }
+            Ok(())
+        });
+    }
+    out
+}
+
+fn type_last_name(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Reference(r) => type_last_name(&r.elem),
+        Type::Group(g) => type_last_name(&g.elem),
+        Type::Paren(p) => type_last_name(&p.elem),
+        _ => None,
+    }
+}
+
+fn type_generic_args(ty: &Type) -> Vec<Type> {
+    match ty {
+        Type::Path(p) => {
+            if let Some(seg) = p.path.segments.last() {
+                if let PathArguments::AngleBracketed(args) = &seg.arguments {
+                    return args
+                        .args
+                        .iter()
+                        .filter_map(|a| match a {
+                            GenericArgument::Type(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                }
+            }
+            Vec::new()
+        }
+        Type::Reference(r) => type_generic_args(&r.elem),
+        Type::Group(g) => type_generic_args(&g.elem),
+        Type::Paren(p) => type_generic_args(&p.elem),
+        _ => Vec::new(),
+    }
+}
+
+fn mk_ty(name: &str) -> Type {
+    syn::parse_str::<Type>(name).unwrap_or_else(|_| syn::parse_quote!(u64))
+}
+
+fn is_plain_int_name(n: &str) -> bool {
+    matches!(
+        n,
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+    )
+}
+
+fn is_signed_int_name(n: &str) -> bool {
+    matches!(n, "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+fn is_float_name(n: &str) -> bool {
+    matches!(n, "f32" | "f64")
+}
+
+fn is_wiring_name(n: &str) -> bool {
+    matches!(
+        n,
+        "CompHandle" | "MethodRef" | "Caller" | "ContractCaller" | "LatencyCaller"
+    )
+}
+
+fn is_runtime_name(n: &str) -> bool {
+    matches!(
+        n,
+        "Pending"
+            | "PendingBatch"
+            | "Next"
+            | "Poison"
+            | "Caller"
+            | "ContractCaller"
+            | "LatencyCaller"
+            | "CompHandle"
+            | "MethodRef"
+            | "Probe"
+            | "ProbeHandle"
+            | "Bits"
+            | "Const"
+            | "Summary"
+            | "Elem"
+    )
+}
+
+fn is_sanctioned_vec_elem(ty: &Type) -> bool {
+    matches!(
+        type_last_name(ty).as_deref(),
+        Some("Pending" | "PendingBatch" | "Next" | "Caller" | "CompHandle" | "MethodRef")
+    )
+}
+
+fn is_interior_name(n: &str) -> bool {
+    n == "RefCell"
+        || n == "Cell"
+        || n == "Mutex"
+        || n == "RwLock"
+        || n == "UnsafeCell"
+        || n == "OnceCell"
+        || n == "OnceLock"
+        || n.starts_with("Atomic")
+}
+
+fn is_heap_owning_name(n: &str) -> bool {
+    matches!(
+        n,
+        "String" | "Box" | "Rc" | "Arc" | "Cow" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList"
+    )
+}
+
+impl Checker {
+    fn new(overflow_pin: bool) -> Self {
+        Self {
+            components: HashMap::new(),
+            structs: HashMap::new(),
+            enums: HashMap::new(),
+            aliases: HashMap::new(),
+            statics: HashSet::new(),
+            foreign_components: HashSet::new(),
+            enum_variants: HashSet::new(),
+            tuple_structs: HashSet::new(),
+            fns: Vec::new(),
+            free_fns: HashMap::new(),
+            free_fns_qualified: HashMap::new(),
+            inherent_methods: HashMap::new(),
+            trait_methods: HashMap::new(),
+            trait_impls: HashMap::new(),
+            overflow_pin,
+        }
+    }
+
+    fn collect_file(&mut self, file: &syn::File) {
+        self.collect_items(&file.items, &[], false);
+    }
+
+    fn collect_items(&mut self, items: &[Item], module: &[String], inherited_pure: bool) {
+        for item in items {
+            match item {
+                Item::Mod(m) => {
+                    if let Some((_, items)) = &m.content {
+                        let mut mp = module.to_vec();
+                        mp.push(m.ident.to_string());
+                        let pure = inherited_pure || has_attr(&m.attrs, "cl_pure");
+                        self.collect_items(items, &mp, pure);
+                    }
+                }
+                Item::Use(u) => self.collect_use(&u.tree),
+                Item::Struct(s) => {
+                    let name = s.ident.to_string();
+                    let mut fields = Vec::new();
+                    let mut tuple_fields = Vec::new();
+                    let mut is_tuple = false;
+                    match &s.fields {
+                        syn::Fields::Named(named) => {
+                            for f in &named.named {
+                                let fname = f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
+                                let class = field_class(&f.attrs);
+                                let mut pe = Vec::new();
+                                let mut pt = Vec::new();
+                                parse_probe_attr(&f.attrs, &mut pe, &mut pt);
+                                fields.push(FieldInfo {
+                                    name: fname.clone(),
+                                    ty: f.ty.clone(),
+                                    class,
+                                    probe_exprs: pe,
+                                    probe_targets: pt,
+                                });
+                            }
+                        }
+                        syn::Fields::Unnamed(unnamed) => {
+                            is_tuple = true;
+                            for f in &unnamed.unnamed {
+                                tuple_fields.push(f.ty.clone());
+                            }
+                        }
+                        syn::Fields::Unit => {}
+                    }
+                    if is_tuple {
+                        self.tuple_structs.insert(name.clone());
+                    }
+                    let plain_fields: Vec<(String, Type)> = fields
+                        .iter()
+                        .map(|f| (f.name.clone(), f.ty.clone()))
+                        .collect();
+                    self.structs.insert(
+                        name.clone(),
+                        StructInfo {
+                            fields: plain_fields,
+                            tuple_fields: tuple_fields.clone(),
+                        },
+                    );
+                    if has_attr(&s.attrs, "cl_component") {
+                        let toks = attr_tokens(&s.attrs, "cl_component");
+                        let synth = toks.contains("synth");
+                        self.components.insert(
+                            name.clone(),
+                            ComponentInfo {
+                                name,
+                                synth,
+                                fields,
+                            },
+                        );
+                    }
+                }
+                Item::Enum(e) => {
+                    let name = e.ident.to_string();
+                    let mut variants = Vec::new();
+                    for v in &e.variants {
+                        let vname = v.ident.to_string();
+                        self.enum_variants.insert(vname.clone());
+                        let mut tys = Vec::new();
+                        match &v.fields {
+                            syn::Fields::Unnamed(u) => {
+                                for f in &u.unnamed {
+                                    tys.push(f.ty.clone());
+                                }
+                            }
+                            syn::Fields::Named(n) => {
+                                for f in &n.named {
+                                    tys.push(f.ty.clone());
+                                }
+                            }
+                            syn::Fields::Unit => {}
+                        }
+                        variants.push((vname, tys));
+                    }
+                    self.enums.insert(name.clone(), EnumInfo { variants });
+                }
+                Item::Type(t) => {
+                    self.aliases.insert(t.ident.to_string(), (*t.ty).clone());
+                }
+                Item::Static(s) => {
+                    self.statics.insert(s.ident.to_string());
+                }
+                Item::Fn(f) => {
+                    let name = f.sig.ident.to_string();
+                    let is_pure = inherited_pure || has_attr(&f.attrs, "cl_pure");
+                    let idx = self.fns.len();
+                    self.fns.push(FnInfo {
+                        name: name.clone(),
+                        self_ty: None,
+                        is_pure,
+                        is_action: false,
+                        sig: f.sig.clone(),
+                        block: (*f.block).clone(),
+                        guards: Vec::new(),
+                    });
+                    self.free_fns.entry(name.clone()).or_default().push(idx);
+                    if !module.is_empty() {
+                        let q = format!("{}::{}", module.join("::"), name);
+                        self.free_fns_qualified.entry(q).or_default().push(idx);
+                    }
+                }
+                Item::Impl(im) => {
+                    let self_ty = type_last_name(&im.self_ty).unwrap_or_default();
+                    let trait_name = im
+                        .trait_
+                        .as_ref()
+                        .and_then(|(_, path, _)| path.segments.last().map(|s| s.ident.to_string()));
+                    let impl_pure = inherited_pure || has_attr(&im.attrs, "cl_pure");
+                    for ii in &im.items {
+                        if let syn::ImplItem::Fn(m) = ii {
+                            let name = m.sig.ident.to_string();
+                            let is_action = ["callee", "callee_family", "once", "commit", "latency"]
+                                .iter()
+                                .any(|n| has_attr(&m.attrs, n));
+                            let is_pure = impl_pure || has_attr(&m.attrs, "cl_pure");
+                            let guards = parse_guard_attrs(&m.attrs);
+                            let idx = self.fns.len();
+                            self.fns.push(FnInfo {
+                                name: name.clone(),
+                                self_ty: Some(self_ty.clone()),
+                                is_pure,
+                                is_action,
+                                sig: m.sig.clone(),
+                                block: m.block.clone(),
+                                guards,
+                            });
+                            if let Some(t) = &trait_name {
+                                self.trait_methods
+                                    .entry((t.clone(), name.clone()))
+                                    .or_default()
+                                    .push(idx);
+                                self.trait_impls
+                                    .entry((self_ty.clone(), t.clone()))
+                                    .or_default()
+                                    .push(idx);
+                            } else {
+                                self.inherent_methods
+                                    .entry((self_ty.clone(), name.clone()))
+                                    .or_default()
+                                    .push(idx);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_use(&mut self, tree: &syn::UseTree) {
+        fn walk(tree: &syn::UseTree, segs: &mut Vec<String>, out: &mut Vec<String>) {
+            match tree {
+                syn::UseTree::Path(p) => {
+                    segs.push(p.ident.to_string());
+                    walk(&p.tree, segs, out);
+                    segs.pop();
+                }
+                syn::UseTree::Name(n) => {
+                    segs.push(n.ident.to_string());
+                    out.push(segs.join("::"));
+                    segs.pop();
+                }
+                syn::UseTree::Rename(r) => {
+                    segs.push(r.ident.to_string());
+                    out.push(segs.join("::"));
+                    segs.pop();
+                }
+                syn::UseTree::Glob(_) => {
+                    out.push(format!("{}::*", segs.join("::")));
+                }
+                syn::UseTree::Group(g) => {
+                    for t in &g.items {
+                        walk(t, segs, out);
+                    }
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        walk(tree, &mut Vec::new(), &mut paths);
+        for p in paths {
+            if p.starts_with("ratchet_stdlib::") && !p.contains("helpers::pure") && !p.contains("helpers") {
+                if let Some(last) = p.split("::").last() {
+                    if !last.is_empty() && last != "*" {
+                        self.foreign_components.insert(last.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn expand_alias(&self, ty: &Type) -> Type {
+        let mut cur = ty.clone();
+        for _ in 0..16 {
+            if let Some(n) = type_last_name(&cur) {
+                if let Some(alias) = self.aliases.get(&n) {
+                    cur = alias.clone();
+                    continue;
+                }
+            }
+            break;
+        }
+        cur
+    }
+
+    fn is_component(&self, name: &str) -> bool {
+        self.components.contains_key(name)
+            || self.foreign_components.contains(name)
+            || (name.ends_with("CL") && name.len() > 2)
+    }
+
+    fn field_type(&self, ty: &Type, field: &str) -> Option<Type> {
+        let ty = self.expand_alias(ty);
+        let name = type_last_name(&ty)?;
+        if let Some(c) = self.components.get(&name) {
+            if let Some(f) = c.fields.iter().find(|f| f.name == field) {
+                return Some(f.ty.clone());
+            }
+        }
+        if let Some(s) = self.structs.get(&name) {
+            if let Some((_, t)) = s.fields.iter().find(|(n, _)| n == field) {
+                return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    fn contains_wiring(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        let ty = self.expand_alias(ty);
+        match &ty {
+            Type::Reference(r) => self.contains_wiring(&r.elem, seen),
+            Type::Array(a) => self.contains_wiring(&a.elem, seen),
+            Type::Slice(s) => self.contains_wiring(&s.elem, seen),
+            Type::Tuple(t) => t.elems.iter().any(|e| self.contains_wiring(e, seen)),
+            Type::Path(p) => {
+                let name = p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                if is_wiring_name(&name) || self.is_component(&name) {
+                    return true;
+                }
+                if is_runtime_name(&name)
+                    || matches!(name.as_str(), "Option" | "Result" | "Vec" | "Range" | "RangeInclusive")
+                {
+                    return type_generic_args(&ty).iter().any(|a| self.contains_wiring(a, seen));
+                }
+                if let Some(s) = self.structs.get(&name) {
+                    if !seen.insert(name.clone()) {
+                        return false;
+                    }
+                    let res = s.fields.iter().any(|(_, t)| self.contains_wiring(t, seen))
+                        || s.tuple_fields.iter().any(|t| self.contains_wiring(t, seen));
+                    seen.remove(&name);
+                    return res;
+                }
+                if let Some(e) = self.enums.get(&name) {
+                    if !seen.insert(name.clone()) {
+                        return false;
+                    }
+                    let res = e.variants.iter().any(|(_, ts)| ts.iter().any(|t| self.contains_wiring(t, seen)));
+                    seen.remove(&name);
+                    return res;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn walk_storage_type(
+        &self,
+        ty: &Type,
+        synth: bool,
+        temporary: bool,
+        seen: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        let ty = self.expand_alias(ty);
+        match &ty {
+            Type::Reference(_) => {
+                if temporary {
+                    return Ok(());
+                }
+                return Err("reference type in storage".to_string());
+            }
+            Type::Slice(_) => return Err("reference type in storage".to_string()),
+            Type::Array(a) => return self.walk_storage_type(&a.elem, synth, temporary, seen),
+            Type::Tuple(t) => {
+                for e in &t.elems {
+                    self.walk_storage_type(e, synth, temporary, seen)?;
+                }
+                return Ok(());
+            }
+            Type::Ptr(_) | Type::BareFn(_) | Type::TraitObject(_) | Type::ImplTrait(_) => {
+                return Err("reference type in storage".to_string());
+            }
+            Type::Path(p) => {
+                let name = p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                if is_interior_name(&name) {
+                    return if temporary {
+                        Err(format!("temporary of type `{name}` in checked code"))
+                    } else {
+                        Err(format!("interior-mutability storage `{name}` in component storage"))
+                    };
+                }
+                if name == "Vec" {
+                    if temporary {
+                        return Err("temporary of type `Vec` in checked code".to_string());
+                    }
+                    let args = type_generic_args(&ty);
+                    if let Some(elem) = args.first() {
+                        if is_sanctioned_vec_elem(elem) {
+                            return self.walk_storage_type(elem, synth, temporary, seen);
+                        }
+                    }
+                    return if synth {
+                        Err("heap container `Vec` in synth component storage".to_string())
+                    } else {
+                        Err("heap-owning storage `Vec` in component storage".to_string())
+                    };
+                }
+                if is_heap_owning_name(&name) {
+                    return if temporary {
+                        Err(format!("temporary of type `{name}` in checked code"))
+                    } else if synth {
+                        Err(format!("heap-owning type `{name}` in synth component storage"))
+                    } else {
+                        Err(format!("heap-owning storage `{name}` in component storage"))
+                    };
+                }
+                if name == "usize" || name == "isize" || name == "char" || is_float_name(&name) {
+                    if synth && (!temporary || is_float_name(&name)) {
+                        return Err(format!("synth subset (SV P0): `{name}` in synth-reachable code"));
+                    }
+                    return Ok(());
+                }
+                if name == "str" {
+                    return Err("reference type in storage".to_string());
+                }
+                if name == "CompHandle" {
+                    return Ok(());
+                }
+                if is_runtime_name(&name) {
+                    for a in type_generic_args(&ty) {
+                        self.walk_storage_type(&a, synth, temporary, seen)?;
+                    }
+                    return Ok(());
+                }
+                if name == "Option" || name == "Result" || name == "Range" || name == "RangeInclusive" {
+                    for a in type_generic_args(&ty) {
+                        self.walk_storage_type(&a, synth, temporary, seen)?;
+                    }
+                    return Ok(());
+                }
+                if self.is_component(&name) {
+                    if temporary {
+                        return Ok(());
+                    }
+                    return Err(format!("embedded component `{name}` in component storage"));
+                }
+                if let Some(s) = self.structs.get(&name) {
+                    if !seen.insert(name.clone()) {
+                        return Ok(());
+                    }
+                    for (_, ft) in &s.fields {
+                        self.walk_storage_type(ft, synth, temporary, seen)?;
+                    }
+                    for ft in &s.tuple_fields {
+                        self.walk_storage_type(ft, synth, temporary, seen)?;
+                    }
+                    seen.remove(&name);
+                    return Ok(());
+                }
+                if let Some(e) = self.enums.get(&name) {
+                    if !seen.insert(name.clone()) {
+                        return Ok(());
+                    }
+                    for (_, ts) in &e.variants {
+                        for t in ts {
+                            self.walk_storage_type(t, synth, temporary, seen)?;
+                        }
+                    }
+                    seen.remove(&name);
+                    return Ok(());
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_storage(&self) -> Result<(), String> {
+        for comp in self.components.values() {
+            for f in &comp.fields {
+                if f.class == "ghost" {
+                    let mut seen = HashSet::new();
+                    if self.contains_wiring(&f.ty, &mut seen) {
+                        return Err(format!(
+                            "interface-only access: ghost field `{}` of `{}` holds wiring",
+                            f.name, comp.name
+                        ));
+                    }
+                    continue;
+                }
+                if f.class == "probe" {
+                    let mut seen = HashSet::new();
+                    self.walk_storage_type(&f.ty, comp.synth, false, &mut seen)?;
+                    continue;
+                }
+                if f.class == "caller" {
+                    continue;
+                }
+                if f.class == "state" || f.class == "pending" || f.class == "next" {
+                    let mut seen = HashSet::new();
+                    if self.contains_wiring(&f.ty, &mut seen) {
+                        return Err(format!(
+                            "interface-only access: `{}` field `{}` of `{}` holds wiring",
+                            f.class, f.name, comp.name
+                        ));
+                    }
+                }
+                let mut seen = HashSet::new();
+                self.walk_storage_type(&f.ty, comp.synth, false, &mut seen)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn find_free_fn(&self, module: &[String], name: &str) -> Option<usize> {
+        if !module.is_empty() {
+            let q = format!("{}::{}", module.join("::"), name);
+            if let Some(v) = self.free_fns_qualified.get(&q) {
+                if let Some(&i) = v.first() {
+                    return Some(i);
+                }
+            }
+        }
+        self.free_fns.get(name).and_then(|v| v.first().copied())
+    }
+
+    fn find_inherent(&self, ty: &str, name: &str) -> Option<usize> {
+        self.inherent_methods
+            .get(&(ty.to_string(), name.to_string()))
+            .and_then(|v| v.first().copied())
+    }
+
+    fn find_trait_impl(&self, ty: &str, tr: &str) -> Option<usize> {
+        self.trait_impls
+            .get(&(ty.to_string(), tr.to_string()))
+            .and_then(|v| v.first().copied())
+    }
+
+    fn fn_return_type(&self, idx: usize) -> Option<Type> {
+        let f = &self.fns[idx];
+        match &f.sig.output {
+            syn::ReturnType::Default => Some(syn::parse_quote!(())),
+            syn::ReturnType::Type(_, t) => Some((**t).clone()),
+        }
+    }
+}
+
+struct BodyCtx<'a> {
+    checker: &'a Checker,
+    root: String,
+    synth: bool,
+    self_ty: Option<String>,
+    env: HashMap<String, Type>,
+    stack: Vec<usize>,
+    visited: HashSet<usize>,
+}
+
+impl<'a> BodyCtx<'a> {
+    fn err(&self, msg: impl Into<String>) -> String {
+        format!("ratchet driver: {}: {}", self.root, msg.into())
+    }
+
+    fn check_fn(&mut self, idx: usize) -> Result<(), String> {
+        if self.stack.contains(&idx) {
+            if self.synth {
+                return Err(self.err(format!(
+                    "synth subset (SV P0): recursion reachable from a synth action (call graph cycle through `{}`)",
+                    self.checker.fns[idx].name
+                )));
+            }
+            return Ok(());
+        }
+        if self.visited.contains(&idx) {
+            return Ok(());
+        }
+        self.visited.insert(idx);
+        self.stack.push(idx);
+        let f = self.checker.fns[idx].clone();
+        let saved_env = self.env.clone();
+        let saved_self = self.self_ty.clone();
+        if let Some(st) = &f.self_ty {
+            self.self_ty = Some(st.clone());
+            self.env.insert("self".to_string(), mk_ty(st));
+        }
+        for arg in &f.sig.inputs {
+            match arg {
+                FnArg::Receiver(_) => {}
+                FnArg::Typed(pt) => {
+                    if let Pat::Ident(pi) = &*pt.pat {
+                        self.env.insert(pi.ident.to_string(), (*pt.ty).clone());
+                    }
+                    let mut seen = HashSet::new();
+                    self.checker.walk_storage_type(&pt.ty, self.synth, true, &mut seen)?;
+                }
+            }
+        }
+        for g in &f.guards {
+            self.check_expr(g)?;
+        }
+        if self.synth && f.is_action {
+            self.synth_scan_block(&f.block)?;
+        }
+        self.check_block(&f.block)?;
+        self.env = saved_env;
+        self.self_ty = saved_self;
+        self.stack.pop();
+        Ok(())
+    }
+
+    fn synth_scan_block(&self, block: &syn::Block) -> Result<(), String> {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(l) => {
+                    if let Some(init) = &l.init {
+                        self.synth_scan_expr(&init.expr)?;
+                    }
+                }
+                Stmt::Expr(e, _) => self.synth_scan_expr(e)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn synth_scan_expr(&self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Try(_) => {
+                return Err(self.err(
+                    "synth subset (SV P0): `?` in synth action; `?` is banned in the MVP subset",
+                ));
+            }
+            Expr::Loop(_) => {
+                return Err(self.err(
+                    "synth subset (SV P0): `loop` in synth action; data-dependent loop termination is excluded",
+                ));
+            }
+            Expr::While(w) => {
+                if !while_is_bounded(&w.cond) {
+                    return Err(self.err(
+                        "synth subset (SV P0): unbounded `while` in synth action; data-dependent loop termination is excluded",
+                    ));
+                }
+                self.synth_scan_expr(&w.cond)?;
+                self.synth_scan_block(&w.body)?;
+            }
+            Expr::ForLoop(f) => {
+                if let Expr::Range(r) = &*f.expr {
+                    let start_ok = r.start.as_deref().map(range_bound_is_const).unwrap_or(true);
+                    let end_ok = r.end.as_deref().map(range_bound_is_const).unwrap_or(false);
+                    if !start_ok || !end_ok {
+                        return Err(self.err(
+                            "synth subset (SV P0): data-dependent `for` range bound in synth action",
+                        ));
+                    }
+                }
+                self.synth_scan_expr(&f.expr)?;
+                self.synth_scan_block(&f.body)?;
+            }
+            Expr::Match(m) => {
+                self.synth_scan_expr(&m.expr)?;
+                for arm in &m.arms {
+                    if arm.guard.is_some() {
+                        return Err(self.err(
+                            "synth subset (SV P0): match guard in synth action; rewrite as a nested `if`",
+                        ));
+                    }
+                    self.synth_scan_expr(&arm.body)?;
+                }
+            }
+            Expr::Lit(l) => {
+                if let syn::Lit::Float(_) = l.lit {
+                    return Err(self.err(
+                        "synth subset (SV P0): float literal in synth action; floats have no MVP datapath lowering",
+                    ));
+                }
+            }
+            Expr::Block(b) => self.synth_scan_block(&b.block)?,
+            Expr::If(i) => {
+                self.synth_scan_expr(&i.cond)?;
+                self.synth_scan_block(&i.then_branch)?;
+                if let Some((_, e)) = &i.else_branch {
+                    self.synth_scan_expr(e)?;
+                }
+            }
+            Expr::Binary(b) => {
+                self.synth_scan_expr(&b.left)?;
+                self.synth_scan_expr(&b.right)?;
+            }
+            Expr::Unary(u) => self.synth_scan_expr(&u.expr)?,
+            Expr::Paren(p) => self.synth_scan_expr(&p.expr)?,
+            Expr::Group(g) => self.synth_scan_expr(&g.expr)?,
+            Expr::Call(c) => {
+                for a in &c.args {
+                    self.synth_scan_expr(a)?;
+                }
+            }
+            Expr::MethodCall(m) => {
+                self.synth_scan_expr(&m.receiver)?;
+                for a in &m.args {
+                    self.synth_scan_expr(a)?;
+                }
+            }
+            Expr::Field(f) => self.synth_scan_expr(&f.base)?,
+            Expr::Index(i) => {
+                self.synth_scan_expr(&i.expr)?;
+                self.synth_scan_expr(&i.index)?;
+            }
+            Expr::Assign(a) => {
+                self.synth_scan_expr(&a.left)?;
+                self.synth_scan_expr(&a.right)?;
+            }
+            Expr::Cast(c) => self.synth_scan_expr(&c.expr)?,
+            Expr::Reference(r) => self.synth_scan_expr(&r.expr)?,
+            Expr::Tuple(t) => {
+                for e in &t.elems {
+                    self.synth_scan_expr(e)?;
+                }
+            }
+            Expr::Array(a) => {
+                for e in &a.elems {
+                    self.synth_scan_expr(e)?;
+                }
+            }
+            Expr::Struct(s) => {
+                for f in &s.fields {
+                    self.synth_scan_expr(&f.expr)?;
+                }
+            }
+            Expr::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.synth_scan_expr(e)?;
+                }
+            }
+            Expr::Break(b) => {
+                if let Some(e) = &b.expr {
+                    self.synth_scan_expr(e)?;
+                }
+            }
+            Expr::Range(r) => {
+                if let Some(e) = &r.start {
+                    self.synth_scan_expr(e)?;
+                }
+                if let Some(e) = &r.end {
+                    self.synth_scan_expr(e)?;
+                }
+            }
+            Expr::Closure(c) => self.synth_scan_expr(&c.body)?,
+            Expr::Macro(_) => {}
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_block(&mut self, block: &syn::Block) -> Result<(), String> {
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Local(l) => {
+                    let explicit = match &l.pat {
+                        Pat::Type(pt) => Some((*pt.ty).clone()),
+                        _ => None,
+                    };
+                    let mut inferred = explicit.clone();
+                    if let Some(init) = &l.init {
+                        self.check_expr(&init.expr)?;
+                        if inferred.is_none() {
+                            inferred = self.infer_expr(&init.expr);
+                        }
+                    }
+                    if let Some(ty) = &inferred {
+                        let mut seen = HashSet::new();
+                        self.checker.walk_storage_type(ty, self.synth, true, &mut seen)?;
+                        self.check_drop_for_type(ty)?;
+                    }
+                    if let Pat::Ident(pi) = &l.pat {
+                        if let Some(ty) = inferred {
+                            self.env.insert(pi.ident.to_string(), ty);
+                        }
+                    } else if let Pat::Type(pt) = &l.pat {
+                        if let Pat::Ident(pi) = &*pt.pat {
+                            self.env.insert(pi.ident.to_string(), (*pt.ty).clone());
+                        }
+                    }
+                }
+                Stmt::Expr(e, _) => self.check_expr(e)?,
+                Stmt::Item(_) => {}
+                Stmt::Macro(m) => {
+                    let name = m.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                    if name == "ghost" {
+                        continue;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_drop_for_type(&mut self, ty: &Type) -> Result<(), String> {
+        let ty = self.checker.expand_alias(ty);
+        if let Some(name) = type_last_name(&ty) {
+            if let Some(idx) = self.checker.find_trait_impl(&name, "Drop") {
+                self.check_fn(idx)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_expr(&mut self, expr: &Expr) -> Result<(), String> {
+        match expr {
+            Expr::Path(p) => {
+                if let Some(last) = p.path.segments.last() {
+                    let n = last.ident.to_string();
+                    if self.checker.statics.contains(&n) {
+                        return Err(self.err(format!(
+                            "static reference `{n}` in checked code; statics and thread-locals are impure"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Expr::Field(f) => {
+                self.check_expr(&f.base)?;
+                self.check_handle_projection(&f.base, &f.member)?;
+                Ok(())
+            }
+            Expr::MethodCall(m) => {
+                self.check_expr(&m.receiver)?;
+                for a in &m.args {
+                    self.check_expr(a)?;
+                }
+                let method = m.method.to_string();
+                if method == "force" || method == "release" {
+                    return Err(self.err("probe force/release is not allowed in checked code"));
+                }
+                if method == "sample" {
+                    return Err(self.err("Probe<T> read in checked code; observation never feeds design logic"));
+                }
+                if method == "sum" || method == "product" {
+                    return Err(self.err(
+                        "unchecked plain-integer arithmetic in checked code; iterator sum/product overflow semantics flip with build profile",
+                    ));
+                }
+                let recv_ty = self.infer_expr(&m.receiver);
+                if let Some(rt) = &recv_ty {
+                    let rn = type_last_name(rt).unwrap_or_default();
+                    if method == "abs" && is_signed_int_name(&rn) {
+                        return Err(self.err(
+                            "unchecked plain-integer arithmetic in checked code; signed-integer abs overflow semantics flip with build profile",
+                        ));
+                    }
+                    if method == "pow" && is_plain_int_name(&rn) {
+                        return Err(self.err(
+                            "unchecked plain-integer arithmetic in checked code; integer pow overflow semantics flip with build profile",
+                        ));
+                    }
+                    if method == "clone" {
+                        if let Some(idx) = self.checker.find_trait_impl(&rn, "Clone") {
+                            self.check_fn(idx)?;
+                        }
+                    }
+                    if method == "wrapping_add"
+                        || method == "wrapping_sub"
+                        || method == "wrapping_mul"
+                        || method == "wrapping_shl"
+                        || method == "wrapping_shr"
+                        || method == "wrapping_neg"
+                    {
+                        if let Some(idx) = self.checker.find_inherent(&rn, &method) {
+                            self.check_fn(idx)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    self.check_expr(a)?;
+                }
+                if let Expr::Path(p) = &*c.func {
+                    let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                    let last = segs.last().cloned().unwrap_or_default();
+                    if last == "__cl_mint" {
+                        return Err(self.err(
+                            "Const<T> mint from a runtime value; Const values must be compile-time constants",
+                        ));
+                    }
+                    if segs.first().map(|s| s.as_str()) == Some("ratchet_stdlib")
+                        && !segs.iter().any(|s| s == "pure")
+                    {
+                        return Err(self.err(format!(
+                            "unmarked foreign function `{}` in checked code",
+                            segs.join("::")
+                        )));
+                    }
+                    if last == "new" && segs.len() >= 2 && segs[segs.len() - 2] == "Box" {
+                        return Err(self.err(
+                            "purity: heap allocation `Box::new` in checked code escapes fixed-size storage",
+                        ));
+                    }
+                    if last == "neg" || last == "add" || last == "sub" || last == "mul" || last == "shl" || last == "shr" || last == "div" || last == "rem" {
+                        if segs.len() >= 2 && matches!(segs[segs.len() - 2].as_str(), "Neg" | "Add" | "Sub" | "Mul" | "Shl" | "Shr" | "Div" | "Rem") {
+                            if let Some(first) = c.args.first() {
+                                if let Some(t) = self.infer_expr(first) {
+                                    if let Some(n) = type_last_name(&t) {
+                                        if is_plain_int_name(&n) {
+                                            return Err(self.err(
+                                                "unchecked plain-integer arithmetic in checked code; primitive-integer trait arithmetic overflow semantics flip with build profile",
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if last.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                        if !self.is_known_constructor(&segs) {
+                            if let Some(idx) = self.resolve_call_path(&segs) {
+                                if !self.checker.fns[idx].is_pure {
+                                    return Err(self.err(format!(
+                                        "capitalized function `{}` is not a constructor and not a marked #[cl_pure] helper",
+                                        segs.join("::")
+                                    )));
+                                }
+                            } else if !matches!(last.as_str(), "Some" | "None" | "Ok" | "Err") {
+                                return Err(self.err(format!(
+                                    "capitalized function `{}` is not a constructor",
+                                    segs.join("::")
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(idx) = self.resolve_call_path(&segs) {
+                        self.check_fn(idx)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Binary(b) => {
+                self.check_expr(&b.left)?;
+                self.check_expr(&b.right)?;
+                let op = &b.op;
+                let is_arith = matches!(
+                    op,
+                    syn::BinOp::Add(_)
+                        | syn::BinOp::Sub(_)
+                        | syn::BinOp::Mul(_)
+                        | syn::BinOp::Shl(_)
+                        | syn::BinOp::Shr(_)
+                        | syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                        | syn::BinOp::ShlAssign(_)
+                        | syn::BinOp::ShrAssign(_)
+                );
+                if is_arith {
+                    let lt = self.infer_expr(&b.left);
+                    let rt = self.infer_expr(&b.right);
+                    let ln = lt.as_ref().and_then(type_last_name);
+                    let rn = rt.as_ref().and_then(type_last_name);
+                    if let Some(n) = &ln {
+                        if self.checker.is_component(n) || self.checker.structs.contains_key(n) || self.checker.enums.contains_key(n) {
+                            if matches!(op, syn::BinOp::Add(_)) {
+                                if let Some(idx) = self.checker.find_trait_impl(n, "Add") {
+                                    self.check_fn(idx)?;
+                                }
+                            }
+                        }
+                    }
+                    let plain = ln.as_deref().map(is_plain_int_name).unwrap_or(false)
+                        || rn.as_deref().map(is_plain_int_name).unwrap_or(false);
+                    if plain && !self.checker.overflow_pin {
+                        return Err(self.err(
+                            "unchecked plain-integer arithmetic in checked code; overflow semantics are pinned to fault in every profile — add overflow-checks = true to [profile.dev] and [profile.release]",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Expr::Unary(u) => {
+                self.check_expr(&u.expr)?;
+                if matches!(u.op, syn::UnOp::Neg(_)) {
+                    if let Some(t) = self.infer_expr(&u.expr) {
+                        if let Some(n) = type_last_name(&t) {
+                            if is_signed_int_name(&n) && !self.checker.overflow_pin {
+                                return Err(self.err(
+                                    "unchecked plain-integer arithmetic in checked code; overflow semantics are pinned to fault in every profile",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Index(i) => {
+                self.check_expr(&i.expr)?;
+                self.check_expr(&i.index)?;
+                if let Some(t) = self.infer_expr(&i.expr) {
+                    if let Some(n) = type_last_name(&t) {
+                        if let Some(idx) = self.checker.find_trait_impl(&n, "Index") {
+                            self.check_fn(idx)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Struct(s) => {
+                for f in &s.fields {
+                    self.check_expr(&f.expr)?;
+                }
+                if let Some(n) = type_last_name(&Type::Path(syn::TypePath { qself: None, path: s.path.clone() })) {
+                    if let Some(idx) = self.checker.find_trait_impl(&n, "Drop") {
+                        self.check_fn(idx)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Match(m) => {
+                self.check_expr(&m.expr)?;
+                for arm in &m.arms {
+                    if let Some((_, g)) = &arm.guard {
+                        self.check_expr(g)?;
+                    }
+                    self.check_expr(&arm.body)?;
+                }
+                Ok(())
+            }
+            Expr::If(i) => {
+                self.check_expr(&i.cond)?;
+                self.check_block(&i.then_branch)?;
+                if let Some((_, e)) = &i.else_branch {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::While(w) => {
+                self.check_expr(&w.cond)?;
+                self.check_block(&w.body)?;
+                Ok(())
+            }
+            Expr::ForLoop(f) => {
+                self.check_expr(&f.expr)?;
+                let saved = self.env.clone();
+                if let Pat::Ident(pi) = &*f.pat {
+                    self.env.insert(pi.ident.to_string(), mk_ty("u64"));
+                }
+                self.check_block(&f.body)?;
+                self.env = saved;
+                Ok(())
+            }
+            Expr::Loop(l) => self.check_block(&l.body),
+            Expr::Block(b) => self.check_block(&b.block),
+            Expr::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Break(b) => {
+                if let Some(e) = &b.expr {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Continue(_) => Ok(()),
+            Expr::Range(r) => {
+                if let Some(e) = &r.start {
+                    self.check_expr(e)?;
+                }
+                if let Some(e) = &r.end {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Tuple(t) => {
+                for e in &t.elems {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Array(a) => {
+                for e in &a.elems {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Reference(r) => self.check_expr(&r.expr),
+            Expr::Cast(c) => self.check_expr(&c.expr),
+            Expr::Paren(p) => self.check_expr(&p.expr),
+            Expr::Group(g) => self.check_expr(&g.expr),
+            Expr::Assign(a) => {
+                self.check_expr(&a.left)?;
+                self.check_expr(&a.right)?;
+                Ok(())
+            }
+            Expr::Try(t) => self.check_expr(&t.expr),
+            Expr::Closure(c) => {
+                let saved = self.env.clone();
+                for p in &c.inputs {
+                    if let Pat::Ident(pi) = p {
+                        self.env.insert(pi.ident.to_string(), mk_ty("u64"));
+                    }
+                }
+                self.check_expr(&c.body)?;
+                self.env = saved;
+                Ok(())
+            }
+            Expr::Macro(_) => Ok(()),
+            Expr::Let(l) => self.check_expr(&l.expr),
+            Expr::Unsafe(u) => self.check_block(&u.block),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_handle_projection(&self, base: &Expr, member: &syn::Member) -> Result<(), String> {
+        let field = match member {
+            syn::Member::Named(i) => i.to_string(),
+            syn::Member::Unnamed(_) => return Ok(()),
+        };
+        if let Some(bt) = self.infer_expr(base) {
+            let bn = type_last_name(&bt).unwrap_or_default();
+            if let Some(comp) = self.checker.components.get(&bn) {
+                if let Some(f) = comp.fields.iter().find(|f| f.name == field) {
+                    if f.class != "caller" {
+                        let mut seen = HashSet::new();
+                        if self.checker.contains_wiring(&f.ty, &mut seen) {
+                            return Err(self.err(format!(
+                                "interface-only access: action projects through handle/wiring field `{field}` of `{bn}`"
+                            )));
+                        }
+                    }
+                }
+            }
+            let mut seen = HashSet::new();
+            if self.checker.contains_wiring(&bt, &mut seen) && !self.checker.is_component(&bn) {
+                return Err(self.err(format!(
+                    "interface-only access: action projects through handle-containing value `{bn}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_known_constructor(&self, segs: &[String]) -> bool {
+        let last = segs.last().map(String::as_str).unwrap_or("");
+        if matches!(last, "Some" | "None" | "Ok" | "Err") {
+            return true;
+        }
+        if self.checker.tuple_structs.contains(last) || self.checker.enum_variants.contains(last) {
+            return true;
+        }
+        if segs.len() >= 2 && segs[segs.len() - 2] == "Self" {
+            if let Some(st) = &self.self_ty {
+                if self.checker.enum_variants.contains(last) {
+                    return true;
+                }
+                if self.checker.find_inherent(st, last).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn resolve_call_path(&self, segs: &[String]) -> Option<usize> {
+        if segs.is_empty() {
+            return None;
+        }
+        let last = &segs[segs.len() - 1];
+        if segs.len() == 1 {
+            return self.checker.find_free_fn(&[], last);
+        }
+        if segs.len() == 2 {
+            if segs[0] == "Self" {
+                if let Some(st) = &self.self_ty {
+                    if let Some(i) = self.checker.find_inherent(st, last) {
+                        return Some(i);
+                    }
+                }
+            }
+            if let Some(i) = self.checker.find_free_fn(&[segs[0].clone()], last) {
+                return Some(i);
+            }
+            if let Some(i) = self.checker.find_inherent(&segs[0], last) {
+                return Some(i);
+            }
+            if let Some(i) = self.checker.find_free_fn(&[], last) {
+                return Some(i);
+            }
+            return None;
+        }
+        let ty = &segs[segs.len() - 2];
+        let module = &segs[..segs.len() - 2];
+        if let Some(i) = self.checker.find_inherent(ty, last) {
+            return Some(i);
+        }
+        if let Some(i) = self.checker.find_free_fn(module, last) {
+            return Some(i);
+        }
+        None
+    }
+
+    fn infer_expr(&self, expr: &Expr) -> Option<Type> {
+        match expr {
+            Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(i) => {
+                    let suf = i.suffix();
+                    if suf.is_empty() {
+                        Some(mk_ty("i32"))
+                    } else {
+                        Some(mk_ty(suf))
+                    }
+                }
+                syn::Lit::Float(f) => {
+                    let suf = f.suffix();
+                    if suf.is_empty() {
+                        Some(mk_ty("f64"))
+                    } else {
+                        Some(mk_ty(suf))
+                    }
+                }
+                syn::Lit::Bool(_) => Some(mk_ty("bool")),
+                syn::Lit::Char(_) => Some(mk_ty("char")),
+                syn::Lit::Str(_) => Some(syn::parse_quote!(&'static str)),
+                _ => None,
+            },
+            Expr::Path(p) => {
+                let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                if segs.len() == 1 {
+                    let n = &segs[0];
+                    if let Some(t) = self.env.get(n) {
+                        return Some(t.clone());
+                    }
+                    if n == "self" {
+                        return self.self_ty.as_ref().map(|s| mk_ty(s));
+                    }
+                    if n == "None" {
+                        return Some(syn::parse_quote!(Option<u64>));
+                    }
+                    if self.checker.enum_variants.contains(n) {
+                        for (ename, e) in &self.checker.enums {
+                            if e.variants.iter().any(|(v, _)| v == n) {
+                                return Some(mk_ty(ename));
+                            }
+                        }
+                    }
+                    if self.checker.tuple_structs.contains(n) {
+                        return Some(mk_ty(n));
+                    }
+                    return None;
+                }
+                let last = segs.last().unwrap();
+                if self.checker.enum_variants.contains(last) {
+                    for (ename, e) in &self.checker.enums {
+                        if e.variants.iter().any(|(v, _)| v == last) {
+                            return Some(mk_ty(ename));
+                        }
+                    }
+                }
+                if segs.len() >= 2 && segs[segs.len() - 2] == "Self" {
+                    return self.self_ty.as_ref().map(|s| mk_ty(s));
+                }
+                None
+            }
+            Expr::Field(f) => {
+                let bt = self.infer_expr(&f.base)?;
+                let bt = self.checker.expand_alias(&bt);
+                if let syn::Member::Named(name) = &f.member {
+                    return self.checker.field_type(&bt, &name.to_string());
+                }
+                None
+            }
+            Expr::MethodCall(m) => {
+                let rt = self.infer_expr(&m.receiver);
+                let method = m.method.to_string();
+                let rn = rt.as_ref().and_then(type_last_name);
+                if method == "clone" || method == "abs" || method == "pow" || method == "min" || method == "max" {
+                    return rt;
+                }
+                if method == "consume" || method == "peek" {
+                    if let Some(r) = &rt {
+                        if type_last_name(r).as_deref() == Some("Pending") {
+                            return type_generic_args(r).into_iter().next();
+                        }
+                    }
+                    return None;
+                }
+                if method == "unwrap_or" {
+                    if let Some(r) = &rt {
+                        if type_last_name(r).as_deref() == Some("Option") {
+                            return type_generic_args(r).into_iter().next();
+                        }
+                    }
+                    return m.args.first().and_then(|a| self.infer_expr(a));
+                }
+                if method == "len" || method == "capacity" || method == "count" {
+                    return Some(mk_ty("usize"));
+                }
+                if matches!(method.as_str(), "is_empty" | "is_full" | "is_init" | "valid" | "rdy" | "resp_valid" | "is_zero" | "to_bool") {
+                    return Some(mk_ty("bool"));
+                }
+                if method == "get" {
+                    if let Some(r) = &rt {
+                        if matches!(type_last_name(r).as_deref(), Some("Const" | "Poison")) {
+                            return type_generic_args(r).into_iter().next();
+                        }
+                    }
+                    return None;
+                }
+                if method == "resp" || method == "call" || method == "try_call" {
+                    if let Some(r) = &rt {
+                        let args = type_generic_args(r);
+                        if args.len() >= 2 {
+                            return args.last().cloned();
+                        }
+                    }
+                    return None;
+                }
+                if method == "as_slice" || method == "drain" || method == "iter" {
+                    return None;
+                }
+                if let Some(rn) = rn {
+                    if let Some(idx) = self.checker.find_inherent(&rn, &method) {
+                        return self.checker.fn_return_type(idx);
+                    }
+                }
+                None
+            }
+            Expr::Call(c) => {
+                if let Expr::Path(p) = &*c.func {
+                    let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                    let last = segs.last().cloned().unwrap_or_default();
+                    if last == "Some" {
+                        let inner = c.args.first().and_then(|a| self.infer_expr(a)).unwrap_or_else(|| mk_ty("u64"));
+                        return Some(syn::parse_quote!(Option<#inner>));
+                    }
+                    if last == "Ok" || last == "Err" {
+                        return Some(mk_ty("Result"));
+                    }
+                    if last == "new" && segs.len() >= 2 && segs[segs.len() - 2] == "Box" {
+                        let inner = c.args.first().and_then(|a| self.infer_expr(a)).unwrap_or_else(|| mk_ty("u64"));
+                        return Some(syn::parse_quote!(Box<#inner>));
+                    }
+                    if last == "new" && segs.len() >= 2 && segs[segs.len() - 2] == "PendingBatch" {
+                        return Some(mk_ty("PendingBatch<u64, 4>"));
+                    }
+                    if last == "uninit" && segs.len() >= 2 && segs[segs.len() - 2] == "Poison" {
+                        return Some(mk_ty("Poison<u64>"));
+                    }
+                    if last == "default" && segs.len() >= 2 && segs[segs.len() - 2] == "Default" {
+                        return None;
+                    }
+                    if let Some(idx) = self.resolve_call_path(&segs) {
+                        if let Some(rt) = self.checker.fn_return_type(idx) {
+                            if type_last_name(&rt).as_deref() == Some("Self") {
+                                if let Some(st) = &self.checker.fns[idx].self_ty {
+                                    return Some(mk_ty(st));
+                                }
+                            }
+                            return Some(rt);
+                        }
+                    }
+                    if self.checker.tuple_structs.contains(&last) {
+                        return Some(mk_ty(&last));
+                    }
+                    if self.checker.enum_variants.contains(&last) {
+                        for (ename, e) in &self.checker.enums {
+                            if e.variants.iter().any(|(v, _)| v == &last) {
+                                return Some(mk_ty(ename));
+                            }
+                        }
+                    }
+                    if segs.len() >= 2 && segs[segs.len() - 2] == "Self" {
+                        return self.self_ty.as_ref().map(|s| mk_ty(s));
+                    }
+                }
+                None
+            }
+            Expr::Binary(b) => {
+                if matches!(
+                    b.op,
+                    syn::BinOp::Eq(_)
+                        | syn::BinOp::Ne(_)
+                        | syn::BinOp::Lt(_)
+                        | syn::BinOp::Le(_)
+                        | syn::BinOp::Gt(_)
+                        | syn::BinOp::Ge(_)
+                        | syn::BinOp::And(_)
+                        | syn::BinOp::Or(_)
+                ) {
+                    return Some(mk_ty("bool"));
+                }
+                if matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                        | syn::BinOp::ShlAssign(_)
+                        | syn::BinOp::ShrAssign(_)
+                ) {
+                    return self.infer_expr(&b.left);
+                }
+                self.infer_expr(&b.left).or_else(|| self.infer_expr(&b.right))
+            }
+            Expr::Unary(u) => match u.op {
+                syn::UnOp::Not(_) => Some(mk_ty("bool")),
+                syn::UnOp::Deref(_) => {
+                    let t = self.infer_expr(&u.expr)?;
+                    if let Type::Reference(r) = self.checker.expand_alias(&t) {
+                        Some((*r.elem).clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => self.infer_expr(&u.expr),
+            },
+            Expr::Reference(r) => {
+                let inner = self.infer_expr(&r.expr).unwrap_or_else(|| mk_ty("u64"));
+                if r.mutability.is_some() {
+                    Some(syn::parse_quote!(&mut #inner))
+                } else {
+                    Some(syn::parse_quote!(&#inner))
+                }
+            }
+            Expr::Cast(c) => Some((*c.ty).clone()),
+            Expr::Paren(p) => self.infer_expr(&p.expr),
+            Expr::Group(g) => self.infer_expr(&g.expr),
+            Expr::Index(i) => {
+                let bt = self.infer_expr(&i.expr)?;
+                let bt = self.checker.expand_alias(&bt);
+                match bt {
+                    Type::Array(a) => Some((*a.elem).clone()),
+                    Type::Reference(r) => {
+                        if let Type::Array(a) = self.checker.expand_alias(&r.elem) {
+                            Some((*a.elem).clone())
+                        } else {
+                            None
+                        }
+                    }
+                    Type::Path(ref p) => {
+                        let n = p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
+                        if n == "Vec" || n == "PendingBatch" {
+                            return type_generic_args(&bt).into_iter().next();
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Struct(s) => {
+                let n = s.path.segments.last().map(|s| s.ident.to_string())?;
+                Some(mk_ty(&n))
+            }
+            Expr::Tuple(t) => {
+                let elems: Vec<Type> = t.elems.iter().map(|e| self.infer_expr(e).unwrap_or_else(|| mk_ty("u64"))).collect();
+                Some(syn::parse_quote!((#(#elems),*)))
+            }
+            Expr::Array(a) => {
+                let inner = a.elems.first().and_then(|e| self.infer_expr(e)).unwrap_or_else(|| mk_ty("u64"));
+                Some(syn::parse_quote!([#inner; 4]))
+            }
+            Expr::Match(m) => m.arms.first().and_then(|a| self.infer_expr(&a.body)),
+            Expr::If(i) => self.infer_expr(&i.then_branch.stmts.last().and_then(|s| match s {
+                Stmt::Expr(e, _) => Some(e),
+                _ => None,
+            }).cloned().unwrap_or_else(|| syn::parse_quote!(0))),
+            Expr::Block(b) => b.block.stmts.last().and_then(|s| match s {
+                Stmt::Expr(e, _) => self.infer_expr(e),
+                _ => None,
+            }),
+            Expr::Return(r) => r.expr.as_ref().and_then(|e| self.infer_expr(e)),
+            _ => None,
+        }
+    }
+}
+
+fn while_is_bounded(cond: &Expr) -> bool {
+    match cond {
+        Expr::Binary(b) => matches!(
+            b.op,
+            syn::BinOp::Lt(_) | syn::BinOp::Le(_) | syn::BinOp::Gt(_) | syn::BinOp::Ge(_) | syn::BinOp::Ne(_)
+        ),
+        Expr::Paren(p) => while_is_bounded(&p.expr),
+        Expr::Group(g) => while_is_bounded(&g.expr),
+        _ => false,
+    }
+}
+
+fn is_screaming(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn range_bound_is_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Path(p) => match p.path.segments.last() {
+            Some(seg) => {
+                let n = seg.ident.to_string();
+                is_screaming(&n)
+                    || (n.len() == 1 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    || (p.path.segments.len() >= 2 && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+            }
+            None => false,
+        },
+        Expr::Paren(p) => range_bound_is_const(&p.expr),
+        Expr::Group(g) => range_bound_is_const(&g.expr),
+        Expr::Unary(u) => range_bound_is_const(&u.expr),
+        Expr::Binary(b) => range_bound_is_const(&b.left) && range_bound_is_const(&b.right),
+        Expr::Cast(c) => range_bound_is_const(&c.expr),
+        _ => false,
+    }
+}
+
+fn overflow_pin_for(path: &Path) -> bool {
+    let mut dir = path.parent();
+    for _ in 0..8 {
+        let Some(d) = dir else { break };
+        let manifest = d.join("Cargo.toml");
+        if manifest.exists() {
+            if let Ok(text) = std::fs::read_to_string(&manifest) {
+                if text.contains("overflow-checks = true") || text.contains("overflow-checks=true") {
+                    return true;
+                }
+                if text.contains("[workspace]") {
+                    return false;
+                }
+            }
+        }
+        dir = d.parent();
+    }
+    true
+}
+
+pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
+    let pin = paths.first().map(|p| overflow_pin_for(p)).unwrap_or(true);
+    let mut checker = Checker::new(pin);
+    for path in paths {
+        let src = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        checker.collect_file(&file);
+    }
+    checker.check_storage()?;
+    for (idx, f) in checker.fns.iter().enumerate() {
+        if !f.is_action && !f.is_pure {
+            continue;
+        }
+        let synth = f
+            .self_ty
+            .as_ref()
+            .and_then(|t| checker.components.get(t))
+            .map(|c| c.synth)
+            .unwrap_or(false)
+            && f.is_action;
+        let mut ctx = BodyCtx {
+            checker: &checker,
+            root: format!("{}", f.name),
+            synth,
+            self_ty: f.self_ty.clone(),
+            env: HashMap::new(),
+            stack: Vec::new(),
+            visited: HashSet::new(),
+        };
+        ctx.check_fn(idx)?;
+    }
+    for comp in checker.components.values() {
+        for f in &comp.fields {
+            if f.class != "probe" {
+                continue;
+            }
+            for e in f.probe_exprs.iter().chain(f.probe_targets.iter()) {
+                let mut ctx = BodyCtx {
+                    checker: &checker,
+                    root: format!("probe `{}` of `{}`", f.name, comp.name),
+                    synth: comp.synth,
+                    self_ty: Some(comp.name.clone()),
+                    env: HashMap::new(),
+                    stack: Vec::new(),
+                    visited: HashSet::new(),
+                };
+                ctx.check_expr(e)?;
+            }
+        }
+    }
+    Ok(())
+}

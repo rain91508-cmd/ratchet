@@ -152,6 +152,11 @@ impl LayoutPlan {
                     push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
                     push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
                 }
+                Ty::Float(b) => {
+                    let sz = (*b / 8) as usize;
+                    push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
+                    push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
+                }
                 Ty::StructInst(_, _, _) => {}
                 Ty::Struct(name) => {
                     if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
@@ -160,7 +165,7 @@ impl LayoutPlan {
                     let rname = model
                         .structs
                         .get(name)
-                        .map(|sd| sd.rust_name.clone())
+                        .map(|sd| sd.rust_path.clone())
                         .unwrap_or_else(|| name.clone());
                     push(
                         format!("{prefix}.size"),
@@ -481,11 +486,16 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::Unit => "()".to_string(),
         Ty::Bool => "bool".to_string(),
         Ty::Int(i) => i.name(),
+        Ty::Float(b) => format!("f{b}"),
         Ty::Struct(n) => structs
             .get(n)
-            .map(|sd| sd.rust_name.clone())
+            .map(|sd| sd.rust_path.clone())
             .unwrap_or_else(|| n.clone()),
         Ty::StructInst(n, ts, cs) => {
+            let base = structs
+                .get(n)
+                .map(|sd| sd.rust_path.clone())
+                .unwrap_or_else(|| n.clone());
             let mut parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
             for c in cs {
                 parts.push(match c {
@@ -493,7 +503,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
                     crate::types::ArrayLen::Param(p) => p.clone(),
                 });
             }
-            format!("{n}<{}>", parts.join(", "))
+            format!("{base}<{}>", parts.join(", "))
         }
         Ty::Enum(n) => enum_rust_path(n),
         Ty::EnumInst(n, ts) => {
