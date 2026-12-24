@@ -4,7 +4,7 @@ use crate::layouts::rust_type;
 use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
 use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +124,10 @@ pub struct HelperDef {
     pub is_generic: bool,
     pub generic_order: Vec<(bool, String)>,
     pub const_param_types: Vec<(String, Ty)>,
+    pub body: Option<syn::Block>,
+    pub line: usize,
+    pub col: usize,
+    pub is_pure: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,6 +138,8 @@ pub struct HelperInstance {
     pub turbofish: Vec<String>,
     pub args: Vec<(String, Ty)>,
     pub ret: Ty,
+    pub type_args: Vec<(String, Ty)>,
+    pub const_args: Vec<(String, Ty, i128)>,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +176,7 @@ pub struct Model {
     pub trait_impls: Vec<syn::ItemImpl>,
     pub cl_impls: Vec<syn::ItemImpl>,
     pub plain_methods: BTreeMap<(String, String), PlainMethodDef>,
+    pub assoc_consts: BTreeMap<(String, String), (Ty, syn::Expr)>,
     pub skipped: Vec<String>,
 }
 
@@ -673,11 +680,28 @@ pub fn rewrite_ty_struct_insts(ty: &Ty, structs: &BTreeMap<String, StructDef>) -
     }
 }
 
+struct TurbofishConstCollector<'a> {
+    consts: &'a HashMap<String, i128>,
+    vals: BTreeSet<i128>,
+}
+
+impl<'ast, 'a> syn::visit::Visit<'ast> for TurbofishConstCollector<'a> {
+    fn visit_generic_argument(&mut self, arg: &'ast syn::GenericArgument) {
+        if let syn::GenericArgument::Const(e) = arg {
+            if let Ok(v) = eval_const_int(e, self.consts) {
+                self.vals.insert(v);
+            }
+        }
+        syn::visit::visit_generic_argument(self, arg);
+    }
+}
+
 fn specialize_generic_structs(
     structs: &mut BTreeMap<String, StructDef>,
     components: &mut BTreeMap<String, ComponentDef>,
     helper_fns: &mut BTreeMap<String, HelperDef>,
     instantiations: &mut Vec<Instantiation>,
+    const_vals: &HashMap<String, i128>,
 ) {
     let mut work: Vec<(String, Vec<Ty>, Vec<ArrayLen>)> = Vec::new();
     for sd in structs.values() {
@@ -708,8 +732,68 @@ fn specialize_generic_structs(
         }
         collect_struct_insts_ty(&h.ret, &mut work);
     }
+    let mut concrete_consts: BTreeSet<i128> = const_vals
+        .values()
+        .copied()
+        .filter(|v| *v >= 1 && *v <= 512)
+        .collect();
+    {
+        let mut collector = TurbofishConstCollector {
+            consts: const_vals,
+            vals: BTreeSet::new(),
+        };
+        for h in helper_fns.values() {
+            if let Some(b) = &h.body {
+                syn::visit::Visit::visit_block(&mut collector, b);
+            }
+        }
+        for c in components.values() {
+            for a in &c.actions {
+                syn::visit::Visit::visit_block(&mut collector, &a.body);
+            }
+        }
+        concrete_consts.extend(collector.vals.into_iter().filter(|v| *v >= 1 && *v <= 512));
+    }
     let mut seen: HashSet<String> = HashSet::new();
     while let Some((name, ts, cs)) = work.pop() {
+        if cs.iter().any(|c| matches!(c, ArrayLen::Param(_))) {
+            let Some(g) = structs.get(&name).cloned() else {
+                continue;
+            };
+            if !g.is_generic
+                || !ts.is_empty()
+                || g.type_params.len() != ts.len()
+                || g.const_params.len() != cs.len()
+                || g.const_params.len() != 1
+            {
+                continue;
+            }
+            let mut combos: Vec<Vec<ArrayLen>> = vec![Vec::new()];
+            for c in &cs {
+                match c {
+                    ArrayLen::Const(v) => {
+                        for combo in &mut combos {
+                            combo.push(ArrayLen::Const(*v));
+                        }
+                    }
+                    ArrayLen::Param(_) => {
+                        let mut next = Vec::new();
+                        for combo in &combos {
+                            for v in &concrete_consts {
+                                let mut c2 = combo.clone();
+                                c2.push(ArrayLen::Const(*v as usize));
+                                next.push(c2);
+                            }
+                        }
+                        combos = next;
+                    }
+                }
+            }
+            for c2 in combos {
+                work.push((name.clone(), ts.clone(), c2));
+            }
+            continue;
+        }
         let (mangled, rust_name) = struct_inst_parts(&name, &ts, &cs, structs);
         if !seen.insert(mangled.clone()) {
             continue;
@@ -1912,6 +1996,20 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 Err(_) => continue,
             },
         };
+        let pos = f.sig.ident.span().start();
+        let is_pure = match &module {
+            Some(m) if m.starts_with("ratchet_stdlib") => true,
+            Some(m) => {
+                let segs: Vec<String> = m
+                    .trim_start_matches("crate::")
+                    .split("::")
+                    .filter(|x| !x.is_empty())
+                    .map(|x| x.to_string())
+                    .collect();
+                pure_paths.contains(&segs)
+            }
+            None => false,
+        };
         let hdef = HelperDef {
             name: name.clone(),
             module: module.clone(),
@@ -1920,9 +2018,43 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
             is_generic: !tps.is_empty() || !cps.is_empty(),
             generic_order,
             const_param_types,
+            body: if module.as_deref().map(|m| m.starts_with("ratchet_stdlib")).unwrap_or(false) {
+                None
+            } else {
+                Some((*f.block).clone())
+            },
+            line: pos.line,
+            col: pos.column + 1,
+            is_pure,
         };
         helper_overloads.entry(name.clone()).or_default().push(hdef.clone());
         helper_fns.entry(name).or_insert(hdef);
+    }
+
+    let mut assoc_consts: BTreeMap<(String, String), (Ty, syn::Expr)> = BTreeMap::new();
+    for imp in &inherent_impls {
+        let Some(tname) = type_name(&imp.self_ty) else {
+            continue;
+        };
+        let tp_set: HashSet<String> = generic_params(&imp.generics).0.into_iter().collect();
+        let cp_set: HashSet<String> = generic_params(&imp.generics).1.into_iter().collect();
+        for ii in &imp.items {
+            if let syn::ImplItem::Const(c) = ii {
+                let cname = c.ident.to_string();
+                if let Ok(ty) = resolve_type_with_generics(
+                    &c.ty,
+                    &const_vals,
+                    &supported_struct_names,
+                    &enum_names,
+                    Some(&tname),
+                    &tp_set,
+                    &cp_set,
+                    &generic_structs,
+                ) {
+                    assoc_consts.insert((tname.clone(), cname), (ty, c.expr.clone()));
+                }
+            }
+        }
     }
 
     specialize_generic_structs(
@@ -1930,6 +2062,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         &mut components,
         &mut helper_fns,
         &mut instantiations,
+        &const_vals,
     );
 
     Ok(Model {
@@ -1958,6 +2091,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         trait_impls,
         cl_impls: supported_cl_impls,
         plain_methods,
+        assoc_consts,
         skipped,
     })
 }
