@@ -635,6 +635,17 @@ both engines (1.1/1.5 s) + BMC-6 PASS, as before;
 GearboxCL prove/BMC Unknown at 60 s/engine under
 parallel load, as before. No FAIL; counts unchanged.
 
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. MultiplierCL refinement re-run: SV emits, miter
+build refuses by name, same named reason as the
+packed-slice addendum (sign-extend of a non-simple
+expression in the reference, refused by name;
+materialize first). Old->new: miter-refused ->
+miter-refused. Coverage counts unchanged; the
+slice-offset asterisk on MultiplierCL is retired.
+
 ## FpDivSqrt bounded-unroll addendum (2026-12-24)
 
 FpDivSqrtCL encodes (bounded-unroll loop-bound
@@ -650,3 +661,4 @@ representability note on `req_arg0.op.tag < 2` as usual.
 Coverage counts move: Unknown 12 -> 13, encode-refused
 1 -> 0; proven 33 and all other classes unchanged;
 total 60.
+

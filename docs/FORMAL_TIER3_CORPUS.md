@@ -264,6 +264,17 @@ PrimLfsrCL PASS both engines + BMC PASS; GearboxCL
 Unknown all legs at 60 s under parallel load (its prior
 C3 verdict was likewise Unknown). No FAIL anywhere.
 
+## MultiplierCL re-discharge (2026-12-24)
+
+The separable MultiplierCL verdict re-discharge noted
+above is done: census confirms only its transition
+system changed under the slice-offset fix, and its
+C1/C3/C4 verdicts re-ran pair-required at original
+timeouts with no verdict change (C2/CRG carry no
+MultiplierCL verdict). See the 2026-12-24 addenda in
+docs/FORMAL_C1.md, FORMAL_C2.md, FORMAL_C3.md,
+FORMAL_C4.md, and FORMAL_CRG.md.
+
 ## FpDivSqrt bounded-unroll addendum (2026-12-24)
 
 FpDivSqrtCL encodes via bounded unroll of the
@@ -278,3 +289,4 @@ Lean. Ledger: **60 = 60 gated + 0 refused-named**,
 regenerated under the struct-literal width coercion
 (value-identical). The refused-named rows and counts in
 the sections above are superseded by this addendum.
+

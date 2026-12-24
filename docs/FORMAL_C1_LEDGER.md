@@ -615,6 +615,20 @@ wrappers; Lean instantiation gated (hand steps for the
 wrappers). `examples/census.rs` now reads the single
 corpus table instead of carrying a second enumeration.
 
+## MultiplierCL slice-offset re-discharge (2026-12-24)
+
+Census by encoding diff (isolated hunk reversal,
+56 corpus + StorageManager fixture): only MultiplierCL
+transition system changes (step 308 unchanged), all
+other discharge inputs byte-identical on all 57.
+C1 safety/BMC-6, C3 miter refusal, C4 schedule
+invariance re-run pair-required at original timeouts;
+C2/CRG carry no MultiplierCL verdict. No verdict
+changed (C1 Unknown at 20 s cap both encodings,
+BMC-clean in substance; C3 miter-refused; C4 proven
+6 pairs). Addenda in FORMAL_C1/C2/C3/C4/CRG of the
+same date; original tables unrewritten.
+
 ## FpDivSqrt bounded-unroll — 2026-12-24
 
 Data-dependent `while`/`loop` bounded-unroll with named
@@ -632,3 +646,4 @@ scope: FpDivSqrtCL new, FetchCL/TopPipelineCL
 struct-literal width coercion (value-identical).
 Addenda in FORMAL_C1/C2/C3/C4 and FORMAL_TIER3_CORPUS
 of the same date; original tables unrewritten.
+

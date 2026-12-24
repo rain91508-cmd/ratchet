@@ -315,6 +315,17 @@ re-proven pair-required: GearboxCL 6 pairs, PrimLfsrCL
 3 pairs, preservation and reverse proven. Counts
 unchanged (55/56 proven, FpDivSqrtCL refused).
 
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date: schedule DAG byte-identical, MultiplierCL
+transition system changed. Schedule invariance re-run
+pair-required at the original 30 s cap: proven, 4
+actions, 0 edges, 6 incomparable pairs, preservation
+and reverse-order legs proven. Old->new: proven ->
+proven, same pair count. No C4 verdict changed; the
+asterisk is retired.
+
 ## FpDivSqrt bounded-unroll addendum (2026-12-24)
 
 FpDivSqrtCL encodes (bounded-unroll loop-bound
@@ -325,3 +336,4 @@ incomparable pairs, preservation legs ~0.02-0.04 s,
 reversed-extension cross-check proven. Corpus verdict
 moves: **60 proven, 0 Unknown, 0 refused**; total
 incomparable pairs 456 -> 460.
+

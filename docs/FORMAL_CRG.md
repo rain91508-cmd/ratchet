@@ -282,3 +282,11 @@ wrappers' helper-unroll step asserted in the solver
 session dominates, so their suite campaigns run 10 cycles
 (gearbox shapes 40). No CRG verdict changes; original
 tables stand unrewritten.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. MultiplierCL is not a CRG campaign/covergroup
+component (0 properties, 0 covers in its encoding) and
+no other encoding changed, so no CRG verdict is
+touched. The asterisk is retired.
