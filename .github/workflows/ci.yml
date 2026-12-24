@@ -24,3 +24,31 @@ jobs:
         run: compiler/check.sh
       - name: Driver fixtures
         run: compiler/check-fixtures.sh
+
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # formal-lean/lean-toolchain pins Lean exactly; elan installs
+      # it on first lake invocation. Cache elan + toolchain keyed
+      # by the pin so the job cost is the build (seconds).
+      - name: Cache elan + Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ hashFiles('formal-lean/lean-toolchain') }}
+      - name: Install elan
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Lean build (formal-lean)
+        working-directory: formal-lean
+        run: time lake build
+      - name: Axiom gate
+        working-directory: formal-lean
+        run: ./check_axioms.sh
+      - name: Differential replay (committed trace)
+        working-directory: formal-lean
+        run: lake exe differential traces/bypass_queue.txt

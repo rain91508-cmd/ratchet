@@ -2,8 +2,9 @@
 # Tier 3 check: Lean proofs + differential gates (spike
 # BypassQueue and step-2 general semantics instantiations).
 # Tool-absent = skip-with-lines (never assert-after-skip).
-# CI wiring is deliberately NOT included: adding a Lean
-# toolchain job to CI is a separate ruling.
+# CI runs lake build + axiom gate + differential replay
+# in the lean job; this script is the local equivalent
+# (plus trace regeneration via the formal suite).
 set -eu
 cd "$(dirname "$0")"
 ELAN_BIN="${ELAN_HOME:-$HOME/.elan}/bin"
