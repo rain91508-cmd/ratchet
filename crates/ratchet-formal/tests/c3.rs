@@ -2038,6 +2038,27 @@ fn c3_g2_refinement_refusals() {
     .expect("ArbiterCL refinement must refuse by name");
     println!("ArbiterCL refused: {err}");
     assert!(err.contains("refused by name"), "{err}");
+    // Regression (2026-12-24 re-verification): the signed
+    // overflow lower bound is MIN sign-extended; unfolded,
+    // SExt of a literal has no SV form and ExecuteCL /
+    // SerDivCL silently moved from solver-Unknown to
+    // miter-refused. Literal extension constant-folds in
+    // the Expr constructors; both miters must build.
+    for name in ["ExecuteCL", "SerDivCL"] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("miter {name} must build: {e}"));
+        println!("{name} miter builds (literal-sext regression)");
+    }
 }
 
 #[test]
@@ -2287,7 +2308,12 @@ fn c3_g2_debug_one() {
         println!("miter dumped to {path}");
     }
     let engine = std::env::var("RATCHET_FORMAL_C3_ENGINE").unwrap_or_else(|_| "z3".into());
-    let (v, elapsed, out) = sby_run(&name, &miter.sv, &miter.top, &mode, depth, &engine, 300);
+    let timeout_s: u64 = std::env::var("RATCHET_FORMAL_C3_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let (v, elapsed, out) =
+        sby_run(&name, &miter.sv, &miter.top, &mode, depth, &engine, timeout_s);
     let verdict = match v {
         SbyVerdict::Pass => "PASS",
         SbyVerdict::Fail => "FAIL",

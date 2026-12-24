@@ -759,3 +759,38 @@ assumptions, not model guarantees. The count projection
 is retired as the discharge vehicle; its invariant is
 the count clause group. BMC-3 Unknown is superseded by
 the inductive safety proof.
+
+## Re-verification addendum (2026-12-24, bare-None + signed-overflow encoder fixes)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date: bare-None fix changes exactly DecodeCL, ExecuteCL,
+TopPipelineCL, SerDivCL, StorageManager encodings;
+signed-overflow fix changes obligations on exactly
+BypassQueueCL, TopCL, ExecuteCL, TopPipelineCL, SerDivCL.
+Contracts and invariants are byte-identical on all 57
+encodings under both fixes.
+
+Re-run under the fixed encoders (pair-required,
+solvers/tools required, original timeouts):
+
+- Hierarchy: differentials reproduce (TopCL 1600,
+  BufferValidReadyCL 1600, TopPipelineCL 40 cycles);
+  BMC-6 clean both solvers on all three tops
+  (TopPipelineCL z3 0.14 s / cvc5 2.2 s, TopCL
+  0.42/0.57 s). Old→new: clean→clean.
+- ExecuteCL under site contracts, per obligation class,
+  exactly the G3 table: assert proven (UNSAT/UNSAT),
+  oob proven, slot-lifecycle proven, div-zero SAT
+  genuine, overflow SAT genuine; caller-environment
+  assert SAT/SAT reproduces. No verdict changed.
+- DecodeCL carries no contract verdict (its enq
+  packet-range requires remains the named site-obligation
+  residue); the DecPkt provenance contracts reproduce in
+  the suite. StorageManager verdicts were re-discharged
+  in the seam work itself and reproduce in the suite.
+- Totality/axiom verdicts (BypassQueue/PipeValid/CcFifo
+  total proven, IncrStage overflow negative control,
+  signed-underflow witness) reproduce in the suite under
+  the folded literal-extension encoding.
+
+No C2 verdict changed; the asterisks are retired.

@@ -135,22 +135,20 @@ endmodule
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("dut.sv"), &out.sv).unwrap();
     std::fs::write(dir.join("tb.sv"), &tb).unwrap();
-    let iverilog = [
-        "iverilog",
-        "/Local/chenpeng/tools/oss-cad-suite/bin/iverilog",
-    ]
-    .iter()
-    .find(|p| {
+    // Tool-absent discipline: skip-with-lines when either
+    // iverilog or vvp is missing (never assert after skip).
+    let tool_ok = |p: &str| {
         std::process::Command::new(p)
             .arg("-V")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
-    });
-    let Some(iverilog) = iverilog else {
-        eprintln!("SKIP: iverilog not found; latency SV simulation not run");
-        return;
     };
+    if !tool_ok("iverilog") || !tool_ok("vvp") {
+        eprintln!("SKIP: iverilog/vvp not found; latency SV simulation not run");
+        return;
+    }
+    let iverilog = "iverilog";
     let sim = dir.join("sim.vvp");
     let build = std::process::Command::new(iverilog)
         .args(["-g2012", "-o"])
