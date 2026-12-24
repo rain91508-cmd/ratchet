@@ -794,3 +794,67 @@ fn g5_contract_requires_consumed() {
         enc.contracts.iter().map(|c| c.name()).collect::<Vec<_>>()
     );
 }
+
+/// Corpus admission 4: constrained-random campaigns over
+/// the four admitted components at their corpus
+/// specializations. DownConverterCL/UnpackCL run
+/// unconstrained; SeqPlruCL/SetAssocLruCL run under assume
+/// bounds on caller set indices (the documented caller
+/// precondition, no contract requires to consume). Every
+/// sampled cycle is legality-self-checked by the campaign
+/// and must be obligation-clean under those assumes.
+#[test]
+fn g6_admission4_campaigns() {
+    if !solver_gate("g6_admission4_campaigns") {
+        return;
+    }
+    use ratchet_formal::prop::Prop;
+    let bound = |name: &str, max: i128| Prop::Leaf {
+        name: name.to_string(),
+        op: "<",
+        value: max,
+    };
+    // Cycle counts: the LRU wrappers sample at ~1-4 s/cycle
+    // (helper-unroll step asserted in the solver session),
+    // so their suite campaigns are shorter; the gearbox
+    // shapes run the full 40.
+    let cases: Vec<(&str, Vec<Prop>, usize)> = vec![
+        ("DownConverterCL", Vec::new(), 40),
+        ("UnpackCL", Vec::new(), 40),
+        (
+            "SeqPlruCL",
+            vec![bound("access_arg0", 4), bound("update_arg0.set", 4)],
+            10,
+        ),
+        (
+            "SetAssocLruCL",
+            vec![
+                bound("access_arg0.set", 2),
+                bound("access_lane_0_arg0.value.set", 2),
+                bound("access_lane_1_arg0.value.set", 2),
+                bound("access_lane_2_arg0.value.set", 2),
+                bound("state_read_arg0", 2),
+                bound("way_arg0", 2),
+            ],
+            10,
+        ),
+    ];
+    for (name, assumes, cycles) in cases {
+        let ts = corpus_ts(name);
+        let mut campaign =
+            Campaign::new(ts, 0xad41, assumes, &BTreeMap::new()).expect("campaign");
+        let t0 = Instant::now();
+        for cycle in 0..cycles {
+            let rec = campaign.step().expect("campaign step");
+            assert!(
+                rec.obligation_violations.is_empty(),
+                "{name} cycle {cycle}: obligation violations {:?}",
+                rec.obligation_violations
+            );
+        }
+        println!(
+            "G6 {name}: {cycles} campaign cycles obligation-clean, mean {:.3}ms/sample",
+            t0.elapsed().as_secs_f64() * 1000.0 / cycles as f64
+        );
+    }
+}

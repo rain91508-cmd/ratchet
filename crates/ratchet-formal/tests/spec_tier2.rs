@@ -496,7 +496,7 @@ fn tier2_combinator_define_fun_query() {
 
 #[test]
 fn tier2_corpus_encoding_diff_scope() {
-    // Encoding diff scope over the 56-entry corpus: spec
+    // Encoding diff scope over the 60-entry corpus: spec
     // definitions (define-fun form) appear exactly on the
     // three rewritten components; every other contract is
     // application-free, so its encoding is unchanged.
@@ -525,7 +525,7 @@ fn tier2_corpus_encoding_diff_scope() {
             }
         }
     }
-    assert_eq!(encoded, 55, "census 55/56 encode");
+    assert_eq!(encoded, 59, "census 59/60 encode");
     with_specs.sort();
     assert_eq!(
         with_specs,

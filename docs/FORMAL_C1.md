@@ -328,3 +328,85 @@ safety verdict changed; the count movement vs the
 MultiplierCL load variance, not an affected component.
 The bare-None and signed-overflow asterisks on the C1
 verdicts are retired.
+
+## Corpus admission 4 addendum (2026-12-24)
+
+The four stdlib leftovers classified in the ledger
+(2026-12-23 census maintenance) are admitted to the corpus
+at these specializations (proofs are about exactly these):
+`DownConverterCL<FROM=16, TO=8, RATIO=2, REVERSE=false>`
+(mirrors `UpConverterCL` 8 -> 16), `UnpackCL<T=u64, P=u64,
+N=4, REVERSE=false>` (corpus family size, as `PackCL`),
+`SeqPlruCL<SETS=4, WAYS=4>` (stdlib directed-test shape),
+`SetAssocLruCL<SETS=2, WAYS=4, PLRU=false, LANES=3>`
+(stdlib directed-test shape at the corpus bool-parameter
+convention; the TrueLRU fold). Census: **59/60 encode**,
+`FpDivSqrtCL` still the only refusal. State/inputs/step:
+DownConverterCL 9/7/68, UnpackCL 12/10/42, SeqPlruCL
+14/9/6,530, SetAssocLruCL 21/19/16,850. Original tables
+and dated addenda above stand unrewritten; their 56/55
+counts are as of their dates.
+
+Safety discharge (pair-required z3+cvc5, original 20 s
+cap): DownConverterCL and UnpackCL are BMC-6 clean on
+both solvers (obligations oob/overflow/slot-lifecycle SAT
+only under the weak auto-invariant, mux unbounded there;
+BMC z3 0.09 s / cvc5 3.37 s and z3 0.04 s / cvc5 0.06 s).
+Their slice-index invariants `mux <= 1` / `mux <= 3` are
+proven inductive (base/step/safety UNSAT both solvers,
+~0.04 s/leg) and join the G3 invariant rows. SeqPlruCL
+and SetAssocLruCL are **Unknown, tabled**: auto-invariant
+base and step prove (step z3 1.01 s / cvc5 4.54 s and
+z3 0.71 s / cvc5 3.60 s), the safety leg times out on
+both engines at the 20 s cap — the same helper-unroll
+class as PseudoLruCL/TrueLruCL. Their `assert` obligation
+is the documented caller precondition `set < SETS`
+(random legal stimulus fires assert/oob exactly as an
+out-of-range caller would; named in the generic-stepping
+allowlist, not weakened). No SAT finding on the admitted
+set beyond that named precondition class.
+
+Corpus safety counts move: proven inductive 11, BMC-6
+clean 33 -> 35, BMC SAT genuine 1 (`IncrStage`), Unknown
+10 -> 12 (adding SeqPlruCL, SetAssocLruCL), refused 1;
+total 60.
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+Corpus points moved to constructible specializations
+(GearboxCL LCM=32; PrimLfsrCL seed=1, coeffs=0xb8,
+identity perm). C1 re-run pair-required at 20 s:
+both base/step UNSAT, safety SAT under auto-invariant;
+BMC-6 PrimLfsrCL UNSAT both engines (bmc-clean),
+GearboxCL z3 UNSAT / cvc5 Unknown under parallel load
+(tabled Unknown, load-sensitive allowlist unchanged).
+Counts unchanged.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+The Tier 3 simulator-leg closure fixed a Bits
+slice-offset encoder defect (`slice::<W>(W - 1)` in the
+carry-less multiplier helper encoded as [W-1:0] instead
+of [2W-2:W-1]; silent literal-only offset default 0).
+Census re-derived here by encoding diff (harness
+, all
+discharge inputs hashed, 56 corpus entries at dffc007 +
+StorageManager fixture, pre-fix hunk reversed in
+isolation vs fixed): exactly MultiplierCL changes, and
+only its transition system (ts hash
+82a6133d69abe730 -> 59af79b524803a17, step 308
+unchanged); obligations, invariant, properties, assumes,
+covers, contracts, caller sites, method summaries,
+schedule DAG, ghost leaves, and action faults are
+byte-identical on all 57 encodings.
+
+MultiplierCL safety re-run pair-required at the
+original 20 s cap: base UNSAT/UNSAT, step UNSAT/UNSAT,
+safety SAT/SAT under the auto-invariant (z3 0.06 s,
+cvc5 1.3-1.7 s; classes oob/overflow/slot-lifecycle),
+BMC-6 z3 UNSAT 0.16-0.22 s, cvc5 Unknown at the 20 s
+cap. Diagnostic at a 120 s cap (not the verdict cap):
+BMC-6 UNSAT/UNSAT, cvc5 24.8 s fixed vs 25.7 s pre-fix.
+Old->new: Unknown at cap -> Unknown at cap, BMC-clean
+in substance both encodings. No C1 verdict changed; the
+slice-offset asterisk on MultiplierCL is retired.

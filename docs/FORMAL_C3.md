@@ -599,3 +599,49 @@ miter-builds regression fixture; the Unknown verdicts
 above are under the folded encoding. BypassQueueCL and
 TopCL (overflow-obligation change) remain in the
 refinement core and prove in the suite.
+
+## Corpus admission 4 addendum (2026-12-24)
+
+Refinement legs for the four admitted components
+(specializations in the `docs/FORMAL_C1.md` addendum of
+the same date; original sweep timeout 60 s/engine, prove
+depth 4 both engines, BMC depth 6 z3, family invariants:
+mux bound + taken coherence for the gearbox shapes,
+packed-state mask for the LRU wrappers):
+
+| component | verdict | legs |
+|---|---|---|
+| UnpackCL | **proven** | z3 prove PASS 8.9 s, cvc5 prove PASS 1.3 s, BMC PASS 19.3 s |
+| DownConverterCL | refused by name at miter build | state leaf `in_req.payload.param` has no version signal (same named class as UpConverterCL) |
+| SeqPlruCL | Unknown, tabled | prove Unknown both engines at 60 s, BMC Unknown at 60 s |
+| SetAssocLruCL | Unknown, tabled | prove Unknown both engines at 60 s, BMC Unknown at 60 s |
+
+No FAIL and no correspondence weakening: the Unknowns are
+the helper-unroll query-size class (GearboxCL/PseudoLruCL/
+TrueLruCL), and the DownConverterCL refusal is the
+pre-existing param-leaf version-signal gap. Coverage
+counts move from the 2026-12-24 re-verification table:
+proven 32 -> 33, Unknown 10 -> 12, refused at miter build
+4 -> 5; prove-only 2, z3-only 2, harness-only 1, refused
+at SV emission 4, encode-refused 1 unchanged; total 60.
+Original tables and dated addenda above stand
+unrewritten; their 56-entry counts are as of their dates.
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+At the constructible corpus points (GearboxCL LCM=32;
+PrimLfsrCL seed=1, coeffs=0xb8): PrimLfsrCL prove PASS
+both engines (1.1/1.5 s) + BMC-6 PASS, as before;
+GearboxCL prove/BMC Unknown at 60 s/engine under
+parallel load, as before. No FAIL; counts unchanged.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. MultiplierCL refinement re-run: SV emits, miter
+build refuses by name, same named reason as the
+packed-slice addendum (sign-extend of a non-simple
+expression in the reference, refused by name;
+materialize first). Old->new: miter-refused ->
+miter-refused. Coverage counts unchanged; the
+slice-offset asterisk on MultiplierCL is retired.

@@ -263,3 +263,30 @@ The full CRG suite reproduces under the fixed encoders,
 including per-cycle legality self-check, seed replay,
 and cover-directed closure 18/39 plain vs 39/39
 directed. No verdict changed; the asterisks are retired.
+
+## Corpus admission 4 addendum (2026-12-24)
+
+Constrained-random campaigns over the four admitted
+components at their corpus specializations
+(`g6_admission4_campaigns`): DownConverterCL and
+UnpackCL unconstrained, SeqPlruCL and SetAssocLruCL under
+assume bounds on caller set indices (the documented
+caller precondition; no contract requires exists to
+consume, see the `docs/FORMAL_C2.md` addendum of the same
+date). Every sampled cycle is legality-self-checked and
+obligation-clean under those assumes. Measured mean
+sample cost (40-cycle evidence run): DownConverterCL
+17.2 ms/sample, UnpackCL 4.6 ms/sample, SeqPlruCL
+1,113 ms/sample, SetAssocLruCL 4,255 ms/sample — the LRU
+wrappers' helper-unroll step asserted in the solver
+session dominates, so their suite campaigns run 10 cycles
+(gearbox shapes 40). No CRG verdict changes; original
+tables stand unrewritten.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. MultiplierCL is not a CRG campaign/covergroup
+component (0 properties, 0 covers in its encoding) and
+no other encoding changed, so no CRG verdict is
+touched. The asterisk is retired.

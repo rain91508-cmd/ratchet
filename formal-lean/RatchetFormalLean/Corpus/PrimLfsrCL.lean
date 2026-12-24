@@ -37,9 +37,9 @@ private def PrimLfsrCL_chunk0 (env cseEnv : Array Nat) : Array Nat :=
   let x19 := (if ((env[1]! != 0) && x18) then x17 else (env[0]! % 256))
   let x20 := x18
   let x21 := x19
-  let x22 := (if ((env[1]! != 0) && (!x18) && x15 && (x21 == 0)) then 0 else x19)
+  let x22 := (if ((env[1]! != 0) && (!x18) && x15 && (x21 == 0)) then ((1 / 1) % 256) else x19)
   let x23 := x22
-  let x24 := 0
+  let x24 := ((184 / 1) % 256)
   let x25 := x16
   let x26 := (if ((env[1]! != 0) && (!x18) && (!(x15 && (x21 == 0))) && x15) then (if ((Nat.land (if ((0 / 1) % 256) >= 8 then 0 else x23 / 2 ^ ((0 / 1) % 256)) 1) == 1) then (Nat.xor (Nat.xor x25 x24) (if 1 >= 8 then 0 else x23 / 2 ^ 1)) else (Nat.xor x25 (if 1 >= 8 then 0 else x23 / 2 ^ 1))) else x22)
   let x27 := (if x14 then false else (env[1]! != 0))

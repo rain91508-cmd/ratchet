@@ -479,6 +479,143 @@ fn gen_lru_step(name: &str, out: &mut String) {
     writeln!(out, "  | _, _ => ([], [], [], false)").unwrap();
 }
 
+
+/// Hand steps for the set-indexed LRU wrappers admitted
+/// 2026-12-24 (SeqPlruCL SETS=4/WAYS=4, SetAssocLruCL
+/// SETS=2/WAYS=4/PLRU=false/LANES=3): encoder SSA is
+/// 6,530 / 16,850 assigns from pure-helper unrolling, the
+/// same Lean-compile class as PseudoLruCL/TrueLruCL above.
+/// Policy functions are the WAYS=4 specializations; the
+/// wrapper timing is the source commit/once structure
+/// (SeqPlruCL: capture pre-write state, update writes
+/// plru_next(cur_state, ..) to the named set only;
+/// SetAssocLruCL: per-set fold, single access then lanes
+/// in order, untouched sets retain full state). Obligation
+/// flags: assert = caller set index out of range (the
+/// documented caller precondition), oob = pending/commit
+/// or query set index out of range (SeqPlruCL oob capture
+/// reads 0 and oob write is dropped; SetAssocLruCL oob
+/// query reads the else-branch set, matching the encoder
+/// array-read form), slot-lifecycle = call on a slot whose
+/// boundary state is valid+consumed (unreachable from
+/// init: boundary consumed is always 0), div-zero = the
+/// helper shape that never fires. All differentially gated
+/// by the corpus trace (Lean = encoder), obligation flags
+/// included, as every generated step.
+fn gen_seq_plru_step(out: &mut String) {
+    writeln!(out, "private def bitAt (s i : Nat) : Nat := (s / 2 ^ i) % 2").unwrap();
+    writeln!(out, "private def setBit (s i : Nat) (v : Bool) : Nat :=").unwrap();
+    writeln!(out, "  if v then Nat.lor s (2 ^ i) else s - Nat.land s (2 ^ i)").unwrap();
+    writeln!(out, "private def plruWay4 (s : Nat) : Nat :=").unwrap();
+    writeln!(out, "  (if bitAt s 2 = 1 then 2 + bitAt s 1 else bitAt s 0)").unwrap();
+    writeln!(out, "private def plruNext4 (s touch : Nat) : Nat :=").unwrap();
+    writeln!(out, "  let t := touch % 4").unwrap();
+    writeln!(out, "  let r := setBit (s % 8) 2 (t < 2)").unwrap();
+    writeln!(out, "  if t < 2 then setBit r 0 (t % 2 = 0)").unwrap();
+    writeln!(out, "  else setBit r 1 ((t - 2) % 2 = 0)").unwrap();
+    writeln!(out, "def SeqPlruCL_step (state inputs : List Nat) :").unwrap();
+    writeln!(out, "    List Nat × List Nat × List Nat × Bool :=").unwrap();
+    writeln!(out, "  match state, inputs with").unwrap();
+    writeln!(out, "  | [s0, s1, s2, s3, cur, av, ac, ap, uv, uc, upv, uph, ups, upw],").unwrap();
+    writeln!(out, "    [acc, arg, csC, upd, uvalid, uhit, uset, uway, wayC] =>").unwrap();
+    writeln!(out, "    let captured := if av != 0 then").unwrap();
+    writeln!(out, "      (if ap = 0 then s0 else if ap = 1 then s1").unwrap();
+    writeln!(out, "       else if ap = 2 then s2 else if ap = 3 then s3 else 0)").unwrap();
+    writeln!(out, "      else cur").unwrap();
+    writeln!(out, "    let touch := if uph != 0 then upw else plruWay4 cur").unwrap();
+    writeln!(out, "    let written := plruNext4 cur touch").unwrap();
+    for i in 0..4 {
+        writeln!(out, "    let w{i} := if uv != 0 && upv != 0 && ups = {i} then written else s{i}").unwrap();
+    }
+    writeln!(out, "    let assertFlag := if (acc != 0 && arg >= 4) ||").unwrap();
+    writeln!(out, "        (upd != 0 && uvalid != 0 && uset >= 4) then 1 else 0").unwrap();
+    writeln!(out, "    let oobFlag := if (av != 0 && ap >= 4) ||").unwrap();
+    writeln!(out, "        (uv != 0 && upv != 0 && ups >= 4) then 1 else 0").unwrap();
+    writeln!(out, "    let slotFlag := if (acc != 0 && av != 0 && ac != 0) ||").unwrap();
+    writeln!(out, "        (upd != 0 && uv != 0 && uc != 0) then 1 else 0").unwrap();
+    writeln!(out, "    ([w0, w1, w2, w3, captured,").unwrap();
+    writeln!(out, "      if acc != 0 then 1 else 0, 0, if acc != 0 then arg else ap,").unwrap();
+    writeln!(out, "      if upd != 0 then 1 else 0, 0,").unwrap();
+    writeln!(out, "      if upd != 0 then (if uvalid != 0 then 1 else 0) else upv,").unwrap();
+    writeln!(out, "      if upd != 0 then (if uhit != 0 then 1 else 0) else uph,").unwrap();
+    writeln!(out, "      if upd != 0 then uset else ups,").unwrap();
+    writeln!(out, "      if upd != 0 then uway else upw],").unwrap();
+    writeln!(out, "     [if csC != 0 then captured else 0,").unwrap();
+    writeln!(out, "      if wayC != 0 then plruWay4 captured else 0],").unwrap();
+    writeln!(out, "     [assertFlag, oobFlag, slotFlag], true)").unwrap();
+    writeln!(out, "  | _, _ => ([], [], [], false)").unwrap();
+}
+
+fn gen_set_assoc_step(out: &mut String) {
+    writeln!(out, "private def bitAt (s i : Nat) : Nat := (s / 2 ^ i) % 2").unwrap();
+    writeln!(out, "private def setBit (s i : Nat) (v : Bool) : Nat :=").unwrap();
+    writeln!(out, "  if v then Nat.lor s (2 ^ i) else s - Nat.land s (2 ^ i)").unwrap();
+    writeln!(out, "private def pairBit (i j : Nat) : Nat :=").unwrap();
+    writeln!(out, "  match i, j with").unwrap();
+    writeln!(out, "  | 0, 1 => 0 | 0, 2 => 1 | 0, 3 => 2").unwrap();
+    writeln!(out, "  | 1, 2 => 3 | 1, 3 => 4 | 2, 3 => 5").unwrap();
+    writeln!(out, "  | _, _ => 0").unwrap();
+    writeln!(out, "private def lruWay4 (s : Nat) : Nat :=").unwrap();
+    writeln!(out, "  (List.range 4).foldl (fun acc i =>").unwrap();
+    writeln!(out, "    let isLru := (List.range 4).all fun j =>").unwrap();
+    writeln!(out, "      if j > i then bitAt s (pairBit i j) = 1").unwrap();
+    writeln!(out, "      else if j < i then bitAt s (pairBit j i) = 0").unwrap();
+    writeln!(out, "      else true").unwrap();
+    writeln!(out, "    if isLru then Nat.lor acc i else acc) 0").unwrap();
+    writeln!(out, "private def lruNext4 (s touch : Nat) : Nat :=").unwrap();
+    writeln!(out, "  let t := touch % 4").unwrap();
+    writeln!(out, "  (List.range 4).foldl (fun r j =>").unwrap();
+    writeln!(out, "    if j > t then setBit r (pairBit t j) false").unwrap();
+    writeln!(out, "    else if j < t then setBit r (pairBit j t) true").unwrap();
+    writeln!(out, "    else r) (s % 64)").unwrap();
+    writeln!(out, "def SetAssocLruCL_step (state inputs : List Nat) :").unwrap();
+    writeln!(out, "    List Nat × List Nat × List Nat × Bool :=").unwrap();
+    writeln!(out, "  match state, inputs with").unwrap();
+    writeln!(out, "  | [s0, s1, av, ac, aset, atouch,").unwrap();
+    writeln!(out, "     l0v, l0c, l0s, l0set, l0touch,").unwrap();
+    writeln!(out, "     l1v, l1c, l1s, l1set, l1touch,").unwrap();
+    writeln!(out, "     l2v, l2c, l2s, l2set, l2touch],").unwrap();
+    writeln!(out, "    [acc, asetI, atouchI,").unwrap();
+    writeln!(out, "     lc0, ls0, lset0, ltouch0,").unwrap();
+    writeln!(out, "     lc1, ls1, lset1, ltouch1,").unwrap();
+    writeln!(out, "     lc2, ls2, lset2, ltouch2,").unwrap();
+    writeln!(out, "     srcC, srArg, wayC, wayArg] =>").unwrap();
+    for set in 0..2 {
+        writeln!(out, "    let a{set} := if av != 0 && aset = {set} then lruNext4 s{set} atouch else s{set}").unwrap();
+        writeln!(out, "    let b{set} := if l0v != 0 && l0s != 0 && l0set = {set} then lruNext4 a{set} l0touch else a{set}").unwrap();
+        writeln!(out, "    let c{set} := if l1v != 0 && l1s != 0 && l1set = {set} then lruNext4 b{set} l1touch else b{set}").unwrap();
+        writeln!(out, "    let w{set} := if l2v != 0 && l2s != 0 && l2set = {set} then lruNext4 c{set} l2touch else c{set}").unwrap();
+    }
+    writeln!(out, "    let assertFlag := if (acc != 0 && asetI >= 2) ||").unwrap();
+    writeln!(out, "        (lc0 != 0 && ls0 != 0 && lset0 >= 2) ||").unwrap();
+    writeln!(out, "        (lc1 != 0 && ls1 != 0 && lset1 >= 2) ||").unwrap();
+    writeln!(out, "        (lc2 != 0 && ls2 != 0 && lset2 >= 2) ||").unwrap();
+    writeln!(out, "        (wayC != 0 && wayArg >= 2) ||").unwrap();
+    writeln!(out, "        (srcC != 0 && srArg >= 2) then 1 else 0").unwrap();
+    writeln!(out, "    let oobFlag := if (wayC != 0 && wayArg >= 2) ||").unwrap();
+    writeln!(out, "        (srcC != 0 && srArg >= 2) then 1 else 0").unwrap();
+    writeln!(out, "    let slotFlag := if (acc != 0 && av != 0 && ac != 0) ||").unwrap();
+    writeln!(out, "        (lc0 != 0 && l0v != 0 && l0c != 0) ||").unwrap();
+    writeln!(out, "        (lc1 != 0 && l1v != 0 && l1c != 0) ||").unwrap();
+    writeln!(out, "        (lc2 != 0 && l2v != 0 && l2c != 0) then 1 else 0").unwrap();
+    writeln!(out, "    ([w0, w1,").unwrap();
+    writeln!(out, "      if acc != 0 then 1 else 0, 0,").unwrap();
+    writeln!(out, "      if acc != 0 then asetI else aset,").unwrap();
+    writeln!(out, "      if acc != 0 then atouchI else atouch,").unwrap();
+    for i in 0..3 {
+        writeln!(out, "      if lc{i} != 0 then 1 else 0, 0,").unwrap();
+        writeln!(out, "      if lc{i} != 0 then (if ls{i} != 0 then 1 else 0) else l{i}s,").unwrap();
+        writeln!(out, "      if lc{i} != 0 then lset{i} else l{i}set,").unwrap();
+        let comma = if i < 2 { "," } else { "" };
+        writeln!(out, "      if lc{i} != 0 then ltouch{i} else l{i}touch{comma}").unwrap();
+    }
+    writeln!(out, "     ],").unwrap();
+    writeln!(out, "     [if srcC != 0 then (if srArg = 0 then w0 else w1) else 0,").unwrap();
+    writeln!(out, "      if wayC != 0 then lruWay4 (if wayArg = 0 then w0 else w1) else 0],").unwrap();
+    writeln!(out, "     [assertFlag, 0, oobFlag, slotFlag], true)").unwrap();
+    writeln!(out, "  | _, _ => ([], [], [], false)").unwrap();
+}
+
 fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), String> {
     let ts = &enc.ts;
     let mut ctx = Ctx {
@@ -529,8 +666,12 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
         init_vals.push(ctx.to_nat(e)?);
     }
     writeln!(out, "def {name}_init : List Nat := [{}]", init_vals.join(", ")).unwrap();
-    if name == "PseudoLruCL" || name == "TrueLruCL" {
-        gen_lru_step(name, out);
+    if name == "PseudoLruCL" || name == "TrueLruCL" || name == "SeqPlruCL" || name == "SetAssocLruCL" {
+        match name {
+            "SeqPlruCL" => gen_seq_plru_step(out),
+            "SetAssocLruCL" => gen_set_assoc_step(out),
+            _ => gen_lru_step(name, out),
+        }
         // Registry entry (shared tail below via early return
         // is not possible; fall through with step defined).
         let names = |v: &[String]| v.iter().map(|n| format!("\"{}\"", esc(n))).collect::<Vec<_>>().join(", ");

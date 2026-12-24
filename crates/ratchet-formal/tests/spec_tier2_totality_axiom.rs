@@ -824,7 +824,7 @@ fn totality_axiom_surface_refusals() {
 
 #[test]
 fn totality_corpus_encoding_diff_scope() {
-    // Encoding diff scope over the 56-entry corpus:
+    // Encoding diff scope over the 60-entry corpus:
     // totality markers appear exactly on the demonstration
     // queue callees and the hierarchy tops carrying them;
     // axiom markers appear nowhere in the corpus.
@@ -862,7 +862,7 @@ fn totality_corpus_encoding_diff_scope() {
             entry.name
         );
     }
-    assert_eq!(encoded, 55, "census 55/56 encode");
+    assert_eq!(encoded, 59, "census 59/60 encode");
     marked.sort();
     assert_eq!(
         marked,

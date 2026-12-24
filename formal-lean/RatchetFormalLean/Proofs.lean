@@ -1,5 +1,6 @@
 import RatchetFormalLean.CcFifo
 import RatchetFormalLean.Arbiter
+import RatchetFormalLean.Top
 
 /-!
 Tier 3 step 7: Lean proofs of generated VCs, generic in
@@ -112,5 +113,70 @@ theorem arbiter_recv_mutated_ensures_false (v : Nat) :
     (Arbiter.init .fixedPriority) post v (by omega)
     (by simp [Arbiter.init]) hstep
   simp [hmut] at h
+
+/-- TopCL forwarded `send` (queue deq at the hierarchy
+schedule point), generic in base/limit: the callee
+contract holds at the pre-send snapshot (after COMMIT +
+source/stage/bypass-enq actions), and the boundary state
+keeps the queue invariant and the hierarchy parameters.
+Snapshot invariant/pop/bypassed hypotheses are reachable
+from a boundary invariant by
+`Top.preSend_queueInvariant`; they are stated here so the
+VC invariant is exactly the schedule-point facts. -/
+theorem top_send_vc_generic (base limit : Nat)
+    (s pre post : Top.State)
+    (hbase : s.base = base) (hlimit : s.limit = limit)
+    (hsnap : Top.preSend s = .ok pre)
+    (hI : BypassQueue.QueueInvariant 4 pre.queue)
+    (hpop : pre.queue.pop = false)
+    (hbyp : pre.queue.bypassed = false)
+    (hR : 0 < pre.queue.count)
+    (hstep : Top.deqAction.run pre = .ok post) :
+    BypassQueue.deqReady pre.queue = true ∧
+      post.queue.pop = true ∧
+      post.queue.hist = pre.queue.hist - 1 ∧
+      BypassQueue.QueueInvariant 4 post.queue ∧
+      post.base = base ∧ post.limit = limit := by
+  obtain ⟨hin, hpreBase, hpreLimit⟩ :=
+    Top.preSend_preserves hsnap
+  have hrdy : BypassQueue.deqReady pre.queue = true := by
+    unfold BypassQueue.deqReady; simp [hR]
+  have hc0 : ¬ pre.queue.count = 0 := by omega
+  have hpostq : post.queue =
+      (BypassQueue.deqPhase pre.queue true).1 := by
+    simp [Top.deqAction, hin] at hstep
+    subst hstep; rfl
+  have hpop' : post.queue.pop = true := by
+    rw [hpostq]
+    simp [BypassQueue.deqPhase, hrdy, hc0]
+  have hhist' : post.queue.hist = pre.queue.hist - 1 := by
+    rw [hpostq]
+    simp [BypassQueue.deqPhase, hrdy, hc0]
+  have hI' : BypassQueue.QueueInvariant 4 post.queue := by
+    rw [hpostq]
+    exact BypassQueue.deqPhase_inv 4 pre.queue true hI hpop hbyp
+  have hpostBase : post.base = base := by
+    simp [Top.deqAction, hin] at hstep
+    subst hstep; rw [hpreBase, hbase]
+  have hpostLimit : post.limit = limit := by
+    simp [Top.deqAction, hin] at hstep
+    subst hstep; rw [hpreLimit, hlimit]
+  exact ⟨hrdy, hpop', hhist', hI', hpostBase, hpostLimit⟩
+
+/-- Mutated Top ensures (hist drops by two) is false
+under the same snapshot hypotheses. -/
+theorem top_send_mutated_ensures_false (base limit : Nat)
+    (s pre post : Top.State)
+    (hbase : s.base = base) (hlimit : s.limit = limit)
+    (hsnap : Top.preSend s = .ok pre)
+    (hI : BypassQueue.QueueInvariant 4 pre.queue)
+    (hpop : pre.queue.pop = false)
+    (hbyp : pre.queue.bypassed = false)
+    (hR : 0 < pre.queue.count)
+    (hstep : Top.deqAction.run pre = .ok post) :
+    ¬ post.queue.hist = pre.queue.hist - 2 := by
+  have h := (top_send_vc_generic base limit s pre post
+    hbase hlimit hsnap hI hpop hbyp hR hstep).2.2.1
+  omega
 
 end RatchetFormalLean.Proofs
