@@ -284,3 +284,14 @@ same pair counts (DecodeCL 1 action/0 pairs, ExecuteCL
 SerDivCL 7 actions/19 pairs proven); BypassQueueCL and
 TopCL remain proven. No C4 verdict changed; the
 asterisks are retired.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date: schedule DAG byte-identical, MultiplierCL
+transition system changed. Schedule invariance re-run
+pair-required at the original 30 s cap: proven, 4
+actions, 0 edges, 6 incomparable pairs, preservation
+and reverse-order legs proven. Old->new: proven ->
+proven, same pair count. No C4 verdict changed; the
+asterisk is retired.

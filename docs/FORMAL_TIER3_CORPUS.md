@@ -202,3 +202,14 @@ requires corpus re-specialization (Gearbox LCM=32;
 PrimLfsr legal seed/coeffs/perm) plus re-encode, Lean
 regeneration, and verdict re-run, separable from this
 closure.
+
+## MultiplierCL re-discharge (2026-12-24)
+
+The separable MultiplierCL verdict re-discharge noted
+above is done: census confirms only its transition
+system changed under the slice-offset fix, and its
+C1/C3/C4 verdicts re-ran pair-required at original
+timeouts with no verdict change (C2/CRG carry no
+MultiplierCL verdict). See the 2026-12-24 addenda in
+docs/FORMAL_C1.md, FORMAL_C2.md, FORMAL_C3.md,
+FORMAL_C4.md, and FORMAL_CRG.md.

@@ -599,3 +599,14 @@ miter-builds regression fixture; the Unknown verdicts
 above are under the folded encoding. BypassQueueCL and
 TopCL (overflow-obligation change) remain in the
 refinement core and prove in the suite.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. MultiplierCL refinement re-run: SV emits, miter
+build refuses by name, same named reason as the
+packed-slice addendum (sign-extend of a non-simple
+expression in the reference, refused by name;
+materialize first). Old->new: miter-refused ->
+miter-refused. Coverage counts unchanged; the
+slice-offset asterisk on MultiplierCL is retired.

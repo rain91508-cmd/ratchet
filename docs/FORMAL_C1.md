@@ -328,3 +328,32 @@ safety verdict changed; the count movement vs the
 MultiplierCL load variance, not an affected component.
 The bare-None and signed-overflow asterisks on the C1
 verdicts are retired.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+The Tier 3 simulator-leg closure fixed a Bits
+slice-offset encoder defect (`slice::<W>(W - 1)` in the
+carry-less multiplier helper encoded as [W-1:0] instead
+of [2W-2:W-1]; silent literal-only offset default 0).
+Census re-derived here by encoding diff (harness
+, all
+discharge inputs hashed, 56 corpus entries +
+StorageManager fixture, pre-fix hunk reversed in
+isolation vs fixed): exactly MultiplierCL changes, and
+only its transition system (ts hash
+82a6133d69abe730 -> 59af79b524803a17, step 308
+unchanged); obligations, invariant, properties, assumes,
+covers, contracts, caller sites, method summaries,
+schedule DAG, ghost leaves, and action faults are
+byte-identical on all 57 encodings.
+
+MultiplierCL safety re-run pair-required at the
+original 20 s cap: base UNSAT/UNSAT, step UNSAT/UNSAT,
+safety SAT/SAT under the auto-invariant (z3 0.06 s,
+cvc5 1.3-1.7 s; classes oob/overflow/slot-lifecycle),
+BMC-6 z3 UNSAT 0.16-0.22 s, cvc5 Unknown at the 20 s
+cap. Diagnostic at a 120 s cap (not the verdict cap):
+BMC-6 UNSAT/UNSAT, cvc5 24.8 s fixed vs 25.7 s pre-fix.
+Old->new: Unknown at cap -> Unknown at cap, BMC-clean
+in substance both encodings. No C1 verdict changed; the
+slice-offset asterisk on MultiplierCL is retired.

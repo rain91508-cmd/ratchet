@@ -794,3 +794,13 @@ solvers/tools required, original timeouts):
   the folded literal-extension encoding.
 
 No C2 verdict changed; the asterisks are retired.
+
+## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date: only MultiplierCL transition system changes;
+contracts and caller sites are byte-identical on all 57
+encodings. MultiplierCL carries no contract or
+caller-site verdict (0 contracts, 0 sites in its
+encoding), so no C2 verdict is touched. The asterisk
+is retired.
