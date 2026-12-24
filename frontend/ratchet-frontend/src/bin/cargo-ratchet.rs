@@ -7,6 +7,23 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+fn frontend_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("RATCHET_FRONTEND") {
+        return std::path::PathBuf::from(p);
+    }
+    let exe = std::env::current_exe().expect("current exe");
+    let dir = exe.parent().expect("exe dir");
+    if dir.file_name().and_then(|n| n.to_str()) == Some("debug") {
+        if let Some(parent) = dir.parent() {
+            let release = parent.join("release").join("ratchet-frontend");
+            if release.exists() {
+                return release;
+            }
+        }
+    }
+    dir.join("ratchet-frontend")
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("ratchet") {
@@ -20,9 +37,7 @@ fn main() {
         "build" => args[0] = "emit".to_string(),
         _ => {}
     }
-    let exe = std::env::current_exe().expect("current exe");
-    let dir = exe.parent().expect("exe dir");
-    let frontend = dir.join("ratchet-frontend");
+    let frontend = frontend_path();
     let status = Command::new(&frontend)
         .args(&args)
         .status()

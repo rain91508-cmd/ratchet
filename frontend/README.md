@@ -7,12 +7,20 @@ compiles and links with the testbench and `ratchet` runtime.
 
 ## Usage
 
+Build the release binary (the default for `cargo ratchet` and CI):
+
 ```sh
 cd frontend
-RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
-  run ../crates/ratchet-stdlib/src/pipeline.rs /tmp/retire_m1 \
+RUSTUP_TOOLCHAIN=1.99.0 cargo build --release -p ratchet-frontend
+./target/release/ratchet-frontend run \
+  ../crates/ratchet-stdlib/src/pipeline.rs /tmp/retire_m1 \
   ratchet-frontend/fixtures/m1_helpers.rs
 ```
+
+`cargo ratchet` prefers the release sibling binary when invoked from a debug
+build; set `RATCHET_FRONTEND=/path/to/ratchet-frontend` to override. Benchmark
+the emit path with `python3 scripts/frontend-bench.py`; the recorded baseline is
+in [PERF.md](PERF.md).
 
 - `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and one
   `model_<component>_<action>.o` object per compiled function.
