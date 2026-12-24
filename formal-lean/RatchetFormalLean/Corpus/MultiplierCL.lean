@@ -339,7 +339,7 @@ private def MultiplierCL_chunk4 (env cseEnv : Array Nat) : Array Nat :=
   let x313 := (if (env[7]! != 0) then ((x311 + 1) % 18446744073709551616) else x311)
   let x314 := (if ((env[7]! != 0) && ((Nat.land (if x313 >= 64 then 0 else (env[184]! % 18446744073709551616) / 2 ^ x313) 1) == 1)) then (Nat.xor x312 (if x313 >= 128 then 0 else ((env[186]! % 340282366920938463463374607431768211456) * 2 ^ x313) % 340282366920938463463374607431768211456)) else x312)
   let x315 := (if (env[7]! != 0) then ((x313 + 1) % 18446744073709551616) else x313)
-  let x316 := (if (env[7]! != 0) then ((x314 / 1) % 18446744073709551616) else (env[6]! % 18446744073709551616))
+  let x316 := (if (env[7]! != 0) then ((x314 / 9223372036854775808) % 18446744073709551616) else (env[6]! % 18446744073709551616))
   let x317 := (if (env[7]! != 0) then (env[25]! % 256) else (env[1]! % 256))
   let x318 := (if (env[7]! != 0) then (env[24]! % 4) else (env[2]! % 4))
   let x319 := (if (env[7]! != 0) then true else (env[0]! != 0))

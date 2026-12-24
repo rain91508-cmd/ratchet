@@ -7334,7 +7334,24 @@ impl<'a> Lower<'a> {
                             ));
                         }
                         let lo_v = arg(self, 0)?;
-                        let lo = const_of_expr(&lo_v.expr()).unwrap_or(0) as u32;
+                        // Slice offset must be a compile-time
+                        // constant (literal or const-generic
+                        // arithmetic W-1); fold it.
+                        // Silent default 0 here encoded
+                        // clmulr slice::<W>(W - 1) as slice
+                        // [W-1:0] (found by Tier 3 simleg
+                        // MultiplierCL differential).
+                        let Some(lo_c) = fold_const(&lo_v.expr()) else {
+                            return err(
+                                "Bits slice offset not a compile-time constant outside formal subset (named refusal)",
+                            );
+                        };
+                        if lo_c < 0 || lo_c as u32 + m > w {
+                            return err(format!(
+                                "Bits slice::<{m}> offset {lo_c} of Bits<{w}> outside formal subset (named refusal)"
+                            ));
+                        }
+                        let lo = lo_c as u32;
                         self.oblig(
                             "oob",
                             cond,
