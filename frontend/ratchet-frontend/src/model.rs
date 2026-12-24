@@ -2031,6 +2031,73 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         helper_fns.entry(name).or_insert(hdef);
     }
 
+    for imp in &inherent_impls {
+        if !has_attr(&imp.attrs, "cl_pure") || imp.trait_.is_some() {
+            continue;
+        }
+        let Some(tname) = type_name(&imp.self_ty) else {
+            continue;
+        };
+        let (itps, icps) = generic_params(&imp.generics);
+        if !itps.is_empty() || !icps.is_empty() {
+            continue;
+        }
+        for ii in &imp.items {
+            let syn::ImplItem::Fn(f) = ii else {
+                continue;
+            };
+            if !f.sig.generics.params.is_empty() {
+                continue;
+            }
+            if f.sig.inputs.iter().any(|i| matches!(i, syn::FnArg::Receiver(_))) {
+                continue;
+            }
+            let name = f.sig.ident.to_string();
+            let args = match parse_args(
+                &f.sig,
+                &const_vals,
+                &supported_struct_names,
+                &enum_names,
+                &tname,
+                &HashSet::new(),
+                &HashSet::new(),
+                &generic_structs,
+            ) {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+            let ret = match parse_ret(
+                &f.sig,
+                &const_vals,
+                &supported_struct_names,
+                &enum_names,
+                &tname,
+                &HashSet::new(),
+                &HashSet::new(),
+                &generic_structs,
+            ) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            let pos = f.sig.ident.span().start();
+            let hdef = HelperDef {
+                name: name.clone(),
+                module: Some(format!("impl::{tname}")),
+                args,
+                ret,
+                is_generic: false,
+                generic_order: Vec::new(),
+                const_param_types: Vec::new(),
+                body: Some(f.block.clone()),
+                line: pos.line,
+                col: pos.column + 1,
+                is_pure: true,
+            };
+            helper_overloads.entry(name.clone()).or_default().push(hdef.clone());
+            helper_fns.entry(name).or_insert(hdef);
+        }
+    }
+
     let mut assoc_consts: BTreeMap<(String, String), (Ty, syn::Expr)> = BTreeMap::new();
     for imp in &inherent_impls {
         let Some(tname) = type_name(&imp.self_ty) else {

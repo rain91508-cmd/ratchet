@@ -624,6 +624,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             continue;
         }
         let path = match &h.module {
+            Some(m) if m.starts_with("impl::") => format!("{}::{}", &m[6..], h.name),
             Some(m) => format!("{m}::{}", h.name),
             None => h.name.clone(),
         };
@@ -682,6 +683,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             continue;
         }
         let path = match &inst.module {
+            Some(m) if m.starts_with("impl::") => format!("{}::{}", &m[6..], inst.name),
             Some(m) => format!("{m}::{}", inst.name),
             None => inst.name.clone(),
         };
@@ -1443,7 +1445,12 @@ fn component_has_missing(model: &Model, name: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn emit_source_item(item: &syn::Item, model: &Model, out: &mut String) -> Result<(), String> {
+fn emit_source_item(
+    item: &syn::Item,
+    model: &Model,
+    out: &mut String,
+    cg: &codegen::CodegenOutput,
+) -> Result<(), String> {
     match item {
         syn::Item::Struct(s) if item_has_attr(item, "cl_component") => {
             if component_has_missing(model, &s.ident.to_string()) {
@@ -1518,7 +1525,17 @@ fn emit_source_item(item: &syn::Item, model: &Model, out: &mut String) -> Result
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_pure").unwrap_or(false));
             let expanded = ratchet_derive::expand_pure_impl(&imp2, &ratchet_derive::PureCtx::default())
                 .map_err(|e| format!("expand_pure_impl: {e}"))?;
-            out.push_str(&expanded.to_string());
+            let mut em: syn::ItemImpl = syn::parse2(expanded)
+                .map_err(|e| format!("parse expanded pure impl: {e}"))?;
+            let tname = if let syn::Type::Path(tp) = &*em.self_ty {
+                tp.path.segments.last().map(|s| s.ident.to_string())
+            } else {
+                None
+            };
+            if let Some(tname) = tname {
+                patch_pure_impl(&mut em, &tname, cg);
+            }
+            out.push_str(&em.to_token_stream().to_string());
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) => {
@@ -1583,6 +1600,188 @@ fn emit_source_item(item: &syn::Item, model: &Model, out: &mut String) -> Result
     Ok(())
 }
 
+fn patch_pure_impl(
+    imp: &mut syn::ItemImpl,
+    tname: &str,
+    cg: &codegen::CodegenOutput,
+) {
+    let module_prefix = format!("impl_{tname}_");
+    for item in imp.items.iter_mut() {
+        let syn::ImplItem::Fn(f) = item else {
+            continue;
+        };
+        if !f.sig.generics.params.is_empty() {
+            continue;
+        }
+        if f.sig.inputs.iter().any(|i| matches!(i, syn::FnArg::Receiver(_))) {
+            continue;
+        }
+        let arity = f.sig.inputs.len();
+        let wname = format!("__cl_helper_{module_prefix}{}_{}", f.sig.ident, arity);
+        if !cg.compiled_helpers.contains_key(&wname) {
+            continue;
+        }
+        let pure = syn::Ident::new(
+            &codegen::pure_fn_name(&wname),
+            proc_macro2::Span::call_site(),
+        );
+        let mut arg_exprs: Vec<String> = Vec::new();
+        let mut ok = true;
+        for input in &f.sig.inputs {
+            let syn::FnArg::Typed(pt) = input else {
+                ok = false;
+                break;
+            };
+            let syn::Pat::Ident(pi) = &*pt.pat else {
+                ok = false;
+                break;
+            };
+            let name = pi.ident.to_string();
+            match &*pt.ty {
+                syn::Type::Reference(r) if r.mutability.is_some() => {
+                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                }
+                syn::Type::Reference(_) => {
+                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                }
+                _ => {
+                    arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let args_str = if arg_exprs.is_empty() {
+            String::new()
+        } else {
+            format!("{}, ", arg_exprs.join(", "))
+        };
+        let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+        let body: syn::Block = match &f.sig.output {
+            syn::ReturnType::Default => syn::parse_quote!({
+                unsafe {
+                    crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
+                }
+            }),
+            syn::ReturnType::Type(_, ty) => syn::parse_quote!({
+                let mut out = std::mem::MaybeUninit::<#ty>::uninit();
+                unsafe {
+                    crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
+                }
+                unsafe { out.assume_init() }
+            }),
+        };
+        f.block = body;
+    }
+}
+
+fn patch_generic_pure_fn(
+    f: &mut syn::ItemFn,
+    module_str: &str,
+    cg: &codegen::CodegenOutput,
+) {
+    let mut const_params: Vec<String> = Vec::new();
+    for p in &f.sig.generics.params {
+        match p {
+            syn::GenericParam::Const(c) => const_params.push(c.ident.to_string()),
+            _ => return,
+        }
+    }
+    if const_params.is_empty() {
+        return;
+    }
+    let name = f.sig.ident.to_string();
+    let arity = f.sig.inputs.len();
+    let mut arg_exprs: Vec<String> = Vec::new();
+    for input in &f.sig.inputs {
+        let syn::FnArg::Typed(pt) = input else {
+            return;
+        };
+        let syn::Pat::Ident(pi) = &*pt.pat else {
+            return;
+        };
+        let aname = pi.ident.to_string();
+        match &*pt.ty {
+            syn::Type::Reference(r) if r.mutability.is_some() => {
+                arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
+            }
+            syn::Type::Reference(_) => {
+                arg_exprs.push(format!("({aname} as *const _) as *const u8"));
+            }
+            _ => {
+                arg_exprs.push(format!("(&{aname} as *const _) as *const u8"));
+            }
+        }
+    }
+    let args_str = if arg_exprs.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", arg_exprs.join(", "))
+    };
+    let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+    let orig = f.block.clone();
+    let mut stmts: Vec<syn::Stmt> = Vec::new();
+    for inst in cg.helper_instances.iter() {
+        if inst.module.as_deref() != Some(module_str)
+            || inst.name != name
+            || inst.args.len() != arity
+        {
+            continue;
+        }
+        let mut conds: Vec<String> = Vec::new();
+        let mut ok = true;
+        for p in &const_params {
+            let Some((_, ty, val)) = inst.const_args.iter().find(|(n, _, _)| n == p) else {
+                ok = false;
+                break;
+            };
+            let lit = if matches!(ty, Ty::Bool) {
+                if *val != 0 { "true".to_string() } else { "false".to_string() }
+            } else {
+                val.to_string()
+            };
+            conds.push(format!("{p} == {lit}"));
+        }
+        if !ok {
+            continue;
+        }
+        let cond_ts: proc_macro2::TokenStream = conds.join(" && ").parse().unwrap();
+        let pure = syn::Ident::new(
+            &codegen::pure_fn_name(&inst.wrapper_name),
+            proc_macro2::Span::call_site(),
+        );
+        let stmt: syn::Stmt = match &f.sig.output {
+            syn::ReturnType::Default => syn::parse_quote!(
+                if #cond_ts {
+                    unsafe {
+                        crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
+                    }
+                    return;
+                }
+            ),
+            syn::ReturnType::Type(_, ty) => {
+                let ty = &**ty;
+                syn::parse_quote!(
+                    if #cond_ts {
+                        let mut out = std::mem::MaybeUninit::<#ty>::uninit();
+                        unsafe {
+                            crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
+                        }
+                        return unsafe { out.assume_init() };
+                    }
+                )
+            }
+        };
+        stmts.push(stmt);
+    }
+    if stmts.is_empty() {
+        return;
+    }
+    stmts.extend(orig.stmts.into_iter());
+    f.block = syn::parse_quote!({ #(#stmts)* });
+}
+
 fn patch_pure_module(
     m: &mut syn::ItemMod,
     path: &[String],
@@ -1602,6 +1801,7 @@ fn patch_pure_module(
             continue;
         };
         if !f.sig.generics.params.is_empty() {
+            patch_generic_pure_fn(f, &module_str, cg);
             continue;
         }
         let arity = f.sig.inputs.len();
@@ -1809,11 +2009,11 @@ fn emit_module_tree(
                 }
             }
             if path.is_empty() {
-                emit_source_item(item, model, out)?;
+                emit_source_item(item, model, out, cg)?;
             } else {
                 let mut it = item.clone();
                 widen_item_vis(&mut it);
-                emit_source_item(&it, model, out)?;
+                emit_source_item(&it, model, out, cg)?;
             }
         }
     }
