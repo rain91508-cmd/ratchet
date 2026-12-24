@@ -444,22 +444,49 @@ fn simleg_prim_fifo() {
     println!("simleg prim fifo: {total} cycles agree");
 }
 
-// ---------- refused-named: corpus specialization not constructible ----------
+// ---------- tranche: re-specialized gearbox / lfsr ----------
+
 
 #[test]
-fn simleg_refused_gearbox_lcm() {
+fn simleg_gearbox() {
     use ratchet_stdlib::gearbox::GearboxCL;
-    // Corpus specialization GearboxCL<8, 16, LCM=16>: construct
-    // asserts LCM == gearbox_lcm(8, 16) == 32. The encoder/Lean
-    // instantiation is at a parameter point the simulator
-    // component refuses; no simulator leg exists for it.
-    // Closing requires corpus re-specialization (LCM=32) +
-    // re-encode + Lean regeneration + verdict re-run.
-    let r = std::panic::catch_unwind(|| {
-        let _ = GearboxCL::<8, 16, 16, false>::construct();
-    });
-    assert!(r.is_err(), "GearboxCL corpus specialization must refuse");
-    println!("simleg GearboxCL: refused-named (corpus LCM=16, construct requires 32)");
+    // Re-specialized corpus point GearboxCL<8, 16, LCM=32,
+    // false>: LCM = gearbox_lcm(8, 16), constructible.
+    type C = GearboxCL<8, 16, 32, false>;
+    let enc = enc_ts("GearboxCL");
+    let ts = &enc.ts;
+    let mut rng = Lcg(0x9ea7);
+    let mut cycles = 0usize;
+    for _ in 0..TRIALS {
+        let mut sim = Sim::new();
+        let dut = sim.add(C::construct());
+        let (enq, enq_id) = ext!(sim, &dut, C, enq_ref);
+        let (deq, deq_id) = ext!(sim, &dut, C, deq_ref);
+        let (peek, peek_id) = ext!(sim, &dut, C, peek_ref);
+        let (level, level_id) = ext!(sim, &dut, C, level_ref);
+        sim.elaborate().expect("elaborate");
+        let mut state = ts.initial_state();
+        for _ in 0..CYCLES {
+            let rec = new_rec();
+            let mut parts: Vec<(ExternalId, Box<dyn FnMut()>)> = Vec::new();
+            let val = rng.below(256);
+            call_part!(parts, enq_id, rec, enq, rng.coin(),
+                Bits::<8>::from_u64(val), "enq",
+                move |r: &Rec| rec_in(r, "enq_arg0", val as u128),
+                |_: &Rec, _: ()| {});
+            call_part!(parts, deq_id, rec, deq, rng.coin(), (), "deq",
+                |_: &Rec| {},
+                |r: &Rec, v: Bits<16>| rec_out(r, "deq_ret", v.to_u64() as u128));
+            query_part!(parts, peek_id, rec, peek, "peek",
+                |r: &Rec, v: Bits<16>| rec_out(r, "peek_ret", v.to_u64() as u128));
+            query_part!(parts, level_id, rec, level, "level",
+                |r: &Rec, v: u32| rec_out(r, "level_ret", v as u128));
+            run_parts(&mut sim, &mut parts);
+            state = check("GearboxCL", ts, &state, &rec);
+            cycles += 1;
+        }
+    }
+    println!("simleg GearboxCL: {cycles} cycles agree");
 }
 
 // ---------- tranche: step-struct components ----------
@@ -596,22 +623,57 @@ fn simleg_crc() {
     println!("simleg CrcProcessorCL: {cycles} cycles agree");
 }
 
+
 #[test]
-fn simleg_refused_prim_lfsr_config() {
-    use ratchet_stdlib::lfsr::PrimLfsrCL;
-    // Corpus config: default_seed=Bits::<8>::ZERO,
-    // coeffs=Bits::<8>::ZERO, perm=[0;4], nonlinear_out=false.
-    // construct_with_perm asserts seed not lockup and coeffs
-    // MSB set; the corpus point is not constructible.
-    let r = std::panic::catch_unwind(|| {
-        let _ = PrimLfsrCL::<8, false, 4, 4, false>::construct_with_perm(
-            Bits::<8>::ZERO,
-            Bits::<8>::ZERO,
-            [0u16; 4],
-        );
-    });
-    assert!(r.is_err(), "PrimLfsrCL corpus config must refuse");
-    println!("simleg PrimLfsrCL: refused-named (corpus seed/coeffs zero, construct asserts)");
+fn simleg_prim_lfsr() {
+    use ratchet_stdlib::lfsr::{LfsrInputs, PrimLfsrCL};
+    // Re-specialized corpus config: seed=1,
+    // coeffs=table_coeffs::<8>()=0xb8, identity perm,
+    // nonlinear_out=false; constructible.
+    type C = PrimLfsrCL<8, false, 4, 4, false>;
+    let enc = enc_ts("PrimLfsrCL");
+    let ts = &enc.ts;
+    let mut rng = Lcg(0x1f57);
+    let mut cycles = 0usize;
+    for _ in 0..TRIALS {
+        let mut sim = Sim::new();
+        let dut = sim.add(C::construct_with_perm(
+            Bits::<8>::from_u64(1),
+            Bits::<8>::from_u64(0xb8),
+            [0u16, 1, 2, 3],
+        ));
+        let (step, step_id) = ext!(sim, &dut, C, step_ref);
+        let (so, so_id) = ext!(sim, &dut, C, state_out_ref);
+        let (fs, fs_id) = ext!(sim, &dut, C, full_state_ref);
+        sim.elaborate().expect("elaborate");
+        let mut state = ts.initial_state();
+        for _ in 0..CYCLES {
+            let rec = new_rec();
+            let inp = LfsrInputs::<8, 4> {
+                seed_en: rng.below(8) == 0,
+                seed: Bits::<8>::from_u64(rng.below(256)),
+                en: rng.coin(),
+                entropy: Bits::<4>::from_u64(rng.below(16)),
+            };
+            let mut parts: Vec<(ExternalId, Box<dyn FnMut()>)> = Vec::new();
+            call_part!(parts, step_id, rec, step, rng.below(4) != 0, inp, "step",
+                move |r: &Rec| {
+                    rec_in(r, "step_arg0.seed_en", inp.seed_en as u128);
+                    rec_in(r, "step_arg0.seed", inp.seed.to_u64() as u128);
+                    rec_in(r, "step_arg0.en", inp.en as u128);
+                    rec_in(r, "step_arg0.entropy", inp.entropy.to_u64() as u128);
+                },
+                |_: &Rec, _: ()| {});
+            query_part!(parts, so_id, rec, so, "state_out",
+                |r: &Rec, v: Bits<4>| rec_out(r, "state_out_ret", v.to_u64() as u128));
+            query_part!(parts, fs_id, rec, fs, "full_state",
+                |r: &Rec, v: Bits<8>| rec_out(r, "full_state_ret", v.to_u64() as u128));
+            run_parts(&mut sim, &mut parts);
+            state = check("PrimLfsrCL", ts, &state, &rec);
+            cycles += 1;
+        }
+    }
+    println!("simleg PrimLfsrCL: {cycles} cycles agree");
 }
 
 // ---------- tranche: sink / source / delay-send ----------
@@ -1763,10 +1825,12 @@ fn simleg_mutation_control() {
     println!("simleg mutation control: rejected naming SyncFifoCL level_ret");
 }
 
-/// Components closed by this file: 36 gated + 2 refused-named.
+/// Components closed by this file: 38 gated (36 prior +
+/// GearboxCL/PrimLfsrCL after 2026-12-24 re-specialization).
 /// Ledger in docs/FORMAL_TIER3_CORPUS.md must reconcile
-/// 56 = 53 gated (17 prior + 36 here) + 3 refused-named
-/// (GearboxCL, PrimLfsrCL here; FpDivSqrtCL prior).
+/// 60 = 59 gated (17 prior + 38 here + 4 corpus-admission-4
+/// simulator representative harnesses) + 1 refused-named
+/// (FpDivSqrtCL).
 const SIMLEG_GATED: &[&str] = &[
     "DelayPipeDeq0CL", "DelayPipeSendCL", "DelayPipeSend0CL",
     "SinkCL", "SourceCL", "DeltaCounterCL", "WrapCounterCL",
@@ -1781,14 +1845,15 @@ const SIMLEG_GATED: &[&str] = &[
     "DecodeCL", "ExecuteCL", "RetireSinkCL", "PseudoLruCL",
     "TrueLruCL", "ReorderQueueCamCL", "SyncFifoCL",
     "SyncFifoBufferedCL", "MultiplierCL", "SerDivCL",
+    "GearboxCL", "PrimLfsrCL",
 ];
-const SIMLEG_REFUSED: &[&str] = &["GearboxCL", "PrimLfsrCL"];
+const SIMLEG_REFUSED: &[&str] = &[];
 
 #[test]
 fn simleg_ledger_reconciles() {
-    assert_eq!(STDLIB_CORPUS.len(), 56);
-    assert_eq!(SIMLEG_GATED.len(), 36);
-    assert_eq!(SIMLEG_REFUSED.len(), 2);
+    assert_eq!(STDLIB_CORPUS.len(), 60);
+    assert_eq!(SIMLEG_GATED.len(), 38);
+    assert_eq!(SIMLEG_REFUSED.len(), 0);
     let mut seen = std::collections::BTreeSet::new();
     for name in SIMLEG_GATED.iter().chain(SIMLEG_REFUSED) {
         assert!(seen.insert(name), "duplicate {name}");
@@ -1827,5 +1892,5 @@ fn simleg_ledger_reconciles() {
         .filter(|l| l.starts_with("| ") && l.contains("| abstracted-gated |"))
         .count();
     assert_eq!(abstracted, 0, "abstracted-gated rows remain");
-    println!("simleg ledger: 56 = 53 gated + 3 refused-named, 0 abstracted-gated");
+    println!("simleg ledger: 60 = 59 gated + 1 refused-named, 0 abstracted-gated");
 }

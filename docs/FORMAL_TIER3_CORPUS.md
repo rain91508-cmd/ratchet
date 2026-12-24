@@ -4,7 +4,12 @@
 CL semantics, differentially gated. Companion to
 `docs/FORMAL_TIER3_SEMANTICS.md` (step 2 core + hand
 instantiations). No corpus verdict changes; nothing in
-the SMT discharge path is altered.
+the SMT discharge path is altered. Extended the same day
+by corpus admission 4 (DownConverterCL, UnpackCL,
+SeqPlruCL, SetAssocLruCL; specializations in
+`docs/FORMAL_C1.md`): the ledger below is the extended
+60-entry ledger, counts updated in place with the
+admission named wherever they moved.
 
 ## What was built
 
@@ -21,16 +26,23 @@ the SMT discharge path is altered.
   sort, SMT div/rem totalization, extract/concat/sext).
   Program-level + per-chunk common-subexpression
   extraction keeps generated Lean compile time bounded
-  (57 files, 1,433,253 bytes; clean `lake build` of the corpus modules ~3 min parallel on the development host, CrcProcessorCL/MultiplierCL/SerDivCL the long poles). Generated files are byte-compared
+  (60 files, 1,485,440 bytes after admission 4 and the same-day MultiplierCL encoder fix and Gearbox/PrimLfsr re-specialization; clean `lake build` of the corpus modules ~3 min parallel on the development host, CrcProcessorCL/MultiplierCL/SerDivCL the long poles). Generated files are byte-compared
   against regeneration in the formal suite
   (`tier3_corpus_generate_lean`; regen with
   `RATCHET_REGEN_CORPUS=1`).
 - Hand steps where generated SSA does not compile in
   reasonable Lean time: `PseudoLruCL`/`TrueLruCL` at corpus
   WAYS=4 (encoder SSA 3,999/8,237 assigns from pure-helper
-  unrolling over the 32-bit state container). Policy
+  unrolling over the 32-bit state container), and since
+  admission 4 the set-indexed wrappers `SeqPlruCL`
+  (SETS=4/WAYS=4, SSA 6,530) and `SetAssocLruCL`
+  (SETS=2/WAYS=4/PLRU=false/LANES=3, SSA 16,850). Policy
   functions are the WAYS=4 specialization of the source
-  helpers, gated by the same corpus trace.
+  helpers, gated by the same corpus trace, obligation
+  flags included (assert = out-of-range caller set index,
+  oob/slot-lifecycle as probed from the encoder; boundary
+  consumed is always 0 from init). DownConverterCL and
+  UnpackCL use generated steps (SSA 68/42).
 - Differential gate: Rust harness
   `crates/ratchet-formal/tests/tier3_corpus.rs` drives
   legal random stimulus (called/ok coin flips, small
@@ -44,10 +56,15 @@ the SMT discharge path is altered.
   and field. Mutation control flips the first expected
   next-state field and requires rejection naming it.
   `formal-lean/check.sh` and the CI lean job run both.
-  Measured: 7,040 cycles, 220 resets, 55 components
-  agree; mutation control rejects naming
+  Measured after admission 4: 7,552 cycles, 236 resets,
+  59 components agree; mutation control rejects naming
   `BypassQueueCL cycle 0 field data[0]`. Simulator
-  representatives: 8 components x 1,600 cycles agree.
+  representatives: 10 components x 1,600 cycles plus
+  SeqPlruCL/SetAssocLruCL x 320 cycles agree (the
+  admission-4 four included, acceptance/returns and named
+  state leaves asserted per cycle; wrapper cycle count is
+  lower because their 6.5k/16.9k-assign encoder steps make
+  1,600 concrete evals disproportionate in debug).
 
 ## Classification (honest legs)
 
@@ -70,10 +87,11 @@ families, Chisel arbiter families), batch variants
 (Top, TopPipeline, BufferValidReady), enum/struct payloads
 (PacketArbiter/Dispatcher/Fifo PacketBeat leaves,
 Execute/Decode pipeline beats, ReorderQueueCam), counters,
-CRC/LFSR, gearbox/pack/up-converter, multiplier/serial
-divider, replacement policies.
+CRC/LFSR, gearbox/pack/up-converter/down-converter/unpack,
+multiplier/serial divider, replacement policies
+(single-set and set-indexed).
 
-## Ledger (56 = 53 gated + 3 refused-named)
+## Ledger (60 = 59 gated + 1 refused-named)
 
 | Component | Class | Evidence |
 |---|---|---|
@@ -106,10 +124,12 @@ divider, replacement policies.
 | CcStreamFifoFallThroughCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | PrimFifoSyncCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | PrimFifoPassthroughCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
-| GearboxCL | refused-named | corpus specialization LCM=16 not constructible (construct asserts LCM = gearbox_lcm(8,16) = 32); Lean = encoder only, no simulator leg exists at this parameter point |
+| GearboxCL | gated | re-specialized LCM=32 = gearbox_lcm(8,16) (2026-12-24); simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | PackCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | UpConverterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
-| PrimLfsrCL | refused-named | corpus config default_seed/coeffs zero not constructible (construct asserts seed not lockup, coeffs MSB set); Lean = encoder only, no simulator leg exists at this config point |
+| DownConverterCL | gated | generated instantiation, simulator representative harness; corpus trace 128 cycles Lean = encoder |
+| UnpackCL | gated | generated instantiation, simulator representative harness; corpus trace 128 cycles Lean = encoder |
+| PrimLfsrCL | gated | re-specialized seed=1, coeffs=table_coeffs::<8>()=0xb8, identity perm (2026-12-24); simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | ChiselArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | ChiselRrArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | ChiselLockingArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
@@ -127,6 +147,8 @@ divider, replacement policies.
 | TopPipelineCL | gated | deeper hierarchy pipeline, existing c2 simulator differential (demo program); corpus trace 128 cycles Lean = encoder |
 | PseudoLruCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | TrueLruCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| SeqPlruCL | gated | hand WAYS=4 policy step (encoder SSA 6,530 assigns does not compile in Lean time), simulator representative harness; corpus trace 128 cycles Lean = encoder |
+| SetAssocLruCL | gated | hand WAYS=4 policy step (encoder SSA 16,850 assigns does not compile in Lean time), simulator representative harness; corpus trace 128 cycles Lean = encoder |
 | ReorderQueueCamCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | SyncFifoCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | SyncFifoBufferedCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
@@ -174,7 +196,11 @@ acceptance, and asserts encoder legality plus observable
 return agreement every cycle. Mutation control flips a
 recorded output and requires rejection naming component
 and field. Ledger reconciliation is asserted in the suite
-(56 = 53 gated + 3 refused-named, 0 abstracted-gated).
+(56 = 53 gated + 3 refused-named, 0 abstracted-gated;
+corpus admission 4 the same day extends it to
+60 = 59 gated + 1 refused-named after the same-day
+Gearbox/PrimLfsr re-specialization, the four admitted
+components gated by simulator representative harness).
 
 Encoder defect found and fixed: Bits slice offset
 evaluation used literal-only constant extraction with a
@@ -202,6 +228,40 @@ requires corpus re-specialization (Gearbox LCM=32;
 PrimLfsr legal seed/coeffs/perm) plus re-encode, Lean
 regeneration, and verdict re-run, separable from this
 closure.
+
+## Re-specialization addendum (2026-12-24)
+
+GearboxCL and PrimLfsrCL corpus points moved to
+constructible specializations preserving shape coverage
+(same widths/families): GearboxCL<8, 16, LCM=32, false>
+(LCM = gearbox_lcm(8, 16)); PrimLfsrCL<8, false, 4, 4,
+false> with seed=1, coeffs=table_coeffs::<8>()=0xb8,
+identity perm, nonlinear_out=false (upstream construct
+defaults). Corpus config, Lean corpus modules
+(GearboxCL.lean, PrimLfsrCL.lean only) and corpus trace
+regenerated; encoding-diff scope is exactly these two
+components. Simulator harnesses: 800 cycles each
+simulator = encoder, plus 128-cycle corpus trace
+Lean = encoder, so both are simulator = encoder = Lean.
+Ledger now 56 = 55 gated + 1 refused-named (FpDivSqrtCL)
+before corpus admission 4; with admission 4 merged the
+ledger above is 60 = 59 gated + 1 refused-named;
+the refused-named rows and counts in the simulator-leg
+closure section above are superseded by this addendum.
+
+Verdict re-run at the new points (pair-required,
+original timeouts; neither component carries
+requires/ensures contracts, so C2 has no rows for them):
+C1 safety under auto-invariant SAT both engines for both
+(base/step UNSAT both); BMC-6 PrimLfsrCL UNSAT both
+engines (bmc-clean), GearboxCL z3 UNSAT / cvc5 Unknown
+at 20 s under parallel load (tabled Unknown, as its
+prior load-sensitive allowlist entry). C4 schedule
+invariance proven both (GearboxCL 6 pairs, PrimLfsrCL
+3 pairs). C3 refinement (prove depth 4, 60 s/engine; BMC-6):
+PrimLfsrCL PASS both engines + BMC PASS; GearboxCL
+Unknown all legs at 60 s under parallel load (its prior
+C3 verdict was likewise Unknown). No FAIL anywhere.
 
 ## MultiplierCL re-discharge (2026-12-24)
 

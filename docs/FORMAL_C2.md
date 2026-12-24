@@ -795,6 +795,23 @@ solvers/tools required, original timeouts):
 
 No C2 verdict changed; the asterisks are retired.
 
+## Corpus admission 4 addendum (2026-12-24)
+
+Census is now **59/60 encode** (`FpDivSqrtCL` the only
+refusal); the four admitted components and their
+specializations are recorded in the `docs/FORMAL_C1.md`
+addendum of the same date. Contracts: **none** — none of
+DownConverterCL, UnpackCL, SeqPlruCL, SetAssocLruCL
+carries `#[requires]`/`#[ensures]`/`#[total]` or a
+combinator contract, so there is no C2 discharge leg for
+the admitted set and no contract verdict changes. The
+SeqPlruCL/SetAssocLruCL `set < SETS` caller precondition
+remains an asserted precondition, not a contract; naming
+it as a `requires` contract is separable future work, not
+silently assumed here. Original tables and dated addenda
+above stand unrewritten; their 55/56 counts are as of
+their dates.
+
 ## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
 
 Census in the `docs/FORMAL_C1.md` addendum of the same

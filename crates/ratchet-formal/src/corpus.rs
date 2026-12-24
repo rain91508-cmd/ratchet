@@ -332,7 +332,7 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     for (k, v) in [
         ("N", 4), ("DEPTH", 4), ("D", 2), ("W", 8), ("COUNT", 2),
         ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16),
-        ("LCM", 16), ("FROM", 8), ("TO", 16), ("RATIO", 2),
+        ("LCM", 32), ("FROM", 8), ("TO", 16), ("RATIO", 2),
         ("PAYLOAD_DEPTH", 4), ("PARAM_DEPTH", 2), ("WAYS", 4),
         ("POLY", 0x07), ("INIT", 0), ("XOROUT", 0), ("XOR_OUT", 0),
         ("RESIDUE", 0), ("XLEN", xlen), ("WIDTH", width), ("IDW", 2),
@@ -350,22 +350,50 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     for (k, v) in [("req", 4), ("slots", 3), ("sel_mark", 4), ("taken", 4)] {
         c = c.field_len(k, v);
     }
-    c.config_value("policy", "ArbPolicy::FixedPriority")
+    let c = c.config_value("policy", "ArbPolicy::FixedPriority")
         .config_value("base", "0")
         .config_value("limit", "16")
         .config_value("param", "0")
         .config_value("mode", "CcArbMode::RoundRobin")
+        // GearboxCL LCM=32 = gearbox_lcm(8, 16) and
+        // PrimLfsrCL seed=1 / coeffs=table_coeffs::<8>()=0xb8 /
+        // identity perm: constructible corpus points
+        // (re-specialized 2026-12-24; prior LCM=16 and zero
+        // seed/coeffs were refused by construct asserts).
         // PrimLfsrCL SBox output config: corpus width W=8,
         // nonlinear_out requires W>=16 power-of-two, so
         // false is the only legal specialization here.
         .config_value("nonlinear_out", "false")
-        .config_value("default_seed", "Bits::<8>::ZERO")
-        .config_value("coeffs", "Bits::<8>::ZERO")
-        .config_value("perm", "[0u16; 4]")
+        .config_value("default_seed", "Bits::<8>::from_u64(1)")
+        .config_value("coeffs", "Bits::<8>::from_u64(0xb8)")
+        .config_value("perm", "[0u16, 1, 2, 3]")
         .config_value(
             "imem",
             "[Instr { op: Op::Halt, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; 16]",
-        )
+        );
+    // Corpus admission 4 (2026-12-24): per-component
+    // specializations for the stdlib leftovers. DownConverterCL
+    // mirrors UpConverterCL (8 -> 16, RATIO=2) in the down
+    // direction (FROM = TO * RATIO); UnpackCL rides the corpus
+    // defaults (T = P = u64, N = 4, REVERSE = false, the PackCL
+    // family size); SeqPlruCL matches the stdlib directed test
+    // (SETS = 4, WAYS = 4); SetAssocLruCL matches the stdlib
+    // directed test shape (SETS = 2, WAYS = 4, LANES = 3) at
+    // PLRU = false, the corpus bool-parameter convention (the
+    // TrueLRU fold; PLRU policy is covered by SeqPlruCL /
+    // PseudoLruCL). Proofs are about exactly these
+    // specializations. Overrides are per-name so no existing
+    // corpus encoding gains parameters it does not declare.
+    match name {
+        "DownConverterCL" => c.const_param("FROM", 16).const_param("TO", 8),
+        "SeqPlruCL" => c.const_param("SETS", 4),
+        "SetAssocLruCL" => c
+            .const_param("SETS", 2)
+            .const_param("LANES", 3)
+            .bool_param("PLRU", false)
+            .field_len("lane_req", 3),
+        _ => c,
+    }
 }
 
 pub const STDLIB_CORPUS: &[CorpusEntry] = &[
@@ -401,6 +429,8 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "GearboxCL", file: "gearbox" },
     CorpusEntry { name: "PackCL", file: "gearbox" },
     CorpusEntry { name: "UpConverterCL", file: "gearbox" },
+    CorpusEntry { name: "DownConverterCL", file: "gearbox" },
+    CorpusEntry { name: "UnpackCL", file: "gearbox" },
     CorpusEntry { name: "PrimLfsrCL", file: "lfsr" },
     CorpusEntry { name: "ChiselArbiterCL", file: "arbiters" },
     CorpusEntry { name: "ChiselRrArbiterCL", file: "arbiters" },
@@ -419,6 +449,8 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "TopPipelineCL", file: "pipeline" },
     CorpusEntry { name: "PseudoLruCL", file: "replacement" },
     CorpusEntry { name: "TrueLruCL", file: "replacement" },
+    CorpusEntry { name: "SeqPlruCL", file: "replacement" },
+    CorpusEntry { name: "SetAssocLruCL", file: "replacement" },
     CorpusEntry { name: "ReorderQueueCamCL", file: "replacement" },
     CorpusEntry { name: "SyncFifoCL", file: "sync_fifo" },
     CorpusEntry { name: "SyncFifoBufferedCL", file: "sync_fifo" },

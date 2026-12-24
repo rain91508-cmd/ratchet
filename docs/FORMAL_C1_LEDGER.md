@@ -12,9 +12,13 @@ says so wherever that matters.
 
 ## Corpus census (C1 G1, updated C2 G2)
 
-56 stdlib components in the corpus table; **55 encode**, 1
+60 stdlib components in the corpus table; **59 encode**, 1
 refuses by name (data-dependent loop). The three hierarchy
-tops encode since C2 G2 (bind-graph flattening):
+tops encode since C2 G2 (bind-graph flattening); the four
+stdlib leftovers (DownConverterCL, UnpackCL, SeqPlruCL,
+SetAssocLruCL) were admitted 2026-12-24 (closing section
+of this ledger). Dated sections below keep their as-of
+56/55 counts:
 
 | Component | Verdict |
 |---|---|
@@ -581,6 +585,35 @@ defect: MIN sign-extended literal had no miter SV form
 extension constant-folds in `Expr` constructors +
 miter-builds fixture. Addenda in FORMAL_C1/C2/C3/C4/CRG
 of the same date; original tables unrewritten.
+
+## Corpus admission 4 — 2026-12-24
+
+DownConverterCL, UnpackCL, SeqPlruCL, SetAssocLruCL
+admitted to the corpus table (the separable discharge
+sweeps named in the 2026-12-23 census-maintenance entry
+are now run; addenda in FORMAL_C1/C2/C3/C4/CRG and
+FORMAL_TIER3_CORPUS of the same date). Specializations:
+DownConverterCL FROM=16/TO=8/RATIO=2/REVERSE=false,
+UnpackCL T=P=u64/N=4/REVERSE=false, SeqPlruCL
+SETS=4/WAYS=4, SetAssocLruCL SETS=2/WAYS=4/PLRU=false/
+LANES=3 (per-name corpus-config overrides; no existing
+encoding gains parameters). Census: **59/60 encode**,
+FpDivSqrtCL the only refusal; state/inputs/step
+9/7/68, 12/10/42, 14/9/6,530, 21/19/16,850. No new
+encoding shapes: pending slot + bypass visibility
+(gearbox pair), state array + pending slot/family +
+pure-helper unrolling (LRU wrappers). Verdicts: C1
+DownConverter/Unpack BMC-6 clean + mux invariants proven,
+SeqPlru/SetAssoc safety Unknown at the 20 s cap (assert =
+named `set < SETS` caller precondition); C2 contracts
+none; C3 Unpack proven, DownConverter miter-refused by
+name (`in_req.payload.param` version signal), SeqPlru/
+SetAssoc Unknown at 60 s/engine; C4 all proven (pairs
+1/1/6/15, corpus total 456); CRG campaigns
+obligation-clean under set-index assumes for the
+wrappers; Lean instantiation gated (hand steps for the
+wrappers). `examples/census.rs` now reads the single
+corpus table instead of carrying a second enumeration.
 
 ## MultiplierCL slice-offset re-discharge (2026-12-24)
 

@@ -285,6 +285,36 @@ SerDivCL 7 actions/19 pairs proven); BypassQueueCL and
 TopCL remain proven. No C4 verdict changed; the
 asterisks are retired.
 
+## Corpus admission 4 addendum (2026-12-24)
+
+Schedule invariance for the four admitted components
+(specializations in the `docs/FORMAL_C1.md` addendum of
+the same date; original 30 s/query/engine timeout, both
+engines): **all four proven**, every incomparable pair
+discharged structurally, preservation legs ~0.04 s
+(z3) / 0.02 s (cvc5), reversed-extension cross-check
+proven.
+
+| component | actions | edges | pairs |
+|---|---:|---:|---:|
+| DownConverterCL | 3 | 2 | 1 |
+| UnpackCL | 3 | 2 | 1 |
+| SeqPlruCL | 4 | 0 | 6 |
+| SetAssocLruCL | 6 | 0 | 15 |
+
+Corpus verdict moves: **59 proven, 0 Unknown, 1 refused**
+(`FpDivSqrtCL`, pre-existing encode refusal); total
+incomparable pairs 433 -> 456. Original table and dated
+addenda above stand unrewritten; their 56-entry counts
+are as of their dates.
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+At the constructible corpus points, schedule invariance
+re-proven pair-required: GearboxCL 6 pairs, PrimLfsrCL
+3 pairs, preservation and reverse proven. Counts
+unchanged (55/56 proven, FpDivSqrtCL refused).
+
 ## MultiplierCL re-discharge addendum (2026-12-24, slice-offset encoder fix)
 
 Census in the `docs/FORMAL_C1.md` addendum of the same

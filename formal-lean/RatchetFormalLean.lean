@@ -8,4 +8,7 @@ import RatchetFormalLean.GeneratedVc
 import RatchetFormalLean.GeneratedVcGate
 import RatchetFormalLean.GeneratedSpecSurface
 import RatchetFormalLean.Schedule
+import RatchetFormalLean.Elaboration
+import RatchetFormalLean.ElaborationArbiter
+import RatchetFormalLean.ElaborationTop
 import RatchetFormalLean.Corpus
