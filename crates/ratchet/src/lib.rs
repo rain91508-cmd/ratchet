@@ -42,7 +42,7 @@ pub use tap::{TapEvent, TapReceiver, TapRecv};
 pub use tap::{TapQueue, TapRecorder};
 pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
-    HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
+    HelperOp, Registrar, Shape, SlotRef, SpecializationInfo, Summary, Vis,
 };
 pub use sv::{CostReport, DivModOp, DivModSite, SynthClass, SvLayout, TypeLayout};
 #[doc(hidden)]
@@ -53,6 +53,42 @@ pub use trace::{
 };
 #[doc(hidden)]
 pub use trace::{TraceDescribeDispatch, TraceSampleDispatch};
+
+
+/// Dispatch a runtime cfg value to a declared specialization set
+/// (cfg-width specialization, spec §1): each declared value binds
+/// the named const generic parameter for the block, so
+/// `Comp::<WIDTH>::construct(width)` monomorphizes exactly the
+/// declared set. A value outside the set is a named elaboration
+/// fault — never silent widening to a maximum. Declared sets are
+/// capped at 32 values (compile-time guard); split the sweep or
+/// propagate the parameter generically beyond that.
+///
+/// ```ignore
+/// let fifo = ratchet::specialize!(depth in [4, 8, 16] => DEPTH {
+///     FifoCL::<DEPTH>::construct(depth)
+/// });
+/// ```
+#[macro_export]
+macro_rules! specialize {
+    ($value:tt in [$($v:literal),+ $(,)?] => $param:ident $block:block) => {{
+        const __CL_SPEC_SET: &[usize] = &[$($v),+];
+        const _: () = assert!(
+            __CL_SPEC_SET.len() <= 32,
+            "cfg specialization: declared set exceeds 32 values (compile-time guard, spec \u{00a7}1); split the sweep or propagate the const generic parameter"
+        );
+        match $value as usize {
+            $($v => {
+                const $param: usize = $v;
+                $block
+            })+
+            __cl_other => panic!(
+                "cfg specialization: value {} not in declared specialization set {:?} (spec \u{00a7}1); add it to the declared set or fix the cfg value — never silent widening",
+                __cl_other, __CL_SPEC_SET
+            ),
+        }
+    }};
+}
 
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;

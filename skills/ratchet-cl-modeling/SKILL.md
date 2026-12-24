@@ -17,6 +17,15 @@ or witness) or restructure, never reorder code around it.
 
 ## 1. Components and fields
 
+Cfg-sized types (spec §1): a plain integer config field used in
+type position — `Bits<{cfg.width}>`, `[T; cfg.depth]` — lifts to a
+const generic parameter (`WIDTH`/`DEPTH`); construct asserts cfg
+value == parameter, `cfg_width()` mints `Const<usize>` from the
+parameter. Dispatch a runtime cfg value over a declared set with
+`ratchet::specialize!(width in [4, 8, 13] => WIDTH { .. })`
+(outside-set faults by name). Impl blocks name the parameters:
+`impl<const WIDTH: usize> Comp<WIDTH>`.
+
 ```rust
 use ratchet::{bind, Bits, Caller, Next, Pending, PendingBatch, Poison, Sim};
 use ratchet::{cl_component, cl_impl};

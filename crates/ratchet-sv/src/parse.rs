@@ -389,7 +389,11 @@ impl World {
     pub fn parse(sources: &[SourceFile]) -> Result<World, EmitError> {
         let mut world = World::default();
         for src in sources {
-            let file = syn::parse_file(&src.text)
+            // Cfg type-position lift (spec §1): `cfg.<field>` in
+            // source becomes the lifted parameter name, resolved
+            // through EmitConfig const_params per specialization.
+            let text = cfg_source_transform(&src.text);
+            let file = syn::parse_file(&text)
                 .map_err(|e| EmitError(format!("{}: parse error: {e}", src.name)))?;
             // Restricted macro_rules expansion (ident params /
             // ident args only; see macro_def): expanded items
@@ -865,4 +869,73 @@ pub fn parse_expr_list(tokens: proc_macro2::TokenStream) -> Result<Vec<Expr>, Em
         .parse2(tokens)
         .map_err(|e| EmitError(format!("bad expr list: {e}")))?;
     Ok(parsed.into_iter().collect())
+}
+
+
+/// Replace `cfg.<field>` with the lifted const parameter name
+/// (`WIDTH`); shared with ratchet-formal.
+pub fn cfg_source_transform(text: &str) -> String {
+    fn walk(toks: Vec<proc_macro2::TokenTree>) -> proc_macro2::TokenStream {
+        let mut out = proc_macro2::TokenStream::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let field = match (&toks[i], toks.get(i + 1), toks.get(i + 2)) {
+                (
+                    proc_macro2::TokenTree::Ident(id),
+                    Some(proc_macro2::TokenTree::Punct(p)),
+                    Some(proc_macro2::TokenTree::Ident(f)),
+                ) if id == "cfg" && p.as_char() == '.' => Some(f.clone()),
+                _ => None,
+            };
+            if let Some(f) = field {
+                out.extend([proc_macro2::TokenTree::Ident(syn::Ident::new(
+                    &f.to_string().to_uppercase(),
+                    f.span(),
+                ))]);
+                i += 3;
+            } else {
+                match &toks[i] {
+                    proc_macro2::TokenTree::Group(g)
+                        if g.delimiter() == proc_macro2::Delimiter::Brace =>
+                    {
+                        // `{cfg.width}` -> `WIDTH` (braces stripped:
+                        // const-eval layers take the bare parameter).
+                        let inner_toks: Vec<_> = g.stream().into_iter().collect();
+                        let is_cfg = inner_toks.len() == 3
+                            && matches!(&inner_toks[0], proc_macro2::TokenTree::Ident(id) if id == "cfg")
+                            && matches!(&inner_toks[1], proc_macro2::TokenTree::Punct(p) if p.as_char() == '.')
+                            && matches!(&inner_toks[2], proc_macro2::TokenTree::Ident(_));
+                        if is_cfg {
+                            if let proc_macro2::TokenTree::Ident(f) = &inner_toks[2] {
+                                out.extend([proc_macro2::TokenTree::Ident(
+                                    proc_macro2::Ident::new(
+                                        &f.to_string().to_uppercase(),
+                                        f.span(),
+                                    ),
+                                )]);
+                            }
+                        } else {
+                            let inner = walk(inner_toks);
+                            out.extend([proc_macro2::TokenTree::Group(
+                                proc_macro2::Group::new(g.delimiter(), inner),
+                            )]);
+                        }
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner = walk(g.stream().into_iter().collect());
+                        out.extend([proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(g.delimiter(), inner),
+                        )]);
+                    }
+                    t => out.extend([t.clone()]),
+                }
+                i += 1;
+            }
+        }
+        out
+    }
+    match text.parse::<proc_macro2::TokenStream>() {
+        Ok(ts) => walk(ts.into_iter().collect()).to_string(),
+        Err(_) => text.to_string(),
+    }
 }

@@ -1,4 +1,21 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.20)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.21)
+
+v0.21 (2026-12-23): cfg type-position lift (§1): a plain
+integer config field used in type position
+(`Bits<{cfg.width}>`, `[T; cfg.depth]`,
+`PendingBatch<T, cfg.cap>`) is lifted by the derive to a const
+generic parameter (`WIDTH`/`DEPTH`/`CAP`), type uses rewritten
+to the parameter, construct asserts cfg value == parameter
+(named fault on mismatch, width 1..=512, capacity >= 1), and
+`cfg_<field>()` mints `Const<usize>` from the parameter.
+Parent/TB dispatch over a declared set (<= 32) is
+`ratchet::specialize!`; a value outside the set faults by name,
+never silent widening. Specializations are recorded in the
+design snapshot/KDB listing; SV/formal resolve per
+specialization through const parameters. §1's cfg-dependent
+type claim is thereby made honest: dependent type =
+elaboration specialization, not a Rust dependent type.
+Additive: existing models compile unchanged.
 
 v0.20 (2026-12-23): formal Tier 2 totality class + axiom
 surface (§12 formal contract surface): `#[never_panics]`
@@ -190,16 +207,36 @@ refer to the checklist.
 
 A CL component is a Rust struct marked `#[cl_component]`, built by a
 `construct` function. Size-affecting parameters are const generics;
-everything else is a `Config` struct (the `cfg_` convention, R31, is
-kept as field naming inside `Config`). A component type is
-**`cfg`-dependent**: its declaration is elaborated with `cfg` in
-scope as an elaboration constant, exactly as if `cfg` fields were
-const generics — so a field may be sized by either
-(`data: [T; cfg.depth]`, `send: [Caller<I>; cfg.n_ports]`),
-`construct(cfg)` returns the dependent type `Component(cfg)`, and
-`Sim::new(..)` carries it. This is what makes §3's `cfg`-sized
-interface arrays stateable under §1's fixed-size rule: once `cfg`
-is given, every size is a fixed elaboration constant. Topology
+everything else is plain config fields. A plain integer config
+field may be used **in type position** — `data: Bits<{cfg.width}>`,
+`entries: [T; cfg.depth]`, `send: [Caller<I>; cfg.n_ports]` — and
+the derive lifts it to a const generic parameter (`WIDTH`,
+`DEPTH`, `N_PORTS`): type uses are rewritten to the parameter,
+construct asserts the cfg value equals the parameter (named fault
+on mismatch; `Bits` width 1..=512, batch capacity >= 1), and
+`cfg_<field>()` mints `Const<usize>` from the parameter, never
+from the runtime field value. Rust has no dependent types: this
+is **elaboration specialization** — each cfg value is a distinct
+monomorphized design, topology-is-config consistent, recorded in
+the design snapshot (`specializations`) and the KDB listing.
+Parent/TB dispatch from a runtime cfg value goes through a
+declared set: `ratchet::specialize!(width in [4, 8, 13] => WIDTH
+{ .. })` binds the parameter per declared value (set capped at
+32, compile-time guard); a value outside the set is a named
+elaboration fault, never silent widening. Generic propagation
+(parent const generic chosen by its parent, ending at the TB) is
+the other form and needs no dispatch. The `Bits` form is braced
+(`Bits<{cfg.width}>`) because rustc grammar requires braces for
+const generic expression arguments; array lengths take the bare
+form. Only a direct `cfg.<field>` lifts: derived expressions
+(`cfg.width + 1`), non-plain fields, non-integer config, and
+unknown fields are named macro errors. Value-position cfg reads
+remain `self.cfg_<field>()`; array-repeat defaults may size by
+`cfg.<field>` (`[0u64; cfg.depth]`). SV and formal source layers
+resolve `cfg.<field>` through the specialization's const
+parameters (`EmitConfig`/`EncodeConfig::const_param`); FST leaf
+widths are the specialized widths. Changing cfg is a new
+elaboration; there is no in-place resize. Topology
 is config in the same sense **[ruled 2026-12-22]**: which child
 instances exist and how they are wired is decided at elaboration
 from `cfg`/const generics, never by a value computed during

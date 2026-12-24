@@ -472,6 +472,17 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
     }
 }
 
+/// One cfg field lifted to a const generic parameter and the
+/// value this elaboration specialized (cfg-width specialization,
+/// spec §1): `Bits<cfg.width>` with cfg.width = 13 records
+/// `{ param: "WIDTH", cfg_field: "width", value: 13 }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecializationInfo {
+    pub param: String,
+    pub cfg_field: String,
+    pub value: usize,
+}
+
 pub struct CompRecord {
     /// Component type name (the FST scope's component annotation).
     pub name: String,
@@ -487,6 +498,8 @@ pub struct CompRecord {
     /// elaboration checks each named method exists and its derived
     /// summary refines the per-method bound.
     pub interfaces: Vec<ContractInfo>,
+    /// Cfg-width specializations recorded at registration.
+    pub specializations: Vec<SpecializationInfo>,
     pub fields: Vec<FieldInfo>,
     /// Per-field trace metadata (§9.1), in field order; caller
     /// fields and `CompHandle` plain fields contribute none.
@@ -597,6 +610,7 @@ impl Registrar {
             synth,
             instance_name: None,
             interfaces: Vec::new(),
+            specializations: Vec::new(),
             fields,
             trace_fields,
             reset,
@@ -611,6 +625,15 @@ impl Registrar {
     /// `implements = ..` is present.
     pub fn interfaces(&mut self, comp: usize, contracts: Vec<ContractInfo>) {
         self.comps[comp].interfaces.extend(contracts);
+    }
+
+    /// Record a cfg-width specialization (macro-generated).
+    pub fn specialization(&mut self, comp: usize, param: &str, cfg_field: &str, value: usize) {
+        self.comps[comp].specializations.push(SpecializationInfo {
+            param: param.to_string(),
+            cfg_field: cfg_field.to_string(),
+            value,
+        });
     }
 
     pub fn action(

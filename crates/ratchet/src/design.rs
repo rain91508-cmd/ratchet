@@ -28,7 +28,7 @@
 //! source-text layer.
 
 use crate::interface::ContractInfo;
-use crate::summary::{ActionKind, FieldInfo, Summary, Vis};
+use crate::summary::{ActionKind, FieldInfo, SpecializationInfo, Summary, Vis};
 use crate::sv::SynthClass;
 use crate::trace::TraceSignalDef;
 use crate::Target;
@@ -65,6 +65,9 @@ pub struct ComponentSnapshot {
     pub scope_path: Vec<String>,
     /// Declared interface contracts (§3 API/impl), if any.
     pub interfaces: Vec<ContractInfo>,
+    /// Cfg-width specializations (cfg field -> const generic
+    /// parameter -> specialized value), spec §1.
+    pub specializations: Vec<SpecializationInfo>,
     /// Fields in declaration order.
     pub fields: Vec<FieldSnapshot>,
 }

@@ -1,0 +1,19 @@
+[package]
+name = "fixture-clean-cfg-width"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+ratchet = { path = "../../../crates/ratchet" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ratchet_driver)"] }
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true

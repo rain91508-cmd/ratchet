@@ -3494,6 +3494,7 @@ impl Sim {
                 instance_name: comp.instance_name.clone(),
                 scope_path: layout.comp_paths[ci].clone(),
                 interfaces: comp.interfaces.clone(),
+                specializations: comp.specializations.clone(),
                 fields: comp
                     .fields
                     .iter()
