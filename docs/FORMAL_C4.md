@@ -284,3 +284,11 @@ same pair counts (DecodeCL 1 action/0 pairs, ExecuteCL
 SerDivCL 7 actions/19 pairs proven); BypassQueueCL and
 TopCL remain proven. No C4 verdict changed; the
 asterisks are retired.
+
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+At the constructible corpus points, schedule invariance
+re-proven pair-required: GearboxCL 6 pairs, PrimLfsrCL
+3 pairs, preservation and reverse proven. Counts
+unchanged (55/56 proven, FpDivSqrtCL refused).

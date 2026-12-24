@@ -328,3 +328,15 @@ safety verdict changed; the count movement vs the
 MultiplierCL load variance, not an affected component.
 The bare-None and signed-overflow asterisks on the C1
 verdicts are retired.
+
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+Corpus points moved to constructible specializations
+(GearboxCL LCM=32; PrimLfsrCL seed=1, coeffs=0xb8,
+identity perm). C1 re-run pair-required at 20 s:
+both base/step UNSAT, safety SAT under auto-invariant;
+BMC-6 PrimLfsrCL UNSAT both engines (bmc-clean),
+GearboxCL z3 UNSAT / cvc5 Unknown under parallel load
+(tabled Unknown, load-sensitive allowlist unchanged).
+Counts unchanged.

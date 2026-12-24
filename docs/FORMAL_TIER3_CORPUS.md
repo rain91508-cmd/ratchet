@@ -230,5 +230,7 @@ engines (bmc-clean), GearboxCL z3 UNSAT / cvc5 Unknown
 at 20 s under parallel load (tabled Unknown, as its
 prior load-sensitive allowlist entry). C4 schedule
 invariance proven both (GearboxCL 6 pairs, PrimLfsrCL
-3 pairs). C3 refinement results are recorded in the
-landing report / FORMAL_C3 addendum.
+3 pairs). C3 refinement (prove depth 4, 60 s/engine; BMC-6):
+PrimLfsrCL PASS both engines + BMC PASS; GearboxCL
+Unknown all legs at 60 s under parallel load (its prior
+C3 verdict was likewise Unknown). No FAIL anywhere.

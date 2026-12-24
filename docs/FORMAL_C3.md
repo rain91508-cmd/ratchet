@@ -599,3 +599,12 @@ miter-builds regression fixture; the Unknown verdicts
 above are under the folded encoding. BypassQueueCL and
 TopCL (overflow-obligation change) remain in the
 refinement core and prove in the suite.
+
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+At the constructible corpus points (GearboxCL LCM=32;
+PrimLfsrCL seed=1, coeffs=0xb8): PrimLfsrCL prove PASS
+both engines (1.1/1.5 s) + BMC-6 PASS, as before;
+GearboxCL prove/BMC Unknown at 60 s/engine under
+parallel load, as before. No FAIL; counts unchanged.
