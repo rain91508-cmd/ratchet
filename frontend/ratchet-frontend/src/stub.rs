@@ -1377,6 +1377,17 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     )
 }
 
+fn formal_prop_kind(attr: &syn::Attribute) -> Option<&'static str> {
+    let name = attr.path().segments.last()?.ident.to_string();
+    match name.as_str() {
+        "invariant" => Some("invariant"),
+        "assert_prop" => Some("assert_prop"),
+        "assume_prop" => Some("assume_prop"),
+        "cover_prop" => Some("cover_prop"),
+        _ => None,
+    }
+}
+
 fn item_has_attr(item: &syn::Item, name: &str) -> bool {
     let attrs: &[syn::Attribute] = match item {
         syn::Item::Struct(x) => &x.attrs,
@@ -1462,8 +1473,36 @@ fn emit_source_item(
                 .find(|a| a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false))
                 .map(attr_tokens)
                 .unwrap_or_default();
+            let cl_pos = s
+                .attrs
+                .iter()
+                .position(|a| a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false))
+                .unwrap_or(0);
+            let mut formal_to_strip = Vec::new();
+            for (i, a) in s.attrs.iter().enumerate() {
+                if i < cl_pos {
+                    if let Some(kind) = formal_prop_kind(a) {
+                        ratchet_derive::expand_formal_attr_item(
+                            kind,
+                            attr_tokens(a),
+                            s.to_token_stream(),
+                        )
+                        .map_err(|e| format!("expand_{kind} {}: {e}", s.ident))?;
+                        formal_to_strip.push(i);
+                    }
+                }
+            }
             let mut s2 = s.clone();
-            s2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false));
+            s2.attrs = s
+                .attrs
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    !(a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false)
+                        || formal_to_strip.contains(i))
+                })
+                .map(|(_, a)| a.clone())
+                .collect();
             let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
                 .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
             let patched = patch_component_expansion(expanded, model)?;
