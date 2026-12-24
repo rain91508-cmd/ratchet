@@ -109,12 +109,20 @@ fn g1_generic_legal_stepping() {
         // overflow their log over 200 cycles (oob), and
         // ExecuteCL's caller-environment `_ok` inputs are
         // unconstrained by composition (C2), so its retire
-        // assert / div / oob obligations can fire. Every
-        // other component must be violation-free here; the
-        // G2 discharge tables these precisely.
+        // assert / div / oob obligations can fire.
+        // SeqPlruCL/SetAssocLruCL assert `set < SETS` on
+        // caller-supplied set indices (documented caller
+        // precondition, no contract requires): random args
+        // in 0..16 fire assert/oob exactly as an
+        // out-of-range caller
+        // would. Every other component must be
+        // violation-free here; the G2 discharge tables
+        // these precisely.
         let allowed: &[&str] = match entry.name {
             "SinkCL" | "RetireSinkCL" => &["oob"],
             "ExecuteCL" => &["assert", "div-zero", "oob"],
+            "SeqPlruCL" => &["assert", "oob"],
+            "SetAssocLruCL" => &["assert", "oob"],
             _ => &[],
         };
         for class in violations.keys() {
@@ -711,6 +719,11 @@ fn g2_safety_corpus() {
                 "ExecuteCL",
                 "PseudoLruCL",
                 "TrueLruCL",
+                // Corpus admission 4: set-indexed LRU
+                // wrappers, same helper-unroll safety
+                // Unknown class (step 6,530 / 16,850).
+                "SeqPlruCL",
+                "SetAssocLruCL",
                 "SerDivCL",
                 "MultiplierCL",
                 // BMC timeouts are load-sensitive; these
@@ -761,6 +774,10 @@ fn g3_component_invariants() {
         // stronger fall-through coherence clause; not yet
         // discharged (named open item, G4 report).
         ("PrimFifoSyncCL", "count", 4, Some("push_batch.len")),
+        // Corpus admission 4: slice-index bounds (mux wraps
+        // at RATIO-1 = 1 / N-1 = 3 in commit).
+        ("DownConverterCL", "mux", 1, None),
+        ("UnpackCL", "mux", 3, None),
         // SyncFifoCL level invariant likewise needs its
         // head/tail coherence clause; open item.
         // ArbiterCL rr_ptr invariant needs rr_ptr_next

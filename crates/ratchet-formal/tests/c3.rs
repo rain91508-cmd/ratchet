@@ -1783,6 +1783,53 @@ fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
                 ),
             ]))
         }
+        "DownConverterCL" | "UnpackCL" => {
+            // Slice index bound (RATIO-1 = 1 / N-1 = 3) plus
+            // taken-slot coherence: a claimed slice rides an
+            // occupied holding slot.
+            use ratchet_formal::Expr;
+            let bound = if name == "DownConverterCL" { 1 } else { 3 };
+            Some(Expr::and(vec![
+                Expr::ule(Expr::bv_var("mux", 32), Expr::bv(bound, 32)),
+                Expr::implies(
+                    Expr::bool_var("taken.valid"),
+                    Expr::bool_var("in_req.valid"),
+                ),
+            ]))
+        }
+        "SeqPlruCL" => {
+            // PLRU packed state is WAYS-1 = 3 bits, masked on
+            // every write (state array + registered read).
+            use ratchet_formal::Expr;
+            let mut parts: Vec<Expr> = (0..4)
+                .map(|i| {
+                    Expr::ult(
+                        Expr::bv_var(format!("state[{i}]"), 32),
+                        Expr::bv(8, 32),
+                    )
+                })
+                .collect();
+            parts.push(Expr::ult(
+                Expr::bv_var("cur_state", 32),
+                Expr::bv(8, 32),
+            ));
+            Some(Expr::and(parts))
+        }
+        "SetAssocLruCL" => {
+            // TrueLRU packed state is WAYS*(WAYS-1)/2 = 6
+            // bits, masked on every write.
+            use ratchet_formal::Expr;
+            Some(Expr::and(
+                (0..2)
+                    .map(|i| {
+                        Expr::ult(
+                            Expr::bv_var(format!("state[{i}]"), 32),
+                            Expr::bv(64, 32),
+                        )
+                    })
+                    .collect(),
+            ))
+        }
         "SyncFifoCL" | "SyncFifoBufferedCL" => {
             use ratchet_formal::Expr;
             Some(Expr::and(vec![

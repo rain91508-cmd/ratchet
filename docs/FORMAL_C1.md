@@ -328,3 +328,45 @@ safety verdict changed; the count movement vs the
 MultiplierCL load variance, not an affected component.
 The bare-None and signed-overflow asterisks on the C1
 verdicts are retired.
+
+## Corpus admission 4 addendum (2026-12-24)
+
+The four stdlib leftovers classified in the ledger
+(2026-12-23 census maintenance) are admitted to the corpus
+at these specializations (proofs are about exactly these):
+`DownConverterCL<FROM=16, TO=8, RATIO=2, REVERSE=false>`
+(mirrors `UpConverterCL` 8 -> 16), `UnpackCL<T=u64, P=u64,
+N=4, REVERSE=false>` (corpus family size, as `PackCL`),
+`SeqPlruCL<SETS=4, WAYS=4>` (stdlib directed-test shape),
+`SetAssocLruCL<SETS=2, WAYS=4, PLRU=false, LANES=3>`
+(stdlib directed-test shape at the corpus bool-parameter
+convention; the TrueLRU fold). Census: **59/60 encode**,
+`FpDivSqrtCL` still the only refusal. State/inputs/step:
+DownConverterCL 9/7/68, UnpackCL 12/10/42, SeqPlruCL
+14/9/6,530, SetAssocLruCL 21/19/16,850. Original tables
+and dated addenda above stand unrewritten; their 56/55
+counts are as of their dates.
+
+Safety discharge (pair-required z3+cvc5, original 20 s
+cap): DownConverterCL and UnpackCL are BMC-6 clean on
+both solvers (obligations oob/overflow/slot-lifecycle SAT
+only under the weak auto-invariant, mux unbounded there;
+BMC z3 0.09 s / cvc5 3.37 s and z3 0.04 s / cvc5 0.06 s).
+Their slice-index invariants `mux <= 1` / `mux <= 3` are
+proven inductive (base/step/safety UNSAT both solvers,
+~0.04 s/leg) and join the G3 invariant rows. SeqPlruCL
+and SetAssocLruCL are **Unknown, tabled**: auto-invariant
+base and step prove (step z3 1.01 s / cvc5 4.54 s and
+z3 0.71 s / cvc5 3.60 s), the safety leg times out on
+both engines at the 20 s cap — the same helper-unroll
+class as PseudoLruCL/TrueLruCL. Their `assert` obligation
+is the documented caller precondition `set < SETS`
+(random legal stimulus fires assert/oob exactly as an
+out-of-range caller would; named in the generic-stepping
+allowlist, not weakened). No SAT finding on the admitted
+set beyond that named precondition class.
+
+Corpus safety counts move: proven inductive 11, BMC-6
+clean 33 -> 35, BMC SAT genuine 1 (`IncrStage`), Unknown
+10 -> 12 (adding SeqPlruCL, SetAssocLruCL), refused 1;
+total 60.

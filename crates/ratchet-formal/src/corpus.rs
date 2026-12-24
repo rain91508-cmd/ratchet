@@ -350,7 +350,7 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     for (k, v) in [("req", 4), ("slots", 3), ("sel_mark", 4), ("taken", 4)] {
         c = c.field_len(k, v);
     }
-    c.config_value("policy", "ArbPolicy::FixedPriority")
+    let c = c.config_value("policy", "ArbPolicy::FixedPriority")
         .config_value("base", "0")
         .config_value("limit", "16")
         .config_value("param", "0")
@@ -365,7 +365,30 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
         .config_value(
             "imem",
             "[Instr { op: Op::Halt, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; 16]",
-        )
+        );
+    // Corpus admission 4 (2026-12-24): per-component
+    // specializations for the stdlib leftovers. DownConverterCL
+    // mirrors UpConverterCL (8 -> 16, RATIO=2) in the down
+    // direction (FROM = TO * RATIO); UnpackCL rides the corpus
+    // defaults (T = P = u64, N = 4, REVERSE = false, the PackCL
+    // family size); SeqPlruCL matches the stdlib directed test
+    // (SETS = 4, WAYS = 4); SetAssocLruCL matches the stdlib
+    // directed test shape (SETS = 2, WAYS = 4, LANES = 3) at
+    // PLRU = false, the corpus bool-parameter convention (the
+    // TrueLRU fold; PLRU policy is covered by SeqPlruCL /
+    // PseudoLruCL). Proofs are about exactly these
+    // specializations. Overrides are per-name so no existing
+    // corpus encoding gains parameters it does not declare.
+    match name {
+        "DownConverterCL" => c.const_param("FROM", 16).const_param("TO", 8),
+        "SeqPlruCL" => c.const_param("SETS", 4),
+        "SetAssocLruCL" => c
+            .const_param("SETS", 2)
+            .const_param("LANES", 3)
+            .bool_param("PLRU", false)
+            .field_len("lane_req", 3),
+        _ => c,
+    }
 }
 
 pub const STDLIB_CORPUS: &[CorpusEntry] = &[
@@ -401,6 +424,8 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "GearboxCL", file: "gearbox" },
     CorpusEntry { name: "PackCL", file: "gearbox" },
     CorpusEntry { name: "UpConverterCL", file: "gearbox" },
+    CorpusEntry { name: "DownConverterCL", file: "gearbox" },
+    CorpusEntry { name: "UnpackCL", file: "gearbox" },
     CorpusEntry { name: "PrimLfsrCL", file: "lfsr" },
     CorpusEntry { name: "ChiselArbiterCL", file: "arbiters" },
     CorpusEntry { name: "ChiselRrArbiterCL", file: "arbiters" },
@@ -419,6 +444,8 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "TopPipelineCL", file: "pipeline" },
     CorpusEntry { name: "PseudoLruCL", file: "replacement" },
     CorpusEntry { name: "TrueLruCL", file: "replacement" },
+    CorpusEntry { name: "SeqPlruCL", file: "replacement" },
+    CorpusEntry { name: "SetAssocLruCL", file: "replacement" },
     CorpusEntry { name: "ReorderQueueCamCL", file: "replacement" },
     CorpusEntry { name: "SyncFifoCL", file: "sync_fifo" },
     CorpusEntry { name: "SyncFifoBufferedCL", file: "sync_fifo" },
