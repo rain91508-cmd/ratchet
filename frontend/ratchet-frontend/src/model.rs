@@ -45,6 +45,7 @@ pub struct EnumDef {
     pub name: String,
     pub variants: Vec<String>,
     pub variant_fields: BTreeMap<String, Vec<Ty>>,
+    pub variant_named: BTreeMap<String, bool>,
     pub rust_path: String,
     pub is_generic: bool,
     pub type_params: Vec<String>,
@@ -160,13 +161,14 @@ pub struct Model {
     pub payload_struct_items: Vec<syn::ItemStruct>,
     pub payload_enum_items: Vec<syn::ItemEnum>,
     pub component_struct_items: Vec<syn::ItemStruct>,
-    pub const_items: Vec<syn::ItemConst>,
+    pub const_items: Vec<(String, syn::ItemConst)>,
     pub type_items: Vec<syn::ItemType>,
     pub plain_fns: Vec<syn::ItemFn>,
     pub inline_mods: Vec<syn::ItemMod>,
     pub helper_fns: BTreeMap<String, HelperDef>,
     pub helper_overloads: BTreeMap<String, Vec<HelperDef>>,
     pub module_items: Vec<(Vec<String>, syn::Item)>,
+    pub module_maps: HashMap<Vec<String>, HashMap<String, String>>,
     pub pure_paths: HashSet<Vec<String>>,
     pub generic_structs: BTreeMap<String, GenericStructInfo>,
     pub type_aliases: HashMap<String, String>,
@@ -194,6 +196,17 @@ fn has_attr(attrs: &[syn::Attribute], name: &str) -> bool {
     attrs
         .iter()
         .any(|a| a.path().segments.last().map(|s| s.ident == name).unwrap_or(false))
+}
+
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if !a.path().is_ident("cfg") {
+            return false;
+        }
+        let syn::Meta::List(l) = &a.meta else { return false; };
+        let text = l.tokens.to_string();
+        text.contains("test")
+    })
 }
 
 fn type_name(ty: &syn::Type) -> Option<String> {
@@ -570,6 +583,9 @@ fn collect_mod_items(
     for item in items {
         match item {
             syn::Item::Mod(m) => {
+                if is_cfg_test(&m.attrs) {
+                    continue;
+                }
                 let name = m.ident.to_string();
                 let mut child = prefix.to_vec();
                 child.push(name.clone());
@@ -577,7 +593,8 @@ fn collect_mod_items(
                     if has_attr(&m.attrs, "cl_pure") {
                         pure_paths.insert(child.clone());
                     }
-                    collect_mod_items(sub_items, recurse_mods, seen, &child, mod_dir, out, pure_paths, source_hash, source_files)?;
+                    let child_dir = mod_dir.join(&name);
+                    collect_mod_items(sub_items, recurse_mods, seen, &child, &child_dir, out, pure_paths, source_hash, source_files)?;
                 } else if recurse_mods {
                     let cand1 = mod_dir.join(format!("{name}.rs"));
                     let cand2 = mod_dir.join(&name).join("mod.rs");
@@ -597,7 +614,23 @@ fn collect_mod_items(
                     out.push((prefix.to_vec(), syn::Item::Mod(m)));
                 }
             }
-            other => out.push((prefix.to_vec(), other)),
+            other => {
+                let attrs: &[syn::Attribute] = match &other {
+                    syn::Item::Fn(f) => &f.attrs,
+                    syn::Item::Struct(s) => &s.attrs,
+                    syn::Item::Enum(e) => &e.attrs,
+                    syn::Item::Const(c) => &c.attrs,
+                    syn::Item::Type(t) => &t.attrs,
+                    syn::Item::Impl(i) => &i.attrs,
+                    syn::Item::Trait(t) => &t.attrs,
+                    syn::Item::Use(u) => &u.attrs,
+                    _ => &[],
+                };
+                if is_cfg_test(attrs) || has_attr(attrs, "test") {
+                    continue;
+                }
+                out.push((prefix.to_vec(), other));
+            }
         }
     }
     Ok(())
@@ -929,6 +962,98 @@ fn specialize_generic_structs(
     }
 }
 
+
+fn resolve_use_module(path: &[String], current: &[String]) -> Option<(Vec<String>, String)> {
+    if path.is_empty() {
+        return None;
+    }
+    let mut segs = path.to_vec();
+    let name = segs.pop()?;
+    let mut module: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    match segs.get(0).map(|s| s.as_str()) {
+        Some("crate") => {
+            i = 1;
+        }
+        Some("self") => {
+            module = current.to_vec();
+            i = 1;
+        }
+        Some("super") => {
+            module = current.to_vec();
+            while segs.get(i).map(|s| s.as_str()) == Some("super") {
+                module.pop();
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    module.extend(segs[i..].iter().cloned());
+    Some((module, name))
+}
+
+fn collect_use_names(
+    tree: &syn::UseTree,
+    prefix: &[String],
+    current: &[String],
+    def_keys: &HashMap<(Vec<String>, String), String>,
+    module_defs: &HashMap<Vec<String>, HashMap<String, String>>,
+    out: &mut HashMap<String, String>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            let mut next = prefix.to_vec();
+            next.push(p.ident.to_string());
+            collect_use_names(&p.tree, &next, current, def_keys, module_defs, out);
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.to_vec();
+            full.push(n.ident.to_string());
+            if let Some((module, name)) = resolve_use_module(&full, current) {
+                if let Some(key) = def_keys.get(&(module.clone(), name.clone())) {
+                    out.insert(name, key.clone());
+                } else if let Some(defs) = module_defs.get(&module) {
+                    if let Some(key) = defs.get(&name) {
+                        out.insert(name, key.clone());
+                    }
+                }
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.to_vec();
+            full.push(r.ident.to_string());
+            if let Some((module, name)) = resolve_use_module(&full, current) {
+                if let Some(key) = def_keys.get(&(module.clone(), name.clone())) {
+                    out.insert(r.rename.to_string(), key.clone());
+                } else if let Some(defs) = module_defs.get(&module) {
+                    if let Some(key) = defs.get(&name) {
+                        out.insert(r.rename.to_string(), key.clone());
+                    }
+                }
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if let Some((module, _)) = resolve_use_module(prefix, current) {
+                if let Some(defs) = module_defs.get(&module) {
+                    for (k, v) in defs {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                collect_use_names(t, prefix, current, def_keys, module_defs, out);
+            }
+        }
+    }
+}
+
+fn set_module_map(module_maps: &HashMap<Vec<String>, HashMap<String, String>>, path: &[String]) {
+    let map = module_maps.get(path).cloned().unwrap_or_default();
+    crate::types::set_name_map(map);
+}
+
 fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, String> {
     let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
     let mut pure_paths: HashSet<Vec<String>> = HashSet::new();
@@ -939,11 +1064,11 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut pure_paths, &mut source_hash, &mut source_files)?;
     }
 
-    let mut struct_items: Vec<syn::ItemStruct> = Vec::new();
-    let mut enum_items: Vec<syn::ItemEnum> = Vec::new();
-    let mut const_items: Vec<syn::ItemConst> = Vec::new();
+    let mut struct_items: Vec<(Vec<String>, syn::ItemStruct)> = Vec::new();
+    let mut enum_items: Vec<(Vec<String>, syn::ItemEnum)> = Vec::new();
+    let mut const_items: Vec<(Vec<String>, syn::ItemConst)> = Vec::new();
     let mut const_paths: BTreeMap<String, String> = BTreeMap::new();
-    let mut type_items: Vec<syn::ItemType> = Vec::new();
+    let mut type_items: Vec<(Vec<String>, syn::ItemType)> = Vec::new();
     let mut plain_fns: Vec<syn::ItemFn> = Vec::new();
     let inline_mods: Vec<syn::ItemMod> = Vec::new();
     let mut raw_helpers: Vec<(Option<String>, syn::ItemFn)> = Vec::new();
@@ -964,13 +1089,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 let name = s.ident.to_string();
                 struct_names.insert(name.clone());
                 item_paths.entry(name).or_insert_with(|| path.clone());
-                struct_items.push(s.clone());
+                struct_items.push((path.clone(), s.clone()));
             }
             syn::Item::Enum(e) => {
                 let name = e.ident.to_string();
                 enum_names.insert(name.clone());
                 item_paths.entry(name).or_insert_with(|| path.clone());
-                enum_items.push(e.clone());
+                enum_items.push((path.clone(), e.clone()));
             }
             syn::Item::Const(c) => {
                 let cname = c.ident.to_string();
@@ -980,9 +1105,9 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     format!("crate::{}::{}", path.join("::"), cname)
                 };
                 const_paths.insert(cname, cpath);
-                const_items.push(c.clone());
+                const_items.push((path.clone(), c.clone()));
             }
-            syn::Item::Type(t) => type_items.push(t.clone()),
+            syn::Item::Type(t) => type_items.push((path.clone(), t.clone())),
             syn::Item::Fn(f) => {
                 if has_attr(&f.attrs, "spec") {
                     spec_fns.push(f.clone());
@@ -1017,8 +1142,10 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         }
     }
 
+    let plain_type_items: Vec<syn::ItemType> = type_items.iter().map(|(_, t)| t.clone()).collect();
+    crate::types::set_type_aliases(&plain_type_items);
     let mut type_aliases: HashMap<String, String> = HashMap::new();
-    for t in &type_items {
+    for (_, t) in &type_items {
         if let syn::Type::Path(tp) = &*t.ty {
             if let Some(seg) = tp.path.segments.last() {
                 type_aliases.insert(t.ident.to_string(), seg.ident.to_string());
@@ -1026,8 +1153,90 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         }
     }
 
+    // Module-aware name resolution: qualify struct/enum names that are
+    // defined in more than one module, and map each module's local names
+    // (definitions + `use` imports) to those unique keys.
+    let mut def_counts: HashMap<String, usize> = HashMap::new();
+    for (_, s) in &struct_items {
+        *def_counts.entry(s.ident.to_string()).or_default() += 1;
+    }
+    for (_, e) in &enum_items {
+        *def_counts.entry(e.ident.to_string()).or_default() += 1;
+    }
+    let mut def_keys: HashMap<(Vec<String>, String), String> = HashMap::new();
+    let mut module_defs: HashMap<Vec<String>, HashMap<String, String>> = HashMap::new();
+    for (path, s) in &struct_items {
+        let name = s.ident.to_string();
+        let key = if def_counts.get(&name).copied().unwrap_or(0) > 1 {
+            if path.is_empty() { name.clone() } else { format!("{}::{}", path.join("::"), name) }
+        } else {
+            name.clone()
+        };
+        def_keys.insert((path.clone(), name.clone()), key.clone());
+        module_defs.entry(path.clone()).or_default().insert(name, key);
+    }
+    for (path, e) in &enum_items {
+        let name = e.ident.to_string();
+        let key = if def_counts.get(&name).copied().unwrap_or(0) > 1 {
+            if path.is_empty() { name.clone() } else { format!("{}::{}", path.join("::"), name) }
+        } else {
+            name.clone()
+        };
+        def_keys.insert((path.clone(), name.clone()), key.clone());
+        module_defs.entry(path.clone()).or_default().insert(name, key);
+    }
+    for (path, c) in &const_items {
+        module_defs.entry(path.clone()).or_default().insert(c.ident.to_string(), c.ident.to_string());
+    }
+    for (path, t) in &type_items {
+        module_defs.entry(path.clone()).or_default().insert(t.ident.to_string(), t.ident.to_string());
+    }
+    let mut module_imports: HashMap<Vec<String>, HashMap<String, String>> = HashMap::new();
+    for (path, item) in &module_items {
+        if let syn::Item::Use(u) = item {
+            let mut out = HashMap::new();
+            collect_use_names(&u.tree, &[], path, &def_keys, &module_defs, &mut out);
+            let entry = module_imports.entry(path.clone()).or_default();
+            for (k, v) in out {
+                entry.insert(k, v);
+            }
+        }
+    }
+    let mut module_maps: HashMap<Vec<String>, HashMap<String, String>> = HashMap::new();
+    let mut all_paths: HashSet<Vec<String>> = HashSet::new();
+    for (path, _) in &module_items {
+        all_paths.insert(path.clone());
+    }
+    for path in all_paths {
+        let mut map: HashMap<String, String> = HashMap::new();
+        if let Some(imports) = module_imports.get(&path) {
+            for (k, v) in imports {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(defs) = module_defs.get(&path) {
+            for (k, v) in defs {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        module_maps.insert(path, map);
+    }
+
+    let mut struct_names: HashSet<String> = HashSet::new();
+    let mut enum_names: HashSet<String> = HashSet::new();
+    for (path, s) in &struct_items {
+        if let Some(k) = def_keys.get(&(path.clone(), s.ident.to_string())) {
+            struct_names.insert(k.clone());
+        }
+    }
+    for (path, e) in &enum_items {
+        if let Some(k) = def_keys.get(&(path.clone(), e.ident.to_string())) {
+            enum_names.insert(k.clone());
+        }
+    }
+
     let mut generic_structs: BTreeMap<String, GenericStructInfo> = BTreeMap::new();
-    for s in &struct_items {
+    for (path, s) in &struct_items {
         if has_attr(&s.attrs, "cl_component") {
             continue;
         }
@@ -1036,25 +1245,51 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
             continue;
         }
         let mut params = Vec::new();
+        let mut defaults = Vec::new();
         for p in &s.generics.params {
             match p {
-                syn::GenericParam::Type(t) => params.push((false, t.ident.to_string())),
-                syn::GenericParam::Const(c) => params.push((true, c.ident.to_string())),
+                syn::GenericParam::Type(t) => {
+                    params.push((false, t.ident.to_string()));
+                    defaults.push(None);
+                }
+                syn::GenericParam::Const(c) => {
+                    params.push((true, c.ident.to_string()));
+                    defaults.push(c.default.clone());
+                }
                 _ => {}
             }
         }
-        generic_structs.insert(s.ident.to_string(), GenericStructInfo { params, is_enum: false });
+        let key = def_keys
+            .get(&(path.clone(), s.ident.to_string()))
+            .cloned()
+            .unwrap_or_else(|| s.ident.to_string());
+        generic_structs.insert(
+            key,
+            GenericStructInfo { params, defaults, is_enum: false },
+        );
     }
 
     let mut consts: BTreeMap<String, ConstDef> = BTreeMap::new();
     let mut const_vals: HashMap<String, i128> = HashMap::new();
-    for c in &const_items {
-        let name = c.ident.to_string();
-        if let Ok(v) = eval_const_int(&c.expr, &const_vals) {
-            const_vals.insert(name.clone(), v);
+    for _ in 0..const_items.len().max(1) {
+        let mut changed = false;
+        for (_, c) in &const_items {
+            let name = c.ident.to_string();
+            if const_vals.contains_key(&name) {
+                continue;
+            }
+            if let Ok(v) = eval_const_int(&c.expr, &const_vals) {
+                const_vals.insert(name.clone(), v);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
-    for c in &const_items {
+    let mut const_defs: Vec<(Vec<String>, String, ConstDef)> = Vec::new();
+    for (path, c) in &const_items {
+        set_module_map(&module_maps, path);
         let name = c.ident.to_string();
         let ty = resolve_type_with_generics(
             &c.ty,
@@ -1068,58 +1303,140 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         )
         .unwrap_or(Ty::Unknown);
         let value = const_vals.get(&name).copied().unwrap_or(0);
+        const_defs.push((path.clone(), name.clone(), ConstDef { name: name.clone(), ty: ty.clone(), value }));
         consts.insert(name.clone(), ConstDef { name, ty, value });
     }
 
-    let mut enums: BTreeMap<String, EnumDef> = BTreeMap::new();
-    let mut all_enum_items: Vec<(Vec<String>, syn::ItemEnum)> = Vec::new();
-    for e in &enum_items {
-        let path = item_paths.get(&e.ident.to_string()).cloned().unwrap_or_default();
-        all_enum_items.push((path, e.clone()));
+    // Qualify duplicate non-scalar consts (e.g. two `TRANSLATE_REQ_EMPTY`
+    // values with different struct types) so each module gets its own
+    // wrapper and type.
+    let mut const_counts: HashMap<String, usize> = HashMap::new();
+    for (_, c) in &const_items {
+        *const_counts.entry(c.ident.to_string()).or_default() += 1;
     }
-    for (path, e) in &all_enum_items {
+    let mut const_non_scalar: HashSet<String> = HashSet::new();
+    for (_, name, cd) in &const_defs {
+        if !cd.ty.is_scalar() {
+            const_non_scalar.insert(name.clone());
+        }
+    }
+    let mut const_keys: HashMap<(Vec<String>, String), String> = HashMap::new();
+    for (path, c) in &const_items {
+        let name = c.ident.to_string();
+        let key = if const_counts.get(&name).copied().unwrap_or(0) > 1
+            && const_non_scalar.contains(&name)
+            && !path.is_empty()
+        {
+            format!("{}::{}", path.join("::"), name)
+        } else {
+            name.clone()
+        };
+        const_keys.insert((path.clone(), name), key);
+    }
+    let mut new_consts: BTreeMap<String, ConstDef> = BTreeMap::new();
+    let mut new_const_paths: BTreeMap<String, String> = BTreeMap::new();
+    for (path, name, cd) in &const_defs {
+        let key = const_keys
+            .get(&(path.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| name.clone());
+        let mut cd2 = cd.clone();
+        cd2.name = key.clone();
+        new_consts.insert(key.clone(), cd2);
+        let cpath = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("crate::{}::{}", path.join("::"), name)
+        };
+        new_const_paths.insert(key.clone(), cpath);
+        module_defs
+            .entry(path.clone())
+            .or_default()
+            .insert(name.clone(), key);
+    }
+    consts = new_consts;
+    const_paths = new_const_paths;
+    // Rebuild imports/maps so references to qualified consts resolve.
+    module_imports.clear();
+    for (path, item) in &module_items {
+        if let syn::Item::Use(u) = item {
+            let mut out = HashMap::new();
+            collect_use_names(&u.tree, &[], path, &def_keys, &module_defs, &mut out);
+            let entry = module_imports.entry(path.clone()).or_default();
+            for (k, v) in out {
+                entry.insert(k, v);
+            }
+        }
+    }
+    module_maps.clear();
+    let mut all_paths2: HashSet<Vec<String>> = HashSet::new();
+    for (path, _) in &module_items {
+        all_paths2.insert(path.clone());
+    }
+    for path in all_paths2 {
+        let mut map: HashMap<String, String> = HashMap::new();
+        if let Some(imports) = module_imports.get(&path) {
+            for (k, v) in imports {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(defs) = module_defs.get(&path) {
+            for (k, v) in defs {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        module_maps.insert(path, map);
+    }
+
+    let mut enums: BTreeMap<String, EnumDef> = BTreeMap::new();
+    for (path, e) in &enum_items {
+        set_module_map(&module_maps, path);
         let name = e.ident.to_string();
+        let key = def_keys
+            .get(&(path.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| name.clone());
         let (type_params, const_params) = generic_params(&e.generics);
         let tp_set: HashSet<String> = type_params.iter().cloned().collect();
         let cp_set: HashSet<String> = const_params.iter().cloned().collect();
         let is_generic = !type_params.is_empty() || !const_params.is_empty();
         let mut variants = Vec::new();
         let mut variant_fields: BTreeMap<String, Vec<Ty>> = BTreeMap::new();
+        let mut variant_named: BTreeMap<String, bool> = BTreeMap::new();
         let mut ok = true;
         for v in &e.variants {
             let vname = v.ident.to_string();
             let mut fields = Vec::new();
-            match &v.fields {
-                syn::Fields::Unit => {}
-                syn::Fields::Unnamed(fs) => {
-                    for f in &fs.unnamed {
-                        match resolve_type_with_generics(
-                            &f.ty,
-                            &const_vals,
-                            &struct_names,
-                            &enum_names,
-                            Some(&name),
-                            &tp_set,
-                            &cp_set,
-                            &generic_structs,
-                        ) {
-                            Ok(t) => fields.push(t),
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
+            let named = matches!(v.fields, syn::Fields::Named(_));
+            let field_iter: Vec<&syn::Field> = match &v.fields {
+                syn::Fields::Unit => Vec::new(),
+                syn::Fields::Unnamed(fs) => fs.unnamed.iter().collect(),
+                syn::Fields::Named(fs) => fs.named.iter().collect(),
+            };
+            for f in field_iter {
+                match resolve_type_with_generics(
+                    &f.ty,
+                    &const_vals,
+                    &struct_names,
+                    &enum_names,
+                    Some(&name),
+                    &tp_set,
+                    &cp_set,
+                    &generic_structs,
+                ) {
+                    Ok(t) => fields.push(t),
+                    Err(_) => {
+                        ok = false;
+                        break;
                     }
-                }
-                syn::Fields::Named(_) => {
-                    ok = false;
                 }
             }
             if !ok {
                 break;
             }
             variants.push(vname.clone());
-            variant_fields.insert(vname, fields);
+            variant_fields.insert(vname.clone(), fields);
+            variant_named.insert(vname, named);
         }
         if ok {
             let rust_path = if path.is_empty() {
@@ -1128,11 +1445,12 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 format!("crate::{}::{}", path.join("::"), name)
             };
             enums.insert(
-                name.clone(),
+                key.clone(),
                 EnumDef {
-                    name: name.clone(),
+                    name: key.clone(),
                     variants,
                     variant_fields,
+                    variant_named,
                     rust_path,
                     is_generic,
                     type_params: type_params.clone(),
@@ -1140,14 +1458,24 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
             );
             if is_generic {
                 let mut params = Vec::new();
+                let mut defaults = Vec::new();
                 for p in &e.generics.params {
                     match p {
-                        syn::GenericParam::Type(t) => params.push((false, t.ident.to_string())),
-                        syn::GenericParam::Const(c) => params.push((true, c.ident.to_string())),
+                        syn::GenericParam::Type(t) => {
+                            params.push((false, t.ident.to_string()));
+                            defaults.push(None);
+                        }
+                        syn::GenericParam::Const(c) => {
+                            params.push((true, c.ident.to_string()));
+                            defaults.push(c.default.clone());
+                        }
                         _ => {}
                     }
                 }
-                generic_structs.insert(name, GenericStructInfo { params, is_enum: true });
+                generic_structs.insert(
+                    name,
+                    GenericStructInfo { params, defaults, is_enum: true },
+                );
             }
         }
     }
@@ -1157,13 +1485,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut supported_enum_items: Vec<syn::ItemEnum> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 
-    let mut all_struct_items: Vec<(Vec<String>, syn::ItemStruct)> = Vec::new();
-    for s in &struct_items {
-        let path = item_paths.get(&s.ident.to_string()).cloned().unwrap_or_default();
-        all_struct_items.push((path, s.clone()));
-    }
-    for (path, s) in &all_struct_items {
+    for (path, s) in &struct_items {
+        set_module_map(&module_maps, path);
         let name = s.ident.to_string();
+        let key = def_keys
+            .get(&(path.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| name.clone());
         let is_component = has_attr(&s.attrs, "cl_component");
         let (type_params, const_params) = generic_params(&s.generics);
         let tp_set: HashSet<String> = type_params.iter().cloned().collect();
@@ -1181,7 +1509,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 &const_vals,
                 &struct_names,
                 &enum_names,
-                Some(&name),
+                Some(&key),
                 &tp_set,
                 &cp_set,
                 &generic_structs,
@@ -1210,10 +1538,11 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         } else {
             format!("crate::{}::{}", path.join("::"), name)
         };
+        item_paths.insert(key.clone(), path.clone());
         structs.insert(
-            name.clone(),
+            key.clone(),
             StructDef {
-                name: name.clone(),
+                name: key.clone(),
                 is_component,
                 fields,
                 rust_name: rust_name_for(&name, &s.generics),
@@ -1229,8 +1558,12 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         }
     }
 
-    for e in &enum_items {
-        if enums.contains_key(&e.ident.to_string()) {
+    for (path, e) in &enum_items {
+        let key = def_keys
+            .get(&(path.clone(), e.ident.to_string()))
+            .cloned()
+            .unwrap_or_else(|| e.ident.to_string());
+        if enums.contains_key(&key) {
             supported_enum_items.push(e.clone());
         }
     }
@@ -1238,9 +1571,14 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
 
     let supported_struct_names: HashSet<String> = structs.keys().cloned().collect();
     let mut component_skipped: Vec<String> = Vec::new();
-    for s in &struct_items {
+    for (path, s) in &struct_items {
+        set_module_map(&module_maps, path);
         let name = s.ident.to_string();
-        if !structs.get(&name).map(|d| d.is_component).unwrap_or(false) {
+        let key = def_keys
+            .get(&(path.clone(), name.clone()))
+            .cloned()
+            .unwrap_or_else(|| name.clone());
+        if !structs.get(&key).map(|d| d.is_component).unwrap_or(false) {
             continue;
         }
         let (type_params, const_params) = generic_params(&s.generics);
@@ -1261,7 +1599,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 &const_vals,
                 &supported_struct_names,
                 &enum_names,
-                Some(&name),
+                Some(&key),
                 &tp_set,
                 &cp_set,
                 &generic_structs,
@@ -1282,8 +1620,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
             });
         }
         if !ok {
-            component_skipped.push(name);
-        } else if let Some(sd) = structs.get_mut(&name) {
+            component_skipped.push(key);
+        } else if let Some(sd) = structs.get_mut(&key) {
             sd.fields = fields;
         }
     }
@@ -1324,9 +1662,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
             supported_names.insert(name.clone());
         }
     }
-    for s in &struct_items {
+    for (path, s) in &struct_items {
         let name = s.ident.to_string();
-        if structs.get(&name).map(|d| d.is_component).unwrap_or(false) {
+        let key = def_keys
+            .get(&(path.clone(), name))
+            .cloned()
+            .unwrap_or_else(|| s.ident.to_string());
+        if structs.get(&key).map(|d| d.is_component).unwrap_or(false) {
             component_struct_items.push(s.clone());
         }
     }
@@ -1335,6 +1677,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         if !sd.is_component {
             continue;
         }
+        let comp_map_path = item_paths.get(name).cloned().unwrap_or_default();
+        set_module_map(&module_maps, &comp_map_path);
         let (type_params, const_params) = generic_params(&sd.generics);
         let tp_set: HashSet<String> = type_params.iter().cloned().collect();
         let cp_set: HashSet<String> = const_params.iter().cloned().collect();
@@ -1621,9 +1965,14 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut instantiations: Vec<Instantiation> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut handles: Vec<syn::Type> = Vec::new();
-    for s in &struct_items {
+    for (path, s) in &struct_items {
+        set_module_map(&module_maps, path);
         let name = s.ident.to_string();
-        if !components.contains_key(&name) {
+        let key = def_keys
+            .get(&(path.clone(), name))
+            .cloned()
+            .unwrap_or_else(|| s.ident.to_string());
+        if !components.contains_key(&key) {
             continue;
         }
         for f in &s.fields {
@@ -2179,13 +2528,23 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         payload_struct_items: supported_struct_items,
         payload_enum_items: supported_enum_items,
         component_struct_items,
-        const_items,
-        type_items,
+        const_items: const_items
+            .iter()
+            .map(|(path, c)| {
+                let key = const_keys
+                    .get(&(path.clone(), c.ident.to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| c.ident.to_string());
+                (key, c.clone())
+            })
+            .collect(),
+        type_items: type_items.iter().map(|(_, t)| t.clone()).collect(),
         plain_fns,
         inline_mods,
         helper_fns,
         helper_overloads,
         module_items,
+        module_maps,
         pure_paths,
         generic_structs,
         type_aliases,

@@ -38,6 +38,15 @@ const FAULT_SUB_OVERFLOW: i32 = 3002;
 const FAULT_MUL_OVERFLOW: i32 = 3003;
 const FAULT_DIV_ZERO: i32 = 3004;
 const FAULT_DIV_OVERFLOW: i32 = 3005;
+
+fn const_lookup<'a>(shared: &'a Shared, name: &str) -> Option<&'a crate::model::ConstDef> {
+    let key = crate::types::resolve_name(name);
+    shared
+        .model
+        .consts
+        .get(&key)
+        .or_else(|| shared.model.consts.get(name))
+}
 const FAULT_REM_ZERO: i32 = 3006;
 const FAULT_REM_OVERFLOW: i32 = 3007;
 const FAULT_NEG_OVERFLOW: i32 = 3008;
@@ -208,7 +217,7 @@ fn bits_width_from_seg(
                             let id = tp.path.segments[0].ident.to_string();
                             if let Some(v) = state.const_values.get(&id) {
                                 ArrayLen::Const(*v as usize)
-                            } else if let Some(c) = shared.model.consts.get(&id) {
+                            } else if let Some(c) = const_lookup(shared, &id) {
                                 ArrayLen::Const(c.value as usize)
                             } else {
                                 return Err(format!("unknown Bits width `{id}`"));
@@ -251,7 +260,7 @@ fn method_turbofish_const(
                     let id = tp.path.segments[0].ident.to_string();
                     if let Some(v) = state.const_values.get(&id) {
                         ArrayLen::Const(*v as usize)
-                    } else if let Some(c) = shared.model.consts.get(&id) {
+                    } else if let Some(c) = const_lookup(shared, &id) {
                         ArrayLen::Const(c.value as usize)
                     } else {
                         return Err(format!("unknown const `{id}` in method turbofish"));
@@ -1550,7 +1559,7 @@ fn lower_path(
                 kind: ValKind::Scalar(val),
             });
         }
-        if let Some(c) = shared.model.consts.get(&name) {
+        if let Some(c) = const_lookup(shared, &name) {
             let ty = rewrite_ty_struct_insts(&c.ty, &shared.model.structs);
             if ty.is_scalar() {
                 let v = emit_iconst(builder, &ty, c.value)?;
@@ -1560,7 +1569,7 @@ fn lower_path(
                 });
             }
             let addr = alloc_local(builder, state, &ty, shared.model)?;
-            let fname = format!("__cl_const_{name}");
+            let fname = format!("__cl_const_{}", crate::layouts::sanitize(&crate::types::resolve_name(&name)));
             let _ = call_extern(
                 builder,
                 module,
@@ -2667,7 +2676,7 @@ fn infer_expr_ty(
                     let _ = v;
                     return Some(ty);
                 }
-                if let Some(c) = shared.model.consts.get(&name) {
+                if let Some(c) = const_lookup(shared, &name) {
                     return Some(c.ty.clone());
                 }
             }
@@ -3167,7 +3176,7 @@ fn lower_call(
                                                 let id = tp.path.segments[0].ident.to_string();
                                                 if let Some(v) = state.const_values.get(&id) {
                                                     *v
-                                                } else if let Some(c) = shared.model.consts.get(&id) {
+                                                } else if let Some(c) = const_lookup(shared, &id) {
                                                     c.value
                                                 } else {
                                                     return Err(format!(
@@ -6475,6 +6484,11 @@ fn compile_helper_fn(
         drain_iters: vec![HashMap::new()],
         loops: Vec::new(),
     };
+    if let Some(m) = shared.model.module_maps.get(&state.module_path) {
+        crate::types::set_name_map(m.clone());
+    } else {
+        crate::types::set_name_map(HashMap::new());
+    }
     for ((aname, aty), aptr) in concrete_args.iter().zip(arg_ptrs.iter()) {
         if matches!(aty, Ty::Ref(_) | Ty::RefMut(_)) {
             let slot = alloc_local(&mut builder, &mut state, aty, shared.model)?;
@@ -6899,6 +6913,11 @@ fn compile_action(
         drain_iters: vec![HashMap::new()],
         loops: Vec::new(),
     };
+    if let Some(m) = shared.model.module_maps.get(&state.module_path) {
+        crate::types::set_name_map(m.clone());
+    } else {
+        crate::types::set_name_map(HashMap::new());
+    }
     state.bind(
         "self".to_string(),
         Local {

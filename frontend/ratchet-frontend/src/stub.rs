@@ -34,8 +34,8 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-const MANIFEST_VERSION: u32 = 1;
-const STUB_MODULE_CACHE_VERSION: &str = "1";
+const MANIFEST_VERSION: u32 = 2;
+const STUB_MODULE_CACHE_VERSION: &str = "2";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -1021,16 +1021,21 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
 
 fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
-    for c in &model.const_items {
-        let name = c.ident.to_string();
+    let mut emitted_consts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (name, _c) in &model.const_items {
+        let name = name.clone();
+        if !emitted_consts.insert(name.clone()) {
+            continue;
+        }
         let Some(cd) = model.consts.get(&name) else { continue; };
         if cd.ty.is_scalar() {
             continue;
         }
         let rt = rust_type(&cd.ty, &model.structs);
         let path = model.const_paths.get(&name).cloned().unwrap_or_else(|| name.clone());
+        let sym = crate::layouts::sanitize(&name);
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_const_{name}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rt}) = {path}; }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rt}) = {path}; }}\n}}\n\n"
         ));
     }
     s.push_str(
@@ -1574,8 +1579,11 @@ pub extern "C" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{
                 if let Some(ed) = ed {
                     for (i, v) in ed.variants.iter().enumerate() {
                         let fields = ed.variant_fields.get(v).map(|f| f.len()).unwrap_or(0);
+                        let named = ed.variant_named.get(v).copied().unwrap_or(false);
                         let pat = if fields == 0 {
                             format!("{eexpr}::{v}")
+                        } else if named {
+                            format!("{eexpr}::{v} {{ .. }}")
                         } else {
                             format!("{eexpr}::{v}({})", vec!["_"; fields].join(", "))
                         };
@@ -1932,7 +1940,10 @@ fn emit_source_item(
                 if let syn::Type::Path(tp) = &*imp.self_ty {
                     if let Some(seg) = tp.path.segments.last() {
                         let n = seg.ident.to_string();
-                        if !model.structs.contains_key(&n) {
+                        let has_struct_item = model.module_items.iter().any(|(_, it)| {
+                            matches!(it, syn::Item::Struct(s) if s.ident == n)
+                        });
+                        if !model.structs.contains_key(&n) && !has_struct_item {
                             return Ok(());
                         }
                         if model.components.contains_key(&n) && component_has_missing(model, &n) {
@@ -1999,6 +2010,9 @@ fn patch_pure_impl(
         let syn::ImplItem::Fn(f) = item else {
             continue;
         };
+        if f.sig.constness.is_some() {
+            continue;
+        }
         if !f.sig.generics.params.is_empty() {
             continue;
         }
@@ -2061,6 +2075,7 @@ fn patch_pure_impl(
                 unsafe { out.assume_init() }
             }),
         };
+        f.sig.constness = None;
         f.block = body;
     }
 }
@@ -2070,6 +2085,9 @@ fn patch_generic_pure_fn(
     module_str: &str,
     cg: &codegen::CodegenOutput,
 ) {
+    if f.sig.constness.is_some() {
+        return;
+    }
     let mut const_params: Vec<String> = Vec::new();
     for p in &f.sig.generics.params {
         match p {
@@ -2168,6 +2186,7 @@ fn patch_generic_pure_fn(
         return;
     }
     stmts.extend(orig.stmts.into_iter());
+    f.sig.constness = None;
     f.block = syn::parse_quote!({ #(#stmts)* });
 }
 
@@ -2189,6 +2208,9 @@ fn patch_pure_module(
         let syn::Item::Fn(f) = item else {
             continue;
         };
+        if f.sig.constness.is_some() {
+            continue;
+        }
         if !f.sig.generics.params.is_empty() {
             patch_generic_pure_fn(f, &module_str, cg);
             continue;
@@ -2246,6 +2268,7 @@ fn patch_pure_module(
                 unsafe { out.assume_init() }
             }),
         };
+        f.sig.constness = None;
         *f.block = body;
     }
 }
@@ -2283,6 +2306,26 @@ fn build_module_item(path: &[String], model: &Model) -> syn::ItemMod {
     }
 }
 
+fn widen_fields_vis(fields: &mut syn::Fields) {
+    match fields {
+        syn::Fields::Named(named) => {
+            for f in &mut named.named {
+                if matches!(f.vis, syn::Visibility::Inherited) {
+                    f.vis = syn::parse_quote!(pub(crate));
+                }
+            }
+        }
+        syn::Fields::Unnamed(unnamed) => {
+            for f in &mut unnamed.unnamed {
+                if matches!(f.vis, syn::Visibility::Inherited) {
+                    f.vis = syn::parse_quote!(pub(crate));
+                }
+            }
+        }
+        syn::Fields::Unit => {}
+    }
+}
+
 fn widen_item_vis(item: &mut syn::Item) {
     match item {
         syn::Item::Fn(f) => {
@@ -2294,6 +2337,7 @@ fn widen_item_vis(item: &mut syn::Item) {
             if matches!(s.vis, syn::Visibility::Inherited) {
                 s.vis = syn::parse_quote!(pub(crate));
             }
+            widen_fields_vis(&mut s.fields);
         }
         syn::Item::Enum(e) => {
             if matches!(e.vis, syn::Visibility::Inherited) {
@@ -2353,6 +2397,32 @@ fn widen_module_vis(m: &mut syn::ItemMod) {
                                 f.vis = syn::parse_quote!(pub(crate));
                             }
                         }
+                    }
+                }
+                syn::Item::Struct(s) => {
+                    if matches!(s.vis, syn::Visibility::Inherited) {
+                        s.vis = syn::parse_quote!(pub(crate));
+                    }
+                    widen_fields_vis(&mut s.fields);
+                }
+                syn::Item::Enum(e) => {
+                    if matches!(e.vis, syn::Visibility::Inherited) {
+                        e.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Const(c) => {
+                    if matches!(c.vis, syn::Visibility::Inherited) {
+                        c.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Type(t) => {
+                    if matches!(t.vis, syn::Visibility::Inherited) {
+                        t.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Trait(t) => {
+                    if matches!(t.vis, syn::Visibility::Inherited) {
+                        t.vis = syn::parse_quote!(pub(crate));
                     }
                 }
                 syn::Item::Mod(nested) => widen_module_vis(nested),
@@ -2700,7 +2770,7 @@ fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<
     let stub_key = format!(
         "stub_{:016x}_{:016x}.rs",
         model.source_hash,
-        fnv1a(&format!("1|{cg_json}"))
+        fnv1a(&format!("2|{cg_json}"))
     );
     let stub_cache = cache_dir.join(&stub_key);
     let cache_hit = stub_cache.exists();

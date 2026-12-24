@@ -52,6 +52,7 @@ impl ArrayLen {
 #[derive(Clone, Debug)]
 pub struct GenericStructInfo {
     pub params: Vec<(bool, String)>,
+    pub defaults: Vec<Option<syn::Expr>>,
     pub is_enum: bool,
 }
 
@@ -88,6 +89,10 @@ pub enum Ty {
 
 impl Ty {
     pub fn key(&self) -> String {
+        self.key_raw().replace("::", "__")
+    }
+
+    fn key_raw(&self) -> String {
         match self {
             Ty::Unit => "unit".to_string(),
             Ty::Bool => "bool".to_string(),
@@ -283,6 +288,216 @@ pub fn resolve_const_arg(
     }
 }
 
+
+thread_local! {
+    static TYPE_ALIASES: std::cell::RefCell<std::collections::HashMap<String, syn::ItemType>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn set_type_aliases(items: &[syn::ItemType]) {
+    TYPE_ALIASES.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        for t in items {
+            m.insert(t.ident.to_string(), t.clone());
+        }
+    });
+}
+
+thread_local! {
+    static NAME_MAP: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub fn set_name_map(map: std::collections::HashMap<String, String>) {
+    NAME_MAP.with(|m| *m.borrow_mut() = map);
+}
+
+fn map_name(name: &str) -> String {
+    NAME_MAP.with(|m| m.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
+}
+
+pub fn resolve_name(name: &str) -> String {
+    map_name(name)
+}
+
+struct AliasSubst {
+    types: std::collections::HashMap<String, syn::Type>,
+    consts: std::collections::HashMap<String, syn::Expr>,
+}
+
+impl syn::visit_mut::VisitMut for AliasSubst {
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        if let syn::Type::Path(tp) = ty {
+            if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                let name = tp.path.segments[0].ident.to_string();
+                if let Some(t) = self.types.get(&name) {
+                    *ty = t.clone();
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
+
+    fn visit_generic_argument_mut(&mut self, arg: &mut syn::GenericArgument) {
+        if let syn::GenericArgument::Type(syn::Type::Path(tp)) = arg {
+            if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                let name = tp.path.segments[0].ident.to_string();
+                if let Some(e) = self.consts.get(&name) {
+                    *arg = syn::GenericArgument::Const(e.clone());
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_generic_argument_mut(self, arg);
+    }
+
+    fn visit_expr_mut(&mut self, e: &mut syn::Expr) {
+        if let syn::Expr::Path(p) = e {
+            if p.path.segments.len() == 1 {
+                let name = p.path.segments[0].ident.to_string();
+                if let Some(ce) = self.consts.get(&name) {
+                    *e = ce.clone();
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_expr_mut(self, e);
+    }
+}
+
+fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
+    if depth > 32 {
+        return None;
+    }
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let seg = tp.path.segments.last()?;
+    let name = seg.ident.to_string();
+    let alias = TYPE_ALIASES.with(|m| m.borrow().get(&name).cloned())?;
+    let mut subst = AliasSubst {
+        types: std::collections::HashMap::new(),
+        consts: std::collections::HashMap::new(),
+    };
+    let mut provided: Vec<syn::GenericArgument> = Vec::new();
+    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+        provided.extend(ab.args.iter().cloned());
+    }
+    let mut idx = 0usize;
+    for p in &alias.generics.params {
+        match p {
+            syn::GenericParam::Type(tp) => {
+                let arg = provided.get(idx).cloned();
+                idx += 1;
+                match arg {
+                    Some(syn::GenericArgument::Type(t)) => {
+                        subst.types.insert(tp.ident.to_string(), t);
+                    }
+                    _ => {
+                        if let Some(d) = &tp.default {
+                            subst.types.insert(tp.ident.to_string(), d.clone());
+                        }
+                    }
+                }
+            }
+            syn::GenericParam::Const(cp) => {
+                let arg = provided.get(idx).cloned();
+                idx += 1;
+                match arg {
+                    Some(syn::GenericArgument::Const(e)) => {
+                        subst.consts.insert(cp.ident.to_string(), e);
+                    }
+                    Some(syn::GenericArgument::Type(syn::Type::Path(p))) if p.qself.is_none() => {
+                        if let Some(id) = p.path.segments.last() {
+                            subst.consts.insert(
+                                cp.ident.to_string(),
+                                syn::Expr::Path(syn::ExprPath {
+                                    attrs: Vec::new(),
+                                    qself: None,
+                                    path: syn::Path::from(id.ident.clone()),
+                                }),
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(d) = &cp.default {
+                            subst.consts.insert(cp.ident.to_string(), d.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut target = (*alias.ty).clone();
+    syn::visit_mut::VisitMut::visit_type_mut(&mut subst, &mut target);
+    // Recursively expand nested aliases in the substituted target.
+    let mut expanded = expand_aliases_in_type(&target, depth + 1);
+    if let Some(t) = expand_alias_type(&expanded, depth + 1) {
+        expanded = t;
+    }
+    Some(expanded)
+}
+
+fn expand_aliases_in_type(ty: &syn::Type, depth: usize) -> syn::Type {
+    if let Some(t) = expand_alias_type(ty, depth) {
+        return t;
+    }
+    match ty {
+        syn::Type::Array(a) => {
+            let mut a = a.clone();
+            a.elem = Box::new(expand_aliases_in_type(&a.elem, depth));
+            syn::Type::Array(a)
+        }
+        syn::Type::Slice(s) => {
+            let mut s = s.clone();
+            s.elem = Box::new(expand_aliases_in_type(&s.elem, depth));
+            syn::Type::Slice(s)
+        }
+        syn::Type::Reference(r) => {
+            let mut r = r.clone();
+            r.elem = Box::new(expand_aliases_in_type(&r.elem, depth));
+            syn::Type::Reference(r)
+        }
+        syn::Type::Paren(p) => {
+            let mut p = p.clone();
+            p.elem = Box::new(expand_aliases_in_type(&p.elem, depth));
+            syn::Type::Paren(p)
+        }
+        syn::Type::Group(g) => {
+            let mut g = g.clone();
+            g.elem = Box::new(expand_aliases_in_type(&g.elem, depth));
+            syn::Type::Group(g)
+        }
+        syn::Type::Tuple(t) => {
+            let mut t = t.clone();
+            for e in &mut t.elems {
+                *e = expand_aliases_in_type(e, depth);
+            }
+            syn::Type::Tuple(t)
+        }
+        syn::Type::Path(tp) => {
+            let mut tp = tp.clone();
+            if let Some(seg) = tp.path.segments.last_mut() {
+                if let syn::PathArguments::AngleBracketed(ab) = &mut seg.arguments {
+                    for a in &mut ab.args {
+                        if let syn::GenericArgument::Type(t) = a {
+                            *t = expand_aliases_in_type(t, depth);
+                        }
+                    }
+                }
+            }
+            syn::Type::Path(tp)
+        }
+        _ => ty.clone(),
+    }
+}
+
 pub fn resolve_type(
     ty: &syn::Type,
     consts: &HashMap<String, i128>,
@@ -314,6 +529,18 @@ pub fn resolve_type_with_generics(
     const_params: &HashSet<String>,
     generic_structs: &std::collections::BTreeMap<String, GenericStructInfo>,
 ) -> Result<Ty, String> {
+    if let Some(expanded) = expand_alias_type(ty, 0) {
+        return resolve_type_with_generics(
+            &expanded,
+            consts,
+            structs,
+            enums,
+            self_ty,
+            type_params,
+            const_params,
+            generic_structs,
+        );
+    }
     match ty {
         syn::Type::Path(tp) => {
             if tp.qself.is_some() {
@@ -325,6 +552,7 @@ pub fn resolve_type_with_generics(
                 .last()
                 .ok_or_else(|| "empty type path".to_string())?;
             let name = seg.ident.to_string();
+            let key_name = map_name(&name);
             let mut args: Vec<Ty> = Vec::new();
             let mut const_args: Vec<ArrayLen> = Vec::new();
             let mut ordered_args: Vec<(bool, Ty, ArrayLen)> = Vec::new();
@@ -484,8 +712,27 @@ pub fn resolve_type_with_generics(
                     }
                 }
                 _ => {
-                    if let Some(info) = generic_structs.get(&name) {
-                        if ordered_args.len() != info.params.len() {
+                    if let Some(info) = generic_structs.get(&key_name) {
+                        if ordered_args.len() > info.params.len() {
+                            return Err(format!(
+                                "generic struct `{name}` expects {} args, got {}",
+                                info.params.len(),
+                                ordered_args.len()
+                            ));
+                        }
+                        while ordered_args.len() < info.params.len() {
+                            let i = ordered_args.len();
+                            let (is_const, _) = &info.params[i];
+                            if *is_const {
+                                if let Some(Some(expr)) = info.defaults.get(i) {
+                                    if let Ok(v) = eval_const_int(expr, consts) {
+                                        let len = ArrayLen::Const(v as usize);
+                                        const_args.push(len.clone());
+                                        ordered_args.push((true, Ty::Unit, len));
+                                        continue;
+                                    }
+                                }
+                            }
                             return Err(format!(
                                 "generic struct `{name}` expects {} args, got {}",
                                 info.params.len(),
@@ -504,14 +751,14 @@ pub fn resolve_type_with_generics(
                             }
                         }
                         if info.is_enum {
-                            Ok(Ty::EnumInst(name, type_args))
+                            Ok(Ty::EnumInst(key_name, type_args))
                         } else {
-                            Ok(Ty::StructInst(name, type_args, const_args2))
+                            Ok(Ty::StructInst(key_name, type_args, const_args2))
                         }
-                    } else if structs.contains(&name) {
-                        Ok(Ty::Struct(name))
-                    } else if enums.contains(&name) {
-                        Ok(Ty::Enum(name))
+                    } else if structs.contains(&key_name) {
+                        Ok(Ty::Struct(key_name))
+                    } else if enums.contains(&key_name) {
+                        Ok(Ty::Enum(key_name))
                     } else {
                         Err(format!("unknown type `{name}`"))
                     }
@@ -632,6 +879,14 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &HashMap<String, i128>) -> Resul
                 syn::BinOp::BitAnd(_) => Ok(l & r),
                 syn::BinOp::BitOr(_) => Ok(l | r),
                 syn::BinOp::BitXor(_) => Ok(l ^ r),
+                syn::BinOp::Lt(_) => Ok(if l < r { 1 } else { 0 }),
+                syn::BinOp::Le(_) => Ok(if l <= r { 1 } else { 0 }),
+                syn::BinOp::Gt(_) => Ok(if l > r { 1 } else { 0 }),
+                syn::BinOp::Ge(_) => Ok(if l >= r { 1 } else { 0 }),
+                syn::BinOp::Eq(_) => Ok(if l == r { 1 } else { 0 }),
+                syn::BinOp::Ne(_) => Ok(if l != r { 1 } else { 0 }),
+                syn::BinOp::And(_) => Ok(if l != 0 && r != 0 { 1 } else { 0 }),
+                syn::BinOp::Or(_) => Ok(if l != 0 || r != 0 { 1 } else { 0 }),
                 _ => Err("unsupported binary op in const expr".to_string()),
             }
         }

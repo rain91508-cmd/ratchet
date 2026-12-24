@@ -48,7 +48,7 @@ impl LayoutPlan {
         let mut order: BTreeSet<String> = BTreeSet::new();
 
         fn add_ty(ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
-            if let Ty::Ref(inner) | Ty::RefMut(inner) = ty {
+            if let Ty::Ref(inner) | Ty::RefMut(inner) | Ty::Slice(inner) = ty {
                 add_ty(inner, types, order);
                 return;
             }
@@ -60,7 +60,7 @@ impl LayoutPlan {
                 types.insert(key.clone(), ty.clone());
             }
             match ty {
-                Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
                 Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
                     for t in ts {
                         add_ty(t, types, order);

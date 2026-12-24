@@ -85,12 +85,19 @@ CL-only root). Rustc baseline uses Nova's pinned Rust 1.100.1.
 Full Nova clean stage breakdown: parse 0.42 s, layouts 0.02 s, codegen
 0.16 s, stub 0.49 s.
 
-The generated stub is not yet green for Nova: `cargo check` on the full-tree
-stub reports 372 errors. The main blockers are generic component
-instantiation through type aliases and nested const parameters, duplicate
-type/const names across modules, private field widening, and const-wrapper
-qualification. The emit timings above are therefore frontend emit speed only,
-not an end-to-end compiled O3Core.
+The generated stub now compiles cleanly for Nova: `cargo check --lib` on the
+full-tree stub reports 0 errors. Fixes included inline-module path resolution,
+visibility widening for pure-module types/fields, named enum-variant support,
+type-alias expansion (including generic aliases and array aliases), default
+const generic arguments, module-aware qualification of duplicate struct/enum
+and non-scalar const names, `#[cfg(test)]`/`#[test]` skipping, and const-fn
+preservation in pure modules.
+
+After including the full `isa::gen::phased::pure` module, a clean Nova
+`emit-tree` is ~11.4 s (parse 1.3 s, layouts 0.02 s, codegen 0.40 s, stub
+9.2 s); warm manifest-hit emit is ~0.05 s. The stub stage is dominated by
+`ratchet_derive::expand_pure` checking the generated phased pure module; the
+module-level stub cache makes subsequent emits fast.
 
 ## Phase 2 changes
 
