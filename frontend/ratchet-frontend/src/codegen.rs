@@ -125,6 +125,7 @@ struct State {
     const_values: HashMap<String, i128>,
     const_types: HashMap<String, Ty>,
     type_subst: HashMap<String, Ty>,
+    impl_type: Option<String>,
     loops: Vec<LoopCtx>,
 }
 
@@ -1278,13 +1279,18 @@ fn lower_lit(
 
 fn resolve_enum_variant(
     shared: &Shared,
-    _state: &State,
+    state: &State,
     p: &syn::ExprPath,
     expected: Option<&Ty>,
 ) -> Option<(Ty, String, Vec<Ty>)> {
     let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
     for i in 0..segs.len().saturating_sub(1) {
         let mut ename = segs[i].clone();
+        if ename == "Self" {
+            if let Some(t) = &state.impl_type {
+                ename = t.clone();
+            }
+        }
         if let Some(target) = shared.model.type_aliases.get(&ename) {
             ename = target.clone();
         }
@@ -2955,9 +2961,18 @@ fn lower_call(
                         .filter(|h| h.args.len() == c.args.len())
                         .collect();
                     let found = if let Some(q) = &qualifier {
-                        let q_norm = q.trim_start_matches("crate::");
+                        let q_resolved = if q == "Self" {
+                            state.impl_type.clone().unwrap_or_else(|| q.clone())
+                        } else {
+                            q.clone()
+                        };
+                        let q_norm = q_resolved.trim_start_matches("crate::");
                         arity.iter().find(|h| {
                             h.module.as_deref().is_some_and(|m| {
+                                if let Some(impl_ty) = m.strip_prefix("impl::") {
+                                    return impl_ty == q_norm
+                                        || q_norm.ends_with(&format!("::{impl_ty}"));
+                                }
                                 let m_norm = m.trim_start_matches("crate::");
                                 m_norm == q_norm
                                     || m_norm.ends_with(&format!("::{q_norm}"))
@@ -6021,6 +6036,11 @@ fn compile_helper_fn(
     if helper_module.len() == 1 && helper_module[0] == "pure" {
         helper_module.clear();
     }
+    let impl_type = helper
+        .module
+        .as_deref()
+        .and_then(|m| m.strip_prefix("impl::"))
+        .map(|s| s.to_string());
     let mut state = State {
         comp_name: String::new(),
         module_path: helper_module,
@@ -6037,6 +6057,7 @@ fn compile_helper_fn(
         const_values,
         const_types,
         type_subst,
+        impl_type,
         loops: Vec::new(),
     };
     for ((aname, aty), aptr) in concrete_args.iter().zip(arg_ptrs.iter()) {
@@ -6459,6 +6480,7 @@ fn compile_action(
         const_values,
         const_types,
         type_subst: comp.type_args.iter().cloned().collect(),
+        impl_type: None,
         loops: Vec::new(),
     };
     state.bind(
