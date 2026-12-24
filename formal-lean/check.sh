@@ -1,5 +1,6 @@
 #!/bin/sh
-# Tier 3 spike check: Lean proof + differential gate.
+# Tier 3 check: Lean proofs + differential gates (spike
+# BypassQueue and step-2 general semantics instantiations).
 # Tool-absent = skip-with-lines (never assert-after-skip).
 # CI wiring is deliberately NOT included: adding a Lean
 # toolchain job to CI is a separate ruling.
@@ -20,3 +21,5 @@ fi
 # then replay it through the Lean semantics.
 (cd .. && cargo test -p ratchet-formal --test tier3_differential -- --nocapture)
 "$LAKE" exe differential traces/bypass_queue.txt
+(cd .. && cargo test -p ratchet-formal --test tier3_semantics_differential -- --nocapture)
+"$LAKE" exe sem_differential traces
