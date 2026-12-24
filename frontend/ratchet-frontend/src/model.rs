@@ -21,6 +21,7 @@ pub struct FieldDef {
     pub name: String,
     pub ty: Ty,
     pub class: FieldClass,
+    pub probe_expr: Option<syn::Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,6 +59,8 @@ pub enum ActionKind {
     Callee,
     Once,
     Commit,
+    Latency,
+    Probe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,8 +223,30 @@ fn parse_action_kind(attrs: &[syn::Attribute]) -> Option<ActionKind> {
         if a.path().is_ident("commit") {
             return Some(ActionKind::Commit);
         }
+        if a.path().is_ident("latency") {
+            return Some(ActionKind::Latency);
+        }
     }
     None
+}
+
+fn parse_probe_expr(attrs: &[syn::Attribute]) -> Option<syn::Expr> {
+    let mut out = None;
+    for a in attrs {
+        if a.path().is_ident("probe") {
+            let _ = a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("expr") {
+                    if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
+                        out = Some(e);
+                    }
+                } else if meta.input.peek(syn::Token![=]) {
+                    let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
+                }
+                Ok(())
+            });
+        }
+    }
+    out
 }
 
 fn parse_self_kind(sig: &syn::Signature) -> SelfKind {
@@ -717,6 +742,7 @@ fn specialize_generic_structs(
                 name: f.name.clone(),
                 ty: subst_ty(&f.ty, &type_map, &const_map),
                 class: f.class,
+                probe_expr: f.probe_expr.clone(),
             })
             .collect();
         for f in &fields {
@@ -1038,6 +1064,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
+                probe_expr: parse_probe_expr(&f.attrs),
             });
         }
         if !ok {
@@ -1115,6 +1142,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
+                probe_expr: parse_probe_expr(&f.attrs),
             });
         }
         if !ok {
@@ -1204,6 +1232,10 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 let Some(kind) = parse_action_kind(&f.attrs) else {
                     continue;
                 };
+                let is_generic_comp = !tp_set.is_empty() || !cp_set.is_empty();
+                if kind == ActionKind::Latency && is_generic_comp {
+                    continue;
+                }
                 let self_kind = parse_self_kind(&f.sig);
                 let args = match parse_args(
                     &f.sig,
@@ -1217,6 +1249,9 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 ) {
                     Ok(a) => a,
                     Err(e) => {
+                        if kind == ActionKind::Latency {
+                            continue;
+                        }
                         return Err(format!("component {name} action {}: {e}", f.sig.ident));
                     }
                 };
@@ -1232,6 +1267,9 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 ) {
                     Ok(r) => r,
                     Err(e) => {
+                        if kind == ActionKind::Latency {
+                            continue;
+                        }
                         return Err(format!("component {name} action {}: {e}", f.sig.ident));
                     }
                 };
@@ -1244,6 +1282,34 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     body: f.block.clone(),
                     vis: f.vis.clone(),
                     sig: f.sig.clone(),
+                });
+            }
+        }
+        let is_generic_comp = !tp_set.is_empty() || !cp_set.is_empty();
+        if !is_generic_comp {
+            for f in &sd.fields {
+                if f.class != FieldClass::Probe {
+                    continue;
+                }
+                let Some(expr) = &f.probe_expr else {
+                    continue;
+                };
+                let Ty::Probe(inner) = &f.ty else {
+                    continue;
+                };
+                let aname = format!("__cl_probe_{}", f.name);
+                let ident = syn::Ident::new(&aname, proc_macro2::Span::call_site());
+                let body: syn::Block = syn::parse_quote!({ #expr });
+                let sig: syn::Signature = syn::parse_quote!(fn #ident(&self));
+                actions.push(ActionDef {
+                    name: aname,
+                    kind: ActionKind::Probe,
+                    self_kind: SelfKind::Ref,
+                    args: Vec::new(),
+                    ret: (**inner).clone(),
+                    body,
+                    vis: syn::Visibility::Inherited,
+                    sig,
                 });
             }
         }
@@ -1395,6 +1461,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 name: f.name.clone(),
                 ty: subst_ty(&f.ty, &type_map, &const_map),
                 class: f.class,
+                probe_expr: f.probe_expr.clone(),
             })
             .collect();
         let actions: Vec<ActionDef> = gcomp

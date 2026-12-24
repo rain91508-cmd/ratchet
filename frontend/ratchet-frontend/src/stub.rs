@@ -1,7 +1,7 @@
 use crate::codegen;
 use crate::codegen::CodegenOutput;
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{parse_model, ActionDef, HelperDef, Model, SelfKind, StructDef};
+use crate::model::{parse_model, ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
 use crate::types::Ty;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
@@ -162,9 +162,24 @@ fn patch_cl_impl(
                 continue;
             };
             let name = f.sig.ident.to_string();
+            if let Some(rest) = name.strip_prefix("__cl_latency_") {
+                if let Some(aname) = rest.strip_suffix("_compute") {
+                    if let Some(action) = comp
+                        .actions
+                        .iter()
+                        .find(|a| a.name == aname && a.kind == ActionKind::Latency)
+                    {
+                        f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
+                        continue;
+                    }
+                }
+            }
             let Some(action) = comp.actions.iter().find(|a| a.name == name) else {
                 continue;
             };
+            if matches!(action.kind, ActionKind::Latency | ActionKind::Probe) {
+                continue;
+            }
             if comp.is_generic {
                 let trait_ident = syn::Ident::new(
                     &format!("__ClDispatch_{}", comp.name),
@@ -193,6 +208,48 @@ fn patch_cl_impl(
                 };
                 f.block = syn::parse_quote!({ #call });
             } else {
+                f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
+            }
+        }
+    }
+    Ok(quote!(#file))
+}
+
+fn patch_component_expansion(
+    tokens: TokenStream,
+    model: &Model,
+) -> Result<TokenStream, String> {
+    let mut file: syn::File =
+        syn::parse2(tokens).map_err(|e| format!("parse expanded component: {e}"))?;
+    for item in &mut file.items {
+        let syn::Item::Impl(imp) = item else {
+            continue;
+        };
+        if imp.trait_.is_some() {
+            continue;
+        }
+        let comp_name = match &*imp.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        let Some(comp) = model.components.get(&comp_name) else {
+            continue;
+        };
+        for ii in &mut imp.items {
+            let syn::ImplItem::Fn(f) = ii else {
+                continue;
+            };
+            let name = f.sig.ident.to_string();
+            if let Some(action) = comp
+                .actions
+                .iter()
+                .find(|a| a.kind == ActionKind::Probe && a.name == name)
+            {
                 f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
             }
         }
@@ -1313,7 +1370,8 @@ fn emit_source_item(item: &syn::Item, model: &Model, out: &mut String) -> Result
             s2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false));
             let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
                 .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
-            out.push_str(&expanded.to_string());
+            let patched = patch_component_expansion(expanded, model)?;
+            out.push_str(&patched.to_string());
             out.push_str("\n\n");
         }
         syn::Item::Struct(s) => {

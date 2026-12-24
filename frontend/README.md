@@ -58,6 +58,11 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
   through a generated trait implemented for all `T, N`; the blanket impl
   looks up the specialized Cranelift function by `TypeId`/const value and
   calls it with the concrete layout descriptor.
+- Latency/probe bodies: supported `#[latency]` compute bodies (non-float) and
+  `#[probe(expr = ...)]` evaluators are compiled by Cranelift; the generated
+  latency compute method and probe evaluator call the compiled functions.
+  Float latency bodies and `#[probe(rw, target = ...)]` evaluators remain
+  rustc-compiled.
 - Module-tree support: `emit-tree` preserves source module paths in the stub,
   qualifies cross-module type/helper paths, disambiguates same-name helpers by
   module and arity, and widens private module items needed by root wrappers.
@@ -86,5 +91,5 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
 
 ## Not yet implemented
 
-- `#[latency]`/`#[probe]` bodies remain rustc-compiled; only their glue is
-  emitted.
+- Float `#[latency]` compute bodies and `#[probe(rw, target = ...)]`
+  evaluators remain rustc-compiled; their glue is emitted.
