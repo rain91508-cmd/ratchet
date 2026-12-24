@@ -20,6 +20,10 @@
 //!    encoder `Expr`/`FunDef`, planted mutation xor-SAT.
 //! 4. Negative controls: weakened spec SAT with witness,
 //!    unguarded-division obligation SAT (verdict not claimed).
+//! 5. Widening (2026-12-24): extract/concat, toNat/toInt
+//!    bit-sum, setWidth, symbolic Nat/BitVec shifts;
+//!    weakened controls SAT, encoder xor-differential for
+//!    extract/concat, toNat, and both shift amount forms.
 //!
 //! Verdict class for every discharge here is `lean+smt`
 //! (Lean-stated spec, SMT-trusted discharge, no proof
@@ -137,7 +141,7 @@ fn tier3_translator_gates() {
         // Every refuse/ goal named its construct (check.sh
         // asserts the exact refusal text per file).
         let ok_lines = stdout.matches("OK refuse/").count();
-        assert_eq!(ok_lines, 9, "refusal gates: {stdout}");
+        assert_eq!(ok_lines, 12, "refusal gates: {stdout}");
     }
 
     if !solver_gate("tier3_translator_gates") {
@@ -164,6 +168,18 @@ fn tier3_translator_gates() {
         "bv_sdiv_guard",
         "bv_sdiv_guard.obl0",
         "bv_sdiv_guard.obl1",
+        // Widening.
+        "bv_extract_concat",
+        "bv_concat_extract",
+        "bv_extract_oob",
+        "bv_toNat_lt",
+        "bv_toNat_inj",
+        "bv_toInt_range",
+        "bv_setWidth",
+        "bv_shift_nat_ge",
+        "bv_shift_nat_add",
+        "bv_shift_bv_amount",
+        "bv_sshiftRight_ge",
     ] {
         discharge(name, &query_text(name), true);
     }
@@ -178,6 +194,19 @@ fn tier3_translator_gates() {
         &query_text("unguarded_div.obl0"),
         false,
     );
+    // Widening negative controls + equality-pinning props
+    // (false as stated; SAT with witness, xor below pins
+    // the encoding value).
+    for name in [
+        "weakened_extract",
+        "weakened_toNat",
+        "weakened_shift",
+        "toNat_eq_prop",
+        "shift_bv_eq_zero_prop",
+        "shift_nat_eq_zero_prop",
+    ] {
+        discharge(name, &query_text(name), false);
+    }
 
     // Gate 3: differential vs encoder, xor-UNSAT.
     // enq_room: encoder-side spec define-fun over Int leaves,
@@ -297,6 +326,159 @@ fn tier3_translator_gates() {
     discharge(
         "bv8_add_comm_xor_mutated",
         &xor_query(&goal_prelude("bv8_add_comm"), &[], &bv_mutated),
+        false,
+    );
+
+    // Widening differential vs encoder.
+    // Extract/concat: encoder Extract/Concat goal.
+    let cat = || {
+        Expr::Concat(
+            Box::new(Expr::bv_var("x", 8)),
+            Box::new(Expr::bv_var("y", 8)),
+        )
+    };
+    let extract_goal = |hi_part: Expr| {
+        Expr::and(vec![
+            Expr::eq(
+                Expr::Extract(Box::new(cat()), 15, 8),
+                hi_part,
+            ),
+            Expr::eq(
+                Expr::Extract(Box::new(cat()), 7, 0),
+                Expr::bv_var("y", 8),
+            ),
+        ])
+    };
+    discharge(
+        "bv_extract_concat_xor_encoder",
+        &xor_query(
+            &goal_prelude("bv_extract_concat"),
+            &[],
+            &extract_goal(Expr::bv_var("x", 8)),
+        ),
+        true,
+    );
+    // Planted mutation: high half claimed to be y.
+    discharge(
+        "bv_extract_concat_xor_mutated",
+        &xor_query(
+            &goal_prelude("bv_extract_concat"),
+            &[],
+            &extract_goal(Expr::bv_var("y", 8)),
+        ),
+        false,
+    );
+
+    // toNat: encoder bit-sum over single-bit extracts,
+    // equality-pinned against the Nat leaf.
+    let bit_sum = (0..8u32).fold(Expr::int(0), |acc, i| {
+        Expr::add(
+            acc,
+            Expr::ite(
+                Expr::eq(
+                    Expr::Extract(
+                        Box::new(Expr::bv_var("x", 8)),
+                        i,
+                        i,
+                    ),
+                    Expr::bv(1, 1),
+                ),
+                Expr::int(1i128 << i),
+                Expr::int(0),
+            ),
+        )
+    });
+    let to_nat_goal = |sum: Expr| {
+        Expr::eq(sum, Expr::int_var("n"))
+    };
+    discharge(
+        "toNat_eq_xor_encoder",
+        &xor_query(
+            &goal_prelude("toNat_eq_prop"),
+            &[],
+            &to_nat_goal(bit_sum.clone()),
+        ),
+        true,
+    );
+    discharge(
+        "toNat_eq_xor_mutated",
+        &xor_query(
+            &goal_prelude("toNat_eq_prop"),
+            &[],
+            &to_nat_goal(Expr::add(bit_sum, Expr::int(1))),
+        ),
+        false,
+    );
+
+    // Symbolic BitVec shift amount: encoder bvshl.
+    let shift_bv_goal = |amt: Expr| {
+        Expr::eq(
+            Expr::BvBin(
+                "bvshl",
+                Box::new(Expr::bv_var("x", 8)),
+                Box::new(amt),
+            ),
+            Expr::bv(0, 8),
+        )
+    };
+    discharge(
+        "shift_bv_xor_encoder",
+        &xor_query(
+            &goal_prelude("shift_bv_eq_zero_prop"),
+            &[],
+            &shift_bv_goal(Expr::bv_var("n", 8)),
+        ),
+        true,
+    );
+    discharge(
+        "shift_bv_xor_mutated",
+        &xor_query(
+            &goal_prelude("shift_bv_eq_zero_prop"),
+            &[],
+            &shift_bv_goal(Expr::add(
+                Expr::bv_var("n", 8),
+                Expr::bv(1, 8),
+            )),
+        ),
+        false,
+    );
+
+    // Symbolic Nat shift amount: encoder ite chain over
+    // amount cases, zero fill past the width.
+    let shift_nat_goal = |fill: Expr| {
+        let chain = (0..8u32).rev().fold(fill, |acc, i| {
+            Expr::ite(
+                Expr::eq(
+                    Expr::int_var("n"),
+                    Expr::int(i as i128),
+                ),
+                Expr::BvBin(
+                    "bvshl",
+                    Box::new(Expr::bv_var("x", 8)),
+                    Box::new(Expr::bv(i as u128, 8)),
+                ),
+                acc,
+            )
+        });
+        Expr::eq(chain, Expr::bv(0, 8))
+    };
+    discharge(
+        "shift_nat_xor_encoder",
+        &xor_query(
+            &goal_prelude("shift_nat_eq_zero_prop"),
+            &[],
+            &shift_nat_goal(Expr::bv(0, 8)),
+        ),
+        true,
+    );
+    // Planted mutation: fill past the width claimed to be x.
+    discharge(
+        "shift_nat_xor_mutated",
+        &xor_query(
+            &goal_prelude("shift_nat_eq_zero_prop"),
+            &[],
+            &shift_nat_goal(Expr::bv_var("x", 8)),
+        ),
         false,
     );
 }
