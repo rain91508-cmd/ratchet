@@ -1367,6 +1367,9 @@ struct IfaceTrace {
     rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     arg_widths: Vec<u32>,
     ret_widths: Vec<u32>,
+    resp_valid: bool,
+    resp_valid_sample: Option<Rc<dyn Fn() -> bool>>,
+    resp_sample: Option<Rc<dyn Fn(&mut Vec<TraceLeaf>)>>,
 }
 
 /// Output of the shared naming/layout pass (`Sim::trace_layout`):
@@ -1392,6 +1395,7 @@ struct IfaceLayout {
     signals: Vec<InterfaceSignal>,
     arg_widths: Vec<u32>,
     ret_widths: Vec<u32>,
+    resp_valid: bool,
 }
 
 struct TraceState {
@@ -3403,12 +3407,31 @@ impl Sim {
                 }
                 None => (Vec::new(), Vec::new()),
             };
+            let mut resp_valid = false;
+            if let Some(lt) = cell.and_then(|c| c.latency_trace()) {
+                let mut rv_defs = Vec::new();
+                let mut rp = p.clone();
+                (lt.resp_valid_describe)(&mut rp, &mut rv_defs);
+                resp_valid = true;
+                signals.extend(rv_defs.into_iter().map(|def| InterfaceSignal {
+                    part: InterfacePart::RespValid,
+                    def,
+                }));
+                let mut resp_defs = Vec::new();
+                let mut rp = p.clone();
+                (lt.resp_describe)(&mut rp, &mut resp_defs);
+                signals.extend(resp_defs.into_iter().map(|def| InterfaceSignal {
+                    part: InterfacePart::Resp,
+                    def,
+                }));
+            }
             defs.extend(signals.iter().map(|sig| sig.def.clone()));
             interfaces.push(IfaceLayout {
                 target: t.clone(),
                 signals,
                 arg_widths,
                 ret_widths,
+                resp_valid,
             });
         }
 
@@ -3749,11 +3772,15 @@ impl Sim {
                 cell.install_trace(capture.clone(), gate.clone());
                 installed.push(cell.clone());
             }
+            let lt = cell.and_then(|c| c.latency_trace());
             interfaces.push(IfaceTrace {
                 capture,
                 rdy_fn: cell.and_then(|c| c.rdy_fn()),
                 arg_widths: iface.arg_widths.clone(),
                 ret_widths: iface.ret_widths.clone(),
+                resp_valid: iface.resp_valid,
+                resp_valid_sample: lt.as_ref().map(|l| l.resp_valid_sample.clone()),
+                resp_sample: lt.as_ref().map(|l| l.resp_sample.clone()),
             });
         }
 
@@ -3968,6 +3995,13 @@ impl Sim {
                         .cloned()
                         .unwrap_or_else(|| leaf_x(*w)),
                 );
+            }
+            if iface.resp_valid {
+                let v = iface.resp_valid_sample.as_ref().map(|f| f()).unwrap_or(false);
+                leaves.push(leaf_bool(v));
+            }
+            if let Some(sample) = &iface.resp_sample {
+                sample(&mut leaves);
             }
         }
         if leaves.len() != ts.defs.len() {
