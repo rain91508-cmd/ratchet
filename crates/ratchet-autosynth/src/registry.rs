@@ -11,9 +11,12 @@
 //! changes area and the ready contract even when it preserves
 //! the response cycle.
 //!
-//! Phase 1 is the mechanism only: entries name the stdlib
-//! substitution, resolution is ledgered, but no float (or
-//! other) datapath rewriting happens yet.
+//! Phase 1 was the mechanism only. The float phase (SPEC
+//! v0.25) registers the real stdlib float substitutions —
+//! every combinational float op the transformer rewrites,
+//! plus the iterative `FpDivSqrtCL` latency contracts — and
+//! the transformer resolves each rewritten site through this
+//! registry, emitting the registered implementation path.
 
 use crate::{AutoError, AutoReport, Location};
 use std::fmt;
@@ -137,7 +140,10 @@ pub enum Resolution {
     Substituted(RegistryEntry),
     /// Opt-in fallback: combinational entry plus a result
     /// delay of `delay_cycles`. Always warned + ledgered.
-    CombPlusDelay { entry: RegistryEntry, delay_cycles: u32 },
+    CombPlusDelay {
+        entry: RegistryEntry,
+        delay_cycles: u32,
+    },
 }
 
 impl Resolution {
@@ -162,45 +168,255 @@ impl Registry {
         Self::default()
     }
 
-    /// Skeleton entries naming the stdlib shapes that exist
-    /// today (combinational FP add/mul helpers, latency FP
-    /// div/sqrt units). This is a registry of *names and
-    /// contracts*; wiring float rewriting to it is the float
-    /// phase, not Phase 1.
+    /// Combinational implementations are spelled with the
+    /// `pure::` segment (`ratchet_stdlib::fp_addmul::pure::
+    /// f64_add`) because that is the purity-legal spelling
+    /// inside a CL body; they are the same helpers re-exported
+    /// at module level.
+    ///
+    /// The real stdlib float registry (float phase, SPEC
+    /// v0.25): a combinational entry for every float op the
+    /// transformer rewrites, plus the iterative
+    /// `FpDivSqrtCL` latency contracts (F: 28 cycles, D: 57
+    /// cycles, both multicycle). There is deliberately no
+    /// entry at the `FpuLatencyCL` example contracts (div 10
+    /// pipelined / sqrt 20 multicycle): no stdlib unit meets
+    /// them exactly, so those requests are named no-matches
+    /// unless the comb+delay fallback is opted into.
+    ///
+    /// Kept under its Phase 1 name; [`Registry::stdlib`] is
+    /// the same registry.
     pub fn stdlib_skeleton() -> Self {
+        Self::stdlib()
+    }
+
+    /// See [`Registry::stdlib_skeleton`].
+    pub fn stdlib() -> Self {
         let mut r = Self::new();
-        for (op, ty, imp) in [
-            ("f32_add", "f32", "ratchet_stdlib::fp_addmul::f32_add"),
-            ("f32_mul", "f32", "ratchet_stdlib::fp_addmul::f32_mul"),
-            ("f64_add", "f64", "ratchet_stdlib::fp_addmul::f64_add"),
-            ("f64_mul", "f64", "ratchet_stdlib::fp_addmul::f64_mul"),
+        let nan_delta = "NaN result canonicalized to the RISC-V canonical NaN \
+                         (payload/sign of an input NaN not preserved); rounding \
+                         RNE (rm=0, the Rust default); exception flags \
+                         unobservable in Rust, discarded";
+        let bit_delta = "bit operation: NaN payload preserved exactly, no \
+                         canonicalization, no flags";
+        for ty in ["f32", "f64"] {
+            // Combinational arithmetic: fp_addmul (add/sub/mul)
+            // and fp_divsqrt (div/sqrt), (a, b, rm) / (a, rm)
+            // -> (Bits, fflags).
+            for (op, module) in [
+                ("add", "fp_addmul"),
+                ("sub", "fp_addmul"),
+                ("mul", "fp_addmul"),
+                ("div", "fp_divsqrt"),
+            ] {
+                r.register(RegistryEntry {
+                    key: RegistryKey::combinational(format!("{ty}_{op}"), &[ty, ty]),
+                    implementation: format!("ratchet_stdlib::{module}::pure::{ty}_{op}"),
+                    delta: Some(nan_delta.to_string()),
+                });
+            }
+            r.register(RegistryEntry {
+                key: RegistryKey::combinational(format!("{ty}_sqrt"), &[ty]),
+                implementation: format!("ratchet_stdlib::fp_divsqrt::pure::{ty}_sqrt"),
+                delta: Some(nan_delta.to_string()),
+            });
+            // Sign operations via fp_foundation sgnj family:
+            // neg = sgnjn(a, a), abs = sgnj(a, +0).
+            r.register(RegistryEntry {
+                key: RegistryKey::combinational(format!("{ty}_neg"), &[ty]),
+                implementation: format!("ratchet_stdlib::fp_foundation::pure::{ty}_sgnjn"),
+                delta: Some(bit_delta.to_string()),
+            });
+            r.register(RegistryEntry {
+                key: RegistryKey::combinational(format!("{ty}_abs"), &[ty]),
+                implementation: format!("ratchet_stdlib::fp_foundation::pure::{ty}_sgnj"),
+                delta: Some(bit_delta.to_string()),
+            });
+            // min/max: RISC-V fmin/fmax matches Rust
+            // f32/f64::min/max (one NaN -> the other operand,
+            // min(-0,+0)=-0, max(-0,+0)=+0); two NaNs give the
+            // canonical NaN where Rust also returns a NaN
+            // (payload unspecified).
+            for op in ["min", "max"] {
+                r.register(RegistryEntry {
+                    key: RegistryKey::combinational(format!("{ty}_{op}"), &[ty, ty]),
+                    implementation: format!("ratchet_stdlib::fp_foundation::pure::{ty}_{op}"),
+                    delta: Some(
+                        "one NaN operand returns the other (Rust min/max); \
+                         two NaNs canonicalized; zero-sign follows \
+                         RISC-V fmin/fmax (min(-0,+0)=-0, max(-0,+0)=+0) \
+                         where Rust leaves it unspecified; flags discarded"
+                            .to_string(),
+                    ),
+                });
+            }
+            // Comparisons: eq/lt/le helpers; gt/ge swap
+            // operands, ne negates eq (transformer-side).
+            for op in ["cmp_eq", "cmp_lt", "cmp_le"] {
+                r.register(RegistryEntry {
+                    key: RegistryKey::combinational(format!("{ty}_{op}"), &[ty, ty]),
+                    implementation: format!("ratchet_stdlib::fp_foundation::pure::{ty}_{op}"),
+                    delta: Some(
+                        "any NaN compares false (ne: true), matching Rust; \
+                         signaling-NaN NV flag unobservable, discarded; \
+                         no NaN result to canonicalize"
+                            .to_string(),
+                    ),
+                });
+            }
+            // Bit moves (FMV): to_bits/from_bits.
+            for (op, imp) in [
+                ("to_bits", if ty == "f32" { "fmv_x_w" } else { "fmv_x_d" }),
+                ("from_bits", if ty == "f32" { "fmv_w_x" } else { "fmv_d_x" }),
+            ] {
+                r.register(RegistryEntry {
+                    key: RegistryKey::combinational(format!("{ty}_{op}"), &[ty]),
+                    implementation: format!("ratchet_stdlib::fp_foundation::pure::{imp}"),
+                    delta: Some(bit_delta.to_string()),
+                });
+            }
+            // Classify backs is_nan/is_infinite/is_finite.
+            for op in ["classify", "is_nan", "is_infinite", "is_finite"] {
+                r.register(RegistryEntry {
+                    key: RegistryKey::combinational(format!("{ty}_{op}"), &[ty]),
+                    implementation: format!("ratchet_stdlib::fp_foundation::pure::{ty}_classify"),
+                    delta: Some(bit_delta.to_string()),
+                });
+            }
+        }
+        // Conversions (fp_foundation fcvt family). Float ->
+        // int is registered at the 32/64-bit helper widths;
+        // narrower Rust targets clamp after the helper, and
+        // the transformer wraps NaN -> 0 for Rust saturating
+        // semantics (RISC-V fcvt gives the largest positive).
+        let cvt_delta = "conversion rounds RNE (rm=0) except float->int, \
+                         which truncates (rm=1 RTZ, Rust `as` semantics); \
+                         NaN canonicalized on float results; flags discarded";
+        for (op, types, imp) in [
+            (
+                "f32_to_f64",
+                &["f32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_d_s",
+            ),
+            (
+                "f64_to_f32",
+                &["f64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_s_d",
+            ),
+            (
+                "i32_to_f32",
+                &["i32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_s_w",
+            ),
+            (
+                "u32_to_f32",
+                &["u32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_s_wu",
+            ),
+            (
+                "i64_to_f32",
+                &["i64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_s_l",
+            ),
+            (
+                "u64_to_f32",
+                &["u64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_s_lu",
+            ),
+            (
+                "i32_to_f64",
+                &["i32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_d_w",
+            ),
+            (
+                "u32_to_f64",
+                &["u32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_d_wu",
+            ),
+            (
+                "i64_to_f64",
+                &["i64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_d_l",
+            ),
+            (
+                "u64_to_f64",
+                &["u64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_d_lu",
+            ),
+            (
+                "f32_to_i32",
+                &["f32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_w_s",
+            ),
+            (
+                "f32_to_u32",
+                &["f32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_wu_s",
+            ),
+            (
+                "f32_to_i64",
+                &["f32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_l_s",
+            ),
+            (
+                "f32_to_u64",
+                &["f32"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_lu_s",
+            ),
+            (
+                "f64_to_i32",
+                &["f64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_w_d",
+            ),
+            (
+                "f64_to_u32",
+                &["f64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_wu_d",
+            ),
+            (
+                "f64_to_i64",
+                &["f64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_l_d",
+            ),
+            (
+                "f64_to_u64",
+                &["f64"][..],
+                "ratchet_stdlib::fp_foundation::pure::fcvt_lu_d",
+            ),
         ] {
             r.register(RegistryEntry {
-                key: RegistryKey::combinational(op, &[ty, ty]),
+                key: RegistryKey::combinational(op, types),
                 implementation: imp.to_string(),
-                delta: Some(
-                    "stdlib helper is Bits-typed with rounding-mode + flags; Rust-semantics wrapper required (RNE, NaN payload canonicalized); \
-                     exception flags unobservable in Rust, discarded"
-                        .to_string(),
-                ),
+                delta: Some(cvt_delta.to_string()),
             });
         }
-        // Full float including combinational div/sqrt is ruled
-        // in for the float phase; today div/sqrt exist as the
-        // latency_fpu unit (f64 div 10 pipelined, f64 sqrt 20
-        // multicycle), so only those keys resolve.
-        for (op, imp, cycles, tp) in [
-            ("f64_div", "ratchet_stdlib::latency_fpu::FpuLatencyCL::div", 10, Throughput::Pipelined),
-            ("f64_sqrt", "ratchet_stdlib::latency_fpu::FpuLatencyCL::sqrt", 20, Throughput::Multicycle),
+        // Iterative div/sqrt latency contracts: FpDivSqrtCL
+        // (F 28 / D 57 cycles, multicycle, req/deq). These are
+        // the only latency entries; e.g. div at 10 pipelined
+        // or sqrt at 20 multicycle (the FpuLatencyCL example
+        // contracts) have no exact unit match.
+        for (ty, cycles, unit) in [
+            ("f32", 28, "ratchet_stdlib::fp_divsqrt::FpDivSqrt32CL"),
+            ("f64", 57, "ratchet_stdlib::fp_divsqrt::FpDivSqrt64CL"),
         ] {
-            r.register(RegistryEntry {
-                key: RegistryKey::new(op, &["f64", "f64"], Latency::Cycles(cycles), tp),
-                implementation: imp.to_string(),
-                delta: Some(
-                    "latency-changing: only at a #[latency]-annotated site;                      NaN payload canonicalized"
-                        .to_string(),
-                ),
-            });
+            for (op, types) in [("div", vec![ty, ty]), ("sqrt", vec![ty])] {
+                r.register(RegistryEntry {
+                    key: RegistryKey::new(
+                        format!("{ty}_{op}"),
+                        &types,
+                        Latency::Cycles(cycles),
+                        Throughput::Multicycle,
+                    ),
+                    implementation: unit.to_string(),
+                    delta: Some(format!(
+                        "latency unit {unit}: iterative, {cycles} cycles \
+                         multicycle, req/deq handshake, rm + fflags at the \
+                         boundary; NaN result canonicalized; the \
+                         #[latency] body still simulates combinationally \
+                         (cycle-exact response, sim-exact value)"
+                    )),
+                });
+            }
         }
         r
     }
@@ -316,11 +532,13 @@ impl Registry {
         location: Location,
         report: &mut AutoReport,
     ) -> Result<Resolution, AutoError> {
-        let resolution = self.resolve(&request.key, allow_comb_delay_fallback).map_err(|mut e| {
-            e.location = location.clone();
-            e.message = format!("{} (site: {})", e.message, request.site);
-            e
-        })?;
+        let resolution = self
+            .resolve(&request.key, allow_comb_delay_fallback)
+            .map_err(|mut e| {
+                e.location = location.clone();
+                e.message = format!("{} (site: {})", e.message, request.site);
+                e
+            })?;
         match &resolution {
             Resolution::Substituted(entry) => {
                 report.site(
@@ -332,7 +550,10 @@ impl Registry {
                     ),
                 );
             }
-            Resolution::CombPlusDelay { entry, delay_cycles } => {
+            Resolution::CombPlusDelay {
+                entry,
+                delay_cycles,
+            } => {
                 report.site(
                     "registry-comb-delay-fallback",
                     location.clone(),

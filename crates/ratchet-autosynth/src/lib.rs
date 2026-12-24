@@ -16,9 +16,21 @@
 //! match-guard decision trees, `?`, let-else, or/`@`/nested/
 //! range/slice patterns, `usize`/`isize` exact-width carriers,
 //! `char` carrier + validity obligation) and the stdlib
-//! substitution registry skeleton ([`registry`], keyed by
-//! `(op, types, latency, throughput)`; float substitution itself
-//! is a later phase).
+//! substitution registry ([`registry`], keyed by
+//! `(op, types, latency, throughput)`).
+//!
+//! The float phase (SPEC v0.25) rewrites `f32`/`f64` to
+//! `Bits<32>`/`Bits<64>` IEEE patterns with syntactic type
+//! tracking (fields/args/returns/locals): arithmetic,
+//! comparisons, casts (Rust saturating float->int), and
+//! `sqrt`/`abs`/`min`/`max`/`is_nan`/`is_infinite`/
+//! `is_finite`/`to_bits`/`from_bits` become registry-resolved
+//! stdlib helper calls at RNE (`rm = 0`), NaN
+//! canonicalization ledgered per site. `#[latency]` bodies
+//! rewrite combinationally (sim exact) and their arithmetic
+//! ops resolve at the annotated contract — exact
+//! `FpDivSqrtCL` entries (F 28 / D 57 multicycle) or the
+//! opt-in comb+delay fallback, else a named no-match.
 //!
 //! Every transform site is ledgered in [`AutoReport`]: sites,
 //! obligations (bound/validity facts that must be discharged or
@@ -27,6 +39,7 @@
 
 pub mod census;
 pub mod equiv;
+pub(crate) mod float;
 pub mod registry;
 pub mod transform;
 
@@ -51,7 +64,11 @@ pub struct Location {
 
 impl Location {
     pub fn new(file: impl Into<String>, line: usize, col: usize) -> Self {
-        Self { file: file.into(), line, col }
+        Self {
+            file: file.into(),
+            line,
+            col,
+        }
     }
     pub fn from_span(file: &str, span: proc_macro2::Span) -> Self {
         let s = span.start();
@@ -185,8 +202,14 @@ impl AutoReport {
             out.push_str("(none)\n");
         }
         for o in &self.obligations {
-            let src = o.source.map(|s| format!(" [{}]", s.name())).unwrap_or_default();
-            out.push_str(&format!("- `{}`{} {} — {}\n", o.kind, src, o.location, o.detail));
+            let src = o
+                .source
+                .map(|s| format!(" [{}]", s.name()))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}`{} {} — {}\n",
+                o.kind, src, o.location, o.detail
+            ));
         }
         out.push_str("\n## Warnings\n\n");
         if self.warnings.is_empty() {
@@ -217,13 +240,21 @@ pub struct AutoError {
 
 impl AutoError {
     pub fn new(name: &str, message: impl Into<String>, location: Location) -> Self {
-        Self { name: name.to_string(), message: message.into(), location }
+        Self {
+            name: name.to_string(),
+            message: message.into(),
+            location,
+        }
     }
 }
 
 impl fmt::Display for AutoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "autosynth[{}] {}: {}", self.name, self.location, self.message)
+        write!(
+            f,
+            "autosynth[{}] {}: {}",
+            self.name, self.location, self.message
+        )
     }
 }
 
@@ -268,8 +299,9 @@ pub struct AutoConfig {
     pub allow_comb_delay_fallback: bool,
     pub registry: Registry,
     /// Substitution requests to resolve through the registry
-    /// during transformation (mechanism; float rewriting is a
-    /// later phase). No-match is a named error.
+    /// during transformation, in addition to the float sites
+    /// the transformer resolves itself. No-match is a named
+    /// error.
     pub substitution_requests: Vec<SubstitutionRequest>,
     /// Range facts for narrowing carry-over (see [`BoundFact`]).
     pub bound_facts: Vec<BoundFact>,

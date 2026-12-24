@@ -203,6 +203,8 @@ dependencies = [
  "proc-macro2",
  "quote",
  "ratchet",
+ "ratchet-stdlib",
+ "ratchet-sv",
  "syn 2.0.119",
 ]
 

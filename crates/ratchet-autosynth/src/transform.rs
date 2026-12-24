@@ -8,14 +8,20 @@
 //! `matches!`, `debug_assert!` (to `assert!`, ledgered),
 //! `usize`/`isize` exact carriers, `char` carrier with a
 //! validity obligation, index/`len()` casts at the carrier
-//! boundary. `#[latency]` methods, blackbox components, and
-//! `#[cfg(test)]` modules are left untouched: latency is the
-//! only latency-changing surface, blackbox bodies are the sim
-//! model, tests are not datapath.
+//! boundary, and float (`f32`/`f64` -> `Bits<32>`/`Bits<64>`
+//! plus registry-resolved stdlib helpers, RNE, NaN
+//! canonicalization ledgered per site; see `float.rs`).
+//! `#[latency]` method bodies are rewritten combinationally
+//! (simulation stays exact) and their arithmetic ops resolve
+//! through the registry at the annotated latency contract —
+//! an exact unit entry or the opt-in comb+delay fallback,
+//! else a named no-match error. Blackbox components and
+//! `#[cfg(test)]` modules are left untouched: blackbox
+//! bodies are the sim model, tests are not datapath.
 //!
-//! Named rejections (never silent): float datapath (float
-//! phase; registry skeleton resolves names/contracts only),
-//! heap/dyn/fn-pointer/interior-mutability/statics (not
+//! Named rejections (never silent): unsupported float
+//! methods/casts (`%`, `sin`, 128-bit fcvt, untracked cast
+//! sources), heap/dyn/fn-pointer/interior-mutability/statics (not
 //! tier-3), recursion and data-dependent loops (bounded
 //! unroll phase), string values, `char::` paths, or-patterns
 //! in binding position, `?` without an Option/Result return.
@@ -29,11 +35,15 @@
 //! rewritten; comments are not preserved by syn.
 
 use crate::census::{range_bound_is_const, while_is_bounded};
+use crate::float::{
+    collect_float_facts, parse_latency_attr, syn_ty, FTy, FloatFacts, FloatRewrite, SynTy,
+};
+use crate::registry::Throughput;
 use crate::{
-    AutoConfig, AutoError, AutoReport, BoundFact, BoundSource, CharCarrier, Location,
-    UsizeCarrier,
+    AutoConfig, AutoError, AutoReport, BoundFact, BoundSource, CharCarrier, Location, UsizeCarrier,
 };
 use quote::{format_ident, quote, ToTokens};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
@@ -75,9 +85,8 @@ pub fn transform_source(
     source: &str,
     config: &AutoConfig,
 ) -> Result<TransformOutput, AutoError> {
-    let mut file = syn::parse_file(source).map_err(|e| {
-        AutoError::new("ParseError", e.to_string(), Location::new(file_name, 0, 0))
-    })?;
+    let mut file = syn::parse_file(source)
+        .map_err(|e| AutoError::new("ParseError", e.to_string(), Location::new(file_name, 0, 0)))?;
     let mut report = AutoReport::default();
 
     // Registry substitution requests resolve first: no-match
@@ -101,7 +110,9 @@ pub fn transform_source(
                 fact.target,
                 fact.predicate,
                 fact.source.name(),
-                fact.width.map(|w| format!(" to Bits<{w}>")).unwrap_or_default()
+                fact.width
+                    .map(|w| format!(" to Bits<{w}>"))
+                    .unwrap_or_default()
             ),
             Some(fact.source),
         );
@@ -123,8 +134,7 @@ pub fn transform_source(
     errors.extend(recursion_errors(&scan.defined, &scan.calls, file_name));
     if !errors.is_empty() {
         let first = errors[0].clone();
-        let rest: Vec<String> =
-            errors[1..].iter().take(4).map(|e| e.to_string()).collect();
+        let rest: Vec<String> = errors[1..].iter().take(4).map(|e| e.to_string()).collect();
         return Err(AutoError::new(
             &first.name,
             if rest.is_empty() {
@@ -142,6 +152,7 @@ pub fn transform_source(
     }
 
     let usize_consts = collect_usize_consts(&file);
+    let float_facts = collect_float_facts(&file, &blackbox_names(&file));
     let mut transformer = Transformer {
         usize_consts,
         file: file_name.to_string(),
@@ -154,6 +165,14 @@ pub fn transform_source(
         saw_usize: false,
         saw_char: false,
         saw_result: false,
+        float_facts,
+        scopes: Vec::new(),
+        impl_stack: Vec::new(),
+        expected: None,
+        return_ty_stack: Vec::new(),
+        latency_stack: Vec::new(),
+        saw_float: false,
+        in_attribute: false,
     };
     transformer.visit_file_mut(&mut file);
     if !transformer.errors.is_empty() {
@@ -190,6 +209,33 @@ pub fn transform_source(
              Unicode property methods are not translated (named reject at use)",
         );
     }
+    if transformer.saw_float {
+        report.delta(
+            "float carrier change is API-visible at pub fields/signatures: \
+             callers pass Bits<32>/Bits<64> IEEE patterns; arithmetic is \
+             RNE (rm=0) with NaN results canonicalized (ledgered per \
+             site) and exception flags discarded (unobservable in Rust)",
+        );
+        report.obligation(
+            "float-stdlib-dependency",
+            Location::new(file_name, 0, 0),
+            "transformed float code calls ratchet_stdlib fp_addmul/\
+             fp_divsqrt/fp_foundation helpers and spells Bits<32>/\
+             Bits<64> unqualified: the output crate must depend on \
+             ratchet-stdlib and have ratchet::Bits in scope",
+            None,
+        );
+        if !transformer.blackbox.is_empty() {
+            report.obligation(
+                "float-blackbox-boundary",
+                Location::new(file_name, 0, 0),
+                "blackbox components keep f32/f64 storage; values crossing \
+                 into transformed code must be converted with \
+                 to_bits/from_bits at the boundary by hand",
+                None,
+            );
+        }
+    }
     if transformer.saw_result {
         report.obligation(
             "result-emitter-hole",
@@ -200,7 +246,10 @@ pub fn transform_source(
         );
     }
     report.delta("comments are not preserved in transformed output (syn)");
-    Ok(TransformOutput { source: format_file(&file), report })
+    Ok(TransformOutput {
+        source: format_file(&file),
+        report,
+    })
 }
 
 /// Names of `const NAME: usize` declarations (const generics,
@@ -259,16 +308,12 @@ fn blackbox_names(file: &syn::File) -> HashSet<String> {
 }
 
 fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("cfg") && a.to_token_stream().to_string().contains("test")
-    })
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("cfg") && a.to_token_stream().to_string().contains("test"))
 }
 
-fn has_latency_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("latency"))
-}
-
-fn type_head(ty: &syn::Type) -> Option<String> {
+pub(crate) fn type_head(ty: &syn::Type) -> Option<String> {
     if let syn::Type::Path(p) = ty {
         p.path.segments.last().map(|s| s.ident.to_string())
     } else {
@@ -277,15 +322,38 @@ fn type_head(ty: &syn::Type) -> Option<String> {
 }
 
 const HEAP_TYPES: &[&str] = &[
-    "Vec", "String", "Box", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "Rc",
-    "Arc", "Cow", "LinkedList", "BinaryHeap",
+    "Vec",
+    "String",
+    "Box",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Rc",
+    "Arc",
+    "Cow",
+    "LinkedList",
+    "BinaryHeap",
 ];
 const INTERIOR_TYPES: &[&str] = &[
-    "RefCell", "Cell", "UnsafeCell", "OnceCell", "Mutex", "RwLock", "AtomicBool", "AtomicU64",
+    "RefCell",
+    "Cell",
+    "UnsafeCell",
+    "OnceCell",
+    "Mutex",
+    "RwLock",
+    "AtomicBool",
+    "AtomicU64",
     "AtomicUsize",
 ];
 const FROZEN_VEC_INNER: &[&str] = &[
-    "Pending", "PendingBatch", "Next", "Caller", "LatencyCaller", "ContractCaller",
+    "Pending",
+    "PendingBatch",
+    "Next",
+    "Caller",
+    "LatencyCaller",
+    "ContractCaller",
     "CompHandle",
 ];
 
@@ -346,8 +414,7 @@ impl<'ast> Visit<'ast> for PreScan {
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let blackbox = type_head(&node.self_ty)
-            .is_some_and(|n| self.blackbox.contains(&n));
+        let blackbox = type_head(&node.self_ty).is_some_and(|n| self.blackbox.contains(&n));
         self.impl_stack
             .push(type_head(&node.self_ty).unwrap_or_default());
         if blackbox {
@@ -361,14 +428,8 @@ impl<'ast> Visit<'ast> for PreScan {
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        if has_latency_attr(&node.attrs) {
-            // Latency-annotated site: the only latency-changing
-            // surface; body is the sim compute, left untouched.
-            self.skip_depth += 1;
-            visit::visit_impl_item_fn(self, node);
-            self.skip_depth -= 1;
-            return;
-        }
+        // #[latency] bodies are rewritten combinationally in
+        // the float phase, so they are scanned like any body.
         let name = match self.impl_stack.last() {
             Some(ty) if !ty.is_empty() => format!("{ty}::{}", node.sig.ident),
             _ => node.sig.ident.to_string(),
@@ -413,21 +474,7 @@ impl<'ast> Visit<'ast> for PreScan {
             syn::Type::Path(p) => {
                 if let Some(seg) = p.path.segments.last() {
                     let name = seg.ident.to_string();
-                    // Float inside a LatencyCaller payload is
-                    // the annotated latency contract surface.
-                    if name == "LatencyCaller" {
-                        return;
-                    }
                     match name.as_str() {
-                        "f32" | "f64" => self.err(
-                            "FloatSubstitutionLaterPhase",
-                            seg.ident.span(),
-                            format!(
-                                "{name} datapath: float substitution is the float \
-                                 phase (registry skeleton only in Phase 1); carry \
-                                 Bits<32>/Bits<64> or annotate #[latency]"
-                            ),
-                        ),
                         "Vec" if !self.in_construct() => {
                             let inner = vec_inner_head(node);
                             let frozen = inner
@@ -443,16 +490,15 @@ impl<'ast> Visit<'ast> for PreScan {
                                 );
                             }
                         }
-                        _ if HEAP_TYPES.contains(&name.as_str()) && !self.in_construct() => {
-                            self.err(
+                        _ if HEAP_TYPES.contains(&name.as_str()) && !self.in_construct() => self
+                            .err(
                                 "HeapNotTier3",
                                 seg.ident.span(),
                                 format!(
                                     "{name} is dynamic-size/heap, not tier-3 CL; \
                                      fixed-size storage only"
                                 ),
-                            )
-                        }
+                            ),
                         _ if INTERIOR_TYPES.contains(&name.as_str()) => self.err(
                             "InteriorMutabilityNotTier3",
                             seg.ident.span(),
@@ -472,11 +518,6 @@ impl<'ast> Visit<'ast> for PreScan {
 
     fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
         match &node.lit {
-            syn::Lit::Float(_) => self.err(
-                "FloatSubstitutionLaterPhase",
-                node.lit.span(),
-                "float literal: float substitution is the float phase".to_string(),
-            ),
             syn::Lit::Str(_)
                 if !self.in_construct()
                     && !self
@@ -485,8 +526,8 @@ impl<'ast> Visit<'ast> for PreScan {
                         .is_some_and(|f| f.ends_with("::declare_schedule")) =>
             {
                 self.err(
-                "StringNotTier3",
-                node.lit.span(),
+                    "StringNotTier3",
+                    node.lit.span(),
                     "string value is not tier-3 CL (assert/panic messages ride \
                      macro tokens and are fine; construct/schedule names are \
                      elaboration)"
@@ -499,8 +540,12 @@ impl<'ast> Visit<'ast> for PreScan {
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        let segs: Vec<String> =
-            node.path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let segs: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
         if segs.len() >= 2 && segs[segs.len() - 2] == "char" {
             self.err(
                 "CharPathUnsupported",
@@ -567,9 +612,17 @@ impl<'ast> Visit<'ast> for PreScan {
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
         if let Some(seg) = node.path.segments.last() {
             let name = seg.ident.to_string();
-            if ["format", "vec", "println", "eprintln", "print", "eprint", "todo",
-                "unimplemented"]
-                .contains(&name.as_str())
+            if [
+                "format",
+                "vec",
+                "println",
+                "eprintln",
+                "print",
+                "eprint",
+                "todo",
+                "unimplemented",
+            ]
+            .contains(&name.as_str())
                 && !self.in_construct()
             {
                 self.err(
@@ -664,7 +717,10 @@ fn recursion_errors(
     let mut graph: HashMap<String, BTreeSet<String>> = HashMap::new();
     for (caller, callee, _) in calls {
         if defined.contains(callee) {
-            graph.entry(caller.clone()).or_default().insert(callee.clone());
+            graph
+                .entry(caller.clone())
+                .or_default()
+                .insert(callee.clone());
         }
     }
     fn reaches(graph: &HashMap<String, BTreeSet<String>>, from: &str, to: &str) -> bool {
@@ -706,36 +762,44 @@ fn recursion_errors(
 // ---------- transformer ----------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReturnKind {
+pub(crate) enum ReturnKind {
     Option,
     Result,
     Other,
     Unknown,
 }
 
-struct Transformer {
-    usize_consts: HashSet<String>,
-    file: String,
-    config: AutoConfig,
-    report: AutoReport,
-    errors: Vec<AutoError>,
-    return_stack: Vec<ReturnKind>,
-    counter: usize,
-    blackbox: HashSet<String>,
-    saw_usize: bool,
-    saw_char: bool,
-    saw_result: bool,
+pub(crate) struct Transformer {
+    pub(crate) usize_consts: HashSet<String>,
+    pub(crate) file: String,
+    pub(crate) config: AutoConfig,
+    pub(crate) report: AutoReport,
+    pub(crate) errors: Vec<AutoError>,
+    pub(crate) return_stack: Vec<ReturnKind>,
+    pub(crate) counter: usize,
+    pub(crate) blackbox: HashSet<String>,
+    pub(crate) saw_usize: bool,
+    pub(crate) saw_char: bool,
+    pub(crate) saw_result: bool,
+    pub(crate) float_facts: FloatFacts,
+    pub(crate) scopes: Vec<HashMap<String, SynTy>>,
+    pub(crate) impl_stack: Vec<String>,
+    pub(crate) expected: Option<SynTy>,
+    pub(crate) return_ty_stack: Vec<Option<SynTy>>,
+    pub(crate) latency_stack: Vec<Option<(u32, Throughput)>>,
+    pub(crate) saw_float: bool,
+    pub(crate) in_attribute: bool,
 }
 
 impl Transformer {
-    fn loc(&self, span: proc_macro2::Span) -> Location {
+    pub(crate) fn loc(&self, span: proc_macro2::Span) -> Location {
         Location::from_span(&self.file, span)
     }
-    fn fresh(&mut self, base: &str) -> syn::Ident {
+    pub(crate) fn fresh(&mut self, base: &str) -> syn::Ident {
         self.counter += 1;
         format_ident!("__autosynth_{base}{}", self.counter)
     }
-    fn error(&mut self, name: &str, span: proc_macro2::Span, message: String) {
+    pub(crate) fn error(&mut self, name: &str, span: proc_macro2::Span, message: String) {
         let loc = self.loc(span);
         self.errors.push(AutoError::new(name, message, loc));
     }
@@ -763,9 +827,7 @@ impl Transformer {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
-        if !["assert", "debug_assert", "panic", "assert_eq", "assert_ne"]
-            .contains(&name.as_str())
-        {
+        if !["assert", "debug_assert", "panic", "assert_eq", "assert_ne"].contains(&name.as_str()) {
             return;
         }
         use syn::parse::Parser;
@@ -833,18 +895,292 @@ impl Transformer {
         stmts
     }
 
-    fn visit_fn_body(&mut self, sig: &mut syn::Signature, block: &mut syn::Block) {
+    /// Visit a function: register parameter/return types for
+    /// float tracking before attributes (contracts may mention
+    /// parameters), then signature and body.
+    fn visit_fn(
+        &mut self,
+        attrs: &mut [syn::Attribute],
+        sig: &mut syn::Signature,
+        block: Option<&mut syn::Block>,
+    ) {
         let kind = Self::return_kind(sig);
         self.return_stack.push(kind);
+        let return_ty = match &sig.output {
+            syn::ReturnType::Type(_, ty) => Some(syn_ty(ty, &self.float_facts.aliases)),
+            syn::ReturnType::Default => None,
+        };
+        self.return_ty_stack.push(return_ty);
+        self.scopes.push(HashMap::new());
+        for input in sig.inputs.iter() {
+            if let syn::FnArg::Typed(pt) = input {
+                let ty = syn_ty(&pt.ty, &self.float_facts.aliases);
+                self.register_pat(&pt.pat, Some(&ty));
+            }
+        }
+        for attr in attrs.iter_mut() {
+            self.visit_attribute_mut(attr);
+        }
         self.visit_signature_mut(sig);
         let bindings = self.param_bindings(sig);
-        self.visit_block_mut(block);
-        if !bindings.is_empty() {
-            let mut stmts = bindings;
-            stmts.append(&mut block.stmts);
-            block.stmts = stmts;
+        if let Some(block) = block {
+            // The body tail has the return type as context
+            // (float literal width inference).
+            self.expected = self.return_ty_stack.last().cloned().flatten();
+            self.visit_block_mut(block);
+            if !bindings.is_empty() {
+                let mut stmts = bindings;
+                stmts.append(&mut block.stmts);
+                block.stmts = stmts;
+            }
         }
+        self.scopes.pop();
+        self.return_ty_stack.pop();
         self.return_stack.pop();
+    }
+    /// Visit expression children with float type context:
+    /// the expected type propagates to positions Rust
+    /// inference would use (binary operands, cast source,
+    /// method/call arguments, struct fields, tuple/array
+    /// elements, branches, return), and is cleared elsewhere
+    /// so an unsuffixed literal elsewhere defaults to f64
+    /// with an obligation.
+    fn visit_expr_children(
+        &mut self,
+        node: &mut syn::Expr,
+        float_rewrite: &FloatRewrite,
+        expected: &Option<SynTy>,
+    ) {
+        match node {
+            syn::Expr::Assign(a) => {
+                let right_exp = self.infer(&a.left);
+                self.visit_expr_mut(&mut a.left);
+                self.expected = right_exp;
+                self.visit_expr_mut(&mut a.right);
+                self.expected = None;
+            }
+            syn::Expr::Binary(b) => {
+                let (left_exp, right_exp) = match float_rewrite {
+                    FloatRewrite::Binary { fty, compound, .. } => {
+                        if *compound {
+                            (None, Some(SynTy::Float(*fty)))
+                        } else {
+                            (Some(SynTy::Float(*fty)), Some(SynTy::Float(*fty)))
+                        }
+                    }
+                    FloatRewrite::Compare { fty, .. } => {
+                        (Some(SynTy::Float(*fty)), Some(SynTy::Float(*fty)))
+                    }
+                    _ => (None, None),
+                };
+                self.expected = left_exp;
+                self.visit_expr_mut(&mut b.left);
+                self.expected = right_exp;
+                self.visit_expr_mut(&mut b.right);
+                self.expected = None;
+            }
+            syn::Expr::Unary(u) => {
+                self.expected = match float_rewrite {
+                    FloatRewrite::Neg { fty } => Some(SynTy::Float(*fty)),
+                    _ if matches!(u.op, syn::UnOp::Deref(_)) => expected.clone(),
+                    _ => None,
+                };
+                self.visit_expr_mut(&mut u.expr);
+                self.expected = None;
+            }
+            syn::Expr::Paren(p) => {
+                self.expected = expected.clone();
+                self.visit_expr_mut(&mut p.expr);
+                self.expected = None;
+            }
+            syn::Expr::Group(g) => {
+                self.expected = expected.clone();
+                self.visit_expr_mut(&mut g.expr);
+                self.expected = None;
+            }
+            syn::Expr::Reference(r) => {
+                self.expected = expected.clone();
+                self.visit_expr_mut(&mut r.expr);
+                self.expected = None;
+            }
+            syn::Expr::Cast(cast) => {
+                self.expected = match float_rewrite {
+                    FloatRewrite::CastFloatToFloat { from, .. }
+                    | FloatRewrite::CastFloatToInt { from, .. } => Some(SynTy::Float(*from)),
+                    _ => None,
+                };
+                self.visit_expr_mut(&mut cast.expr);
+                self.expected = None;
+                // The target type itself rewrites (f64 ->
+                // Bits<64>) unless the float rewrite consumed
+                // the cast; apply_float replaces the node, so
+                // visiting the type here is harmless either
+                // way except for site counting — skip it when
+                // a float cast rewrite applies.
+                if matches!(float_rewrite, FloatRewrite::None) {
+                    self.visit_type_mut(&mut cast.ty);
+                }
+            }
+            syn::Expr::MethodCall(call) => {
+                let method = call.method.to_string();
+                self.expected = match float_rewrite {
+                    FloatRewrite::Method { fty, .. } => Some(SynTy::Float(*fty)),
+                    _ => None,
+                };
+                self.visit_expr_mut(&mut call.receiver);
+                self.expected = None;
+                let sig_args = self
+                    .float_facts
+                    .fn_sigs
+                    .get(&method)
+                    .map(|(args, _)| args.clone());
+                for (i, arg) in call.args.iter_mut().enumerate() {
+                    self.expected = match float_rewrite {
+                        FloatRewrite::Method { name, fty }
+                            if matches!(name.as_str(), "min" | "max") =>
+                        {
+                            Some(SynTy::Float(*fty))
+                        }
+                        _ => sig_args
+                            .as_ref()
+                            .and_then(|args| args.get(i).cloned().flatten()),
+                    };
+                    self.visit_expr_mut(arg);
+                    self.expected = None;
+                }
+            }
+            syn::Expr::Call(call) => {
+                self.visit_expr_mut(&mut call.func);
+                let sig_args = match &*call.func {
+                    syn::Expr::Path(p) => p
+                        .path
+                        .segments
+                        .last()
+                        .and_then(|seg| self.float_facts.fn_sigs.get(&seg.ident.to_string()))
+                        .map(|(args, _)| args.clone()),
+                    _ => None,
+                };
+                for (i, arg) in call.args.iter_mut().enumerate() {
+                    self.expected = match float_rewrite {
+                        FloatRewrite::AssocCall { name, fty }
+                            if matches!(name.as_str(), "min" | "max" | "sqrt" | "abs") =>
+                        {
+                            Some(SynTy::Float(*fty))
+                        }
+                        _ => sig_args
+                            .as_ref()
+                            .and_then(|args| args.get(i).cloned().flatten()),
+                    };
+                    self.visit_expr_mut(arg);
+                    self.expected = None;
+                }
+            }
+            syn::Expr::Struct(s) => {
+                let owner = s
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                for field in s.fields.iter_mut() {
+                    let member = match &field.member {
+                        syn::Member::Named(ident) => Some(ident.to_string()),
+                        syn::Member::Unnamed(_) => None,
+                    };
+                    self.expected = member.and_then(|m| {
+                        self.float_facts
+                            .struct_fields
+                            .get(&(owner.clone(), m))
+                            .cloned()
+                    });
+                    self.visit_expr_mut(&mut field.expr);
+                    self.expected = None;
+                }
+                if let Some(rest) = &mut s.rest {
+                    self.visit_expr_mut(rest);
+                }
+            }
+            syn::Expr::Tuple(t) => {
+                let elems = match expected {
+                    Some(SynTy::Tuple(elems)) => Some(elems.clone()),
+                    _ => None,
+                };
+                for (i, elem) in t.elems.iter_mut().enumerate() {
+                    self.expected = elems.as_ref().and_then(|e| e.get(i).cloned());
+                    self.visit_expr_mut(elem);
+                    self.expected = None;
+                }
+            }
+            syn::Expr::Array(a) => {
+                let elem = match expected {
+                    Some(SynTy::Array(elem)) => Some((**elem).clone()),
+                    _ => None,
+                };
+                for e in a.elems.iter_mut() {
+                    self.expected = elem.clone();
+                    self.visit_expr_mut(e);
+                    self.expected = None;
+                }
+            }
+            syn::Expr::Repeat(r) => {
+                let elem = match expected {
+                    Some(SynTy::Array(elem)) => Some((**elem).clone()),
+                    _ => None,
+                };
+                self.expected = elem;
+                self.visit_expr_mut(&mut r.expr);
+                self.expected = None;
+                // Length is an elaboration expression.
+            }
+            syn::Expr::If(i) => {
+                self.visit_expr_mut(&mut i.cond);
+                self.expected = expected.clone();
+                self.visit_block_mut(&mut i.then_branch);
+                if let Some((_, else_branch)) = &mut i.else_branch {
+                    self.expected = expected.clone();
+                    self.visit_expr_mut(else_branch);
+                    self.expected = None;
+                }
+            }
+            syn::Expr::Match(m) => {
+                let scrut_ty = self.infer(&m.expr);
+                self.visit_expr_mut(&mut m.expr);
+                for arm in m.arms.iter_mut() {
+                    self.scopes.push(HashMap::new());
+                    self.register_pat(&arm.pat, scrut_ty.as_ref());
+                    self.visit_pat_mut(&mut arm.pat);
+                    if let Some((_, guard)) = &mut arm.guard {
+                        self.visit_expr_mut(guard);
+                    }
+                    self.expected = expected.clone();
+                    self.visit_expr_mut(&mut arm.body);
+                    self.expected = None;
+                    self.scopes.pop();
+                }
+            }
+            syn::Expr::Block(b) => {
+                self.expected = expected.clone();
+                self.visit_block_mut(&mut b.block);
+            }
+            syn::Expr::Return(r) => {
+                if let Some(expr) = &mut r.expr {
+                    self.expected = self.return_ty_stack.last().cloned().flatten();
+                    self.visit_expr_mut(expr);
+                    self.expected = None;
+                }
+            }
+            syn::Expr::Try(t) => {
+                self.visit_expr_mut(&mut t.expr);
+            }
+            syn::Expr::Await(a) => {
+                self.expected = expected.clone();
+                self.visit_expr_mut(&mut a.base);
+                self.expected = None;
+            }
+            _ => {
+                visit_mut::visit_expr_mut(self, node);
+            }
+        }
     }
 }
 
@@ -866,12 +1202,14 @@ fn pat_needs_desugar(pat: &syn::Pat) -> bool {
     match pat {
         syn::Pat::Or(_) | syn::Pat::Range(_) | syn::Pat::Slice(_) => true,
         syn::Pat::Ident(id) => id.subpat.is_some(),
-        syn::Pat::Tuple(t) => {
-            t.elems.iter().any(|e| is_composite(e) || pat_needs_desugar(e))
-        }
-        syn::Pat::TupleStruct(t) => {
-            t.elems.iter().any(|e| is_composite(e) || pat_needs_desugar(e))
-        }
+        syn::Pat::Tuple(t) => t
+            .elems
+            .iter()
+            .any(|e| is_composite(e) || pat_needs_desugar(e)),
+        syn::Pat::TupleStruct(t) => t
+            .elems
+            .iter()
+            .any(|e| is_composite(e) || pat_needs_desugar(e)),
         syn::Pat::Struct(st) => st
             .fields
             .iter()
@@ -890,9 +1228,7 @@ fn contains_or_pat(pat: &syn::Pat) -> bool {
         syn::Pat::TupleStruct(t) => t.elems.iter().any(contains_or_pat),
         syn::Pat::Struct(s) => s.fields.iter().any(|f| contains_or_pat(&f.pat)),
         syn::Pat::Slice(s) => s.elems.iter().any(contains_or_pat),
-        syn::Pat::Ident(id) => {
-            id.subpat.as_ref().is_some_and(|(_, p)| contains_or_pat(p))
-        }
+        syn::Pat::Ident(id) => id.subpat.as_ref().is_some_and(|(_, p)| contains_or_pat(p)),
         syn::Pat::Reference(r) => contains_or_pat(&r.pat),
         syn::Pat::Paren(p) => contains_or_pat(&p.pat),
         syn::Pat::Type(t) => contains_or_pat(&t.pat),
@@ -901,8 +1237,9 @@ fn contains_or_pat(pat: &syn::Pat) -> bool {
 }
 
 fn match_needs_desugar(m: &syn::ExprMatch) -> bool {
-    m.arms.iter().any(|arm| arm.guard.is_some() || pat_needs_desugar(&arm.pat)
-        || matches!(arm.pat, syn::Pat::Range(_)))
+    m.arms.iter().any(|arm| {
+        arm.guard.is_some() || pat_needs_desugar(&arm.pat) || matches!(arm.pat, syn::Pat::Range(_))
+    })
 }
 
 impl VisitMut for Transformer {
@@ -938,45 +1275,69 @@ impl VisitMut for Transformer {
         if type_head(&node.self_ty).is_some_and(|n| self.blackbox.contains(&n)) {
             return;
         }
+        self.impl_stack
+            .push(type_head(&node.self_ty).unwrap_or_default());
         visit_mut::visit_item_impl_mut(self, node);
+        self.impl_stack.pop();
     }
 
     fn visit_item_fn_mut(&mut self, node: &mut syn::ItemFn) {
         if is_cfg_test(&node.attrs) {
             return;
         }
-        for attr in node.attrs.iter_mut() {
-            self.visit_attribute_mut(attr);
-        }
-        self.visit_fn_body(&mut node.sig, &mut node.block);
+        self.latency_stack.push(None);
+        self.visit_fn(&mut node.attrs, &mut node.sig, Some(&mut node.block));
+        self.latency_stack.pop();
     }
 
     fn visit_impl_item_fn_mut(&mut self, node: &mut syn::ImplItemFn) {
-        if has_latency_attr(&node.attrs) {
-            self.report.site(
-                "latency-untouched",
-                self.loc(node.sig.ident.span()),
-                format!(
-                    "{}: #[latency] site left untouched (only latency-changing \
-                     surface)",
-                    node.sig.ident
-                ),
-            );
-            return;
-        }
-        for attr in node.attrs.iter_mut() {
-            self.visit_attribute_mut(attr);
-        }
-        self.visit_fn_body(&mut node.sig, &mut node.block);
+        // #[latency] bodies are rewritten combinationally
+        // (simulation stays cycle- and value-exact); float
+        // arithmetic inside additionally resolves through the
+        // registry at the annotated (latency, throughput)
+        // contract — exact unit entry or opt-in comb+delay,
+        // else a named no-match error.
+        let latency = match parse_latency_attr(&node.attrs) {
+            Some(Ok(contract)) => {
+                self.report.site(
+                    "latency-body-rewritten",
+                    self.loc(node.sig.ident.span()),
+                    format!(
+                        "{}: #[latency({}, {})] body rewritten \
+                         combinationally (sim exact); arithmetic ops \
+                         resolve at the annotated contract",
+                        node.sig.ident, contract.0, contract.1
+                    ),
+                );
+                Some(contract)
+            }
+            Some(Err(message)) => {
+                self.error("LatencyAttrParse", node.sig.ident.span(), message);
+                None
+            }
+            None => None,
+        };
+        self.latency_stack.push(latency);
+        self.visit_fn(&mut node.attrs, &mut node.sig, Some(&mut node.block));
+        self.latency_stack.pop();
     }
 
     fn visit_trait_item_fn_mut(&mut self, node: &mut syn::TraitItemFn) {
-        self.return_stack.push(Self::return_kind(&node.sig));
-        self.visit_signature_mut(&mut node.sig);
-        if let Some(block) = &mut node.default {
-            self.visit_block_mut(block);
+        self.latency_stack.push(None);
+        self.visit_fn(&mut node.attrs, &mut node.sig, node.default.as_mut());
+        self.latency_stack.pop();
+    }
+
+    fn visit_field_mut(&mut self, node: &mut syn::Field) {
+        // Attribute defaults (#[state(default = 0.0)]) take
+        // the field type as float-literal context.
+        let ty = syn_ty(&node.ty, &self.float_facts.aliases);
+        for attr in node.attrs.iter_mut() {
+            self.expected = Some(ty.clone());
+            self.visit_attribute_mut(attr);
         }
-        self.return_stack.pop();
+        self.expected = None;
+        self.visit_type_mut(&mut node.ty);
     }
 
     fn visit_attribute_mut(&mut self, node: &mut syn::Attribute) {
@@ -1013,6 +1374,8 @@ impl VisitMut for Transformer {
         // carrier casts inside them must match the fields.
         if let syn::Meta::List(list) = &mut node.meta {
             let tokens = list.tokens.clone();
+            let was_in_attribute = self.in_attribute;
+            self.in_attribute = true;
             use syn::parse::Parser;
             let metas = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
                 .parse2(tokens.clone());
@@ -1032,6 +1395,7 @@ impl VisitMut for Transformer {
                     }
                 }
             }
+            self.in_attribute = was_in_attribute;
         }
         visit_mut::visit_attribute_mut(self, node);
     }
@@ -1054,15 +1418,35 @@ impl VisitMut for Transformer {
     // Const declarations are elaboration positions: the type
     // (`const N: usize`) is not the usize data domain.
     fn visit_item_const_mut(&mut self, node: &mut syn::ItemConst) {
+        // usize consts stay elaboration-typed; float consts
+        // become Bits consts with a Bits literal value.
+        let ty = syn_ty(&node.ty, &self.float_facts.aliases);
+        if ty.float().is_some() {
+            self.visit_type_mut(&mut node.ty);
+        }
+        self.expected = Some(ty);
         self.visit_expr_mut(&mut node.expr);
+        self.expected = None;
     }
     fn visit_trait_item_const_mut(&mut self, node: &mut syn::TraitItemConst) {
+        let ty = syn_ty(&node.ty, &self.float_facts.aliases);
+        if ty.float().is_some() {
+            self.visit_type_mut(&mut node.ty);
+        }
         if let Some((_, expr)) = &mut node.default {
+            self.expected = Some(ty);
             self.visit_expr_mut(expr);
+            self.expected = None;
         }
     }
     fn visit_impl_item_const_mut(&mut self, node: &mut syn::ImplItemConst) {
+        let ty = syn_ty(&node.ty, &self.float_facts.aliases);
+        if ty.float().is_some() {
+            self.visit_type_mut(&mut node.ty);
+        }
+        self.expected = Some(ty);
         self.visit_expr_mut(&mut node.expr);
+        self.expected = None;
     }
     fn visit_generic_param_mut(&mut self, node: &mut syn::GenericParam) {
         match node {
@@ -1086,9 +1470,8 @@ impl VisitMut for Transformer {
     }
 
     fn visit_type_mut(&mut self, node: &mut syn::Type) {
-        if type_head(node).as_deref() == Some("LatencyCaller") {
-            return; // annotated latency contract surface
-        }
+        // LatencyCaller payloads rewrite with the callee
+        // signature (f64 -> Bits<64> on both sides).
         visit_mut::visit_type_mut(self, node);
         if let Some(head) = type_head(node) {
             let span = syn::spanned::Spanned::span(&*node);
@@ -1139,6 +1522,16 @@ impl VisitMut for Transformer {
                         None,
                     );
                 }
+                "f32" | "f64" => {
+                    let fty = FTy::from_name(&head).unwrap();
+                    *node = fty.bits_type();
+                    self.saw_float = true;
+                    self.report.site(
+                        "float-carrier",
+                        self.loc(span),
+                        format!("{head} -> Bits<{}> IEEE pattern carrier", fty.width()),
+                    );
+                }
                 "Result" => {
                     self.saw_result = true;
                 }
@@ -1152,14 +1545,34 @@ impl VisitMut for Transformer {
             syn::Pat::Type(pt) => type_head(&pt.ty).as_deref() == Some("char"),
             _ => false,
         };
-        visit_mut::visit_local_mut(self, node);
+        // Float tracking: annotation (or inferred init type)
+        // registers the bindings; the annotation is the
+        // init's literal-width context. Registration happens
+        // after the init is visited (shadowing init refers to
+        // the outer binding).
+        let annot = match &node.pat {
+            syn::Pat::Type(pt) => Some(syn_ty(&pt.ty, &self.float_facts.aliases)),
+            _ => None,
+        };
+        let init_ty = node.init.as_ref().and_then(|init| self.infer(&init.expr));
+        for attr in node.attrs.iter_mut() {
+            self.visit_attribute_mut(attr);
+        }
+        self.visit_pat_mut(&mut node.pat);
+        if let Some(init) = &mut node.init {
+            self.expected = annot.clone();
+            self.visit_expr_mut(&mut init.expr);
+            self.expected = None;
+            if let Some((_, diverge)) = &mut init.diverge {
+                self.visit_expr_mut(diverge);
+            }
+        }
+        let binding_ty = annot.or(init_ty);
+        self.register_pat(&node.pat, binding_ty.as_ref());
         if char_typed {
             if let Some(init) = &mut node.init {
                 if init.diverge.is_none() {
-                    let expr = std::mem::replace(
-                        &mut *init.expr,
-                        syn::parse_quote!(()),
-                    );
+                    let expr = std::mem::replace(&mut *init.expr, syn::parse_quote!(()));
                     *init.expr = match self.config.char_carrier {
                         CharCarrier::U32 => syn::parse_quote!({
                             let __autosynth_char = #expr;
@@ -1194,23 +1607,30 @@ impl VisitMut for Transformer {
 
     fn visit_block_mut(&mut self, node: &mut syn::Block) {
         // Transform children first, then expand let-else and
-        // binding-pattern lets at statement level.
-        for stmt in node.stmts.iter_mut() {
+        // binding-pattern lets at statement level. The block
+        // tail inherits the expected type (float literal
+        // width context); bindings are block-scoped.
+        let expected = self.expected.take();
+        self.scopes.push(HashMap::new());
+        let last = node.stmts.len().saturating_sub(1);
+        for (i, stmt) in node.stmts.iter_mut().enumerate() {
+            if i == last {
+                if let syn::Stmt::Expr(_, None) = stmt {
+                    self.expected = expected.clone();
+                }
+            }
             self.visit_stmt_mut(stmt);
+            self.expected = None;
         }
+        self.scopes.pop();
         let mut out: Vec<syn::Stmt> = Vec::new();
         for stmt in std::mem::take(&mut node.stmts) {
             match stmt {
                 syn::Stmt::Local(local) => {
-                    let diverge = local
-                        .init
-                        .as_ref()
-                        .is_some_and(|i| i.diverge.is_some());
+                    let diverge = local.init.as_ref().is_some_and(|i| i.diverge.is_some());
                     if diverge {
                         out.extend(self.expand_let_else(local));
-                    } else if pat_needs_desugar(&local.pat)
-                        && local.init.is_some()
-                    {
+                    } else if pat_needs_desugar(&local.pat) && local.init.is_some() {
                         out.extend(self.expand_let_pattern(local));
                     } else {
                         out.push(syn::Stmt::Local(local));
@@ -1223,17 +1643,37 @@ impl VisitMut for Transformer {
     }
 
     fn visit_expr_mut(&mut self, node: &mut syn::Expr) {
+        let expected = self.expected.take();
         // Closures: unknown return kind; `?` inside is a
-        // named error rather than a guess.
-        if matches!(node, syn::Expr::Closure(_)) {
+        // named error rather than a guess. Annotated closure
+        // parameters register for float tracking.
+        if let syn::Expr::Closure(c) = node {
             self.return_stack.push(ReturnKind::Unknown);
+            self.return_ty_stack.push(None);
+            self.scopes.push(HashMap::new());
+            for input in c.inputs.iter() {
+                let ty = match input {
+                    syn::Pat::Type(pt) => Some(syn_ty(&pt.ty, &self.float_facts.aliases)),
+                    _ => None,
+                };
+                self.register_pat(input, ty.as_ref());
+            }
             visit_mut::visit_expr_mut(self, node);
+            self.scopes.pop();
+            self.return_ty_stack.pop();
             self.return_stack.pop();
             return;
         }
         if let syn::Expr::ForLoop(f) = node {
+            let elem_ty = match self.infer(&f.expr) {
+                Some(SynTy::Array(elem)) => Some(*elem),
+                _ => None,
+            };
             self.visit_expr_mut(&mut f.expr);
+            self.scopes.push(HashMap::new());
+            self.register_pat(&f.pat, elem_ty.as_ref());
             self.visit_block_mut(&mut f.body);
+            self.scopes.pop();
             if pat_needs_desugar(&f.pat) {
                 if contains_or_pat(&f.pat) {
                     self.error(
@@ -1268,13 +1708,24 @@ impl VisitMut for Transformer {
             return;
         }
 
-        visit_mut::visit_expr_mut(self, node);
+        // Float rewrite is captured from the original
+        // children, children are visited with type context,
+        // then the rewrite is applied over the visited node.
+        let float_rewrite = self.capture_float(node, &expected);
+        self.visit_expr_children(node, &float_rewrite, &expected);
+        if self.apply_float(node, &float_rewrite) {
+            return;
+        }
 
         match node {
             syn::Expr::Try(t) => {
                 let span = t.question_token.span;
                 let inner = std::mem::replace(&mut *t.expr, syn::parse_quote!(()));
-                let kind = self.return_stack.last().copied().unwrap_or(ReturnKind::Unknown);
+                let kind = self
+                    .return_stack
+                    .last()
+                    .copied()
+                    .unwrap_or(ReturnKind::Unknown);
                 *node = match kind {
                     ReturnKind::Option => {
                         self.report.site(
@@ -1341,9 +1792,7 @@ impl VisitMut for Transformer {
                         Ok(expr) => *node = expr,
                         Err(e) => {
                             self.errors.push(e);
-                            *node = syn::parse_quote!(panic!(
-                                "autosynth: match desugar failed"
-                            ));
+                            *node = syn::parse_quote!(panic!("autosynth: match desugar failed"));
                             let _ = span;
                         }
                     }
@@ -1355,8 +1804,7 @@ impl VisitMut for Transformer {
                 let is_range = matches!(&*idx.index, syn::Expr::Range(_));
                 let is_lit = matches!(&*idx.index, syn::Expr::Lit(_));
                 if !is_range && !is_lit {
-                    let inner =
-                        std::mem::replace(&mut *idx.index, syn::parse_quote!(0));
+                    let inner = std::mem::replace(&mut *idx.index, syn::parse_quote!(0));
                     *idx.index = syn::parse_quote!((#inner) as usize);
                     self.report.site(
                         "index-cast",
@@ -1368,8 +1816,8 @@ impl VisitMut for Transformer {
             syn::Expr::MethodCall(call) => {
                 let name = call.method.to_string();
                 let span = call.method.span();
-                let wrap = ["len", "capacity", "count"].contains(&name.as_str())
-                    && call.args.is_empty();
+                let wrap =
+                    ["len", "capacity", "count"].contains(&name.as_str()) && call.args.is_empty();
                 if wrap {
                     let taken = std::mem::replace(node, syn::parse_quote!(()));
                     *node = syn::parse_quote!((#taken) as u64);
@@ -1433,8 +1881,12 @@ impl VisitMut for Transformer {
                 }
             }
             syn::Expr::Path(p) => {
-                let segs: Vec<String> =
-                    p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
                 if segs.len() >= 2 {
                     let (prev, last) = (&segs[segs.len() - 2], &segs[segs.len() - 1]);
                     let replacement = match (prev.as_str(), last.as_str()) {
@@ -1462,9 +1914,7 @@ impl VisitMut for Transformer {
                 // visited as value expressions.
                 if let Some(seg) = p.path.segments.last() {
                     let name = seg.ident.to_string();
-                    if self.usize_consts.contains(&name)
-                        && seg.arguments.is_empty()
-                    {
+                    if self.usize_consts.contains(&name) && seg.arguments.is_empty() {
                         let span = seg.ident.span();
                         let taken = std::mem::replace(node, syn::parse_quote!(()));
                         *node = syn::parse_quote!((#taken) as u64);
@@ -1589,9 +2039,9 @@ fn parse_matches(
         };
         Ok((expr, pat, guard))
     };
-    parser.parse2(tokens).map_err(|e| {
-        AutoError::new("MatchesMacroParse", e.to_string(), Location::default())
-    })
+    parser
+        .parse2(tokens)
+        .map_err(|e| AutoError::new("MatchesMacroParse", e.to_string(), Location::default()))
 }
 
 impl Transformer {
@@ -1781,11 +2231,14 @@ impl Transformer {
         Ok(syn::Expr::Block(syn::ExprBlock {
             attrs: Vec::new(),
             label: None,
-            block: syn::Block { brace_token: Default::default(), stmts: {
-                let mut s = stmts;
-                s.push(syn::Stmt::Expr(final_expr, None));
-                s
-            } },
+            block: syn::Block {
+                brace_token: Default::default(),
+                stmts: {
+                    let mut s = stmts;
+                    s.push(syn::Stmt::Expr(final_expr, None));
+                    s
+                },
+            },
         }))
     }
 
@@ -1858,8 +2311,7 @@ impl Transformer {
             }
             syn::Pat::TupleStruct(t) => {
                 let path = &t.path;
-                let temps: Vec<syn::Ident> =
-                    t.elems.iter().map(|_| self.fresh("elem")).collect();
+                let temps: Vec<syn::Ident> = t.elems.iter().map(|_| self.fresh("elem")).collect();
                 let conds: Vec<syn::Expr> = t
                     .elems
                     .iter()
@@ -1891,10 +2343,7 @@ impl Transformer {
                 )
             }
             syn::Pat::Slice(s) => {
-                let rest_pos = s
-                    .elems
-                    .iter()
-                    .position(|e| matches!(e, syn::Pat::Rest(_)));
+                let rest_pos = s.elems.iter().position(|e| matches!(e, syn::Pat::Rest(_)));
                 let fixed = s.elems.len() - usize::from(rest_pos.is_some());
                 let len_cond: syn::Expr = if rest_pos.is_some() {
                     syn::parse_quote!((#scrut.len() as u64) >= #fixed as u64)
@@ -1988,8 +2437,7 @@ impl Transformer {
             }
             syn::Pat::TupleStruct(t) => {
                 let path = &t.path;
-                let temps: Vec<syn::Ident> =
-                    t.elems.iter().map(|_| self.fresh("elem")).collect();
+                let temps: Vec<syn::Ident> = t.elems.iter().map(|_| self.fresh("elem")).collect();
                 let mut stmts: Vec<syn::Stmt> = vec![syn::parse_quote!(
                     let (#(#temps),*) = match #scrut {
                         #path(#(#temps),*) => (#(#temps),*),
@@ -2025,10 +2473,7 @@ impl Transformer {
                 stmts
             }
             syn::Pat::Slice(s) => {
-                let rest_pos = s
-                    .elems
-                    .iter()
-                    .position(|e| matches!(e, syn::Pat::Rest(_)));
+                let rest_pos = s.elems.iter().position(|e| matches!(e, syn::Pat::Rest(_)));
                 let mut stmts = Vec::new();
                 for (i, elem) in s.elems.iter().enumerate() {
                     if matches!(elem, syn::Pat::Rest(_)) {
@@ -2060,12 +2505,7 @@ impl Transformer {
     }
 }
 
-fn slice_index(
-    scrut: &syn::Expr,
-    i: usize,
-    total: usize,
-    rest_pos: Option<usize>,
-) -> syn::Expr {
+fn slice_index(scrut: &syn::Expr, i: usize, total: usize, rest_pos: Option<usize>) -> syn::Expr {
     match rest_pos {
         Some(r) if i > r => {
             let from_end = total - i;
@@ -2078,7 +2518,9 @@ fn slice_index(
 fn join_conds(conds: Vec<syn::Expr>) -> syn::Expr {
     let conds: Vec<syn::Expr> = conds
         .into_iter()
-        .filter(|c| !matches!(c, syn::Expr::Lit(l) if matches!(&l.lit, syn::Lit::Bool(b) if b.value)))
+        .filter(
+            |c| !matches!(c, syn::Expr::Lit(l) if matches!(&l.lit, syn::Lit::Bool(b) if b.value)),
+        )
         .collect();
     if conds.is_empty() {
         return syn::parse_quote!(true);
@@ -2101,16 +2543,14 @@ fn expand_or_pat(pat: &syn::Pat) -> Vec<syn::Pat> {
                 syn::Pat::Tuple(t)
             })
             .collect(),
-        syn::Pat::TupleStruct(t) => {
-            cartesian(t.elems.iter().map(expand_or_pat).collect())
-                .into_iter()
-                .map(|elems| {
-                    let mut t = t.clone();
-                    t.elems = elems.into_iter().collect();
-                    syn::Pat::TupleStruct(t)
-                })
-                .collect()
-        }
+        syn::Pat::TupleStruct(t) => cartesian(t.elems.iter().map(expand_or_pat).collect())
+            .into_iter()
+            .map(|elems| {
+                let mut t = t.clone();
+                t.elems = elems.into_iter().collect();
+                syn::Pat::TupleStruct(t)
+            })
+            .collect(),
         syn::Pat::Struct(s) => {
             let field_options: Vec<Vec<syn::Pat>> =
                 s.fields.iter().map(|f| expand_or_pat(&f.pat)).collect();

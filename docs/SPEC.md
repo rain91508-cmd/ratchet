@@ -1,4 +1,24 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.24)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.25)
+
+v0.25 (2026-12-23): auto-synth float phase (§13):
+`f32`/`f64` -> `Bits<32>`/`Bits<64>` IEEE patterns with
+syntactic type tracking (fields/args/returns/locals);
+arithmetic, comparisons, casts, and
+sqrt/abs/min/max/is_nan/is_infinite/is_finite/to_bits/
+from_bits rewrite to registry-resolved stdlib helpers
+(`fp_addmul`/`fp_divsqrt`/`fp_foundation` `pure::` calls)
+at RNE (`rm = 0`), NaN canonicalization ledgered per site,
+float->int preserving Rust saturating semantics (NaN -> 0;
+delta vs RISC-V `fcvt` named per site). Registry holds
+every combinational float op plus the iterative
+`FpDivSqrtCL` latency contracts (F 28 / D 57 multicycle).
+`#[latency]` bodies rewrite combinationally (sim exact)
+and their arithmetic ops resolve at the annotated
+contract: exact unit entry or opt-in comb+delay fallback
+(warning ledgered), else named no-match — the
+`FpuLatencyCL` div-10-pipelined / sqrt-20-multicycle
+contracts have no exact unit. Additive: existing models
+compile unchanged.
 
 v0.24 (2026-12-23): auto-synth Phase 0+1 (§13):
 tier-3 non-synth CL -> synth CL source-to-source
@@ -2552,10 +2572,13 @@ obligations/delta report. Dynamic-size structures
 (`Vec`/`HashMap`/`String` storage) and general Rust are
 not tier-3 and are named rejections, never silent skips.
 Translation is combinational and **cycle-exact except at
-`#[latency]`-annotated sites**, which are left untouched:
-the latency contract is the only latency-changing surface.
-Blackbox bodies (the sim model) and `#[cfg(test)]` modules
-are likewise untouched. Output flows through the existing
+`#[latency]`-annotated sites**: the latency contract is the
+only latency-changing surface. A `#[latency]` body is
+rewritten combinationally like any other body (simulation
+stays value- and cycle-exact), and its arithmetic ops
+additionally resolve through the registry at the annotated
+(latency, throughput) contract. Blackbox bodies (the sim
+model) and `#[cfg(test)]` modules are untouched. Output flows through the existing
 pipeline unchanged — derive summaries, driver, elaboration,
 SV emission, formal encoding — and components are marked
 `#[cl_component(synth)]` in the output.
@@ -2614,11 +2637,41 @@ fallback (combinational entry, result delayed to the
 requested response cycle) is opt-in only and emits a
 warning into the delta report; it never applies in reverse
 (a latency unit cannot serve a combinational request).
-Phase 1 is the registry mechanism and skeleton entries;
-float substitution itself — full float including
-combinational div/sqrt, through Rust-semantics wrappers
-with NaN-payload canonicalization ledgered — is the float
-phase. Recursion and data-dependent loops are the
+Phase 1 was the registry mechanism and skeleton entries.
+The float phase (v0.25) registers the real stdlib
+substitutions — every combinational float op plus the
+iterative `FpDivSqrtCL` latency contracts (F 28 / D 57
+cycles, multicycle) — and rewrites float datapaths:
+`f32`/`f64` fields, arguments, returns, and locals become
+`Bits<32>`/`Bits<64>` IEEE patterns (syntactic type
+tracking; untracked float-only operands are assumed `f64`
+with an obligation, never silently), `+ - * /`, unary neg,
+comparisons, casts, and
+`sqrt`/`abs`/`min`/`max`/`is_nan`/`is_infinite`/
+`is_finite`/`to_bits`/`from_bits` become helper calls
+resolved through the registry (the emitted path is the
+registered implementation, spelled `pure::` for CL-body
+purity), float literals and associated constants become
+`Bits` patterns (state defaults use call-free value
+construction), all at RNE (`rm = 0`, the Rust default)
+with exception flags discarded as unobservable. NaN
+results are canonicalized by the helpers; that delta is
+ledgered per site through the registry entry. Float->int
+casts preserve Rust saturating semantics (truncate,
+out-of-range saturates, NaN -> 0 via an explicit wrapper
+check); the delta against raw RISC-V `fcvt` (NaN gives the
+largest positive) is named per site. Min/max zero-sign
+follows RISC-V `fmin`/`fmax` where Rust leaves it
+unspecified. Unsupported float surface (`%`, transcendental
+methods, 128-bit `fcvt`, untracked cast sources) is a
+named error. At a `#[latency]` site each arithmetic op
+resolves at the annotated contract: an exact unit entry
+(`FpDivSqrtCL`), or the opt-in comb+delay fallback with
+its warning, else a named no-match listing nearest — so
+`FpuLatencyCL`'s div 10 pipelined / sqrt 20 multicycle
+contracts, which no stdlib unit meets exactly, are
+no-matches by default and comb+delay substitutions only
+on opt-in. Recursion and data-dependent loops are the
 bounded-unroll phase. Every transform site, obligation,
 warning, and semantic delta is ledgered in the report; an
 unledgered delta is a bug class.

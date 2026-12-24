@@ -104,9 +104,7 @@ as a delta.
 
 ## Named exclusions / deviations
 
-- Float datapath rewriting: float phase. Registry resolves
-  names/contracts only; float sites outside
-  `#[latency]`/blackbox are named errors.
+- Float datapath rewriting: float phase (below).
 - Recursion, data-dependent loops: bounded-unroll phase,
   named errors.
 - Heap/dyn/fn-pointer/interior-mutability/statics/string
@@ -124,3 +122,127 @@ as a delta.
   tools; driver integration is not Phase 1 scope. The
   transformed output is checked by the existing derive
   synth scan when compiled (StorageManager proof above).
+
+## Float phase (SPEC v0.25)
+
+Date: 2026-12-23. Transformer float rewriting + real
+registry entries; stdlib combinational div/sqrt helpers
+(`fp_divsqrt::{f32_div,f64_div,f32_sqrt,f64_sqrt}`) landed
+concurrently by the stdlib agent.
+
+Mechanism (`src/float.rs` + `transform.rs` integration):
+
+- Syntactic type tracking: struct fields, fn/method
+  arguments and returns, locals (annotation or inferred
+  init), type aliases, known-function signatures, and
+  expected-type context propagation (binary operands, cast
+  source, call/method arguments, struct fields, tuple/array
+  elements, branches, return, state defaults). `f32` ->
+  `Bits<32>`, `f64` -> `Bits<64>` in every type position
+  including `LatencyCaller` payloads (callee and caller
+  rewrite together). Untracked float-only operands
+  (`sqrt`, `is_nan`, ...) are assumed `f64` with a
+  `float-type-assumed` obligation; unsuffixed literals with
+  no tracked context default to `f64` (the Rust default)
+  with a `float-literal-default` obligation.
+- Rewrites, each resolved through the registry (the emitted
+  path is the registered implementation, spelled
+  `ratchet_stdlib::<module>::pure::<fn>` for CL-body
+  purity): `+ - * /` and compound assigns, unary neg
+  (`sgnjn(a, a)`, payload-preserving), comparisons
+  (`== != < <= > >=` via cmp_eq/lt/le, gt/ge swapped, ne
+  negated), casts (float<->float; int->float via fcvt W/L
+  with narrow sources widened through the pattern;
+  float->int with the Rust saturating wrapper below),
+  `sqrt`/`abs`/`min`/`max`/`is_nan`/`is_infinite`/
+  `is_finite` (classify masks)/`to_bits`/`from_bits`
+  (FMV), associated-constant and literal patterns.
+  `rm = 0` (RNE) everywhere except float->int truncation
+  (`rm = 1` RTZ). Flags discarded (unobservable in Rust).
+- NaN canonicalization is ledgered per site via the
+  registry entry delta. Float->int preserves Rust
+  saturating semantics: explicit NaN check (NaN -> 0),
+  truncation, saturation, narrow-target clamp; the delta
+  vs raw RISC-V `fcvt` (NaN -> largest positive) is named
+  per site. Min/max zero-sign follows RISC-V
+  (min(-0,+0)=-0, max(-0,+0)=+0); Rust leaves it
+  unspecified (host debug/optimized disagree), ledgered in
+  the registry delta.
+- State defaults: float literals/constants in attribute
+  position fold to call-free Bits construction
+  (`Bits::<W>::ZERO`, or `ONES` shift/or arithmetic for
+  nonzero patterns) because the purity rule rejects calls
+  in defaults. Constant float arithmetic in defaults folds.
+- Registry: combinational entries for all 54 float ops the
+  transformer emits (add/sub/mul/div/sqrt/neg/abs/min/max/
+  cmp_eq/cmp_lt/cmp_le/classify/is_nan/is_infinite/
+  is_finite/to_bits/from_bits per width, plus 18 fcvt
+  conversions), each with delta text; latency entries only
+  for the real iterative unit: `FpDivSqrt32CL` f32 div/sqrt
+  28 multicycle, `FpDivSqrt64CL` f64 div/sqrt 57
+  multicycle. The Phase 1 skeleton latency entries naming
+  `FpuLatencyCL` div 10 / sqrt 20 are removed: no unit
+  meets those contracts exactly.
+- `#[latency]` methods: signature and body rewrite
+  combinationally (sim exact); each arithmetic op
+  (add/sub/mul/div/sqrt) additionally resolves at the
+  annotated `(latency, throughput)`: exact `FpDivSqrtCL`
+  entry, or opt-in comb+delay fallback (warning + delta
+  ledgered), else named `RegistryNoMatch` listing nearest.
+  `FpuLatencyCL` (div 10 pipelined, sqrt 20 multicycle) is
+  therefore a named error by default and transforms under
+  `allow_comb_delay_fallback`.
+- Named errors: float `%`, unsupported float methods
+  (`sin`, ...), 128-bit fcvt casts, cast-to-float from an
+  untracked source type, unparseable latency attributes.
+  Blackbox float storage stays untouched, with a boundary
+  obligation when float rewriting and blackboxes coexist.
+
+Verification (`tests/float_autosynth.rs`, 10 tests):
+
+- Rewrite structure: fields/args/returns/locals, all ops,
+  comparisons, methods, literals, consts, casts; report
+  site/delta counts; output re-parses.
+- Registry: all 54 combinational entries resolve with
+  `pure::` implementations and delta text; latency exact /
+  no-match / fallback behavior incl. wrong-throughput miss.
+- `FpuLatencyCL`: default named no-match; comb+delay
+  opt-in transforms to synth + `Bits<64>` with 2 warnings;
+  transformed source emits SV via `ratchet-sv` with the
+  `fp_divsqrt` pure-helper source supplied (module
+  `FpuLatencyCL` emitted).
+- Equivalence vs host through the emitted helpers
+  (`run_differential`): f64 arith/cmp/min/max/classify/
+  neg/abs over directed specials (incl. sNaN and NaN
+  payloads) + 8,000 random (8,324 cases); f64 casts
+  (i32/u32/i64/u64/i16/u8 saturating wrapper + f32
+  narrowing) over directed + 4,000 random; int->float
+  endpoints + 2,000 random; f32 arith directed + 2,000
+  random. NaN results compare canonicalized (the ledgered
+  delta); min/max zero-sign canonicalized to the RISC-V
+  choice.
+- Transformed-source compile proof (scratch crate, not in
+  tree): a synth component with float state defaults,
+  latency div/sqrt at exact contracts, casts, and methods
+  transforms and `cargo check`s clean against `ratchet` +
+  `ratchet-stdlib` (warnings only). This caught two real
+  constraints now handled: `pure::` call spelling and
+  call-free state defaults.
+
+Deviations / limits:
+
+- Type tracking is syntactic, per file: float values
+  crossing from other files or through generic/variant
+  payloads rely on the assumed-width obligation or an
+  annotation. Method resolution is by name for known
+  signatures (ambiguous same-name signatures are dropped).
+- The equivalence tests hand-mirror the emitted helper
+  forms (asserted present in transformer output) rather
+  than compiling generated code inside the test; generated
+  code compilation is proven by the scratch-crate check
+  above and SV emission by the `ratchet-sv` test.
+- SV emission supplies only `fp_divsqrt.rs` as helper
+  source; supplying `fp_foundation.rs` alongside makes the
+  emitter fail to resolve `canonical_nan` (duplicate
+  helper name across files) — an emitter/helper-supply
+  constraint, not a transformer output issue.
