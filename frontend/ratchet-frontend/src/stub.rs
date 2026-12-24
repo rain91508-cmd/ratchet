@@ -1676,6 +1676,112 @@ fn patch_pure_impl(
     }
 }
 
+fn patch_generic_pure_fn(
+    f: &mut syn::ItemFn,
+    module_str: &str,
+    cg: &codegen::CodegenOutput,
+) {
+    let mut const_params: Vec<String> = Vec::new();
+    for p in &f.sig.generics.params {
+        match p {
+            syn::GenericParam::Const(c) => const_params.push(c.ident.to_string()),
+            _ => return,
+        }
+    }
+    if const_params.is_empty() {
+        return;
+    }
+    let name = f.sig.ident.to_string();
+    let arity = f.sig.inputs.len();
+    let mut arg_exprs: Vec<String> = Vec::new();
+    for input in &f.sig.inputs {
+        let syn::FnArg::Typed(pt) = input else {
+            return;
+        };
+        let syn::Pat::Ident(pi) = &*pt.pat else {
+            return;
+        };
+        let aname = pi.ident.to_string();
+        match &*pt.ty {
+            syn::Type::Reference(r) if r.mutability.is_some() => {
+                arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
+            }
+            syn::Type::Reference(_) => {
+                arg_exprs.push(format!("({aname} as *const _) as *const u8"));
+            }
+            _ => {
+                arg_exprs.push(format!("(&{aname} as *const _) as *const u8"));
+            }
+        }
+    }
+    let args_str = if arg_exprs.is_empty() {
+        String::new()
+    } else {
+        format!("{}, ", arg_exprs.join(", "))
+    };
+    let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+    let orig = f.block.clone();
+    let mut stmts: Vec<syn::Stmt> = Vec::new();
+    for inst in cg.helper_instances.iter() {
+        if inst.module.as_deref() != Some(module_str)
+            || inst.name != name
+            || inst.args.len() != arity
+        {
+            continue;
+        }
+        let mut conds: Vec<String> = Vec::new();
+        let mut ok = true;
+        for p in &const_params {
+            let Some((_, ty, val)) = inst.const_args.iter().find(|(n, _, _)| n == p) else {
+                ok = false;
+                break;
+            };
+            let lit = if matches!(ty, Ty::Bool) {
+                if *val != 0 { "true".to_string() } else { "false".to_string() }
+            } else {
+                val.to_string()
+            };
+            conds.push(format!("{p} == {lit}"));
+        }
+        if !ok {
+            continue;
+        }
+        let cond_ts: proc_macro2::TokenStream = conds.join(" && ").parse().unwrap();
+        let pure = syn::Ident::new(
+            &codegen::pure_fn_name(&inst.wrapper_name),
+            proc_macro2::Span::call_site(),
+        );
+        let stmt: syn::Stmt = match &f.sig.output {
+            syn::ReturnType::Default => syn::parse_quote!(
+                if #cond_ts {
+                    unsafe {
+                        crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
+                    }
+                    return;
+                }
+            ),
+            syn::ReturnType::Type(_, ty) => {
+                let ty = &**ty;
+                syn::parse_quote!(
+                    if #cond_ts {
+                        let mut out = std::mem::MaybeUninit::<#ty>::uninit();
+                        unsafe {
+                            crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
+                        }
+                        return unsafe { out.assume_init() };
+                    }
+                )
+            }
+        };
+        stmts.push(stmt);
+    }
+    if stmts.is_empty() {
+        return;
+    }
+    stmts.extend(orig.stmts.into_iter());
+    f.block = syn::parse_quote!({ #(#stmts)* });
+}
+
 fn patch_pure_module(
     m: &mut syn::ItemMod,
     path: &[String],
@@ -1695,6 +1801,7 @@ fn patch_pure_module(
             continue;
         };
         if !f.sig.generics.params.is_empty() {
+            patch_generic_pure_fn(f, &module_str, cg);
             continue;
         }
         let arity = f.sig.inputs.len();
