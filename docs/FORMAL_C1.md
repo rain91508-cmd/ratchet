@@ -266,3 +266,65 @@ projection is retired, and a bare-`None` match-pattern
 encoder defect found during the diagnosis is fixed with
 its encoding diff recorded there. The seam text above
 stands as the original record.
+
+## Re-verification addendum (2026-12-24, bare-None + signed-overflow encoder fixes)
+
+Two encoder defects landed after the tables above: the
+bare-`None`/unit-variant match-pattern fix (arms were
+unconditional, later arms dead; StorageManager seam work)
+and the signed-overflow lower-bound fix (`-2^width` →
+MIN sign-extended; totality landing). This addendum
+records the re-verification of affected verdicts under
+both fixes; original tables stand unrewritten.
+
+Census (encoding diff, hashing transition system,
+obligations, invariant, properties, assumes, covers,
+contracts, caller sites, method summaries, schedule DAG,
+ghost leaves, action faults; 56 corpus entries + the
+StorageManager fixture; harness
+`crates/ratchet-formal/examples/reverify_census.rs`):
+
+- Bare-None fix, pre-fix vs fixed encoder: exactly
+  DecodeCL, ExecuteCL, TopPipelineCL, SerDivCL,
+  StorageManager change (steps 93→74, 146→126, 558→519,
+  240→235, 2686→2580); other 52 byte-identical in every
+  hashed field. Schedule DAGs, invariants, properties,
+  and contracts unchanged on all 57; caller sites change
+  on DecodeCL/ExecuteCL, method summaries on
+  TopPipelineCL/SerDivCL/StorageManager.
+- Signed-overflow fix, isolated by reverting only the
+  three lower-bound lines: exactly BypassQueueCL, TopCL,
+  ExecuteCL, TopPipelineCL, SerDivCL change, and only in
+  transition system / obligations / action faults. This
+  confirms the totality landing record; no other
+  component obligation encoding moved.
+
+One interaction defect found by this re-verification:
+the overflow fix spells the lower bound as MIN
+sign-extended, and an unfolded sign-extend of a literal
+has no SV form in the C3 refinement miter, so ExecuteCL
+and SerDivCL silently moved from solver-Unknown to
+miter-refused. Literal sign/zero extension now
+constant-folds in the `Expr` constructors
+(semantics-preserving; census scope BypassQueueCL,
+TopCL, ExecuteCL, TopPipelineCL, PseudoLruCL, TrueLruCL,
+MultiplierCL, SerDivCL, obligations unchanged on the
+last three), with a miter-builds regression fixture in
+`c3_g2_refinement_refusals`.
+
+Safety re-run (pair-required z3+cvc5, 20 s cap, full
+corpus sweep): proven inductive 11, BMC-6 clean 33,
+BMC SAT genuine 1 (IncrStage), Unknown 10 (SinkCL,
+GearboxCL, ChiselLockingArbiterCL,
+ChiselLockingRrArbiterCL, CcStreamArbiterCL, ExecuteCL,
+TopPipelineCL, PseudoLruCL, TrueLruCL, SerDivCL),
+refused 1 (FpDivSqrtCL). Affected components old→new:
+DecodeCL BMC-clean→BMC-clean, ExecuteCL
+Unknown→Unknown, TopPipelineCL Unknown→Unknown,
+SerDivCL Unknown→Unknown, BypassQueueCL
+BMC-clean→BMC-clean, TopCL BMC-clean→BMC-clean. No
+safety verdict changed; the count movement vs the
+2026-12-22 addendum (clean 32→33, Unknown 11→10) is
+MultiplierCL load variance, not an affected component.
+The bare-None and signed-overflow asterisks on the C1
+verdicts are retired.

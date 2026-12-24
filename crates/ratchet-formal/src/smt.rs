@@ -379,6 +379,23 @@ impl Expr {
     pub fn sext(self, w: u32) -> Expr {
         match self.sort() {
             Sort::Bv(x) if x == w => self,
+            // Constant-fold literal extension: the signed
+            // overflow lower bound is MIN sign-extended, and
+            // an unfolded SExt of a literal has no SV form in
+            // the refinement miter (refused by name there),
+            // which silently reclassified ExecuteCL/SerDivCL
+            // from solver-Unknown to miter-refused.
+            Sort::Bv(x) if x < w && w <= 128 => match self {
+                Expr::Bv(v, _) => {
+                    let mask = if x >= 128 { u128::MAX } else { (1u128 << x) - 1 };
+                    let v = v & mask;
+                    let sign = x > 0 && (v >> (x - 1)) & 1 == 1;
+                    let ext = if sign { v | !mask } else { v };
+                    let wmask = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+                    Expr::Bv(ext & wmask, w)
+                }
+                other => Expr::SExt(Box::new(other), w),
+            },
             Sort::Bv(x) if x < w => Expr::SExt(Box::new(self), w),
             s => panic!("sext from {s:?} to {w}"),
         }
@@ -386,6 +403,13 @@ impl Expr {
     pub fn zext(self, w: u32) -> Expr {
         match self.sort() {
             Sort::Bv(x) if x == w => self,
+            Sort::Bv(x) if x < w && w <= 128 => match self {
+                Expr::Bv(v, _) => {
+                    let mask = if x >= 128 { u128::MAX } else { (1u128 << x) - 1 };
+                    Expr::Bv(v & mask, w)
+                }
+                other => Expr::ZExt(Box::new(other), w),
+            },
             Sort::Bv(x) if x < w => Expr::ZExt(Box::new(self), w),
             s => panic!("zext from {s:?} to {w}"),
         }

@@ -252,3 +252,14 @@ self-check, seed replay, transaction generation,
 cover-directed closure 18/39 plain vs 39/39 directed,
 and named refusals. No verdict changed; the macro-scan
 asterisk on the CRG verdicts is retired.
+
+## Re-verification addendum (2026-12-24, bare-None + signed-overflow encoder fixes)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. No CRG campaign component is in the bare-None
+affected set; BypassQueueCL (campaign/covergroup
+component) is in the signed-overflow obligation set.
+The full CRG suite reproduces under the fixed encoders,
+including per-cycle legality self-check, seed replay,
+and cover-directed closure 18/39 plain vs 39/39
+directed. No verdict changed; the asterisks are retired.

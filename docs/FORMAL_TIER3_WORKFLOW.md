@@ -34,8 +34,11 @@ versa. Summary counts keep classes separate; a combined
    composition form, `I ∧ R ⇒ E`, with pre/post snapshots at
    the callee's schedule point and `ok` = derived readiness,
    so Lean- and SMT-discharged contracts compose identically.
-   Until VC generation machinery exists, VCs are hand-written
-   theorems and the verdict record says so.
+   VC generation machinery landed 2026-12-24
+   (`docs/FORMAL_TIER3_VCGEN.md`): generated VCs come
+   from the same `Contract` object as the SMT discharge plus a reviewed
+   census leaf binding table; hand-written VCs remain legal
+   and the verdict record says which form was used.
 3. **Differential gate before proof counts.** The Lean
    semantics slice is executed against simulator + encoder
    traces for the component; disagreement stops the verdict.

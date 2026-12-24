@@ -3,3 +3,5 @@ import RatchetFormalLean.ClSemantics
 import RatchetFormalLean.CcFifo
 import RatchetFormalLean.Arbiter
 import RatchetFormalLean.Top
+import RatchetFormalLean.GeneratedVc
+import RatchetFormalLean.GeneratedVcGate

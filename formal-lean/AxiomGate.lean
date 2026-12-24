@@ -13,3 +13,9 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Cl.execActions_append
 #print axioms RatchetFormalLean.Cl.execActions_fault
 #print axioms RatchetFormalLean.Cl.tryCall_not_ready
+#print axioms RatchetFormalLean.GeneratedVc.BypassQueue.enq_vc_generated
+#print axioms RatchetFormalLean.GeneratedVc.BypassQueue.deq_vc_generated
+#print axioms RatchetFormalLean.GeneratedVcGate.queueHasRoomSpec_iff
+#print axioms RatchetFormalLean.GeneratedVcGate.queueRoomSpec_eq
+#print axioms RatchetFormalLean.GeneratedVcGate.queueNonemptySpec_iff
+#print axioms RatchetFormalLean.GeneratedVcGate.enq_mutated_ensures_false
