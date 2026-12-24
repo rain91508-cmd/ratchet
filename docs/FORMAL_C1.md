@@ -411,6 +411,74 @@ Old->new: Unknown at cap -> Unknown at cap, BMC-clean
 in substance both encodings. No C1 verdict changed; the
 slice-offset asterisk on MultiplierCL is retired.
 
+## Unknowns sliced-proving addendum (2026-12-24)
+
+SM-style decomposition applied to the tabled Unknowns,
+pair-required z3+cvc5 at the original 20 s/query cap
+(`crates/ratchet-formal/tests/unknowns_sliced.rs`).
+Machinery: per-obligation-class sliced safety
+(`prove_safety_sliced`), cone-of-influence sliced BMC
+across cycles (`TransitionSystem::bmc_sliced`, new;
+differentially gated against unsliced `bmc` on SAT
+IncrStage and UNSAT BypassQueueCL, planted true/false
+bad controls), and invariant-strengthened sliced BMC
+(`bmc_sliced_with_invariant`: auto-invariant asserted
+every cycle, sound given the discharged mutual-induction
+base/step legs). Original tables stand unrewritten.
+
+Per-component old -> new:
+
+- **ExecuteCL**: BMC-6 Unknown -> per-class verdicts.
+  Invariant-sliced BMC-6 SAT both solvers for assert
+  (z3 3.6 s / cvc5 2.7 s), div-zero (6.3/2.9), oob
+  (4.2/2.7), overflow (3.8/3.1) — the known
+  caller-environment reachability, now witnessed at the
+  verdict cap instead of tabled; slot-lifecycle UNSAT
+  both (0.05/0.28). Combined-bad BMC remains cvc5
+  Unknown at cap; the per-class decomposition is the
+  verdict.
+- **SeqPlruCL / SetAssocLruCL**: safety-leg Unknown ->
+  per-class verdicts except oob. Assert (documented
+  caller precondition `set < SETS`) BMC-6 SAT both
+  solvers sliced (56/112 assignments, <0.1 s);
+  slot-lifecycle and SetAssoc div-zero UNSAT both.
+  The oob cone is the whole helper unroll (2,005 /
+  525 disjuncts; sliced BMC 27,934 / 86,801 assignments)
+  and remains **Unknown, tabled** at the 20 s cap on
+  both engines. Auto-invariant base/step were already
+  proven; no verdict weakened.
+- **GearboxCL**: BMC cvc5 Unknown -> div-zero and
+  slot-lifecycle UNSAT both sliced; oob UNSAT both
+  sliced (z3 0.10 s / cvc5 11.5 s plain sliced,
+  17.6 s invariant-sliced under load); overflow
+  remains **Unknown, tabled** (z3 UNSAT 0.16 s, cvc5
+  Unknown at cap, plain and invariant-sliced).
+- **PacketArbiterCL**: invariant-sliced BMC-6 UNSAT
+  both solvers on all classes (z3 0.16 s / cvc5 2.5 s).
+- **Arbiter family** (ChiselArbiterCL,
+  ChiselRrArbiterCL, PrimArbiterFixedCL): per-class
+  sliced safety UNSAT both solvers (oob and
+  slot-lifecycle, <=0.13 s z3 / <=0.87 s cvc5),
+  confirming their C1 Unknowns were BMC load
+  sensitivity, not safety. CcStreamArbiterCL oob
+  invariant-sliced BMC UNSAT both (cvc5 19.2 s under
+  load); slot-lifecycle BMC remains cvc5 Unknown at
+  cap, tabled.
+- **CrcProcessorCL**: sliced safety[assert] UNSAT both
+  (3 assignments); sliced BMC-6 UNSAT both all classes.
+
+Counts: no component moves between the headline C1
+classes on this evidence alone — ExecuteCL/SeqPlruCL/
+SetAssocLruCL obligation reachability is now witnessed
+per class (caller-environment / caller-precondition
+SAT, named as before, not new findings), GearboxCL
+overflow and the LRU oob cones remain the tabled
+Unknown legs. The g2 sweep allowlist is unchanged;
+sliced legs are asserted in `unknowns_sliced.rs`, heavy
+Unknown legs env-gated
+(`RATCHET_FORMAL_UNKNOWNS_SWEEP=1`) asserting no SAT
+surprise.
+
 ## FpDivSqrt bounded-unroll addendum (2026-12-24)
 
 Data-dependent `while`/`loop` now bounded-unroll in the

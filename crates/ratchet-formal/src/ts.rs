@@ -699,6 +699,159 @@ impl TransitionSystem {
             result: check_both(&q),
         }
     }
+
+    /// BMC by cone-of-influence slicing across cycles: same
+    /// query as `bmc(depth, bad)` (init, `depth` legal ticks,
+    /// `bad` at some tick), but only assignments/next-state
+    /// links transitively referenced by `bad` or the legality
+    /// constraints at some tick are asserted, with per-cycle
+    /// constant propagation (assignments simplifying to a
+    /// literal or bare variable are substituted downstream
+    /// within the cycle). Soundness: every asserted
+    /// expression of the unsliced query that can influence
+    /// `bad`/constraints is kept with its transitive
+    /// dependencies; dropped assignments define variables no
+    /// kept expression reads, so satisfiability is unchanged.
+    /// Differentially gated against `bmc` in the unknowns
+    /// sliced test (SAT and UNSAT shapes).
+    pub fn bmc_sliced(&self, depth: usize, bad: &Expr) -> SlicedProof {
+        self.bmc_sliced_inner(depth, bad, None)
+    }
+
+    /// Sliced BMC with a boundary invariant asserted at
+    /// every cycle. Sound when the caller has discharged
+    /// init => inv and inv /\ tick /\ !bad => inv' (the
+    /// mutual-induction legs of `prove_safety`): if `bad`
+    /// first fired at cycle k, inv held at every cycle
+    /// <= k, so UNSAT here still means unreachable. The
+    /// invariant prunes solver search over unreachable
+    /// boundary states the plain BMC cone admits.
+    pub fn bmc_sliced_with_invariant(
+        &self,
+        depth: usize,
+        bad: &Expr,
+        inv: &Expr,
+    ) -> SlicedProof {
+        self.bmc_sliced_inner(depth, bad, Some(inv))
+    }
+
+    fn bmc_sliced_inner(
+        &self,
+        depth: usize,
+        bad: &Expr,
+        inv: Option<&Expr>,
+    ) -> SlicedProof {
+        use std::collections::BTreeSet;
+        let defs: BTreeMap<String, usize> = self
+            .step
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.target.clone(), i))
+            .collect();
+        let next_map: BTreeMap<&str, &Expr> = self
+            .next_state
+            .iter()
+            .map(|(n, e)| (n.as_str(), e))
+            .collect();
+        // needed[t]: one-tick variable names read at tick t
+        // (state/inputs/internals); needed[depth] is boundary
+        // state after the last tick (only via next links).
+        let mut needed: Vec<BTreeSet<String>> = vec![BTreeSet::new(); depth + 1];
+        for t in 0..depth {
+            for r in std::iter::once(bad).chain(self.constraints.iter()) {
+                let mut fv = BTreeMap::new();
+                r.free_vars(&mut fv);
+                needed[t].extend(fv.into_keys());
+            }
+            if let Some(inv) = inv {
+                let mut fv = BTreeMap::new();
+                inv.free_vars(&mut fv);
+                needed[t].extend(fv.into_keys());
+            }
+        }
+        // Backward closure: state needed at t+1 pulls its
+        // next-state expression at t; internals needed at t
+        // pull their defining assignment's reads at t.
+        for t in (0..depth).rev() {
+            let next_needed: Vec<String> = needed[t + 1].iter().cloned().collect();
+            for name in next_needed {
+                if let Some(e) = next_map.get(name.as_str()) {
+                    let mut fv = BTreeMap::new();
+                    e.free_vars(&mut fv);
+                    needed[t].extend(fv.into_keys());
+                }
+            }
+            let mut stack: Vec<String> = needed[t].iter().cloned().collect();
+            while let Some(v) = stack.pop() {
+                if let Some(&i) = defs.get(&v) {
+                    let mut fv = BTreeMap::new();
+                    self.step[i].expr.free_vars(&mut fv);
+                    for k in fv.into_keys() {
+                        if needed[t].insert(k.clone()) {
+                            stack.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        let mut q = Query::new();
+        // Init for boundary state read at tick 0.
+        for (name, expr) in &self.init {
+            if needed[0].contains(name) {
+                q.assert(Expr::eq(
+                    Expr::var(format!("{name}@0"), self.state_sort(name).expect("init var")),
+                    expr.clone(),
+                ));
+            }
+        }
+        let mut asserted = 0usize;
+        let mut bads: Vec<Expr> = Vec::new();
+        for t in 0..depth {
+            let rename = |n: &str| format!("{n}@{t}");
+            let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+            for a in &self.step {
+                if !needed[t].contains(&a.target) {
+                    continue;
+                }
+                let e = a.expr.simplify(&subst);
+                match &e {
+                    Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {
+                        subst.insert(a.target.clone(), e);
+                    }
+                    _ => {
+                        asserted += 1;
+                        q.assert(Expr::eq(
+                            Expr::var(format!("{}@{t}", a.target), a.sort),
+                            e.rename(&rename),
+                        ));
+                    }
+                }
+            }
+            for c in &self.constraints {
+                q.assert(c.simplify(&subst).rename(&rename));
+            }
+            for (name, e) in &self.next_state {
+                if needed[t + 1].contains(name) {
+                    q.assert(Expr::eq(
+                        Expr::var(
+                            format!("{name}@{}", t + 1),
+                            self.state_sort(name).expect("next var"),
+                        ),
+                        e.simplify(&subst).rename(&rename),
+                    ));
+                }
+            }
+            if let Some(inv) = inv {
+                q.assert(inv.rename(&rename));
+            }
+            bads.push(bad.simplify(&subst).rename(&rename));
+        }
+        q.assert(Expr::or(bads));
+        SlicedProof {
+            assignments: asserted,
+            result: check_both(&q),
+        }
+    }
 }
 
 pub struct SafetyProof {
