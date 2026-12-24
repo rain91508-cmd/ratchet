@@ -1,0 +1,15 @@
+-- Axiom gate: every Tier 3 verdict theorem lists its axioms.
+-- check_axioms.sh parses this output and fails on any axiom
+-- outside the allowlist (propext, Classical.choice, Quot.sound),
+-- in particular sorryAx and custom axioms.
+-- Add one #print axioms line per new verdict theorem.
+import RatchetFormalLean
+
+#print axioms RatchetFormalLean.BypassQueue.step_inv
+#print axioms RatchetFormalLean.BypassQueue.reachable_init_inv
+#print axioms RatchetFormalLean.BypassQueue.enq_vc
+#print axioms RatchetFormalLean.BypassQueue.deq_vc
+#print axioms RatchetFormalLean.Cl.Slot.set_ok_of_free
+#print axioms RatchetFormalLean.Cl.execActions_append
+#print axioms RatchetFormalLean.Cl.execActions_fault
+#print axioms RatchetFormalLean.Cl.tryCall_not_ready
