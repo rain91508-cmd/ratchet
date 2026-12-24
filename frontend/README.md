@@ -14,7 +14,8 @@ RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
   ratchet-frontend/fixtures/m1_helpers.rs
 ```
 
-- `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and `model.o`.
+- `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and one
+  `model_<component>_<action>.o` object per compiled function.
 - `run <model.rs> <out_dir> [extra.rs]` emits and runs `cargo test` in `<out_dir>`.
 - `emit-tree <lib.rs> <out_dir>` / `run-tree` parse a module tree and emit a
   matching module-structured stub crate.
@@ -22,7 +23,8 @@ RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
   emitting; `emit`/`emit-tree` run the same checks first.
 
 The generated crate depends on the `ratchet` runtime (and `ratchet-stdlib`
-for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
+for foreign pure helpers); its `build.rs` links all `model_*.o` objects into the
+test binary.
 
 ## Current scope
 
@@ -68,6 +70,10 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
   module and arity, and widens private module items needed by root wrappers.
   The full `ratchet-stdlib` tree emits, compiles, and passes its generated
   tests.
+- Incremental per-function cache: each action object and its stub metadata are
+  cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
+  action body; unchanged actions are not recompiled and unchanged object files
+  are not rewritten, so Cargo does not relink.
 - Driver-level checks: storage/type walk (interior mutability, heap types,
   embedded components, wiring), behavior walk (statics, unmarked foreign
   calls, capitalized non-constructors, local trait/inherent impls, Drop,
@@ -91,5 +97,5 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
 
 ## Not yet implemented
 
-- Incremental per-function cache, span-carrying diagnostics, and the Cargo
-  driver; the M3 testbench tier remains rustc-compiled.
+- Span-carrying diagnostics and the Cargo driver; the M3 testbench tier remains
+  rustc-compiled.

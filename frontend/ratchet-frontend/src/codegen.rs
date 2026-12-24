@@ -2,6 +2,7 @@
 
 use crate::layouts::{rust_type, LayoutPlan};
 use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ComponentDef, HelperInstance, Model};
+use serde::{Deserialize, Serialize};
 use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
@@ -41,6 +42,7 @@ const FAULT_REM_ZERO: i32 = 3006;
 const FAULT_REM_OVERFLOW: i32 = 3007;
 const FAULT_NEG_OVERFLOW: i32 = 3008;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodegenOutput {
     pub faults: Vec<(i32, String)>,
     pub bits_widths: BTreeSet<usize>,
@@ -5039,10 +5041,184 @@ fn lower_match_arm(
     Ok(())
 }
 
+const CACHE_VERSION: &str = "1";
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn context_hash(model: &Model) -> u64 {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (name, sd) in &model.structs {
+        let _ = write!(s, "S{}|{}|{}|{}|{}|{}|", name, sd.is_component, sd.rust_name, sd.rust_path, sd.is_generic, sd.type_params.join(","));
+        for f in &sd.fields {
+            let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+        }
+        let _ = write!(s, "|{}|", sd.const_params.join(","));
+    }
+    for (name, ed) in &model.enums {
+        let _ = write!(s, "E{}|{}|{}|{}|", name, ed.rust_path, ed.is_generic, ed.type_params.join(","));
+        for v in &ed.variants {
+            let _ = write!(s, "{};", v);
+        }
+        for (v, ts) in &ed.variant_fields {
+            let _ = write!(s, "{}:", v);
+            for t in ts {
+                let _ = write!(s, "{},", t.key());
+            }
+        }
+    }
+    for (name, c) in &model.consts {
+        let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+    }
+    for (name, c) in &model.components {
+        let _ = write!(s, "K{}|{}|{}|{}|{}|{}|", name, c.module_path.join("::"), c.rust_path, c.rust_name, c.synth, c.is_generic);
+        for f in &c.fields {
+            let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+        }
+        let _ = write!(s, "|{}|{}|", c.type_params.join(","), c.const_params.join(","));
+        for (n, t) in &c.const_param_types {
+            let _ = write!(s, "{}:{},", n, t.key());
+        }
+        for (n, t, v) in &c.const_args {
+            let _ = write!(s, "{}:{}={},", n, t.key(), v);
+        }
+        for (n, t) in &c.type_args {
+            let _ = write!(s, "{}:{},", n, t.key());
+        }
+    }
+    for inst in &model.instantiations {
+        let _ = write!(s, "I{}|{}|{}|", inst.comp_name, inst.mangled, inst.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","));
+        for (n, t, v) in &inst.const_args {
+            let _ = write!(s, "{}:{}={},", n, t.key(), v);
+        }
+    }
+    for (name, h) in &model.helper_fns {
+        let _ = write!(s, "H{}|{:?}|{}|{}|{}|{:?}|", name, h.module, h.is_generic, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), h.generic_order);
+        for (n, t) in &h.const_param_types {
+            let _ = write!(s, "{}:{},", n, t.key());
+        }
+    }
+    for (name, hs) in &model.helper_overloads {
+        let _ = write!(s, "O{}|", name);
+        for h in hs {
+            let _ = write!(s, "{:?}:{}:{}:{}|", h.module, h.is_generic, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","));
+        }
+    }
+    for ((c, m), pm) in &model.plain_methods {
+        let _ = write!(s, "P{}::{}|{:?}|{}|{}|", c, m, pm.self_kind, pm.ret.key(), pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","));
+    }
+    let mut aliases: Vec<_> = model.type_aliases.iter().collect();
+    aliases.sort();
+    for (k, v) in aliases {
+        let _ = write!(s, "A{}={};", k, v);
+    }
+    for (k, g) in &model.generic_structs {
+        let _ = write!(s, "G{}|{}|{:?}|", k, g.is_enum, g.params);
+    }
+    fnv1a(&s)
+}
+
+fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = write!(s, "{}|{}|{}|{}|{:?}|{:?}|{}|", CACHE_VERSION, ctx, comp.name, action.name, action.kind, action.self_kind, action.ret.key());
+    for (n, t) in &action.args {
+        let _ = write!(s, "{}:{},", n, t.key());
+    }
+    let body = &action.body;
+    let _ = write!(s, "|{}", quote::quote!(#body).to_string());
+    format!("{:016x}", fnv1a(&s))
+}
+
+fn safe_name(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+fn bump_counters(next_assert: &mut i32, next_oob: &mut i32, faults: &[(i32, String)]) {
+    for (code, _) in faults {
+        if *code >= 4000 {
+            *next_assert = (*next_assert).max(*code + 1);
+        } else if *code >= 2000 && *code < 3000 {
+            *next_oob = (*next_oob).max(*code + 1);
+        }
+    }
+}
+
+fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
+    global.faults.extend(part.faults);
+    global.bits_widths.extend(part.bits_widths);
+    global.bits_slices.extend(part.bits_slices);
+    global.bits_exts.extend(part.bits_exts);
+    global.bits_concat.extend(part.bits_concat);
+    global.struct_binops.extend(part.struct_binops);
+    global.enum_makes.extend(part.enum_makes);
+    global.enum_fields.extend(part.enum_fields);
+    for h in part.helper_instances {
+        if !global.helper_instances.iter().any(|x| x.wrapper_name == h.wrapper_name) {
+            global.helper_instances.push(h);
+        }
+    }
+}
+
+fn compile_one_action(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    comp: &ComponentDef,
+    action: &ActionDef,
+    fctx: &mut FunctionBuilderContext,
+    next_assert: i32,
+    next_oob: i32,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: HashMap::new(),
+        faults: Vec::new(),
+        next_assert_code: next_assert,
+        oob_codes: HashMap::new(),
+        next_oob_code: next_oob,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+    };
+    compile_action(&mut module, &mut shared, comp, action, fctx)
+        .map_err(|e| format!("{}.{}: {e}", comp.name, action.name))?;
+    let product = module.finish();
+    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+    };
+    Ok((bytes, out))
+}
+
 pub fn emit_object(
     model: &Model,
     layouts: &LayoutPlan,
-    path: &Path,
+    out_dir: &Path,
 ) -> Result<CodegenOutput, String> {
     let mut flag_builder = settings::builder();
     flag_builder
@@ -5055,18 +5231,12 @@ pub fn emit_object(
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("isa finish: {e}"))?;
-    let obj_builder = ObjectBuilder::new(isa, "model", default_libcall_names())
-        .map_err(|e| format!("object builder: {e}"))?;
-    let mut module = ObjectModule::new(obj_builder);
 
-    let mut shared = Shared {
-        model,
-        layouts,
-        externs: HashMap::new(),
+    let cache_dir = out_dir.join(".ratchet-cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
+    let ctx = context_hash(model);
+    let mut global = CodegenOutput {
         faults: Vec::new(),
-        next_assert_code: 4000,
-        oob_codes: HashMap::new(),
-        next_oob_code: 2000,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
         bits_exts: BTreeSet::new(),
@@ -5076,33 +5246,67 @@ pub fn emit_object(
         enum_fields: BTreeMap::new(),
         helper_instances: Vec::new(),
     };
-
+    let mut next_assert = 4000;
+    let mut next_oob = 2000;
     let mut fctx = FunctionBuilderContext::new();
+    let mut expected_objects: HashSet<String> = HashSet::new();
 
     for comp in model.components.values() {
         if comp.is_generic {
             continue;
         }
         for action in &comp.actions {
-            compile_action(&mut module, &mut shared, comp, action, &mut fctx)
-                .map_err(|e| format!("{}.{}: {e}", comp.name, action.name))?;
+            let key = action_cache_key(comp, action, ctx);
+            let obj_cache = cache_dir.join(format!("{key}.o"));
+            let meta_cache = cache_dir.join(format!("{key}.json"));
+            let (bytes, part) = if obj_cache.exists() && meta_cache.exists() {
+                let bytes = std::fs::read(&obj_cache)
+                    .map_err(|e| format!("read cache {}: {e}", obj_cache.display()))?;
+                let meta = std::fs::read_to_string(&meta_cache)
+                    .map_err(|e| format!("read cache meta {}: {e}", meta_cache.display()))?;
+                let part: CodegenOutput = serde_json::from_str(&meta)
+                    .map_err(|e| format!("parse cache meta {}: {e}", meta_cache.display()))?;
+                (bytes, part)
+            } else {
+                let (bytes, part) = compile_one_action(
+                    &isa,
+                    model,
+                    layouts,
+                    comp,
+                    action,
+                    &mut fctx,
+                    next_assert,
+                    next_oob,
+                )?;
+                std::fs::write(&obj_cache, &bytes)
+                    .map_err(|e| format!("write cache {}: {e}", obj_cache.display()))?;
+                let meta = serde_json::to_string(&part)
+                    .map_err(|e| format!("serialize cache meta: {e}"))?;
+                std::fs::write(&meta_cache, meta)
+                    .map_err(|e| format!("write cache meta {}: {e}", meta_cache.display()))?;
+                (bytes, part)
+            };
+            bump_counters(&mut next_assert, &mut next_oob, &part.faults);
+            merge_output(&mut global, part);
+            let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
+            expected_objects.insert(fname.clone());
+            let out_path = out_dir.join(fname);
+            let unchanged = std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
+            if !unchanged {
+                std::fs::write(&out_path, &bytes)
+                    .map_err(|e| format!("write object: {e}"))?;
+            }
         }
     }
-
-    let product = module.finish();
-    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
-    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(CodegenOutput {
-        faults: shared.faults,
-        bits_widths: shared.bits_widths,
-        bits_slices: shared.bits_slices,
-        bits_exts: shared.bits_exts,
-        bits_concat: shared.bits_concat,
-        struct_binops: shared.struct_binops,
-        enum_makes: shared.enum_makes,
-        enum_fields: shared.enum_fields,
-        helper_instances: shared.helper_instances,
-    })
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("model_") && name.ends_with(".o") && !expected_objects.contains(&name) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(global)
 }
 
 fn compile_action(

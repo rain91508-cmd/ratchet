@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::layouts::rust_type;
+use serde::{Deserialize, Serialize};
 use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -122,7 +123,7 @@ pub struct HelperDef {
     pub const_param_types: Vec<(String, Ty)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HelperInstance {
     pub wrapper_name: String,
     pub module: Option<String>,

@@ -1873,7 +1873,7 @@ fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<
         .map_err(|e| format!("mkdir src: {e}"))?;
     std::fs::create_dir_all(out_dir.join("tests"))
         .map_err(|e| format!("mkdir tests: {e}"))?;
-    let cg = codegen::emit_object(&model, &layouts, &out_dir.join("model.o"))?;
+    let cg = codegen::emit_object(&model, &layouts, out_dir)?;
     let stub = emit_stub(&model, &layouts, &cg)?;
     std::fs::write(out_dir.join("src/lib.rs"), stub).map_err(|e| format!("write lib.rs: {e}"))?;
 
@@ -1909,8 +1909,16 @@ ratchet-stdlib = {{ path = "{}" }}
 
     let build_rs = r#"fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rerun-if-changed=model.o");
-    println!("cargo:rustc-link-arg={}/model.o", manifest_dir);
+    let dir = std::path::Path::new(&manifest_dir);
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let p = entry.unwrap().path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("model_") && name.ends_with(".o") {
+                println!("cargo:rerun-if-changed={}", p.display());
+                println!("cargo:rustc-link-arg={}", p.display());
+            }
+        }
+    }
 }
 "#;
     std::fs::write(out_dir.join("build.rs"), build_rs)

@@ -1,7 +1,8 @@
 #![allow(dead_code)]
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IntTy {
     pub signed: bool,
     pub bits: u16,
@@ -27,7 +28,7 @@ impl IntTy {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ArrayLen {
     Const(usize),
     Param(String),
@@ -54,7 +55,7 @@ pub struct GenericStructInfo {
     pub is_enum: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
     Unit,
     Bool,
