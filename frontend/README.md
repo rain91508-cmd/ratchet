@@ -18,6 +18,8 @@ RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
 - `run <model.rs> <out_dir> [extra.rs]` emits and runs `cargo test` in `<out_dir>`.
 - `emit-tree <lib.rs> <out_dir>` / `run-tree` parse a module tree and emit a
   matching module-structured stub crate.
+- `check <model.rs> [extra.rs]` runs the driver-level rejection checks without
+  emitting; `emit`/`emit-tree` run the same checks first.
 
 The generated crate depends on the `ratchet` runtime (and `ratchet-stdlib`
 for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
@@ -61,6 +63,15 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
   module and arity, and widens private module items needed by root wrappers.
   The full `ratchet-stdlib` tree emits, compiles, and passes its generated
   tests.
+- Driver-level checks: storage/type walk (interior mutability, heap types,
+  embedded components, wiring), behavior walk (statics, unmarked foreign
+  calls, capitalized non-constructors, local trait/inherent impls, Drop,
+  overflow-flipping calls, unchecked arithmetic when the overflow-checks pin
+  is missing), fixed-size temporaries, interface-only handle access, probe
+  read/force/release, `Const` minting, and the synth subset (banned types,
+  `?`, match guards, data-dependent loops, recursion). All 55
+  `compiler/fixtures` models accept/reject with the expected messages, and
+  all stdlib models pass `check`.
 - Verified suites: `pipeline.rs` + `m1_helpers.rs` (17 tests), `lib.rs` +
   `pipeline.rs` (canonical 23-cycle `TopPipelineCL` trace), `lib.rs` +
   `m2_helpers.rs` (3 tests), `fifo_flagship.rs` + `m2_fifo_helpers.rs`,
@@ -75,7 +86,5 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
 
 ## Not yet implemented
 
-- Driver-level rejection checks against the 55 `compiler/fixtures` models
-  (storage/purity/overflow/interface-only/probe/synth subset).
 - `#[latency]`/`#[probe]` bodies remain rustc-compiled; only their glue is
   emitted.
