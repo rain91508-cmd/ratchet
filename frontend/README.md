@@ -14,13 +14,20 @@ RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
   ratchet-frontend/fixtures/m1_helpers.rs
 ```
 
-- `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and `model.o`.
+- `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and one
+  `model_<component>_<action>.o` object per compiled function.
 - `run <model.rs> <out_dir> [extra.rs]` emits and runs `cargo test` in `<out_dir>`.
-- `emit-tree <lib.rs> <out_dir>` / `run-tree` flatten a module tree into one
-  model (work in progress; see below).
+- `emit-tree <lib.rs> <out_dir>` / `run-tree` parse a module tree and emit a
+  matching module-structured stub crate.
+- `check <model.rs> [extra.rs]` runs the driver-level rejection checks without
+  emitting; `emit`/`emit-tree` run the same checks first.
+- `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
+  subcommand wrapper around the same CLI (`test` aliases `run`, `build`
+  aliases `emit`).
 
 The generated crate depends on the `ratchet` runtime (and `ratchet-stdlib`
-for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
+for foreign pure helpers); its `build.rs` links all `model_*.o` objects into the
+test binary.
 
 ## Current scope
 
@@ -56,23 +63,42 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
   through a generated trait implemented for all `T, N`; the blanket impl
   looks up the specialized Cranelift function by `TypeId`/const value and
   calls it with the concrete layout descriptor.
+- Latency/probe bodies: `#[latency]` compute bodies (including f64
+  divide/sqrt), `#[probe(expr = ...)]` evaluators, and
+  `#[probe(rw, target = self.field)]` / `self.field[i]` evaluators (state,
+  Pending, Next, Poison) are compiled by Cranelift; the generated latency
+  compute method and probe evaluator call the compiled functions.
+- Module-tree support: `emit-tree` preserves source module paths in the stub,
+  qualifies cross-module type/helper paths, disambiguates same-name helpers by
+  module and arity, and widens private module items needed by root wrappers.
+  The full `ratchet-stdlib` tree emits, compiles, and passes its generated
+  tests.
+- Incremental per-function cache: each action object and its stub metadata are
+  cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
+  action body; unchanged actions are not recompiled and unchanged object files
+  are not rewritten, so Cargo does not relink. Codegen/stub errors carry the
+  action's source line and column.
+- Driver-level checks: storage/type walk (interior mutability, heap types,
+  embedded components, wiring), behavior walk (statics, unmarked foreign
+  calls, capitalized non-constructors, local trait/inherent impls, Drop,
+  overflow-flipping calls, unchecked arithmetic when the overflow-checks pin
+  is missing), fixed-size temporaries, interface-only handle access, probe
+  read/force/release, `Const` minting, and the synth subset (banned types,
+  `?`, match guards, data-dependent loops, recursion). All 55
+  `compiler/fixtures` models accept/reject with the expected messages, and
+  all stdlib models pass `check`.
 - Verified suites: `pipeline.rs` + `m1_helpers.rs` (17 tests), `lib.rs` +
   `pipeline.rs` (canonical 23-cycle `TopPipelineCL` trace), `lib.rs` +
   `m2_helpers.rs` (3 tests), `fifo_flagship.rs` + `m2_fifo_helpers.rs`,
   `fifo_flagship.rs` + `m2_bits_helpers.rs`, `param_regfile.rs` +
-  `m2_param_helpers.rs`, `lfsr.rs` + `m2_lfsr_helpers.rs`, and the clean
-  `compiler/fixtures` models (`clean-model`, `clean-batch`, `clean-const`,
-  `clean-interface`, `clean-probe`, `clean-latency`, `clean-ghost`,
-  `clean-totality-axiom`, `clean-rw-probe`, `clean-helper`,
-  `clean-hierarchy`, `clean-temporaries`, `clean-local-batch-poison`,
-  `clean-constructors`, `clean-foreign-pure`) emit and compile.
+  `m2_param_helpers.rs`, `lfsr.rs` + `m2_lfsr_helpers.rs`, the full stdlib
+  `emit-tree` build (4 tests), and the clean `compiler/fixtures` models
+  (`clean-model`, `clean-batch`, `clean-const`, `clean-interface`,
+  `clean-probe`, `clean-latency`, `clean-ghost`, `clean-totality-axiom`,
+  `clean-rw-probe`, `clean-helper`, `clean-hierarchy`, `clean-temporaries`,
+  `clean-local-batch-poison`, `clean-constructors`, `clean-foreign-pure`)
+  emit and compile.
 
 ## Not yet implemented
 
-- Full module-tree namespacing: `emit-tree` currently flattens files, so
-  duplicate module-local helper/const names (e.g. `pure::sha256_schedule_word`
-  in both `crypto_rounds.rs` and `crypto_cores.rs`) collide.
-- Driver-level rejection checks against the 55 `compiler/fixtures` models
-  (storage/purity/overflow/interface-only/probe/synth subset).
-- `#[latency]`/`#[probe]` bodies remain rustc-compiled; only their glue is
-  emitted.
+- The M3 testbench tier remains rustc-compiled.
