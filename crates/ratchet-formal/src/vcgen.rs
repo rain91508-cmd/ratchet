@@ -1,0 +1,806 @@
+//! Tier 3 step 3: VC generation machinery.
+//!
+//! Generates a Lean verification condition from a C2
+//! contract (`#[requires]` / `#[ensures]`, as parsed into
+//! [`Contract`] by the encoder census) plus a census leaf
+//! binding table that maps each abstract contract leaf
+//! (`pre:<leaf>`, `post:<leaf>`, `arg:<name>`, `ret`, `ok`)
+//! to a Lean term over the general CL semantics
+//! (`formal-lean/RatchetFormalLean/ClSemantics.lean` and its
+//! component instantiations).
+//!
+//! The generated VC is in the C2 composition form
+//!
+//! ```text
+//! I(pre) ∧ R(pre, arg) ∧ called ∧ step = post
+//!   ⇒ E(pre, post, arg, ret, ok) [∧ tick invariant]
+//! ```
+//!
+//! where `pre`/`post` are the callee's schedule-point
+//! snapshots (the binding table says which Lean terms those
+//! are), `ok` is derived readiness at the call point, and
+//! spec definitions are referenced by name (either an
+//! existing Lean definition, or one generated from the
+//! contract's Tier 2 `FunDef` by [`spec_def_to_lean`]).
+//! Composition projection mirrors `contract_at_site`: the
+//! caller-dischargeable part of `requires` is its
+//! non-state conjuncts, the state part is named residue;
+//! the caller-visible part of `ensures` is its non-state
+//! conjuncts, state/ghost conjuncts are named dropped.
+//!
+//! Fragment discipline: the input is exactly the C2
+//! contract fragment (the encoder refuses out-of-fragment
+//! surface syntax by name before a `Contract` exists).
+//! This generator additionally refuses, by name, constructs
+//! the Lean semantics abstraction cannot state faithfully:
+//! unbound leaves, unknown spec applications, signed
+//! comparisons / arithmetic shift / negation on a `Nat`
+//! abstraction of a bitvector leaf, width-changing
+//! operations (`zext`/`sext`/`extract`/`concat`) on a
+//! `Nat`/`Int` abstraction, bitwise ops on `Int`, and
+//! axiom/action-only contracts (assumed or marker-only,
+//! never a VC). Payload widths are abstracted exactly as
+//! in the semantics instantiations (`Nat`/`Int` leaves);
+//! a leaf bound as `BitVec w` keeps full bitvector
+//! semantics. Nothing is silently abstracted: every
+//! refusal names the construct and the leaf/op involved.
+//!
+//! Trusted base: this generator (contract predicate →
+//! Lean proposition translation + leaf binding table,
+//! which is reviewed configuration), the Lean kernel, and
+//! the semantics encoding (differentially gated). The
+//! differential gate against the SMT side is: the same
+//! `Contract` object feeds `discharge_contract`
+//! (pair-required SMT) and this generator; generated
+//! statements compile in `formal-lean`, and representative
+//! VCs are discharged by Lean proof. See
+//! `docs/FORMAL_TIER3_VCGEN.md`.
+
+use crate::contract::{conjuncts, Contract};
+use crate::smt::{Expr, FunDef, Sort};
+use std::collections::BTreeMap;
+
+/// Lean type class of a bound leaf / spec result. This is
+/// the semantics abstraction chosen for the leaf: `Nat`
+/// for count/index leaves (wrap unreachable under the
+/// invariant, as in the instantiations), `Int` for ghost
+/// history and batch occupancy, `Bool` for slot validity
+/// and `ok`, `Prop` for spec predicates, `BitVec w` when
+/// width semantics must be kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeanTy {
+    Prop,
+    Bool,
+    Nat,
+    Int,
+    BitVec(u32),
+}
+
+impl LeanTy {
+    pub fn lean_name(&self) -> String {
+        match self {
+            LeanTy::Prop => "Prop".into(),
+            LeanTy::Bool => "Bool".into(),
+            LeanTy::Nat => "Nat".into(),
+            LeanTy::Int => "Int".into(),
+            LeanTy::BitVec(w) => format!("BitVec {w}"),
+        }
+    }
+}
+
+/// One census leaf binding: abstract leaf name → Lean term
+/// over the semantics instantiation, with its type class.
+#[derive(Clone, Debug)]
+pub struct LeafBinding {
+    pub term: String,
+    pub ty: LeanTy,
+}
+
+impl LeafBinding {
+    pub fn new(term: impl Into<String>, ty: LeanTy) -> LeafBinding {
+        LeafBinding {
+            term: term.into(),
+            ty,
+        }
+    }
+    pub fn nat(term: impl Into<String>) -> LeafBinding {
+        LeafBinding::new(term, LeanTy::Nat)
+    }
+    pub fn int(term: impl Into<String>) -> LeafBinding {
+        LeafBinding::new(term, LeanTy::Int)
+    }
+    pub fn bool_(term: impl Into<String>) -> LeafBinding {
+        LeafBinding::new(term, LeanTy::Bool)
+    }
+    pub fn prop(term: impl Into<String>) -> LeafBinding {
+        LeafBinding::new(term, LeanTy::Prop)
+    }
+    pub fn bitvec(term: impl Into<String>, w: u32) -> LeafBinding {
+        LeafBinding::new(term, LeanTy::BitVec(w))
+    }
+}
+
+/// Binding for a Tier 2 spec application: the Lean
+/// definition referenced by name, its result type class,
+/// and parameter type classes (for literal coercion;
+/// empty = infer from arguments).
+#[derive(Clone, Debug)]
+pub struct SpecBinding {
+    pub lean_name: String,
+    pub return_ty: LeanTy,
+    pub param_tys: Vec<LeanTy>,
+}
+
+impl SpecBinding {
+    pub fn new(lean_name: impl Into<String>, return_ty: LeanTy) -> SpecBinding {
+        SpecBinding {
+            lean_name: lean_name.into(),
+            return_ty,
+            param_tys: Vec::new(),
+        }
+    }
+    pub fn params(mut self, param_tys: Vec<LeanTy>) -> SpecBinding {
+        self.param_tys = param_tys;
+        self
+    }
+}
+
+/// Whether the generated VC is a theorem (proof supplied)
+/// or a proposition definition (statement only, for
+/// contracts whose Lean proof is not yet written; the
+/// statement still compiles and is differential-checked).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcForm {
+    Theorem,
+    PropDef,
+}
+
+/// VC generation configuration: the reviewed binding
+/// between one contract and one semantics instantiation.
+#[derive(Clone, Debug)]
+pub struct VcConfig {
+    /// Lean declaration name for the generated VC.
+    pub name: String,
+    pub form: VcForm,
+    /// Binder list, e.g. `(s : State) (inp : Input)`.
+    pub binders: String,
+    /// Invariant proposition `I(pre)` as a Lean term.
+    pub invariant: Option<String>,
+    /// `called` proposition (the attempt is present).
+    pub called: String,
+    /// Step equation hypothesis (`step = post` shape), if
+    /// the post snapshot is not already definitionally the
+    /// phase term in the bindings.
+    pub step_eq: Option<String>,
+    /// Tick-end invariant conjunct appended to `E`, so the
+    /// VC composes with the tick invariant theorem.
+    pub tick_invariant: Option<String>,
+    /// Census leaf bindings by abstract leaf name.
+    pub bindings: BTreeMap<String, LeafBinding>,
+    /// Spec bindings by mangled name or source name.
+    pub specs: BTreeMap<String, SpecBinding>,
+    /// Proof script (tactic block, without `by`) for
+    /// `VcForm::Theorem`.
+    pub proof: Option<String>,
+}
+
+impl VcConfig {
+    pub fn new(name: impl Into<String>, binders: impl Into<String>) -> VcConfig {
+        VcConfig {
+            name: name.into(),
+            form: VcForm::PropDef,
+            binders: binders.into(),
+            invariant: None,
+            called: "True".into(),
+            step_eq: None,
+            tick_invariant: None,
+            bindings: BTreeMap::new(),
+            specs: BTreeMap::new(),
+            proof: None,
+        }
+    }
+    pub fn bind(mut self, leaf: &str, binding: LeafBinding) -> VcConfig {
+        self.bindings.insert(leaf.to_string(), binding);
+        self
+    }
+    pub fn spec(mut self, source: &str, binding: SpecBinding) -> VcConfig {
+        self.specs.insert(source.to_string(), binding);
+        self
+    }
+}
+
+/// One generated VC plus its composition projection.
+#[derive(Clone, Debug)]
+pub struct GeneratedVc {
+    /// Full Lean declaration (theorem or Prop def).
+    pub lean: String,
+    /// `R(pre, arg)` as a Lean proposition.
+    pub requires_lean: String,
+    /// `E(pre, post, arg, ret, ok)` as a Lean proposition
+    /// (without the tick-invariant conjunct).
+    pub ensures_lean: String,
+    /// Caller-dischargeable requires part (non-state
+    /// conjuncts) as a Lean proposition, `True` if empty.
+    pub caller_requires_lean: String,
+    /// State/ghost requires conjuncts the caller cannot
+    /// discharge, named (mirrors `contract_at_site`).
+    pub requires_residue: Vec<String>,
+    /// Caller-visible ensures projection (non-state
+    /// conjuncts) as a Lean proposition, `True` if empty.
+    pub caller_ensures_lean: String,
+    /// State/ghost ensures conjuncts dropped from the
+    /// caller projection, named.
+    pub ensures_dropped: Vec<String>,
+}
+
+fn free_var_names(e: &Expr) -> Vec<String> {
+    let mut vars = BTreeMap::new();
+    e.free_vars(&mut vars);
+    vars.keys().cloned().collect()
+}
+
+fn mentions_state(e: &Expr) -> bool {
+    free_var_names(e)
+        .iter()
+        .any(|n| n.starts_with("pre:") || n.starts_with("post:"))
+}
+
+fn mentions_ghost(e: &Expr, ghost_leaves: &[String]) -> bool {
+    free_var_names(e).iter().any(|n| {
+        let leaf = n
+            .strip_prefix("pre:")
+            .or_else(|| n.strip_prefix("post:"))
+            .unwrap_or(n);
+        ghost_leaves.iter().any(|g| g == leaf)
+    })
+}
+
+/// Source spec name from a mangled `spec__<source>__<hash>`
+/// application name, if it has that shape.
+fn spec_source_name(mangled: &str) -> Option<&str> {
+    let rest = mangled.strip_prefix("spec__")?;
+    let (source, hash) = rest.rsplit_once("__")?;
+    if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(source)
+    } else {
+        None
+    }
+}
+
+struct Emitter<'a> {
+    cfg: &'a VcConfig,
+    /// Extra leaf bindings (spec definition parameters).
+    locals: BTreeMap<String, LeafBinding>,
+}
+
+impl<'a> Emitter<'a> {
+    fn lookup_leaf(&self, name: &str) -> Option<&LeafBinding> {
+        self.locals
+            .get(name)
+            .or_else(|| self.cfg.bindings.get(name))
+    }
+
+    fn lookup_spec(&self, name: &str) -> Option<&SpecBinding> {
+        self.cfg
+            .specs
+            .get(name)
+            .or_else(|| spec_source_name(name).and_then(|s| self.cfg.specs.get(s)))
+    }
+
+    /// Emit `e` as a Lean proposition. Bool-sorted leaves
+    /// become `term = true`; spec predicates stay Prop.
+    fn prop(&self, e: &Expr) -> Result<String, String> {
+        let (text, ty) = self.emit(e, Some(LeanTy::Prop))?;
+        match ty {
+            LeanTy::Prop => Ok(text),
+            LeanTy::Bool => Ok(format!("({text} = true)")),
+            other => Err(format!(
+                "vcgen: predicate position has {} type, expected Prop/Bool (named refusal)",
+                other.lean_name()
+            )),
+        }
+    }
+
+    /// Emit `e`, returning text and type class. `expected`
+    /// guides literal coercion only.
+    fn emit(&self, e: &Expr, expected: Option<LeanTy>) -> Result<(String, LeanTy), String> {
+        match e {
+            Expr::Bool(b) => match expected {
+                Some(LeanTy::Bool) => Ok((b.to_string(), LeanTy::Bool)),
+                _ => Ok((
+                    if *b { "True".into() } else { "False".into() },
+                    LeanTy::Prop,
+                )),
+            },
+            Expr::Bv(v, 0) => {
+                // Int literal (value stored as two's-complement bits).
+                let n = *v as i128;
+                match expected {
+                    Some(LeanTy::Nat) if n >= 0 => Ok((format!("({n} : Nat)"), LeanTy::Nat)),
+                    _ => Ok((format!("({n} : Int)"), LeanTy::Int)),
+                }
+            }
+            Expr::Bv(v, w) => match expected {
+                Some(LeanTy::Nat) => Ok((format!("({v} : Nat)"), LeanTy::Nat)),
+                Some(LeanTy::Int) => Ok((format!("({v} : Int)"), LeanTy::Int)),
+                Some(LeanTy::BitVec(w2)) => {
+                    Ok((format!("({v} : BitVec {w2})"), LeanTy::BitVec(w2)))
+                }
+                _ => Ok((format!("({v} : BitVec {w})"), LeanTy::BitVec(*w))),
+            },
+            Expr::Var(name, sort) => {
+                let b = self.lookup_leaf(name).ok_or_else(|| {
+                    format!(
+                        "vcgen: unbound leaf `{name}` in census leaf binding table (named refusal)"
+                    )
+                })?;
+                let ok = match (sort, b.ty) {
+                    (Sort::Bool, LeanTy::Bool | LeanTy::Prop) => true,
+                    (Sort::Int, LeanTy::Int | LeanTy::Nat) => true,
+                    (Sort::Bv(_), LeanTy::Nat | LeanTy::Int | LeanTy::BitVec(_)) => true,
+                    _ => false,
+                };
+                if !ok {
+                    return Err(format!(
+                        "vcgen: leaf `{name}` sort {sort:?} bound as {} (named refusal)",
+                        b.ty.lean_name()
+                    ));
+                }
+                Ok((format!("({})", b.term), b.ty))
+            }
+            Expr::Not(a) => Ok((format!("(¬ {})", self.prop(a)?), LeanTy::Prop)),
+            Expr::And(v) => {
+                if v.is_empty() {
+                    return Ok(("True".into(), LeanTy::Prop));
+                }
+                let parts: Result<Vec<String>, String> = v.iter().map(|c| self.prop(c)).collect();
+                Ok((format!("({})", parts?.join(" ∧ ")), LeanTy::Prop))
+            }
+            Expr::Or(v) => {
+                if v.is_empty() {
+                    return Ok(("False".into(), LeanTy::Prop));
+                }
+                let parts: Result<Vec<String>, String> = v.iter().map(|c| self.prop(c)).collect();
+                Ok((format!("({})", parts?.join(" ∨ ")), LeanTy::Prop))
+            }
+            Expr::Implies(a, b) => Ok((
+                format!("({} → {})", self.prop(a)?, self.prop(b)?),
+                LeanTy::Prop,
+            )),
+            Expr::Eq(a, b) => self.emit_eq(a, b),
+            Expr::Ite(c, a, b) => {
+                let cond = self.prop(c)?;
+                let (ta, tya) = self.emit(a, expected)?;
+                let (tb, tyb) = self.emit(b, Some(tya).or(expected))?;
+                if tya != tyb {
+                    // Literal branch may need re-coercion.
+                    let (ta, tya) = self.emit(a, Some(tyb))?;
+                    if tya != tyb {
+                        return Err(format!(
+                            "vcgen: ite branch type mismatch {} vs {} (named refusal)",
+                            tya.lean_name(),
+                            tyb.lean_name()
+                        ));
+                    }
+                    return Ok((format!("(if {cond} then {ta} else {tb})"), tya));
+                }
+                Ok((format!("(if {cond} then {ta} else {tb})"), tya))
+            }
+            Expr::BvBin(op, a, b) => self.emit_bin(op, a, b, expected),
+            Expr::BvCmp(op, a, b) => self.emit_cmp(op, a, b),
+            Expr::BvNot(a) => {
+                let (ta, tya) = self.emit(a, expected)?;
+                match tya {
+                    LeanTy::BitVec(_) => Ok((format!("(~~~{ta})"), tya)),
+                    other => Err(format!(
+                        "vcgen: bitwise not on {} abstraction (named refusal)",
+                        other.lean_name()
+                    )),
+                }
+            }
+            Expr::BvNeg(a) => {
+                let (ta, tya) = self.emit(a, expected)?;
+                match tya {
+                    LeanTy::Int | LeanTy::BitVec(_) => Ok((format!("(-{ta})"), tya)),
+                    other => Err(format!(
+                        "vcgen: negation on {} abstraction (named refusal)",
+                        other.lean_name()
+                    )),
+                }
+            }
+            Expr::ZExt(a, w) => {
+                let (ta, tya) = self.emit(a, None)?;
+                match tya {
+                    LeanTy::BitVec(_) => {
+                        Ok((format!("(BitVec.zeroExtend {w} {ta})"), LeanTy::BitVec(*w)))
+                    }
+                    other => Err(format!(
+                        "vcgen: zext to {w} on {} abstraction: width change not modeled (named refusal)",
+                        other.lean_name()
+                    )),
+                }
+            }
+            Expr::SExt(a, w) => {
+                let (ta, tya) = self.emit(a, None)?;
+                match tya {
+                    LeanTy::BitVec(_) => {
+                        Ok((format!("(BitVec.signExtend {w} {ta})"), LeanTy::BitVec(*w)))
+                    }
+                    other => Err(format!(
+                        "vcgen: sext to {w} on {} abstraction: width change not modeled (named refusal)",
+                        other.lean_name()
+                    )),
+                }
+            }
+            Expr::Extract(a, hi, lo) => {
+                let (ta, tya) = self.emit(a, None)?;
+                match tya {
+                    LeanTy::BitVec(_) => Ok((
+                        format!("(BitVec.extractLsb' {lo} {} {ta})", hi - lo + 1),
+                        LeanTy::BitVec(hi - lo + 1),
+                    )),
+                    other => Err(format!(
+                        "vcgen: extract [{hi}:{lo}] on {} abstraction: width change not modeled (named refusal)",
+                        other.lean_name()
+                    )),
+                }
+            }
+            Expr::Concat(a, b) => {
+                let (ta, tya) = self.emit(a, None)?;
+                let (tb, tyb) = self.emit(b, None)?;
+                match (tya, tyb) {
+                    (LeanTy::BitVec(x), LeanTy::BitVec(y)) => Ok((
+                        format!("(BitVec.append {ta} {tb})"),
+                        LeanTy::BitVec(x + y),
+                    )),
+                    _ => Err(format!(
+                        "vcgen: concat on {}/{} abstraction: width change not modeled (named refusal)",
+                        tya.lean_name(),
+                        tyb.lean_name()
+                    )),
+                }
+            }
+            Expr::App(name, args, _sort) => {
+                let spec = self.lookup_spec(name).ok_or_else(|| {
+                    format!(
+                        "vcgen: spec application `{name}` has no Lean spec binding (named refusal)"
+                    )
+                })?;
+                if !spec.param_tys.is_empty() && spec.param_tys.len() != args.len() {
+                    return Err(format!(
+                        "vcgen: spec `{name}` arity {} vs binding {} (named refusal)",
+                        args.len(),
+                        spec.param_tys.len()
+                    ));
+                }
+                let mut parts = vec![spec.lean_name.clone()];
+                for (i, arg) in args.iter().enumerate() {
+                    let exp = spec.param_tys.get(i).copied();
+                    let (text, ty) = self.emit(arg, exp)?;
+                    if let Some(exp) = exp {
+                        if ty != exp {
+                            return Err(format!(
+                                "vcgen: spec `{name}` argument {i} type {} vs binding {} (named refusal)",
+                                ty.lean_name(),
+                                exp.lean_name()
+                            ));
+                        }
+                    }
+                    parts.push(text);
+                }
+                Ok((format!("({})", parts.join(" ")), spec.return_ty))
+            }
+        }
+    }
+
+    fn emit_eq(&self, a: &Expr, b: &Expr) -> Result<(String, LeanTy), String> {
+        // Bool literal against Prop spec: `spec = true` shape
+        // collapses to the proposition itself.
+        for (x, y) in [(a, b), (b, a)] {
+            if let Expr::Bool(lit) = y {
+                let (tx, tyx) = self.emit(x, Some(LeanTy::Prop))?;
+                if tyx == LeanTy::Prop {
+                    return Ok((if *lit { tx } else { format!("(¬ {tx})") }, LeanTy::Prop));
+                }
+            }
+        }
+        let (ta, tya) = self.emit(a, None)?;
+        let (tb, tyb) = self.emit(b, Some(tya))?;
+        if tya != tyb {
+            let (ta, tya) = self.emit(a, Some(tyb))?;
+            if tya != tyb {
+                return Err(format!(
+                    "vcgen: equality type mismatch {} vs {} (named refusal)",
+                    tya.lean_name(),
+                    tyb.lean_name()
+                ));
+            }
+            return Ok((format!("({ta} = {tb})"), LeanTy::Prop));
+        }
+        if tya == LeanTy::Prop {
+            return Err("vcgen: equality of propositions (named refusal)".into());
+        }
+        Ok((format!("({ta} = {tb})"), LeanTy::Prop))
+    }
+
+    fn emit_bin(
+        &self,
+        op: &str,
+        a: &Expr,
+        b: &Expr,
+        expected: Option<LeanTy>,
+    ) -> Result<(String, LeanTy), String> {
+        let (ta, tya) = self.emit(a, expected)?;
+        let (tb, tyb) = self.emit(b, Some(tya))?;
+        let (ta, tb, ty) = if tya != tyb {
+            let (ta, tya) = self.emit(a, Some(tyb))?;
+            if tya != tyb {
+                return Err(format!(
+                    "vcgen: `{op}` operand type mismatch {} vs {} (named refusal)",
+                    tya.lean_name(),
+                    tyb.lean_name()
+                ));
+            }
+            (ta, tb, tya)
+        } else {
+            (ta, tb, tya)
+        };
+        let infix = |sym: &str| Ok((format!("({ta} {sym} {tb})"), ty));
+        match (ty, op) {
+            (_, "bvadd" | "+") => infix("+"),
+            (_, "bvsub" | "-") => infix("-"),
+            (_, "bvmul" | "*") => infix("*"),
+            (LeanTy::Nat, "bvand") => infix("&&&"),
+            (LeanTy::Nat, "bvor") => infix("|||"),
+            (LeanTy::Nat, "bvxor") => infix("^^^"),
+            (LeanTy::Nat, "bvshl") => infix("<<<"),
+            (LeanTy::Nat, "bvlshr") => infix(">>>"),
+            (LeanTy::Nat, "bvudiv") => infix("/"),
+            (LeanTy::Nat, "bvurem") => infix("%"),
+            (LeanTy::Int, "div") => Ok((format!("(Int.ediv {ta} {tb})"), LeanTy::Int)),
+            (LeanTy::Int, "mod") => Ok((format!("(Int.emod {ta} {tb})"), LeanTy::Int)),
+            (LeanTy::BitVec(_), "bvand") => infix("&&&"),
+            (LeanTy::BitVec(_), "bvor") => infix("|||"),
+            (LeanTy::BitVec(_), "bvxor") => infix("^^^"),
+            (LeanTy::BitVec(_), "bvshl") => Ok((format!("(BitVec.shiftLeft {ta} {tb}.toNat)"), ty)),
+            (LeanTy::BitVec(_), "bvlshr") => {
+                Ok((format!("(BitVec.ushiftRight {ta} {tb}.toNat)"), ty))
+            }
+            (LeanTy::BitVec(_), "bvashr") => {
+                Ok((format!("(BitVec.sshiftRight {ta} {tb}.toNat)"), ty))
+            }
+            (LeanTy::BitVec(_), "bvudiv") => Ok((format!("(BitVec.udiv {ta} {tb})"), ty)),
+            (LeanTy::BitVec(_), "bvurem") => Ok((format!("(BitVec.umod {ta} {tb})"), ty)),
+            (LeanTy::BitVec(_), "bvsdiv") => Ok((format!("(BitVec.sdiv {ta} {tb})"), ty)),
+            (LeanTy::BitVec(_), "bvsrem") => Ok((format!("(BitVec.srem {ta} {tb})"), ty)),
+            _ => Err(format!(
+                "vcgen: `{op}` on {} abstraction (named refusal)",
+                ty.lean_name()
+            )),
+        }
+    }
+
+    fn emit_cmp(&self, op: &str, a: &Expr, b: &Expr) -> Result<(String, LeanTy), String> {
+        let (ta, tya) = self.emit(a, None)?;
+        let (tb, tyb) = self.emit(b, Some(tya))?;
+        let (ta, tb, ty) = if tya != tyb {
+            let (ta, tya) = self.emit(a, Some(tyb))?;
+            if tya != tyb {
+                return Err(format!(
+                    "vcgen: `{op}` operand type mismatch {} vs {} (named refusal)",
+                    tya.lean_name(),
+                    tyb.lean_name()
+                ));
+            }
+            (ta, tb, tya)
+        } else {
+            (ta, tb, tya)
+        };
+        let signed = matches!(op, "bvslt" | "bvsle" | "bvsgt" | "bvsge");
+        if signed && ty == LeanTy::Nat {
+            return Err(format!(
+                "vcgen: signed comparison `{op}` on Nat abstraction (named refusal)"
+            ));
+        }
+        if let LeanTy::BitVec(_) = ty {
+            if signed {
+                let f = match op {
+                    "bvslt" => "BitVec.slt",
+                    "bvsle" => "BitVec.sle",
+                    "bvsgt" => "BitVec.sgt",
+                    _ => "BitVec.sge",
+                };
+                return Ok((format!("({f} {ta} {tb} = true)"), LeanTy::Prop));
+            }
+            let f = match op {
+                "bvult" => "BitVec.ult",
+                "bvule" => "BitVec.ule",
+                "bvugt" => "BitVec.ugt",
+                "bvuge" => "BitVec.uge",
+                _ => return Err(format!("vcgen: comparison `{op}` (named refusal)")),
+            };
+            return Ok((format!("({f} {ta} {tb} = true)"), LeanTy::Prop));
+        }
+        let sym = match op {
+            "bvult" | "bvslt" | "<" => "<",
+            "bvule" | "bvsle" | "<=" => "≤",
+            "bvugt" | "bvsgt" | ">" => ">",
+            "bvuge" | "bvsge" | ">=" => "≥",
+            _ => return Err(format!("vcgen: comparison `{op}` (named refusal)")),
+        };
+        Ok((format!("({ta} {sym} {tb})"), LeanTy::Prop))
+    }
+}
+
+/// Translate one contract predicate expression to a Lean
+/// proposition under `cfg`'s bindings.
+pub fn expr_to_lean(e: &Expr, cfg: &VcConfig) -> Result<String, String> {
+    Emitter {
+        cfg,
+        locals: BTreeMap::new(),
+    }
+    .prop(e)
+}
+
+/// Generate a Lean spec definition from a Tier 2 `FunDef`,
+/// so the spec referenced by name in a VC is the same
+/// formal object the SMT side emits as `define-fun`.
+/// `param_tys` gives the semantics abstraction per
+/// parameter; `return_ty` the result class.
+pub fn spec_def_to_lean(
+    def: &FunDef,
+    lean_name: &str,
+    param_tys: &[LeanTy],
+    return_ty: LeanTy,
+    cfg: &VcConfig,
+) -> Result<String, String> {
+    if param_tys.len() != def.params.len() {
+        return Err(format!(
+            "vcgen: spec `{}` arity {} vs param types {} (named refusal)",
+            def.name,
+            def.params.len(),
+            param_tys.len()
+        ));
+    }
+    let mut locals = BTreeMap::new();
+    let mut binders = Vec::new();
+    for ((pname, _sort), ty) in def.params.iter().zip(param_tys) {
+        // Parameter names in FunDef bodies are the source
+        // parameter names; bind them to themselves.
+        locals.insert(pname.clone(), LeafBinding::new(pname.clone(), *ty));
+        binders.push(format!("({pname} : {})", ty.lean_name()));
+    }
+    let em = Emitter { cfg, locals };
+    let body = match return_ty {
+        LeanTy::Prop => em.prop(&def.body)?,
+        _ => {
+            let (text, ty) = em.emit(&def.body, Some(return_ty))?;
+            if ty != return_ty {
+                return Err(format!(
+                    "vcgen: spec `{}` body type {} vs return {} (named refusal)",
+                    def.name,
+                    ty.lean_name(),
+                    return_ty.lean_name()
+                ));
+            }
+            text
+        }
+    };
+    Ok(format!(
+        "def {lean_name} {} : {} :=\n  {body}",
+        binders.join(" "),
+        return_ty.lean_name()
+    ))
+}
+
+fn conjunct_lean(parts: &[Expr], cfg: &VcConfig) -> Result<String, String> {
+    if parts.is_empty() {
+        return Ok("True".into());
+    }
+    let texts: Result<Vec<String>, String> = parts.iter().map(|c| expr_to_lean(c, cfg)).collect();
+    Ok(format!("({})", texts?.join(" ∧ ")))
+}
+
+/// Generate the VC for one contract under `cfg`, with the
+/// composition projection. Refuses by name: axiom
+/// contracts (assumed, not discharged), action-only
+/// totality markers, non-callee kinds, and any construct
+/// [`expr_to_lean`] refuses.
+pub fn generate_vc(contract: &Contract, cfg: &VcConfig) -> Result<GeneratedVc, String> {
+    if contract.kind != "callee" || !contract.has_contract_predicate {
+        return Err(format!(
+            "vcgen: contract {} kind `{}` has no callee VC (named refusal)",
+            contract.name(),
+            contract.kind
+        ));
+    }
+    if let Some(ax) = &contract.axiom {
+        return Err(format!(
+            "vcgen: contract {} is #[axiom] `{ax}`: assumed, no VC generated (named refusal)",
+            contract.name()
+        ));
+    }
+    let requires_lean = expr_to_lean(&contract.requires, cfg)?;
+    let ensures_lean = expr_to_lean(&contract.ensures, cfg)?;
+
+    // Composition projection, mirroring contract_at_site.
+    let mut caller_req = Vec::new();
+    let mut residue = Vec::new();
+    for c in conjuncts(&contract.requires) {
+        if mentions_state(&c) {
+            if mentions_ghost(&c, &contract.ghost_leaves) {
+                residue.push(format!("ghost-private requires: {c}"));
+            } else {
+                residue.push(format!("{c}"));
+            }
+        } else {
+            caller_req.push(c);
+        }
+    }
+    for g in &contract.requires_div_guards {
+        if mentions_state(g) {
+            let kind = if mentions_ghost(g, &contract.ghost_leaves) {
+                "ghost-private division guard"
+            } else {
+                "division guard"
+            };
+            residue.push(format!("{kind}: {g}"));
+        } else {
+            caller_req.push(g.clone());
+        }
+    }
+    let mut caller_ens = Vec::new();
+    let mut dropped = Vec::new();
+    for c in conjuncts(&contract.ensures) {
+        if mentions_state(&c) {
+            if mentions_ghost(&c, &contract.ghost_leaves) {
+                dropped.push(format!("ghost-private ensures: {c}"));
+            } else {
+                dropped.push(format!("{c}"));
+            }
+        } else {
+            caller_ens.push(c);
+        }
+    }
+
+    // VC statement: I ∧ R ∧ called ∧ step = post ⇒ E.
+    let mut hyps: Vec<String> = Vec::new();
+    if let Some(inv) = &cfg.invariant {
+        hyps.push(format!("({inv})"));
+    }
+    hyps.push(requires_lean.clone());
+    hyps.push(format!("({})", cfg.called));
+    if let Some(step_eq) = &cfg.step_eq {
+        hyps.push(format!("({step_eq})"));
+    }
+    let conclusion = match &cfg.tick_invariant {
+        Some(tick) => format!("({ensures_lean} ∧ ({tick}))"),
+        None => ensures_lean.clone(),
+    };
+    let statement = format!("{} → {conclusion}", hyps.join(" → "));
+    let lean = match cfg.form {
+        VcForm::PropDef => format!("def {} {} : Prop :=\n  {statement}", cfg.name, cfg.binders),
+        VcForm::Theorem => {
+            let proof = cfg.proof.as_deref().ok_or_else(|| {
+                format!(
+                    "vcgen: VC `{}` theorem form without proof script (named refusal)",
+                    cfg.name
+                )
+            })?;
+            format!(
+                "theorem {} {} :\n    {statement} := by\n{}",
+                cfg.name, cfg.binders, proof
+            )
+        }
+    };
+
+    Ok(GeneratedVc {
+        lean,
+        requires_lean,
+        ensures_lean,
+        caller_requires_lean: conjunct_lean(&caller_req, cfg)?,
+        requires_residue: residue,
+        caller_ensures_lean: conjunct_lean(&caller_ens, cfg)?,
+        ensures_dropped: dropped,
+    })
+}
