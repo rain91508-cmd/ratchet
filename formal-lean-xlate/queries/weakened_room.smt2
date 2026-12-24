@@ -1,0 +1,12 @@
+(set-logic QF_LIA)
+(declare-const count Int)
+(declare-const cap Int)
+(define-fun spec__queueHasRoom__d36a8f64c309e629 ((specparam_queueHasRoom_0 Int) (specparam_queueHasRoom_1 Int)) Bool (< specparam_queueHasRoom_0 specparam_queueHasRoom_1))
+(define-fun spec__queueRoom__39c77d93c7b25908 ((specparam_queueRoom_0 Int) (specparam_queueRoom_1 Int)) Int (ite (>= specparam_queueRoom_1 specparam_queueRoom_0) (- specparam_queueRoom_1 specparam_queueRoom_0) 0))
+(assert (>= count 0))
+(assert (>= cap 0))
+; lean+smt query for RatchetFormalLean.Xlate.Goals.weakened_room: assert negation, UNSAT = goal holds
+(define-fun lean_goal () Bool (=> (spec__queueHasRoom__d36a8f64c309e629 count cap) (<= 2 (spec__queueRoom__39c77d93c7b25908 count cap))))
+(assert (not lean_goal))
+(check-sat)
+(get-model)

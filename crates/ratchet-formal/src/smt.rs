@@ -1408,7 +1408,16 @@ impl Solver {
             .unwrap_or(false)
     }
     pub fn check(&self, q: &Query) -> Result<SolverResult, String> {
-        let input = q.to_smtlib();
+        self.check_smtlib(&q.to_smtlib())
+    }
+
+    /// Discharge a pre-emitted SMT-LIB query text (Tier 3
+    /// step 5: the Lean-spec fragment translator emits query
+    /// text; discharge discipline is identical to `check`).
+    /// The text must carry its own `(set-logic ...)`,
+    /// declarations, `(check-sat)` and `(get-model)`.
+    pub fn check_smtlib(&self, input: &str) -> Result<SolverResult, String> {
+        let input = input.to_string();
         if let Ok(path) = std::env::var("RATCHET_FORMAL_DUMP_QUERY") {
             let _ = std::fs::write(&path, &input);
         }

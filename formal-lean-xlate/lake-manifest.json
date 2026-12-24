@@ -1,0 +1,14 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "«ratchet-formal-lean»",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "../formal-lean",
+   "copy": false,
+   "configFile": "lakefile.lean"}],
+ "name": "«ratchet-lean-xlate»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

@@ -1,0 +1,10 @@
+(set-logic QF_NIA)
+(declare-const a Int)
+(declare-const d Int)
+(assert (>= a 0))
+(assert (>= d 0))
+(assert (< 0 d))
+; obligation divisor-nonzero (mod) for RatchetFormalLean.Xlate.Goals.guarded_div_nat: UNSAT = guard holds under hypotheses
+(assert (not (not (= d 0))))
+(check-sat)
+(get-model)

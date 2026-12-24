@@ -1,0 +1,10 @@
+(set-logic QF_NIA)
+(declare-const a Int)
+(declare-const d Int)
+(assert (>= a 0))
+(assert (>= d 0))
+; lean+smt query for RatchetFormalLean.Xlate.Goals.unguarded_div: assert negation, UNSAT = goal holds
+(define-fun lean_goal () Bool (<= (ite (= d 0) a (mod a d)) a))
+(assert (not lean_goal))
+(check-sat)
+(get-model)

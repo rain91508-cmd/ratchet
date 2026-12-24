@@ -55,3 +55,6 @@ jobs:
       - name: Semantics differential replay (committed traces)
         working-directory: formal-lean
         run: lake exe sem_differential traces
+      - name: Translator build + refusal gates (formal-lean-xlate)
+        working-directory: formal-lean-xlate
+        run: ./check.sh

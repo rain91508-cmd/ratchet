@@ -1,0 +1,11 @@
+(set-logic QF_LIA)
+(declare-const count Int)
+(declare-const cap Int)
+(define-fun spec__laneRoom__83d9d0c54e54e8bc ((specparam_laneRoom_0 Int) (specparam_laneRoom_1 Int) (specparam_laneRoom_2 Int)) Bool (< (+ specparam_laneRoom_1 specparam_laneRoom_0) specparam_laneRoom_2))
+(assert (>= count 0))
+(assert (>= cap 0))
+; lean+smt query for RatchetFormalLean.Xlate.Goals.bounded_forall: assert negation, UNSAT = goal holds
+(define-fun lean_goal () Bool (=> (and (spec__laneRoom__83d9d0c54e54e8bc 0 count cap) (spec__laneRoom__83d9d0c54e54e8bc 1 count cap) (spec__laneRoom__83d9d0c54e54e8bc 2 count cap) (spec__laneRoom__83d9d0c54e54e8bc 3 count cap)) (< (+ count 3) cap)))
+(assert (not lean_goal))
+(check-sat)
+(get-model)

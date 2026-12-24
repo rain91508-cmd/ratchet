@@ -169,6 +169,23 @@ impl QueryNeeds {
             bv: vars.values().any(|s| matches!(s, Sort::Bv(_))),
         }
     }
+    /// Needs for an SMT-LIB logic name (translator queries
+    /// carry their own `(set-logic ...)`; the capability gate
+    /// still needs the classification). Unknown logics are a
+    /// named refusal, never a guess.
+    pub fn from_logic_name(logic: &str) -> Result<QueryNeeds, String> {
+        match logic {
+            "QF_BV" => Ok(QueryNeeds { lia: false, bv: true }),
+            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds { lia: true, bv: false }),
+            "QF_AUFBVLIA" | "QF_AUFBVNIA" => {
+                Ok(QueryNeeds { lia: true, bv: true })
+            }
+            other => Err(format!(
+                "unknown SMT logic `{other}` (named refusal)"
+            )),
+        }
+    }
+
     pub fn logic_name(self) -> &'static str {
         match (self.lia, self.bv) {
             (true, true) => "QF_AUFBVLIA",
@@ -491,8 +508,31 @@ impl SolverConfig {
     /// as before). Definite disagreement under pair-required
     /// is a named `Err` carrying both verdicts.
     pub fn check(&self, q: &Query) -> Result<Vec<SolverResult>, String> {
+        self.discharge(QueryNeeds::of_query(q), |solver| solver.check(q))
+    }
+
+    /// Discharge a pre-emitted SMT-LIB query text under this
+    /// configuration (Tier 3 step 5 translator queries).
+    /// `needs` names the logics the text uses, for the same
+    /// capability gate `check` applies; pair-required
+    /// agreement and absent-solver skip discipline are
+    /// identical. The verdict class is the caller's to name
+    /// (translator queries are `lean+smt`: Lean-stated spec,
+    /// SMT-trusted discharge, no reconstruction claimed).
+    pub fn check_smtlib(
+        &self,
+        text: &str,
+        needs: QueryNeeds,
+    ) -> Result<Vec<SolverResult>, String> {
+        self.discharge(needs, |solver| solver.check_smtlib(text))
+    }
+
+    fn discharge(
+        &self,
+        needs: QueryNeeds,
+        run: impl Fn(&Solver) -> Result<SolverResult, String>,
+    ) -> Result<Vec<SolverResult>, String> {
         self.check_shape()?;
-        let needs = QueryNeeds::of_query(q);
         // Capability gate for present engines. Absent engines
         // keep the skip discipline (Unknown result below);
         // present-but-incapable is the loud failure.
@@ -514,7 +554,7 @@ impl SolverConfig {
         for e in &self.engines {
             let solver = e.solver(self.timeout);
             let r = if solver.available() {
-                solver.check(q).unwrap_or_else(|msg| SolverResult {
+                run(&solver).unwrap_or_else(|msg| SolverResult {
                     solver: e.kind.name().to_string(),
                     verdict: Verdict::Unknown(msg),
                     elapsed: Duration::ZERO,
