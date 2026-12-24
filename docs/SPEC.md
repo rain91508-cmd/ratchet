@@ -1,4 +1,23 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.25)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.26)
+
+v0.26 (2026-12-23): auto-synth auto-narrow phase (§13):
+opt-in range analysis (interval with affine const-generic/
+config bounds + known-bits mask; assignments, branch
+refinement, counting loops, summary range facts from
+`requires`/`ensures`/`invariant`/asserts/construct asserts)
+narrows plain storage fields and annotated locals to
+`Bits<W>` under the obligation ladder construction ->
+formal -> runtime assert -> keep wide. Bound-exceed faults
+by default with the pre-narrow check on the wide value
+before truncation; saturate is opt-in per site, ledgered.
+Arithmetic stays wide so `Bits<W>` wrap never diverges
+silently from the plain-integer overflow pin. Symbolic
+widths spell as a `W_<PARAM>` const generic plus a
+construct capacity assert (`Bits<{clog2(PARAM)}>` is not
+stable Rust); nested/port/unannotated sites are analyzed
+with proven widths and keep wide with named reasons.
+Additive: narrowing is opt-in, existing models and the
+default transformer behavior are unchanged.
 
 v0.25 (2026-12-23): auto-synth float phase (§13):
 `f32`/`f64` -> `Bits<32>`/`Bits<64>` IEEE patterns with
@@ -2618,15 +2637,63 @@ const generics + plain config fields (v0.22); there is no
 cfg record for the transformer to retire.
 
 Bound discipline: **bound-exceed faults by default**, with
-the check emitted *before* any narrowing; saturate/drop
-would be an opt-in ledgered delta. Narrowing itself is a
-later phase, but its inputs are carried now: config bound
-facts and `#[requires]`/`#[ensures]` range facts in
+the check emitted *before* any narrowing, on the wide
+value; saturate is opt-in per site and ledgered as a
+delta. Config bound facts and
+`#[requires]`/`#[ensures]`/`#[invariant]` range facts in
 summaries become narrowing obligations in the report
 (contract carry-over), and the pre-narrow fault check is
 generated from the fact. An obligation is discharged by
 construction, formally, or by the emitted assert — never
 assumed.
+
+The auto-narrow phase (v0.26) is opt-in
+(`AutoConfig::narrow`; default behavior unchanged). Range
+analysis over assignments plus const-generic/plain-config
+relations plus contract carry-over computes, per
+`usize`/`u64` site (storage and payload fields, params,
+returns, locals), a proven interval and an obligated
+interval in a domain of affine parameter bounds
+(`a*PARAM + b`, `PARAM - 1`, `clog2(PARAM)`) plus a
+known-bits mask, with join/widening, transfer functions
+for assignment/arithmetic (overflow-pin aware: plain-int
+arithmetic faults, so interval arithmetic is exact on
+surviving executions)/mask/shift/min/max/mod-constant,
+comparison branch refinement, counting-loop bounds, and
+summary range facts (parameter preconditions, return
+bounds) harvested from contracts, asserts, construct
+asserts (parameter floors), and index-into-storage
+obligations (the original faults out of range, so the
+bound is fault-matching, not an assumption). Each site
+carries an obligation discharged on the ladder
+**construction** (assignments alone prove the fit; no
+runtime check) -> **formal** (site named as discharged by
+an external formal run; the property is ledgered, not
+re-proven by the transformer) -> **runtime assert**
+(pre-narrow check on the wide value at the write
+crossing; bound-exceed faults) -> **keep wide** (named
+reason). Saturate replaces the fault with a clamp only
+where opted in per site, ledgered. Plain storage fields
+and annotated locals with a spellable width rewrite to
+`Bits<W>`: literal `W` for constant bounds (or configured
+parameter values), symbolic `clog2(PARAM)` via a
+`W_<PARAM>` const generic on the owner plus a construct
+capacity assert, since `Bits<{clog2(PARAM)}>` is not
+stable Rust. Reads widen to `u64` and arithmetic stays
+wide — the wrap-vs-fault trap is named and avoided by
+construction: `Bits<W>` arithmetic (which wraps) is never
+emitted for a narrowed datapath, so narrowing cannot
+diverge from the plain-integer overflow pin where no
+proof exists; the checked write form faults instead.
+Nested carriers (`Option<usize>`, `[usize; N]`, enum
+payloads), port carriers (params/returns), and
+unannotated locals are analyzed with proven widths and
+keep wide with named reasons until both sides of the
+crossing transform. Every site, obligation, discharge
+rung, and delta is ledgered in the report. Equivalence
+is wide-vs-narrow differential (directed
+bound-1/bound/bound+1 plus random, fault-class matching;
+a dropped-check wrap mutation must be caught).
 
 Substitution of operations by stdlib implementations goes
 through a registry keyed by **(op, types, latency,

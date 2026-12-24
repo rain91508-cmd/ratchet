@@ -151,6 +151,88 @@ pub fn transform_source(
         ));
     }
 
+    // Auto-narrow (opt-in): analyze the original source,
+    // ledger every site + obligation + rung, then rewrite
+    // narrowed carriers before the main desugar pass (reads
+    // widen to u64, arithmetic stays wide, writes carry
+    // the pre-narrow check on the wide value).
+    if config.narrow.enabled {
+        let mut narrow_config = config.narrow.clone();
+        narrow_config
+            .bound_facts
+            .extend(config.bound_facts.iter().cloned());
+        let analysis = crate::narrow::analyze_file(file_name, &file, &narrow_config);
+        for site in &analysis.sites {
+            report.site(
+                if site.rung == crate::narrow::Rung::KeepWide {
+                    "narrow-keep-wide"
+                } else {
+                    "narrow-site"
+                },
+                site.location.clone(),
+                format!(
+                    "{} {} proven {} obligated {} width {} rung {} rewritten {} — {}{}",
+                    site.name,
+                    site.kind.name(),
+                    site.proven,
+                    site.obligated,
+                    site.width
+                        .as_ref()
+                        .map(|w| format!("Bits<{w}>"))
+                        .unwrap_or_else(|| "-".into()),
+                    site.rung.name(),
+                    site.rewritten,
+                    site.reason,
+                    site.rewrite_reason
+                        .as_ref()
+                        .map(|r| format!("; rewrite: {r}"))
+                        .unwrap_or_default(),
+                ),
+            );
+            if site.rung != crate::narrow::Rung::KeepWide {
+                report.obligation(
+                    "narrowing-obligation",
+                    site.location.clone(),
+                    format!(
+                        "{}: rung {}; {}",
+                        site.name,
+                        site.rung.name(),
+                        site.formal_obligation.clone().unwrap_or_default()
+                    ),
+                    None,
+                );
+            }
+            if site.rung == crate::narrow::Rung::Saturate {
+                report.delta(format!(
+                    "saturate opt-in at {}: writes clamp to the narrowed width                      instead of faulting on bound-exceed",
+                    site.name
+                ));
+            }
+        }
+        let outcome = crate::narrow::apply_narrow(&mut file, &analysis, &narrow_config);
+        if !outcome.w_generics.is_empty() {
+            report.delta(format!(
+                "symbolic narrowing widths are W_<PARAM> const generics on the owner                  ({}); callers supply them and construct asserts capacity —                  Bits<{{clog2(PARAM)}}> is not stable Rust",
+                outcome.w_generics.join(", ")
+            ));
+        }
+        for assert in &outcome.construct_asserts {
+            report.obligation(
+                "narrowing-width-capacity",
+                Location::new(file_name, 0, 0),
+                assert.clone(),
+                None,
+            );
+        }
+        if outcome.checks_inserted > 0 {
+            report.delta(format!(
+                "{} pre-narrow check(s) inserted on wide values before truncation;                  bound-exceed faults, never wraps",
+                outcome.checks_inserted
+            ));
+        }
+        report.narrowing = analysis.sites.clone();
+    }
+
     let usize_consts = collect_usize_consts(&file);
     let float_facts = collect_float_facts(&file, &blackbox_names(&file));
     let mut transformer = Transformer {
@@ -1349,13 +1431,13 @@ impl VisitMut for Transformer {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
-        if name == "requires" || name == "ensures" {
+        if name == "requires" || name == "ensures" || name == "invariant" {
             let toks = node.to_token_stream().to_string();
             if toks.contains('<') {
-                let source = if name == "requires" {
-                    BoundSource::Requires
-                } else {
-                    BoundSource::Ensures
+                let source = match name.as_str() {
+                    "requires" => BoundSource::Requires,
+                    "ensures" => BoundSource::Ensures,
+                    _ => BoundSource::Invariant,
                 };
                 self.report.obligation(
                     "contract-bound-carryover",

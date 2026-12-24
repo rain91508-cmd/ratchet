@@ -925,7 +925,20 @@ ledgered warning, else a named no-match (e.g.
 `FpuLatencyCL` div 10 / sqrt 20). Verify with the
 original-vs-transformed differential harness before
 trusting a transform; the transformed source is inspectable
-and regenerable, not hand-edited.
+and regenerable, not hand-edited. Auto-narrow (v0.26,
+opt-in `AutoConfig::narrow`, `--example narrow`): range
+analysis over assignments + const-generic/config relations
++ requires/ensures/invariant carry-over narrows plain
+storage fields and annotated locals to `Bits<W>` under the
+obligation ladder construction -> formal -> runtime assert
+-> keep wide; bound-exceed faults with the pre-narrow
+check on the wide value (saturate opt-in per site,
+ledgered), arithmetic stays wide so `Bits<W>` wrap never
+diverges from the overflow pin, symbolic widths spell as
+a `W_<PARAM>` const generic + construct capacity assert.
+Nested/port/unannotated sites keep wide with named
+reasons; read the per-site rung ledger before trusting a
+narrowed carrier.
 
 ## 12. Checklist
 

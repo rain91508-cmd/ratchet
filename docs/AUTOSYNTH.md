@@ -246,3 +246,181 @@ Deviations / limits:
   emitter fail to resolve `canonical_nan` (duplicate
   helper name across files) — an emitter/helper-supply
   constraint, not a transformer output issue.
+
+
+## Auto-narrow phase (SPEC v0.26)
+
+Date: 2026-12-23. Opt-in (`AutoConfig::narrow`, default
+off; existing transformer behavior unchanged). Module:
+`crates/ratchet-autosynth/src/narrow.rs`; tool:
+`cargo run -p ratchet-autosynth --example narrow --
+<in.rs> [--param DEPTH=64] [--bound free_count<=DEPTH]
+[--saturate NAME] [--formal NAME]
+[--transform out.rs report.md]`.
+
+Mechanism:
+
+- Domain: interval `[lo, hi]` with affine
+  const-generic/config bounds (`a*PARAM + b` sums,
+  `PARAM - 1`, `clog2(PARAM)`-affine) plus known-zero/
+  known-one mask; join (sound slack for incomparable
+  bounds, tightened by harvested parameter floors such as
+  `DEPTH >= 2`), widening to the obligation ceiling or
+  top (widening to the ceiling is explicitly *not* a
+  construction proof).
+- Transfer: assignment (state defaults, struct-literal
+  inits, `Some(..)` payloads, compound assigns),
+  arithmetic (overflow-pin aware), mask/shift/min/max/
+  clamp/mod-constant and mod-parameter, casts, `len()` of
+  arrays/batches, summary return bounds, comparison
+  branch refinement (incl. affine `x + 1 < DEPTH`),
+  counting loops (init 0, +1 once per iteration, proven
+  iteration bound from while-guard/range/batch capacity;
+  re-initialized counters take the max bound, accumulating
+  counters the sum).
+- Facts: `requires`/`ensures`/`invariant` predicates,
+  `assert!` in bodies and `construct` (parameter floors),
+  config `BoundFact`s, index-into-storage obligations
+  (fault-matching: the original faults out of range).
+  Summary range facts (param precondition, return bound)
+  propagate through assignments (forward only when every
+  assign source is bounded; reverse to params) and call
+  sites (callee precondition onto the argument place).
+  Place reads are resolved to their place key at
+  collection time, so reused local names (`req` bound to
+  different request types in one commit block) cannot
+  re-resolve under the wrong owner.
+- Obligation ladder per site, ledgered in
+  `AutoReport::narrowing` plus site/obligation records:
+  construction -> formal (named external discharge,
+  property ledgered, not re-proven here) -> runtime
+  assert (pre-narrow check on the wide value before
+  `Bits::from_u64` truncation; bound-exceed faults) ->
+  keep wide (named reason). Saturate opt-in per site
+  clamps instead of faulting, ledgered as a delta.
+- Rewrite: plain `usize`/`u64` storage fields and
+  annotated locals to `Bits<W>`. Literal `W` for constant
+  bounds or configured parameter values; symbolic
+  `clog2(PARAM)` is not spellable as a Rust const-generic
+  argument, so the spellable form is a `W_<PARAM>` const
+  generic on the owner (equal bounds share one; different
+  bounds over one parameter get per-field generics) plus
+  a construct capacity assert (`W` covers the bound), or
+  a capacity check at each write when there is no
+  `construct`. State defaults respell call-free (`ZERO`,
+  bit decomposition over `ONES` shifts); a symbolic or
+  absent state default keeps the field wide, named.
+  Reads widen via `.to_u64()`; arithmetic stays wide and
+  the write crossing re-checks — `Bits<W>` arithmetic is
+  never emitted, so the wrap-vs-fault trap (Bits wraps,
+  plain int faults) cannot diverge silently. Contract/rdy
+  attribute predicates mentioning narrowed fields respell
+  reads as `.to_u64()`.
+- Keep-wide with named reason: nested carriers
+  (`Option`/array/enum payload, analyzed with proven
+  width), port carriers (params/returns; precondition/
+  return bound ledgered, caller side must transform too),
+  unannotated locals, symbolic width whose parameter is
+  not a const generic of the owner (request structs),
+  signed carriers, unbounded/self-referential counters
+  with no invariant, nested `clog2(clog2(..))` widths,
+  width >= 64 / above the configured cap, negative lo.
+
+Verification (`tests/narrow_autosynth.rs`, 22 tests):
+domain unit tests; analysis (FIFO construction rung,
+contract/assert/invariant/config carry-over, transfer
+mask/shift/min/max/mod, counting loop, nested/unspellable
+reasons); transformer (default-off unchanged, symbolic
+`W_DEPTH` + construct assert, runtime check before
+truncation on the wide value, literal field/local,
+parameter values, saturate ledger, formal rung without
+runtime assert, compound-assign wide arithmetic);
+equivalence wide-vs-narrow directed bound-1/bound/
+bound+1 + 10k random with fault matching, wrap-vs-fault
+mutation caught by the harness, datapath `x + 1`,
+stateful modulo-counter cycles, saturate subdomain. A
+transformed FIFO (`head`/`tail: Bits<W_DEPTH>`,
+construction rung) compiles and runs as a
+`#[cl_component(synth)]` component against `ratchet` in a
+scratch crate (warnings only; `Bits` must be in scope in
+the output crate, as with float).
+
+### StorageManager measurement (2026-12-23)
+
+Command: `cargo run -p ratchet-autosynth --example narrow
+-- /Local/chenpeng/nova/src/cl/storage_manager.rs`
+(analysis only; `--transform` also runs and ledgers all
+100 sites, rewriting none, reasons below).
+
+Counting: analysis sites include inferred locals, so the
+total (100) exceeds the census type-site count (55):
+8 storage fields, 9 payload fields, 28 params, 10
+returns, 45 locals. **93 narrowable** (19 construction,
+74 runtime-assert), **7 keep-wide**, **0 rewritten**.
+
+Widths: `Bits<clog2(DEPTH)>` x49,
+`Bits<clog2(NUM_THREADS)>` x26, `Bits<clog2(DEPTH + 1)>`
+x7, batch-cap widths (`clog2(MAX_ALLOCS + 1)` x3,
+`clog2(MAX_INSERTS + 1)` x2, `clog2(MAX_SQUASHES + 1)`
+x2, `clog2(2*MAX_ALLOCS + 1)`,
+`clog2(2*MAX_ALLOCS + MAX_INSERTS + 1)`,
+`clog2(NUM_THREADS + 1)`), and one merged-local width
+`clog2(DEPTH + 2*MAX_ALLOCS + MAX_INSERTS +
+MAX_SQUASHES + 1)` (`commit.i` reused across loops;
+sound join slack, named imprecision). Construction rung
+is the counting locals (`steps`/`cnt`/`alloc_count`/
+`pending`/`reserved` class) and `count_entries` return
+(`<= DEPTH`); runtime rung is the index-obligation class
+(every `tid` at `clog2(NUM_THREADS)`, every entry index
+at `clog2(DEPTH)`, incl. `AllocReq`/`InsertReq`/
+`WriteReq`/`SquashReq`/`TidReq` fields, `nxt_ptr`/`head`/
+`tail`/`free_head`/`PeekCursor::At` payloads, alloc/
+insert/push/head/tail/free-head return bounds, and param
+preconditions in the summary facts).
+
+Keep-wide (7), all `unbounded` with provenance:
+`StorageManager.free_count` and `StorageManager.count`
+(self-referential counters, no invariant in the source;
+supplying `--bound free_count<=DEPTH` makes the site
+runtime-rung but the `DEPTH` state default has no
+call-free `Bits<W>` spelling, so it still does not
+rewrite), `count -> ret` (inherits `count`),
+`ResetReq.tid` + `reset_storage.tid` (out-of-range reset
+tid is a no-op in the source, no fault to match),
+`reachable.idx` + `is_reachable.idx` (compared, never
+indexed; out-of-range returns false).
+
+Not rewritten (93), by named reason:
+`local-annotation-required` x45 (locals are unannotated),
+`port-carrier-kept-wide` x34 (params/returns),
+`nested-carrier-not-rewritten` x7 (Option/array/enum
+payloads), `symbolic-width-not-spellable` x7 (request
+struct fields: `DEPTH`/`NUM_THREADS` are not const
+generics of `AllocReq` etc.). Rewriting StorageManager
+storage therefore needs the nested-carrier phase plus
+either request-struct width generics or configured
+parameter values; the analysis widths above are the
+priced input to that phase.
+
+Deviations / limits:
+
+- Formal rung is a named external discharge, not a
+  solver run inside the transformer; the property text
+  is ledgered for the formal layer.
+- Merged locals: same-name locals in one function share
+  one place (join over incarnations); counting bounds
+  take max when re-initialized per loop, sum when
+  accumulating, but incomparable loop bounds join with
+  slack (the `commit.i` width above).
+- Relational bounds beyond counting loops (e.g.
+  `cnt <= steps` without a guard on `cnt`) are not in
+  the domain; such sites keep wide or take the counting
+  bound only.
+- Param entry asserts are not inserted for kept-wide
+  ports: a precondition obligation is checked at the
+  narrowed write crossing, not at function entry (an
+  out-of-range insert anchor is a legal no-op in
+  StorageManager and must not fault at entry).
+- Use sites of a narrowed component type
+  (`CompHandle<FifoCL<DEPTH>>`) are not updated to supply
+  `W_<PARAM>`; that API change is ledgered as a delta.

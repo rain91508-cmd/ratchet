@@ -32,6 +32,18 @@
 //! `FpDivSqrtCL` entries (F 28 / D 57 multicycle) or the
 //! opt-in comb+delay fallback, else a named no-match.
 //!
+//! The auto-narrow phase (SPEC v0.26, [`narrow`]) is opt-in
+//! via `AutoConfig::narrow`: interval + known-bits range
+//! analysis over assignments, const-generic/config
+//! relations, and requires/ensures/invariant carry-over
+//! narrows plain storage fields and annotated locals to
+//! `Bits<W>` under the obligation ladder construction ->
+//! formal -> runtime assert -> keep wide, with the
+//! pre-narrow check on the wide value (bound-exceed
+//! faults; saturate opt-in ledgered) and arithmetic kept
+//! wide so `Bits<W>` wrap can never diverge silently from
+//! the plain-integer overflow pin.
+//!
 //! Every transform site is ledgered in [`AutoReport`]: sites,
 //! obligations (bound/validity facts that must be discharged or
 //! fault), warnings, and the semantic-delta ledger. An unledgered
@@ -40,12 +52,17 @@
 pub mod census;
 pub mod equiv;
 pub(crate) mod float;
+pub mod narrow;
 pub mod registry;
 pub mod transform;
 
 pub use census::{census_dir, census_paths, census_sources, CensusClass, CensusReport, CensusSite};
 pub use equiv::{
     run_differential, run_stateful_differential, DifferentialReport, Mismatch, StimulusRng,
+};
+pub use narrow::{
+    analyze_source, bits_for_hi, clog2_i128, width_for_hi, BoundExpr, FnSummary, Interval,
+    NarrowAnalysis, NarrowSite, Rung, SiteKind, WidthExpr,
 };
 pub use registry::{
     Latency, Registry, RegistryEntry, RegistryKey, Resolution, SubstitutionRequest, Throughput,
@@ -103,8 +120,13 @@ pub struct SiteRecord {
 pub enum BoundSource {
     Requires,
     Ensures,
+    Invariant,
     Assert,
     Config,
+    /// Index-into-storage obligation: the original faults
+    /// out of range, so the bound is a fault-matching
+    /// obligation, not an assumption.
+    Index,
 }
 
 impl BoundSource {
@@ -112,8 +134,10 @@ impl BoundSource {
         match self {
             BoundSource::Requires => "requires",
             BoundSource::Ensures => "ensures",
+            BoundSource::Invariant => "invariant",
             BoundSource::Assert => "assert",
             BoundSource::Config => "config",
+            BoundSource::Index => "index",
         }
     }
 }
@@ -155,6 +179,9 @@ pub struct AutoReport {
     /// Semantic-delta ledger: every place transformed semantics
     /// can differ from the original, stated explicitly.
     pub deltas: Vec<String>,
+    /// Auto-narrow sites with obligation + discharge rung
+    /// (empty unless narrowing is enabled).
+    pub narrowing: Vec<crate::narrow::NarrowSite>,
 }
 
 impl AutoReport {
@@ -217,6 +244,29 @@ impl AutoReport {
         }
         for w in &self.warnings {
             out.push_str(&format!("- {w}\n"));
+        }
+        if !self.narrowing.is_empty() {
+            out.push_str("\n## Auto-narrow sites\n\n");
+            for s in &self.narrowing {
+                out.push_str(&format!(
+                    "- `{}` {} proven {} obligated {} width {} rung {} rewritten {} — {}{}\n",
+                    s.name,
+                    s.kind.name(),
+                    s.proven,
+                    s.obligated,
+                    s.width
+                        .as_ref()
+                        .map(|w| format!("Bits<{w}>"))
+                        .unwrap_or_else(|| "-".into()),
+                    s.rung.name(),
+                    s.rewritten,
+                    s.reason,
+                    s.rewrite_reason
+                        .as_ref()
+                        .map(|r| format!("; rewrite: {r}"))
+                        .unwrap_or_default(),
+                ));
+            }
         }
         out.push_str("\n## Semantic-delta ledger\n\n");
         if self.deltas.is_empty() {
@@ -282,6 +332,48 @@ pub enum CharCarrier {
     Bits32,
 }
 
+/// Auto-narrow configuration (SPEC §13 v0.26). Opt-in:
+/// `enabled = false` (default) leaves transformer behavior
+/// exactly as before. When enabled, range analysis over
+/// assignments + const-generic/config relations + contract
+/// carry-over narrows plain storage fields and annotated
+/// locals to `Bits<W>` under the obligation ladder
+/// construction -> formal -> runtime assert -> keep wide.
+/// Bound-exceed faults by default (pre-narrow check on the
+/// wide value); saturate is opt-in per site, ledgered.
+#[derive(Clone, Debug)]
+pub struct NarrowConfig {
+    pub enabled: bool,
+    /// Known parameter values (e.g. `DEPTH = 64`): symbolic
+    /// widths over these become literal widths.
+    pub param_values: Vec<(String, u64)>,
+    /// Sites (display name or bare field/local name) whose
+    /// writes saturate instead of faulting. Ledgered delta.
+    pub saturate_sites: Vec<String>,
+    /// Sites named as discharged by an external formal run.
+    /// The property is ledgered; discharge is not re-proven.
+    pub formal_sites: Vec<String>,
+    /// Additional bound facts for the analysis (contract
+    /// carry-over supplied by the caller).
+    pub bound_facts: Vec<BoundFact>,
+    /// Widest literal width to narrow to (default 63: any
+    /// saving over the 64-bit carrier).
+    pub max_width: u32,
+}
+
+impl Default for NarrowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            param_values: Vec::new(),
+            saturate_sites: Vec::new(),
+            formal_sites: Vec::new(),
+            bound_facts: Vec::new(),
+            max_width: 63,
+        }
+    }
+}
+
 /// Transformer configuration. Per-instance bounds/widths ride
 /// here, mirroring `EmitConfig` specialization.
 #[derive(Clone, Debug)]
@@ -305,6 +397,8 @@ pub struct AutoConfig {
     pub substitution_requests: Vec<SubstitutionRequest>,
     /// Range facts for narrowing carry-over (see [`BoundFact`]).
     pub bound_facts: Vec<BoundFact>,
+    /// Auto-narrow phase configuration (opt-in).
+    pub narrow: NarrowConfig,
 }
 
 impl Default for AutoConfig {
@@ -317,6 +411,7 @@ impl Default for AutoConfig {
             registry: Registry::stdlib_skeleton(),
             substitution_requests: Vec::new(),
             bound_facts: Vec::new(),
+            narrow: NarrowConfig::default(),
         }
     }
 }
