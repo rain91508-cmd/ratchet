@@ -179,6 +179,18 @@ impl Contract {
         self.axiom_explicit = true;
         self
     }
+    /// Register the SMT `define-fun` form of a Lean spec
+    /// reference (Tier 3 step 4), generated from the same
+    /// Lean definition by `leanspec::lean_spec_smt_form`
+    /// or supplied as a Tier 2 equivalent. The form's name
+    /// must be the reference's application name; without
+    /// it, SMT discharge refuses by name.
+    pub fn with_lean_spec_smt_form(mut self, form: FunDef) -> Contract {
+        if !self.spec_defs.iter().any(|d| d.name == form.name) {
+            self.spec_defs.push(form);
+        }
+        self
+    }
 }
 
 /// Abstract-leaf helpers for the combinator form.
@@ -584,6 +596,44 @@ pub fn discharge_contract_with_sites(
     invariant: Option<&Expr>,
     sites: &[SiteContract],
 ) -> Result<ContractProof, String> {
+    // Tier 3 step 4: a Lean spec reference with no SMT
+    // form (no define-fun registered under its
+    // application name, from `leanspec::lean_spec_smt_form`
+    // or a Tier 2 equivalent) refuses SMT discharge by
+    // name. The Lean path discharges it; nothing is
+    // silently abstracted on the SMT side.
+    for qualified in crate::leanspec::lean_spec_refs(&contract.requires)
+        .into_iter()
+        .chain(crate::leanspec::lean_spec_refs(&contract.ensures))
+    {
+        let app = crate::leanspec::lean_spec_app_name(&qualified);
+        if !contract.spec_defs.iter().any(|d| d.name == app) {
+            return Err(format!(
+                "contract {}: lean spec `{qualified}` has no SMT form \
+                 (named refusal; discharge via the Lean path, or register \
+                 a define-fun form from leanspec::lean_spec_smt_form / a \
+                 Tier 2 equivalent)",
+                contract.name()
+            ));
+        }
+    }
+    // Coerce Lean spec application arguments to their
+    // SMT forms' parameter sorts (surface literals are
+    // BV64; Nat/Int form parameters are SMT Int).
+    let contract_owned;
+    let contract = if crate::leanspec::lean_spec_refs(&contract.requires).is_empty()
+        && crate::leanspec::lean_spec_refs(&contract.ensures).is_empty()
+    {
+        contract
+    } else {
+        let mut c = contract.clone();
+        c.requires =
+            crate::leanspec::coerce_lean_spec_args(&c.requires, &c.spec_defs)?;
+        c.ensures =
+            crate::leanspec::coerce_lean_spec_args(&c.ensures, &c.spec_defs)?;
+        contract_owned = c;
+        &contract_owned
+    };
     let summaries: Vec<&MethodSummary> = enc
         .methods
         .iter()
@@ -1493,6 +1543,86 @@ pub fn lower_contract_expr(
     Ok((out.expr, state.defs, state.used, state.obligations))
 }
 
+/// Lower `lean_spec("Qualified.Name", args..)` (Tier 3
+/// step 4): a reference to a named Lean spec definition.
+/// The first argument is the qualified name as a string
+/// literal; remaining arguments lower as contract
+/// expressions, plus the reserved state-snapshot leaves
+/// `pre_state` / `post_state` (bound by the VC-generation
+/// leaf binding table to the semantics snapshot terms;
+/// no SMT leaf form). Predicate position only: a value
+/// Lean spec is spelled through its Tier 2 `#[spec]`
+/// equivalent. Census validation of the name/signature
+/// against `formal-lean` happens in
+/// `leanspec::LeanSpecRegistry::validate` at binding
+/// time; lowering records `lean:<qualified>` in
+/// `specs_used` for verdict identity.
+#[allow(clippy::too_many_arguments)]
+fn lower_lean_spec_call(
+    c: &syn::ExprCall,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    let qualified = match c.args.first() {
+        Some(syn::Expr::Lit(l)) => match &l.lit {
+            syn::Lit::Str(s) => s.value(),
+            _ => {
+                return Err(format!(
+                    "{ctx}: lean_spec first argument must be a qualified-name \
+                     string literal (named refusal)"
+                ))
+            }
+        },
+        _ => {
+            return Err(format!(
+                "{ctx}: lean_spec first argument must be a qualified-name \
+                 string literal (named refusal)"
+            ))
+        }
+    };
+    if qualified.is_empty()
+        || !qualified
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.' || ch == '\'')
+    {
+        return Err(format!(
+            "{ctx}: lean_spec name `{qualified}` is not a qualified Lean \
+             identifier (named refusal)"
+        ));
+    }
+    let mut args = Vec::new();
+    for arg in c.args.iter().skip(1) {
+        if let syn::Expr::Path(p) = arg {
+            if p.path.segments.len() == 1 {
+                let id = p.path.segments[0].ident.to_string();
+                if id == "pre_state" || id == "post_state" {
+                    let leaf = if id == "pre_state" {
+                        "pre:state"
+                    } else {
+                        "post:state"
+                    };
+                    args.push(Expr::Var(leaf.to_string(), Sort::Int));
+                    continue;
+                }
+            }
+        }
+        args.push(lower_expr(arg, census, allow_ok, ctx, phase, env, state)?.expr);
+    }
+    state.note_used(&format!("lean:{qualified}"));
+    Ok(Lowered {
+        expr: Expr::App(
+            crate::leanspec::lean_spec_app_name(&qualified),
+            args,
+            Sort::Bool,
+        ),
+        signed: false,
+    })
+}
+
 /// Collect syntactic division guards from a predicate: a
 /// nonzero test (`d != 0`, `!(d == 0)`, `d > 0`, `0 < d`,
 /// `d >= 1`, `1 <= d`) as a conjunct of an `&&` guards
@@ -1812,11 +1942,14 @@ fn lower_expr(
                 "forall" | "exists" => {
                     lower_quantifier(&fname, c, census, allow_ok, ctx, phase, env, state)
                 }
+                "lean_spec" => {
+                    lower_lean_spec_call(c, census, allow_ok, ctx, phase, env, state)
+                }
                 _ if census.specs.get(&fname).is_some() => {
                     lower_spec_call(&fname, c, census, allow_ok, ctx, phase, env, state)
                 }
                 _ => Err(format!(
-                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..), forall/exists, and #[spec] predicates; named refusal)"
+                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..), forall/exists, #[spec] predicates, and lean_spec(..); named refusal)"
                 )),
             }
         }

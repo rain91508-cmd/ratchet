@@ -5,4 +5,5 @@ import RatchetFormalLean.Arbiter
 import RatchetFormalLean.Top
 import RatchetFormalLean.GeneratedVc
 import RatchetFormalLean.GeneratedVcGate
+import RatchetFormalLean.GeneratedSpecSurface
 import RatchetFormalLean.Corpus

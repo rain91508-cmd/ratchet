@@ -9,6 +9,7 @@ pub mod corpus;
 pub mod coverage;
 pub mod crg;
 pub mod encode;
+pub mod leanspec;
 pub mod prop;
 pub mod solver;
 pub mod spec;
