@@ -911,9 +911,8 @@ first (`cargo run -p ratchet-autosynth --example census --
 label=path`), transform second (`--example transform --
 in.rs out.rs report.md`), then read the obligations/delta
 report — every site is ledgered, bound-exceed faults, and
-unsupported constructs (heap/dyn, recursion,
-data-dependent loops, float `%`/transcendentals) are named
-errors, not silent skips. Float rewrites to
+unsupported constructs (heap/dyn, float
+`%`/transcendentals) are named errors, not silent skips. Float rewrites to
 `Bits<32>`/`Bits<64>` plus registry-resolved stdlib
 helpers at RNE, NaN canonicalization ledgered per site,
 float->int Rust-saturating. Cycle-exact combinational
@@ -938,7 +937,22 @@ diverges from the overflow pin, symbolic widths spell as
 a `W_<PARAM>` const generic + construct capacity assert.
 Nested/port/unannotated sites keep wide with named
 reasons; read the per-site rung ledger before trusting a
-narrowed carrier.
+narrowed carrier. Bounded unroll (v0.27, opt-in
+`AutoConfig::unroll`, `--example unroll`): recursion
+(direct + mutual clone chain, fault stub past the depth
+bound) and data-dependent loops (bounded `for` + named
+bound-exceed fault; runtime-range `for` pre-checks the
+count) under a bound from config >
+`#[autosynth_unroll(bound = ...)]` > construction
+(fixed-array length) > requires/invariant/assert/ensures
+> bound facts; saturate opt-in ledgered, formal a named
+external obligation, symbolic loop bounds stay symbolic
+with a code-size cap assert, recursion bounds need a
+literal (param values). Unbounded / over-cap /
+latency/trait/caller/state recursion are named errors;
+default off, recursion and data-dependent loops stay
+named errors. Read the per-site unroll ledger (bound
+source, rung, blowup) before trusting an unrolled form.
 
 ## 12. Checklist
 

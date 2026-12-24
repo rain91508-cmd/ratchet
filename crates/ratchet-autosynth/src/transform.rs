@@ -23,8 +23,10 @@
 //! methods/casts (`%`, `sin`, 128-bit fcvt, untracked cast
 //! sources), heap/dyn/fn-pointer/interior-mutability/statics (not
 //! tier-3), recursion and data-dependent loops (bounded
-//! unroll phase), string values, `char::` paths, or-patterns
-//! in binding position, `?` without an Option/Result return.
+//! unroll phase, opt-in `AutoConfig::unroll`; named errors
+//! when disabled or unbounded), string values, `char::`
+//! paths, or-patterns in binding position, `?` without an
+//! Option/Result return.
 //!
 //! Known syntactic limits, ledgered as obligations where they
 //! bite: transformed matches evaluate the scrutinee once into
@@ -121,6 +123,7 @@ pub fn transform_source(
     // Pre-scan for named rejections.
     let mut scan = PreScan {
         file: file_name.to_string(),
+        unroll_enabled: config.unroll.enabled,
         errors: Vec::new(),
         blackbox: blackbox_names(&file),
         fn_stack: Vec::new(),
@@ -131,7 +134,9 @@ pub fn transform_source(
     };
     scan.visit_file(&file);
     let mut errors = scan.errors;
-    errors.extend(recursion_errors(&scan.defined, &scan.calls, file_name));
+    if !config.unroll.enabled {
+        errors.extend(recursion_errors(&scan.defined, &scan.calls, file_name));
+    }
     if !errors.is_empty() {
         let first = errors[0].clone();
         let rest: Vec<String> = errors[1..].iter().take(4).map(|e| e.to_string()).collect();
@@ -149,6 +154,19 @@ pub fn transform_source(
             },
             first.location,
         ));
+    }
+
+    // Bounded unroll (opt-in): loops to bounded `for`,
+    // recursion to clone chains, before narrowing so the
+    // range analysis sees the acyclic bounded form.
+    if config.unroll.enabled {
+        crate::unroll::apply_unroll(
+            file_name,
+            &mut file,
+            &config.unroll,
+            &config.bound_facts,
+            &mut report,
+        )?;
     }
 
     // Auto-narrow (opt-in): analyze the original source,
@@ -443,6 +461,7 @@ const FROZEN_VEC_INNER: &[&str] = &[
 
 struct PreScan {
     file: String,
+    unroll_enabled: bool,
     errors: Vec<AutoError>,
     blackbox: HashSet<String>,
     fn_stack: Vec<String>,
@@ -641,24 +660,28 @@ impl<'ast> Visit<'ast> for PreScan {
     }
 
     fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        if self.unroll_enabled {
+            visit::visit_expr_loop(self, node);
+            return;
+        }
         self.err(
             "DataDependentLoopLaterPhase",
             node.loop_token.span,
-            "unbounded `loop`: bounded-unroll phase; spell a bounded \
-             while/for so the loop unrolls combinationally"
+            "unbounded `loop`: enable bounded unroll (AutoConfig::unroll) \
+             with an iteration bound, or spell a bounded while/for"
                 .to_string(),
         );
         visit::visit_expr_loop(self, node);
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        if !while_is_bounded(&node.cond) {
+        if !self.unroll_enabled && !while_is_bounded(&node.cond) {
             self.err(
                 "DataDependentLoopLaterPhase",
                 node.while_token.span,
-                "`while` without a comparison bound: data-dependent \
-                 termination is the bounded-unroll phase (or a state \
-                 machine + counter, not a loop)"
+                "`while` without a comparison bound: enable bounded unroll \
+                 (AutoConfig::unroll) with an iteration bound, or use a \
+                 state machine + counter, not a loop)"
                     .to_string(),
             );
         }
@@ -669,12 +692,13 @@ impl<'ast> Visit<'ast> for PreScan {
         if let syn::Expr::Range(r) = &*node.expr {
             let start_ok = r.start.as_deref().map(range_bound_is_const).unwrap_or(true);
             let end_ok = r.end.as_deref().map(range_bound_is_const).unwrap_or(false);
-            if !start_ok || !end_ok {
+            if !self.unroll_enabled && (!start_ok || !end_ok) {
                 self.err(
                     "DataDependentLoopLaterPhase",
                     node.for_token.span,
-                    "data-dependent `for` range bound: bounded-unroll phase; \
-                     spell a const range, fixed array, or batch view"
+                    "data-dependent `for` range bound: enable bounded unroll \
+                     (AutoConfig::unroll) with an iteration bound, or spell \
+                     a const range, fixed array, or batch view"
                         .to_string(),
                 );
             }
@@ -830,8 +854,8 @@ fn recursion_errors(
             errors.push(AutoError::new(
                 "RecursionLaterPhase",
                 format!(
-                    "recursion cycle through `{caller}` -> `{callee}`: bounded \
-                     unroll with a depth cap is a later phase; cycle-exact \
+                    "recursion cycle through `{caller}` -> `{callee}`: enable bounded \
+                     unroll (AutoConfig::unroll) with a depth bound; cycle-exact \
                      combinational translation cannot unroll unbounded recursion"
                 ),
                 loc.clone(),

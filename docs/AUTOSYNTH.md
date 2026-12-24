@@ -105,8 +105,8 @@ as a delta.
 ## Named exclusions / deviations
 
 - Float datapath rewriting: float phase (below).
-- Recursion, data-dependent loops: bounded-unroll phase,
-  named errors.
+- Recursion, data-dependent loops: bounded-unroll phase
+  (below, opt-in); named errors when disabled/unbounded.
 - Heap/dyn/fn-pointer/interior-mutability/statics/string
   values: not tier-3, named errors.
 - `Result` carrier unchanged; SV emitter Result lowering
@@ -424,3 +424,151 @@ Deviations / limits:
 - Use sites of a narrowed component type
   (`CompHandle<FifoCL<DEPTH>>`) are not updated to supply
   `W_<PARAM>`; that API change is ledgered as a delta.
+
+## Bounded-unroll phase (SPEC v0.27)
+
+Date: 2026-12-23. Opt-in (`AutoConfig::unroll`, default
+off; existing transformer behavior unchanged — recursion
+and data-dependent loops remain the named
+`RecursionLaterPhase` / `DataDependentLoopLaterPhase`
+errors). Module: `crates/ratchet-autosynth/src/unroll.rs`;
+tool: `cargo run -p ratchet-autosynth --example unroll --
+<in.rs> [--bound TARGET=EXPR] [--param NAME=VALUE]
+[--formal NAME] [--saturate NAME] [--max-unroll N]
+[--transform out.rs report.md]`. Runs before auto-narrow
+so range analysis sees the acyclic bounded form; the
+registry / comb+delay fallback is untouched.
+
+Mechanism:
+
+- Recursion (direct and mutual): each SCC of the
+  name-based call graph gets one combined bound `B`
+  (maximum recursive re-entries beyond the entry call).
+  Each member becomes body clones at levels `0..=B`
+  (level 0 keeps name + interface/contract attributes,
+  SCC calls retarget to level+1, clones are plain
+  private helpers unless the SCC spans modules) plus a
+  fault stub at `B + 1` panicking
+  `autosynth unroll bound-exceed fault: <site> recursion
+  depth exceeds bound <B> (<source> bound; <provenance>)`.
+  Mutual recursion is supported by the same chain (both
+  members cloned, cross-calls retarget), not rejected.
+  Blowup `B + 2` fns per member, ledgered per site.
+- Data-dependent loops: `loop`, `while` without a const
+  comparison bound or over a runtime bound
+  (`while i < n`, `while flag`, `while let` over a
+  place), and runtime-range `for` become
+  `for _ in 0..BOUND` with a done flag. `while`/`loop`
+  fault by name at exceed (condition re-tested after the
+  bounded loop; evaluation count matches the original
+  including the final check, own-level `break` sets
+  done, `break value` rides an `Option` result).
+  Runtime-range `for` pre-checks the count on the
+  original start/end values before any body execution.
+  Already-synth loops (const range, `while i < DEPTH`)
+  are untouched. Source body x1; SV unrolls <= bound
+  body copies, ledgered.
+- Bound-source priority: config bound
+  (`UnrollConfig::bounds`, target site `Owner::m#loop0`
+  / qualified / bare fn) -> `#[autosynth_unroll(bound =
+  ...)]` annotation (also `formal` / `saturate` flags;
+  stripped from output) -> construction (fixed-array
+  `len()`, local or `self.` field) -> `requires` ->
+  `invariant` (fn or owner struct) -> in-body `assert!`
+  -> `ensures` -> bound facts. Predicate `x <= E` /
+  `x < E` on a relevant name gives `E` / `E - 1`. The
+  predicate is a source, not a termination proof: the
+  obligation (iterations/depth <= bound) is enforced by
+  the emitted fault (runtime-assert rung), proven on
+  construction (no bound check; symbolic bound still
+  carries the code-size cap assert), externally
+  discharged on formal (loop assert omitted, recursion
+  stub kept as unreachable guard, property ledgered), or
+  truncated only on saturate opt-in (loops, unit-return
+  recursion; value recursion saturate is a named error).
+  Symbolic bounds stay symbolic for loops (const range +
+  cap assert at `max_unroll`, default 256); recursion
+  needs a literal via `param_values` (const-generic /
+  plain-config values, e.g. `capacity = 16` for a
+  `self.capacity` bound) or file consts.
+- Ledger: `AutoReport::unrolling` + site/obligation/
+  delta records and a report section — every site with
+  kind, bound expression/value, source + provenance,
+  rung, obligation, fault text, blowup. Past-bound
+  behavior (named fault where the original diverges or
+  computes past the bound under a violated obligation)
+  is a per-site delta; never silent truncation.
+- Named errors: `UnrollNoBound`, `UnrollBoundTooLarge`
+  (per-site `max_unroll`, total `max_total_clones`),
+  `UnrollBoundNotConst`, `UnrollBoundNegative`,
+  `UnrollBoundParse`, `UnrollSymbolicRecursionBound`,
+  `UnrollLatencyRecursion`, `UnrollTraitRecursion`,
+  `UnrollCallerRecursion` (unique call site),
+  `UnrollStatefulRecursion` (state writes),
+  `UnrollRecursionFnValue`, `UnrollRecursionInMacro`,
+  `UnrollNestedFnRecursion`, `UnrollRecursionFnKind`,
+  `UnrollSaturateRecursionValue`,
+  `UnrollSaturateLoopValue`, `UnrollWhileLetSideEffect`,
+  `UnrollConfigConflict`, `UnrollNameCollision`.
+  `dyn`/fn-pointer/heap recursion is the pre-scan's
+  named rejection. Blackbox / `#[cfg(test)]` untouched,
+  ledgered as a boundary obligation. Note
+  `#[requires]` is only legal on `#[callee]` methods in
+  `#[cl_impl]` (derive refusal), so recursive helpers
+  bound by annotation/config/assert; a recursive callee
+  may bound by its own `requires`.
+
+Verification (`tests/unroll_autosynth.rs`, 17 tests):
+clone-chain structure (private clones, stub, acyclic),
+mutual recursion combined bound, bound-source priority
+(config > annotation > contract), symbolic recursion
+bound with/without param value, assert/bound-fact/
+invariant sources, while-flag / runtime-for (symbolic
+`DEPTH` + cap assert) / bare-loop break-value,
+array-len construction rung, formal/saturate rungs,
+named errors, default-off unchanged. Equivalence
+(original with contract assert vs emitted-form mirror,
+same fault message): recursion bound 8 directed
+0/1/7/8/9/10/100 + 5,000 random (faults matched),
+mutual even/odd bound 16 directed + 2,000 random,
+while bound 8 directed + 5,000 random with
+silent-truncation mutation caught, runtime-range for
+directed (incl. empty/reversed) + 5,000 random,
+stateful tick cycles 2,000 with fault rebuilds.
+Transformed `UnrollCL` (annotation-bound recursive
+helper + `requires`-bound callee while loop) emits SV
+via `ratchet-sv` (39,123 bytes, shapes incl.
+`pure-helper-inline`, `for-range-unroll`,
+fault-assertion classes); scratch-crate checks (not in
+tree): transformed component `cargo check`s against
+`ratchet` (warnings only), transformed free-function
+recursion/loop + symbolic array-len component compiles
+and runs bound/bound+1 fault checks, and Icarus on the
+emitted SV (`RATCHET_SV_ASSERT`) gives `run_ret = n^2`
+for n = 0/7/8 and the named bound-exceed fault
+assertion at n = 9.
+
+Deviations / limits:
+
+- Bound derivation is syntactic and name-based (call
+  graph, relevant-name predicates), mirroring census /
+  pre-scan; alias/trait-hidden recursion is not visible
+  (trait impl recursion is a named error, `dyn` is the
+  pre-scan rejection). A predicate bound is enforced by
+  fault, not proven to be a termination measure.
+- `while` condition is cloned into the exceed assert;
+  evaluation count matches the original, but the
+  condition must be re-evaluable (no move out of a
+  place the body consumes). Saturate/formal omit the
+  assert, so the final condition evaluation is dropped
+  (ledgered rung delta).
+- Runtime-range `for` pre-check subtracts in the
+  element type: a signed span wider than the element
+  type faults with the overflow pin instead of the
+  bound fault (such a span exceeds any cap anyway).
+- Clone visibility follows the original only when the
+  SCC spans modules; otherwise clones are private.
+  Generated names are `<fn>__autosynth_unroll<level>`.
+- No separate analysis API / census change: the report
+  section is the ledger; census still counts recursion /
+  data-dependent loops as the bounded-unroll class.

@@ -117,7 +117,7 @@ impl CensusClass {
             | CensusClass::ResultType => "Phase 1 (this landing)",
             CensusClass::Float => "float phase (registry skeleton in Phase 1)",
             CensusClass::Recursion | CensusClass::DataDependentLoop => {
-                "bounded-unroll phase"
+                "bounded-unroll phase (v0.27, opt-in)"
             }
             CensusClass::MacroBeyondWhitelist => "per-macro desugar / named reject",
             _ => "named reject (out of scope)",

@@ -32,6 +32,21 @@
 //! `FpDivSqrtCL` entries (F 28 / D 57 multicycle) or the
 //! opt-in comb+delay fallback, else a named no-match.
 //!
+//! The bounded-unroll phase (SPEC v0.27, [`unroll`]) is
+//! opt-in via `AutoConfig::unroll`: recursion (direct and
+//! mutual, by clone chain) and data-dependent loops
+//! (`while`/`loop`/runtime-range `for`) unroll to an
+//! acyclic clone chain / bounded `for` under a bound from
+//! config/annotation, construction (fixed-array length),
+//! or contract carry-over (`requires`/`invariant`/assert/
+//! `ensures`/bound facts, in that priority). Exceeding the
+//! bound faults by name at the exceed point (for-range
+//! pre-checks the count on the original values); saturate
+//! is opt-in per site and ledgered, formal discharge is a
+//! named external obligation. Unbounded sites, bounds over
+//! the code-size cap, and recursion through
+//! latency/trait/caller/state effects are named errors.
+//!
 //! The auto-narrow phase (SPEC v0.26, [`narrow`]) is opt-in
 //! via `AutoConfig::narrow`: interval + known-bits range
 //! analysis over assignments, const-generic/config
@@ -55,6 +70,7 @@ pub(crate) mod float;
 pub mod narrow;
 pub mod registry;
 pub mod transform;
+pub mod unroll;
 
 pub use census::{census_dir, census_paths, census_sources, CensusClass, CensusReport, CensusSite};
 pub use equiv::{
@@ -68,6 +84,7 @@ pub use registry::{
     Latency, Registry, RegistryEntry, RegistryKey, Resolution, SubstitutionRequest, Throughput,
 };
 pub use transform::{pre_narrow_check, transform_source, TransformOutput};
+pub use unroll::{UnrollKind, UnrollSite};
 
 use std::fmt;
 
@@ -127,6 +144,12 @@ pub enum BoundSource {
     /// out of range, so the bound is a fault-matching
     /// obligation, not an assumption.
     Index,
+    /// `#[autosynth_unroll(bound = ...)]` annotation on the
+    /// function (transformer input annotation, stripped
+    /// from the output).
+    Annotation,
+    /// Proven by construction (e.g. fixed-array length).
+    Construction,
 }
 
 impl BoundSource {
@@ -138,6 +161,8 @@ impl BoundSource {
             BoundSource::Assert => "assert",
             BoundSource::Config => "config",
             BoundSource::Index => "index",
+            BoundSource::Annotation => "annotation",
+            BoundSource::Construction => "construction",
         }
     }
 }
@@ -182,6 +207,10 @@ pub struct AutoReport {
     /// Auto-narrow sites with obligation + discharge rung
     /// (empty unless narrowing is enabled).
     pub narrowing: Vec<crate::narrow::NarrowSite>,
+    /// Bounded-unroll sites with bound source, obligation
+    /// rung, and code-size blowup (empty unless unroll is
+    /// enabled).
+    pub unrolling: Vec<crate::unroll::UnrollSite>,
 }
 
 impl AutoReport {
@@ -265,6 +294,22 @@ impl AutoReport {
                         .as_ref()
                         .map(|r| format!("; rewrite: {r}"))
                         .unwrap_or_default(),
+                ));
+            }
+        }
+        if !self.unrolling.is_empty() {
+            out.push_str("\n## Bounded-unroll sites\n\n");
+            for s in &self.unrolling {
+                out.push_str(&format!(
+                    "- `{}` {} {} bound {} ({}) rung {} blowup {} — {}\n",
+                    s.name,
+                    s.kind.name(),
+                    s.location,
+                    s.bound_expr,
+                    s.bound_source.name(),
+                    s.rung.name(),
+                    s.blowup,
+                    s.obligation,
                 ));
             }
         }
@@ -374,6 +419,82 @@ impl Default for NarrowConfig {
     }
 }
 
+/// One explicit unroll bound supplied by config: `target`
+/// is a site name (`Owner::method#loop0`), a qualified or
+/// bare function name (recursion SCC / loops in that
+/// function), and `bound` is a const expression text
+/// (`8`, `DEPTH`, `DEPTH - 1`, a plain-config field name
+/// resolved through `UnrollConfig::param_values`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnrollBound {
+    pub target: String,
+    pub bound: String,
+    pub source: BoundSource,
+}
+
+impl UnrollBound {
+    pub fn new(target: impl Into<String>, bound: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+            bound: bound.into(),
+            source: BoundSource::Config,
+        }
+    }
+}
+
+/// Bounded-unroll configuration (SPEC §13 v0.27). Opt-in:
+/// `enabled = false` (default) leaves transformer behavior
+/// exactly as before (recursion / data-dependent loops are
+/// the named later-phase errors). When enabled, recursion
+/// and data-dependent loops unroll under a bound resolved
+/// in priority order: config bound, `#[autosynth_unroll]`
+/// annotation, construction (fixed-array length),
+/// `requires`, `invariant`, in-body `assert!`, `ensures`,
+/// bound facts. Bound-exceed faults by name (never silent
+/// truncation); saturate is opt-in per site, ledgered.
+#[derive(Clone, Debug)]
+pub struct UnrollConfig {
+    pub enabled: bool,
+    /// Explicit per-site / per-function bounds.
+    pub bounds: Vec<UnrollBound>,
+    /// Known const-generic / plain-config values
+    /// (e.g. `DEPTH = 64`, `capacity = 16`): symbolic
+    /// bounds over these become literal bounds. Recursion
+    /// clone counts need a literal bound, so a symbolic
+    /// recursion bound without a value here is a named
+    /// error; loop bounds may stay symbolic (const range).
+    pub param_values: Vec<(String, u64)>,
+    /// Sites named as discharged by an external formal run
+    /// (the property is ledgered; the loop fault assert is
+    /// omitted, the recursion fault stub stays as an
+    /// unreachable guard).
+    pub formal_sites: Vec<String>,
+    /// Sites whose exceed truncates instead of faulting
+    /// (loops; unit-return recursion). Ledgered delta.
+    pub saturate_sites: Vec<String>,
+    /// Code-size cap: largest bound (iterations / recursion
+    /// re-entries) a site may unroll to. A symbolic loop
+    /// bound emits a cap assert; a known bound over the
+    /// cap is a named error.
+    pub max_unroll: u64,
+    /// Cap on total generated recursion clones + stubs.
+    pub max_total_clones: usize,
+}
+
+impl Default for UnrollConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bounds: Vec::new(),
+            param_values: Vec::new(),
+            formal_sites: Vec::new(),
+            saturate_sites: Vec::new(),
+            max_unroll: 256,
+            max_total_clones: 1024,
+        }
+    }
+}
+
 /// Transformer configuration. Per-instance bounds/widths ride
 /// here, mirroring `EmitConfig` specialization.
 #[derive(Clone, Debug)]
@@ -399,6 +520,8 @@ pub struct AutoConfig {
     pub bound_facts: Vec<BoundFact>,
     /// Auto-narrow phase configuration (opt-in).
     pub narrow: NarrowConfig,
+    /// Bounded-unroll phase configuration (opt-in).
+    pub unroll: UnrollConfig,
 }
 
 impl Default for AutoConfig {
@@ -412,6 +535,7 @@ impl Default for AutoConfig {
             substitution_requests: Vec::new(),
             bound_facts: Vec::new(),
             narrow: NarrowConfig::default(),
+            unroll: UnrollConfig::default(),
         }
     }
 }

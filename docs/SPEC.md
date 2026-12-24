@@ -1,4 +1,25 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.26)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.27)
+
+v0.27 (2026-12-23): auto-synth bounded-unroll phase
+(§13): opt-in (`AutoConfig::unroll`, default off)
+recursion (direct and mutual, clone chain with a named
+fault stub past the depth bound) and data-dependent
+loops (`loop`, `while` without a const comparison bound,
+runtime-range `for`) unroll to an acyclic / bounded-`for`
+form under a bound resolved config -> annotation
+(`#[autosynth_unroll(bound = ...)]`) -> construction
+(fixed-array length) -> `requires` -> `invariant` ->
+assert -> `ensures` -> bound facts. Bound-exceed faults
+by name at the exceed point (runtime-range `for`
+pre-checks the count on the original values); saturate
+is opt-in per site, ledgered; formal discharge is a
+named external obligation. Symbolic loop bounds stay
+symbolic with a code-size cap assert; recursion bounds
+need a literal (param values). Unbounded sites, bounds
+over the code-size cap, and recursion through
+latency/trait/caller/state effects are named errors.
+Additive: existing models and the default transformer
+behavior are unchanged.
 
 v0.26 (2026-12-23): auto-synth auto-narrow phase (§13):
 opt-in range analysis (interval with affine const-generic/
@@ -2695,6 +2716,77 @@ is wide-vs-narrow differential (directed
 bound-1/bound/bound+1 plus random, fault-class matching;
 a dropped-check wrap mutation must be caught).
 
+The bounded-unroll phase (v0.27) is opt-in
+(`AutoConfig::unroll`; default behavior unchanged —
+recursion and data-dependent loops stay named errors).
+Recursion, direct and mutual (one strongly connected
+component of the name-based call graph, one combined
+bound), becomes a clone chain: for bound `B` (maximum
+recursive re-entries beyond the entry call) each member
+gets body clones at levels `0..=B` — level 0 keeps the
+original name and interface attributes, SCC calls
+retarget to level+1, clones are plain private helpers
+unless the SCC spans modules — plus a fault stub at
+level `B + 1` that panics with the named bound-exceed
+fault. Data-dependent loops (`loop`, `while` without a
+const comparison bound or over a runtime bound,
+runtime-range `for`) become a bounded `for` over the
+bound with a done flag: `while`/`loop` re-test the
+condition / break state after the bounded loop and fault
+by name if another iteration would run (condition
+evaluation count matches the original, final check
+included), runtime-range `for` pre-checks the iteration
+count on the original start/end values before any body
+execution, own-level `break` sets the done flag, and
+`break value` rides an `Option` result. Already-synth
+loops (const range, comparison against a const bound)
+are untouched. The bound resolves in priority order:
+config bound, `#[autosynth_unroll(bound = ...)]`
+annotation (transformer input, stripped from output),
+construction (fixed-array `len()`), `requires`,
+`invariant` (function or owner), in-body `assert!`,
+`ensures`, caller-supplied bound facts; a predicate
+`x <= E` / `x < E` on a relevant name (recursive
+parameter, range end, condition name) gives bound `E` /
+`E - 1`. The predicate is a bound source, not a
+termination proof: the obligation (iterations / depth
+within bound) is enforced by the emitted fault
+(runtime-assert rung), proven where construction gives
+the bound (no check), discharged externally on the
+formal rung (loop assert omitted, recursion stub kept
+as an unreachable guard, property ledgered), or
+truncated only on the saturate opt-in rung (loops and
+unit-return recursion; value-returning recursion
+saturate is a named error — there is no value to
+invent). Symbolic bounds over const generics stay
+symbolic for loops (const range plus a code-size cap
+assert at `max_unroll`); recursion clone counts need a
+literal bound, resolved through configured
+const-generic/plain-config values, else a named error.
+Every site is ledgered with bound source, bound
+expression/value, rung, obligation, fault text, and
+code-size blowup (clone count / SV body copies). Named
+errors: no bound source, bound over the code-size cap
+(`max_unroll` / `max_total_clones`), non-const bound,
+symbolic recursion bound without a value, recursion
+through `#[latency]`, trait impl, caller effects
+(unique call site), state writes, fn-value reference,
+macro tokens, or nested fn, and `while let` over a
+non-place scrutinee; `dyn`/fn-pointer/heap recursion is
+the pre-scan's named rejection. Blackbox and
+`#[cfg(test)]` recursion/loops are untouched, ledgered
+as a boundary obligation. Within the bound the
+transform is combinational and cycle-exact; past it the
+named fault replaces the original's divergence or
+past-bound computation under a violated obligation —
+that delta is ledgered per site, never silent
+truncation. Equivalence is original-with-contract-assert
+vs transformed differential (directed
+bound-1/bound/bound+1 plus random, fault-class matching;
+a silent-truncation mutation must be caught), and a
+transformed component emits SV through the existing
+emitter.
+
 Substitution of operations by stdlib implementations goes
 through a registry keyed by **(op, types, latency,
 throughput)**: the same op at a different latency or
@@ -2738,7 +2830,6 @@ its warning, else a named no-match listing nearest — so
 `FpuLatencyCL`'s div 10 pipelined / sqrt 20 multicycle
 contracts, which no stdlib unit meets exactly, are
 no-matches by default and comb+delay substitutions only
-on opt-in. Recursion and data-dependent loops are the
-bounded-unroll phase. Every transform site, obligation,
+on opt-in. Every transform site, obligation,
 warning, and semantic delta is ledgered in the report; an
 unledgered delta is a bug class.
