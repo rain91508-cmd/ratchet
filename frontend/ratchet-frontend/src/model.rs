@@ -179,6 +179,7 @@ pub struct Model {
     pub assoc_consts: BTreeMap<(String, String), (Ty, syn::Expr)>,
     pub skipped: Vec<String>,
     pub source_hash: u64,
+    pub source_files: Vec<(String, u64)>,
 }
 
 fn attr_tokens(attr: &syn::Attribute) -> proc_macro2::TokenStream {
@@ -516,6 +517,7 @@ fn collect_items(
     out: &mut Vec<(Vec<String>, syn::Item)>,
     pure_paths: &mut HashSet<Vec<String>>,
     source_hash: &mut u64,
+    source_files: &mut Vec<(String, u64)>,
 ) -> Result<(), String> {
     let canon = path
         .canonicalize()
@@ -525,7 +527,10 @@ fn collect_items(
     }
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-    hash_source(source_hash, path.to_string_lossy().as_bytes());
+    let mut file_hash: u64 = 0xcbf29ce484222325;
+    hash_source(&mut file_hash, src.as_bytes());
+    source_files.push((canon.to_string_lossy().to_string(), file_hash));
+    hash_source(source_hash, canon.to_string_lossy().as_bytes());
     hash_source(source_hash, src.as_bytes());
     let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -544,6 +549,7 @@ fn collect_items(
         out,
         pure_paths,
         source_hash,
+        source_files,
     )
 }
 
@@ -556,6 +562,7 @@ fn collect_mod_items(
     out: &mut Vec<(Vec<String>, syn::Item)>,
     pure_paths: &mut HashSet<Vec<String>>,
     source_hash: &mut u64,
+    source_files: &mut Vec<(String, u64)>,
 ) -> Result<(), String> {
     for item in items {
         match item {
@@ -567,7 +574,7 @@ fn collect_mod_items(
                     if has_attr(&m.attrs, "cl_pure") {
                         pure_paths.insert(child.clone());
                     }
-                    collect_mod_items(sub_items, recurse_mods, seen, &child, mod_dir, out, pure_paths, source_hash)?;
+                    collect_mod_items(sub_items, recurse_mods, seen, &child, mod_dir, out, pure_paths, source_hash, source_files)?;
                 } else if recurse_mods {
                     let cand1 = mod_dir.join(format!("{name}.rs"));
                     let cand2 = mod_dir.join(&name).join("mod.rs");
@@ -579,7 +586,7 @@ fn collect_mod_items(
                         None
                     };
                     if let Some(t) = target {
-                        collect_items(&t, recurse_mods, seen, &child, out, pure_paths, source_hash)?;
+                        collect_items(&t, recurse_mods, seen, &child, out, pure_paths, source_hash, source_files)?;
                     } else {
                         out.push((prefix.to_vec(), syn::Item::Mod(m)));
                     }
@@ -922,8 +929,9 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut pure_paths: HashSet<Vec<String>> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut source_hash: u64 = 0xcbf29ce484222325;
+    let mut source_files: Vec<(String, u64)> = Vec::new();
     for p in paths {
-        collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut pure_paths, &mut source_hash)?;
+        collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut pure_paths, &mut source_hash, &mut source_files)?;
     }
 
     let mut struct_items: Vec<syn::ItemStruct> = Vec::new();
@@ -2175,6 +2183,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         assoc_consts,
         skipped,
         source_hash,
+        source_files,
     })
 }
 

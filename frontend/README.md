@@ -87,10 +87,12 @@ test binary.
   are not rewritten, so Cargo does not relink. The generated stub is cached by
   source hash plus codegen metadata, generated files are written only when
   changed, and the unused `ratchet-stdlib` dependency is omitted unless the
-  stub references it. `RATCHET_FRONTEND_TIMING=1` prints stage timings; a
-  release build (`cargo build --release -p ratchet-frontend`) is much faster
-  for repeated emits. Codegen/stub errors carry the action's source line and
-  column.
+  stub references it. A source manifest records per-file source hashes,
+  generated-file hashes, and object sizes; an unchanged re-emit returns without
+  parsing, codegen, or stub generation. `RATCHET_FRONTEND_TIMING=1` prints
+  stage timings; a release build (`cargo build --release -p ratchet-frontend`)
+  is much faster for repeated emits. Codegen/stub errors carry the action's
+  source line and column.
 - Driver-level checks: storage/type walk (interior mutability, heap types,
   embedded components, wiring), behavior walk (statics, unmarked foreign
   calls, capitalized non-constructors, local trait/inherent impls, Drop,

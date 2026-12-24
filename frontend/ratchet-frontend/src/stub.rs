@@ -6,6 +6,7 @@ use crate::types::Ty;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
 use syn::parse::Parser;
@@ -31,6 +32,68 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
         return Ok(());
     }
     std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+const MANIFEST_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct SourceManifest {
+    version: u32,
+    tree: bool,
+    paths: Vec<String>,
+    files: Vec<(String, u64)>,
+    generated: Vec<(String, u64)>,
+    objects: Vec<(String, u64)>,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn file_hash(path: &Path) -> Option<u64> {
+    std::fs::read(path).ok().map(|b| hash_bytes(&b))
+}
+
+fn canonical_string(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn manifest_fast_path(out_dir: &Path, tree: bool, paths: &[String]) -> bool {
+    let manifest_path = out_dir.join(".ratchet-cache/source_manifest.json");
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(m) = serde_json::from_str::<SourceManifest>(&text) else {
+        return false;
+    };
+    if m.version != MANIFEST_VERSION || m.tree != tree || m.paths != paths {
+        return false;
+    }
+    for (p, h) in &m.files {
+        if file_hash(Path::new(p)) != Some(*h) {
+            return false;
+        }
+    }
+    for (rel, h) in &m.generated {
+        if file_hash(&out_dir.join(rel)) != Some(*h) {
+            return false;
+        }
+    }
+    for (name, size) in &m.objects {
+        match std::fs::metadata(out_dir.join(name)) {
+            Ok(md) if md.len() == *size => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn strip_derive(attrs: &mut Vec<syn::Attribute>, name: &str) -> bool {
@@ -2332,6 +2395,13 @@ pub fn emit_crate_tree(model_paths: &[&Path], out_dir: &Path) -> Result<(), Stri
 fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<(), String> {
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
+    let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
+    if manifest_fast_path(out_dir, tree, &path_strings) {
+        if timing {
+            eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
+        }
+        return Ok(());
+    }
     let model = if tree {
         crate::model::parse_model_tree(model_paths)?
     } else {
@@ -2437,6 +2507,34 @@ ratchet = {{ path = "{}" }}
 
     let tb = tests_source(&model);
     write_if_changed(&out_dir.join("tests/m0.rs"), &tb)?;
+    let mut objects: Vec<(String, u64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("model_") && name.ends_with(".o") {
+                if let Ok(md) = e.metadata() {
+                    objects.push((name, md.len()));
+                }
+            }
+        }
+    }
+    objects.sort();
+    let manifest = SourceManifest {
+        version: MANIFEST_VERSION,
+        tree,
+        paths: path_strings,
+        files: model.source_files.clone(),
+        generated: vec![
+            ("src/lib.rs".to_string(), hash_bytes(stub.as_bytes())),
+            ("Cargo.toml".to_string(), hash_bytes(cargo_toml.as_bytes())),
+            ("build.rs".to_string(), hash_bytes(build_rs.as_bytes())),
+            ("tests/m0.rs".to_string(), hash_bytes(tb.as_bytes())),
+        ],
+        objects,
+    };
+    let manifest_json = serde_json::to_string(&manifest)
+        .map_err(|e| format!("serialize source manifest: {e}"))?;
+    write_if_changed(&cache_dir.join("source_manifest.json"), &manifest_json)?;
     Ok(())
 }
 

@@ -21,32 +21,29 @@ python3 scripts/frontend-bench.py
 
 | Workload | Clean | Warm |
 |---|---:|---:|
-| Full stdlib `emit-tree` | 1.075 s | 0.315 s |
-| `pipeline.rs` + `m1_helpers.rs` `emit` | 0.033 s | 0.011 s |
+| Full stdlib `emit-tree` | 1.002 s | 0.019 s |
+| `pipeline.rs` + `m1_helpers.rs` `emit` | 0.033 s | 0.007 s |
 
 Full stdlib clean stage breakdown:
 
 | Stage | Time |
 |---|---:|
 | check | 0.004 s |
-| parse | 0.245 s |
+| parse | 0.194 s |
 | layouts | 0.004 s |
-| codegen | 0.389 s |
-| stub | 0.361 s |
+| codegen | 0.378 s |
+| stub | 0.346 s |
 
 Full stdlib warm stage breakdown:
 
 | Stage | Time |
 |---|---:|
-| check | 0.004 s |
-| parse | 0.213 s |
-| layouts | 0.004 s |
-| codegen | 0.022 s |
-| stub | 0.005 s |
+| check | 0.003 s |
+| manifest | 0.013 s |
 
 ## Other measured costs
 
-- Full stdlib `emit-tree` with the debug binary: ~7.5 s clean, ~0.85 s warm.
+- Full stdlib `emit-tree` with the debug binary: ~6.5 s clean, ~0.036 s warm.
 - Generated stub `cargo test --no-run`: ~0.21 s no-op; ~3.95 s after touching
   `src/lib.rs` (relink of all objects).
 
@@ -57,5 +54,18 @@ Full stdlib warm stage breakdown:
   release binary.
 - `scripts/frontend-bench.py` records clean/warm emit timings and stage
   breakdown; `--check` enforces configurable thresholds.
-- Baseline recorded above; Phase 1 targets are full stdlib release clean
-  ~1.0 s and warm ~0.25 s.
+- Baseline recorded above.
+
+## Phase 1 changes
+
+- Source-manifest fast path: after a successful emit, the cache records the
+  canonical source paths and per-file hashes, generated-file hashes, and
+  object-file sizes. A no-op re-emit verifies the manifest and returns without
+  parsing, codegen, or stub generation (warm full stdlib ~0.019 s).
+- Per-item glue caching was prototyped and dropped: hashing every item's
+  tokens plus writing per-item cache files slowed clean emits by ~0.24 s and
+  only reduced a one-action edit from ~0.625 s to ~0.611 s. The manifest fast
+  path is the better tradeoff.
+- Cache metadata I/O is bypassed on no-op emits; incremental edits still read
+  the per-function metadata and regenerate the stub (~0.6 s release for a
+  one-action edit on full stdlib).
