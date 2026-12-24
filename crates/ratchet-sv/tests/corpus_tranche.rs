@@ -2829,6 +2829,7 @@ fn run_sha256_core_sv_case() {
                     ShaSvCommand::Init(mode, block) => {
                         assert!(init.try_call((mode, block)).is_some());
                         attempted = Some(commands[index]);
+                        awaiting_result = true;
                     }
                     ShaSvCommand::Next(block) => {
                         assert!(next.try_call(block).is_some());
