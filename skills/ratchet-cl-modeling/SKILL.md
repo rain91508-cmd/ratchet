@@ -903,18 +903,26 @@ retire sink) are deliberately unmarked.
 ### Auto-synth (tier-3 -> synth, spec §13)
 
 Non-synth CL that is CL-legal but synth-illegal (`usize`
-domain, `char`, match guards, `?`, let-else, or/`@`/nested/
-range/slice patterns) can be translated mechanically:
-`crates/ratchet-autosynth` (census + transformer + registry
-skeleton + equivalence harness). Census first
-(`cargo run -p ratchet-autosynth --example census --
+domain, `char`, float, match guards, `?`, let-else,
+or/`@`/nested/range/slice patterns) can be translated
+mechanically: `crates/ratchet-autosynth` (census +
+transformer + registry + equivalence harness). Census
+first (`cargo run -p ratchet-autosynth --example census --
 label=path`), transform second (`--example transform --
 in.rs out.rs report.md`), then read the obligations/delta
 report — every site is ledgered, bound-exceed faults, and
-unsupported constructs (float datapath, heap/dyn, recursion,
-data-dependent loops) are named errors, not silent skips.
-Cycle-exact combinational except `#[latency]` sites, which
-pass through untouched. Verify with the
+unsupported constructs (heap/dyn, recursion,
+data-dependent loops, float `%`/transcendentals) are named
+errors, not silent skips. Float rewrites to
+`Bits<32>`/`Bits<64>` plus registry-resolved stdlib
+helpers at RNE, NaN canonicalization ledgered per site,
+float->int Rust-saturating. Cycle-exact combinational
+except `#[latency]` sites: their bodies rewrite
+combinationally (sim exact) and arithmetic ops resolve at
+the annotated contract — exact `FpDivSqrtCL` entries
+(F 28 / D 57 multicycle) or opt-in comb+delay with a
+ledgered warning, else a named no-match (e.g.
+`FpuLatencyCL` div 10 / sqrt 20). Verify with the
 original-vs-transformed differential harness before
 trusting a transform; the transformed source is inspectable
 and regenerable, not hand-edited.

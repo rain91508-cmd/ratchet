@@ -1,13 +1,14 @@
-//! Phase 0+1 tests: census, transformer desugars, registry
-//! skeleton, and original-vs-transformed equivalence
-//! (pure functions and a ticked CL component pair).
+//! Phase 0+1 tests: census, transformer desugars, registry,
+//! and original-vs-transformed equivalence (pure functions
+//! and a ticked CL component pair). Float-phase tests live
+//! in `float_autosynth.rs`.
 
 use ratchet_autosynth::census::CensusClass;
 use ratchet_autosynth::registry::{Latency, RegistryKey, Throughput};
 use ratchet_autosynth::{
     census_dir, census_paths, census_sources, pre_narrow_check, run_differential,
-    run_stateful_differential, transform_source, AutoConfig, BoundFact, BoundSource,
-    StimulusRng, SubstitutionRequest,
+    run_stateful_differential, transform_source, AutoConfig, BoundFact, BoundSource, StimulusRng,
+    SubstitutionRequest,
 };
 use std::path::PathBuf;
 
@@ -153,7 +154,11 @@ fn pattern_desugars() {
         "#,
     );
     syn::parse_file(&out.source).expect("transformed output re-parses");
-    assert!(out.report.count_kind("or-pattern") >= 1, "{:?}", out.report.sites);
+    assert!(
+        out.report.count_kind("or-pattern") >= 1,
+        "{:?}",
+        out.report.sites
+    );
     assert!(out.report.count_kind("let-else") >= 1);
     assert!(out.report.count_kind("slice-pattern") >= 1);
     assert!(!out.source.contains("..="), "{}", out.source);
@@ -181,9 +186,16 @@ fn usize_and_char_carriers() {
     assert!(out.source.contains("tag : u32"), "{}", out.source);
     assert!(!out.source.contains("'a'"), "{}", out.source);
     assert!(out.source.contains("97u32"), "{}", out.source);
-    assert!(out.source.contains("as usize"), "index cast: {}", out.source);
     assert!(
-        out.report.obligations.iter().any(|o| o.kind == "char-validity"),
+        out.source.contains("as usize"),
+        "index cast: {}",
+        out.source
+    );
+    assert!(
+        out.report
+            .obligations
+            .iter()
+            .any(|o| o.kind == "char-validity"),
         "{:?}",
         out.report.obligations
     );
@@ -205,7 +217,7 @@ fn synth_marker_added_latency_and_blackbox_untouched() {
         }
         #[cl_impl]
         impl Stage {
-            #[latency(10, pipelined)]
+            #[latency(57, multicycle)]
             pub fn div(&self, a: f64, b: f64) -> f64 { a / b }
         }
         #[cl_component(blackbox)]
@@ -215,32 +227,55 @@ fn synth_marker_added_latency_and_blackbox_untouched() {
         }
         "#,
     );
-    assert!(out.source.contains("cl_component (synth)"), "{}", out.source);
+    assert!(
+        out.source.contains("cl_component (synth)"),
+        "{}",
+        out.source
+    );
     assert!(out.source.contains("acc : u64"), "{}", out.source);
-    // Latency body and blackbox float storage untouched.
-    assert!(out.source.contains("a / b"), "{}", out.source);
+    // Latency body rewritten combinationally to Bits +
+    // helper (sim exact), exact FpDivSqrt64CL substitution
+    // resolved at the annotated contract; LatencyCaller
+    // payload rewrites with the callee signature. Blackbox
+    // float storage untouched.
+    assert!(!out.source.contains("a / b"), "{}", out.source);
+    assert!(
+        out.source.contains("fp_divsqrt :: pure :: f64_div"),
+        "{}",
+        out.source
+    );
+    assert!(
+        out.source
+            .contains("LatencyCaller < (Bits < 64 >, Bits < 64 >), Bits < 64 > >"),
+        "{}",
+        out.source
+    );
     assert!(out.source.contains("result : f64"), "{}", out.source);
-    assert_eq!(out.report.count_kind("latency-untouched"), 1);
+    assert_eq!(out.report.count_kind("latency-body-rewritten"), 1);
     assert_eq!(out.report.count_kind("synth-marker"), 1);
+    assert!(out
+        .report
+        .sites
+        .iter()
+        .any(|s| s.kind == "registry-substitution" && s.detail.contains("FpDivSqrt64CL")));
 }
 
 #[test]
 fn named_rejections() {
-    assert!(transform_err("pub fn f(x: f64) -> f64 { x + 1.0 }")
-        .contains("FloatSubstitutionLaterPhase"));
+    assert!(transform_err("pub fn f(x: f64) -> f64 { x.sin() }").contains("FloatMethodUnsupported"));
+    assert!(
+        transform_err("pub fn f(x: f64, y: f64) -> f64 { x % y }").contains("FloatRemUnsupported")
+    );
     assert!(transform_err("pub struct S { pub xs: Vec<u64> }").contains("HeapNotTier3"));
-    assert!(transform_err("pub fn f(v: &dyn core::fmt::Debug) {}")
-        .contains("DynNotTier3"));
-    assert!(transform_err("pub fn f(n: u64) -> u64 { f(n) }")
-        .contains("RecursionLaterPhase"));
+    assert!(transform_err("pub fn f(v: &dyn core::fmt::Debug) {}").contains("DynNotTier3"));
+    assert!(transform_err("pub fn f(n: u64) -> u64 { f(n) }").contains("RecursionLaterPhase"));
     assert!(transform_err(
         "pub fn f(mut n: u64) -> u64 { loop { n += 1; if n > 3 { break n; } } }"
     )
     .contains("DataDependentLoopLaterPhase"));
     assert!(transform_err("pub fn f() -> u64 { let x = Some(1)?; x }")
         .contains("TryWithoutOptionResultReturn"));
-    assert!(transform_err("pub fn f() -> &'static str { \"hi\" }")
-        .contains("StringNotTier3"));
+    assert!(transform_err("pub fn f() -> &'static str { \"hi\" }").contains("StringNotTier3"));
 }
 
 #[test]
@@ -254,7 +289,10 @@ fn storage_manager_transforms_to_synth_shape() {
         .expect("StorageManager transforms");
     syn::parse_file(&out.source).expect("transformed StorageManager re-parses");
     assert!(out.source.contains("cl_component (synth)"));
-    assert!(!out.source.contains("Option < usize"), "usize domain remains");
+    assert!(
+        !out.source.contains("Option < usize"),
+        "usize domain remains"
+    );
     assert_eq!(out.report.count_kind("usize-carrier"), 55);
     assert_eq!(out.report.count_kind("match-guard"), 1);
     assert_eq!(out.report.count_kind("try-operator"), 3);
@@ -271,24 +309,37 @@ fn storage_manager_transforms_to_synth_shape() {
 #[test]
 fn registry_exact_no_match_and_fallback() {
     let config = AutoConfig::default();
-    // Exact: combinational f64_add and latency f64_div.
+    // Exact: combinational f64_add/f64_div and the iterative
+    // FpDivSqrtCL latency contracts (F 28 / D 57 multicycle).
     let key = RegistryKey::combinational("f64_add", &["f64", "f64"]);
     let entry = config.registry.lookup(&key).unwrap();
     assert!(entry.implementation.contains("f64_add"));
-    let key = RegistryKey::new(
-        "f64_div",
-        &["f64", "f64"],
-        Latency::Cycles(10),
-        Throughput::Pipelined,
-    );
-    assert!(config.registry.lookup(&key).is_ok());
-
-    // No-match lists nearest and names the key.
     let key = RegistryKey::combinational("f64_div", &["f64", "f64"]);
-    let err = config.registry.lookup(&key).unwrap_err().to_string();
-    assert!(err.contains("RegistryNoMatch"), "{err}");
-    assert!(err.contains("nearest"), "{err}");
-    assert!(err.contains("f64_div"), "{err}");
+    assert!(config.registry.lookup(&key).is_ok());
+    for (op, types, cycles, unit) in [
+        ("f32_div", &["f32", "f32"][..], 28, "FpDivSqrt32CL"),
+        ("f32_sqrt", &["f32"][..], 28, "FpDivSqrt32CL"),
+        ("f64_div", &["f64", "f64"][..], 57, "FpDivSqrt64CL"),
+        ("f64_sqrt", &["f64"][..], 57, "FpDivSqrt64CL"),
+    ] {
+        let key = RegistryKey::new(op, types, Latency::Cycles(cycles), Throughput::Multicycle);
+        let entry = config.registry.lookup(&key).unwrap();
+        assert!(entry.implementation.contains(unit), "{entry:?}");
+    }
+
+    // No exact unit at the FpuLatencyCL example contracts
+    // (div 10 pipelined / sqrt 20 multicycle): named
+    // no-match listing nearest.
+    for (op, types, cycles, tp) in [
+        ("f64_div", &["f64", "f64"][..], 10, Throughput::Pipelined),
+        ("f64_sqrt", &["f64"][..], 20, Throughput::Multicycle),
+    ] {
+        let key = RegistryKey::new(op, types, Latency::Cycles(cycles), tp);
+        let err = config.registry.lookup(&key).unwrap_err().to_string();
+        assert!(err.contains("RegistryNoMatch"), "{err}");
+        assert!(err.contains("nearest"), "{err}");
+        assert!(err.contains(op), "{err}");
+    }
 
     // Comb+delay fallback: opt-in only, warned + ledgered.
     let request = SubstitutionRequest {
@@ -302,31 +353,54 @@ fn registry_exact_no_match_and_fallback() {
     };
     let mut cfg = AutoConfig::default();
     cfg.substitution_requests = vec![request.clone()];
-    let err = transform_source("t.rs", "pub fn f() {}", &cfg).unwrap_err().to_string();
+    let err = transform_source("t.rs", "pub fn f() {}", &cfg)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("RegistryNoMatch"), "{err}");
 
     cfg.allow_comb_delay_fallback = true;
     let out = transform_source("t.rs", "pub fn f() {}", &cfg).unwrap();
     assert_eq!(out.report.count_kind("registry-comb-delay-fallback"), 1);
     assert!(
-        out.report.warnings.iter().any(|w| w.contains("comb+delay fallback")),
+        out.report
+            .warnings
+            .iter()
+            .any(|w| w.contains("comb+delay fallback")),
         "{:?}",
         out.report.warnings
     );
     assert!(
-        out.report.deltas.iter().any(|d| d.contains("comb+delay fallback")),
+        out.report
+            .deltas
+            .iter()
+            .any(|d| d.contains("comb+delay fallback")),
         "{:?}",
         out.report.deltas
     );
 
-    // No reverse fallback: a latency unit cannot serve a
-    // combinational request even with the flag on.
+    // No reverse fallback: a latency-only entry cannot serve
+    // a combinational request even with the flag on.
+    let mut cfg = AutoConfig::default();
+    cfg.allow_comb_delay_fallback = true;
+    cfg.registry = ratchet_autosynth::Registry::new();
+    cfg.registry.register(ratchet_autosynth::RegistryEntry {
+        key: RegistryKey::new(
+            "f64_div",
+            &["f64", "f64"],
+            Latency::Cycles(57),
+            Throughput::Multicycle,
+        ),
+        implementation: "ratchet_stdlib::fp_divsqrt::FpDivSqrt64CL".into(),
+        delta: None,
+    });
     let request = SubstitutionRequest {
         key: RegistryKey::combinational("f64_div", &["f64", "f64"]),
         site: "test divider".into(),
     };
     cfg.substitution_requests = vec![request];
-    let err = transform_source("t.rs", "pub fn f() {}", &cfg).unwrap_err().to_string();
+    let err = transform_source("t.rs", "pub fn f() {}", &cfg)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("RegistryNoMatch"), "{err}");
 }
 
@@ -408,11 +482,21 @@ fn classify_transformed(v: Option<u64>) -> Option<u64> {
 
 #[test]
 fn equivalence_pure_directed_and_random() {
-    let mut inputs: Vec<Option<u64>> =
-        vec![None, Some(0), Some(1), Some(10), Some(11), Some(u64::MAX / 4)];
+    let mut inputs: Vec<Option<u64>> = vec![
+        None,
+        Some(0),
+        Some(1),
+        Some(10),
+        Some(11),
+        Some(u64::MAX / 4),
+    ];
     let mut rng = StimulusRng::new(0xA070_5EED);
     for _ in 0..10_000 {
-        inputs.push(if rng.bool() { Some(rng.range(0, 100)) } else { None });
+        inputs.push(if rng.bool() {
+            Some(rng.range(0, 100))
+        } else {
+            None
+        });
     }
     let report = run_differential(
         "classify guard+try+usize",
@@ -512,13 +596,20 @@ fn equivalence_pattern_forms() {
     let mut rng = StimulusRng::new(42);
     for _ in 0..10_000 {
         inputs.push((
-            if rng.bool() { Some(rng.range(0, 10)) } else { None },
+            if rng.bool() {
+                Some(rng.range(0, 10))
+            } else {
+                None
+            },
             rng.range(0, 10),
         ));
     }
-    let report = run_differential("pattern forms", &inputs, |v| original(*v), |v| {
-        transformed(*v)
-    });
+    let report = run_differential(
+        "pattern forms",
+        &inputs,
+        |v| original(*v),
+        |v| transformed(*v),
+    );
     println!("{}", report.summary());
     report.assert_equivalent();
 }
@@ -683,7 +774,11 @@ fn equivalence_cl_component_cycle_exact() {
         vec![None, Some(0), Some(10), Some(11), Some(3), None, Some(100)];
     let mut rng = StimulusRng::new(0xC1C1E);
     for _ in 0..2_000 {
-        inputs.push(if rng.bool() { Some(rng.range(0, 50)) } else { None });
+        inputs.push(if rng.bool() {
+            Some(rng.range(0, 50))
+        } else {
+            None
+        });
     }
     let report = run_stateful_differential(
         "OrigCL vs SynthCL",
@@ -693,7 +788,8 @@ fn equivalence_cl_component_cycle_exact() {
             let mut accepted = false;
             let prod = &mut m.prod;
             let input = v.map(|n| n as usize);
-            m.sim.tick_with(|| accepted = prod.try_call(input).is_some());
+            m.sim
+                .tick_with(|| accepted = prod.try_call(input).is_some());
             (accepted, m.comp.borrow().acc as u64)
         },
         make_synth,
@@ -701,7 +797,8 @@ fn equivalence_cl_component_cycle_exact() {
             let mut accepted = false;
             let prod = &mut m.prod;
             let input = *v;
-            m.sim.tick_with(|| accepted = prod.try_call(input).is_some());
+            m.sim
+                .tick_with(|| accepted = prod.try_call(input).is_some());
             (accepted, m.comp.borrow().acc)
         },
     );
