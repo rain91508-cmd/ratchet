@@ -18,6 +18,7 @@ pub mod schedule;
 pub mod sv;
 pub mod smt;
 pub mod ts;
+pub mod lean_corpus;
 pub mod vcgen;
 
 pub use contract::Contract;

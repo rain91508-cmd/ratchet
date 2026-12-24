@@ -1,0 +1,2312 @@
+use crate::codegen;
+use crate::codegen::CodegenOutput;
+use crate::layouts::{rust_type, LayoutPlan};
+use crate::model::{parse_model, ActionDef, Model, SelfKind, StructDef};
+use crate::types::Ty;
+use proc_macro2::TokenStream;
+use quote::{quote, ToTokens};
+use std::collections::BTreeMap;
+use std::path::Path;
+use syn::parse::Parser;
+
+fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
+    match &attr.meta {
+        syn::Meta::List(l) => l.tokens.clone(),
+        _ => TokenStream::new(),
+    }
+}
+
+fn strip_derive(attrs: &mut Vec<syn::Attribute>, name: &str) -> bool {
+    let mut found = false;
+    attrs.retain_mut(|attr| {
+        if !attr.path().is_ident("derive") {
+            return true;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return true;
+        };
+        let paths: syn::punctuated::Punctuated<syn::Path, syn::Token![,]> =
+            match syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated
+                .parse2(list.tokens.clone())
+            {
+                Ok(p) => p,
+                Err(_) => return true,
+            };
+        let mut kept: Vec<syn::Path> = Vec::new();
+        for p in paths {
+            if p.segments.last().map(|s| s.ident == name).unwrap_or(false) {
+                found = true;
+            } else {
+                kept.push(p);
+            }
+        }
+        if kept.is_empty() {
+            return false;
+        }
+        *attr = syn::parse_quote!(#[derive(#(#kept),*)]);
+        true
+    });
+    found
+}
+
+fn parse_ty_str(s: &str) -> Result<syn::Type, String> {
+    syn::parse_str::<syn::Type>(s).map_err(|e| format!("parse type `{s}`: {e}"))
+}
+
+fn action_wrapper_block(
+    comp_name: &str,
+    action: &ActionDef,
+    structs: &BTreeMap<String, StructDef>,
+) -> Result<syn::Block, String> {
+    let fname = syn::Ident::new(
+        &format!("__cl_{}_{}", comp_name, action.name),
+        proc_macro2::Span::call_site(),
+    );
+    let self_expr: TokenStream = match action.self_kind {
+        SelfKind::Ref => quote!(self as *const Self as *const u8 as *mut u8),
+        SelfKind::MutRef => quote!(self as *mut Self as *mut u8),
+        SelfKind::Value => quote!(&self as *const Self as *const u8 as *mut u8),
+        SelfKind::None => quote!(std::ptr::null_mut()),
+    };
+    let mut arg_exprs: Vec<TokenStream> = Vec::new();
+    for (aname, aty) in &action.args {
+        let ident = syn::Ident::new(aname, proc_macro2::Span::call_site());
+        let ty = parse_ty_str(&rust_type(aty, structs))?;
+        arg_exprs.push(quote!(&#ident as *const #ty as *const u8));
+    }
+    if action.ret.is_unit() {
+        let call = quote! {
+            unsafe {
+                #fname(
+                    #self_expr,
+                    #(#arg_exprs,)*
+                    std::ptr::null_mut(),
+                    &__CL_LAYOUTS as *const Layouts,
+                )
+            }
+        };
+        Ok(syn::parse_quote!({
+            let __cl_code = #call;
+            if __cl_code != 0 {
+                panic!("{}", __cl_fault_message(__cl_code));
+            }
+        }))
+    } else {
+        let ret_ty = parse_ty_str(&rust_type(&action.ret, structs))?;
+        let call = quote! {
+            unsafe {
+                #fname(
+                    #self_expr,
+                    #(#arg_exprs,)*
+                    &mut __cl_out as *mut _ as *mut u8,
+                    &__CL_LAYOUTS as *const Layouts,
+                )
+            }
+        };
+        Ok(syn::parse_quote!({
+            let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
+            let __cl_code = #call;
+            if __cl_code != 0 {
+                panic!("{}", __cl_fault_message(__cl_code));
+            }
+            unsafe { __cl_out.assume_init() }
+        }))
+    }
+}
+
+fn patch_cl_impl(
+    tokens: TokenStream,
+    model: &Model,
+) -> Result<TokenStream, String> {
+    let mut file: syn::File =
+        syn::parse2(tokens).map_err(|e| format!("parse expanded cl_impl: {e}"))?;
+    for item in &mut file.items {
+        let syn::Item::Impl(imp) = item else {
+            continue;
+        };
+        if imp.trait_.is_some() {
+            continue;
+        }
+        let comp_name = match &*imp.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        let Some(comp) = model.components.get(&comp_name) else {
+            continue;
+        };
+        if comp.is_generic
+            && !model
+                .instantiations
+                .iter()
+                .any(|i| i.comp_name == comp.name)
+        {
+            continue;
+        }
+        let generic_args: Vec<syn::Ident> = imp
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                syn::GenericParam::Type(t) => Some(t.ident.clone()),
+                syn::GenericParam::Const(c) => Some(c.ident.clone()),
+                _ => None,
+            })
+            .collect();
+        for ii in &mut imp.items {
+            let syn::ImplItem::Fn(f) = ii else {
+                continue;
+            };
+            let name = f.sig.ident.to_string();
+            let Some(action) = comp.actions.iter().find(|a| a.name == name) else {
+                continue;
+            };
+            if comp.is_generic {
+                let trait_ident = syn::Ident::new(
+                    &format!("__ClDispatch_{}", comp.name),
+                    proc_macro2::Span::call_site(),
+                );
+                let dispatch_ident = syn::Ident::new(
+                    &format!("__cl_dispatch_{}", action.name),
+                    proc_macro2::Span::call_site(),
+                );
+                let arg_names: Vec<syn::Ident> = action
+                    .args
+                    .iter()
+                    .map(|(n, _)| syn::Ident::new(n, proc_macro2::Span::call_site()))
+                    .collect();
+                let self_arg: TokenStream = match action.self_kind {
+                    SelfKind::Ref | SelfKind::MutRef | SelfKind::Value => quote!(self),
+                    SelfKind::None => quote!(),
+                };
+                let trait_path = if generic_args.is_empty() {
+                    quote!(#trait_ident)
+                } else {
+                    quote!(#trait_ident<#(#generic_args),*>)
+                };
+                let call = quote! {
+                    <Self as #trait_path>::#dispatch_ident(#self_arg #(, #arg_names)*)
+                };
+                f.block = syn::parse_quote!({ #call });
+            } else {
+                f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
+            }
+        }
+    }
+    Ok(quote!(#file))
+}
+
+fn layout_source(layouts: &LayoutPlan) -> String {
+    let mut s = String::new();
+    s.push_str("#[repr(C)]\npub struct Layouts {\n");
+    for f in &layouts.fields {
+        s.push_str(&format!("    pub {}: usize,\n", f.name));
+    }
+    s.push_str("}\n\n");
+    s.push_str("pub static __CL_LAYOUTS: Layouts = Layouts {\n");
+    for f in &layouts.fields {
+        s.push_str(&format!("    {}: {},\n", f.name, f.expr));
+    }
+    s.push_str("};\n\n");
+    s
+}
+
+fn dispatch_traits_source(model: &Model) -> Result<String, String> {
+    let mut out = String::new();
+    for comp in model.components.values() {
+        if !comp.is_generic
+            || !model
+                .instantiations
+                .iter()
+                .any(|i| i.comp_name == comp.name)
+        {
+            continue;
+        }
+        let trait_ident = syn::Ident::new(
+            &format!("__ClDispatch_{}", comp.name),
+            proc_macro2::Span::call_site(),
+        );
+        let generics = &comp.generics;
+        let where_clause = &generics.where_clause;
+        let mut methods: Vec<TokenStream> = Vec::new();
+        for action in &comp.actions {
+            let mut sig = action.sig.clone();
+            sig.ident = syn::Ident::new(
+                &format!("__cl_dispatch_{}", action.name),
+                proc_macro2::Span::call_site(),
+            );
+            methods.push(quote!(#sig;));
+        }
+        let tokens = quote! {
+            #[doc(hidden)]
+            #[allow(non_camel_case_types)]
+            trait #trait_ident #generics #where_clause {
+                #(#methods)*
+            }
+        };
+        out.push_str(&tokens.to_string());
+        out.push_str("\n\n");
+    }
+    Ok(out)
+}
+
+fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
+    let mut out = String::new();
+    for comp in model.components.values() {
+        if !comp.is_generic {
+            continue;
+        }
+        let insts: Vec<&crate::model::Instantiation> = model
+            .instantiations
+            .iter()
+            .filter(|i| i.comp_name == comp.name)
+            .collect();
+        if insts.is_empty() {
+            continue;
+        }
+        let generics = &comp.generics;
+        let where_clause = &generics.where_clause;
+        for action in &comp.actions {
+            let lookup_ident = syn::Ident::new(
+                &format!("__cl_lookup_{}_{}", comp.name, action.name),
+                proc_macro2::Span::call_site(),
+            );
+            let mut fn_params: Vec<TokenStream> = vec![quote!(*mut u8)];
+            for _ in &action.args {
+                fn_params.push(quote!(*const u8));
+            }
+            fn_params.push(quote!(*mut u8));
+            fn_params.push(quote!(*const Layouts));
+            let fn_ty = quote!(unsafe extern "C" fn(#(#fn_params),*) -> i32);
+            let mut branches: Vec<TokenStream> = Vec::new();
+            for inst in &insts {
+                let mut conds: Vec<TokenStream> = Vec::new();
+                for (i, tp) in comp.type_params.iter().enumerate() {
+                    let param_ident = syn::Ident::new(tp, proc_macro2::Span::call_site());
+                    let concrete = parse_ty_str(&rust_type(&inst.type_args[i], &model.structs))?;
+                    conds.push(quote!(
+                        std::any::TypeId::of::<#param_ident>() == std::any::TypeId::of::<#concrete>()
+                    ));
+                }
+                for (i, cp) in comp.const_params.iter().enumerate() {
+                    let param_ident = syn::Ident::new(cp, proc_macro2::Span::call_site());
+                    let v = inst.const_args[i].2;
+                    let is_bool = comp
+                        .const_param_types
+                        .iter()
+                        .find(|(n, _)| n == cp)
+                        .map(|(_, t)| matches!(t, Ty::Bool))
+                        .unwrap_or(false);
+                    if is_bool {
+                        let lit = if v != 0 { quote!(true) } else { quote!(false) };
+                        conds.push(quote!(#param_ident == #lit));
+                    } else {
+                        let lit = syn::LitInt::new(&v.to_string(), proc_macro2::Span::call_site());
+                        conds.push(quote!(#param_ident == #lit));
+                    }
+                }
+                let cond = if conds.is_empty() {
+                    quote!(true)
+                } else {
+                    quote!(#(#conds)&&*)
+                };
+                let fname = syn::Ident::new(
+                    &format!("__cl_{}_{}", inst.mangled, action.name),
+                    proc_macro2::Span::call_site(),
+                );
+                branches.push(quote! {
+                    if #cond {
+                        Some(#fname as #fn_ty)
+                    }
+                });
+            }
+            let body = if branches.is_empty() {
+                quote!(None)
+            } else {
+                quote!(#(#branches)else* else { None })
+            };
+            let tokens = quote! {
+                #[doc(hidden)]
+                #[allow(non_camel_case_types)]
+                fn #lookup_ident #generics () -> Option<#fn_ty> #where_clause {
+                    #body
+                }
+            };
+            out.push_str(&tokens.to_string());
+            out.push_str("\n\n");
+        }
+    }
+    Ok(out)
+}
+
+fn dispatch_blanket_impls_source(model: &Model) -> Result<String, String> {
+    let mut out = String::new();
+    for comp in model.components.values() {
+        if !comp.is_generic {
+            continue;
+        }
+        if !model
+            .instantiations
+            .iter()
+            .any(|i| i.comp_name == comp.name)
+        {
+            continue;
+        }
+        let trait_ident = syn::Ident::new(
+            &format!("__ClDispatch_{}", comp.name),
+            proc_macro2::Span::call_site(),
+        );
+        let comp_ident = syn::Ident::new(&comp.name, proc_macro2::Span::call_site());
+        let generics = &comp.generics;
+        let where_clause = &generics.where_clause;
+        let mut generic_args: Vec<syn::Ident> = Vec::new();
+        for p in &generics.params {
+            match p {
+                syn::GenericParam::Type(t) => generic_args.push(t.ident.clone()),
+                syn::GenericParam::Const(c) => generic_args.push(c.ident.clone()),
+                _ => {}
+            }
+        }
+        let mut methods: Vec<TokenStream> = Vec::new();
+        for action in &comp.actions {
+            let dispatch_ident = syn::Ident::new(
+                &format!("__cl_dispatch_{}", action.name),
+                proc_macro2::Span::call_site(),
+            );
+            let lookup_ident = syn::Ident::new(
+                &format!("__cl_lookup_{}_{}", comp.name, action.name),
+                proc_macro2::Span::call_site(),
+            );
+            let mut sig = action.sig.clone();
+            sig.ident = dispatch_ident.clone();
+            let self_expr: TokenStream = match action.self_kind {
+                SelfKind::Ref => quote!(self as *const Self as *const u8 as *mut u8),
+                SelfKind::MutRef => quote!(self as *mut Self as *mut u8),
+                SelfKind::Value => quote!(&self as *const Self as *const u8 as *mut u8),
+                SelfKind::None => quote!(std::ptr::null_mut()),
+            };
+            let mut arg_exprs: Vec<TokenStream> = Vec::new();
+            for (aname, aty) in &action.args {
+                let ident = syn::Ident::new(aname, proc_macro2::Span::call_site());
+                let ty = parse_ty_str(&rust_type(aty, &model.structs))?;
+                arg_exprs.push(quote!(&#ident as *const #ty as *const u8));
+            }
+            let call = if action.ret.is_unit() {
+                quote! {
+                    let __cl_f = #lookup_ident::<#(#generic_args),*>()
+                        .expect("no compiled instantiation for this generic component");
+                    let __cl_code = unsafe {
+                        __cl_f(
+                            #self_expr,
+                            #(#arg_exprs,)*
+                            std::ptr::null_mut(),
+                            &__CL_LAYOUTS as *const Layouts,
+                        )
+                    };
+                    if __cl_code != 0 {
+                        panic!("{}", __cl_fault_message(__cl_code));
+                    }
+                }
+            } else {
+                let ret_ty = parse_ty_str(&rust_type(&action.ret, &model.structs))?;
+                quote! {
+                    let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
+                    let __cl_f = #lookup_ident::<#(#generic_args),*>()
+                        .expect("no compiled instantiation for this generic component");
+                    let __cl_code = unsafe {
+                        __cl_f(
+                            #self_expr,
+                            #(#arg_exprs,)*
+                            &mut __cl_out as *mut _ as *mut u8,
+                            &__CL_LAYOUTS as *const Layouts,
+                        )
+                    };
+                    if __cl_code != 0 {
+                        panic!("{}", __cl_fault_message(__cl_code));
+                    }
+                    unsafe { __cl_out.assume_init() }
+                }
+            };
+            let body: syn::Block = syn::parse2(quote!({ #call }))
+                .map_err(|e| format!("parse dispatch body {}: {e}", action.name))?;
+            methods.push(quote!(#sig #body));
+        }
+        let tokens = quote! {
+            impl #generics #trait_ident<#(#generic_args),*> for #comp_ident<#(#generic_args),*> #where_clause {
+                #(#methods)*
+            }
+        };
+        out.push_str(&tokens.to_string());
+        out.push_str("\n\n");
+    }
+    Ok(out)
+}
+
+fn extern_decls_source(model: &Model) -> String {
+    let mut s = String::new();
+    s.push_str("extern \"C\" {\n");
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for action in &comp.actions {
+            let mut params = vec!["self_ptr: *mut u8".to_string()];
+            for (i, _) in action.args.iter().enumerate() {
+                params.push(format!("arg{i}: *const u8"));
+            }
+            params.push("out_ptr: *mut u8".to_string());
+            params.push("desc: *const Layouts".to_string());
+            s.push_str(&format!(
+                "    fn __cl_{}_{}({}) -> i32;\n",
+                comp.name,
+                action.name,
+                params.join(", ")
+            ));
+        }
+    }
+    s.push_str("}\n\n");
+    s
+}
+
+fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    for h in model.helper_fns.values() {
+        if h.is_generic {
+            continue;
+        }
+        if h.args.iter().any(|(_, t)| matches!(t, Ty::Str | Ty::Unknown))
+            || matches!(h.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Str | Ty::Unknown)
+        {
+            continue;
+        }
+        let mut params = Vec::new();
+        let mut lets = Vec::new();
+        let mut call_args = Vec::new();
+        for (i, (_, ty)) in h.args.iter().enumerate() {
+            match ty {
+                Ty::RefMut(inner) => {
+                    let rt = rust_type(inner, &model.structs);
+                    params.push(format!("arg{i}: *mut u8"));
+                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                }
+                Ty::Ref(inner) => {
+                    let rt = rust_type(inner, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                }
+                _ => {
+                    let rt = rust_type(ty, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"));
+                }
+            }
+            call_args.push(format!("a{i}"));
+        }
+        params.push("out: *mut u8".to_string());
+        let path = match &h.module {
+            Some(m) => format!("{m}::{}", h.name),
+            None => h.name.clone(),
+        };
+        let call = format!("{path}({})", call_args.join(", "));
+        let body = if h.ret.is_unit() {
+            format!("{call};")
+        } else {
+            let rt = rust_type(&h.ret, &model.structs);
+            format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_helper_{name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
+            name = h.name,
+            params = params.join(", "),
+            lets = lets.join("\n    "),
+            body = body,
+        ));
+    }
+    for inst in &cg.helper_instances {
+        let mut params = Vec::new();
+        let mut lets = Vec::new();
+        let mut call_args = Vec::new();
+        for (i, (_, ty)) in inst.args.iter().enumerate() {
+            match ty {
+                Ty::RefMut(inner) => {
+                    let rt = rust_type(inner, &model.structs);
+                    params.push(format!("arg{i}: *mut u8"));
+                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                }
+                Ty::Ref(inner) => {
+                    let rt = rust_type(inner, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                }
+                _ => {
+                    let rt = rust_type(ty, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"));
+                }
+            }
+            call_args.push(format!("a{i}"));
+        }
+        params.push("out: *mut u8".to_string());
+        let path = match &inst.module {
+            Some(m) => format!("{m}::{}", inst.name),
+            None => inst.name.clone(),
+        };
+        let turbofish = if inst.turbofish.is_empty() {
+            String::new()
+        } else {
+            format!("::<{}>", inst.turbofish.join(", "))
+        };
+        let call = format!("{path}{turbofish}({})", call_args.join(", "));
+        let body = if inst.ret.is_unit() {
+            format!("{call};")
+        } else {
+            let rt = rust_type(&inst.ret, &model.structs);
+            format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
+            name = inst.wrapper_name,
+            params = params.join(", "),
+            lets = lets.join("\n    "),
+            body = body,
+        ));
+    }
+    s
+}
+
+fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    let mut widths: std::collections::BTreeSet<usize> = cg.bits_widths.clone();
+    for ty in layouts.types.values() {
+        if let Ty::Bits(crate::types::ArrayLen::Const(n)) = ty {
+            widths.insert(*n);
+        }
+    }
+    for n in widths {
+        s.push_str(&format!(
+            r#"#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_zero(out: *mut u8) {{
+    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::ZERO; }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_ones(out: *mut u8) {{
+    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::ONES; }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_from_u64(v: i64, out: *mut u8) {{
+    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64(v as u64); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_from_bool(v: i32, out: *mut u8) {{
+    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64((v != 0) as u64); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_to_u64(ptr: *const u8) -> i64 {{
+    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
+    v.to_u64() as i64
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_is_zero(ptr: *const u8) -> i32 {{
+    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
+    if v.is_zero() {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_to_bool(ptr: *const u8) -> i32 {{
+    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
+    if v.to_u64() != 0 {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_get(ptr: *const u8, idx: i64) -> i32 {{
+    if idx < 0 || idx >= {n} as i64 {{ return -1; }}
+    let v = unsafe {{ &*(ptr as *const Bits<{n}>) }};
+    if v.get(idx as usize) {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_set(ptr: *mut u8, idx: i64, val: i32) -> i32 {{
+    if idx < 0 || idx >= {n} as i64 {{ return 1; }}
+    let v = unsafe {{ &mut *(ptr as *mut Bits<{n}>) }};
+    v.set(idx as usize, val != 0);
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_add(a: *const u8, b: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    let y = unsafe {{ *(b as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_add(y); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_sub(a: *const u8, b: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    let y = unsafe {{ *(b as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_sub(y); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_mul(a: *const u8, b: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    let y = unsafe {{ *(b as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_mul(y); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_neg(a: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_neg(); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_and(a: *const u8, b: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    let y = unsafe {{ *(b as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x & y; }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_or(a: *const u8, b: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    let y = unsafe {{ *(b as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x | y; }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_xor(a: *const u8, b: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    let y = unsafe {{ *(b as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x ^ y; }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_not(a: *const u8, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = !x; }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_shl(a: *const u8, sh: i64, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x << (sh as usize); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_shr(a: *const u8, sh: i64, out: *mut u8) {{
+    let x = unsafe {{ *(a as *const Bits<{n}>) }};
+    unsafe {{ *(out as *mut Bits<{n}>) = x >> (sh as usize); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_cmp(a: *const u8, b: *const u8) -> i32 {{
+    let x = unsafe {{ &*(a as *const Bits<{n}>) }};
+    let y = unsafe {{ &*(b as *const Bits<{n}>) }};
+    match x.cmp(y) {{
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }}
+}}
+
+"#
+        ));
+    }
+    for (src, dst) in &cg.bits_slices {
+        s.push_str(&format!(
+            r#"#[no_mangle]
+pub extern "C" fn __cl_bits_{src}_slice_{dst}(ptr: *const u8, lo: i64, out: *mut u8) -> i32 {{
+    if lo < 0 || lo + {dst} as i64 > {src} as i64 {{ return 1; }}
+    let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
+    unsafe {{ *(out as *mut Bits<{dst}>) = v.slice::<{dst}>(lo as usize); }}
+    0
+}}
+
+"#
+        ));
+    }
+    for (src, m, dst) in &cg.bits_concat {
+        let _ = (src, m, dst);
+        s.push_str(&format!(r#"#[no_mangle]
+pub extern "C" fn __cl_bits_{src}_concat_{m}_{dst}(a: *const u8, b: *const u8, out: *mut u8) {{
+    let a = unsafe {{ &*(a as *const Bits<{src}>) }};
+    let b = unsafe {{ &*(b as *const Bits<{m}>) }};
+    let v: Bits<{dst}> = a.concat::<{m}, {dst}>(*b);
+    unsafe {{ *(out as *mut Bits<{dst}>) = v; }}
+}}
+"#));
+    }
+    for (src, dst, is_sext) in &cg.bits_exts {
+        let op = if *is_sext { "sext" } else { "zext" };
+        s.push_str(&format!(
+            r#"#[no_mangle]
+pub extern "C" fn __cl_bits_{src}_{op}_{dst}(ptr: *const u8, out: *mut u8) {{
+    let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
+    unsafe {{ *(out as *mut Bits<{dst}>) = v.{op}::<{dst}>(); }}
+}}
+
+"#
+        ));
+    }
+    for ty in layouts.types.values() {
+        match ty {
+            Ty::Pending(elem) => {
+                let key = ty.key();
+                let t = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_pending_{key}_set(ptr: *mut u8, payload: *const u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut Pending<{t}>) }};
+    if slot.valid() && !slot.consumed() {{
+        return 1;
+    }}
+    let v = unsafe {{ *(payload as *const {t}) }};
+    slot.set(v);
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_pending_{key}_valid(ptr: *const u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Pending<{t}>) }};
+    if slot.valid() {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_pending_{key}_consume(ptr: *mut u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut Pending<{t}>) }};
+    if !slot.valid() {{
+        return 2;
+    }}
+    if slot.consumed() {{
+        return 3;
+    }}
+    let v = slot.consume();
+    unsafe {{ *(out as *mut {t}) = v; }}
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_pending_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Pending<{t}>) }};
+    if !slot.valid() {{
+        return 7;
+    }}
+    let v = slot.peek();
+    unsafe {{ *(out as *mut {t}) = v; }}
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_pending_{key}_consumed(ptr: *const u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Pending<{t}>) }};
+    if slot.consumed() {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_pending_{key}_try_consume(ptr: *mut u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut Pending<{t}>) }};
+    if !slot.valid() {{
+        return 0;
+    }}
+    if slot.consumed() {{
+        return -1;
+    }}
+    let v = slot.consume();
+    unsafe {{ *(out as *mut {t}) = v; }}
+    1
+}}
+
+"#
+                ));
+            }
+            Ty::Next(elem) => {
+                let key = ty.key();
+                let t = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_next_{key}_set(ptr: *mut u8, payload: *const u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut Next<{t}>) }};
+    let v = unsafe {{ *(payload as *const {t}) }};
+    slot.set(v);
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_next_{key}_valid(ptr: *const u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Next<{t}>) }};
+    if slot.valid() {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_next_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Next<{t}>) }};
+    if !slot.valid() {{
+        return 8;
+    }}
+    let v = slot.peek();
+    unsafe {{ *(out as *mut {t}) = v; }}
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_next_{key}_take(ptr: *mut u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut Next<{t}>) }};
+    if !slot.valid() {{
+        return 9;
+    }}
+    let v = slot.take();
+    unsafe {{ *(out as *mut {t}) = v; }}
+    0
+}}
+
+"#
+                ));
+            }
+            Ty::Poison(elem) => {
+                let key = ty.key();
+                let t = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_poison_{key}_uninit(ptr: *mut u8) {{
+    unsafe {{ *(ptr as *mut Poison<{t}>) = Poison::uninit(); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_poison_{key}_set(ptr: *mut u8, payload: *const u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut Poison<{t}>) }};
+    let v = unsafe {{ *(payload as *const {t}) }};
+    slot.set(v);
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_poison_{key}_get(ptr: *const u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Poison<{t}>) }};
+    if !slot.is_init() {{
+        return 6;
+    }}
+    let v = slot.get();
+    unsafe {{ *(out as *mut {t}) = v; }}
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_poison_{key}_is_init(ptr: *const u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Poison<{t}>) }};
+    if slot.is_init() {{ 1 }} else {{ 0 }}
+}}
+
+"#
+                ));
+            }
+            Ty::LatencyCaller(arg, ret) => {
+                let key = ty.key();
+                let at = rust_type(arg, &model.structs);
+                let rt = rust_type(ret, &model.structs);
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_latcaller_{key}_rdy(ptr: *const u8) -> i32 {{
+    let v = unsafe {{ &*(ptr as *const LatencyCaller<{at}, {rt}>) }};
+    if v.rdy() {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_latcaller_{key}_call(ptr: *const u8, arg: *const u8) {{
+    let v = unsafe {{ &*(ptr as *const LatencyCaller<{at}, {rt}>) }};
+    let a = unsafe {{ std::ptr::read(arg as *const {at}) }};
+    v.call(a);
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_latcaller_{key}_resp_valid(ptr: *const u8) -> i32 {{
+    let v = unsafe {{ &*(ptr as *const LatencyCaller<{at}, {rt}>) }};
+    if v.resp_valid() {{ 1 }} else {{ 0 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
+    let v = unsafe {{ &*(ptr as *const LatencyCaller<{at}, {rt}>) }};
+    let r = v.resp();
+    unsafe {{ *(out as *mut {rt}) = r; }}
+}}
+
+"#
+                ));
+            }
+            Ty::Caller(a, r) => {
+                let key = ty.key();
+                let at = rust_type(a, &model.structs);
+                let rt = rust_type(r, &model.structs);
+                let args_expr = if a.is_unit() {
+                    "()".to_string()
+                } else {
+                    format!("unsafe {{ *(args as *const {at}) }}")
+                };
+                let write_ret = if r.is_unit() {
+                    String::new()
+                } else {
+                    format!("unsafe {{ *(out as *mut {rt}) = r; }}")
+                };
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_caller_{key}_try_call(ptr: *const u8, args: *const u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
+    if !slot.is_bound() {{
+        return -1;
+    }}
+    let a = {args_expr};
+    match slot.try_call(a) {{
+        Some(r) => {{
+            {write_ret}
+            1
+        }}
+        None => 0,
+    }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_caller_{key}_call(ptr: *const u8, args: *const u8, out: *mut u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
+    if !slot.is_bound() {{
+        return 10;
+    }}
+    if !slot.rdy() {{
+        return 11;
+    }}
+    let a = {args_expr};
+    let r = slot.call(a);
+    {write_ret}
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_caller_{key}_rdy(ptr: *const u8) -> i32 {{
+    let slot = unsafe {{ &*(ptr as *const Caller<{at}, {rt}>) }};
+    if !slot.is_bound() {{
+        return -1;
+    }}
+    if slot.rdy() {{ 1 }} else {{ 0 }}
+}}
+
+"#
+                ));
+            }
+            Ty::PendingBatch(elem, len) => {
+                let key = ty.key();
+                let et = rust_type(elem, &model.structs);
+                let n = match len {
+                    crate::types::ArrayLen::Const(v) => v.to_string(),
+                    crate::types::ArrayLen::Param(p) => p.clone(),
+                };
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_batch_{key}_new(ptr: *mut u8) {{
+    unsafe {{ *(ptr as *mut PendingBatch<{et}, {n}>) = PendingBatch::new(); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_batch_{key}_push(ptr: *mut u8, payload: *const u8) -> i32 {{
+    let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
+    if slot.len() >= {n} {{
+        return 6001;
+    }}
+    let v = unsafe {{ *(payload as *const {et}) }};
+    slot.push(v);
+    0
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_batch_{key}_len(ptr: *const u8) -> i64 {{
+    let slot = unsafe {{ &*(ptr as *const PendingBatch<{et}, {n}>) }};
+    slot.len() as i64
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_batch_{key}_entry(ptr: *const u8, idx: i64) -> i64 {{
+    let slot = unsafe {{ &*(ptr as *const PendingBatch<{et}, {n}>) }};
+    unsafe {{ slot.as_slice().as_ptr().add(idx as usize) as i64 }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_batch_{key}_clear(ptr: *mut u8) {{
+    let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
+    slot.clear();
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_batch_{key}_drain(ptr: *mut u8, out: *mut u8) -> i64 {{
+    let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
+    let mut i = 0usize;
+    for v in slot.drain() {{
+        unsafe {{ *(out as *mut {et}).add(i) = v; }}
+        i += 1;
+    }}
+    i as i64
+}}
+
+"#
+                ));
+            }
+            Ty::Vec(elem) => {
+                let key = ty.key();
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{
+    let v = unsafe {{ &*(ptr as *const Vec<{et}>) }};
+    v.len() as i64
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{
+    let v = unsafe {{ &*(ptr as *const Vec<{et}>) }};
+    v.as_ptr() as i64
+}}
+
+"#
+                ));
+            }
+            Ty::Enum(name) | Ty::EnumInst(name, _) => {
+                let key = ty.key();
+                let rty = rust_type(ty, &model.structs);
+                let eexpr = enum_expr_path(ty, model);
+                let ed = model.enums.get(name);
+                let mut arms = String::new();
+                if let Some(ed) = ed {
+                    for (i, v) in ed.variants.iter().enumerate() {
+                        let fields = ed.variant_fields.get(v).map(|f| f.len()).unwrap_or(0);
+                        let pat = if fields == 0 {
+                            format!("{eexpr}::{v}")
+                        } else {
+                            format!("{eexpr}::{v}({})", vec!["_"; fields].join(", "))
+                        };
+                        arms.push_str(&format!("        {pat} => {i}usize,\n"));
+                    }
+                }
+                s.push_str(&format!(
+                    r#"#[no_mangle]
+pub extern "C" fn __cl_enum_{key}_tag(ptr: *const u8) -> usize {{
+    let v = unsafe {{ &*(ptr as *const {rty}) }};
+    match v {{
+{arms}    }}
+}}
+
+"#
+                ));
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+fn enum_from_tag_source(model: &Model) -> String {
+    let mut s = String::new();
+    for ed in model.enums.values() {
+        if ed.is_generic {
+            continue;
+        }
+        let name = &ed.name;
+        let rty = &ed.rust_path;
+        let key = format!("e_{name}");
+        let mut body = String::new();
+        let mut first = true;
+        for (i, v) in ed.variants.iter().enumerate() {
+            let fields = ed.variant_fields.get(v).map(|f| f.len()).unwrap_or(0);
+            if fields != 0 {
+                continue;
+            }
+            let kw = if first { "if" } else { "else if" };
+            first = false;
+            body.push_str(&format!(
+                "    {kw} tag == {i}usize {{\n        {rty}::{v}\n    }} "
+            ));
+        }
+        if first {
+            body.push_str("    return 1;");
+        } else {
+            body.push_str("else {\n        return 1;\n    }");
+        }
+        s.push_str(&format!(
+            r#"#[no_mangle]
+pub extern "C" fn __cl_enum_{key}_from_tag(tag: usize, out: *mut u8) -> i32 {{
+    let v = {body};
+    unsafe {{ *(out as *mut {rty}) = v; }}
+    0
+}}
+
+"#
+        ));
+    }
+    s
+}
+
+fn copy_source() -> String {
+    r#"#[no_mangle]
+pub extern "C" fn __cl_copy(dst: *mut u8, src: *const u8, len: usize) {
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+}
+
+"#
+    .to_string()
+}
+
+fn fault_message_source(dynamic: &[(i32, String)]) -> String {
+    let mut arms = String::new();
+    let standard: &[(i32, &str)] = &[
+        (1, "CL hard error: set() on a valid unconsumed Pending slot (request would be silently overwritten)"),
+        (2, "CL hard error: consume() on an invalid Pending slot"),
+        (3, "CL hard error: second consume() of the same Pending lifecycle (exactly one consume per set)"),
+        (6, "CL hard error: read of uninit state before any write (poison)"),
+        (7, "CL hard error: peek() on an invalid Pending slot"),
+        (8, "CL hard error: peek() on an invalid Next field"),
+        (9, "CL hard error: take() on an invalid Next field"),
+        (10, "CL hard error: rdy() on an unbound Caller interface"),
+        (11, "CL hard error: call() to a caller with rdy() == false (guard violation; use try_call or establish readiness)"),
+        (12, "CL hard error: try_consume() on an already-consumed Pending slot (second consume of one lifecycle)"),
+        (13, "CL hard error: peek_mut() on an invalid Pending slot"),
+        (14, "CL hard error: peek_mut() on a consumed Pending slot"),
+        (99, "CL hard error: non-exhaustive match reached"),
+        (3001, "attempt to add with overflow"),
+        (3002, "attempt to subtract with overflow"),
+        (3003, "attempt to multiply with overflow"),
+        (3004, "attempt to divide by zero"),
+        (3005, "attempt to divide with overflow"),
+        (3006, "attempt to calculate the remainder with a divisor of zero"),
+        (3007, "attempt to calculate the remainder with overflow"),
+        (3008, "attempt to negate with overflow"),
+        (5001, "called `Option::unwrap()` on a `None` value"),
+        (6001, "CL hard error: push() on a full PendingBatch (len == capacity; entry would be lost)"),
+        (7001, "Bits::get: index out of range"),
+        (7002, "Bits::slice: lo out of range"),
+    ];
+    for (code, msg) in standard {
+        arms.push_str(&format!("        {code} => {msg:?},\n"));
+    }
+    for (code, msg) in dynamic {
+        arms.push_str(&format!("        {code} => {msg:?},\n"));
+    }
+    format!(
+        r#"pub fn __cl_fault_message(code: i32) -> &'static str {{
+    match code {{
+{arms}        _ => "CL hard error: unknown fault",
+    }}
+}}
+
+"#
+    )
+}
+
+pub fn emit_stub(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+) -> Result<String, String> {
+    let mut out = String::new();
+    out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
+    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out.push_str("const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
+    out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
+    out.push_str(&layout_source(layouts));
+
+    // Payload structs.
+    for s in &model.payload_struct_items {
+        let mut s2 = s.clone();
+        let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
+        out.push_str(&s2.to_token_stream().to_string());
+        out.push_str("\n\n");
+        if has_trace {
+            let mut di: syn::DeriveInput = syn::parse_quote!(#s);
+            di.attrs.clear();
+            let trace = ratchet_derive::expand_trace_derive(&di)
+                .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))?;
+            out.push_str(&trace.to_string());
+            out.push_str("\n\n");
+        }
+    }
+    // Payload enums.
+    for e in &model.payload_enum_items {
+        let mut e2 = e.clone();
+        let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
+        out.push_str(&e2.to_token_stream().to_string());
+        out.push_str("\n\n");
+        if has_trace {
+            let mut di: syn::DeriveInput = syn::parse_quote!(#e);
+            di.attrs.clear();
+            let trace = ratchet_derive::expand_trace_derive(&di)
+                .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))?;
+            out.push_str(&trace.to_string());
+            out.push_str("\n\n");
+        }
+    }
+    // Consts, type aliases, plain fns, inherent impls.
+    for c in &model.const_items {
+        out.push_str(&c.to_token_stream().to_string());
+        out.push_str("\n\n");
+    }
+    for t in &model.type_items {
+        out.push_str(&t.to_token_stream().to_string());
+        out.push_str("\n\n");
+    }
+    for f in &model.plain_fns {
+        out.push_str(&f.to_token_stream().to_string());
+        out.push_str("\n\n");
+    }
+    for m in &model.inline_mods {
+        let is_pure = m
+            .attrs
+            .iter()
+            .any(|a| a.path().segments.last().map(|s| s.ident == "cl_pure").unwrap_or(false));
+        let mut m2 = m.clone();
+        m2.attrs.retain(|a| {
+            !a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "cl_pure")
+                .unwrap_or(false)
+        });
+        if is_pure {
+            let expanded = ratchet_derive::expand_pure(&m2)
+                .map_err(|e| format!("expand_pure {}: {e}", m.ident))?;
+            out.push_str(&expanded.to_string());
+        } else {
+            if let Some((_, items)) = &mut m2.content {
+                for it in items.iter_mut() {
+                    if let syn::Item::Fn(f) = it {
+                        f.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+            }
+            out.push_str(&m2.to_token_stream().to_string());
+        }
+        out.push_str("\n\n");
+    }
+    for t in &model.plain_traits {
+        out.push_str(&t.to_token_stream().to_string());
+        out.push_str("\n\n");
+    }
+    for t in &model.interface_traits {
+        let mut t2 = t.clone();
+        t2.attrs.retain(|a| !a.path().is_ident("cl_interface"));
+        let expanded = ratchet_derive::expand_interface_item(t2.to_token_stream())
+            .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))?;
+        out.push_str(&expanded.to_string());
+        out.push_str("\n\n");
+    }
+    for f in &model.spec_fns {
+        let expanded = ratchet_derive::expand_spec_item(f.to_token_stream())
+            .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))?;
+        out.push_str(&expanded.to_string());
+        out.push_str("\n\n");
+    }
+    for imp in &model.inherent_impls {
+        out.push_str(&imp.to_token_stream().to_string());
+        out.push_str("\n\n");
+    }
+    for imp in &model.trait_impls {
+        out.push_str(&imp.to_token_stream().to_string());
+        out.push_str("\n\n");
+    }
+    // Components.
+    for s in &model.component_struct_items {
+        let attr = s
+            .attrs
+            .iter()
+            .find(|a| a.path().is_ident("cl_component"))
+            .map(attr_tokens)
+            .unwrap_or_default();
+        let mut s2 = s.clone();
+        s2.attrs.retain(|a| !a.path().is_ident("cl_component"));
+        let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
+            .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
+        out.push_str(&expanded.to_string());
+        out.push_str("\n\n");
+    }
+    // Dispatch traits for generic components.
+    out.push_str(&dispatch_traits_source(model)?);
+    // cl_impls.
+    for imp in &model.cl_impls {
+        let attr = imp
+            .attrs
+            .iter()
+            .find(|a| a.path().is_ident("cl_impl"))
+            .map(attr_tokens)
+            .unwrap_or_default();
+        let mut imp2 = imp.clone();
+        imp2.attrs.retain(|a| !a.path().is_ident("cl_impl"));
+        let expanded = ratchet_derive::expand_impl_item(attr, imp2.to_token_stream())
+            .map_err(|e| format!("expand_impl_item: {e}"))?;
+        let patched = patch_cl_impl(expanded, model)?;
+        out.push_str(&patched.to_string());
+        out.push_str("\n\n");
+    }
+
+    out.push_str(&dispatch_lookup_source(model)?);
+    out.push_str(&dispatch_blanket_impls_source(model)?);
+    out.push_str(&extern_decls_source(model));
+    out.push_str(&wrappers_source(layouts, model, cg));
+    out.push_str(&helper_wrappers_source(model, cg));
+    out.push_str(&plain_method_wrappers_source(model));
+    out.push_str(&struct_binop_wrappers_source(model, cg));
+    out.push_str(&enum_make_wrappers_source(model, cg));
+    out.push_str(&enum_from_tag_source(model));
+    out.push_str(&copy_source());
+    out.push_str(&fault_message_source(&cg.faults));
+    Ok(out)
+}
+
+fn enum_expr_path(ty: &Ty, model: &Model) -> String {
+    match ty {
+        Ty::EnumInst(n, ts) => {
+            let base = rust_type(&Ty::Enum(n.clone()), &model.structs);
+            let args: Vec<String> = ts.iter().map(|t| rust_type(t, &model.structs)).collect();
+            format!("{base}::<{}>", args.join(", "))
+        }
+        _ => rust_type(ty, &model.structs),
+    }
+}
+
+fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
+    let mut s = String::new();
+    for (key, (ty, variant, fields)) in &cg.enum_makes {
+        let tykey = ty.key();
+        let rty = rust_type(ty, &model.structs);
+        let eexpr = enum_expr_path(ty, model);
+        let mut params = Vec::new();
+        let mut lets = Vec::new();
+        let mut args = Vec::new();
+        for (i, fty) in fields.iter().enumerate() {
+            let ft = rust_type(fty, &model.structs);
+            params.push(format!("arg{i}: *const u8"));
+            lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {ft}) }};"));
+            args.push(format!("a{i}"));
+        }
+        params.push("out: *mut u8".to_string());
+        let _ = key;
+        let ctor = if fields.is_empty() {
+            format!("{eexpr}::{variant}")
+        } else {
+            format!("{eexpr}::{variant}({})", args.join(", "))
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_make_{variant}({}) {{\n    {}\n    let v = {ctor};\n    unsafe {{ *(out as *mut {rty}) = v; }}\n}}\n\n",
+            params.join(", "),
+            lets.join("\n    ")
+        ));
+    }
+    for (key, (ty, variant, fields)) in &cg.enum_fields {
+        let tykey = ty.key();
+        let rty = rust_type(ty, &model.structs);
+        let eexpr = enum_expr_path(ty, model);
+        let _ = key;
+        let binders: Vec<String> = (0..fields.len()).map(|i| format!("f{i}")).collect();
+        let pat = if fields.is_empty() {
+            format!("{eexpr}::{variant}")
+        } else {
+            format!("{eexpr}::{variant}({})", binders.join(", "))
+        };
+        for (i, _) in fields.iter().enumerate() {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_field_{variant}_{i}(ptr: *const u8) -> i64 {{\n    let v = unsafe {{ &*(ptr as *const {rty}) }};\n    match v {{\n        {pat} => f{i} as *const _ as i64,\n        _ => 0,\n    }}\n}}\n\n"
+            ));
+        }
+    }
+    s
+}
+
+fn plain_method_wrappers_source(model: &Model) -> String {
+    let mut s = String::new();
+    for ((cname, mname), m) in &model.plain_methods {
+        let Some(comp) = model.components.get(cname) else {
+            continue;
+        };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = &comp.rust_name;
+        let mut params = vec!["self_ptr: *mut u8".to_string()];
+        let mut lets = Vec::new();
+        let mut call_args = Vec::new();
+        match m.self_kind {
+            crate::model::SelfKind::Ref => {
+                lets.push(format!("let s = unsafe {{ &*(self_ptr as *const {cty}) }};"));
+                call_args.push("s".to_string());
+            }
+            crate::model::SelfKind::MutRef => {
+                lets.push(format!("let s = unsafe {{ &mut *(self_ptr as *mut {cty}) }};"));
+                call_args.push("s".to_string());
+            }
+            crate::model::SelfKind::Value => {
+                lets.push(format!("let s = unsafe {{ std::ptr::read(self_ptr as *const {cty}) }};"));
+                call_args.push("s".to_string());
+            }
+            crate::model::SelfKind::None => {}
+        }
+        for (i, (_, ty)) in m.args.iter().enumerate() {
+            match ty {
+                Ty::Ref(inner) => {
+                    let rt = rust_type(inner, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                }
+                Ty::RefMut(inner) => {
+                    let rt = rust_type(inner, &model.structs);
+                    params.push(format!("arg{i}: *mut u8"));
+                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                }
+                _ => {
+                    let rt = rust_type(ty, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!("let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"));
+                }
+            }
+            call_args.push(format!("a{i}"));
+        }
+        let is_unit = matches!(m.ret, Ty::Unit);
+        if !is_unit {
+            params.push("out: *mut u8".to_string());
+        }
+        let call = format!("{cty}::{}({})", mname, call_args.join(", "));
+        let body = if is_unit {
+            format!("    {call};")
+        } else {
+            let rt = rust_type(&m.ret, &model.structs);
+            format!("    let r = {call};\n    unsafe {{ *(out as *mut {rt}) = r; }}")
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_method_{cname}_{mname}({}) {{\n{}\n{}\n}}\n\n",
+            params.join(", "),
+            lets.join("\n    "),
+            body
+        ));
+    }
+    s
+}
+
+fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
+    let mut s = String::new();
+    for (tykey, op) in &cg.struct_binops {
+        let Some(Ty::Struct(name)) = model.structs.values().find(|sd| {
+            let t = Ty::Struct(sd.name.clone());
+            &t.key() == tykey
+        }).map(|sd| Ty::Struct(sd.name.clone())) else {
+            continue;
+        };
+        let Some(sd) = model.structs.get(&name) else { continue; };
+        let rt = &sd.rust_name;
+        let sym = match op.as_str() {
+            "add" => "+",
+            "sub" => "-",
+            "mul" => "*",
+            "div" => "/",
+            "rem" => "%",
+            "bitand" => "&",
+            "bitor" => "|",
+            "bitxor" => "^",
+            "shl" => "<<",
+            "shr" => ">>",
+            _ => continue,
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ std::ptr::read(a as *const {rt}) }};\n    let b = unsafe {{ std::ptr::read(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ *(out as *mut {rt}) = v; }}\n}}\n\n"
+        ));
+    }
+    s
+}
+
+pub fn emit_crate(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, false)
+}
+
+pub fn emit_crate_tree(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, true)
+}
+
+fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<(), String> {
+    let model = if tree {
+        crate::model::parse_model_tree(model_paths)?
+    } else {
+        parse_model(model_paths)?
+    };
+    let layouts = LayoutPlan::build(&model);
+    std::fs::create_dir_all(out_dir.join("src"))
+        .map_err(|e| format!("mkdir src: {e}"))?;
+    std::fs::create_dir_all(out_dir.join("tests"))
+        .map_err(|e| format!("mkdir tests: {e}"))?;
+    let cg = codegen::emit_object(&model, &layouts, &out_dir.join("model.o"))?;
+    let stub = emit_stub(&model, &layouts, &cg)?;
+    std::fs::write(out_dir.join("src/lib.rs"), stub).map_err(|e| format!("write lib.rs: {e}"))?;
+
+    let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/ratchet")
+        .canonicalize()
+        .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+    let stdlib_path = ratchet_path
+        .parent()
+        .map(|p| p.join("ratchet-stdlib"))
+        .unwrap_or_else(|| ratchet_path.clone());
+    let cargo_toml = format!(
+        r#"[package]
+name = "retire_m0"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "retire_m0"
+path = "src/lib.rs"
+
+[dependencies]
+ratchet = {{ path = "{}" }}
+ratchet-stdlib = {{ path = "{}" }}
+
+[workspace]
+"#,
+        ratchet_path.display(),
+        stdlib_path.display()
+    );
+    std::fs::write(out_dir.join("Cargo.toml"), cargo_toml)
+        .map_err(|e| format!("write Cargo.toml: {e}"))?;
+
+    let build_rs = r#"fn main() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rerun-if-changed=model.o");
+    println!("cargo:rustc-link-arg={}/model.o", manifest_dir);
+}
+"#;
+    std::fs::write(out_dir.join("build.rs"), build_rs)
+        .map_err(|e| format!("write build.rs: {e}"))?;
+
+    let tb = tests_source(&model);
+    std::fs::write(out_dir.join("tests/m0.rs"), tb)
+        .map_err(|e| format!("write tests/m0.rs: {e}"))?;
+    Ok(())
+}
+
+fn tests_source(model: &Model) -> String {
+    let has = |n: &str| model.components.contains_key(n);
+    let mut s = String::new();
+    s.push_str("#[allow(unused_imports)]\nuse ratchet::{bind, Caller, Sim};\n");
+    s.push_str("#[allow(unused_imports)]\nuse retire_m0::*;\n\n");
+    if has("RetireSinkCL") {
+        s.push_str(
+            r#"#[test]
+fn retire_sink_m0() {
+    let mut sim = Sim::new();
+    let sink = sim.add(RetireSinkCL::construct());
+    let mut recv = Caller::<RetirePkt, ()>::unbound();
+    bind(&mut recv, &sink, RetireSinkCL::recv_ref());
+    sim.declare_external(&recv);
+    sim.elaborate().expect("elaborate");
+
+    sim.tick_with(|| {
+        assert!(recv.try_call(RetirePkt { pc: 0, result: 6, halt: false }).is_some());
+    });
+    sim.tick_with(|| {
+        assert!(recv.try_call(RetirePkt { pc: 1, result: 3, halt: true }).is_some());
+    });
+    sim.tick_with(|| {});
+
+    assert_eq!(sink.borrow().trace(), vec![(0, 6), (1, 3)]);
+    assert!(sink.borrow().halted);
+    assert_eq!(sink.borrow().count, 2);
+    assert_eq!(sink.borrow().retired_count(), 2);
+}
+
+#[test]
+#[should_panic(expected = "CL hard error: set() on a valid unconsumed Pending slot (request would be silently overwritten)")]
+fn retire_sink_m0_set_on_valid_unconsumed_faults() {
+    let mut sink = RetireSinkCL::construct();
+    sink.recv(RetirePkt { pc: 0, result: 6, halt: false });
+    sink.recv(RetirePkt { pc: 1, result: 3, halt: false });
+}
+"#,
+        );
+    }
+    if has("FetchCL") && has("SinkFetchCL") {
+        s.push_str(
+            r#"#[test]
+fn fetch_cl_issues_and_redirects() {
+    let mut sim = Sim::new();
+    let fetch = sim.add(FetchCL::construct(demo_program()));
+    let sink = sim.add(SinkFetchCL::construct());
+    bind(&mut fetch.borrow_mut().send, &sink, SinkFetchCL::recv_ref());
+    let mut redirect = Caller::<u32, ()>::unbound();
+    bind(&mut redirect, &fetch, FetchCL::redirect_ref());
+    sim.declare_external(&redirect);
+    sim.elaborate().expect("elaborate");
+
+    sim.tick();
+    assert_eq!(fetch.borrow().pc, 0);
+    assert!(fetch.borrow().pc_next.valid());
+    assert_eq!(fetch.borrow().pc_next.peek(), 1);
+    assert!(sink.borrow().got.valid());
+    assert_eq!(sink.borrow().got.peek().pc, 0);
+    assert_eq!(sink.borrow().count, 0);
+
+    sim.tick();
+    assert_eq!(fetch.borrow().pc, 1);
+    assert_eq!(fetch.borrow().issued, 1);
+    assert_eq!(sink.borrow().count, 1);
+    assert_eq!(sink.borrow().got.peek().pc, 1);
+
+    assert!(redirect.try_call(12).is_some());
+    sim.tick();
+    assert_eq!(fetch.borrow().pc, 2);
+    assert_eq!(sink.borrow().count, 2);
+    assert_eq!(fetch.borrow().pc_next.peek(), 12);
+    assert!(fetch.borrow().need_fresh_next.valid());
+    assert!(fetch.borrow().need_fresh_next.peek());
+
+    sim.tick();
+    assert_eq!(fetch.borrow().pc, 12);
+    assert!(fetch.borrow().need_fresh);
+    assert_eq!(sink.borrow().got.peek().pc, 12);
+    assert!(sink.borrow().got.peek().fresh);
+    assert!(!fetch.borrow().need_fresh_next.peek());
+}
+
+#[test]
+fn fetch_cl_halt() {
+    let mut imem = [Instr { op: Op::Addi, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; PROG_LEN];
+    imem[0] = Instr { op: Op::Halt, rd: 0, rs1: 1, rs2: 0, imm: 0, target: 0 };
+    let mut sim = Sim::new();
+    let fetch = sim.add(FetchCL::construct(imem));
+    let sink = sim.add(SinkFetchCL::construct());
+    bind(&mut fetch.borrow_mut().send, &sink, SinkFetchCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert!(!fetch.borrow().halted);
+    assert!(fetch.borrow().halted_next.valid());
+    assert!(fetch.borrow().halted_next.peek());
+    sim.tick();
+    assert!(fetch.borrow().halted);
+    assert_eq!(sink.borrow().count, 1);
+    assert_eq!(fetch.borrow().pc, 1);
+    sim.tick();
+    assert_eq!(sink.borrow().count, 1);
+    assert_eq!(fetch.borrow().pc, 1);
+}
+"#,
+        );
+    }
+    if has("FetchCL") && has("LimitedSinkFetchCL") {
+        s.push_str(
+            r#"#[test]
+fn fetch_cl_stall() {
+    let mut sim = Sim::new();
+    let fetch = sim.add(FetchCL::construct(demo_program()));
+    let sink = sim.add(LimitedSinkFetchCL::construct());
+    bind(&mut fetch.borrow_mut().send, &sink, LimitedSinkFetchCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert!(sink.borrow().got.valid());
+    sim.tick();
+    assert_eq!(sink.borrow().count, 1);
+    assert_eq!(fetch.borrow().stall_cycles, 0);
+    assert!(fetch.borrow().stall_cycles_next.valid());
+    assert_eq!(fetch.borrow().stall_cycles_next.peek(), 1);
+    sim.tick();
+    assert_eq!(fetch.borrow().stall_cycles, 1);
+    assert_eq!(fetch.borrow().pc, 1);
+    assert_eq!(fetch.borrow().stall_cycles_next.peek(), 2);
+}
+"#,
+        );
+    }
+    if has("DecodeCL") && has("SourceFetchCL") && has("SinkDecCL") {
+        s.push_str(
+            r#"#[test]
+fn decode_cl_forwards_and_holds() {
+    let mut sim = Sim::new();
+    let decode = sim.add(DecodeCL::construct());
+    let source = sim.add(SourceFetchCL::construct());
+    let sink = sim.add(SinkDecCL::construct());
+    bind(&mut decode.borrow_mut().deq_in, &source, SourceFetchCL::deq_ref());
+    bind(&mut decode.borrow_mut().send, &sink, SinkDecCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+
+    sim.tick();
+    assert_eq!(source.borrow().pc, 0);
+    assert_eq!(decode.borrow().forwarded, 0);
+    assert!(decode.borrow().forwarded_next.valid());
+    assert_eq!(decode.borrow().forwarded_next.peek(), 1);
+    assert!(sink.borrow().got.valid());
+    assert_eq!(sink.borrow().got.peek().pc, 0);
+    assert_eq!(sink.borrow().got.peek().latency, 1);
+
+    source.borrow_mut().pc = 1;
+    sim.tick();
+    assert_eq!(decode.borrow().forwarded, 1);
+    assert_eq!(sink.borrow().count, 1);
+    assert_eq!(sink.borrow().got.peek().pc, 1);
+
+    decode.borrow_mut().held.set(DecPkt {
+        pc: 99,
+        instr: Instr { op: Op::Addi, rd: 1, rs1: 0, rs2: 0, imm: 6, target: 0 },
+        fresh: true,
+        latency: 1,
+    });
+    sim.tick();
+    assert_eq!(decode.borrow().forwarded, 2);
+    assert_eq!(sink.borrow().count, 2);
+    assert_eq!(sink.borrow().got.peek().pc, 99);
+    assert!(decode.borrow().held.valid());
+    assert!(decode.borrow().held.consumed());
+    source.borrow_mut().pc = 2;
+    sim.tick();
+    assert_eq!(decode.borrow().forwarded, 3);
+    assert_eq!(sink.borrow().count, 3);
+    assert!(!decode.borrow().held.valid());
+    assert_eq!(sink.borrow().got.peek().pc, 2);
+}
+"#,
+        );
+    }
+    if has("DecodeCL") && has("SourceDivCL") && has("SinkDecCL") {
+        s.push_str(
+            r#"#[test]
+fn decode_cl_div_latency() {
+    let mut sim = Sim::new();
+    let decode = sim.add(DecodeCL::construct());
+    let source = sim.add(SourceDivCL::construct());
+    let sink = sim.add(SinkDecCL::construct());
+    bind(&mut decode.borrow_mut().deq_in, &source, SourceDivCL::deq_ref());
+    bind(&mut decode.borrow_mut().send, &sink, SinkDecCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert!(sink.borrow().got.valid());
+    assert_eq!(sink.borrow().got.peek().latency, DIV_LATENCY);
+    assert_eq!(sink.borrow().got.peek().instr.op, Op::Div);
+}
+"#,
+        );
+    }
+    if has("DecodeCL") && has("SourceFetchCL") && has("LimitedSinkDecCL") {
+        s.push_str(
+            r#"#[test]
+fn decode_cl_stall_and_hold() {
+    let mut sim = Sim::new();
+    let decode = sim.add(DecodeCL::construct());
+    let source = sim.add(SourceFetchCL::construct());
+    let sink = sim.add(LimitedSinkDecCL::construct());
+    bind(&mut decode.borrow_mut().deq_in, &source, SourceFetchCL::deq_ref());
+    bind(&mut decode.borrow_mut().send, &sink, LimitedSinkDecCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert!(sink.borrow().got.valid());
+    source.borrow_mut().pc = 1;
+    sim.tick();
+    assert_eq!(sink.borrow().count, 1);
+    assert!(decode.borrow().held.valid());
+    assert_eq!(decode.borrow().held.peek().pc, 1);
+    assert_eq!(decode.borrow().stall_cycles, 0);
+    assert!(decode.borrow().stall_cycles_next.valid());
+    assert_eq!(decode.borrow().stall_cycles_next.peek(), 1);
+    sim.tick();
+    assert_eq!(decode.borrow().stall_cycles, 1);
+    assert_eq!(decode.borrow().stall_cycles_next.peek(), 2);
+    assert!(decode.borrow().held.valid());
+    assert_eq!(decode.borrow().held.peek().pc, 1);
+}
+"#,
+        );
+    }
+    if has("PoisonGhostCL") {
+        s.push_str(
+            r#"#[test]
+fn poison_and_ghost() {
+    let mut sim = Sim::new();
+    let comp = sim.add(PoisonGhostCL::construct());
+    let mut put = Caller::<u32, ()>::unbound();
+    bind(&mut put, &comp, PoisonGhostCL::put_ref());
+    let mut get = Caller::<(), u32>::unbound();
+    bind(&mut get, &comp, PoisonGhostCL::get_ref());
+    sim.declare_external(&put);
+    sim.declare_external(&get);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| {
+        assert!(put.try_call(42).is_some());
+    });
+    sim.tick();
+    assert_eq!(comp.borrow().cell.get(), 42);
+    assert_eq!(comp.borrow().reads, 1);
+    assert_eq!(comp.borrow().hist, 1);
+    assert_eq!(get.try_call(()), Some(42));
+}
+
+#[test]
+#[should_panic(expected = "CL hard error: read of uninit state before any write (poison)")]
+fn poison_uninit_faults() {
+    let c = PoisonGhostCL::construct();
+    let _ = c.get();
+}
+"#,
+        );
+    }
+    if has("DecodeCL") && has("SourceFetchCL") && has("SinkDecCL") {
+        s.push_str(
+            r#"#[test]
+#[should_panic(expected = "attempt to add with overflow")]
+fn decode_cl_forwarded_overflow_faults() {
+    let mut sim = Sim::new();
+    let decode = sim.add(DecodeCL::construct());
+    let source = sim.add(SourceFetchCL::construct());
+    let sink = sim.add(SinkDecCL::construct());
+    bind(&mut decode.borrow_mut().deq_in, &source, SourceFetchCL::deq_ref());
+    bind(&mut decode.borrow_mut().send, &sink, SinkDecCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    decode.borrow_mut().forwarded = u64::MAX;
+    sim.tick();
+}
+"#,
+        );
+    }
+    if has("ExecuteCL") && has("SourceDecCL") && has("RetireSinkCL") && has("RedirectSinkCL") {
+        s.push_str(
+            r#"#[test]
+fn execute_cl_retires_and_writes_back() {
+    let mut sim = Sim::new();
+    let execute = sim.add(ExecuteCL::construct());
+    let source = sim.add(SourceDecCL::construct());
+    let sink = sim.add(RetireSinkCL::construct());
+    let redirect = sim.add(RedirectSinkCL::construct());
+    bind(&mut execute.borrow_mut().deq_in, &source, SourceDecCL::deq_ref());
+    bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
+    bind(&mut execute.borrow_mut().redirect, &redirect, RedirectSinkCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert_eq!(execute.borrow().completed, 0);
+    assert!(execute.borrow().regs_next.valid());
+    assert_eq!(execute.borrow().regs_next.peek()[3], 0);
+    assert!(sink.borrow().req.valid());
+    assert_eq!(sink.borrow().req.peek().pc, 0);
+    assert_eq!(sink.borrow().req.peek().result, 0);
+    assert!(!sink.borrow().req.peek().halt);
+    source.borrow_mut().pc = 1;
+    sim.tick();
+    assert_eq!(execute.borrow().completed, 1);
+    assert_eq!(sink.borrow().count, 1);
+    assert_eq!(sink.borrow().trace(), vec![(0, 0)]);
+    assert_eq!(sink.borrow().req.peek().pc, 1);
+    source.borrow_mut().pc = 2;
+    sim.tick();
+    assert_eq!(execute.borrow().completed, 2);
+    assert_eq!(sink.borrow().trace(), vec![(0, 0), (1, 0)]);
+}
+
+#[test]
+fn execute_cl_div_multicycle() {
+    let mut sim = Sim::new();
+    let execute = sim.add(ExecuteCL::construct());
+    let source = sim.add(SourceDivDecCL::construct());
+    let sink = sim.add(RetireSinkCL::construct());
+    let redirect = sim.add(RedirectSinkCL::construct());
+    bind(&mut execute.borrow_mut().deq_in, &source, SourceDivDecCL::deq_ref());
+    bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
+    bind(&mut execute.borrow_mut().redirect, &redirect, RedirectSinkCL::recv_ref());
+    execute.borrow_mut().regs[1] = 9;
+    execute.borrow_mut().regs[2] = 3;
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert!(execute.borrow().cur.valid());
+    assert_eq!(execute.borrow().cur.peek().pc, 0);
+    assert_eq!(execute.borrow().div_rem, 0);
+    assert!(execute.borrow().div_rem_next.valid());
+    assert_eq!(execute.borrow().div_rem_next.peek(), 5);
+    assert!(!sink.borrow().req.valid());
+    for expected in [5u32, 4, 3, 2] {
+        sim.tick();
+        assert_eq!(execute.borrow().div_rem, expected);
+        assert!(!sink.borrow().req.valid());
+    }
+    sim.tick();
+    assert_eq!(execute.borrow().div_rem, 1);
+    assert!(execute.borrow().cur.valid());
+    assert!(execute.borrow().cur.consumed());
+    assert!(execute.borrow().regs_next.valid());
+    assert_eq!(execute.borrow().regs_next.peek()[4], 3);
+    assert!(sink.borrow().req.valid());
+    assert_eq!(sink.borrow().req.peek().pc, 0);
+    assert_eq!(sink.borrow().req.peek().result, 3);
+    source.borrow_mut().pc = 1;
+    sim.tick();
+    assert_eq!(execute.borrow().regs[4], 3);
+    assert_eq!(sink.borrow().trace(), vec![(0, 3)]);
+    assert_eq!(execute.borrow().completed, 1);
+    assert!(execute.borrow().cur.valid());
+    assert_eq!(execute.borrow().cur.peek().pc, 1);
+}
+
+#[test]
+fn execute_cl_branch_redirects_and_flushes() {
+    let mut sim = Sim::new();
+    let execute = sim.add(ExecuteCL::construct());
+    let source = sim.add(SourceBranchDecCL::construct());
+    let sink = sim.add(RetireSinkCL::construct());
+    let redirect = sim.add(RedirectSinkCL::construct());
+    bind(&mut execute.borrow_mut().deq_in, &source, SourceBranchDecCL::deq_ref());
+    bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
+    bind(&mut execute.borrow_mut().redirect, &redirect, RedirectSinkCL::recv_ref());
+    execute.borrow_mut().regs[1] = 5;
+    execute.borrow_mut().regs[2] = 5;
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    assert!(!execute.borrow().flushing);
+    assert!(execute.borrow().flushing_next.valid());
+    assert!(execute.borrow().flushing_next.peek());
+    assert!(redirect.borrow().got.valid());
+    assert_eq!(redirect.borrow().got.peek(), 12);
+    assert!(sink.borrow().req.valid());
+    assert_eq!(sink.borrow().req.peek().pc, 0);
+    assert_eq!(sink.borrow().req.peek().result, 1);
+    assert!(!sink.borrow().req.peek().halt);
+    source.borrow_mut().sent = 1;
+    sim.tick();
+    assert!(execute.borrow().flushing);
+    assert_eq!(redirect.borrow().last, 12);
+    assert_eq!(redirect.borrow().count, 1);
+    assert_eq!(sink.borrow().trace(), vec![(0, 1)]);
+    assert_eq!(execute.borrow().dropped, 0);
+    assert!(execute.borrow().dropped_next.valid());
+    assert_eq!(execute.borrow().dropped_next.peek(), 1);
+    sim.tick();
+    assert_eq!(execute.borrow().dropped, 1);
+    assert_eq!(execute.borrow().dropped_next.peek(), 2);
+}
+
+#[test]
+#[should_panic(expected = "retire sink must always accept (its slot is consumed in COMMIT)")]
+fn execute_cl_assert_fault() {
+    let mut sim = Sim::new();
+    let execute = sim.add(ExecuteCL::construct());
+    let source = sim.add(SourceDecCL::construct());
+    let sink = sim.add(RetireSinkCL::construct());
+    let redirect = sim.add(RedirectSinkCL::construct());
+    bind(&mut execute.borrow_mut().deq_in, &source, SourceDecCL::deq_ref());
+    bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
+    bind(&mut execute.borrow_mut().redirect, &redirect, RedirectSinkCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    execute.borrow_mut().up_exec();
+    execute.borrow_mut().cur.set(DecPkt {
+        pc: 1,
+        instr: Instr { op: Op::Add, rd: 3, rs1: 1, rs2: 2, imm: 0, target: 0 },
+        fresh: true,
+        latency: 1,
+    });
+    execute.borrow_mut().up_exec();
+}
+
+#[test]
+#[should_panic(expected = "attempt to divide by zero")]
+fn execute_cl_div_zero_faults() {
+    let mut sim = Sim::new();
+    let execute = sim.add(ExecuteCL::construct());
+    let source = sim.add(SourceDecCL::construct());
+    let sink = sim.add(RetireSinkCL::construct());
+    let redirect = sim.add(RedirectSinkCL::construct());
+    bind(&mut execute.borrow_mut().deq_in, &source, SourceDecCL::deq_ref());
+    bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
+    bind(&mut execute.borrow_mut().redirect, &redirect, RedirectSinkCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    execute.borrow_mut().regs[1] = 9;
+    execute.borrow_mut().regs[2] = 0;
+    execute.borrow_mut().div_rem = 1;
+    execute.borrow_mut().cur.set(DecPkt {
+        pc: 0,
+        instr: Instr { op: Op::Div, rd: 4, rs1: 1, rs2: 2, imm: 0, target: 0 },
+        fresh: true,
+        latency: 6,
+    });
+    execute.borrow_mut().up_exec();
+}
+
+#[test]
+#[should_panic(expected = "index out of bounds: the len is 8")]
+fn execute_cl_oob_faults() {
+    let mut sim = Sim::new();
+    let execute = sim.add(ExecuteCL::construct());
+    let source = sim.add(SourceDecCL::construct());
+    let sink = sim.add(RetireSinkCL::construct());
+    let redirect = sim.add(RedirectSinkCL::construct());
+    bind(&mut execute.borrow_mut().deq_in, &source, SourceDecCL::deq_ref());
+    bind(&mut execute.borrow_mut().retire, &sink, RetireSinkCL::recv_ref());
+    bind(&mut execute.borrow_mut().redirect, &redirect, RedirectSinkCL::recv_ref());
+    sim.elaborate().expect("elaborate");
+    execute.borrow_mut().cur.set(DecPkt {
+        pc: 0,
+        instr: Instr { op: Op::Add, rd: 3, rs1: 99, rs2: 2, imm: 0, target: 0 },
+        fresh: true,
+        latency: 1,
+    });
+    execute.borrow_mut().up_exec();
+}
+"#,
+        );
+    }
+    if has("LfsrTopCL") && has("PrimLfsrCL") {
+        s.push_str(
+            r#"#[test]
+fn lfsr_generic_payload_and_pure_helper() {
+    let mut sim = Sim::new();
+    let top = LfsrTopCL::construct(&mut sim);
+    let step = top.borrow().step.clone();
+    let state_out = top.borrow().state_out.clone();
+    sim.declare_external(&step);
+    sim.declare_external(&state_out);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| {
+        assert!(step
+            .try_call(LfsrInputs {
+                seed_en: false,
+                seed: ratchet::Bits::<8>::from_u64(0),
+                en: true,
+                entropy: ratchet::Bits::<8>::from_u64(0),
+            })
+            .is_some());
+    });
+    sim.tick();
+    let mut got = None;
+    sim.tick_with(|| {
+        got = state_out.try_call(());
+    });
+    assert!(got.is_some());
+    assert_ne!(got.unwrap().to_u64(), 0);
+}
+"#,
+        );
+    }
+    if has("ParamTopCL") && has("ParamRegFileCL") {
+        s.push_str(
+            r#"#[test]
+fn param_regfile_bits_tuple_mod() {
+    let mut sim = Sim::new();
+    let top = ParamTopCL::construct(&mut sim);
+    let write8 = top.borrow().write8.clone();
+    let read8 = top.borrow().read8.clone();
+    sim.declare_external(&write8);
+    sim.declare_external(&read8);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| {
+        assert!(write8.try_call((2, ratchet::Bits::<8>::from_u64(0xab))).is_some());
+    });
+    sim.tick();
+    let mut got = None;
+    sim.tick_with(|| {
+        got = read8.try_call(2);
+    });
+    assert_eq!(got.map(|b| b.to_u64()), Some(0xab));
+}
+"#,
+        );
+    }
+    if has("BitsFifoTopCL") && has("PrimFifoSyncCL") {
+        s.push_str(
+            r#"#[test]
+fn bits_fifo_bits_and_batch() {
+    let mut sim = Sim::new();
+    let top = BitsFifoTopCL::construct(&mut sim);
+    let enq = top.borrow().enq.clone();
+    let deq = top.borrow().deq.clone();
+    let rvalid = top.borrow().rvalid.clone();
+    let rdata = top.borrow().rdata.clone();
+    let depth = top.borrow().depth.clone();
+    sim.declare_external(&enq);
+    sim.declare_external(&deq);
+    sim.declare_external(&rvalid);
+    sim.declare_external(&rdata);
+    sim.declare_external(&depth);
+    sim.elaborate().expect("elaborate");
+    sim.tick();
+    sim.tick_with(|| {
+        assert!(enq.try_call(ratchet::Bits::<8>::from_u64(0xab)).is_some());
+    });
+    sim.tick();
+    let mut valid = None;
+    let mut data = None;
+    let mut d = None;
+    sim.tick_with(|| {
+        valid = rvalid.try_call(());
+        data = rdata.try_call(());
+        d = depth.try_call(());
+    });
+    assert_eq!(valid, Some(true));
+    assert_eq!(data.map(|b| b.to_u64()), Some(0xab));
+    assert_eq!(d, Some(1));
+    let mut popped = None;
+    sim.tick_with(|| {
+        popped = deq.try_call(());
+    });
+    assert_eq!(popped.map(|b| b.to_u64()), Some(0xab));
+}
+"#,
+        );
+    }
+    if has("FifoTopCL") && has("CcFifoCL") {
+        s.push_str(
+            r#"#[test]
+fn fifo_batch_poison_drain() {
+    let mut sim = Sim::new();
+    let top = FifoTopCL::construct(&mut sim);
+    let enq = top.borrow().enq.clone();
+    let deq = top.borrow().deq.clone();
+    let peek = top.borrow().peek.clone();
+    let usage = top.borrow().usage.clone();
+    let empty = top.borrow().empty.clone();
+    sim.declare_external(&enq);
+    sim.declare_external(&deq);
+    sim.declare_external(&peek);
+    sim.declare_external(&usage);
+    sim.declare_external(&empty);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| {
+        assert!(enq.try_call(11).is_some());
+    });
+    sim.tick();
+    let mut got = None;
+    sim.tick_with(|| {
+        got = peek.try_call(());
+    });
+    assert_eq!(got, Some(11));
+    let mut popped = None;
+    sim.tick_with(|| {
+        popped = deq.try_call(());
+    });
+    assert_eq!(popped, Some(11));
+    sim.tick();
+    let mut u = None;
+    let mut e = None;
+    sim.tick_with(|| {
+        u = usage.try_call(());
+        e = empty.try_call(());
+    });
+    assert_eq!(u, Some(0));
+    assert_eq!(e, Some(true));
+}
+"#,
+        );
+    }
+    if has("ArbTopCL") && has("ArbiterCL") && has("SinkCL") {
+        s.push_str(
+            r#"#[test]
+fn arbiter_vec_while_match() {
+    let mut sim = Sim::new();
+    let top = ArbTopCL::construct(&mut sim);
+    let recv0 = top.borrow().recv0.clone();
+    let sink = top.borrow().sink.clone();
+    sim.declare_external(&recv0);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| {
+        assert!(recv0.try_call(42).is_some());
+    });
+    sim.tick();
+    assert_eq!(sink.borrow().received(), vec![42]);
+}
+"#,
+        );
+    }
+    if has("DelayTopCL") && has("DelayPipeDeqCL") {
+        s.push_str(
+            r#"#[test]
+fn delay_pipe_vec_and_while() {
+    let mut sim = Sim::new();
+    let top = DelayTopCL::construct(&mut sim);
+    let enq = top.borrow().enq.clone();
+    let deq = top.borrow().deq.clone();
+    sim.declare_external(&enq);
+    sim.declare_external(&deq);
+    sim.elaborate().expect("elaborate");
+    sim.tick_with(|| {
+        assert!(enq.try_call(7).is_some());
+    });
+    for _ in 0..3 {
+        sim.tick();
+    }
+    let mut got = None;
+    sim.tick_with(|| {
+        got = deq.try_call(());
+    });
+    assert_eq!(got, Some(7));
+}
+"#,
+        );
+    }
+    if has("TopCL") && has("BypassQueueCL") && has("IncrStage") && has("SourceCL") {
+        s.push_str(
+            r#"#[test]
+fn hierarchy_top_ticked_from_testbench_closure() {
+    let mut sim = Sim::new();
+    let top = TopCL::construct(&mut sim, 40, 3);
+    let send = top.borrow().send.clone();
+    sim.declare_external(&send);
+    sim.elaborate().expect("elaborate");
+    let mut received = Vec::new();
+    for _ in 0..20 {
+        sim.tick_with(|| {
+            if let Some(v) = send.try_call(()) {
+                received.push(v);
+            }
+        });
+        if received.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(received, vec![41, 42, 43]);
+}
+"#,
+        );
+    }
+    if has("TopPipelineCL") && has("RetireSinkCL") && has("FetchCL") && has("ExecuteCL") {
+        s.push_str(
+            r#"#[test]
+fn pipeline_end_to_end_exact_trace_and_cycles() {
+    let mut sim = Sim::new();
+    let top = TopPipelineCL::construct(&mut sim, demo_program());
+    let status = top.borrow().status.clone();
+    sim.declare_external(&status);
+    sim.elaborate().expect("pipeline elaborates");
+    let sink = top.borrow().sink.clone();
+    let fetch = top.borrow().fetch.clone();
+    let execute = top.borrow().execute.clone();
+    let mut cycles = 0u64;
+    loop {
+        cycles += 1;
+        assert!(
+            cycles <= 200,
+            "program did not retire fully within 200 cycles; trace so far: {:?}",
+            sink.borrow().trace()
+        );
+        sim.tick_with(|| {
+            let _ = status.try_call(());
+        });
+        if sink.borrow().halted {
+            break;
+        }
+    }
+    assert_eq!(
+        sink.borrow().trace(),
+        vec![
+            (0, 6), (1, 3), (2, 9), (3, 3), (4, 7), (5, 14), (6, 0), (7, 15),
+            (8, 12), (9, 1), (12, 20), (13, 23), (14, 9), (15, 9),
+        ]
+    );
+    assert_eq!(cycles, 23, "exact cycle count");
+    assert_eq!(fetch.borrow().stall_cycles, 3);
+    assert_eq!(execute.borrow().regs, [0, 20, 23, 9, 3, 7, 14, 12]);
+    assert_eq!(execute.borrow().dropped, 2);
+}
+"#,
+        );
+    }
+    s
+}

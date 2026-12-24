@@ -13,3 +13,7 @@ lean_exe differential where
 @[default_target]
 lean_exe sem_differential where
   root := `SemDifferential
+
+@[default_target]
+lean_exe corpus_differential where
+  root := `CorpusDifferential

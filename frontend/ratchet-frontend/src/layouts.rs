@@ -1,0 +1,543 @@
+#![allow(dead_code)]
+use crate::model::{Model, StructDef};
+use crate::types::Ty;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::RefCell;
+
+thread_local! {
+    static ENUM_PATHS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+pub fn set_enum_paths(paths: HashMap<String, String>) {
+    ENUM_PATHS.with(|p| *p.borrow_mut() = paths);
+}
+
+fn enum_rust_path(name: &str) -> String {
+    ENUM_PATHS.with(|p| p.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutField {
+    pub name: String,
+    pub expr: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayoutPlan {
+    pub fields: Vec<LayoutField>,
+    pub index: HashMap<String, usize>,
+    pub types: BTreeMap<String, Ty>,
+}
+
+impl LayoutPlan {
+    pub fn get(&self, key: &str) -> Option<usize> {
+        self.index.get(key).copied()
+    }
+
+    pub fn offset_of(&self, key: &str) -> i32 {
+        (self.index[key] * 8) as i32
+    }
+
+    pub fn build(model: &Model) -> Self {
+        let mut epaths: HashMap<String, String> = HashMap::new();
+        for ed in model.enums.values() {
+            epaths.insert(ed.name.clone(), ed.rust_path.clone());
+        }
+        set_enum_paths(epaths);
+        let mut types: BTreeMap<String, Ty> = BTreeMap::new();
+        let mut order: BTreeSet<String> = BTreeSet::new();
+
+        fn add_ty(ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
+            let key = ty.key();
+            if matches!(ty, Ty::Unknown | Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::CompHandle(_) | Ty::Param(_)) {
+                return;
+            }
+            if order.insert(key.clone()) {
+                types.insert(key.clone(), ty.clone());
+            }
+            match ty {
+                Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                    for t in ts {
+                        add_ty(t, types, order);
+                    }
+                }
+                Ty::Tuple(es) => {
+                    for e in es {
+                        add_ty(e, types, order);
+                    }
+                }
+                Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
+                    add_ty(e, types, order)
+                }
+                Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
+                    add_ty(a, types, order);
+                    add_ty(r, types, order);
+                }
+                _ => {}
+            }
+        }
+
+        for sd in model.structs.values() {
+            if sd.is_generic {
+                continue;
+            }
+            let ty = Ty::Struct(sd.name.clone());
+            add_ty(&ty, &mut types, &mut order);
+            for f in &sd.fields {
+                add_ty(&f.ty, &mut types, &mut order);
+            }
+        }
+        for ed in model.enums.values() {
+            if ed.is_generic {
+                continue;
+            }
+            let ty = Ty::Enum(ed.name.clone());
+            add_ty(&ty, &mut types, &mut order);
+        }
+        for c in model.components.values() {
+            if c.is_generic {
+                continue;
+            }
+            for a in &c.actions {
+                for (_, t) in &a.args {
+                    add_ty(t, &mut types, &mut order);
+                }
+                add_ty(&a.ret, &mut types, &mut order);
+            }
+        }
+        for h in model.helper_fns.values() {
+            if h.is_generic {
+                continue;
+            }
+            for (_, t) in &h.args {
+                add_ty(t, &mut types, &mut order);
+            }
+            add_ty(&h.ret, &mut types, &mut order);
+        }
+        // Option<T> is used for Caller::try_call results and local
+        // variables; include it for every type in the model plus ().
+        let snapshot: Vec<Ty> = types.values().cloned().collect();
+        for ty in snapshot {
+            add_ty(&Ty::Option(Box::new(ty)), &mut types, &mut order);
+        }
+        add_ty(&Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
+
+        let mut fields: Vec<LayoutField> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let push = |key: String, expr: String, fields: &mut Vec<LayoutField>, index: &mut HashMap<String, usize>| {
+            if index.contains_key(&key) {
+                return;
+            }
+            let idx = fields.len();
+            let name = sanitize(&key);
+            fields.push(LayoutField { name, expr });
+            index.insert(key, idx);
+        };
+
+        for (key, ty) in &types {
+            let prefix = format!("ty.{key}");
+            let rty = rust_type(ty, &model.structs);
+            match ty {
+                Ty::Unit => {
+                    push(format!("{prefix}.size"), "0usize".to_string(), &mut fields, &mut index);
+                    push(format!("{prefix}.align"), "1usize".to_string(), &mut fields, &mut index);
+                }
+                Ty::Bool => {
+                    push(format!("{prefix}.size"), "1usize".to_string(), &mut fields, &mut index);
+                    push(format!("{prefix}.align"), "1usize".to_string(), &mut fields, &mut index);
+                }
+                Ty::Int(i) => {
+                    let sz = (i.bits / 8) as usize;
+                    push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
+                    push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
+                }
+                Ty::StructInst(_, _, _) => {}
+                Ty::Struct(name) => {
+                    if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
+                        continue;
+                    }
+                    let rname = model
+                        .structs
+                        .get(name)
+                        .map(|sd| sd.rust_name.clone())
+                        .unwrap_or_else(|| name.clone());
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rname}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rname}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    if let Some(sd) = model.structs.get(name) {
+                        for f in &sd.fields {
+                            push(
+                                format!("{prefix}.f.{}.off", f.name),
+                                format!("std::mem::offset_of!({rname}, {})", f.name),
+                                &mut fields,
+                                &mut index,
+                            );
+                        }
+                    }
+                }
+                Ty::Enum(name) | Ty::EnumInst(name, _) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    if let Some(ed) = model.enums.get(name) {
+                        for (i, v) in ed.variants.iter().enumerate() {
+                            push(
+                                format!("{prefix}.v.{v}.tag"),
+                                format!("{i}usize"),
+                                &mut fields,
+                                &mut index,
+                            );
+                        }
+                    }
+                }
+                Ty::Array(elem, n) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    let len_expr = match n {
+                        crate::types::ArrayLen::Const(v) => format!("{v}usize"),
+                        crate::types::ArrayLen::Param(p) => p.clone(),
+                    };
+                    push(
+                        format!("{prefix}.len"),
+                        len_expr,
+                        &mut fields,
+                        &mut index,
+                    );
+                    let erty = rust_type(elem, &model.structs);
+                    push(
+                        format!("{prefix}.elem_size"),
+                        format!("std::mem::size_of::<{erty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.elem_align"),
+                        format!("std::mem::align_of::<{erty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::Vec(elem) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    let erty = rust_type(elem, &model.structs);
+                    push(
+                        format!("{prefix}.elem_size"),
+                        format!("std::mem::size_of::<{erty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.elem_align"),
+                        format!("std::mem::align_of::<{erty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::PendingBatch(elem, n) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    let len_expr = match n {
+                        crate::types::ArrayLen::Const(v) => format!("{v}usize"),
+                        crate::types::ArrayLen::Param(p) => p.clone(),
+                    };
+                    push(format!("{prefix}.len"), len_expr, &mut fields, &mut index);
+                    let erty = rust_type(elem, &model.structs);
+                    push(
+                        format!("{prefix}.elem_size"),
+                        format!("std::mem::size_of::<{erty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.elem_align"),
+                        format!("std::mem::align_of::<{erty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::Bits(n) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    let len_expr = match n {
+                        crate::types::ArrayLen::Const(v) => format!("{v}usize"),
+                        crate::types::ArrayLen::Param(p) => p.clone(),
+                    };
+                    push(format!("{prefix}.width"), len_expr, &mut fields, &mut index);
+                }
+                Ty::Tuple(es) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    for (i, e) in es.iter().enumerate() {
+                        let ety = rust_type(e, &model.structs);
+                        push(
+                            format!("{prefix}.f{i}.size"),
+                            format!("std::mem::size_of::<{ety}>()"),
+                            &mut fields,
+                            &mut index,
+                        );
+                        push(
+                            format!("{prefix}.f{i}.align"),
+                            format!("std::mem::align_of::<{ety}>()"),
+                            &mut fields,
+                            &mut index,
+                        );
+                    }
+                }
+                Ty::Option(elem) => {
+                    let ety = rust_type(elem, &model.structs);
+                    let align_expr = format!("__cl_max(std::mem::align_of::<{ety}>(), 8)");
+                    let size_expr = format!(
+                        "__cl_align_up({align_expr} + std::mem::size_of::<{ety}>(), {align_expr})"
+                    );
+                    push(format!("{prefix}.size"), size_expr, &mut fields, &mut index);
+                    push(format!("{prefix}.align"), align_expr.clone(), &mut fields, &mut index);
+                    push(
+                        format!("{prefix}.payload_off"),
+                        align_expr.clone(),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.payload_size"),
+                        format!("std::mem::size_of::<{ety}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.payload_align"),
+                        format!("std::mem::align_of::<{ety}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::Pending(elem) | Ty::Next(elem) | Ty::Poison(elem) | Ty::Probe(elem) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    let ety = rust_type(elem, &model.structs);
+                    push(
+                        format!("{prefix}.payload_size"),
+                        format!("std::mem::size_of::<{ety}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.payload_align"),
+                        format!("std::mem::align_of::<{ety}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    let aty = rust_type(a, &model.structs);
+                    let rty2 = rust_type(r, &model.structs);
+                    push(
+                        format!("{prefix}.arg_size"),
+                        format!("std::mem::size_of::<{aty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.arg_align"),
+                        format!("std::mem::align_of::<{aty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.ret_size"),
+                        format!("std::mem::size_of::<{rty2}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.ret_align"),
+                        format!("std::mem::align_of::<{rty2}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::CompHandle(_) => {}
+                Ty::Param(name) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{name}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{name}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => {}
+            }
+        }
+
+        LayoutPlan { fields, index, types }
+    }
+}
+
+pub fn sanitize(key: &str) -> String {
+    key.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
+    match ty {
+        Ty::Unit => "()".to_string(),
+        Ty::Bool => "bool".to_string(),
+        Ty::Int(i) => i.name(),
+        Ty::Struct(n) => structs
+            .get(n)
+            .map(|sd| sd.rust_name.clone())
+            .unwrap_or_else(|| n.clone()),
+        Ty::StructInst(n, ts, cs) => {
+            let mut parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
+            for c in cs {
+                parts.push(match c {
+                    crate::types::ArrayLen::Const(v) => v.to_string(),
+                    crate::types::ArrayLen::Param(p) => p.clone(),
+                });
+            }
+            format!("{n}<{}>", parts.join(", "))
+        }
+        Ty::Enum(n) => enum_rust_path(n),
+        Ty::EnumInst(n, ts) => {
+            let parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
+            format!("{}<{}>", enum_rust_path(n), parts.join(", "))
+        }
+        Ty::Param(n) => n.clone(),
+        Ty::Array(e, len) => {
+            let l = match len {
+                crate::types::ArrayLen::Const(n) => n.to_string(),
+                crate::types::ArrayLen::Param(p) => p.clone(),
+            };
+            format!("[{}; {}]", rust_type(e, structs), l)
+        }
+        Ty::Vec(e) => format!("Vec<{}>", rust_type(e, structs)),
+        Ty::PendingBatch(e, n) => {
+            let l = match n {
+                crate::types::ArrayLen::Const(v) => v.to_string(),
+                crate::types::ArrayLen::Param(p) => p.clone(),
+            };
+            format!("PendingBatch<{}, {}>", rust_type(e, structs), l)
+        }
+        Ty::Bits(n) => {
+            let l = match n {
+                crate::types::ArrayLen::Const(v) => v.to_string(),
+                crate::types::ArrayLen::Param(p) => p.clone(),
+            };
+            format!("Bits<{l}>")
+        }
+        Ty::Tuple(es) => {
+            let parts: Vec<String> = es.iter().map(|e| rust_type(e, structs)).collect();
+            format!("({})", parts.join(", "))
+        }
+        Ty::Option(e) => format!("Option<{}>", rust_type(e, structs)),
+        Ty::Pending(e) => format!("Pending<{}>", rust_type(e, structs)),
+        Ty::Next(e) => format!("Next<{}>", rust_type(e, structs)),
+        Ty::Poison(e) => format!("Poison<{}>", rust_type(e, structs)),
+        Ty::Probe(e) => format!("Probe<{}>", rust_type(e, structs)),
+        Ty::Caller(a, r) => format!("Caller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
+        Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
+        Ty::CompHandle(n) => format!("CompHandle<{n}>"),
+        Ty::Str => "&'static str".to_string(),
+        Ty::Ref(e) => format!("&{}", rust_type(e, structs)),
+        Ty::RefMut(e) => format!("&mut {}", rust_type(e, structs)),
+        Ty::Unknown => "()".to_string(),
+    }
+}
