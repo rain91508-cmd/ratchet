@@ -1,7 +1,7 @@
 //! Unknowns sliced proving (2026-12-24): SM-style
 //! decomposition applied to the tabled C1/C3 Unknowns
 //! (arbiter family, ExecuteCL, CrcProcessorCL, SeqPlruCL,
-//! SetAssocLruCL, GearboxCL). Pair-required z3+cvc5 at the
+//! SetAssocLruCL, GearboxCL, FpDivSqrtCL). Pair-required z3+cvc5 at the
 //! original caps (C1 20 s/query, C3 60 s/engine); a timeout
 //! is Unknown, tabled, never green. Decomposition:
 //! per-obligation-class sliced safety, cone-of-influence
@@ -198,6 +198,61 @@ fn unknowns_c1_sliced_legs() {
         .ts
         .prove_safety_sliced(&BTreeMap::new(), &[inv], &[], class_expr(&enc, "assert"));
     assert_unsat("CrcProcessorCL sliced safety[assert]", &p);
+}
+
+/// FpDivSqrtCL sliced legs (2026-12-24): slot-lifecycle
+/// was safety-Unknown both engines and BMC-6 cvc5-Unknown
+/// unsliced. Sliced, BMC-6 is UNSAT both engines (clean);
+/// sliced safety is SAT both, i.e. the auto-invariant is
+/// too weak to prove slot-lifecycle inductively — a
+/// named induction failure, not a reachable violation
+/// (BMC-6 clean sliced). div-zero/loop-bound sliced
+/// safety UNSAT both, differential against their
+/// unsliced inductive proofs.
+#[test]
+fn unknowns_fpdivsqrt_c1_sliced_legs() {
+    if !solver_gate("unknowns_fpdivsqrt_c1_sliced_legs") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("FpDivSqrtCL");
+    let inv = inv_of(&enc);
+    for class in ["div-zero", "loop-bound"] {
+        let p = enc.ts.prove_safety_sliced(
+            &BTreeMap::new(),
+            &[inv.clone()],
+            &[],
+            class_expr(&enc, class),
+        );
+        assert_unsat(&format!("FpDivSqrtCL sliced safety[{class}]"), &p);
+    }
+    let slot = class_expr(&enc, "slot-lifecycle");
+    let p = enc
+        .ts
+        .prove_safety_sliced(&BTreeMap::new(), &[inv.clone()], &[], slot);
+    assert_sat(
+        "FpDivSqrtCL sliced safety[slot-lifecycle] (auto-inv too weak)",
+        &p,
+    );
+    let p = enc.ts.bmc_sliced(6, slot);
+    assert_unsat("FpDivSqrtCL bmc6 sliced[slot-lifecycle]", &p);
+    assert!(
+        p.assignments < enc.ts.step.len() * 6,
+        "sliced assignments {} must be below unsliced step total",
+        p.assignments
+    );
+    let p = enc.ts.bmc_sliced_with_invariant(6, slot, &inv);
+    assert_unsat("FpDivSqrtCL inv-bmc6 sliced[slot-lifecycle]", &p);
+    // Negative controls: planted reachable bad is SAT
+    // sliced; planted unreachable bad is UNSAT sliced.
+    assert_sat(
+        "FpDivSqrtCL planted true bad",
+        &enc.ts.bmc_sliced(6, &Expr::Bool(true)),
+    );
+    assert_unsat(
+        "FpDivSqrtCL planted false bad",
+        &enc.ts.bmc_sliced(6, &Expr::Bool(false)),
+    );
 }
 
 /// Heavy known-Unknown legs, env-gated: recorded as
@@ -408,7 +463,8 @@ fn unknowns_c3_sliced_sweep() {
          GearboxCL:corr_r,corr_rnext,corr_io,auto_inv;\
          ExecuteCL:corr_r,corr_rnext,corr_io,auto_inv;\
          SeqPlruCL:corr_r,corr_rnext,corr_io,auto_inv,inv;\
-         SetAssocLruCL:corr_r,corr_rnext,corr_io,auto_inv,inv"
+         SetAssocLruCL:corr_r,corr_rnext,corr_io,auto_inv,inv;\
+         FpDivSqrtCL:corr_r,corr_rnext,corr_io,auto_inv"
             .to_string()
     });
     for part in targets.split(';') {

@@ -726,3 +726,20 @@ Coverage counts move: Unknown 12 -> 13, encode-refused
 1 -> 0; proven 33 and all other classes unchanged;
 total 60.
 
+
+## FpDivSqrt sliced addendum (2026-12-24)
+
+Group-sliced miter sweep for FpDivSqrtCL
+(`emit_miter_sliced`, prove depth 4 z3+cvc5 and BMC
+depth 6 z3, original 60 s/engine cap per query,
+env-gated `unknowns_c3_sliced_sweep` with FpDivSqrtCL
+now in the default targets): `corr_r`, `corr_rnext`,
+`corr_io`, and `auto_inv` slices are **Unknown,
+tabled**, every leg at the cap, under parallel load.
+No FAIL, no correspondence weakening; slice Unknowns
+are induction/bounded-search timeouts, not
+counterexamples. Coverage counts unchanged: proven
+33, Unknown 13, prove-only 2, z3-only 2, harness-only
+1, refused at miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Per-clause slices and a
+strengthened invariant are the separable follow-ups.

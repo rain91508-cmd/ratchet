@@ -527,3 +527,27 @@ violations. Simulator differential at the corpus point:
 800 cycles simulator = encoder (req/deq/busy/resp_ready,
 random op/rm/operands).
 
+
+## FpDivSqrt sliced addendum (2026-12-24)
+
+Sliced machinery applied to FpDivSqrtCL's tabled legs
+(pair-required, original 20 s/query cap;
+`unknowns_fpdivsqrt_c1_sliced_legs` in
+`unknowns_sliced.rs`). Slot-lifecycle sliced BMC-6 is
+**UNSAT both engines** (402 assignments, z3 0.061 s /
+cvc5 0.203 s; invariant-strengthened sliced BMC-6
+likewise UNSAT both) — the unsliced cvc5 BMC Unknown
+resolves sliced, so slot-lifecycle is BMC-6 clean
+pair-required. Sliced safety for slot-lifecycle is
+**SAT both engines** (17 assignments): the
+auto-invariant is too weak to prove it inductively, a
+named induction failure, not a reachable violation
+(BMC-6 clean above). div-zero and loop-bound sliced
+safety are UNSAT both, differential against their
+unsliced inductive proofs. Negative controls: planted
+true bad SAT sliced, planted false bad UNSAT sliced.
+Headline counts unchanged (the G2 classification keys
+on the unsliced safety leg): proven inductive 11,
+BMC-6 clean 35, BMC SAT genuine 1, Unknown 13,
+refused 0; total 60. Closing the induction gap needs
+a strengthened component invariant, separable.
