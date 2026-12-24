@@ -1466,6 +1466,24 @@ impl Drop for TickingGuard {
     }
 }
 
+/// Options for [`Sim::trace_fst_with_options`].
+///
+/// By default, all non-enum signals are dumped as 2-state FST variables
+/// (`two_state_non_enum = true`), while `TraceKind::Enum` remains
+/// `FstVarType::Enum`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FstTraceOptions {
+    pub two_state_non_enum: bool,
+}
+
+impl Default for FstTraceOptions {
+    fn default() -> Self {
+        Self {
+            two_state_non_enum: true,
+        }
+    }
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -3661,6 +3679,16 @@ impl Sim {
     /// is off until this is called and costs nothing while off; the
     /// file is written incrementally and flushed periodically, and
     /// closed cleanly by [`Sim::trace_finish`] or on drop.
+    /// Start dumping an FST waveform to `path` with explicit trace options.
+    pub fn trace_fst_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        exclude: &[&str],
+        options: FstTraceOptions,
+    ) -> std::io::Result<()> {
+        self.trace_fst_filtered_inner(path, exclude, options.two_state_non_enum)
+    }
+
     pub fn trace_fst(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
         self.trace_fst_filtered(path, &[])
     }
@@ -3673,6 +3701,15 @@ impl Sim {
         &mut self,
         path: impl AsRef<Path>,
         exclude: &[&str],
+    ) -> std::io::Result<()> {
+        self.trace_fst_filtered_inner(path, exclude, true)
+    }
+
+    fn trace_fst_filtered_inner(
+        &mut self,
+        path: impl AsRef<Path>,
+        exclude: &[&str],
+        two_state_non_enum: bool,
     ) -> std::io::Result<()> {
         use fst_writer::{
             FstFileType, FstInfo, FstScopeType, FstSignalType, FstVarDirection, FstVarType,
@@ -3772,10 +3809,22 @@ impl Sim {
                 header.scope(&seg, &component, scope_type).map_err(to_io)?;
             }
             let var_type = match def.kind {
-                TraceKind::Bit => FstVarType::Bit,
-                TraceKind::Signed => FstVarType::LongInt,
                 TraceKind::Enum => FstVarType::Enum,
-                TraceKind::Logic => FstVarType::Logic,
+                TraceKind::Bit => FstVarType::Bit,
+                TraceKind::Signed => {
+                    if two_state_non_enum {
+                        FstVarType::Bit
+                    } else {
+                        FstVarType::LongInt
+                    }
+                }
+                TraceKind::Logic => {
+                    if two_state_non_enum {
+                        FstVarType::Bit
+                    } else {
+                        FstVarType::Logic
+                    }
+                }
             };
             // WHAT/KDB waveform-name contract: the constructed name
             // is path + "[msb:lsb]" iff msb != lsb, so a width>1

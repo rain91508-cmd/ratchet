@@ -538,6 +538,26 @@ fn extern_decls_source(model: &Model) -> String {
     s
 }
 
+fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    if cg.compiled_helpers.is_empty() {
+        return s;
+    }
+    s.push_str("extern \"C\" {\n");
+    for (wrapper, argc) in &cg.compiled_helpers {
+        let pure = codegen::pure_fn_name(wrapper);
+        let mut params = Vec::new();
+        for i in 0..*argc {
+            params.push(format!("arg{i}: *const u8"));
+        }
+        params.push("out_ptr: *mut u8".to_string());
+        params.push("desc: *const Layouts".to_string());
+        s.push_str(&format!("    fn {pure}({}) -> i32;\n", params.join(", ")));
+    }
+    s.push_str("}\n\n");
+    s
+}
+
 fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
@@ -584,6 +604,25 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             call_args.push(format!("a{i}"));
         }
         params.push("out: *mut u8".to_string());
+        let module_prefix = match &h.module {
+            Some(m) => format!("{}_", m.trim_start_matches("crate::").replace("::", "_")),
+            None => String::new(),
+        };
+        let wname = format!("__cl_helper_{module_prefix}{}_{}", h.name, h.args.len());
+        if cg.compiled_helpers.contains_key(&wname) {
+            let pure = codegen::pure_fn_name(&wname);
+            let mut call_args: Vec<String> = (0..h.args.len())
+                .map(|i| format!("arg{i} as *const u8"))
+                .collect();
+            call_args.push("out".to_string());
+            call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
+                params = params.join(", "),
+                args = call_args.join(", "),
+            ));
+            continue;
+        }
         let path = match &h.module {
             Some(m) => format!("{m}::{}", h.name),
             None => h.name.clone(),
@@ -595,11 +634,6 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             let rt = rust_type(&h.ret, &model.structs);
             format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
         };
-        let module_prefix = match &h.module {
-            Some(m) => format!("{}_", m.trim_start_matches("crate::").replace("::", "_")),
-            None => String::new(),
-        };
-        let wname = format!("__cl_helper_{module_prefix}{}_{}", h.name, h.args.len());
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
             params = params.join(", "),
@@ -632,6 +666,21 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             call_args.push(format!("a{i}"));
         }
         params.push("out: *mut u8".to_string());
+        if cg.compiled_helpers.contains_key(&inst.wrapper_name) {
+            let pure = codegen::pure_fn_name(&inst.wrapper_name);
+            let mut call_args: Vec<String> = (0..inst.args.len())
+                .map(|i| format!("arg{i} as *const u8"))
+                .collect();
+            call_args.push("out".to_string());
+            call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
+                name = inst.wrapper_name,
+                params = params.join(", "),
+                args = call_args.join(", "),
+            ));
+            continue;
+        }
         let path = match &inst.module {
             Some(m) => format!("{m}::{}", inst.name),
             None => inst.name.clone(),
@@ -661,6 +710,37 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
 
 fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
+    s.push_str(
+        r#"#[no_mangle]
+pub extern "C" fn __cl_u128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
+    let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
+    let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
+    unsafe { *(out as *mut u128) = a.wrapping_div(b); }
+}
+
+#[no_mangle]
+pub extern "C" fn __cl_u128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
+    let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
+    let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
+    unsafe { *(out as *mut u128) = a.wrapping_rem(b); }
+}
+
+#[no_mangle]
+pub extern "C" fn __cl_i128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
+    let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
+    let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
+    unsafe { *(out as *mut i128) = a.wrapping_div(b); }
+}
+
+#[no_mangle]
+pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
+    let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
+    let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
+    unsafe { *(out as *mut i128) = a.wrapping_rem(b); }
+}
+
+"#,
+    );
     let mut widths: std::collections::BTreeSet<usize> = cg.bits_widths.clone();
     for ty in layouts.types.values() {
         if let Ty::Bits(crate::types::ArrayLen::Const(n)) = ty {
@@ -682,6 +762,12 @@ pub extern "C" fn __cl_bits_{n}_ones(out: *mut u8) {{
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_u64(v: i64, out: *mut u8) {{
     unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64(v as u64); }}
+}}
+
+#[no_mangle]
+pub extern "C" fn __cl_bits_{n}_from_u128(lo: i64, hi: i64, out: *mut u8) {{
+    let v = ((hi as u64 as u128) << 64) | (lo as u64 as u128);
+    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u128(v); }}
 }}
 
 #[no_mangle]
@@ -1497,6 +1583,84 @@ fn emit_source_item(item: &syn::Item, model: &Model, out: &mut String) -> Result
     Ok(())
 }
 
+fn patch_pure_module(
+    m: &mut syn::ItemMod,
+    path: &[String],
+    _model: &Model,
+    cg: &codegen::CodegenOutput,
+) {
+    let module_str = format!("crate::{}", path.join("::"));
+    let module_prefix = format!(
+        "{}_",
+        module_str.trim_start_matches("crate::").replace("::", "_")
+    );
+    let Some((_, items)) = &mut m.content else {
+        return;
+    };
+    for item in items.iter_mut() {
+        let syn::Item::Fn(f) = item else {
+            continue;
+        };
+        if !f.sig.generics.params.is_empty() {
+            continue;
+        }
+        let arity = f.sig.inputs.len();
+        let wname = format!("__cl_helper_{module_prefix}{}_{}", f.sig.ident, arity);
+        if !cg.compiled_helpers.contains_key(&wname) {
+            continue;
+        }
+        let pure = syn::Ident::new(&codegen::pure_fn_name(&wname), proc_macro2::Span::call_site());
+        let mut arg_exprs: Vec<String> = Vec::new();
+        let mut ok = true;
+        for input in &f.sig.inputs {
+            let syn::FnArg::Typed(pt) = input else {
+                ok = false;
+                break;
+            };
+            let syn::Pat::Ident(pi) = &*pt.pat else {
+                ok = false;
+                break;
+            };
+            let name = pi.ident.to_string();
+            match &*pt.ty {
+                syn::Type::Reference(r) if r.mutability.is_some() => {
+                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                }
+                syn::Type::Reference(_) => {
+                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                }
+                _ => {
+                    arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let args_str = if arg_exprs.is_empty() {
+            String::new()
+        } else {
+            format!("{}, ", arg_exprs.join(", "))
+        };
+        let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+        let body: syn::Block = match &f.sig.output {
+            syn::ReturnType::Default => syn::parse_quote!({
+                unsafe {
+                    crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
+                }
+            }),
+            syn::ReturnType::Type(_, ty) => syn::parse_quote!({
+                let mut out = std::mem::MaybeUninit::<#ty>::uninit();
+                unsafe {
+                    crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
+                }
+                unsafe { out.assume_init() }
+            }),
+        };
+        *f.block = body;
+    }
+}
+
 fn build_module_item(path: &[String], model: &Model) -> syn::ItemMod {
     let name = syn::Ident::new(path.last().map(|s| s.as_str()).unwrap_or("root"), proc_macro2::Span::call_site());
     let mut items: Vec<syn::Item> = Vec::new();
@@ -1609,7 +1773,12 @@ fn widen_module_vis(m: &mut syn::ItemMod) {
     }
 }
 
-fn emit_module_tree(model: &Model, path: &[String], out: &mut String) -> Result<(), String> {
+fn emit_module_tree(
+    model: &Model,
+    path: &[String],
+    out: &mut String,
+    cg: &codegen::CodegenOutput,
+) -> Result<(), String> {
     let mut children: Vec<String> = Vec::new();
     for (p, _) in &model.module_items {
         if p.len() > path.len() && p.starts_with(path) {
@@ -1659,12 +1828,13 @@ fn emit_module_tree(model: &Model, path: &[String], out: &mut String) -> Result<
                 .map_err(|e| format!("expand_pure {c}: {e}"))?;
             let mut em: syn::ItemMod = syn::parse2(expanded)
                 .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
+            patch_pure_module(&mut em, &cp, model, cg);
             widen_module_vis(&mut em);
             out.push_str(&em.to_token_stream().to_string());
             out.push_str("\n\n");
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
-            emit_module_tree(model, &cp, out)?;
+            emit_module_tree(model, &cp, out, cg)?;
             out.push_str("}\n\n");
         }
     }
@@ -1683,10 +1853,11 @@ pub fn emit_stub(
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
     out.push_str(&layout_source(layouts));
 
-    emit_module_tree(model, &[], &mut out)?;
+    emit_module_tree(model, &[], &mut out, cg)?;
 
     out.push_str(&dispatch_lookup_source(model)?);
     out.push_str(&extern_decls_source(model));
+    out.push_str(&helper_extern_decls_source(cg));
     out.push_str(&wrappers_source(layouts, model, cg));
     out.push_str(&helper_wrappers_source(model, cg));
     out.push_str(&plain_method_wrappers_source(model));
