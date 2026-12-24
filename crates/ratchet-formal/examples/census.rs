@@ -5,7 +5,7 @@ fn cfg(name: &str) -> EncodeConfig {
         .type_param("P", "u64");
     for (k, v) in [
         ("N", 4), ("DEPTH", 4), ("D", 2), ("W", 8), ("COUNT", 2),
-        ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16), ("LCM", 16),
+        ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16), ("LCM", 32),
         ("FROM", 8), ("TO", 16), ("RATIO", 2), ("PAYLOAD_DEPTH", 4),
         ("PARAM_DEPTH", 2), ("WAYS", 4), ("POLY", 0x07), ("INIT", 0),
         ("XOROUT", 0), ("XOR_OUT", 0), ("RESIDUE", 0),
@@ -23,9 +23,9 @@ fn cfg(name: &str) -> EncodeConfig {
         .config_value("limit", "16")
         .config_value("param", "0")
         .config_value("mode", "CcArbMode::RoundRobin")
-        .config_value("default_seed", "Bits::<8>::ZERO")
-        .config_value("coeffs", "Bits::<8>::ZERO")
-        .config_value("perm", "[0u16; 4]")
+        .config_value("default_seed", "Bits::<8>::from_u64(1)")
+        .config_value("coeffs", "Bits::<8>::from_u64(0xb8)")
+        .config_value("perm", "[0u16, 1, 2, 3]")
         .config_value("imem", "[Instr { op: Op::Halt, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; 16]");
     c
 }
