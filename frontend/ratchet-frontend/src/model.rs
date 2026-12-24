@@ -22,6 +22,7 @@ pub struct FieldDef {
     pub ty: Ty,
     pub class: FieldClass,
     pub probe_expr: Option<syn::Expr>,
+    pub probe_target: Option<syn::Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -230,14 +231,19 @@ fn parse_action_kind(attrs: &[syn::Attribute]) -> Option<ActionKind> {
     None
 }
 
-fn parse_probe_expr(attrs: &[syn::Attribute]) -> Option<syn::Expr> {
-    let mut out = None;
+fn parse_probe_attrs(attrs: &[syn::Attribute]) -> (Option<syn::Expr>, Option<syn::Expr>) {
+    let mut expr = None;
+    let mut target = None;
     for a in attrs {
         if a.path().is_ident("probe") {
             let _ = a.parse_nested_meta(|meta| {
                 if meta.path.is_ident("expr") {
                     if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
-                        out = Some(e);
+                        expr = Some(e);
+                    }
+                } else if meta.path.is_ident("target") {
+                    if let Ok(e) = meta.value().and_then(|v| v.parse::<syn::Expr>()) {
+                        target = Some(e);
                     }
                 } else if meta.input.peek(syn::Token![=]) {
                     let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
@@ -246,7 +252,7 @@ fn parse_probe_expr(attrs: &[syn::Attribute]) -> Option<syn::Expr> {
             });
         }
     }
-    out
+    (expr, target)
 }
 
 fn parse_self_kind(sig: &syn::Signature) -> SelfKind {
@@ -743,6 +749,7 @@ fn specialize_generic_structs(
                 ty: subst_ty(&f.ty, &type_map, &const_map),
                 class: f.class,
                 probe_expr: f.probe_expr.clone(),
+                probe_target: f.probe_target.clone(),
             })
             .collect();
         for f in &fields {
@@ -1060,11 +1067,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     break;
                 }
             };
+            let (probe_expr, probe_target) = parse_probe_attrs(&f.attrs);
             fields.push(FieldDef {
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
-                probe_expr: parse_probe_expr(&f.attrs),
+                probe_expr,
+                probe_target,
             });
         }
         if !ok {
@@ -1138,11 +1147,13 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     break;
                 }
             };
+            let (probe_expr, probe_target) = parse_probe_attrs(&f.attrs);
             fields.push(FieldDef {
                 name: fname,
                 ty,
                 class: field_class(&f.attrs),
-                probe_expr: parse_probe_expr(&f.attrs),
+                probe_expr,
+                probe_target,
             });
         }
         if !ok {
@@ -1291,26 +1302,73 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 if f.class != FieldClass::Probe {
                     continue;
                 }
-                let Some(expr) = &f.probe_expr else {
-                    continue;
-                };
                 let Ty::Probe(inner) = &f.ty else {
                     continue;
                 };
                 let aname = format!("__cl_probe_{}", f.name);
                 let ident = syn::Ident::new(&aname, proc_macro2::Span::call_site());
-                let body: syn::Block = syn::parse_quote!({ #expr });
                 let sig: syn::Signature = syn::parse_quote!(fn #ident(&self));
-                actions.push(ActionDef {
-                    name: aname,
-                    kind: ActionKind::Probe,
-                    self_kind: SelfKind::Ref,
-                    args: Vec::new(),
-                    ret: (**inner).clone(),
-                    body,
-                    vis: syn::Visibility::Inherited,
-                    sig,
-                });
+                if let Some(expr) = &f.probe_expr {
+                    let body: syn::Block = syn::parse_quote!({ #expr });
+                    actions.push(ActionDef {
+                        name: aname,
+                        kind: ActionKind::Probe,
+                        self_kind: SelfKind::Ref,
+                        args: Vec::new(),
+                        ret: (**inner).clone(),
+                        body,
+                        vis: syn::Visibility::Inherited,
+                        sig,
+                    });
+                } else if let Some(target) = &f.probe_target {
+                    let target_field = match target {
+                        syn::Expr::Field(fe) => match (&*fe.base, &fe.member) {
+                            (syn::Expr::Path(p), syn::Member::Named(n))
+                                if p.path.is_ident("self") =>
+                            {
+                                Some(n.to_string())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let Some(tname) = target_field else {
+                        continue;
+                    };
+                    let Some(tf) = sd.fields.iter().find(|x| x.name == tname) else {
+                        continue;
+                    };
+                    let tident = syn::Ident::new(&tname, proc_macro2::Span::call_site());
+                    let (body, ret) = match &tf.ty {
+                        Ty::Pending(inner) | Ty::Next(inner) => (
+                            syn::parse_quote!({
+                                if self.#tident.valid() {
+                                    Some(self.#tident.peek())
+                                } else {
+                                    None
+                                }
+                            }),
+                            Ty::Option(inner.clone()),
+                        ),
+                        Ty::Probe(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                            continue;
+                        }
+                        other => (
+                            syn::parse_quote!({ Some(self.#tident) }),
+                            Ty::Option(Box::new(other.clone())),
+                        ),
+                    };
+                    actions.push(ActionDef {
+                        name: aname,
+                        kind: ActionKind::Probe,
+                        self_kind: SelfKind::Ref,
+                        args: Vec::new(),
+                        ret,
+                        body,
+                        vis: syn::Visibility::Inherited,
+                        sig,
+                    });
+                }
             }
         }
         let synth = s_has_synth(&component_struct_items, name);
@@ -1462,6 +1520,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 ty: subst_ty(&f.ty, &type_map, &const_map),
                 class: f.class,
                 probe_expr: f.probe_expr.clone(),
+                probe_target: f.probe_target.clone(),
             })
             .collect();
         let actions: Vec<ActionDef> = gcomp

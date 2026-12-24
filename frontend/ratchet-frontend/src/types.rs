@@ -59,6 +59,7 @@ pub enum Ty {
     Unit,
     Bool,
     Int(IntTy),
+    Float(u16),
     Struct(String),
     StructInst(String, Vec<Ty>, Vec<ArrayLen>),
     Enum(String),
@@ -89,6 +90,7 @@ impl Ty {
             Ty::Unit => "unit".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Int(i) => i.name(),
+            Ty::Float(b) => format!("f{b}"),
             Ty::Struct(n) => format!("s_{n}"),
             Ty::StructInst(n, ts, cs) => {
                 let mut parts: Vec<String> = ts.iter().map(|t| t.key()).collect();
@@ -127,7 +129,7 @@ impl Ty {
     }
 
     pub fn is_scalar(&self) -> bool {
-        matches!(self, Ty::Bool | Ty::Int(_))
+        matches!(self, Ty::Bool | Ty::Int(_) | Ty::Float(_))
     }
 
     pub fn is_int(&self) -> bool {
@@ -376,7 +378,8 @@ pub fn resolve_type_with_generics(
                 "i128" => Ok(Ty::Int(IntTy::new(true, 128))),
                 "isize" => Ok(Ty::Int(IntTy::isize())),
                 "bool" => Ok(Ty::Bool),
-                "f32" | "f64" => Err(format!("float type {name} not supported in CL codegen")),
+                "f32" => Ok(Ty::Float(32)),
+                "f64" => Ok(Ty::Float(64)),
                 "char" => Err("char not supported in CL codegen".to_string()),
                 "String" | "str" => Ok(Ty::Str),
                 "Self" => {

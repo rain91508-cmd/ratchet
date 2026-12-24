@@ -152,6 +152,11 @@ impl LayoutPlan {
                     push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
                     push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
                 }
+                Ty::Float(b) => {
+                    let sz = (*b / 8) as usize;
+                    push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
+                    push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
+                }
                 Ty::StructInst(_, _, _) => {}
                 Ty::Struct(name) => {
                     if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
@@ -481,6 +486,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::Unit => "()".to_string(),
         Ty::Bool => "bool".to_string(),
         Ty::Int(i) => i.name(),
+        Ty::Float(b) => format!("f{b}"),
         Ty::Struct(n) => structs
             .get(n)
             .map(|sd| sd.rust_path.clone())

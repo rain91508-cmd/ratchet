@@ -288,6 +288,9 @@ fn cl_type(ty: &Ty) -> Result<Type, String> {
             64 => Ok(types::I64),
             _ => Err(format!("unsupported integer width {}", i.bits)),
         },
+        Ty::Float(32) => Ok(types::F32),
+        Ty::Float(64) => Ok(types::F64),
+        Ty::Float(b) => Err(format!("unsupported float width {b}")),
         _ => Err(format!("type {} is not a scalar", ty.key())),
     }
 }
@@ -297,6 +300,7 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Unit => 0,
         Ty::Bool => 1,
         Ty::Int(i) => (i.bits / 8) as usize,
+        Ty::Float(b) => (*b / 8) as usize,
         Ty::Enum(_) | Ty::EnumInst(_, _) => 8,
         Ty::StructInst(_, _, _) => 64,
         Ty::Struct(n) => model
@@ -347,6 +351,7 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
     match ty {
         Ty::Unit | Ty::Bool => 1,
         Ty::Int(i) => ((i.bits / 8) as usize).max(1),
+        Ty::Float(b) => ((*b / 8) as usize).max(1),
         Ty::Enum(_) | Ty::EnumInst(_, _) => 1,
         Ty::StructInst(_, _, _) => 8,
         Ty::Struct(n) => model
@@ -1150,6 +1155,18 @@ fn lower_lit(
                 kind: ValKind::Scalar(val),
             })
         }
+        syn::Lit::Float(f) => {
+            let ty = if f.suffix() == "f32" { Ty::Float(32) } else { Ty::Float(64) };
+            let v: f64 = f
+                .base10_parse()
+                .map_err(|e| format!("bad float literal: {e}"))?;
+            let val = if ty == Ty::Float(32) {
+                builder.ins().f32const(v as f32)
+            } else {
+                builder.ins().f64const(v)
+            };
+            Ok(Val { ty, kind: ValKind::Scalar(val) })
+        }
         syn::Lit::Str(_) => Ok(Val {
             ty: Ty::Str,
             kind: ValKind::Unit,
@@ -1635,6 +1652,19 @@ fn lower_binary(
                     &[lp, rp, out_addr],
                 )?;
                 return Ok(Val { ty: l.ty.clone(), kind: ValKind::Addr(out_addr) });
+            }
+            if let Ty::Float(_) = &l.ty {
+                let r = lower_expr(builder, module, shared, state, &b.right, Some(&l.ty))?;
+                let lv = load_scalar(builder, &l)?;
+                let rv = load_scalar(builder, &r)?;
+                let v = match b.op {
+                    syn::BinOp::Add(_) => builder.ins().fadd(lv, rv),
+                    syn::BinOp::Sub(_) => builder.ins().fsub(lv, rv),
+                    syn::BinOp::Mul(_) => builder.ins().fmul(lv, rv),
+                    syn::BinOp::Div(_) => builder.ins().fdiv(lv, rv),
+                    _ => return Err("unsupported float arithmetic op".to_string()),
+                };
+                return Ok(Val { ty: l.ty.clone(), kind: ValKind::Scalar(v) });
             }
             let rty = if l.ty.is_int() {
                 l.ty.clone()
@@ -2704,6 +2734,14 @@ fn lower_method_call(
     let recv = lower_expr(builder, module, shared, state, &m.receiver, None)?;
     if recv.ty.is_int() {
         return lower_int_method(builder, module, shared, state, &recv, m, &method);
+    }
+    if let Ty::Float(_) = &recv.ty {
+        if method == "sqrt" {
+            let v = load_scalar(builder, &recv)?;
+            let out = builder.ins().sqrt(v);
+            return Ok(Val { ty: recv.ty.clone(), kind: ValKind::Scalar(out) });
+        }
+        return Err(format!("unsupported float method `{method}`"));
     }
     let recv_addr = match &recv.kind {
         ValKind::Addr(a) => *a,
