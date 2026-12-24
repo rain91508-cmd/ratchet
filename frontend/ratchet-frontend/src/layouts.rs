@@ -60,7 +60,7 @@ impl LayoutPlan {
                 types.insert(key.clone(), ty.clone());
             }
             match ty {
-                Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::Array(e, _) | Ty::Slice(e) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
                 Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
                     for t in ts {
                         add_ty(t, types, order);
@@ -471,7 +471,7 @@ impl LayoutPlan {
                         &mut index,
                     );
                 }
-                Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => {}
+                Ty::Slice(_) | Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => {}
             }
         }
 
@@ -522,6 +522,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
             };
             format!("[{}; {}]", rust_type(e, structs), l)
         }
+        Ty::Slice(e) => format!("[{}]", rust_type(e, structs)),
         Ty::Vec(e) => format!("Vec<{}>", rust_type(e, structs)),
         Ty::PendingBatch(e, n) => {
             let l = match n {

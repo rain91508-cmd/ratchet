@@ -67,6 +67,7 @@ pub enum Ty {
     EnumInst(String, Vec<Ty>),
     Param(String),
     Array(Box<Ty>, ArrayLen),
+    Slice(Box<Ty>),
     Vec(Box<Ty>),
     PendingBatch(Box<Ty>, ArrayLen),
     Bits(ArrayLen),
@@ -107,6 +108,7 @@ impl Ty {
             }
             Ty::Param(n) => format!("param_{n}"),
             Ty::Array(e, n) => format!("a_{}_{}", e.key(), n.key()),
+            Ty::Slice(e) => format!("sl_{}", e.key()),
             Ty::Vec(e) => format!("v_{}", e.key()),
             Ty::PendingBatch(e, n) => format!("b_{}_{}", e.key(), n.key()),
             Ty::Bits(n) => format!("bits_{}", n.key()),
@@ -343,6 +345,17 @@ pub fn resolve_type_with_generics(
                                             ordered_args.push((true, Ty::Unit, len));
                                             continue;
                                         }
+                                        if let Some(v) = consts.get(&id) {
+                                            if !type_params.contains(&id)
+                                                && !structs.contains(&id)
+                                                && !enums.contains(&id)
+                                            {
+                                                let len = ArrayLen::Const(*v as usize);
+                                                const_args.push(len.clone());
+                                                ordered_args.push((true, Ty::Unit, len));
+                                                continue;
+                                            }
+                                        }
                                     }
                                 }
                                 let ty = resolve_type_with_generics(t, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
@@ -533,6 +546,10 @@ pub fn resolve_type_with_generics(
             };
             Ok(Ty::Array(Box::new(elem), len))
         }
+        syn::Type::Slice(s) => {
+            let elem = resolve_type_with_generics(&s.elem, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
+            Ok(Ty::Slice(Box::new(elem)))
+        }
         syn::Type::Tuple(t) => {
             if t.elems.is_empty() {
                 Ok(Ty::Unit)
@@ -621,6 +638,27 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &HashMap<String, i128>) -> Resul
         syn::Expr::Paren(p) => eval_const_int(&p.expr, consts),
         syn::Expr::Group(g) => eval_const_int(&g.expr, consts),
         syn::Expr::Cast(c) => eval_const_int(&c.expr, consts),
+        syn::Expr::Block(b) => {
+            if let Some(syn::Stmt::Expr(e, None)) = b.block.stmts.last() {
+                eval_const_int(e, consts)
+            } else {
+                Err("unsupported const block".to_string())
+            }
+        }
+        syn::Expr::If(i) => {
+            let c = eval_const_int(&i.cond, consts)?;
+            if c != 0 {
+                if let Some(syn::Stmt::Expr(e, None)) = i.then_branch.stmts.last() {
+                    eval_const_int(e, consts)
+                } else {
+                    Err("unsupported const if branch".to_string())
+                }
+            } else if let Some((_, e)) = &i.else_branch {
+                eval_const_int(e, consts)
+            } else {
+                Err("const if without else".to_string())
+            }
+        }
         _ => Err(format!(
             "unsupported const expr: {}",
             quote::quote!(#expr)

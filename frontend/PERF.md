@@ -69,3 +69,25 @@ Full stdlib warm stage breakdown:
 - Cache metadata I/O is bypassed on no-op emits; incremental edits still read
   the per-function metadata and regenerate the stub (~0.6 s release for a
   one-action edit on full stdlib).
+
+## Nova O3Core benchmark
+
+Measured 2026-12-24 against Nova at `87e5a00` (`src/lib.rs` full tree and a
+CL-only root). Rustc baseline uses Nova's pinned Rust 1.100.1.
+
+| Workload | Clean | Warm |
+|---|---:|---:|
+| Nova full `emit-tree` | 0.90 s | 0.035 s |
+| Nova CL-only `emit-tree` | 0.95 s | 0.036 s |
+| rustc `cargo test --test o3_core --no-run` (clean, incl. deps) | 77 s | - |
+| rustc incremental after touching `src/cl/o3_core.rs` | 60 s | - |
+
+Full Nova clean stage breakdown: parse 0.25 s, layouts 0.01 s, codegen
+0.15 s, stub 0.40 s.
+
+The generated stub is not yet green for Nova: `cargo check` on the CL-only
+stub reports 291 errors (369 for the full tree). The main blockers are generic
+component instantiation through type aliases and nested const parameters,
+duplicate type/const names across modules, private field widening, and
+const-wrapper qualification. The emit timings above are therefore frontend
+emit speed only, not an end-to-end compiled O3Core.

@@ -673,7 +673,11 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
@@ -736,7 +740,11 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
@@ -792,6 +800,18 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
 
 fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
+    for c in &model.const_items {
+        let name = c.ident.to_string();
+        let Some(cd) = model.consts.get(&name) else { continue; };
+        if cd.ty.is_scalar() {
+            continue;
+        }
+        let rt = rust_type(&cd.ty, &model.structs);
+        let path = model.const_paths.get(&name).cloned().unwrap_or_else(|| name.clone());
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_const_{name}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rt}) = {path}; }}\n}}\n\n"
+        ));
+    }
     s.push_str(
         r#"#[no_mangle]
 pub extern "C" fn __cl_u128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
@@ -2317,7 +2337,11 @@ fn plain_method_wrappers_source(model: &Model) -> String {
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
                 }
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);

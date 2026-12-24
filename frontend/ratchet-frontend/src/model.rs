@@ -154,6 +154,7 @@ pub struct Model {
     pub structs: BTreeMap<String, StructDef>,
     pub enums: BTreeMap<String, EnumDef>,
     pub consts: BTreeMap<String, ConstDef>,
+    pub const_paths: BTreeMap<String, String>,
     pub components: BTreeMap<String, ComponentDef>,
     pub instantiations: Vec<Instantiation>,
     pub payload_struct_items: Vec<syn::ItemStruct>,
@@ -441,6 +442,7 @@ pub fn subst_ty(
                 .collect(),
         ),
         Ty::Option(e) => Ty::Option(Box::new(subst_ty(e, type_map, const_map))),
+        Ty::Slice(e) => Ty::Slice(Box::new(subst_ty(e, type_map, const_map))),
         Ty::Vec(e) => Ty::Vec(Box::new(subst_ty(e, type_map, const_map))),
         Ty::PendingBatch(e, n) => {
             let e2 = subst_ty(e, type_map, const_map);
@@ -487,6 +489,7 @@ fn ty_refs_missing(ty: &Ty, supported: &HashSet<String>) -> bool {
             !supported.contains(n) || ts.iter().any(|t| ty_refs_missing(t, supported))
         }
         Ty::Array(e, _)
+        | Ty::Slice(e)
         | Ty::Vec(e)
         | Ty::PendingBatch(e, _)
         | Ty::Option(e)
@@ -617,6 +620,7 @@ fn collect_struct_insts_ty(ty: &Ty, out: &mut Vec<(String, Vec<Ty>, Vec<ArrayLen
             }
         }
         Ty::Array(e, _)
+        | Ty::Slice(e)
         | Ty::Vec(e)
         | Ty::PendingBatch(e, _)
         | Ty::Option(e)
@@ -672,6 +676,7 @@ pub fn rewrite_ty_struct_insts(ty: &Ty, structs: &BTreeMap<String, StructDef>) -
             Ty::Struct(mangled)
         }
         Ty::Array(e, l) => Ty::Array(Box::new(rewrite_ty_struct_insts(e, structs)), l.clone()),
+        Ty::Slice(e) => Ty::Slice(Box::new(rewrite_ty_struct_insts(e, structs))),
         Ty::Vec(e) => Ty::Vec(Box::new(rewrite_ty_struct_insts(e, structs))),
         Ty::PendingBatch(e, l) => {
             Ty::PendingBatch(Box::new(rewrite_ty_struct_insts(e, structs)), l.clone())
@@ -937,6 +942,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
     let mut struct_items: Vec<syn::ItemStruct> = Vec::new();
     let mut enum_items: Vec<syn::ItemEnum> = Vec::new();
     let mut const_items: Vec<syn::ItemConst> = Vec::new();
+    let mut const_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut type_items: Vec<syn::ItemType> = Vec::new();
     let mut plain_fns: Vec<syn::ItemFn> = Vec::new();
     let inline_mods: Vec<syn::ItemMod> = Vec::new();
@@ -966,7 +972,16 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 item_paths.entry(name).or_insert_with(|| path.clone());
                 enum_items.push(e.clone());
             }
-            syn::Item::Const(c) => const_items.push(c.clone()),
+            syn::Item::Const(c) => {
+                let cname = c.ident.to_string();
+                let cpath = if path.is_empty() {
+                    cname.clone()
+                } else {
+                    format!("crate::{}::{}", path.join("::"), cname)
+                };
+                const_paths.insert(cname, cpath);
+                const_items.push(c.clone());
+            }
             syn::Item::Type(t) => type_items.push(t.clone()),
             syn::Item::Fn(f) => {
                 if has_attr(&f.attrs, "spec") {
@@ -2158,6 +2173,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
         structs,
         enums,
         consts,
+        const_paths,
         components,
         instantiations,
         payload_struct_items: supported_struct_items,
