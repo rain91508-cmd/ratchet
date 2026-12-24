@@ -521,3 +521,19 @@ arguments / duplicated, axiom on non-callee / without
 ensures / bad listing name, action-only marker at a
 caller site, internal bound-callee discharge in a
 hierarchy top.
+
+## Tier 3 spike (Lean) — 2026-12-23
+
+BypassQueueCL count invariant end-to-end in Lean
+(formal-lean/, Lean 4.37.1 core only): semantics slice
+differentially gated three-way (simulator = encoder =
+Lean step, 9,626 cycles, N=2 and N=4), QueueInvariant
+spec definition, enq/deq contract VCs in C2 form,
+kernel-checked proof generic in capacity n, axioms
+propext/Classical.choice/Quot.sound only. SMT
+cross-check of same invariant/contracts PASS
+pair-required. No corpus verdict changes; no CI job
+(deferred ruling); check via formal-lean/check.sh
+skip-with-lines. Verdict/measurement/re-price
+(20-40 pw meaningful coverage):
+docs/FORMAL_TIER3_SPIKE.md.

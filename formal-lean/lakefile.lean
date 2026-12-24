@@ -1,0 +1,11 @@
+import Lake
+open Lake DSL
+
+package «ratchet-formal-lean» where
+
+@[default_target]
+lean_lib RatchetFormalLean where
+
+@[default_target]
+lean_exe differential where
+  root := `Differential
