@@ -374,6 +374,9 @@ enum MethodKind {
     Once,
     Commit,
     Pure,
+    /// `#[latency(N, pipelined|multicycle)]` pure compute
+    /// function turned ready/valid unit (spec latency).
+    Latency,
 }
 
 struct Deriver {
@@ -595,6 +598,13 @@ const READ_METHODS: &[&str] = &[
     // `checked_pow` etc. Float `abs` is lost with the name (the
     // whitelist is name-based): spell `if x < 0.0 { -x } else { x }`.
     "min", "max", "clamp", "signum", "is_positive", "is_negative",
+    // float math for latency compute / pure helpers: IEEE
+    // deterministic value methods (sqrt exact; transcendentals
+    // host libm in sim, substitution obligation in synth).
+    "sqrt", "floor", "ceil", "round", "trunc", "fract", "mul_add",
+    "powi", "powf", "exp", "exp2", "ln", "log2", "log10", "sin",
+    "cos", "tan", "is_nan", "is_infinite", "is_finite", "to_bits",
+    "from_bits",
     "unsigned_abs", "abs_diff",
     "ilog2", "count_ones", "count_zeros", "leading_zeros",
     "trailing_zeros", "rotate_left", "rotate_right", "swap_bytes",
@@ -1217,6 +1227,7 @@ impl Deriver {
                     match self.method_kinds.get(&op) {
                         Some(MethodKind::Callee)
                         | Some(MethodKind::Once)
+                        | Some(MethodKind::Latency)
                         | Some(MethodKind::Commit) => {
                             self.errors.push(Error::new_spanned(
                                 expr,
@@ -1306,10 +1317,13 @@ impl Deriver {
                         "get" | "is_init" => {
                             Derived::push_unique(&mut self.d.gets, (field, elem));
                         }
-                        "call" | "try_call" | "rdy" => {
+                        "call" | "try_call" | "rdy" | "resp_valid" | "resp"
+                        | "try_resp" => {
                             let form = match op.as_str() {
                                 "call" => "Call",
                                 "try_call" => "TryCall",
+                                "resp_valid" => "RespValid",
+                                "resp" | "try_resp" => "Resp",
                                 _ => "Rdy",
                             };
                             let entry = (field, elem, form);
@@ -2096,7 +2110,7 @@ fn const_accessor_copy(ty: &Type, generic_params: &[String]) -> Option<bool> {
     const NEVER: &[&str] = &[
         "Vec", "String", "Box", "Rc", "Arc", "Weak", "RefCell", "Cell", "UnsafeCell",
         "OnceCell", "Mutex", "RwLock", "HashMap", "BTreeMap", "HashSet", "BTreeSet",
-        "CompHandle", "Caller", "ContractCaller", "MethodRef", "Pending", "PendingBatch", "Next",
+        "CompHandle", "Caller", "ContractCaller", "MethodRef", "LatencyCaller", "LatencyMethodRef", "Pending", "PendingBatch", "Next",
         "Poison",
     ];
     match ty {
@@ -2175,7 +2189,7 @@ fn const_cfg_never(ty: &Type) -> bool {
     const NEVER: &[&str] = &[
         "Vec", "String", "Box", "Rc", "Arc", "Weak", "RefCell", "Cell", "UnsafeCell",
         "OnceCell", "Mutex", "RwLock", "HashMap", "BTreeMap", "HashSet", "BTreeSet",
-        "CompHandle", "Caller", "ContractCaller", "MethodRef", "Pending", "PendingBatch", "Next",
+        "CompHandle", "Caller", "ContractCaller", "MethodRef", "LatencyCaller", "LatencyMethodRef", "Pending", "PendingBatch", "Next",
         "Poison",
     ];
     ty.to_token_stream()
@@ -2241,7 +2255,7 @@ fn banned_type_in(tokens: &TokenStream2) -> Option<String> {
 /// `call`/`try_call`/`rdy` through a `#[caller]` field. Exact ident
 /// tokens only; an alias hiding one is the driver/elaboration
 /// backstop's job (resolved types / registration probe).
-const HANDLE_TYPES: &[&str] = &["CompHandle", "Caller", "ContractCaller", "MethodRef"];
+const HANDLE_TYPES: &[&str] = &["CompHandle", "Caller", "ContractCaller", "MethodRef", "LatencyCaller", "LatencyMethodRef"];
 
 fn handle_types_in(tokens: &TokenStream2) -> Vec<String> {
     fn scan(ts: &TokenStream2, out: &mut Vec<String>) {
@@ -3291,7 +3305,7 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Caller => wiring
                     .iter()
                     .any(|w| w == "CompHandle" || w == "MethodRef"),
-                FieldClassKind::Plain => wiring.iter().any(|w| w == "Caller" || w == "ContractCaller"),
+                FieldClassKind::Plain => wiring.iter().any(|w| w == "Caller" || w == "ContractCaller" || w == "LatencyCaller"),
                 FieldClassKind::State
                 | FieldClassKind::Pending
                 | FieldClassKind::Next
@@ -3477,7 +3491,12 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             FieldClassKind::Caller => {
                 // Contract-typed caller (§3 API/impl, Q3) constructs
                 // through its own unbound(); signature Caller as before.
-                let ctor = if type_head_name(&f.ty) == "ContractCaller"
+                let ctor = if type_head_name(&f.ty) == "LatencyCaller"
+                    || (shape != ShapeKind::Single
+                        && f.ty.to_token_stream().to_string().contains("LatencyCaller"))
+                {
+                    quote!(::ratchet::LatencyCaller::unbound())
+                } else if type_head_name(&f.ty) == "ContractCaller"
                     || (shape != ShapeKind::Single
                         && f.ty.to_token_stream().to_string().contains("ContractCaller"))
                 {
@@ -3691,7 +3710,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
         let n = &f.name;
         let fname = f.name.to_string();
-        let contract = f.ty.to_token_stream().to_string().contains("ContractCaller");
+        let contract = f.ty.to_token_stream().to_string().contains("ContractCaller")
+            || f.ty.to_token_stream().to_string().contains("LatencyCaller");
         match shape_of(&f.ty) {
             ShapeKind::Single => {
                 let cell = if contract {
@@ -4073,6 +4093,70 @@ struct CalleeArgs {
     family: bool,
 }
 
+/// Parse `#[latency(N, pipelined|multicycle)]`. Named errors:
+/// latency 0, missing/non-literal cycles, missing variant,
+/// unknown variant.
+fn parse_latency_attr(attr: &Attribute) -> syn::Result<(u32, String)> {
+    let tokens = match &attr.meta {
+        syn::Meta::List(l) => l.tokens.clone(),
+        _ => {
+            return Err(Error::new_spanned(
+                attr,
+                "latency: expected #[latency(N, pipelined)] or #[latency(N, multicycle)] (named refusal)",
+            ))
+        }
+    };
+    let parts: Vec<String> = tokens
+        .to_string()
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(Error::new_spanned(
+            attr,
+            "latency: missing cycle count; expected #[latency(N, pipelined|multicycle)] with N >= 1 (named refusal)",
+        ));
+    }
+    let cycles: u32 = parts[0].parse().map_err(|_| {
+        Error::new_spanned(
+            attr,
+            format!(
+                "latency: cycle count `{}` is not an integer literal; expected #[latency(N, pipelined|multicycle)] (named refusal)",
+                parts[0]
+            ),
+        )
+    })?;
+    if cycles == 0 {
+        return Err(Error::new_spanned(
+            attr,
+            "latency: cycle count 0 is not a latency unit; use a plain #[callee] for same-cycle return (named refusal)",
+        ));
+    }
+    if parts.len() < 2 {
+        return Err(Error::new_spanned(
+            attr,
+            "latency: missing variant; expected #[latency(N, pipelined)] or #[latency(N, multicycle)] (named refusal)",
+        ));
+    }
+    let variant = parts[1].clone();
+    if variant != "pipelined" && variant != "multicycle" {
+        return Err(Error::new_spanned(
+            attr,
+            format!(
+                "latency: unknown variant `{variant}`; expected pipelined or multicycle (named refusal)"
+            ),
+        ));
+    }
+    if parts.len() > 2 {
+        return Err(Error::new_spanned(
+            attr,
+            "latency: too many arguments; expected #[latency(N, pipelined|multicycle)] (named refusal)",
+        ));
+    }
+    Ok((cycles, variant))
+}
+
 
 pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
     expand_impl_with(item_impl, &[])
@@ -4099,6 +4183,7 @@ pub fn expand_impl_with(
                     Some("callee") => kind = MethodKind::Callee,
                     Some("once") => kind = MethodKind::Once,
                     Some("commit") => kind = MethodKind::Commit,
+                    Some("latency") => kind = MethodKind::Latency,
                     _ => {}
                 }
             }
@@ -4129,10 +4214,15 @@ pub fn expand_impl_with(
 
         // Parse class attribute arguments; strip class attrs.
         let mut callee_args = CalleeArgs { guard: None, vis: None, family: false };
+        let mut latency_args: Option<(u32, String)> = None;
+        let mut latency_misuse = false;
         let mut kept_attrs: Vec<Attribute> = Vec::new();
         for attr in &m.attrs {
             match attr_ident(attr).as_deref() {
                 Some("callee") => {
+                    if m.attrs.iter().any(|a| attr_ident(a).as_deref() == Some("latency")) {
+                        latency_misuse = true;
+                    }
                     for (key, value) in parse_attr_args(attr)? {
                         match key.to_string().as_str() {
                             "rdy" => {
@@ -4158,7 +4248,17 @@ pub fn expand_impl_with(
                         }
                     }
                 }
-                Some("once") | Some("commit") => {}
+                Some("latency") => {
+                    match parse_latency_attr(attr) {
+                        Ok(v) => latency_args = Some(v),
+                        Err(e) => errors.push(e),
+                    }
+                }
+                Some("once") | Some("commit") => {
+                    if m.attrs.iter().any(|a| attr_ident(a).as_deref() == Some("latency")) {
+                        latency_misuse = true;
+                    }
+                }
                 Some("requires") | Some("ensures") => {
                     // Formal contract attribute (C2): census-
                     // validated here, stripped from the emitted
@@ -4166,7 +4266,7 @@ pub fn expand_impl_with(
                     // source text and re-validates against the
                     // encoded leaf census.
                     let ckind = attr_ident(attr).unwrap();
-                    if kind != MethodKind::Callee {
+                    if kind != MethodKind::Callee && kind != MethodKind::Latency {
                         errors.push(Error::new_spanned(
                             attr,
                             format!(
@@ -4385,6 +4485,49 @@ pub fn expand_impl_with(
         deriver.finalize(guard_derived.as_ref());
         errors.extend(deriver.errors);
         let derived = deriver.d;
+        // Latency unit validation: pure compute function only.
+        if kind == MethodKind::Latency {
+            if latency_misuse {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "latency: #[latency(..)] on `{mname_str}` combined with #[callee]/#[once]/#[commit]; a latency unit is a pure compute function, not an action (named refusal)"
+                    ),
+                ));
+            }
+            let receiver_mut = m.sig.inputs.iter().next().is_some_and(|a| match a {
+                syn::FnArg::Receiver(r) => r.mutability.is_some(),
+                _ => false,
+            });
+            if receiver_mut {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "latency: `{mname_str}` takes &mut self; a latency compute function is pure (&self, reads only) (named refusal)"
+                    ),
+                ));
+            }
+            if matches!(m.sig.output, syn::ReturnType::Default) {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "latency: `{mname_str}` returns (); a latency unit must return the response value (named refusal)"
+                    ),
+                ));
+            }
+            if !derived.field_writes.is_empty()
+                || !derived.helper_mut.is_empty()
+                || derived.has_slot_ops()
+                || !derived.ghost_updates.is_empty()
+            {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "latency: compute function `{mname_str}` writes fields or touches pending/next/caller storage; latency compute is pure, evaluated at accept (named refusal)"
+                    ),
+                ));
+            }
+        }
         // Tier 2 ghost updates live at named schedule points:
         // callee/once/commit bodies only, never a guard (a
         // pure test) or a pure helper (no schedule point).
@@ -4560,12 +4703,12 @@ pub fn expand_impl_with(
         // are free there (SV function), so only callee/once/commit
         // bodies are scanned for findings; div/mod sites are
         // collected from all three action kinds.
-        let synth_scan = if kind == MethodKind::Pure {
+        let synth_scan = if kind == MethodKind::Pure || kind == MethodKind::Latency {
             SynthScan::default()
         } else {
             synth_scan(&mname_str, &m.block, callee_args.guard.as_ref())
         };
-        if kind != MethodKind::Pure {
+        if kind != MethodKind::Pure && kind != MethodKind::Latency {
             for (i, finding) in synth_scan.findings.iter().enumerate() {
                 let cname = format_ident!(
                     "__CL_SYNTH_{}_{}",
@@ -4627,7 +4770,7 @@ pub fn expand_impl_with(
             MethodKind::Callee => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_callee)]),
             MethodKind::Once => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_once)]),
             MethodKind::Commit => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::action_commit)]),
-            MethodKind::Pure => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::pure)]),
+            MethodKind::Pure | MethodKind::Latency => syn::parse_quote!(#[cfg_attr(ratchet_driver, ratchet_cl::pure)]),
         };
         m_out.attrs.push(marker);
         let mut ref_stmts = derived.descriptor_ref_stmts();
@@ -4639,7 +4782,117 @@ pub fn expand_impl_with(
                 #orig_block
             });
         }
-        out_methods.push(m_out.to_token_stream());
+        if kind == MethodKind::Latency {
+            // Compute function renamed; accept/resp inherent
+            // methods + LatencyMethodRef generated. Queue state
+            // is created at registration (see registration arm).
+            let compute_name = format_ident!("__cl_latency_{}_compute", mname_str);
+            let mut compute_out = m_out.clone();
+            compute_out.sig.ident = compute_name.clone();
+            out_methods.push(compute_out.to_token_stream());
+            let arg_idents: Vec<&Ident> = args.iter().map(|(i, _)| i).collect();
+            let arg_decls: Vec<TokenStream2> = args
+                .iter()
+                .map(|(i, t)| quote!(#i: #t))
+                .collect();
+            let arg_ty_lat: TokenStream2 = match args.len() {
+                0 => quote!(()),
+                1 => {
+                    let t = &args[0].1;
+                    quote!(#t)
+                }
+                _ => {
+                    let tys: Vec<&Type> = args.iter().map(|(_, t)| t).collect();
+                    quote!((#(#tys),*))
+                }
+            };
+            let call_exprs: Vec<TokenStream2> = match args.len() {
+                0 => Vec::new(),
+                1 => vec![quote!(__args)],
+                _ => (0..args.len())
+                    .map(|i| {
+                        let idx = syn::Index::from(i);
+                        quote!(__args.#idx)
+                    })
+                    .collect(),
+            };
+            let resp_valid_name = format_ident!("{}_resp_valid", mname_str);
+            let resp_name = format_ident!("{}_resp", mname_str);
+            let ref_name = format_ident!("{}_ref", mname_str);
+            let (cycles, variant) = latency_args
+                .clone()
+                .unwrap_or((1, "pipelined".to_string()));
+            let kind_ident = if variant == "pipelined" {
+                format_ident!("Pipelined")
+            } else {
+                format_ident!("Multicycle")
+            };
+            out_methods.push(quote!(
+                /// Latency accept (generated): evaluate compute at
+                /// accept, enqueue result for resp in N cycles.
+                pub fn #mname(&mut self, #(#arg_decls),*) {
+                    let __result = self.#compute_name(#(#arg_idents),*);
+                    ::ratchet::latency::latency_state::<#ret_ty>(
+                        self as *const Self as usize,
+                        #mname_str,
+                    )
+                    .borrow_mut()
+                    .accept(__result);
+                }
+                pub fn #resp_valid_name(&self) -> bool {
+                    ::ratchet::latency::latency_state::<#ret_ty>(
+                        self as *const Self as usize,
+                        #mname_str,
+                    )
+                    .borrow()
+                    .resp_valid()
+                }
+                pub fn #resp_name(&mut self) -> #ret_ty {
+                    ::ratchet::latency::latency_state::<#ret_ty>(
+                        self as *const Self as usize,
+                        #mname_str,
+                    )
+                    .borrow_mut()
+                    .resp()
+                }
+                pub fn #ref_name() -> ::ratchet::LatencyMethodRef<Self, #arg_ty_lat, #ret_ty> {
+                    let summary = {
+                        let mut __s = ::ratchet::Summary::new();
+                        __s.field_writes.push(
+                            ::ratchet::latency::LatencyInfo::state_field(#mname_str),
+                        );
+                        __s
+                    };
+                    ::ratchet::LatencyMethodRef::new(
+                        #mname_str,
+                        ::ratchet::LatencyInfo {
+                            cycles: #cycles,
+                            kind: ::ratchet::LatencyKind::#kind_ident,
+                        },
+                        summary,
+                        ::std::rc::Rc::new(|rc| {
+                            let __addr = &*rc.borrow() as *const Self as usize;
+                            ::ratchet::latency::latency_state::<#ret_ty>(__addr, #mname_str)
+                                .borrow()
+                                .rdy()
+                        }),
+                        ::std::rc::Rc::new(|rc, __args| {
+                            let __result = rc.borrow().#compute_name(#(#call_exprs),*);
+                            let __addr = &*rc.borrow() as *const Self as usize;
+                            ::ratchet::latency::latency_state::<#ret_ty>(__addr, #mname_str)
+                                .borrow_mut()
+                                .accept(__result);
+                        }),
+                        ::std::rc::Rc::new(|rc| {
+                            let __addr = &*rc.borrow() as *const Self as usize;
+                            ::ratchet::latency::latency_state::<#ret_ty>(__addr, #mname_str)
+                        }),
+                    )
+                }
+            ));
+        } else {
+            out_methods.push(m_out.to_token_stream());
+        }
 
         let comp_display = match &*item_impl.self_ty {
             Type::Path(p) => p
@@ -4929,6 +5182,58 @@ pub fn expand_impl_with(
                         }
                     ));
                 }
+            }
+            MethodKind::Latency => {
+                let (cycles, variant) = latency_args
+                    .clone()
+                    .unwrap_or((1, "pipelined".to_string()));
+                let kind_ident = if variant == "pipelined" {
+                    format_ident!("Pipelined")
+                } else {
+                    format_ident!("Multicycle")
+                };
+                let summary = derived.summary_tokens();
+                registrations.push(quote!({
+                    let __info = ::ratchet::LatencyInfo {
+                        cycles: #cycles,
+                        kind: ::ratchet::LatencyKind::#kind_ident,
+                    };
+                    let __state = ::std::rc::Rc::new(::std::cell::RefCell::new(
+                        ::ratchet::LatencyState::<#ret_ty>::new(__info),
+                    ));
+                    ::ratchet::latency::latency_register(
+                        &*rc.borrow() as *const Self as usize,
+                        #mname_str,
+                        __state.clone(),
+                    );
+                    let mut __summary = #summary;
+                    __summary.field_writes.push(
+                        ::ratchet::latency::LatencyInfo::state_field(#mname_str),
+                    );
+                    let mut __guard = ::ratchet::Summary::new();
+                    __guard.field_reads.push(
+                        ::ratchet::latency::LatencyInfo::state_field(#mname_str),
+                    );
+                    reg.method(
+                        comp,
+                        #mname_str,
+                        __summary,
+                        __guard,
+                        Some(::ratchet::Vis::Pipe),
+                        false,
+                        #divmod_toks,
+                        #notes_toks,
+                    );
+                    let __advance_state = __state.clone();
+                    let __clear_state = __state.clone();
+                    reg.latency(
+                        comp,
+                        #mname_str,
+                        __info,
+                        ::std::rc::Rc::new(move || __advance_state.borrow_mut().advance()),
+                        ::std::rc::Rc::new(move || __clear_state.borrow_mut().clear()),
+                    );
+                }));
             }
             MethodKind::Pure => {}
         }
@@ -11652,5 +11957,70 @@ mod cfg_retired_tests {
         let msg = err.to_string();
         assert!(msg.contains("cfg struct is retired"), "{msg}");
         assert!(msg.contains("const generic"), "{msg}");
+    }
+}
+
+/// `#[latency(..)]` outside `#[cl_impl]`: named refusal.
+pub fn expand_latency_attr_item(
+    _attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    let _ = item;
+    Err(Error::new(
+        proc_macro2::Span::call_site(),
+        "latency: #[latency(N, pipelined|multicycle)] applies only to a pure compute method inside #[cl_impl]; it is not an action or free-function annotation (named refusal)",
+    ))
+}
+
+#[cfg(test)]
+mod latency_tests {
+    fn expand(src: proc_macro2::TokenStream) -> syn::Result<proc_macro2::TokenStream> {
+        super::expand_impl_item(proc_macro2::TokenStream::new(), src)
+    }
+    #[test]
+    fn latency_named_errors() {
+        for (src, needle) in [
+            (
+                quote::quote!(impl F { #[latency(0, pipelined)] pub fn d(&self, a: u64) -> u64 { a } }),
+                "cycle count 0",
+            ),
+            (
+                quote::quote!(impl F { #[latency(3)] pub fn d(&self, a: u64) -> u64 { a } }),
+                "missing variant",
+            ),
+            (
+                quote::quote!(impl F { #[latency(3, bogus)] pub fn d(&self, a: u64) -> u64 { a } }),
+                "unknown variant",
+            ),
+            (
+                quote::quote!(impl F { #[once] #[latency(3, pipelined)] pub fn d(&mut self) -> u64 { 1 } }),
+                "not an action",
+            ),
+            (
+                quote::quote!(impl F { #[latency(3, multicycle)] pub fn d(&mut self, a: u64) -> u64 { a } }),
+                "pure (&self",
+            ),
+        ] {
+            let err = expand(src).expect_err("must reject");
+            assert!(err.to_string().contains(needle), "{} vs {needle}", err);
+        }
+        // Outside cl_impl.
+        let err = super::expand_latency_attr_item(
+            quote::quote!(3, pipelined),
+            quote::quote!(fn d(a: u64) -> u64 { a }),
+        )
+        .expect_err("outside cl_impl must reject");
+        assert!(err.to_string().contains("inside #[cl_impl]"));
+        // Valid form expands with accept/resp/ref.
+        let out = expand(quote::quote!(
+            impl F {
+                #[latency(3, pipelined)]
+                pub fn div(&self, a: f64, b: f64) -> f64 { a / b }
+            }
+        ))
+        .expect("valid latency expands");
+        let text = out.to_string();
+        assert!(text.contains("div_resp_valid"), "{text}");
+        assert!(text.contains("LatencyMethodRef"), "{text}");
     }
 }

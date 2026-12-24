@@ -91,6 +91,9 @@ pub struct MethodSnapshot {
     /// Indexed family method (`method_ref(index)`); one method
     /// record serves every bound index.
     pub family: bool,
+    /// Latency contract for a `#[latency(..)]` unit accept
+    /// interface; `None` for ordinary callees.
+    pub latency: Option<crate::latency::LatencyInfo>,
 }
 
 /// One registered `#[caller]` field (or one element of a caller

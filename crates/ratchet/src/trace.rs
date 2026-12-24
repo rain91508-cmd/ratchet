@@ -429,6 +429,19 @@ pub struct MethodTraceMeta<A, R> {
     pub ret_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
 }
 
+impl<A, R> MethodTraceMeta<A, R> {
+    /// No trace leaves (latency accept interface: the response
+    /// is not a same-cycle return, so no arg/ret capture).
+    pub fn empty() -> Self {
+        MethodTraceMeta {
+            arg_describe: Rc::new(|_, _| {}),
+            ret_describe: Rc::new(|_, _| {}),
+            arg_sample: Rc::new(|_, _| {}),
+            ret_sample: Rc::new(|_, _| {}),
+        }
+    }
+}
+
 /// Last call's captured argument/return leaves for one bound callee
 /// method instance, plus the fired-this-cycle strobe. Argument and
 /// return leaves hold their last-call values between calls (stale,

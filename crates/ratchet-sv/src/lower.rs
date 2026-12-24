@@ -1337,6 +1337,12 @@ pub fn build_model<'w>(
                     plains.push(m)
                 }
             }
+            MethodKind::Latency { .. } => {
+                return err(format!(
+                    "latency method {} reached lowering unexpanded (internal: World::expand_latency)",
+                    m.name
+                ))
+            }
         }
     }
     Ok((
@@ -15141,7 +15147,10 @@ impl<'w> Emitter<'w> {
                     m.name
                 ));
             }
-            if ops.state_write {
+            if ops.state_write && !field_name.starts_with("__lat_") {
+                // __lat_* queue fields are latency-unit state
+                // injected by World::expand_latency; accept/resp
+                // callees write them as next-state versions.
                 return err(format!(
                     "callee {} writes #[state] field {field_name}: phase violation (callee may not write state; CL elaboration rejects this)",
                     m.name

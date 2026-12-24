@@ -360,13 +360,13 @@ impl<'tcx> Checker<'tcx> {
                             push("CompHandle", out);
                             return;
                         }
-                        "MethodRef" => {
+                        "MethodRef" | "LatencyMethodRef" => {
                             push("MethodRef", out);
                             return;
                         }
                         "Caller" | "CallerInner" => push("Caller", out),
                         "Probe" | "ProbeHandle" => push("Probe", out),
-                        "Caller" | "CallerInner" | "ContractCaller" => push("Caller", out),
+                        "Caller" | "CallerInner" | "ContractCaller" | "LatencyCaller" => push("Caller", out),
                         _ => {}
                     }
                     for arg in args.iter() {
@@ -514,7 +514,7 @@ impl<'tcx> Checker<'tcx> {
                     && matches!(
                         name.as_str(),
                         "Pending" | "PendingBatch" | "Next" | "Poison" | "Caller"
-                            | "ContractCaller" | "Bits" | "Probe"
+                            | "ContractCaller" | "LatencyCaller" | "Bits" | "Probe"
                     ))
                     || matches!(name.as_str(), "Option" | "Result" | "Vec")
                         && matches!(krate.as_str(), "core" | "alloc" | "std");
@@ -1110,6 +1110,8 @@ impl<'tcx> Checker<'tcx> {
                             | "Poison"
                             | "Caller"
                             | "ContractCaller"
+                            | "LatencyCaller"
+                            | "LatencyMethodRef"
                             | "CompHandle"
                             | "MethodRef"
                             | "Probe"
@@ -1142,7 +1144,7 @@ impl<'tcx> Checker<'tcx> {
                             self.crate_name(eadt.did()) == "ratchet"
                                 && matches!(
                                     self.tcx.item_name(eadt.did()).to_string().as_str(),
-                                    "Pending" | "PendingBatch" | "Next" | "Caller" | "ContractCaller"
+                                    "Pending" | "PendingBatch" | "Next" | "Caller" | "ContractCaller" | "LatencyCaller"
                                         | "CompHandle"
                                 )
                         }
@@ -1374,6 +1376,8 @@ impl<'tcx> Checker<'tcx> {
                             | "Poison"
                             | "Caller"
                             | "ContractCaller"
+                            | "LatencyCaller"
+                            | "LatencyMethodRef"
                             | "CompHandle"
                             | "MethodRef"
                             | "Probe"

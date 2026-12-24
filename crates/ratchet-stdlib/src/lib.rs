@@ -44,6 +44,7 @@ pub mod rs;
 pub mod saturating;
 pub mod sync_fifo;
 pub mod systolic;
+pub mod latency_fpu;
 use ratchet::{cl_component, cl_impl, cl_interface, ghost, spec};
 
 // Tier 1 spec helpers (formal contract reuse): pure predicate

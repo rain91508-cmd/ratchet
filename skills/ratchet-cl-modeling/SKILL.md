@@ -928,3 +928,11 @@ wired into CI (`templates/model-ci.yml`) so it cannot be skipped; overflow pin p
 closure holds; div/mod cost report read (`sim.sv_report()` / driver `ratchet-sv:` lines) (§11).
 
 Parameterization: const generics individually + plain config fields; no cfg record (retired v0.22). `cfg.<field>` in type position is a named error; dispatch runtime values with `ratchet::specialize!`.
+
+Latency units: `#[latency(N, pipelined|multicycle)]` on a pure
+compute method in `#[cl_impl]`; caller field
+`#[caller] x: LatencyCaller<A, R>`, bind with `bind_latency`.
+Accept `rdy()/call()/try_call()`, collect `resp_valid()/resp()`
+exactly N cycles after accept. Pipelined accepts per cycle
+(capacity N+1), multicycle busy until resp consumed. Only
+annotated sites change latency.

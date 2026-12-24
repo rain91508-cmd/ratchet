@@ -643,7 +643,9 @@ fn resolve(
             FieldClass::Next => out.next_reads.push(key(r)),
             // len()/is_empty() on a #[state] array is a state read;
             // on plain/caller arrays it is elaboration-time shape.
-            FieldClass::State => out.state_reads.push((comp, r.field.clone())),
+            FieldClass::State | FieldClass::Latency => {
+                out.state_reads.push((comp, r.field.clone()))
+            }
             FieldClass::Caller | FieldClass::Plain => {}
             FieldClass::Probe => {
                 return err(format!(
@@ -716,7 +718,7 @@ fn resolve(
     }
     for f in &s.field_reads {
         match class_of(f)? {
-            FieldClass::State => out.state_reads.push((comp, f.clone())),
+            FieldClass::State | FieldClass::Latency => out.state_reads.push((comp, f.clone())),
             FieldClass::Pending => {
                 // Whole-slot read (e.g. shared-ref helper): charge all
                 // read kinds conservatively.
@@ -745,7 +747,7 @@ fn resolve(
     }
     for f in &s.field_writes {
         match class_of(f)? {
-            FieldClass::State => out.state_writes.push((comp, f.clone())),
+            FieldClass::State | FieldClass::Latency => out.state_writes.push((comp, f.clone())),
             FieldClass::Next => out.next_writes.push(SlotKey {
                 comp,
                 field: f.clone(),
@@ -776,7 +778,7 @@ fn resolve(
     }
     for f in &s.helper_ref {
         match class_of(f)? {
-            FieldClass::State => out.state_reads.push((comp, f.clone())),
+            FieldClass::State | FieldClass::Latency => out.state_reads.push((comp, f.clone())),
             FieldClass::Pending => {
                 let k = SlotKey { comp, field: f.clone(), elem: None };
                 out.valid_tests.push(k.clone());
@@ -805,7 +807,7 @@ fn resolve(
         // Single-field &mut helper (§2): charged conservatively with all
         // parts for that field.
         match class_of(f)? {
-            FieldClass::State => {
+            FieldClass::State | FieldClass::Latency => {
                 out.state_reads.push((comp, f.clone()));
                 out.state_writes.push((comp, f.clone()));
             }
@@ -842,7 +844,7 @@ fn resolve(
     for r in &s.helper_writes {
         // Whole-value write through a helper's &mut parameter (§2).
         match class_of(&r.field)? {
-            FieldClass::State => {
+            FieldClass::State | FieldClass::Latency => {
                 out.state_reads.push((comp, r.field.clone()));
                 out.state_writes.push((comp, r.field.clone()));
             }
@@ -934,7 +936,12 @@ fn phase_check(
                     "{ctx}: phase violation (§2): #[callee] bodies make no interface calls"
                 ));
             }
-            if let Some((_, f)) = r.state_writes.first() {
+            if let Some((c, f)) = r
+                .state_writes
+                .iter()
+                .find(|(c, f)| field_class(reg, *c, f) != Some(FieldClass::Latency))
+            {
+                let _ = c;
                 return Err(bad("#[callee] may not write #[state] field", f));
             }
             if let Some(k) = r.next_writes.first() {
@@ -997,6 +1004,7 @@ struct MethodInst {
     guard_rsum: RSum,
     vis: Option<Vis>,
     display: String,
+    latency: Option<crate::latency::LatencyInfo>,
 }
 
 impl MethodInst {
@@ -2093,6 +2101,7 @@ impl Sim {
                 guard_rsum,
                 vis: def.vis,
                 display,
+                latency: def.latency,
             });
         }
         let inst_of = |t: &Target| -> &MethodInst {
@@ -2282,11 +2291,37 @@ impl Sim {
                         }
                         let inst = inst_of(&t);
                         merged.extend(&inst.rdy_reads(reg));
-                        if site.form != CallForm::Rdy {
-                            merged.extend(&inst.rsum);
-                            let entry = calling.entry(t.clone()).or_default();
-                            if !entry.contains(&Some(ai)) {
-                                entry.push(Some(ai));
+                        match site.form {
+                            CallForm::Rdy => {}
+                            CallForm::RespValid | CallForm::Resp => {
+                                // Latency response interface: reads
+                                // (resp: also writes) the synthetic
+                                // queue-state field. Not a calling
+                                // action for unique-call-site: the
+                                // accept action owns the unit, the
+                                // collect action may differ.
+                                if inst.latency.is_none() {
+                                    return err(format!(
+                                        "{display}: resp_valid()/resp() through `{}` bound to {}, which is not a #[latency(..)] unit",
+                                        site.caller_field, inst.display
+                                    ));
+                                }
+                                let field = crate::latency::LatencyInfo::state_field(
+                                    &t.method,
+                                );
+                                merged
+                                    .state_reads
+                                    .push((t.comp, field.clone()));
+                                if site.form == CallForm::Resp {
+                                    merged.state_writes.push((t.comp, field));
+                                }
+                            }
+                            CallForm::Call | CallForm::TryCall => {
+                                merged.extend(&inst.rsum);
+                                let entry = calling.entry(t.clone()).or_default();
+                                if !entry.contains(&Some(ai)) {
+                                    entry.push(Some(ai));
+                                }
                             }
                         }
                     }
@@ -2509,6 +2544,11 @@ impl Sim {
             let mut r = RSum::default();
             r.extend(&inst.rsum);
             r.extend(&inst.rdy_reads(reg));
+            if inst.latency.is_some() {
+                let field = crate::latency::LatencyInfo::state_field(&t.method);
+                r.state_reads.push((t.comp, field.clone()));
+                r.state_writes.push((t.comp, field));
+            }
             node_rsum.push(r);
             node_display.push(format!("testbench({})", inst.display));
         }
@@ -3148,6 +3188,12 @@ impl Sim {
         // end of ONCE, overriding the design's next write, so
         // the forced value is what auto-commits next tick.
         self.apply_probe_forces(true);
+        // Latency units advance at the tick boundary (end of
+        // ONCE, serial, outside the DAG): an accept in cycle t
+        // is resp_valid during cycle t + N.
+        for rec in &self.reg.latencies {
+            (rec.advance)();
+        }
         // End-of-tick probe sampling (§1): computed exprs against
         // the settled component, enabled layers only. Probes are
         // sinks — no schedule edge, no touch-set entry.
@@ -3186,6 +3232,9 @@ impl Sim {
         // re-force after reset if wanted.
         for rec in &self.reg.probes {
             (rec.clear_force)();
+        }
+        for rec in &self.reg.latencies {
+            (rec.clear)();
         }
         for comp in &self.reg.comps {
             (comp.reset)();
@@ -3532,6 +3581,7 @@ impl Sim {
                     guard: m.guard.clone(),
                     vis: m.vis,
                     family: m.family,
+                    latency: m.latency,
                 })
                 .collect(),
             caller_fields: self

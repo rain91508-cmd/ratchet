@@ -62,6 +62,10 @@ pub enum CallForm {
     Call,
     TryCall,
     Rdy,
+    /// `resp_valid()` on a `LatencyCaller` (latency unit).
+    RespValid,
+    /// `resp()` / `try_resp()` on a `LatencyCaller`.
+    Resp,
 }
 
 /// A call site inside an action body, through a `#[caller]` field.
@@ -226,6 +230,10 @@ pub enum FieldClass {
     /// expression sampled end-of-tick when its layer is enabled.
     /// Never read by checked code, never schedule state.
     Probe,
+    /// Synthetic queue-state field of a `#[latency(..)]` unit
+    /// (`__latency_<method>`): summary touches order accept /
+    /// resp actions; advance is tick-boundary, outside the DAG.
+    Latency,
     /// Tier 2 ghost state: formal-only history field. Stored
     /// and updated concretely in the simulator (through
     /// `ghost!(..)` only) so the test harness can read it;
@@ -244,6 +252,7 @@ impl FieldClass {
             FieldClass::Plain => "plain",
             FieldClass::Probe => "#[probe]",
             FieldClass::Ghost => "#[ghost]",
+            FieldClass::Latency => "#[latency]",
         }
     }
 }
@@ -511,6 +520,9 @@ pub struct ActionRecord {
 pub struct MethodRecord {
     pub comp: usize,
     pub name: String,
+    /// Latency contract when this method is a `#[latency(..)]`
+    /// unit accept interface.
+    pub latency: Option<crate::latency::LatencyInfo>,
     pub summary: Summary,
     pub guard: Summary,
     pub vis: Option<Vis>,
@@ -553,6 +565,16 @@ pub struct ProbeRecord {
     pub layer_on: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
+/// One registered latency unit: tick-boundary advance and
+/// reset clear closures over its queue state.
+pub struct LatencyRecord {
+    pub comp: usize,
+    pub name: String,
+    pub info: crate::latency::LatencyInfo,
+    pub advance: Rc<dyn Fn()>,
+    pub clear: Rc<dyn Fn()>,
+}
+
 pub struct CallerFieldRecord {
     pub comp: usize,
     pub name: String,
@@ -568,6 +590,7 @@ pub struct Registrar {
     pub methods: Vec<MethodRecord>,
     pub caller_fields: Vec<CallerFieldRecord>,
     pub probes: Vec<ProbeRecord>,
+    pub latencies: Vec<LatencyRecord>,
 }
 
 impl Registrar {
@@ -578,6 +601,7 @@ impl Registrar {
             methods: Vec::new(),
             caller_fields: Vec::new(),
             probes: Vec::new(),
+            latencies: Vec::new(),
         }
     }
 
@@ -634,6 +658,7 @@ impl Registrar {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn method(
         &mut self,
         comp: usize,
@@ -648,12 +673,56 @@ impl Registrar {
         self.methods.push(MethodRecord {
             comp,
             name: name.to_string(),
+            latency: None,
             summary,
             guard,
             vis,
             family,
             divmod,
             sv_notes,
+        });
+    }
+
+    /// Register a latency unit: synthetic queue-state field
+    /// (summary ordering), method latency contract, and
+    /// tick-boundary advance / reset clear.
+    pub fn latency(
+        &mut self,
+        comp: usize,
+        name: &str,
+        info: crate::latency::LatencyInfo,
+        advance: Rc<dyn Fn()>,
+        clear: Rc<dyn Fn()>,
+    ) {
+        let field = crate::latency::LatencyInfo::state_field(name);
+        if !self.comps[comp].fields.iter().any(|f| f.name == field) {
+            self.comps[comp].fields.push(FieldInfo {
+                name: field,
+                class: FieldClass::Latency,
+                vis: None,
+                shape: Shape::Single,
+                paired_state: None,
+                batch: false,
+                embedded: Vec::new(),
+                handle: false,
+                layout: None,
+                probe_layer: None,
+                probe_target: None,
+            });
+        }
+        if let Some(m) = self
+            .methods
+            .iter_mut()
+            .find(|m| m.comp == comp && m.name == name)
+        {
+            m.latency = Some(info);
+        }
+        self.latencies.push(LatencyRecord {
+            comp,
+            name: name.to_string(),
+            info,
+            advance,
+            clear,
         });
     }
 

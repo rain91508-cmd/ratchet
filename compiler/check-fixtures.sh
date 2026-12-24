@@ -89,6 +89,7 @@ run_fixture probe-force       reject "probe force/release"
 run_fixture clean-ghost       accept ""
 run_fixture clean-totality-axiom accept ""
 run_fixture ghost-wiring      reject "interface-only access"
+run_fixture clean-latency     accept ""
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

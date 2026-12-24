@@ -15,10 +15,11 @@
 
 pub use ratchet_macros::{
     assert_prop, assume_prop, axiom, cl_component, cl_impl, cl_interface, cl_pure, cover_prop,
-    ensures, ghost, invariant, never_panics, requires, spec, sva, total, ClTrace,
+    ensures, ghost, invariant, latency, never_panics, requires, spec, sva, total, ClTrace,
 };
 
 mod bits;
+pub mod latency;
 mod const_val;
 pub mod interface;
 pub mod design;
@@ -30,6 +31,9 @@ mod summary;
 pub mod trace;
 
 pub use bits::{Bits, MAX_BITS};
+pub use latency::{
+    bind_latency, LatencyCaller, LatencyInfo, LatencyKind, LatencyMethodRef, LatencyState,
+};
 pub use const_val::Const;
 pub use probe::{Probe, ProbeHandle};
 pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};

@@ -189,3 +189,15 @@ pub fn spec(_attr: TokenStream, item: TokenStream) -> TokenStream {
 pub fn ghost(input: TokenStream) -> TokenStream {
     input
 }
+
+/// Latency unit annotation: only meaningful inside
+/// `#[cl_impl]` (the derive expander strips and transforms
+/// it there). Outside, it is a named misuse — a latency
+/// function is not a free function, action, or pure helper.
+#[proc_macro_attribute]
+pub fn latency(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_latency_attr_item(attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}

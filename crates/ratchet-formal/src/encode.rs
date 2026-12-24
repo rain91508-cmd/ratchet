@@ -9708,6 +9708,19 @@ fn rename_hierarchy(
 /// assumption). No reset tick is modeled: boundary state
 /// starts at field defaults, slots invalid, batches empty.
 pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
+    // Latency units are a named exclusion from formal encoding:
+    // the queue/countdown transition and the resp contract are
+    // not modeled, so a component declaring or calling one
+    // refuses by name rather than encoding a same-cycle
+    // approximation. Proofs about the compute function itself
+    // go through its #[requires]/#[ensures] contract as a pure
+    // function; latency-exactness is SV-simulation checked.
+    for src in sources {
+        if src.contains("#[latency(") || src.contains("LatencyCaller") {
+            return Err(
+                "latency unit: formal encoding of #[latency(N, pipelined|multicycle)] queue/countdown state is a named exclusion (latency contract not encoded; no same-cycle approximation)".to_string());
+        }
+    }
     let (comp, world) = parse_component(sources, cfg)?;
     let contracts = build_contracts(&comp, cfg)?;
     let mut ts = TransitionSystem {

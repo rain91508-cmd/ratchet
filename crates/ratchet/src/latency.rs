@@ -1,0 +1,273 @@
+//! Latency-annotated callees (spec §3 latency): a pure compute
+//! function declared `#[latency(N, pipelined|multicycle)]` inside
+//! `#[cl_impl]` becomes a ready/valid unit. Accept (`call` /
+//! `try_call` through a [`LatencyCaller`]) evaluates the pure
+//! function at the accept cycle and enqueues the result; the
+//! result is `resp_valid` exactly `N` cycles later and held until
+//! `resp()` consumes it. `pipelined` accepts one request per
+//! cycle (in-order results, capacity `N + 1` including the held
+//! response); `multicycle` is busy from accept until the response
+//! is consumed. Advance happens at the tick boundary (end of
+//! ONCE, serial, outside the schedule DAG — the probe-force
+//! point), so latency is exact regardless of schedule position.
+
+use crate::{Caller, CompHandle, MethodRef, Summary, Vis};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+/// Throughput class of a latency unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatencyKind {
+    /// Accept every cycle; results in order.
+    Pipelined,
+    /// One request in flight; busy until response consumed.
+    Multicycle,
+}
+
+impl LatencyKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            LatencyKind::Pipelined => "pipelined",
+            LatencyKind::Multicycle => "multicycle",
+        }
+    }
+}
+
+/// Declared latency contract of a `#[latency(..)]` method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencyInfo {
+    pub cycles: u32,
+    pub kind: LatencyKind,
+}
+
+impl LatencyInfo {
+    pub fn capacity(&self) -> usize {
+        match self.kind {
+            LatencyKind::Pipelined => self.cycles as usize + 1,
+            LatencyKind::Multicycle => 1,
+        }
+    }
+    /// Synthetic summary field naming this unit's queue state.
+    pub fn state_field(method: &str) -> String {
+        format!("__latency_{method}")
+    }
+}
+
+/// Queue state of one latency unit instance. `countdown` is
+/// cycles remaining until `resp_valid`; tick-boundary `advance`
+/// decrements, so an accept in cycle `t` (countdown `N`) is
+/// valid during cycle `t + N`.
+pub struct LatencyState<R> {
+    pub info: LatencyInfo,
+    queue: VecDeque<(u32, R)>,
+}
+
+impl<R> LatencyState<R> {
+    pub fn new(info: LatencyInfo) -> Self {
+        assert!(info.cycles >= 1, "latency cycles must be >= 1");
+        LatencyState {
+            info,
+            queue: VecDeque::new(),
+        }
+    }
+    pub fn rdy(&self) -> bool {
+        self.queue.len() < self.info.capacity()
+    }
+    pub fn accept(&mut self, result: R) {
+        assert!(
+            self.rdy(),
+            "CL hard error: latency accept with rdy() == false ({} unit, capacity {})",
+            self.info.kind.name(),
+            self.info.capacity()
+        );
+        self.queue.push_back((self.info.cycles, result));
+    }
+    pub fn resp_valid(&self) -> bool {
+        matches!(self.queue.front(), Some((0, _)))
+    }
+    pub fn resp(&mut self) -> R {
+        assert!(
+            self.resp_valid(),
+            "CL hard error: latency resp() with resp_valid() == false"
+        );
+        self.queue.pop_front().unwrap().1
+    }
+    pub fn try_resp(&mut self) -> Option<R> {
+        if self.resp_valid() {
+            Some(self.queue.pop_front().unwrap().1)
+        } else {
+            None
+        }
+    }
+    pub fn advance(&mut self) {
+        for (cd, _) in self.queue.iter_mut() {
+            *cd = cd.saturating_sub(1);
+        }
+    }
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+    pub fn in_flight(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+thread_local! {
+    /// Per-instance latency state, keyed by (component address,
+    /// method). Registration (`Sim::add`) creates the state and
+    /// the tick-boundary advance/clear closures; generated
+    /// `method_ref` / inherent accept/resp methods look it up.
+    /// The component address is stable (Rc allocation) for the
+    /// registered lifetime.
+    static LATENCY_STATES: RefCell<HashMap<(usize, String), Rc<dyn std::any::Any>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[doc(hidden)]
+pub fn latency_register<R: 'static>(
+    comp_addr: usize,
+    method: &str,
+    state: Rc<RefCell<LatencyState<R>>>,
+) {
+    LATENCY_STATES.with(|m| {
+        m.borrow_mut().insert(
+            (comp_addr, method.to_string()),
+            state as Rc<dyn std::any::Any>,
+        );
+    });
+}
+
+#[doc(hidden)]
+pub fn latency_state<R: 'static>(comp_addr: usize, method: &str) -> Rc<RefCell<LatencyState<R>>> {
+    let found = LATENCY_STATES.with(|m| m.borrow().get(&(comp_addr, method.to_string())).cloned());
+    match found {
+        Some(any) => any
+            .downcast::<RefCell<LatencyState<R>>>()
+            .unwrap_or_else(|_| {
+                panic!("CL hard error: latency unit `{method}` state type mismatch")
+            }),
+        None => panic!(
+            "CL hard error: latency unit `{method}` used before its component \
+             was registered with Sim::add (no queue state exists)"
+        ),
+    }
+}
+
+/// Caller interface to a latency unit: `rdy`/`call`/`try_call`
+/// accept, `resp_valid`/`resp` collect. Declared as a
+/// `#[caller]` field; bound with [`bind_latency`].
+pub struct LatencyCaller<A, R> {
+    #[doc(hidden)]
+    pub inner: Caller<A, ()>,
+    resp_state: Rc<RefCell<Option<Rc<RefCell<LatencyState<R>>>>>>,
+    info: Rc<RefCell<Option<LatencyInfo>>>,
+}
+
+impl<A, R> Clone for LatencyCaller<A, R> {
+    fn clone(&self) -> Self {
+        LatencyCaller {
+            inner: self.inner.clone(),
+            resp_state: self.resp_state.clone(),
+            info: self.info.clone(),
+        }
+    }
+}
+
+impl<A, R> LatencyCaller<A, R> {
+    pub fn unbound() -> Self {
+        LatencyCaller {
+            inner: Caller::unbound(),
+            resp_state: Rc::new(RefCell::new(None)),
+            info: Rc::new(RefCell::new(None)),
+        }
+    }
+    pub fn is_bound(&self) -> bool {
+        self.inner.is_bound()
+    }
+    pub fn info(&self) -> Option<LatencyInfo> {
+        *self.info.borrow()
+    }
+    /// Accept ready: pipelined = queue not full, multicycle = idle.
+    pub fn rdy(&self) -> bool {
+        self.inner.rdy()
+    }
+    /// Accept a request. Faults if `rdy()` is false.
+    pub fn call(&self, args: A) {
+        self.inner.call(args)
+    }
+    /// Atomic accept: `Some(())` iff accepted.
+    pub fn try_call(&self, args: A) -> Option<()> {
+        self.inner.try_call(args)
+    }
+    fn state(&self) -> Rc<RefCell<LatencyState<R>>> {
+        self.resp_state
+            .borrow()
+            .clone()
+            .expect("CL hard error: resp on an unbound LatencyCaller interface")
+    }
+    pub fn resp_valid(&self) -> bool {
+        self.state().borrow().resp_valid()
+    }
+    /// Consume the held response. Faults if not `resp_valid()`.
+    pub fn resp(&self) -> R {
+        self.state().borrow_mut().resp()
+    }
+    pub fn try_resp(&self) -> Option<R> {
+        self.state().borrow_mut().try_resp()
+    }
+}
+
+/// Reference to a latency method, produced by macro-generated
+/// `Type::method_ref()`.
+pub struct LatencyMethodRef<T, A, R> {
+    pub name: String,
+    pub info: LatencyInfo,
+    pub summary: Summary,
+    pub rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
+    pub accept_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A)>,
+    pub state_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> Rc<RefCell<LatencyState<R>>>>,
+}
+
+impl<T, A, R> LatencyMethodRef<T, A, R> {
+    #[doc(hidden)]
+    pub fn new(
+        name: &str,
+        info: LatencyInfo,
+        summary: Summary,
+        rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
+        accept_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A)>,
+        state_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> Rc<RefCell<LatencyState<R>>>>,
+    ) -> Self {
+        LatencyMethodRef {
+            name: name.to_string(),
+            info,
+            summary,
+            rdy_fn,
+            accept_fn,
+            state_fn,
+        }
+    }
+}
+
+/// Connect a [`LatencyCaller`] to a latency method.
+pub fn bind_latency<T: 'static, A: 'static, R: 'static>(
+    caller: &mut LatencyCaller<A, R>,
+    comp: &CompHandle<T>,
+    m: LatencyMethodRef<T, A, R>,
+) {
+    let state = (m.state_fn)(&comp.rc());
+    *caller.resp_state.borrow_mut() = Some(state);
+    *caller.info.borrow_mut() = Some(m.info);
+    let accept = m.accept_fn.clone();
+    let method_ref = MethodRef::<T, A, ()>::new(
+        &m.name,
+        None,
+        m.summary.clone(),
+        Some(Vis::Pipe),
+        m.rdy_fn.clone(),
+        Rc::new(move |rc, a| accept(rc, a)),
+        crate::trace::MethodTraceMeta::empty(),
+    );
+    crate::sim::bind(&mut caller.inner, comp, method_ref);
+}

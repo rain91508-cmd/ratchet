@@ -1,4 +1,14 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.22)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.23)
+
+v0.23 (2026-12-23): latency units (§3 latency): a pure
+compute method annotated `#[latency(N, pipelined|multicycle)]`
+inside `#[cl_impl]` becomes a ready/valid unit — accept
+evaluates compute and enqueues the result, `resp_valid`
+exactly N cycles later, held until `resp()`. Caller side is
+a `#[caller] LatencyCaller<A, R>` field bound with
+`bind_latency`. SV emission rewrites to queue/countdown
+registers (accept/resp port groups); formal encoding is a
+named exclusion. Additive: existing models compile unchanged.
 
 v0.22 (2026-12-23): cfg struct retired [ruled 2026-12-23]:
 parameterization is const generics passed individually plus
@@ -1479,6 +1489,74 @@ otherwise:
   condition to a local before `bind_if` when it is read through a
   handle borrow, so the borrow temporary does not live across the
   wiring closure.
+
+
+### Latency units — `#[latency(N, pipelined|multicycle)]`
+
+A pure compute method annotated with a latency contract
+becomes a ready/valid unit; the annotation is the only
+latency-changing surface, and only annotated sites change
+latency. Unannotated code stays cycle-exact combinational.
+
+```rust
+#[cl_impl]
+impl FpuCL {
+    #[latency(10, pipelined)]   // accept every cycle, resp +10
+    pub fn div(&self, a: f64, b: f64) -> f64 { a / b }
+    #[latency(20, multicycle)]  // busy 20 cycles, one at a time
+    pub fn sqrt(&self, a: f64) -> f64 { a.sqrt() }
+}
+```
+
+Caller side is a `#[caller]` field of type
+`LatencyCaller<A, R>` (multi-argument compute packs `A` as a
+tuple), bound with `bind_latency(&mut caller, &comp,
+FpuCL::div_ref())`:
+
+- `rdy()` — accept ready: pipelined = queue not full
+  (capacity `N + 1` including the held response), multicycle
+  = idle (no request in flight, response consumed).
+- `call(args)` / `try_call(args)` — accept; `call` faults
+  when `rdy()` is false, `try_call` is atomic (`None`, no
+  side effects). Compute is evaluated at the accept cycle
+  against state as of accept; the result is enqueued.
+- `resp_valid()` — true exactly `N` cycles after accept
+  (accept cycle `t`, valid during `t + N`), in accept order
+  for pipelined; held until consumed.
+- `resp()` — consume the held response; faults when not
+  `resp_valid()`. `try_resp()` is the atomic form.
+
+Simulation advance is at the tick boundary (end of ONCE,
+serial, outside the schedule DAG — the probe-force point),
+so latency is exact regardless of schedule position. A
+reset tick clears in-flight requests. Summary integration:
+accept writes and resp reads/writes a synthetic queue-state
+field (`__latency_<method>`), ordering issue/collect
+actions; resp forms are not calling actions for
+unique-call-site (the accept action owns the unit, collect
+may be a different action). The method record and design
+snapshot carry the `LatencyInfo` contract.
+
+Named errors: latency `0`, missing/non-literal cycle count,
+missing or unknown variant, `#[latency]` combined with
+`#[callee]`/`#[once]`/`#[commit]`, `&mut self` compute,
+unit return, compute body writing fields or touching
+pending/next/caller storage, `#[latency]` outside
+`#[cl_impl]`, `resp_valid()`/`resp()` bound to a
+non-latency method (elaboration), resp before valid and
+accept while not ready (simulation faults).
+
+SV emission rewrites the unit to queue state (data/countdown
+arrays, head/tail/count), accept/resp pending slots, and a
+commit advance — DelayPipe-equivalent registers for
+pipelined, busy counter for multicycle — with accept,
+`<m>_resp_valid`, and `<m>_resp` ready/valid port groups;
+latency-exact against CL. A non-synth compute body (float)
+refuses by name until a stdlib substitution source is
+supplied; the latency contract itself emits exactly.
+Formal encoding of the queue/countdown contract is a named
+exclusion (no same-cycle approximation); compute contracts
+(`#[requires]`/`#[ensures]`) remain pure-function contracts.
 
 ## 4. `#[once]` — the `@update_once` equivalent
 
