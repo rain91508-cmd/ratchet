@@ -108,6 +108,7 @@ struct LoopCtx {
 
 struct State {
     comp_name: String,
+    module_path: Vec<String>,
     action_name: String,
     self_ptr: Value,
     out_ptr: Value,
@@ -2491,10 +2492,38 @@ fn lower_call(
         }
         if let Some(seg) = p.path.segments.last() {
             let name = seg.ident.to_string();
-            if let Some(h) = shared.model.helper_fns.get(&name).cloned() {
+            let expected_module = if state.module_path.is_empty() {
+                "crate::pure".to_string()
+            } else {
+                format!("crate::{}::pure", state.module_path.join("::"))
+            };
+            let chosen_helper = shared
+                .model
+                .helper_overloads
+                .get(&name)
+                .and_then(|v| {
+                    let arity: Vec<&crate::model::HelperDef> = v
+                        .iter()
+                        .filter(|h| h.args.len() == c.args.len())
+                        .collect();
+                    arity
+                        .iter()
+                        .find(|h| h.module.as_deref() == Some(expected_module.as_str()))
+                        .or_else(|| arity.first())
+                        .map(|h| (*h).clone())
+                })
+                .or_else(|| shared.model.helper_fns.get(&name).cloned());
+            if let Some(h) = chosen_helper {
                 let mut concrete_args = h.args.clone();
                 let mut concrete_ret = h.ret.clone();
-                let mut wrapper_name = format!("__cl_helper_{name}");
+                let module_prefix = match &h.module {
+                    Some(m) => format!("{}_", m.trim_start_matches("crate::").replace("::", "_")),
+                    None => String::new(),
+                };
+                let mut wrapper_name = format!(
+                    "__cl_helper_{module_prefix}{name}_{}",
+                    h.args.len()
+                );
                 if h.is_generic {
                     let mut type_map: HashMap<String, Ty> = HashMap::new();
                     let mut const_map: HashMap<String, i128> = HashMap::new();
@@ -2605,7 +2634,7 @@ fn lower_call(
                         .map(|p| sanitize_ident(p))
                         .collect::<Vec<_>>()
                         .join("__");
-                    wrapper_name = format!("__cl_helper_{name}__{mangled}");
+                    wrapper_name = format!("__cl_helper_{module_prefix}{name}__{mangled}");
                     if !shared.helper_instances.iter().any(|i| i.wrapper_name == wrapper_name) {
                         shared.helper_instances.push(HelperInstance {
                             wrapper_name: wrapper_name.clone(),
@@ -5095,6 +5124,7 @@ fn compile_action(
     }
     let mut state = State {
         comp_name: comp.name.clone(),
+        module_path: comp.module_path.clone(),
         action_name: action.name.clone(),
         self_ptr,
         out_ptr,

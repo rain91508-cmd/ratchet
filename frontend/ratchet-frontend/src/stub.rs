@@ -1,7 +1,7 @@
 use crate::codegen;
 use crate::codegen::CodegenOutput;
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{parse_model, ActionDef, Model, SelfKind, StructDef};
+use crate::model::{parse_model, ActionDef, HelperDef, Model, SelfKind, StructDef};
 use crate::types::Ty;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
@@ -77,29 +77,29 @@ fn action_wrapper_block(
     if action.ret.is_unit() {
         let call = quote! {
             unsafe {
-                #fname(
+                crate::#fname(
                     #self_expr,
                     #(#arg_exprs,)*
                     std::ptr::null_mut(),
-                    &__CL_LAYOUTS as *const Layouts,
+                    &crate::__CL_LAYOUTS as *const crate::Layouts,
                 )
             }
         };
         Ok(syn::parse_quote!({
             let __cl_code = #call;
             if __cl_code != 0 {
-                panic!("{}", __cl_fault_message(__cl_code));
+                panic!("{}", crate::__cl_fault_message(__cl_code));
             }
         }))
     } else {
         let ret_ty = parse_ty_str(&rust_type(&action.ret, structs))?;
         let call = quote! {
             unsafe {
-                #fname(
+                crate::#fname(
                     #self_expr,
                     #(#arg_exprs,)*
                     &mut __cl_out as *mut _ as *mut u8,
-                    &__CL_LAYOUTS as *const Layouts,
+                    &crate::__CL_LAYOUTS as *const crate::Layouts,
                 )
             }
         };
@@ -107,7 +107,7 @@ fn action_wrapper_block(
             let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
             let __cl_code = #call;
             if __cl_code != 0 {
-                panic!("{}", __cl_fault_message(__cl_code));
+                panic!("{}", crate::__cl_fault_message(__cl_code));
             }
             unsafe { __cl_out.assume_init() }
         }))
@@ -215,9 +215,12 @@ fn layout_source(layouts: &LayoutPlan) -> String {
     s
 }
 
-fn dispatch_traits_source(model: &Model) -> Result<String, String> {
+fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<String, String> {
     let mut out = String::new();
     for comp in model.components.values() {
+        if comp.module_path != module_path {
+            continue;
+        }
         if !comp.is_generic
             || !model
                 .instantiations
@@ -343,9 +346,12 @@ fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
     Ok(out)
 }
 
-fn dispatch_blanket_impls_source(model: &Model) -> Result<String, String> {
+fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Result<String, String> {
     let mut out = String::new();
     for comp in model.components.values() {
+        if comp.module_path != module_path {
+            continue;
+        }
         if !comp.is_generic {
             continue;
         }
@@ -397,36 +403,36 @@ fn dispatch_blanket_impls_source(model: &Model) -> Result<String, String> {
             }
             let call = if action.ret.is_unit() {
                 quote! {
-                    let __cl_f = #lookup_ident::<#(#generic_args),*>()
+                    let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
                         .expect("no compiled instantiation for this generic component");
                     let __cl_code = unsafe {
                         __cl_f(
                             #self_expr,
                             #(#arg_exprs,)*
                             std::ptr::null_mut(),
-                            &__CL_LAYOUTS as *const Layouts,
+                            &crate::__CL_LAYOUTS as *const crate::Layouts,
                         )
                     };
                     if __cl_code != 0 {
-                        panic!("{}", __cl_fault_message(__cl_code));
+                        panic!("{}", crate::__cl_fault_message(__cl_code));
                     }
                 }
             } else {
                 let ret_ty = parse_ty_str(&rust_type(&action.ret, &model.structs))?;
                 quote! {
                     let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
-                    let __cl_f = #lookup_ident::<#(#generic_args),*>()
+                    let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
                         .expect("no compiled instantiation for this generic component");
                     let __cl_code = unsafe {
                         __cl_f(
                             #self_expr,
                             #(#arg_exprs,)*
                             &mut __cl_out as *mut _ as *mut u8,
-                            &__CL_LAYOUTS as *const Layouts,
+                            &crate::__CL_LAYOUTS as *const crate::Layouts,
                         )
                     };
                     if __cl_code != 0 {
-                        panic!("{}", __cl_fault_message(__cl_code));
+                        panic!("{}", crate::__cl_fault_message(__cl_code));
                     }
                     unsafe { __cl_out.assume_init() }
                 }
@@ -474,7 +480,18 @@ fn extern_decls_source(model: &Model) -> String {
 
 fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
-    for h in model.helper_fns.values() {
+    let mut all_helpers: Vec<&HelperDef> = Vec::new();
+    for v in model.helper_overloads.values() {
+        for h in v {
+            all_helpers.push(h);
+        }
+    }
+    if all_helpers.is_empty() {
+        for h in model.helper_fns.values() {
+            all_helpers.push(h);
+        }
+    }
+    for h in all_helpers {
         if h.is_generic {
             continue;
         }
@@ -489,12 +506,12 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         for (i, (_, ty)) in h.args.iter().enumerate() {
             match ty {
                 Ty::RefMut(inner) => {
-                    let rt = rust_type(inner, &model.structs);
+                    let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
                     lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
                 }
                 Ty::Ref(inner) => {
-                    let rt = rust_type(inner, &model.structs);
+                    let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
                     lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
                 }
@@ -518,9 +535,13 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             let rt = rust_type(&h.ret, &model.structs);
             format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
         };
+        let module_prefix = match &h.module {
+            Some(m) => format!("{}_", m.trim_start_matches("crate::").replace("::", "_")),
+            None => String::new(),
+        };
+        let wname = format!("__cl_helper_{module_prefix}{}_{}", h.name, h.args.len());
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_helper_{name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
-            name = h.name,
+            "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
             params = params.join(", "),
             lets = lets.join("\n    "),
             body = body,
@@ -533,12 +554,12 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         for (i, (_, ty)) in inst.args.iter().enumerate() {
             match ty {
                 Ty::RefMut(inner) => {
-                    let rt = rust_type(inner, &model.structs);
+                    let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
                     lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
                 }
                 Ty::Ref(inner) => {
-                    let rt = rust_type(inner, &model.structs);
+                    let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
                     lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
                 }
@@ -1208,6 +1229,387 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     )
 }
 
+fn item_has_attr(item: &syn::Item, name: &str) -> bool {
+    let attrs: &[syn::Attribute] = match item {
+        syn::Item::Struct(x) => &x.attrs,
+        syn::Item::Enum(x) => &x.attrs,
+        syn::Item::Impl(x) => &x.attrs,
+        syn::Item::Fn(x) => &x.attrs,
+        syn::Item::Trait(x) => &x.attrs,
+        syn::Item::Mod(x) => &x.attrs,
+        _ => &[],
+    };
+    attrs
+        .iter()
+        .any(|a| a.path().segments.last().map(|s| s.ident == name).unwrap_or(false))
+}
+
+fn use_tree_leaves(tree: &syn::UseTree, out: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(p) => use_tree_leaves(&p.tree, out),
+        syn::UseTree::Name(n) => out.push(n.ident.to_string()),
+        syn::UseTree::Rename(r) => out.push(r.ident.to_string()),
+        syn::UseTree::Glob(_) => out.push("*".to_string()),
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                use_tree_leaves(t, out);
+            }
+        }
+    }
+}
+
+fn model_has_name(model: &Model, name: &str) -> bool {
+    model.structs.contains_key(name)
+        || model.enums.contains_key(name)
+        || model.components.contains_key(name)
+        || model.consts.contains_key(name)
+        || model.helper_fns.contains_key(name)
+        || model.plain_fns.iter().any(|f| f.sig.ident == name)
+}
+
+fn ty_has_missing(model: &Model, ty: &Ty) -> bool {
+    match ty {
+        Ty::Struct(n) => !model.structs.contains_key(n),
+        Ty::Enum(n) => !model.enums.contains_key(n),
+        Ty::CompHandle(n) => !model.components.contains_key(n),
+        Ty::StructInst(n, ts, _) => {
+            !model.structs.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
+        }
+        Ty::EnumInst(n, ts) => {
+            !model.enums.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
+        }
+        Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) | Ty::Option(e)
+        | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e)
+        | Ty::RefMut(e) => ty_has_missing(model, e),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
+            ty_has_missing(model, a) || ty_has_missing(model, r)
+        }
+        Ty::Tuple(es) => es.iter().any(|e| ty_has_missing(model, e)),
+        _ => false,
+    }
+}
+
+fn component_has_missing(model: &Model, name: &str) -> bool {
+    model
+        .components
+        .get(name)
+        .map(|c| c.fields.iter().any(|f| ty_has_missing(model, &f.ty)))
+        .unwrap_or(true)
+}
+
+fn emit_source_item(item: &syn::Item, model: &Model, out: &mut String) -> Result<(), String> {
+    match item {
+        syn::Item::Struct(s) if item_has_attr(item, "cl_component") => {
+            if component_has_missing(model, &s.ident.to_string()) {
+                return Ok(());
+            }
+            let attr = s
+                .attrs
+                .iter()
+                .find(|a| a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false))
+                .map(attr_tokens)
+                .unwrap_or_default();
+            let mut s2 = s.clone();
+            s2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false));
+            let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
+                .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
+            out.push_str(&expanded.to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Struct(s) => {
+            let mut s2 = s.clone();
+            let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
+            out.push_str(&s2.to_token_stream().to_string());
+            out.push_str("\n\n");
+            if has_trace {
+                let mut di: syn::DeriveInput = syn::parse_quote!(#s);
+                di.attrs.clear();
+                let trace = ratchet_derive::expand_trace_derive(&di)
+                    .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))?;
+                out.push_str(&trace.to_string());
+                out.push_str("\n\n");
+            }
+        }
+        syn::Item::Enum(e) => {
+            let mut e2 = e.clone();
+            let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
+            out.push_str(&e2.to_token_stream().to_string());
+            out.push_str("\n\n");
+            if has_trace {
+                let mut di: syn::DeriveInput = syn::parse_quote!(#e);
+                di.attrs.clear();
+                let trace = ratchet_derive::expand_trace_derive(&di)
+                    .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))?;
+                out.push_str(&trace.to_string());
+                out.push_str("\n\n");
+            }
+        }
+        syn::Item::Impl(imp) if item_has_attr(item, "cl_impl") => {
+            if let syn::Type::Path(tp) = &*imp.self_ty {
+                if let Some(seg) = tp.path.segments.last() {
+                    if component_has_missing(model, &seg.ident.to_string()) {
+                        return Ok(());
+                    }
+                }
+            }
+            let attr = imp
+                .attrs
+                .iter()
+                .find(|a| a.path().segments.last().map(|s| s.ident == "cl_impl").unwrap_or(false))
+                .map(attr_tokens)
+                .unwrap_or_default();
+            let mut imp2 = imp.clone();
+            imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_impl").unwrap_or(false));
+            let expanded = ratchet_derive::expand_impl_item(attr, imp2.to_token_stream())
+                .map_err(|e| format!("expand_impl_item: {e}"))?;
+            let patched = patch_cl_impl(expanded, model)?;
+            out.push_str(&patched.to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Impl(imp) if item_has_attr(item, "cl_pure") => {
+            let mut imp2 = imp.clone();
+            imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_pure").unwrap_or(false));
+            let expanded = ratchet_derive::expand_pure_impl(&imp2, &ratchet_derive::PureCtx::default())
+                .map_err(|e| format!("expand_pure_impl: {e}"))?;
+            out.push_str(&expanded.to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Impl(imp) => {
+            if imp.trait_.is_none() {
+                if let syn::Type::Path(tp) = &*imp.self_ty {
+                    if let Some(seg) = tp.path.segments.last() {
+                        let n = seg.ident.to_string();
+                        if !model.structs.contains_key(&n) {
+                            return Ok(());
+                        }
+                        if model.components.contains_key(&n) && component_has_missing(model, &n) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            out.push_str(&imp.to_token_stream().to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Fn(f) if item_has_attr(item, "spec") => {
+            let expanded = ratchet_derive::expand_spec_item(f.to_token_stream())
+                .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))?;
+            out.push_str(&expanded.to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Fn(f) => {
+            out.push_str(&f.to_token_stream().to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Trait(t) if item_has_attr(item, "cl_interface") => {
+            let mut t2 = t.clone();
+            t2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_interface").unwrap_or(false));
+            let expanded = ratchet_derive::expand_interface_item(t2.to_token_stream())
+                .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))?;
+            out.push_str(&expanded.to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Trait(t) => {
+            out.push_str(&t.to_token_stream().to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Const(c) => {
+            out.push_str(&c.to_token_stream().to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Type(t) => {
+            out.push_str(&t.to_token_stream().to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Use(u) => {
+            out.push_str(&u.to_token_stream().to_string());
+            out.push_str("\n\n");
+        }
+        syn::Item::Mod(m) => {
+            if m.content.is_some() {
+                out.push_str(&m.to_token_stream().to_string());
+                out.push_str("\n\n");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn build_module_item(path: &[String], model: &Model) -> syn::ItemMod {
+    let name = syn::Ident::new(path.last().map(|s| s.as_str()).unwrap_or("root"), proc_macro2::Span::call_site());
+    let mut items: Vec<syn::Item> = Vec::new();
+    for (p, it) in &model.module_items {
+        if p == path {
+            items.push(it.clone());
+        }
+    }
+    let mut children: Vec<String> = Vec::new();
+    for (p, _) in &model.module_items {
+        if p.len() > path.len() && p.starts_with(path) {
+            let c = p[path.len()].clone();
+            if !children.contains(&c) {
+                children.push(c);
+            }
+        }
+    }
+    for c in children {
+        let mut cp = path.to_vec();
+        cp.push(c);
+        items.push(syn::Item::Mod(build_module_item(&cp, model)));
+    }
+    syn::ItemMod {
+        attrs: Vec::new(),
+        mod_token: syn::token::Mod::default(),
+        vis: syn::parse_quote!(pub),
+        unsafety: None,
+        ident: name,
+        content: Some((syn::token::Brace::default(), items)),
+        semi: None,
+    }
+}
+
+fn widen_item_vis(item: &mut syn::Item) {
+    match item {
+        syn::Item::Fn(f) => {
+            if matches!(f.vis, syn::Visibility::Inherited) {
+                f.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Struct(s) => {
+            if matches!(s.vis, syn::Visibility::Inherited) {
+                s.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Enum(e) => {
+            if matches!(e.vis, syn::Visibility::Inherited) {
+                e.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Const(c) => {
+            if matches!(c.vis, syn::Visibility::Inherited) {
+                c.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Type(t) => {
+            if matches!(t.vis, syn::Visibility::Inherited) {
+                t.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Trait(t) => {
+            if matches!(t.vis, syn::Visibility::Inherited) {
+                t.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Impl(imp) => {
+            if imp.trait_.is_none() {
+                for ii in &mut imp.items {
+                    if let syn::ImplItem::Fn(f) = ii {
+                        if matches!(f.vis, syn::Visibility::Inherited) {
+                            f.vis = syn::parse_quote!(pub(crate));
+                        }
+                    }
+                }
+            }
+        }
+        syn::Item::Mod(m) => {
+            if let Some((_, items)) = &mut m.content {
+                for it in items.iter_mut() {
+                    widen_item_vis(it);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn widen_module_vis(m: &mut syn::ItemMod) {
+    if let Some((_, items)) = &mut m.content {
+        for it in items.iter_mut() {
+            match it {
+                syn::Item::Fn(f) => {
+                    if matches!(f.vis, syn::Visibility::Inherited) {
+                        f.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Impl(imp) => {
+                    for ii in &mut imp.items {
+                        if let syn::ImplItem::Fn(f) = ii {
+                            if matches!(f.vis, syn::Visibility::Inherited) {
+                                f.vis = syn::parse_quote!(pub(crate));
+                            }
+                        }
+                    }
+                }
+                syn::Item::Mod(nested) => widen_module_vis(nested),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn emit_module_tree(model: &Model, path: &[String], out: &mut String) -> Result<(), String> {
+    let mut children: Vec<String> = Vec::new();
+    for (p, _) in &model.module_items {
+        if p.len() > path.len() && p.starts_with(path) {
+            let c = p[path.len()].clone();
+            if !children.contains(&c) {
+                children.push(c);
+            }
+        }
+    }
+    for (p, item) in &model.module_items {
+        if p == path {
+            if path.is_empty() {
+                if let syn::Item::Use(u) = item {
+                    let first = match &u.tree {
+                        syn::UseTree::Path(p) => p.ident.to_string(),
+                        _ => String::new(),
+                    };
+                    if first == "ratchet" {
+                        continue;
+                    }
+                    if first == "crate" {
+                        let mut leaves = Vec::new();
+                        use_tree_leaves(&u.tree, &mut leaves);
+                        if leaves.iter().any(|n| n != "*" && !model_has_name(model, n)) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if path.is_empty() {
+                emit_source_item(item, model, out)?;
+            } else {
+                let mut it = item.clone();
+                widen_item_vis(&mut it);
+                emit_source_item(&it, model, out)?;
+            }
+        }
+    }
+    out.push_str(&dispatch_traits_source(model, path)?);
+    out.push_str(&dispatch_blanket_impls_source(model, path)?);
+    for c in children {
+        let mut cp = path.to_vec();
+        cp.push(c.clone());
+        if model.pure_paths.contains(&cp) {
+            let m = build_module_item(&cp, model);
+            let expanded = ratchet_derive::expand_pure(&m)
+                .map_err(|e| format!("expand_pure {c}: {e}"))?;
+            let mut em: syn::ItemMod = syn::parse2(expanded)
+                .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
+            widen_module_vis(&mut em);
+            out.push_str(&em.to_token_stream().to_string());
+            out.push_str("\n\n");
+        } else {
+            out.push_str(&format!("pub mod {c} {{\n"));
+            emit_module_tree(model, &cp, out)?;
+            out.push_str("}\n\n");
+        }
+    }
+    Ok(())
+}
+
 pub fn emit_stub(
     model: &Model,
     layouts: &LayoutPlan,
@@ -1220,140 +1622,9 @@ pub fn emit_stub(
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
     out.push_str(&layout_source(layouts));
 
-    // Payload structs.
-    for s in &model.payload_struct_items {
-        let mut s2 = s.clone();
-        let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
-        out.push_str(&s2.to_token_stream().to_string());
-        out.push_str("\n\n");
-        if has_trace {
-            let mut di: syn::DeriveInput = syn::parse_quote!(#s);
-            di.attrs.clear();
-            let trace = ratchet_derive::expand_trace_derive(&di)
-                .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))?;
-            out.push_str(&trace.to_string());
-            out.push_str("\n\n");
-        }
-    }
-    // Payload enums.
-    for e in &model.payload_enum_items {
-        let mut e2 = e.clone();
-        let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
-        out.push_str(&e2.to_token_stream().to_string());
-        out.push_str("\n\n");
-        if has_trace {
-            let mut di: syn::DeriveInput = syn::parse_quote!(#e);
-            di.attrs.clear();
-            let trace = ratchet_derive::expand_trace_derive(&di)
-                .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))?;
-            out.push_str(&trace.to_string());
-            out.push_str("\n\n");
-        }
-    }
-    // Consts, type aliases, plain fns, inherent impls.
-    for c in &model.const_items {
-        out.push_str(&c.to_token_stream().to_string());
-        out.push_str("\n\n");
-    }
-    for t in &model.type_items {
-        out.push_str(&t.to_token_stream().to_string());
-        out.push_str("\n\n");
-    }
-    for f in &model.plain_fns {
-        out.push_str(&f.to_token_stream().to_string());
-        out.push_str("\n\n");
-    }
-    for m in &model.inline_mods {
-        let is_pure = m
-            .attrs
-            .iter()
-            .any(|a| a.path().segments.last().map(|s| s.ident == "cl_pure").unwrap_or(false));
-        let mut m2 = m.clone();
-        m2.attrs.retain(|a| {
-            !a.path()
-                .segments
-                .last()
-                .map(|s| s.ident == "cl_pure")
-                .unwrap_or(false)
-        });
-        if is_pure {
-            let expanded = ratchet_derive::expand_pure(&m2)
-                .map_err(|e| format!("expand_pure {}: {e}", m.ident))?;
-            out.push_str(&expanded.to_string());
-        } else {
-            if let Some((_, items)) = &mut m2.content {
-                for it in items.iter_mut() {
-                    if let syn::Item::Fn(f) = it {
-                        f.vis = syn::parse_quote!(pub(crate));
-                    }
-                }
-            }
-            out.push_str(&m2.to_token_stream().to_string());
-        }
-        out.push_str("\n\n");
-    }
-    for t in &model.plain_traits {
-        out.push_str(&t.to_token_stream().to_string());
-        out.push_str("\n\n");
-    }
-    for t in &model.interface_traits {
-        let mut t2 = t.clone();
-        t2.attrs.retain(|a| !a.path().is_ident("cl_interface"));
-        let expanded = ratchet_derive::expand_interface_item(t2.to_token_stream())
-            .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))?;
-        out.push_str(&expanded.to_string());
-        out.push_str("\n\n");
-    }
-    for f in &model.spec_fns {
-        let expanded = ratchet_derive::expand_spec_item(f.to_token_stream())
-            .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))?;
-        out.push_str(&expanded.to_string());
-        out.push_str("\n\n");
-    }
-    for imp in &model.inherent_impls {
-        out.push_str(&imp.to_token_stream().to_string());
-        out.push_str("\n\n");
-    }
-    for imp in &model.trait_impls {
-        out.push_str(&imp.to_token_stream().to_string());
-        out.push_str("\n\n");
-    }
-    // Components.
-    for s in &model.component_struct_items {
-        let attr = s
-            .attrs
-            .iter()
-            .find(|a| a.path().is_ident("cl_component"))
-            .map(attr_tokens)
-            .unwrap_or_default();
-        let mut s2 = s.clone();
-        s2.attrs.retain(|a| !a.path().is_ident("cl_component"));
-        let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
-            .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
-        out.push_str(&expanded.to_string());
-        out.push_str("\n\n");
-    }
-    // Dispatch traits for generic components.
-    out.push_str(&dispatch_traits_source(model)?);
-    // cl_impls.
-    for imp in &model.cl_impls {
-        let attr = imp
-            .attrs
-            .iter()
-            .find(|a| a.path().is_ident("cl_impl"))
-            .map(attr_tokens)
-            .unwrap_or_default();
-        let mut imp2 = imp.clone();
-        imp2.attrs.retain(|a| !a.path().is_ident("cl_impl"));
-        let expanded = ratchet_derive::expand_impl_item(attr, imp2.to_token_stream())
-            .map_err(|e| format!("expand_impl_item: {e}"))?;
-        let patched = patch_cl_impl(expanded, model)?;
-        out.push_str(&patched.to_string());
-        out.push_str("\n\n");
-    }
+    emit_module_tree(model, &[], &mut out)?;
 
     out.push_str(&dispatch_lookup_source(model)?);
-    out.push_str(&dispatch_blanket_impls_source(model)?);
     out.push_str(&extern_decls_source(model));
     out.push_str(&wrappers_source(layouts, model, cg));
     out.push_str(&helper_wrappers_source(model, cg));
@@ -1434,7 +1705,7 @@ fn plain_method_wrappers_source(model: &Model) -> String {
         if comp.is_generic {
             continue;
         }
-        let cty = &comp.rust_name;
+        let cty = &comp.rust_path;
         let mut params = vec!["self_ptr: *mut u8".to_string()];
         let mut lets = Vec::new();
         let mut call_args = Vec::new();
@@ -1456,12 +1727,12 @@ fn plain_method_wrappers_source(model: &Model) -> String {
         for (i, (_, ty)) in m.args.iter().enumerate() {
             match ty {
                 Ty::Ref(inner) => {
-                    let rt = rust_type(inner, &model.structs);
+                    let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
                     lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
                 }
                 Ty::RefMut(inner) => {
-                    let rt = rust_type(inner, &model.structs);
+                    let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
                     lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
                 }
@@ -1504,7 +1775,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
             continue;
         };
         let Some(sd) = model.structs.get(&name) else { continue; };
-        let rt = &sd.rust_name;
+        let rt = &sd.rust_path;
         let sym = match op.as_str() {
             "add" => "+",
             "sub" => "-",
@@ -1597,7 +1868,16 @@ fn tests_source(model: &Model) -> String {
     let has = |n: &str| model.components.contains_key(n);
     let mut s = String::new();
     s.push_str("#[allow(unused_imports)]\nuse ratchet::{bind, Caller, Sim};\n");
-    s.push_str("#[allow(unused_imports)]\nuse retire_m0::*;\n\n");
+    s.push_str("#[allow(unused_imports)]\nuse retire_m0::*;\n");
+    if let Some(comp) = model.components.get("RetireSinkCL") {
+        if !comp.module_path.is_empty() {
+            s.push_str(&format!(
+                "#[allow(unused_imports)]\nuse retire_m0::{}::*;\n",
+                comp.module_path.join("::")
+            ));
+        }
+    }
+    s.push_str("\n");
     if has("RetireSinkCL") {
         s.push_str(
             r#"#[test]

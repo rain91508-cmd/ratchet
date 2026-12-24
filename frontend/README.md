@@ -16,8 +16,8 @@ RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
 
 - `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and `model.o`.
 - `run <model.rs> <out_dir> [extra.rs]` emits and runs `cargo test` in `<out_dir>`.
-- `emit-tree <lib.rs> <out_dir>` / `run-tree` flatten a module tree into one
-  model (work in progress; see below).
+- `emit-tree <lib.rs> <out_dir>` / `run-tree` parse a module tree and emit a
+  matching module-structured stub crate.
 
 The generated crate depends on the `ratchet` runtime (and `ratchet-stdlib`
 for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
@@ -56,22 +56,25 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
   through a generated trait implemented for all `T, N`; the blanket impl
   looks up the specialized Cranelift function by `TypeId`/const value and
   calls it with the concrete layout descriptor.
+- Module-tree support: `emit-tree` preserves source module paths in the stub,
+  qualifies cross-module type/helper paths, disambiguates same-name helpers by
+  module and arity, and widens private module items needed by root wrappers.
+  The full `ratchet-stdlib` tree emits, compiles, and passes its generated
+  tests.
 - Verified suites: `pipeline.rs` + `m1_helpers.rs` (17 tests), `lib.rs` +
   `pipeline.rs` (canonical 23-cycle `TopPipelineCL` trace), `lib.rs` +
   `m2_helpers.rs` (3 tests), `fifo_flagship.rs` + `m2_fifo_helpers.rs`,
   `fifo_flagship.rs` + `m2_bits_helpers.rs`, `param_regfile.rs` +
-  `m2_param_helpers.rs`, `lfsr.rs` + `m2_lfsr_helpers.rs`, and the clean
-  `compiler/fixtures` models (`clean-model`, `clean-batch`, `clean-const`,
-  `clean-interface`, `clean-probe`, `clean-latency`, `clean-ghost`,
-  `clean-totality-axiom`, `clean-rw-probe`, `clean-helper`,
-  `clean-hierarchy`, `clean-temporaries`, `clean-local-batch-poison`,
-  `clean-constructors`, `clean-foreign-pure`) emit and compile.
+  `m2_param_helpers.rs`, `lfsr.rs` + `m2_lfsr_helpers.rs`, the full stdlib
+  `emit-tree` build (4 tests), and the clean `compiler/fixtures` models
+  (`clean-model`, `clean-batch`, `clean-const`, `clean-interface`,
+  `clean-probe`, `clean-latency`, `clean-ghost`, `clean-totality-axiom`,
+  `clean-rw-probe`, `clean-helper`, `clean-hierarchy`, `clean-temporaries`,
+  `clean-local-batch-poison`, `clean-constructors`, `clean-foreign-pure`)
+  emit and compile.
 
 ## Not yet implemented
 
-- Full module-tree namespacing: `emit-tree` currently flattens files, so
-  duplicate module-local helper/const names (e.g. `pure::sha256_schedule_word`
-  in both `crypto_rounds.rs` and `crypto_cores.rs`) collide.
 - Driver-level rejection checks against the 55 `compiler/fixtures` models
   (storage/purity/overflow/interface-only/probe/synth subset).
 - `#[latency]`/`#[probe]` bodies remain rustc-compiled; only their glue is

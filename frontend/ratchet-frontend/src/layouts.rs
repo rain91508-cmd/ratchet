@@ -160,7 +160,7 @@ impl LayoutPlan {
                     let rname = model
                         .structs
                         .get(name)
-                        .map(|sd| sd.rust_name.clone())
+                        .map(|sd| sd.rust_path.clone())
                         .unwrap_or_else(|| name.clone());
                     push(
                         format!("{prefix}.size"),
@@ -483,9 +483,13 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::Int(i) => i.name(),
         Ty::Struct(n) => structs
             .get(n)
-            .map(|sd| sd.rust_name.clone())
+            .map(|sd| sd.rust_path.clone())
             .unwrap_or_else(|| n.clone()),
         Ty::StructInst(n, ts, cs) => {
+            let base = structs
+                .get(n)
+                .map(|sd| sd.rust_path.clone())
+                .unwrap_or_else(|| n.clone());
             let mut parts: Vec<String> = ts.iter().map(|t| rust_type(t, structs)).collect();
             for c in cs {
                 parts.push(match c {
@@ -493,7 +497,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
                     crate::types::ArrayLen::Param(p) => p.clone(),
                 });
             }
-            format!("{n}<{}>", parts.join(", "))
+            format!("{base}<{}>", parts.join(", "))
         }
         Ty::Enum(n) => enum_rust_path(n),
         Ty::EnumInst(n, ts) => {
