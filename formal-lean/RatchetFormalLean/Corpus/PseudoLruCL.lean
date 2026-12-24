@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## PseudoLruCL: state=4 inputs=4 step=3999 schedule=["testbench(PseudoLruCL.access)", "testbench(PseudoLruCL.state_read)", "testbench(PseudoLruCL.way)"] -/
 def PseudoLruCL_leaves : List Leaf := [
@@ -13,11 +14,6 @@ def PseudoLruCL_leaves : List Leaf := [
   ⟨1, "req.valid", .pendingSlot, none⟩,
   ⟨2, "req.consumed", .pendingSlot, none⟩,
   ⟨3, "req.payload", .state, none⟩,
-]
-def PseudoLruCL_summaries : List (String × Summary) := [
-  ("access", { reads := [(2, .stateRead), (3, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(2, .setWrite), (3, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("state_read", { reads := [(2, .stateRead), (3, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(2, .setWrite), (3, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("way", { reads := [(2, .stateRead), (3, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(2, .setWrite), (3, .setWrite), (1, .setWrite), (0, .setWrite)] }),
 ]
 def PseudoLruCL_actions : List String := ["testbench(PseudoLruCL.access)", "testbench(PseudoLruCL.way)", "testbench(PseudoLruCL.state_read)"]
 def PseudoLruCL_edges : List Edge := []
@@ -42,6 +38,41 @@ def PseudoLruCL_step (state inputs : List Nat) :
      [if src != 0 then committed else 0, if wc != 0 then plruWay4 committed else 0],
      [0, 0], true)
   | _, _ => ([], [], [], false)
+def PseudoLruCL_commitBody : ActionBody where
+  name := "PseudoLruCL.commit"
+  reads := [0, 1, 2, 3]
+  writes := [0, 1, 2]
+  runReads := (fun reads => [if reads[1]! != 0 then plruNext4 reads[0]! reads[3]! else reads[0]!, if reads[2]! != 0 then 0 else reads[1]! % 2, 0])
+def PseudoLruCL_actionBodies : List ActionBody := [
+  { name := "testbench(PseudoLruCL.access)",
+    reads := [3, 4, 5],
+    writes := [1, 2, 3],
+    runReads := (fun reads => [reads[1]! % 2, 0, if reads[1]! != 0 then reads[2]! else reads[0]!]) },
+  { name := "testbench(PseudoLruCL.way)",
+    reads := [0, 7],
+    writes := [9],
+    runReads := (fun reads => [if reads[1]! != 0 then plruWay4 reads[0]! else 0]) },
+  { name := "testbench(PseudoLruCL.state_read)",
+    reads := [0, 6],
+    writes := [8],
+    runReads := (fun reads => [if reads[1]! != 0 then reads[0]! else 0]) },
+]
+def PseudoLruCL_summaries : List (String × Summary) :=
+  PseudoLruCL_actionBodies.map fun b => (b.name, b.summary)
+def PseudoLruCL_edgeComplete : Bool :=
+  edgeCompleteBool PseudoLruCL_actionBodies PseudoLruCL_edges
+theorem PseudoLruCL_edgeComplete_true : PseudoLruCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem PseudoLruCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (PseudoLruCL_actionBodies.map ActionBody.toAction) PseudoLruCL_edges o₁)
+    (h₂ : isLinearExtension (PseudoLruCL_actionBodies.map ActionBody.toAction) PseudoLruCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match PseudoLruCL_commitBody.toAction.run s with | .ok s' => execSchedule (PseudoLruCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match PseudoLruCL_commitBody.toAction.run s with | .ok s' => execSchedule (PseudoLruCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant PseudoLruCL_commitBody PseudoLruCL_actionBodies PseudoLruCL_edges PseudoLruCL_edgeComplete_true h₁ h₂ s
 def comp_PseudoLruCL : CorpusComp where
   name := "PseudoLruCL"
   init := PseudoLruCL_init
@@ -55,5 +86,9 @@ def comp_PseudoLruCL : CorpusComp where
   actions := PseudoLruCL_actions
   edges := PseudoLruCL_edges
   order := PseudoLruCL_order
+  commitBody := PseudoLruCL_commitBody
+  actionBodies := PseudoLruCL_actionBodies
+  extSize := 10
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

@@ -1297,6 +1297,29 @@ pub struct Encoded {
     /// projection `#[never_panics]`/`#[total]` discharge
     /// reads.
     pub action_faults: Vec<ActionFaults>,
+    /// Per-action SSA program slices (COMMIT first when not
+    /// a schedule subset, then ONCE actions in executed
+    /// order): assign range in `ts.step`, boundary-leaf
+    /// pre/post snapshot expressions, and outputs produced.
+    /// This is the per-action body source for Lean corpus
+    /// action generation; whole-tick `ts.step` is unchanged.
+    pub action_programs: Vec<ActionProgram>,
+}
+
+/// One action's SSA slice of a tick (see
+/// `Encoded::action_programs`).
+#[derive(Clone, Debug)]
+pub struct ActionProgram {
+    /// Schedule DAG action index; `None` for COMMIT.
+    pub action_index: Option<usize>,
+    pub display: String,
+    /// "commit" | "once" | "callee".
+    pub kind: String,
+    pub assign_start: usize,
+    pub assign_end: usize,
+    pub pre: Vec<(String, Expr)>,
+    pub post: Vec<(String, Expr)>,
+    pub outputs: Vec<(String, Expr)>,
 }
 
 /// One action's (callee site / once / commit) fault
@@ -9764,6 +9787,7 @@ fn rename_hierarchy(
     contracts: &mut [Contract],
     caller_sites: &mut [CallerSite],
     action_faults: &mut [ActionFaults],
+    action_programs: &mut [ActionProgram],
 ) {
     let rn = |name: &str| -> String {
         let mut out = name.to_string();
@@ -9869,6 +9893,18 @@ fn rename_hierarchy(
             *e = re(e);
         }
         for e in &mut rec.call_constraints {
+            *e = re(e);
+        }
+    }
+    for prog in action_programs.iter_mut() {
+        prog.display = rn(&prog.display);
+        for (n, e) in prog
+            .pre
+            .iter_mut()
+            .chain(prog.post.iter_mut())
+            .chain(prog.outputs.iter_mut())
+        {
+            *n = rn(n);
             *e = re(e);
         }
     }
@@ -10644,6 +10680,13 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
 
     // Tier 2 totality attribution records, one per action.
     let mut action_fault_records: Vec<ActionFaults> = Vec::new();
+    let mut action_programs: Vec<ActionProgram> = Vec::new();
+    let commit_assign_start = lower.env.assigns.len();
+    let commit_pre: Vec<(String, Expr)> = ts
+        .state
+        .iter()
+        .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+        .collect();
 
     // ----- COMMIT phase (skipped for schedule subsets) -----
     if !cfg.schedule_subset {
@@ -10745,7 +10788,22 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
-
+    }
+    if !cfg.schedule_subset {
+        action_programs.push(ActionProgram {
+            action_index: None,
+            display: format!("{}.commit", cfg.component),
+            kind: "commit".to_string(),
+            assign_start: commit_assign_start,
+            assign_end: lower.env.assigns.len(),
+            pre: commit_pre,
+            post: ts
+                .state
+                .iter()
+                .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+                .collect(),
+            outputs: Vec::new(),
+        });
     }
     // Post-COMMIT boundary snapshot (C3): the SV register
     // values during this tick's cycle.
@@ -10759,6 +10817,13 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut method_summaries: Vec<MethodSummary> = Vec::new();
     for &ai in &order {
         let a = &actions[ai];
+        let prog_assign_start = lower.env.assigns.len();
+        let prog_outputs_start = ts.outputs.len();
+        let prog_pre: Vec<(String, Expr)> = ts
+            .state
+            .iter()
+            .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+            .collect();
         lower.current_action = a.display.clone();
         let m = comp.methods[a.method].clone();
         lower.subst = owner_subst(&comp, &m.name);
@@ -10936,6 +11001,23 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             _ => unreachable!(),
         }
         lower.prefix = String::new();
+        action_programs.push(ActionProgram {
+            action_index: Some(ai),
+            display: a.display.clone(),
+            kind: match m.kind {
+                MethodKind::Once => "once".to_string(),
+                _ => "callee".to_string(),
+            },
+            assign_start: prog_assign_start,
+            assign_end: lower.env.assigns.len(),
+            pre: prog_pre,
+            post: ts
+                .state
+                .iter()
+                .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+                .collect(),
+            outputs: ts.outputs[prog_outputs_start..].to_vec(),
+        });
     }
 
     // ----- finalize -----
@@ -11024,8 +11106,9 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut contracts = contracts;
     let mut schedule_dag = schedule_dag;
     let mut action_fault_records = action_fault_records;
+    let mut action_programs = action_programs;
     if !comp.instances.is_empty() {
-        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites, &mut action_fault_records);
+        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites, &mut action_fault_records, &mut action_programs);
         for a in &mut schedule_dag.actions {
             for inst in &comp.instances {
                 a.name = a.name.replace(&format!("{inst}__"), &format!("{inst}."));
@@ -11059,6 +11142,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         schedule_dag,
         ghost_leaves,
         action_faults: action_fault_records,
+        action_programs,
     })
 }
 

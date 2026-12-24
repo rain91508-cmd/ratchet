@@ -1,4 +1,4 @@
-import RatchetFormalLean.ClSemantics
+import RatchetFormalLean.CorpusActions
 
 /-!
 Tier 3 corpus instantiation (generated; do not edit —
@@ -7,9 +7,13 @@ tier3_corpus -- --nocapture`, byte-compared in the suite).
 
 Every encoded corpus component instantiated over the
 general CL semantics census/schedule types: boundary leaf
-census (`Cl.Leaf`), method summaries (`Cl.Summary` from
-encoder pre/post snapshots), schedule actions/edges/order
-(derived DAG inputs), and the tick step as chunked SSA
+census (`Cl.Leaf`), derived per-action summaries
+(`Cl.Summary` from backward-sliced action bodies over the
+extended state+input+output census), schedule
+actions/edges/order (derived DAG inputs), per-action
+bodies with hypothesis-free schedule invariance where the
+decidable edge-completeness check passes, and the tick
+step as chunked SSA
 functions mirroring encoder `Expr::eval` semantics
 (Bool/BV-width/Int, SMT div/rem totalization).
 
@@ -67,6 +71,15 @@ structure CorpusComp where
   actions : List String
   edges : List Edge
   order : List Nat
+  /-- Per-action bodies over the extended census
+  (state, then inputs, then outputs); COMMIT body plus
+  ONCE bodies in DAG index order. -/
+  commitBody : ActionBody
+  actionBodies : List ActionBody
+  extSize : Nat
+  /-- Named reason schedule invariance is tabled for this
+  component, if the derived edge-completeness check fails. -/
+  scheduleTabled : Option String
 
 
 end RatchetFormalLean.Corpus

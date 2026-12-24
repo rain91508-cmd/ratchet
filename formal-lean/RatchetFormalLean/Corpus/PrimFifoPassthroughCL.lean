@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## PrimFifoPassthroughCL: state=4 inputs=9 step=10 schedule=["testbench(PrimFifoPassthroughCL.depth)", "testbench(PrimFifoPassthroughCL.enq)", "testbench(PrimFifoPassthroughCL.deq)", "testbench(PrimFifoPassthroughCL.err)", "testbench(PrimFifoPassthroughCL.full)", "testbench(PrimFifoPassthroughCL.peek)", "testbench(PrimFifoPassthroughCL.rvalid)", "testbench(PrimFifoPassthroughCL.wready)"] -/
 def PrimFifoPassthroughCL_leaves : List Leaf := [
@@ -13,16 +14,6 @@ def PrimFifoPassthroughCL_leaves : List Leaf := [
   ⟨1, "push_batch.entry[0]", .pendingBatch, none⟩,
   ⟨2, "pop_req.valid", .pendingSlot, none⟩,
   ⟨3, "pop_req.consumed", .pendingSlot, none⟩,
-]
-def PrimFifoPassthroughCL_summaries : List (String × Summary) := [
-  ("depth", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("enq", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("deq", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("err", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("full", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("peek", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("rvalid", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
-  ("wready", { reads := [(3, .stateRead), (2, .stateRead), (1, .stateRead), (0, .stateRead)], writes := [(3, .setWrite), (2, .setWrite), (1, .setWrite), (0, .setWrite)] }),
 ]
 def PrimFifoPassthroughCL_actions : List String := ["testbench(PrimFifoPassthroughCL.enq)", "testbench(PrimFifoPassthroughCL.deq)", "testbench(PrimFifoPassthroughCL.peek)", "testbench(PrimFifoPassthroughCL.wready)", "testbench(PrimFifoPassthroughCL.rvalid)", "testbench(PrimFifoPassthroughCL.full)", "testbench(PrimFifoPassthroughCL.depth)", "testbench(PrimFifoPassthroughCL.err)"]
 def PrimFifoPassthroughCL_edges : List Edge := [(0, 1), (0, 2), (0, 4)]
@@ -114,6 +105,79 @@ def PrimFifoPassthroughCL_step (state inputs : List Nat) :
   let cse64 := (if (0 == 0) then 0 else cse63)
   let cse65 := (cse64 >= (toSigned128 env[20]!))
   ([(Int.emod (toSigned128 env[20]!) 340282366920938463463374607431768211456).toNat, (env[19]! % 256), (if (env[21]! != 0) then 1 else 0), (if (env[22]! != 0) then 1 else 0)], [(if (env[4]! != 0) then ((0 / 1) % 4294967296) else 0), (if (env[7]! != 0) then (env[19]! % 256) else 0), (if (if (env[8]! != 0) then false else false) then 1 else 0), (if (if (env[9]! != 0) then true else false) then 1 else 0), (if (env[10]! != 0) then (env[19]! % 256) else 0), (if (if (env[11]! != 0) then (!((toSigned128 env[20]!) == 0)) else false) then 1 else 0), (if (if (env[12]! != 0) then true else false) then 1 else 0)], [(if ((env[5]! != 0) && ((toSigned128 env[14]!) >= 1)) then 1 else 0), (if (((env[7]! != 0) && cse65) || ((env[10]! != 0) && cse65)) then 1 else 0), (if (((env[2]! != 0) && (env[3]! != 0)) || ((env[7]! != 0) && (env[16]! != 0) && (!(env[17]! != 0)))) then 1 else 0)], (((!(env[5]! != 0)) || (((toSigned128 env[14]!) + 1) <= 1)) && ((!(env[7]! != 0)) || ((!((toSigned128 env[20]!) == 0)) && ((!(env[16]! != 0)) || (env[17]! != 0)))) && ((!(env[10]! != 0)) || (!((toSigned128 env[20]!) == 0)))))
+def PrimFifoPassthroughCL_commitBody : ActionBody where
+  name := "PrimFifoPassthroughCL.commit"
+  reads := [2, 3]
+  writes := [0, 2, 3]
+  runReads := (fun reads =>
+    let x13 := (if (reads[0]! != 0) then true else (reads[1]! != 0))
+    let x14 := 0
+    let x16 := (if x13 then false else (reads[0]! != 0))
+    let x17 := (if x13 then false else x13)
+    [(Int.emod x14 340282366920938463463374607431768211456).toNat, (if x16 then 1 else 0), (if x17 then 1 else 0)])
+def PrimFifoPassthroughCL_actionBodies : List ActionBody := [
+  { name := "testbench(PrimFifoPassthroughCL.enq)",
+    reads := [0, 1, 5, 6],
+    writes := [0, 1],
+    runReads := (fun reads =>
+    let x18 := (reads[3]! % 256)
+    let x19 := (if ((reads[2]! != 0) && ((toSigned128 reads[0]!) == 0)) then x18 else (reads[1]! % 256))
+    let x20 := (if (reads[2]! != 0) then ((toSigned128 reads[0]!) + 1) else (toSigned128 reads[0]!))
+    [(Int.emod x20 340282366920938463463374607431768211456).toNat, x19]) },
+  { name := "testbench(PrimFifoPassthroughCL.deq)",
+    reads := [1, 2, 3, 7],
+    writes := [2, 3, 14],
+    runReads := (fun reads =>
+    let x21 := (if (reads[3]! != 0) then true else (reads[1]! != 0))
+    let x22 := (if (reads[3]! != 0) then false else (reads[2]! != 0))
+    [(if x21 then 1 else 0), (if x22 then 1 else 0), (if (reads[3]! != 0) then (reads[0]! % 256) else 0)]) },
+  { name := "testbench(PrimFifoPassthroughCL.peek)",
+    reads := [1, 10],
+    writes := [17],
+    runReads := (fun reads =>
+    [(if (reads[1]! != 0) then (reads[0]! % 256) else 0)]) },
+  { name := "testbench(PrimFifoPassthroughCL.wready)",
+    reads := [12],
+    writes := [19],
+    runReads := (fun reads =>
+    [(if (if (reads[0]! != 0) then true else false) then 1 else 0)]) },
+  { name := "testbench(PrimFifoPassthroughCL.rvalid)",
+    reads := [0, 11],
+    writes := [18],
+    runReads := (fun reads =>
+    [(if (if (reads[1]! != 0) then (!((toSigned128 reads[0]!) == 0)) else false) then 1 else 0)]) },
+  { name := "testbench(PrimFifoPassthroughCL.full)",
+    reads := [9],
+    writes := [16],
+    runReads := (fun reads =>
+    [(if (if (reads[0]! != 0) then true else false) then 1 else 0)]) },
+  { name := "testbench(PrimFifoPassthroughCL.depth)",
+    reads := [4],
+    writes := [13],
+    runReads := (fun reads =>
+    [(if (reads[0]! != 0) then ((0 / 1) % 4294967296) else 0)]) },
+  { name := "testbench(PrimFifoPassthroughCL.err)",
+    reads := [8],
+    writes := [15],
+    runReads := (fun reads =>
+    [(if (if (reads[0]! != 0) then false else false) then 1 else 0)]) },
+]
+def PrimFifoPassthroughCL_summaries : List (String × Summary) :=
+  PrimFifoPassthroughCL_actionBodies.map fun b => (b.name, b.summary)
+def PrimFifoPassthroughCL_edgeComplete : Bool :=
+  edgeCompleteBool PrimFifoPassthroughCL_actionBodies PrimFifoPassthroughCL_edges
+theorem PrimFifoPassthroughCL_edgeComplete_true : PrimFifoPassthroughCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem PrimFifoPassthroughCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (PrimFifoPassthroughCL_actionBodies.map ActionBody.toAction) PrimFifoPassthroughCL_edges o₁)
+    (h₂ : isLinearExtension (PrimFifoPassthroughCL_actionBodies.map ActionBody.toAction) PrimFifoPassthroughCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match PrimFifoPassthroughCL_commitBody.toAction.run s with | .ok s' => execSchedule (PrimFifoPassthroughCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match PrimFifoPassthroughCL_commitBody.toAction.run s with | .ok s' => execSchedule (PrimFifoPassthroughCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant PrimFifoPassthroughCL_commitBody PrimFifoPassthroughCL_actionBodies PrimFifoPassthroughCL_edges PrimFifoPassthroughCL_edgeComplete_true h₁ h₂ s
 def comp_PrimFifoPassthroughCL : CorpusComp where
   name := "PrimFifoPassthroughCL"
   init := PrimFifoPassthroughCL_init
@@ -127,5 +191,9 @@ def comp_PrimFifoPassthroughCL : CorpusComp where
   actions := PrimFifoPassthroughCL_actions
   edges := PrimFifoPassthroughCL_edges
   order := PrimFifoPassthroughCL_order
+  commitBody := PrimFifoPassthroughCL_commitBody
+  actionBodies := PrimFifoPassthroughCL_actionBodies
+  extSize := 20
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

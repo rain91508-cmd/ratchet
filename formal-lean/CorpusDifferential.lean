@@ -6,7 +6,11 @@ Tier 3 corpus differential gate (Lean leg): replay
 random stimulus; simulator leg for gated components is in
 the Rust harness) through every generated corpus
 instantiation, comparing next boundary state, outputs,
-obligation flags, and legality every cycle. Mismatch
+obligation flags, and legality every cycle. The per-action
+body composition (COMMIT + ONCE bodies in derived order
+over the extended census) is replayed on the same cycle
+and compared on next state and outputs, gating the bodies
+against the encoder trace. Mismatch
 exits nonzero naming component, cycle, and field.
 Mutation control: `--mutation-control` flips the first
 expected next-state field in memory and requires the
@@ -72,6 +76,19 @@ def corpusLine (mutate : Bool) (acc : CorpusAcc) (l : String) :
       checkList c.name acc.cycles "next" c.stateNames next wantNext
       checkList c.name acc.cycles "output" c.outputNames
         outputs (parseNats out)
+      let ext0 := acc.state ++ inputs ++
+        List.replicate c.outputNames.length 0
+      let bodyResult := execBodies c.commitBody c.actionBodies
+        c.order (fun i => ext0[i]!)
+      let bodyNext := (List.range c.stateNames.length).map
+        bodyResult
+      let bodyOutputs := (List.range c.outputNames.length).map
+        fun i => bodyResult
+          (c.stateNames.length + c.inputNames.length + i)
+      checkList c.name acc.cycles "next-body" c.stateNames
+        bodyNext wantNext
+      checkList c.name acc.cycles "output-body" c.outputNames
+        bodyOutputs (parseNats out)
       checkList c.name acc.cycles "obligation"
         c.obligationNames flags (parseNats oblig)
       let wantLegal := (parseNats legal).headD 0 != 0
@@ -94,7 +111,7 @@ def main (args : List String) : IO UInt32 := do
     if mutate then
       IO.eprintln "corpus mutation control FAIL: mutated trace accepted"
       return 1
-    IO.println s!"corpus differential: {acc.cycles} cycles, {acc.resets} resets, {acc.perComp.length} components agree (lean step = encoder trace); refused-named {acc.refused}"
+    IO.println s!"corpus differential: {acc.cycles} cycles, {acc.resets} resets, {acc.perComp.length} components agree (lean step + action bodies = encoder trace); refused-named {acc.refused}"
     for (name, n) in acc.perComp do
       IO.println s!"corpus differential {name}: {n} cycles agree"
     return 0

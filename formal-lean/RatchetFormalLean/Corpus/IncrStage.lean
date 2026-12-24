@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## IncrStage: state=9 inputs=3 step=18 schedule=["testbench(IncrStage.recv_req)", "IncrStage.up_process", "IncrStage.up_send"] -/
 def IncrStage_leaves : List Leaf := [
@@ -18,9 +19,6 @@ def IncrStage_leaves : List Leaf := [
   ⟨6, "out.payload", .state, none⟩,
   ⟨7, "val_next.valid", .pendingSlot, none⟩,
   ⟨8, "val_next.value", .next, none⟩,
-]
-def IncrStage_summaries : List (String × Summary) := [
-  ("recv_req", { reads := [(5, .stateRead), (6, .stateRead), (4, .stateRead), (2, .stateRead), (3, .stateRead), (1, .stateRead), (0, .stateRead), (7, .stateRead), (8, .stateRead)], writes := [(5, .setWrite), (6, .setWrite), (4, .setWrite), (2, .setWrite), (3, .setWrite), (1, .setWrite), (0, .setWrite), (7, .setWrite), (8, .setWrite)] }),
 ]
 def IncrStage_actions : List String := ["testbench(IncrStage.recv_req)", "IncrStage.up_process", "IncrStage.up_send"]
 def IncrStage_edges : List Edge := [(0, 1), (1, 2)]
@@ -54,6 +52,63 @@ def IncrStage_step (state inputs : List Nat) :
   let cseEnv := IncrStage_cse env
   let env := IncrStage_chunk0 env cseEnv
   ([(env[12]! % 18446744073709551616), (if (env[19]! != 0) then 1 else 0), (if (env[22]! != 0) then 1 else 0), (env[21]! % 18446744073709551616), (if (env[24]! != 0) then 1 else 0), (if (env[29]! != 0) then 1 else 0), (env[26]! % 18446744073709551616), (if (env[28]! != 0) then 1 else 0), (env[27]! % 18446744073709551616)], [], [(if ((env[19]! != 0) && (!(env[16]! != 0)) && ((((env[21]! % 18446744073709551616) + 1) % 18446744073709551616) < (env[21]! % 18446744073709551616))) then 1 else 0), (if (((env[9]! != 0) && (env[14]! != 0) && (!(env[15]! != 0))) || ((env[19]! != 0) && (!(env[16]! != 0)) && ((!(env[19]! != 0)) || (env[20]! != 0))) || ((env[19]! != 0) && (!(env[16]! != 0)) && (env[16]! != 0) && (!(env[17]! != 0))) || ((env[24]! != 0) && (!(env[24]! != 0))) || ((env[24]! != 0) && (env[11]! != 0) && ((!(env[24]! != 0)) || (env[25]! != 0)))) then 1 else 0)], (((!(env[9]! != 0)) || (!(env[14]! != 0)) || (env[15]! != 0))))
+def IncrStage_commitBody : ActionBody where
+  name := "IncrStage.commit"
+  reads := [0, 1, 2, 4, 5, 7, 8]
+  writes := [0, 1, 2, 4, 5, 7]
+  runReads := (fun reads =>
+    let x12 := (if (reads[5]! != 0) then (reads[6]! % 18446744073709551616) else (reads[0]! % 18446744073709551616))
+    let x13 := false
+    let x14 := (if (reads[2]! != 0) then false else (reads[1]! != 0))
+    let x15 := (if (reads[2]! != 0) then false else (reads[2]! != 0))
+    let x16 := (if (reads[4]! != 0) then false else (reads[3]! != 0))
+    let x17 := (if (reads[4]! != 0) then false else (reads[4]! != 0))
+    [x12, (if x14 then 1 else 0), (if x15 then 1 else 0), (if x16 then 1 else 0), (if x17 then 1 else 0), (if x13 then 1 else 0)])
+def IncrStage_actionBodies : List ActionBody := [
+  { name := "testbench(IncrStage.recv_req)",
+    reads := [1, 2, 3, 9, 10],
+    writes := [1, 2, 3],
+    runReads := (fun reads =>
+    let x18 := (reads[4]! % 18446744073709551616)
+    let x19 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x20 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x21 := (if (reads[3]! != 0) then x18 else (reads[2]! % 18446744073709551616))
+    [(if x19 then 1 else 0), (if x20 then 1 else 0), x21]) },
+  { name := "IncrStage.up_process",
+    reads := [1, 2, 3, 4, 5, 6, 7, 8],
+    writes := [2, 4, 5, 6, 7, 8],
+    runReads := (fun reads =>
+    let x22 := (if ((reads[0]! != 0) && (!(reads[3]! != 0))) then true else (reads[1]! != 0))
+    let x23 := (((reads[2]! % 18446744073709551616) + 1) % 18446744073709551616)
+    let x24 := (if ((reads[0]! != 0) && (!(reads[3]! != 0))) then true else (reads[3]! != 0))
+    let x25 := (if ((reads[0]! != 0) && (!(reads[3]! != 0))) then false else (reads[4]! != 0))
+    let x26 := (if ((reads[0]! != 0) && (!(reads[3]! != 0))) then x23 else (reads[5]! % 18446744073709551616))
+    let x27 := (if ((reads[0]! != 0) && (!(reads[3]! != 0))) then x23 else (reads[7]! % 18446744073709551616))
+    let x28 := (if ((reads[0]! != 0) && (!(reads[3]! != 0))) then true else (reads[6]! != 0))
+    [(if x22 then 1 else 0), (if x24 then 1 else 0), (if x25 then 1 else 0), x26, (if x28 then 1 else 0), x27]) },
+  { name := "IncrStage.up_send",
+    reads := [4, 5, 11],
+    writes := [5],
+    runReads := (fun reads =>
+    let x29 := (if ((reads[0]! != 0) && (reads[2]! != 0)) then true else (reads[1]! != 0))
+    [(if x29 then 1 else 0)]) },
+]
+def IncrStage_summaries : List (String × Summary) :=
+  IncrStage_actionBodies.map fun b => (b.name, b.summary)
+def IncrStage_edgeComplete : Bool :=
+  edgeCompleteBool IncrStage_actionBodies IncrStage_edges
+theorem IncrStage_edgeComplete_true : IncrStage_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem IncrStage_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (IncrStage_actionBodies.map ActionBody.toAction) IncrStage_edges o₁)
+    (h₂ : isLinearExtension (IncrStage_actionBodies.map ActionBody.toAction) IncrStage_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match IncrStage_commitBody.toAction.run s with | .ok s' => execSchedule (IncrStage_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match IncrStage_commitBody.toAction.run s with | .ok s' => execSchedule (IncrStage_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant IncrStage_commitBody IncrStage_actionBodies IncrStage_edges IncrStage_edgeComplete_true h₁ h₂ s
 def comp_IncrStage : CorpusComp where
   name := "IncrStage"
   init := IncrStage_init
@@ -67,5 +122,9 @@ def comp_IncrStage : CorpusComp where
   actions := IncrStage_actions
   edges := IncrStage_edges
   order := IncrStage_order
+  commitBody := IncrStage_commitBody
+  actionBodies := IncrStage_actionBodies
+  extSize := 12
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

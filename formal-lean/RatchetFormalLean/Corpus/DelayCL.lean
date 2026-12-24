@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## DelayCL: state=14 inputs=4 step=40 schedule=["testbench(DelayCL.deq)", "testbench(DelayCL.peek)", "DelayCL.advance", "testbench(DelayCL.enq)"] -/
 def DelayCL_leaves : List Leaf := [
@@ -23,11 +24,6 @@ def DelayCL_leaves : List Leaf := [
   ⟨11, "slots[2].payload", .state, none⟩,
   ⟨12, "taken.valid", .pendingSlot, none⟩,
   ⟨13, "taken.consumed", .pendingSlot, none⟩,
-]
-def DelayCL_summaries : List (String × Summary) := [
-  ("deq", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead), (13, .stateRead), (12, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite), (13, .setWrite), (12, .setWrite)] }),
-  ("peek", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead), (13, .stateRead), (12, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite), (13, .setWrite), (12, .setWrite)] }),
-  ("enq", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead), (13, .stateRead), (12, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite), (13, .setWrite), (12, .setWrite)] }),
 ]
 def DelayCL_actions : List String := ["testbench(DelayCL.enq)", "testbench(DelayCL.deq)", "testbench(DelayCL.peek)", "DelayCL.advance"]
 def DelayCL_edges : List Edge := [(1, 3), (2, 3), (3, 0)]
@@ -116,6 +112,106 @@ def DelayCL_step (state inputs : List Nat) :
   let cse14 := (!cse12)
   let cse15 := (!cse10)
   ([(if (env[72]! != 0) then 1 else 0), (if (env[73]! != 0) then 1 else 0), (env[74]! % 18446744073709551616), (if (env[68]! != 0) then 1 else 0), (if (env[69]! != 0) then 1 else 0), (env[70]! % 18446744073709551616), (if (env[61]! != 0) then 1 else 0), (if (env[62]! != 0) then 1 else 0), (env[63]! % 18446744073709551616), (if (env[45]! != 0) then 1 else 0), (if (env[58]! != 0) then 1 else 0), (env[47]! % 18446744073709551616), (if (env[28]! != 0) then 1 else 0), (if (env[30]! != 0) then 1 else 0)], [(if (env[14]! != 0) then (env[11]! % 18446744073709551616) else 0), (if (env[15]! != 0) then (env[11]! % 18446744073709551616) else 0)], [(if ((2 >= 3) || (2 >= 3)) then 1 else 0), (if (((env[14]! != 0) && (2 >= 3)) || ((env[15]! != 0) && (2 >= 3)) || ((env[28]! != 0) && (2 >= 3)) || cse0 || (cse13 && cse0) || (cse13 && cse15 && (2 >= 3)) || (cse13 && cse15 && (!(!(env[24]! != 0))) && (2 >= 3)) || (cse13 && cse15 && ((!(env[24]! != 0)) || (env[31]! != 0)) && cse0) || (cse13 && cse15 && ((!(env[24]! != 0)) || (env[31]! != 0)) && (2 >= 3)) || cse3 || (cse11 && cse3) || (cse11 && cse14 && (1 >= 3)) || (cse11 && cse14 && (!(!(env[22]! != 0))) && (1 >= 3)) || (cse11 && cse14 && ((!(env[22]! != 0)) || (env[41]! != 0)) && cse3) || (cse11 && cse14 && ((!(env[22]! != 0)) || (env[41]! != 0)) && (1 >= 3)) || ((env[18]! != 0) && (!(env[19]! != 0)) && (0 >= 3)) || ((env[18]! != 0) && (!(env[19]! != 0)) && (!(!(env[20]! != 0))) && (0 >= 3)) || ((env[18]! != 0) && (!(env[19]! != 0)) && ((!(env[20]! != 0)) || (env[56]! != 0)) && (0 >= 3))) then 1 else 0), (if (((env[32]! % 18446744073709551616) < 1) || (cse13 && ((env[32]! % 18446744073709551616) < 1)) || (cse13 && cse15 && ((!(env[24]! != 0)) || (env[31]! != 0)) && ((env[32]! % 18446744073709551616) < 1)) || ((env[32]! % 18446744073709551616) < 1) || ((env[48]! % 18446744073709551616) < 1) || (cse11 && ((env[48]! % 18446744073709551616) < 1)) || (cse11 && cse14 && ((!(env[22]! != 0)) || (env[41]! != 0)) && ((env[48]! % 18446744073709551616) < 1)) || ((env[48]! % 18446744073709551616) < 1)) then 1 else 0), (if (((env[14]! != 0) && (env[26]! != 0) && (!(env[27]! != 0))) || ((env[14]! != 0) && (!(env[24]! != 0))) || ((env[15]! != 0) && (!(env[24]! != 0))) || ((env[28]! != 0) && ((!(env[28]! != 0)) || (env[29]! != 0))) || ((env[28]! != 0) && ((!(env[24]! != 0)) || (env[25]! != 0))) || (cse13 && cse15 && ((!(env[24]! != 0)) || (env[31]! != 0)) && ((!cse13) || cse10)) || (cse13 && cse15 && ((!(env[24]! != 0)) || (env[31]! != 0)) && (env[24]! != 0) && (!(env[42]! != 0))) || (cse11 && cse14 && ((!(env[22]! != 0)) || (env[41]! != 0)) && ((!cse11) || cse12)) || (cse11 && cse14 && ((!(env[22]! != 0)) || (env[41]! != 0)) && (env[22]! != 0) && (!(env[57]! != 0))) || ((env[18]! != 0) && (!(env[19]! != 0)) && ((!(env[20]! != 0)) || (env[56]! != 0)) && ((!(env[18]! != 0)) || (env[19]! != 0))) || ((env[18]! != 0) && (!(env[19]! != 0)) && ((!(env[20]! != 0)) || (env[56]! != 0)) && (env[20]! != 0) && (!(env[56]! != 0))) || ((env[16]! != 0) && (env[18]! != 0) && (!(env[66]! != 0)))) then 1 else 0)], (((!(env[14]! != 0)) || ((env[24]! != 0) && (!(env[26]! != 0)) && ((!(env[26]! != 0)) || (env[27]! != 0)))) && ((!(env[15]! != 0)) || (env[24]! != 0)) && ((!(env[16]! != 0)) || (!(env[18]! != 0)) || (env[66]! != 0))))
+def DelayCL_commitBody : ActionBody where
+  name := "DelayCL.commit"
+  reads := [0, 1, 3, 4, 6, 7, 9, 10, 12, 13]
+  writes := [0, 1, 3, 4, 6, 7, 9, 10, 12, 13]
+  runReads := (fun reads =>
+    let x18 := (if (reads[1]! != 0) then false else (reads[0]! != 0))
+    let x19 := (if (reads[1]! != 0) then false else (reads[1]! != 0))
+    let x20 := (if (reads[3]! != 0) then false else (reads[2]! != 0))
+    let x21 := (if (reads[3]! != 0) then false else (reads[3]! != 0))
+    let x22 := (if (reads[5]! != 0) then false else (reads[4]! != 0))
+    let x23 := (if (reads[5]! != 0) then false else (reads[5]! != 0))
+    let x24 := (if (reads[7]! != 0) then false else (reads[6]! != 0))
+    let x25 := (if (reads[7]! != 0) then false else (reads[7]! != 0))
+    let x26 := (if (reads[9]! != 0) then false else (reads[8]! != 0))
+    let x27 := (if (reads[9]! != 0) then false else (reads[9]! != 0))
+    [(if x18 then 1 else 0), (if x19 then 1 else 0), (if x20 then 1 else 0), (if x21 then 1 else 0), (if x22 then 1 else 0), (if x23 then 1 else 0), (if x24 then 1 else 0), (if x25 then 1 else 0), (if x26 then 1 else 0), (if x27 then 1 else 0)])
+def DelayCL_actionBodies : List ActionBody := [
+  { name := "testbench(DelayCL.enq)",
+    reads := [0, 1, 2, 16, 17],
+    writes := [0, 1, 2],
+    runReads := (fun reads =>
+    let x71 := (reads[4]! % 18446744073709551616)
+    let x72 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x73 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x74 := (if (reads[3]! != 0) then x71 else (reads[2]! % 18446744073709551616))
+    [(if x72 then 1 else 0), (if x73 then 1 else 0), x74]) },
+  { name := "testbench(DelayCL.deq)",
+    reads := [11, 12, 13, 14],
+    writes := [12, 13, 18],
+    runReads := (fun reads =>
+    let x28 := (if (reads[3]! != 0) then true else (reads[1]! != 0))
+    let x29 := (if (reads[3]! != 0) then false else (reads[2]! != 0))
+    [(if x28 then 1 else 0), (if x29 then 1 else 0), (if (reads[3]! != 0) then (reads[0]! % 18446744073709551616) else 0)]) },
+  { name := "testbench(DelayCL.peek)",
+    reads := [11, 15],
+    writes := [19],
+    runReads := (fun reads =>
+    [(if (reads[1]! != 0) then (reads[0]! % 18446744073709551616) else 0)]) },
+  { name := "DelayCL.advance",
+    reads := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+    writes := [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13],
+    runReads := (fun reads =>
+    let x30 := (if (reads[12]! != 0) then true else (reads[13]! != 0))
+    let x31 := (if (reads[12]! != 0) then true else (reads[10]! != 0))
+    let x32 := ((4 + 18446744073709551616 - 2) % 18446744073709551616)
+    let x33 := (((x32 + 18446744073709551616 - 1) % 18446744073709551616) == 0)
+    let x34 := (((x32 + 18446744073709551616 - 1) % 18446744073709551616) == 1)
+    let x35 := (if x34 then (reads[6]! != 0) else (reads[9]! != 0))
+    let x36 := (if x34 then (reads[7]! != 0) else x31)
+    let x37 := (if x33 then (reads[4]! != 0) else x36)
+    let x38 := (if x33 then (reads[3]! != 0) else x35)
+    let x39 := (!x37)
+    let x40 := (if (x38 && x39 && ((!(reads[9]! != 0)) || x31) && x33) then true else (reads[4]! != 0))
+    let x41 := (if (x38 && x39 && ((!(reads[9]! != 0)) || x31) && x34) then true else (reads[7]! != 0))
+    let x42 := (if (x38 && x39 && ((!(reads[9]! != 0)) || x31) && (((x32 + 18446744073709551616 - 1) % 18446744073709551616) == 2)) then true else x31)
+    let x43 := (if x33 then (reads[5]! % 18446744073709551616) else (if x34 then (reads[8]! % 18446744073709551616) else (reads[11]! % 18446744073709551616)))
+    let x44 := (x38 && x39 && ((!(reads[9]! != 0)) || x31))
+    let x45 := (if x44 then true else (reads[9]! != 0))
+    let x46 := (if x44 then false else x42)
+    let x47 := (if x44 then x43 else (reads[11]! % 18446744073709551616))
+    let x48 := ((x32 + 18446744073709551616 - 1) % 18446744073709551616)
+    let x49 := (((x48 + 18446744073709551616 - 1) % 18446744073709551616) == 1)
+    let x50 := (((x48 + 18446744073709551616 - 1) % 18446744073709551616) == 0)
+    let x51 := (if x49 then x41 else x46)
+    let x52 := (if x49 then (reads[6]! != 0) else x45)
+    let x53 := (if x50 then (reads[3]! != 0) else x52)
+    let x54 := (if x50 then x40 else x51)
+    let x55 := (!x54)
+    let x56 := (if (x53 && x55 && ((!(reads[6]! != 0)) || x41) && x50) then true else x40)
+    let x57 := (if (x53 && x55 && ((!(reads[6]! != 0)) || x41) && x49) then true else x41)
+    let x58 := (if (x53 && x55 && ((!(reads[6]! != 0)) || x41) && (((x48 + 18446744073709551616 - 1) % 18446744073709551616) == 2)) then true else x46)
+    let x59 := (x53 && x55 && ((!(reads[6]! != 0)) || x41))
+    let x60 := (if x59 then (if x50 then (reads[5]! % 18446744073709551616) else (if x49 then (reads[8]! % 18446744073709551616) else x47)) else x43)
+    let x61 := (if x59 then true else (reads[6]! != 0))
+    let x62 := (if x59 then false else x57)
+    let x63 := (if x59 then x60 else (reads[8]! % 18446744073709551616))
+    let x65 := ((reads[0]! != 0) && (!(reads[1]! != 0)) && ((!(reads[3]! != 0)) || x56))
+    let x66 := (if x65 then true else (reads[1]! != 0))
+    let x67 := (if x65 then (reads[2]! % 18446744073709551616) else x60)
+    let x68 := (if x65 then true else (reads[3]! != 0))
+    let x69 := (if x65 then false else x56)
+    let x70 := (if x65 then x67 else (reads[5]! % 18446744073709551616))
+    [(if x66 then 1 else 0), (if x68 then 1 else 0), (if x69 then 1 else 0), x70, (if x61 then 1 else 0), (if x62 then 1 else 0), x63, (if x45 then 1 else 0), (if x58 then 1 else 0), x47, (if x30 then 1 else 0)]) },
+]
+def DelayCL_summaries : List (String × Summary) :=
+  DelayCL_actionBodies.map fun b => (b.name, b.summary)
+def DelayCL_edgeComplete : Bool :=
+  edgeCompleteBool DelayCL_actionBodies DelayCL_edges
+theorem DelayCL_edgeComplete_true : DelayCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem DelayCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (DelayCL_actionBodies.map ActionBody.toAction) DelayCL_edges o₁)
+    (h₂ : isLinearExtension (DelayCL_actionBodies.map ActionBody.toAction) DelayCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match DelayCL_commitBody.toAction.run s with | .ok s' => execSchedule (DelayCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match DelayCL_commitBody.toAction.run s with | .ok s' => execSchedule (DelayCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant DelayCL_commitBody DelayCL_actionBodies DelayCL_edges DelayCL_edgeComplete_true h₁ h₂ s
 def comp_DelayCL : CorpusComp where
   name := "DelayCL"
   init := DelayCL_init
@@ -129,5 +225,9 @@ def comp_DelayCL : CorpusComp where
   actions := DelayCL_actions
   edges := DelayCL_edges
   order := DelayCL_order
+  commitBody := DelayCL_commitBody
+  actionBodies := DelayCL_actionBodies
+  extSize := 20
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

@@ -290,3 +290,25 @@ regenerated under the struct-literal width coercion
 (value-identical). The refused-named rows and counts in
 the sections above are superseded by this addendum.
 
+
+## Per-action bodies addendum (2026-12-24)
+
+Every corpus module now also carries per-action bodies:
+COMMIT body plus ONCE bodies in DAG index order over the
+extended state+input+output census, backward-sliced from
+encoder per-action SSA program records (hand bodies for
+the four LRU components, decomposing their hand steps).
+Derived summaries replace the former snapshot summaries.
+Summary soundness is generic by construction
+(projection-input bodies), edge completeness over derived
+summaries is decidably checked per module, and every
+component carries a hypothesis-free
+`<Comp>_schedule_invariant` theorem in the axiom gate:
+**60/60 hypothesis-free, 0 tabled, 0 cross-action SSA
+temps.** Corpus replay executes the body composition on
+every trace cycle and compares next state/outputs, in
+addition to the whole-tick step comparison; generated
+files remain byte-compared against regeneration. Ledger
+unchanged: **60 = 60 gated + 0 refused-named.** Detail in
+`docs/FORMAL_TIER3_ELAB.md` (corpus per-action bodies
+addendum).

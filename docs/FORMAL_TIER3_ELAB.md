@@ -108,3 +108,62 @@ refused-named at encode.
   itself enters the trusted base, which C4 per-design
   SMT schedule checks currently cover from the other
   side.
+
+## Corpus per-action bodies addendum (2026-12-24)
+
+The corpus table above is superseded. The encoder now
+records per-action SSA program slices
+(`Encoded::action_programs`: COMMIT first, then ONCE
+actions in executed order; assign range in the tick step,
+boundary-leaf pre/post snapshots, outputs produced), and
+the Lean corpus generator backward-slices each action from
+its changed boundary leaves plus outputs into a body over
+the extended census (boundary state leaves, then cycle
+inputs, then callee outputs). A body is a function from
+derived read-leaf values to write-leaf values
+(`RatchetFormalLean/CorpusActions.lean`), so summary
+soundness (frame + locality) is a generic theorem by
+construction: the body cannot observe a leaf outside its
+derived reads, and the executor writes exactly its derived
+writes (a short value list writes zero to remaining
+leaves, so no length side condition; generated bodies
+return exactly one value per write, replay-gated). Derived summaries replace the former whole-state
+snapshot summaries in every generated module.
+
+Measured across the 60 corpus components: no cross-action
+SSA temp (every free variable of every slice is a boundary
+leaf, a cycle input, or a pre-action leaf version; a
+cross-action temp would refuse generation by name), and
+edge completeness over the derived summaries holds for
+every component (decidable Lean check per module,
+`by decide`; Rust mirror in the generator tables a named
+reason instead of emitting the theorem if it ever fails).
+Every component therefore carries a hypothesis-free
+`<Comp>_schedule_invariant` theorem: any two linear
+extensions of its derived DAG yield the same extended
+boundary outcome after COMMIT, via the step-8 theorem.
+All 60 theorems are in the CI axiom gate. The four LRU
+components use hand bodies decomposing their hand tick
+steps (encoder SSA slices are the Lean-compile blowup
+class); their reads/writes are the derived touches and
+composition replay gates them identically.
+
+Differential gate unchanged in stimulus and strengthened
+in comparison: corpus replay now also executes COMMIT +
+ONCE bodies in derived order on every trace cycle and
+compares next state and outputs against the encoder trace
+(7,680 cycles, 60 components), in addition to the existing
+whole-tick step comparison. Generated corpus modules are
+byte-compared against regeneration; the Rust suite asserts
+action slices partition the tick step and all 60 invariance
+theorems are present with no tabled reason. Ledger:
+**60 = 60 gated + 0 refused-named, 60 hypothesis-free
+schedule invariance, 0 tabled.**
+
+Remaining: Rust-syntax scanner re-derivation in Lean
+(above) is still unbuilt and still only worth it if the
+scanner itself enters the trusted base. Trust boundary for
+corpus bodies: encoder slice/summary derivation is
+differential-gated (composition replay = encoder trace,
+simulator leg per the corpus ledger); locality/frame and
+edge completeness are proved/checked in Lean.

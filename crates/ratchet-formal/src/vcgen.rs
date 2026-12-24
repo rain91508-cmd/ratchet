@@ -573,6 +573,20 @@ impl<'a> Emitter<'a> {
         }
         let (ta, tya) = self.emit(a, None)?;
         let (tb, tyb) = self.emit(b, Some(tya.clone()))?;
+        // Bool leaf equality against a proposition
+        // (ok == (count > 0) readiness contracts):
+        // the Lean form is the iff between bool = true and
+        // the proposition, never a type-mismatch refusal
+        // for this shape and never a silent coercion.
+        match (&tya, &tyb) {
+            (LeanTy::Bool, LeanTy::Prop) => {
+                return Ok((format!("(({ta} = true) ↔ {tb})"), LeanTy::Prop));
+            }
+            (LeanTy::Prop, LeanTy::Bool) => {
+                return Ok((format!("({ta} ↔ ({tb} = true))"), LeanTy::Prop));
+            }
+            _ => {}
+        }
         if tya != tyb {
             let (ta, tya) = self.emit(a, Some(tyb.clone()))?;
             if tya != tyb {

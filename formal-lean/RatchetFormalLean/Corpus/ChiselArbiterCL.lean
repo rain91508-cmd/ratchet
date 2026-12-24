@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## ChiselArbiterCL: state=12 inputs=12 step=142 schedule=["testbench(ChiselArbiterCL.recv[0])", "testbench(ChiselArbiterCL.recv[1])", "testbench(ChiselArbiterCL.recv[2])", "testbench(ChiselArbiterCL.recv[3])", "ChiselArbiterCL.arbitrate", "testbench(ChiselArbiterCL.chosen)", "testbench(ChiselArbiterCL.out_data)", "testbench(ChiselArbiterCL.out_valid)"] -/
 def ChiselArbiterCL_leaves : List Leaf := [
@@ -21,15 +22,6 @@ def ChiselArbiterCL_leaves : List Leaf := [
   ⟨9, "req[3].valid", .pendingSlot, none⟩,
   ⟨10, "req[3].consumed", .pendingSlot, none⟩,
   ⟨11, "req[3].payload", .state, none⟩,
-]
-def ChiselArbiterCL_summaries : List (String × Summary) := [
-  ("recv", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("recv", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("recv", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("recv", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("chosen", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("out_data", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("out_valid", { reads := [(1, .stateRead), (2, .stateRead), (0, .stateRead), (4, .stateRead), (5, .stateRead), (3, .stateRead), (7, .stateRead), (8, .stateRead), (6, .stateRead), (10, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(1, .setWrite), (2, .setWrite), (0, .setWrite), (4, .setWrite), (5, .setWrite), (3, .setWrite), (7, .setWrite), (8, .setWrite), (6, .setWrite), (10, .setWrite), (11, .setWrite), (9, .setWrite)] }),
 ]
 def ChiselArbiterCL_actions : List String := ["testbench(ChiselArbiterCL.recv[0])", "testbench(ChiselArbiterCL.recv[1])", "testbench(ChiselArbiterCL.recv[2])", "testbench(ChiselArbiterCL.recv[3])", "testbench(ChiselArbiterCL.chosen)", "testbench(ChiselArbiterCL.out_valid)", "testbench(ChiselArbiterCL.out_data)", "ChiselArbiterCL.arbitrate"]
 def ChiselArbiterCL_edges : List Edge := [(0, 4), (0, 5), (0, 6), (0, 7), (1, 4), (1, 5), (1, 6), (1, 7), (2, 4), (2, 5), (2, 6), (2, 7), (3, 4), (3, 5), (3, 6), (3, 7)]
@@ -245,6 +237,225 @@ def ChiselArbiterCL_step (state inputs : List Nat) :
   let cse2 := (if ((env[90]! % 4294967296) == 0) then (env[34]! != 0) else cse1)
   let cse3 := (!cse2)
   ([(if (env[34]! != 0) then 1 else 0), (if (env[94]! != 0) then 1 else 0), (env[36]! % 18446744073709551616), (if (env[39]! != 0) then 1 else 0), (if (env[95]! != 0) then 1 else 0), (env[41]! % 18446744073709551616), (if (env[44]! != 0) then 1 else 0), (if (env[96]! != 0) then 1 else 0), (env[46]! % 18446744073709551616), (if (env[49]! != 0) then 1 else 0), (if (env[97]! != 0) then 1 else 0), (env[51]! % 18446744073709551616)], [(if (env[21]! != 0) then (env[133]! % 4294967296) else 0), (if (if (env[22]! != 0) then (if (env[175]! != 0) then true else false) else false) then 1 else 0), (if (env[22]! != 0) then (if (env[175]! != 0) then (if ((env[174]! % 4294967296) == 0) then (env[36]! % 18446744073709551616) else (if ((env[174]! % 4294967296) == 1) then (env[41]! % 18446744073709551616) else (if ((env[174]! % 4294967296) == 2) then (env[46]! % 18446744073709551616) else (env[51]! % 18446744073709551616)))) else 0) else 0), (if (if (env[23]! != 0) then (env[212]! != 0) else false) then 1 else 0)], [(if (((env[12]! != 0) && (0 >= 4)) || ((env[14]! != 0) && (1 >= 4)) || ((env[16]! != 0) && (2 >= 4)) || ((env[18]! != 0) && (3 >= 4)) || (0 >= 4) || ((env[34]! != 0) && ((env[53]! % 18446744073709551616) >= 64)) || (1 >= 4) || ((env[39]! != 0) && ((env[55]! % 18446744073709551616) >= 64)) || (2 >= 4) || ((env[44]! != 0) && ((env[57]! % 18446744073709551616) >= 64)) || (3 >= 4) || ((env[49]! != 0) && ((env[59]! % 18446744073709551616) >= 64)) || ((env[65]! % 18446744073709551616) >= 64) || ((env[71]! % 18446744073709551616) >= 64) || ((env[77]! % 18446744073709551616) >= 64) || ((env[83]! % 18446744073709551616) >= 64) || ((env[91]! != 0) && ((env[90]! % 4294967296) >= 4)) || ((env[91]! != 0) && (env[20]! != 0) && ((env[90]! % 4294967296) >= 4)) || ((env[21]! != 0) && (0 >= 4)) || ((env[21]! != 0) && (env[34]! != 0) && ((env[99]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && (1 >= 4)) || ((env[21]! != 0) && (env[39]! != 0) && ((env[101]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && (2 >= 4)) || ((env[21]! != 0) && (env[44]! != 0) && ((env[103]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && (3 >= 4)) || ((env[21]! != 0) && (env[49]! != 0) && ((env[105]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && ((env[111]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && ((env[117]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && ((env[123]! % 18446744073709551616) >= 64)) || ((env[21]! != 0) && ((env[129]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && (0 >= 4)) || ((env[22]! != 0) && (env[34]! != 0) && ((env[137]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && (1 >= 4)) || ((env[22]! != 0) && (env[39]! != 0) && ((env[139]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && (2 >= 4)) || ((env[22]! != 0) && (env[44]! != 0) && ((env[141]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && (3 >= 4)) || ((env[22]! != 0) && (env[49]! != 0) && ((env[143]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && ((env[149]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && ((env[155]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && ((env[161]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && ((env[167]! % 18446744073709551616) >= 64)) || ((env[22]! != 0) && (env[175]! != 0) && ((env[174]! % 4294967296) >= 4)) || ((env[23]! != 0) && (0 >= 4)) || ((env[23]! != 0) && (env[34]! != 0) && ((env[177]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && (1 >= 4)) || ((env[23]! != 0) && (env[39]! != 0) && ((env[179]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && (2 >= 4)) || ((env[23]! != 0) && (env[44]! != 0) && ((env[181]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && (3 >= 4)) || ((env[23]! != 0) && (env[49]! != 0) && ((env[183]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && ((env[189]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && ((env[195]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && ((env[201]! % 18446744073709551616) >= 64)) || ((env[23]! != 0) && ((env[207]! % 18446744073709551616) >= 64))) then 1 else 0), (if (((env[12]! != 0) && (env[24]! != 0) && (!(env[25]! != 0))) || ((env[14]! != 0) && (env[26]! != 0) && (!(env[27]! != 0))) || ((env[16]! != 0) && (env[28]! != 0) && (!(env[29]! != 0))) || ((env[18]! != 0) && (env[30]! != 0) && (!(env[31]! != 0))) || ((env[91]! != 0) && cse3) || ((env[91]! != 0) && (env[20]! != 0) && (cse3 || (if ((env[90]! % 4294967296) == 0) then (env[35]! != 0) else (if ((env[90]! % 4294967296) == 1) then (env[40]! != 0) else (if ((env[90]! % 4294967296) == 2) then (env[45]! != 0) else (env[50]! != 0)))))) || ((env[22]! != 0) && (env[175]! != 0) && (!(if ((env[174]! % 4294967296) == 0) then (env[34]! != 0) else (if ((env[174]! % 4294967296) == 1) then (env[39]! != 0) else (if ((env[174]! % 4294967296) == 2) then (env[44]! != 0) else (env[49]! != 0))))))) then 1 else 0)], (((!(env[12]! != 0)) || (!(env[24]! != 0)) || (env[25]! != 0)) && ((!(env[14]! != 0)) || (!(env[26]! != 0)) || (env[27]! != 0)) && ((!(env[16]! != 0)) || (!(env[28]! != 0)) || (env[29]! != 0)) && ((!(env[18]! != 0)) || (!(env[30]! != 0)) || (env[31]! != 0))))
+def ChiselArbiterCL_commitBody : ActionBody where
+  name := "ChiselArbiterCL.commit"
+  reads := [0, 1, 3, 4, 6, 7, 9, 10]
+  writes := [0, 1, 3, 4, 6, 7, 9, 10]
+  runReads := (fun reads =>
+    let x24 := (if (reads[1]! != 0) then false else (reads[0]! != 0))
+    let x25 := (if (reads[1]! != 0) then false else (reads[1]! != 0))
+    let x26 := (if (reads[3]! != 0) then false else (reads[2]! != 0))
+    let x27 := (if (reads[3]! != 0) then false else (reads[3]! != 0))
+    let x28 := (if (reads[5]! != 0) then false else (reads[4]! != 0))
+    let x29 := (if (reads[5]! != 0) then false else (reads[5]! != 0))
+    let x30 := (if (reads[7]! != 0) then false else (reads[6]! != 0))
+    let x31 := (if (reads[7]! != 0) then false else (reads[7]! != 0))
+    [(if x24 then 1 else 0), (if x25 then 1 else 0), (if x26 then 1 else 0), (if x27 then 1 else 0), (if x28 then 1 else 0), (if x29 then 1 else 0), (if x30 then 1 else 0), (if x31 then 1 else 0)])
+def ChiselArbiterCL_actionBodies : List ActionBody := [
+  { name := "testbench(ChiselArbiterCL.recv[0])",
+    reads := [0, 1, 2, 12, 13],
+    writes := [0, 1, 2],
+    runReads := (fun reads =>
+    let x33 := (reads[4]! % 18446744073709551616)
+    let x34 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x35 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x36 := (if (reads[3]! != 0) then x33 else (reads[2]! % 18446744073709551616))
+    [(if x34 then 1 else 0), (if x35 then 1 else 0), x36]) },
+  { name := "testbench(ChiselArbiterCL.recv[1])",
+    reads := [3, 4, 5, 14, 15],
+    writes := [3, 4, 5],
+    runReads := (fun reads =>
+    let x38 := (reads[4]! % 18446744073709551616)
+    let x39 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x40 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x41 := (if (reads[3]! != 0) then x38 else (reads[2]! % 18446744073709551616))
+    [(if x39 then 1 else 0), (if x40 then 1 else 0), x41]) },
+  { name := "testbench(ChiselArbiterCL.recv[2])",
+    reads := [6, 7, 8, 16, 17],
+    writes := [6, 7, 8],
+    runReads := (fun reads =>
+    let x43 := (reads[4]! % 18446744073709551616)
+    let x44 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x45 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x46 := (if (reads[3]! != 0) then x43 else (reads[2]! % 18446744073709551616))
+    [(if x44 then 1 else 0), (if x45 then 1 else 0), x46]) },
+  { name := "testbench(ChiselArbiterCL.recv[3])",
+    reads := [9, 10, 11, 18, 19],
+    writes := [9, 10, 11],
+    runReads := (fun reads =>
+    let x48 := (reads[4]! % 18446744073709551616)
+    let x49 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x50 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x51 := (if (reads[3]! != 0) then x48 else (reads[2]! % 18446744073709551616))
+    [(if x49 then 1 else 0), (if x50 then 1 else 0), x51]) },
+  { name := "testbench(ChiselArbiterCL.chosen)",
+    reads := [0, 3, 6, 9, 21],
+    writes := [24],
+    runReads := (fun reads =>
+    let x98 := 0
+    let x99 := 0
+    let x100 := (if ((reads[4]! != 0) && (reads[0]! != 0)) then (Nat.lor (Nat.land x98 (18446744073709551615 - (if x99 >= 64 then 0 else (1 * 2 ^ x99) % 18446744073709551616))) (if x99 >= 64 then 0 else (1 * 2 ^ x99) % 18446744073709551616)) else x98)
+    let x101 := (if (reads[4]! != 0) then ((x99 + 1) % 18446744073709551616) else x99)
+    let x102 := (if ((reads[4]! != 0) && (reads[1]! != 0)) then (Nat.lor (Nat.land x100 (18446744073709551615 - (if x101 >= 64 then 0 else (1 * 2 ^ x101) % 18446744073709551616))) (if x101 >= 64 then 0 else (1 * 2 ^ x101) % 18446744073709551616)) else x100)
+    let x103 := (if (reads[4]! != 0) then ((x101 + 1) % 18446744073709551616) else x101)
+    let x104 := (if ((reads[4]! != 0) && (reads[2]! != 0)) then (Nat.lor (Nat.land x102 (18446744073709551615 - (if x103 >= 64 then 0 else (1 * 2 ^ x103) % 18446744073709551616))) (if x103 >= 64 then 0 else (1 * 2 ^ x103) % 18446744073709551616)) else x102)
+    let x105 := (if (reads[4]! != 0) then ((x103 + 1) % 18446744073709551616) else x103)
+    let x106 := (if ((reads[4]! != 0) && (reads[3]! != 0)) then (Nat.lor (Nat.land x104 (18446744073709551615 - (if x105 >= 64 then 0 else (1 * 2 ^ x105) % 18446744073709551616))) (if x105 >= 64 then 0 else (1 * 2 ^ x105) % 18446744073709551616)) else x104)
+    let x108 := x106
+    let x109 := ((((4 / 1) % 4294967296) + 4294967296 - 1) % 4294967296)
+    let x110 := false
+    let x111 := 0
+    let x66 := (Nat.land (if x111 >= 64 then 0 else x108 / 2 ^ x111) 1)
+    let x67 := (x66 == 1)
+    let x68 := ((reads[4]! != 0) && x67 && (!x110))
+    let x115 := (if x68 then ((x111 / 1) % 4294967296) else x109)
+    let x116 := (if x68 then true else x110)
+    let x117 := (if (reads[4]! != 0) then ((x111 + 1) % 18446744073709551616) else x111)
+    let x72 := (Nat.land (if x117 >= 64 then 0 else x108 / 2 ^ x117) 1)
+    let x73 := (x72 == 1)
+    let x74 := ((reads[4]! != 0) && x73 && (!x116))
+    let x121 := (if x74 then ((x117 / 1) % 4294967296) else x115)
+    let x122 := (if x74 then true else x116)
+    let x123 := (if (reads[4]! != 0) then ((x117 + 1) % 18446744073709551616) else x117)
+    let x78 := (Nat.land (if x123 >= 64 then 0 else x108 / 2 ^ x123) 1)
+    let x79 := (x78 == 1)
+    let x80 := ((reads[4]! != 0) && x79 && (!x122))
+    let x127 := (if x80 then ((x123 / 1) % 4294967296) else x121)
+    let x128 := (if x80 then true else x122)
+    let x129 := (if (reads[4]! != 0) then ((x123 + 1) % 18446744073709551616) else x123)
+    let x133 := (if ((reads[4]! != 0) && ((Nat.land (if x129 >= 64 then 0 else x108 / 2 ^ x129) 1) == 1) && (!x128)) then ((x129 / 1) % 4294967296) else x127)
+    [(if (reads[4]! != 0) then x133 else 0)]) },
+  { name := "testbench(ChiselArbiterCL.out_valid)",
+    reads := [0, 3, 6, 9, 23],
+    writes := [27],
+    runReads := (fun reads =>
+    let x176 := 0
+    let x177 := 0
+    let x178 := (if ((reads[4]! != 0) && (reads[0]! != 0)) then (Nat.lor (Nat.land x176 (18446744073709551615 - (if x177 >= 64 then 0 else (1 * 2 ^ x177) % 18446744073709551616))) (if x177 >= 64 then 0 else (1 * 2 ^ x177) % 18446744073709551616)) else x176)
+    let x179 := (if (reads[4]! != 0) then ((x177 + 1) % 18446744073709551616) else x177)
+    let x180 := (if ((reads[4]! != 0) && (reads[1]! != 0)) then (Nat.lor (Nat.land x178 (18446744073709551615 - (if x179 >= 64 then 0 else (1 * 2 ^ x179) % 18446744073709551616))) (if x179 >= 64 then 0 else (1 * 2 ^ x179) % 18446744073709551616)) else x178)
+    let x181 := (if (reads[4]! != 0) then ((x179 + 1) % 18446744073709551616) else x179)
+    let x182 := (if ((reads[4]! != 0) && (reads[2]! != 0)) then (Nat.lor (Nat.land x180 (18446744073709551615 - (if x181 >= 64 then 0 else (1 * 2 ^ x181) % 18446744073709551616))) (if x181 >= 64 then 0 else (1 * 2 ^ x181) % 18446744073709551616)) else x180)
+    let x183 := (if (reads[4]! != 0) then ((x181 + 1) % 18446744073709551616) else x181)
+    let x184 := (if ((reads[4]! != 0) && (reads[3]! != 0)) then (Nat.lor (Nat.land x182 (18446744073709551615 - (if x183 >= 64 then 0 else (1 * 2 ^ x183) % 18446744073709551616))) (if x183 >= 64 then 0 else (1 * 2 ^ x183) % 18446744073709551616)) else x182)
+    let x186 := x184
+    let x188 := false
+    let x189 := 0
+    let x194 := (if ((reads[4]! != 0) && ((Nat.land (if x189 >= 64 then 0 else x186 / 2 ^ x189) 1) == 1) && (!x188)) then true else x188)
+    let x195 := (if (reads[4]! != 0) then ((x189 + 1) % 18446744073709551616) else x189)
+    let x200 := (if ((reads[4]! != 0) && ((Nat.land (if x195 >= 64 then 0 else x186 / 2 ^ x195) 1) == 1) && (!x194)) then true else x194)
+    let x201 := (if (reads[4]! != 0) then ((x195 + 1) % 18446744073709551616) else x195)
+    let x206 := (if ((reads[4]! != 0) && ((Nat.land (if x201 >= 64 then 0 else x186 / 2 ^ x201) 1) == 1) && (!x200)) then true else x200)
+    let x207 := (if (reads[4]! != 0) then ((x201 + 1) % 18446744073709551616) else x201)
+    let x212 := (if ((reads[4]! != 0) && ((Nat.land (if x207 >= 64 then 0 else x186 / 2 ^ x207) 1) == 1) && (!x206)) then true else x206)
+    [(if (if (reads[4]! != 0) then x212 else false) then 1 else 0)]) },
+  { name := "testbench(ChiselArbiterCL.out_data)",
+    reads := [0, 2, 3, 5, 6, 8, 9, 11, 22],
+    writes := [25, 26],
+    runReads := (fun reads =>
+    let x136 := 0
+    let x137 := 0
+    let x138 := (if ((reads[8]! != 0) && (reads[0]! != 0)) then (Nat.lor (Nat.land x136 (18446744073709551615 - (if x137 >= 64 then 0 else (1 * 2 ^ x137) % 18446744073709551616))) (if x137 >= 64 then 0 else (1 * 2 ^ x137) % 18446744073709551616)) else x136)
+    let x139 := (if (reads[8]! != 0) then ((x137 + 1) % 18446744073709551616) else x137)
+    let x140 := (if ((reads[8]! != 0) && (reads[2]! != 0)) then (Nat.lor (Nat.land x138 (18446744073709551615 - (if x139 >= 64 then 0 else (1 * 2 ^ x139) % 18446744073709551616))) (if x139 >= 64 then 0 else (1 * 2 ^ x139) % 18446744073709551616)) else x138)
+    let x141 := (if (reads[8]! != 0) then ((x139 + 1) % 18446744073709551616) else x139)
+    let x142 := (if ((reads[8]! != 0) && (reads[4]! != 0)) then (Nat.lor (Nat.land x140 (18446744073709551615 - (if x141 >= 64 then 0 else (1 * 2 ^ x141) % 18446744073709551616))) (if x141 >= 64 then 0 else (1 * 2 ^ x141) % 18446744073709551616)) else x140)
+    let x143 := (if (reads[8]! != 0) then ((x141 + 1) % 18446744073709551616) else x141)
+    let x144 := (if ((reads[8]! != 0) && (reads[6]! != 0)) then (Nat.lor (Nat.land x142 (18446744073709551615 - (if x143 >= 64 then 0 else (1 * 2 ^ x143) % 18446744073709551616))) (if x143 >= 64 then 0 else (1 * 2 ^ x143) % 18446744073709551616)) else x142)
+    let x146 := x144
+    let x147 := ((((4 / 1) % 4294967296) + 4294967296 - 1) % 4294967296)
+    let x148 := false
+    let x149 := 0
+    let x66 := (Nat.land (if x149 >= 64 then 0 else x146 / 2 ^ x149) 1)
+    let x67 := (x66 == 1)
+    let x68 := ((reads[8]! != 0) && x67 && (!x148))
+    let x153 := (if x68 then ((x149 / 1) % 4294967296) else x147)
+    let x154 := (if x68 then true else x148)
+    let x155 := (if (reads[8]! != 0) then ((x149 + 1) % 18446744073709551616) else x149)
+    let x72 := (Nat.land (if x155 >= 64 then 0 else x146 / 2 ^ x155) 1)
+    let x73 := (x72 == 1)
+    let x74 := ((reads[8]! != 0) && x73 && (!x154))
+    let x159 := (if x74 then ((x155 / 1) % 4294967296) else x153)
+    let x160 := (if x74 then true else x154)
+    let x161 := (if (reads[8]! != 0) then ((x155 + 1) % 18446744073709551616) else x155)
+    let x78 := (Nat.land (if x161 >= 64 then 0 else x146 / 2 ^ x161) 1)
+    let x79 := (x78 == 1)
+    let x80 := ((reads[8]! != 0) && x79 && (!x160))
+    let x165 := (if x80 then ((x161 / 1) % 4294967296) else x159)
+    let x166 := (if x80 then true else x160)
+    let x167 := (if (reads[8]! != 0) then ((x161 + 1) % 18446744073709551616) else x161)
+    let x84 := (Nat.land (if x167 >= 64 then 0 else x146 / 2 ^ x167) 1)
+    let x85 := (x84 == 1)
+    let x86 := ((reads[8]! != 0) && x85 && (!x166))
+    let x171 := (if x86 then ((x167 / 1) % 4294967296) else x165)
+    let x172 := (if x86 then true else x166)
+    let x174 := x171
+    let x175 := x172
+    [(if (if (reads[8]! != 0) then (if x175 then true else false) else false) then 1 else 0), (if (reads[8]! != 0) then (if x175 then (if (x174 == 0) then (reads[1]! % 18446744073709551616) else (if (x174 == 1) then (reads[3]! % 18446744073709551616) else (if (x174 == 2) then (reads[5]! % 18446744073709551616) else (reads[7]! % 18446744073709551616)))) else 0) else 0)]) },
+  { name := "ChiselArbiterCL.arbitrate",
+    reads := [0, 1, 3, 4, 6, 7, 9, 10, 20],
+    writes := [1, 4, 7, 10],
+    runReads := (fun reads =>
+    let x52 := 0
+    let x53 := 0
+    let x54 := (if (reads[0]! != 0) then (Nat.lor (Nat.land x52 (18446744073709551615 - (if x53 >= 64 then 0 else (1 * 2 ^ x53) % 18446744073709551616))) (if x53 >= 64 then 0 else (1 * 2 ^ x53) % 18446744073709551616)) else x52)
+    let x55 := ((x53 + 1) % 18446744073709551616)
+    let x56 := (if (reads[2]! != 0) then (Nat.lor (Nat.land x54 (18446744073709551615 - (if x55 >= 64 then 0 else (1 * 2 ^ x55) % 18446744073709551616))) (if x55 >= 64 then 0 else (1 * 2 ^ x55) % 18446744073709551616)) else x54)
+    let x57 := ((x55 + 1) % 18446744073709551616)
+    let x58 := (if (reads[4]! != 0) then (Nat.lor (Nat.land x56 (18446744073709551615 - (if x57 >= 64 then 0 else (1 * 2 ^ x57) % 18446744073709551616))) (if x57 >= 64 then 0 else (1 * 2 ^ x57) % 18446744073709551616)) else x56)
+    let x59 := ((x57 + 1) % 18446744073709551616)
+    let x60 := (if (reads[6]! != 0) then (Nat.lor (Nat.land x58 (18446744073709551615 - (if x59 >= 64 then 0 else (1 * 2 ^ x59) % 18446744073709551616))) (if x59 >= 64 then 0 else (1 * 2 ^ x59) % 18446744073709551616)) else x58)
+    let x62 := x60
+    let x63 := ((((4 / 1) % 4294967296) + 4294967296 - 1) % 4294967296)
+    let x64 := false
+    let x65 := 0
+    let x66 := (Nat.land (if x65 >= 64 then 0 else x62 / 2 ^ x65) 1)
+    let x67 := (x66 == 1)
+    let x68 := (x67 && (!x64))
+    let x69 := (if x68 then ((x65 / 1) % 4294967296) else x63)
+    let x70 := (if x68 then true else x64)
+    let x71 := ((x65 + 1) % 18446744073709551616)
+    let x72 := (Nat.land (if x71 >= 64 then 0 else x62 / 2 ^ x71) 1)
+    let x73 := (x72 == 1)
+    let x74 := (x73 && (!x70))
+    let x75 := (if x74 then ((x71 / 1) % 4294967296) else x69)
+    let x76 := (if x74 then true else x70)
+    let x77 := ((x71 + 1) % 18446744073709551616)
+    let x78 := (Nat.land (if x77 >= 64 then 0 else x62 / 2 ^ x77) 1)
+    let x79 := (x78 == 1)
+    let x80 := (x79 && (!x76))
+    let x81 := (if x80 then ((x77 / 1) % 4294967296) else x75)
+    let x82 := (if x80 then true else x76)
+    let x83 := ((x77 + 1) % 18446744073709551616)
+    let x84 := (Nat.land (if x83 >= 64 then 0 else x62 / 2 ^ x83) 1)
+    let x85 := (x84 == 1)
+    let x86 := (x85 && (!x82))
+    let x87 := (if x86 then ((x83 / 1) % 4294967296) else x81)
+    let x88 := (if x86 then true else x82)
+    let x90 := x87
+    let x91 := x88
+    let x94 := (if (x91 && (reads[8]! != 0) && (x90 == 0)) then true else (reads[1]! != 0))
+    let x95 := (if (x91 && (reads[8]! != 0) && (x90 == 1)) then true else (reads[3]! != 0))
+    let x96 := (if (x91 && (reads[8]! != 0) && (x90 == 2)) then true else (reads[5]! != 0))
+    let x97 := (if (x91 && (reads[8]! != 0) && (x90 == 3)) then true else (reads[7]! != 0))
+    [(if x94 then 1 else 0), (if x95 then 1 else 0), (if x96 then 1 else 0), (if x97 then 1 else 0)]) },
+]
+def ChiselArbiterCL_summaries : List (String × Summary) :=
+  ChiselArbiterCL_actionBodies.map fun b => (b.name, b.summary)
+def ChiselArbiterCL_edgeComplete : Bool :=
+  edgeCompleteBool ChiselArbiterCL_actionBodies ChiselArbiterCL_edges
+theorem ChiselArbiterCL_edgeComplete_true : ChiselArbiterCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem ChiselArbiterCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (ChiselArbiterCL_actionBodies.map ActionBody.toAction) ChiselArbiterCL_edges o₁)
+    (h₂ : isLinearExtension (ChiselArbiterCL_actionBodies.map ActionBody.toAction) ChiselArbiterCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match ChiselArbiterCL_commitBody.toAction.run s with | .ok s' => execSchedule (ChiselArbiterCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match ChiselArbiterCL_commitBody.toAction.run s with | .ok s' => execSchedule (ChiselArbiterCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant ChiselArbiterCL_commitBody ChiselArbiterCL_actionBodies ChiselArbiterCL_edges ChiselArbiterCL_edgeComplete_true h₁ h₂ s
 def comp_ChiselArbiterCL : CorpusComp where
   name := "ChiselArbiterCL"
   init := ChiselArbiterCL_init
@@ -258,5 +469,9 @@ def comp_ChiselArbiterCL : CorpusComp where
   actions := ChiselArbiterCL_actions
   edges := ChiselArbiterCL_edges
   order := ChiselArbiterCL_order
+  commitBody := ChiselArbiterCL_commitBody
+  actionBodies := ChiselArbiterCL_actionBodies
+  extSize := 28
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

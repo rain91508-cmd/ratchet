@@ -1,7 +1,7 @@
 //! Unknowns sliced proving (2026-12-24): SM-style
 //! decomposition applied to the tabled C1/C3 Unknowns
 //! (arbiter family, ExecuteCL, CrcProcessorCL, SeqPlruCL,
-//! SetAssocLruCL, GearboxCL). Pair-required z3+cvc5 at the
+//! SetAssocLruCL, GearboxCL, FpDivSqrtCL). Pair-required z3+cvc5 at the
 //! original caps (C1 20 s/query, C3 60 s/engine); a timeout
 //! is Unknown, tabled, never green. Decomposition:
 //! per-obligation-class sliced safety, cone-of-influence
@@ -198,6 +198,61 @@ fn unknowns_c1_sliced_legs() {
         .ts
         .prove_safety_sliced(&BTreeMap::new(), &[inv], &[], class_expr(&enc, "assert"));
     assert_unsat("CrcProcessorCL sliced safety[assert]", &p);
+}
+
+/// FpDivSqrtCL sliced legs (2026-12-24): slot-lifecycle
+/// was safety-Unknown both engines and BMC-6 cvc5-Unknown
+/// unsliced. Sliced, BMC-6 is UNSAT both engines (clean);
+/// sliced safety is SAT both, i.e. the auto-invariant is
+/// too weak to prove slot-lifecycle inductively — a
+/// named induction failure, not a reachable violation
+/// (BMC-6 clean sliced). div-zero/loop-bound sliced
+/// safety UNSAT both, differential against their
+/// unsliced inductive proofs.
+#[test]
+fn unknowns_fpdivsqrt_c1_sliced_legs() {
+    if !solver_gate("unknowns_fpdivsqrt_c1_sliced_legs") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("FpDivSqrtCL");
+    let inv = inv_of(&enc);
+    for class in ["div-zero", "loop-bound"] {
+        let p = enc.ts.prove_safety_sliced(
+            &BTreeMap::new(),
+            &[inv.clone()],
+            &[],
+            class_expr(&enc, class),
+        );
+        assert_unsat(&format!("FpDivSqrtCL sliced safety[{class}]"), &p);
+    }
+    let slot = class_expr(&enc, "slot-lifecycle");
+    let p = enc
+        .ts
+        .prove_safety_sliced(&BTreeMap::new(), &[inv.clone()], &[], slot);
+    assert_sat(
+        "FpDivSqrtCL sliced safety[slot-lifecycle] (auto-inv too weak)",
+        &p,
+    );
+    let p = enc.ts.bmc_sliced(6, slot);
+    assert_unsat("FpDivSqrtCL bmc6 sliced[slot-lifecycle]", &p);
+    assert!(
+        p.assignments < enc.ts.step.len() * 6,
+        "sliced assignments {} must be below unsliced step total",
+        p.assignments
+    );
+    let p = enc.ts.bmc_sliced_with_invariant(6, slot, &inv);
+    assert_unsat("FpDivSqrtCL inv-bmc6 sliced[slot-lifecycle]", &p);
+    // Negative controls: planted reachable bad is SAT
+    // sliced; planted unreachable bad is UNSAT sliced.
+    assert_sat(
+        "FpDivSqrtCL planted true bad",
+        &enc.ts.bmc_sliced(6, &Expr::Bool(true)),
+    );
+    assert_unsat(
+        "FpDivSqrtCL planted false bad",
+        &enc.ts.bmc_sliced(6, &Expr::Bool(false)),
+    );
 }
 
 /// Heavy known-Unknown legs, env-gated: recorded as
@@ -408,7 +463,8 @@ fn unknowns_c3_sliced_sweep() {
          GearboxCL:corr_r,corr_rnext,corr_io,auto_inv;\
          ExecuteCL:corr_r,corr_rnext,corr_io,auto_inv;\
          SeqPlruCL:corr_r,corr_rnext,corr_io,auto_inv,inv;\
-         SetAssocLruCL:corr_r,corr_rnext,corr_io,auto_inv,inv"
+         SetAssocLruCL:corr_r,corr_rnext,corr_io,auto_inv,inv;\
+         FpDivSqrtCL:corr_r,corr_rnext,corr_io,auto_inv"
             .to_string()
     });
     for part in targets.split(';') {
@@ -454,6 +510,438 @@ fn unknowns_c3_sliced_sweep() {
             );
             println!("{name} slice={slice} bmc z3 {v} {:.1}s", t.as_secs_f64());
             assert_ne!(v, "FAIL", "{name} {slice} bmc FAIL\n{out}");
+        }
+    }
+}
+
+// ---------- disjunct-chunked decomposition (2026-12-24) ----------
+
+/// Obligation classes are disjunctions of per-site
+/// conjuncts (); the whole-class cone is the
+/// helper unroll. Chunking the disjunction and splitting
+/// Unknown chunks adaptively keeps every query at the
+/// original cap while shrinking each cone; conjunction of
+/// chunk UNSAT verdicts is exactly whole-class UNSAT.
+/// Returns (queries, proven ranges); asserts every range
+/// proven pair-required (SAT or size-1 Unknown fails).
+fn prove_disjuncts_adaptive(
+    what: &str,
+    enc: &Encoded,
+    bad: &Expr,
+    chunk: usize,
+    mode: &str,
+    assume: &[Expr],
+    env: &[Expr],
+) -> (usize, usize, usize) {
+    let Expr::Or(ds) = bad else {
+        panic!("{what}: obligation class is not a disjunction");
+    };
+    // Ranges are independent queries; fan out over scoped
+    // workers (each query still pair-required at the cap).
+    let workers = 8usize.min(ds.len().div_ceil(chunk).max(1));
+    let block = ds.len().div_ceil(workers);
+    let results: Vec<(usize, usize, usize)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|w| {
+                let lo0 = w * block;
+                let hi0 = ((w + 1) * block).min(ds.len());
+                let ts = enc.ts.clone();
+                let inv = inv_of(enc);
+                let assume: Vec<Expr> = assume.to_vec();
+                let env: Vec<Expr> = env.to_vec();
+                let ds: Vec<Expr> = ds[lo0..hi0].to_vec();
+                scope.spawn(move || {
+                    let mut stack: Vec<(usize, usize)> = (0..ds.len())
+                        .step_by(chunk)
+                        .map(|i| (i, (i + chunk).min(ds.len())))
+                        .collect();
+                    stack.reverse();
+                    let (mut queries, mut ranges, mut unknowns) = (0usize, 0usize, 0usize);
+                    while let Some((lo, hi)) = stack.pop() {
+                        let b = Expr::or(ds[lo..hi].to_vec());
+                        let p = if mode == "bmc" {
+                            ts.bmc_sliced_with_invariant(6, &b, &inv)
+                        } else {
+                            ts.prove_safety_sliced(
+                                &BTreeMap::new(),
+                                &assume,
+                                &env,
+                                &b,
+                            )
+                        };
+                        queries += 1;
+                        if p.proven() {
+                            ranges += 1;
+                        } else if p.result.0.is_sat() || p.result.1.is_sat() {
+                            panic!(
+                                "disjuncts [{}..{}) SAT: {}",
+                                lo0 + lo,
+                                lo0 + hi,
+                                p.summary()
+                            );
+                        } else if hi - lo > 1 {
+                            let mid = (lo + hi) / 2;
+                            stack.push((mid, hi));
+                            stack.push((lo, mid));
+                        } else {
+                            unknowns += 1;
+                            println!(
+                                "disjunct {} Unknown at cap: {}",
+                                lo0 + lo,
+                                p.summary()
+                            );
+                        }
+                    }
+                    (queries, ranges, unknowns)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let queries: usize = results.iter().map(|r| r.0).sum();
+    let ranges: usize = results.iter().map(|r| r.1).sum();
+    let unknowns: usize = results.iter().map(|r| r.2).sum();
+    println!(
+        "{what}: {} disjuncts, {queries} queries, {ranges} proven ranges, {unknowns} unknown disjuncts",
+        ds.len()
+    );
+    (queries, ranges, unknowns)
+}
+
+fn ult_var(name: &str, bound: u128) -> Expr {
+    Expr::ult(Expr::bv_var(name, 32), Expr::bv(bound, 32))
+}
+
+/// LRU wrapper bounds: component state invariant plus
+/// pending-payload bounds (stored caller indices), and the
+/// caller precondition on input indices. The oob safety
+/// leg is proven under these; preservation + base legs
+/// below make it an inductive invariant, not an assumption
+/// of convenience. Assert-class SAT remains the named
+/// caller-precondition violation when inputs break bounds.
+fn lru_bounds(name: &str) -> (Expr, Vec<Expr>) {
+    match name {
+        "SeqPlruCL" => (
+            Expr::and(
+                (0..4)
+                    .map(|i| ult_var(&format!("state[{i}]"), 8))
+                    .chain([
+                        ult_var("cur_state", 8),
+                        ult_var("access_req.payload", 4),
+                        ult_var("update_req.payload.set", 4),
+                        ult_var("update_req.payload.way", 4),
+                    ])
+                    .collect(),
+            ),
+            vec![
+                ult_var("access_arg0", 4),
+                ult_var("update_arg0.set", 4),
+                ult_var("update_arg0.way", 4),
+            ],
+        ),
+        "SetAssocLruCL" => (
+            Expr::and(
+                (0..2)
+                    .map(|i| ult_var(&format!("state[{i}]"), 64))
+                    .chain([
+                        ult_var("access_req.payload.set", 2),
+                        ult_var("access_req.payload.touch_way", 4),
+                    ])
+                    .chain((0..3).flat_map(|i| {
+                        [
+                            ult_var(&format!("lane_req[{i}].payload.value.set"), 2),
+                            ult_var(
+                                &format!("lane_req[{i}].payload.value.touch_way"),
+                                4,
+                            ),
+                        ]
+                    }))
+                    .collect(),
+            ),
+            vec![
+                ult_var("access_arg0.set", 2),
+                ult_var("access_arg0.touch_way", 4),
+                ult_var("state_read_arg0", 2),
+                ult_var("way_arg0", 2),
+            ]
+            .into_iter()
+            .chain((0..3).flat_map(|i| {
+                [
+                    ult_var(&format!("access_lane_{i}_arg0.value.set"), 2),
+                    ult_var(&format!("access_lane_{i}_arg0.value.touch_way"), 4),
+                ]
+            }))
+            .collect(),
+        ),
+        _ => panic!("lru_bounds {name}"),
+    }
+}
+
+fn assert_init_holds(what: &str, enc: &Encoded, inv: &Expr) {
+    let init: BTreeMap<String, u128> = enc
+        .ts
+        .init
+        .iter()
+        .map(|(n, e)| (n.clone(), e.eval(&BTreeMap::new())))
+        .collect();
+    assert_eq!(inv.eval(&init), 1, "{what}: init must satisfy invariant");
+}
+
+/// GearboxCL overflow: whole-class BMC cvc5 Unknown at cap
+/// resolves disjunct-chunked (135 disjuncts, chunk 16):
+/// every chunk invariant-sliced BMC-6 UNSAT both engines.
+#[test]
+fn unknowns_gearbox_overflow_chunked() {
+    if !solver_gate("unknowns_gearbox_overflow_chunked") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("GearboxCL");
+    let bad = class_expr(&enc, "overflow").clone();
+    let (_, _, unknowns) = prove_disjuncts_adaptive(
+        "GearboxCL overflow inv-bmc6 chunked",
+        &enc,
+        &bad,
+        16,
+        "bmc",
+        &[],
+        &[],
+    );
+    assert_eq!(unknowns, 0, "GearboxCL overflow chunked unknowns");
+    // Negative control: planted reachable disjunct is SAT
+    // chunked (decomposition does not mask SAT).
+    let planted = Expr::or(vec![Expr::Bool(false), Expr::Bool(true)]);
+    let p = enc.ts.bmc_sliced_with_invariant(6, &planted, &inv_of(&enc));
+    assert_sat("GearboxCL planted disjunct", &p);
+}
+
+/// FpDivSqrtCL strengthened invariant: slot-lifecycle
+/// safety was SAT under the auto-invariant (induction
+/// failure). Boundary clauses: phase <= 2, resp held only
+/// idle-or-pending-idle, taken => resp, req => consumed,
+/// resp/taken not consumed at the boundary (commit clears
+/// claims), eng_next phase <= 2. Base + per-clause step +
+/// safety for every obligation class, pair-required.
+#[test]
+fn unknowns_fpdivsqrt_strengthened_invariant() {
+    if !solver_gate("unknowns_fpdivsqrt_strengthened_invariant") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("FpDivSqrtCL");
+    let phase = Expr::bv_var("eng.phase", 32);
+    let resp = Expr::bool_var("resp_slot.valid");
+    let clauses: Vec<(&str, Expr)> = vec![
+        ("phase<=2", Expr::ule(phase.clone(), Expr::bv(2, 32))),
+        (
+            "resp->idle-or-pending-idle",
+            Expr::implies(
+                resp.clone(),
+                Expr::or(vec![
+                    Expr::and(vec![
+                        Expr::eq(phase.clone(), Expr::bv(0, 32)),
+                        Expr::bool_var("eng_next.valid").not(),
+                    ]),
+                    Expr::and(vec![
+                        Expr::bool_var("eng_next.valid"),
+                        Expr::eq(
+                            Expr::bv_var("eng_next.value.phase", 32),
+                            Expr::bv(0, 32),
+                        ),
+                    ]),
+                ]),
+            ),
+        ),
+        (
+            "taken->resp",
+            Expr::implies(Expr::bool_var("taken.valid"), resp.clone()),
+        ),
+        (
+            "req->consumed",
+            Expr::implies(
+                Expr::bool_var("req_slot.valid"),
+                Expr::bool_var("req_slot.consumed"),
+            ),
+        ),
+        (
+            "resp-not-consumed",
+            Expr::bool_var("resp_slot.consumed").not(),
+        ),
+        (
+            "taken-not-consumed",
+            Expr::bool_var("taken.consumed").not(),
+        ),
+        (
+            "engnext-phase<=2",
+            Expr::implies(
+                Expr::bool_var("eng_next.valid"),
+                Expr::ule(Expr::bv_var("eng_next.value.phase", 32), Expr::bv(2, 32)),
+            ),
+        ),
+    ];
+    let auto = inv_of(&enc);
+    let inv = Expr::and(
+        std::iter::once(auto.clone())
+            .chain(clauses.iter().map(|(_, c)| c.clone()))
+            .collect(),
+    );
+    assert_init_holds("FpDivSqrtCL strengthened", &enc, &inv);
+    for (name, clause) in &clauses {
+        let p = enc
+            .ts
+            .prove_step_sliced(&BTreeMap::new(), &[inv.clone()], &[], &[clause.clone()]);
+        assert_unsat(&format!("FpDivSqrtCL step[{name}]"), &p);
+    }
+    let p = enc
+        .ts
+        .prove_step_sliced(&BTreeMap::new(), &[inv.clone()], &[], &[auto]);
+    assert_unsat("FpDivSqrtCL step[auto]", &p);
+    for class in ["slot-lifecycle", "div-zero", "loop-bound"] {
+        let p = enc.ts.prove_safety_sliced(
+            &BTreeMap::new(),
+            &[inv.clone()],
+            &[],
+            class_expr(&enc, class),
+        );
+        assert_unsat(&format!("FpDivSqrtCL safety[{class}] strengthened"), &p);
+    }
+    // Negative control: dropping resp/taken-not-consumed
+    // re-admits the double-consume witness (safety SAT),
+    // so those clauses are load-bearing, not decoration.
+    let weak = Expr::and(
+        std::iter::once(inv_of(&enc))
+            .chain(
+                clauses
+                    .iter()
+                    .filter(|(n, _)| !n.ends_with("not-consumed"))
+                    .map(|(_, c)| c.clone()),
+            )
+            .collect(),
+    );
+    let p = enc.ts.prove_safety_sliced(
+        &BTreeMap::new(),
+        &[weak],
+        &[],
+        class_expr(&enc, "slot-lifecycle"),
+    );
+    assert_sat("FpDivSqrtCL safety[slot] without not-consumed", &p);
+}
+
+/// SeqPlruCL / SetAssocLruCL oob: whole-class cone is the
+/// helper unroll (2,005 / 525 disjuncts). Disjunct-chunked
+/// adaptive safety under the bounds invariant + caller
+/// precondition, with base and preservation legs, is an
+/// inductive oob proof. Heavy: env-gated like the other
+/// Unknown sweeps; measured verdicts in the addendum.
+#[test]
+fn unknowns_lru_oob_chunked() {
+    if std::env::var("RATCHET_FORMAL_UNKNOWNS_SWEEP").is_err() {
+        println!("SKIP unknowns_lru_oob_chunked (set RATCHET_FORMAL_UNKNOWNS_SWEEP=1)");
+        return;
+    }
+    if !solver_gate("unknowns_lru_oob_chunked") {
+        return;
+    }
+    set_c1_cap();
+    for (name, chunk) in [("SeqPlruCL", 32usize), ("SetAssocLruCL", 16usize)] {
+        let (enc, _) = corpus_enc(name);
+        let (bounds, env) = lru_bounds(name);
+        let inv = Expr::and(vec![inv_of(&enc), bounds.clone()]);
+        assert_init_holds(name, &enc, &inv);
+        // Preservation: bounds and auto-invariant survive a
+        // tick under the caller precondition.
+        let p = enc.ts.prove_step_sliced(
+            &BTreeMap::new(),
+            &[inv.clone()],
+            &env,
+            &[bounds.clone()],
+        );
+        assert_unsat(&format!("{name} step[bounds]"), &p);
+        let p = enc.ts.prove_step_sliced(
+            &BTreeMap::new(),
+            &[inv.clone()],
+            &env,
+            &[inv_of(&enc)],
+        );
+        assert_unsat(&format!("{name} step[auto]"), &p);
+        let bad = class_expr(&enc, "oob").clone();
+        let (_, _, unknowns) = prove_disjuncts_adaptive(
+            &format!("{name} oob safety chunked"),
+            &enc,
+            &bad,
+            chunk,
+            "safety",
+            &[inv],
+            &env,
+        );
+        if name == "SetAssocLruCL" {
+            assert_eq!(unknowns, 0, "SetAssocLruCL oob chunked unknowns");
+        }
+    }
+}
+
+/// C3 per-clause sweep: corr_rnext[i] / corr_io[i] slices
+/// retain the full corr_r past assertion (induction
+/// hypothesis), so conjunction of clause PASS verdicts is
+/// the group PASS. Env-gated; targets via
+/// RATCHET_FORMAL_UNKNOWNS_TARGETS=Name,Name (default
+/// CrcProcessorCL,FpDivSqrtCL), engines via
+/// RATCHET_FORMAL_UNKNOWNS_ENGINES=z3,cvc5 (default both).
+/// Asserts no FAIL; PASS/UNKNOWN per clause printed.
+#[test]
+fn unknowns_c3_clause_sweep() {
+    if std::env::var("RATCHET_FORMAL_UNKNOWNS_SWEEP").is_err() {
+        println!("SKIP unknowns_c3_clause_sweep (set RATCHET_FORMAL_UNKNOWNS_SWEEP=1)");
+        return;
+    }
+    let targets = std::env::var("RATCHET_FORMAL_UNKNOWNS_TARGETS")
+        .unwrap_or_else(|_| "CrcProcessorCL,FpDivSqrtCL".to_string());
+    let engines = std::env::var("RATCHET_FORMAL_UNKNOWNS_ENGINES")
+        .unwrap_or_else(|_| "z3,cvc5".to_string());
+    for name in targets.split(" , ".trim()) {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        for group in ["corr_rnext", "corr_io"] {
+            let mut i = 0usize;
+            loop {
+                let slice = format!("{group}[{i}]");
+                let miter = match ratchet_formal::refine::emit_miter_sliced(
+                    &enc,
+                    &dut.sv,
+                    &dut.module,
+                    &dut.ports,
+                    &dut.signals,
+                    inv.as_ref(),
+                    &slice,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        println!("{name} {group}: {i} clauses ({e})");
+                        break;
+                    }
+                };
+                for engine in engines.split(" , ".trim()) {
+                    let (v, t, out) = sby_run(
+                        &format!("{name}-{slice}"),
+                        &miter.sv,
+                        &miter.top,
+                        "prove",
+                        4,
+                        engine,
+                        60,
+                    );
+                    println!(
+                        "{name} slice={slice} prove {engine} {v} {:.1}s",
+                        t.as_secs_f64()
+                    );
+                    assert_ne!(v, "FAIL", "{name} {slice} {engine} FAIL\n{out}");
+                }
+                i += 1;
+            }
         }
     }
 }

@@ -726,3 +726,38 @@ Coverage counts move: Unknown 12 -> 13, encode-refused
 1 -> 0; proven 33 and all other classes unchanged;
 total 60.
 
+
+## FpDivSqrt sliced addendum (2026-12-24)
+
+Group-sliced miter sweep for FpDivSqrtCL
+(`emit_miter_sliced`, prove depth 4 z3+cvc5 and BMC
+depth 6 z3, original 60 s/engine cap per query,
+env-gated `unknowns_c3_sliced_sweep` with FpDivSqrtCL
+now in the default targets): `corr_r`, `corr_rnext`,
+`corr_io`, and `auto_inv` slices are **Unknown,
+tabled**, every leg at the cap, under parallel load.
+No FAIL, no correspondence weakening; slice Unknowns
+are induction/bounded-search timeouts, not
+counterexamples. Coverage counts unchanged: proven
+33, Unknown 13, prove-only 2, z3-only 2, harness-only
+1, refused at miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Per-clause slices and a
+strengthened invariant are the separable follow-ups.
+
+## Remaining Unknowns addendum (2026-12-24)
+
+Per-clause sliced sweep (,
+env-gated, 60 s/engine original cap): corr_rnext[i] /
+corr_io[i] slices retain the full corr_r past
+assertion, so clause PASS conjunction is group PASS.
+Measured cvc5 legs: CrcProcessorCL corr_rnext[0]
+**Unknown at cap**, FpDivSqrtCL corr_rnext[0]
+**Unknown at cap** — per-clause decomposition does not
+shrink the cvc5 cone because the induction hypothesis
+and whole DUT are retained in every slice. No FAIL.
+Verdicts unchanged: CrcProcessorCL z3-only,
+FpDivSqrtCL / GearboxCL / ExecuteCL / SeqPlruCL /
+SetAssocLruCL Unknown tabled. Coverage counts
+unchanged: proven 33, Unknown 13, prove-only 2,
+z3-only 2, harness-only 1, refused at miter build 5,
+refused at SV emission 4, encode-refused 0; total 60.
