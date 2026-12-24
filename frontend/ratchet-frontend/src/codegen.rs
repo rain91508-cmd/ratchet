@@ -952,7 +952,11 @@ fn lower_place(
             if let syn::Expr::MethodCall(mc) = &*ix.expr {
                 if mc.method == "as_slice" && mc.args.is_empty() {
                     let recv = lower_expr(builder, module, shared, state, &mc.receiver, None)?;
-                    if let Ty::PendingBatch(elem_ty, _) = &recv.ty {
+                    let recv_ty = match &recv.ty {
+                        Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
+                        t => t.clone(),
+                    };
+                    if let Ty::PendingBatch(elem_ty, _) = &recv_ty {
                         let recv_addr = match &recv.kind {
                             ValKind::Addr(a) => *a,
                             _ => return Err("as_slice receiver must be an address".to_string()),
@@ -966,7 +970,7 @@ fn lower_place(
                             Some(&Ty::Int(IntTy::usize())),
                         )?;
                         let idx = index_i64(builder, &idx_val)?;
-                        let key = recv.ty.key();
+                        let key = recv_ty.key();
                         let len_fname = format!("__cl_batch_{key}_len");
                         let len_res = call_extern(
                             builder,
@@ -979,7 +983,7 @@ fn lower_place(
                         )?;
                         let len = len_res[0];
                         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
-                        let oob_code = get_oob_code(shared, &recv.ty);
+                        let oob_code = get_oob_code(shared, &recv_ty);
                         let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
                         emit_cond_fault(builder, state, not_in_bounds, oob_code);
                         let entry_fname = format!("__cl_batch_{key}_entry");
@@ -3269,7 +3273,7 @@ fn lower_method_call(
     }
     match &recv_ty {
         Ty::Pending(elem) => {
-            let key = recv.ty.key();
+            let key = recv_ty.key();
             match method.as_str() {
                 "set" => {
                     if m.args.len() != 1 {
@@ -3379,7 +3383,7 @@ fn lower_method_call(
             }
         }
         Ty::Next(elem) => {
-            let key = recv.ty.key();
+            let key = recv_ty.key();
             match method.as_str() {
                 "set" => {
                     if m.args.len() != 1 {
@@ -3449,7 +3453,7 @@ fn lower_method_call(
             }
         }
         Ty::Poison(elem) => {
-            let key = recv.ty.key();
+            let key = recv_ty.key();
             match method.as_str() {
                 "set" => {
                     if m.args.len() != 1 {
@@ -3504,7 +3508,7 @@ fn lower_method_call(
             }
         }
         Ty::LatencyCaller(arg_ty, ret_ty) => {
-            let key = recv.ty.key();
+            let key = recv_ty.key();
             match method.as_str() {
                 "rdy" => {
                     let fname = format!("__cl_latcaller_{key}_rdy");
@@ -3579,7 +3583,7 @@ fn lower_method_call(
             }
         }
         Ty::Caller(arg_ty, ret_ty) => {
-            let key = recv.ty.key();
+            let key = recv_ty.key();
             match method.as_str() {
                 "try_call" => {
                     if m.args.len() != 1 {
@@ -3671,7 +3675,7 @@ fn lower_method_call(
                 let v = match len {
                     ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
                     ArrayLen::Param(_) => {
-                        let key = format!("ty.{}.len", recv.ty.key());
+                        let key = format!("ty.{}.len", recv_ty.key());
                         load_layout(builder, shared, state, &key)?
                     }
                 };
@@ -3681,7 +3685,7 @@ fn lower_method_call(
                 let v = match len {
                     ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
                     ArrayLen::Param(_) => {
-                        let key = format!("ty.{}.len", recv.ty.key());
+                        let key = format!("ty.{}.len", recv_ty.key());
                         load_layout(builder, shared, state, &key)?
                     }
                 };
@@ -3934,7 +3938,7 @@ fn lower_method_call(
         }
         Ty::PendingBatch(elem, len) => match method.as_str() {
             "as_slice" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_batch_{key}_entry");
                 let zero = builder.ins().iconst(types::I64, 0);
                 let res = call_extern(
@@ -3956,7 +3960,7 @@ fn lower_method_call(
                 }
                 let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
                 let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_batch_{key}_push");
                 let res = call_extern(
                     builder,
@@ -3971,7 +3975,7 @@ fn lower_method_call(
                 Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
             }
             "len" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_batch_{key}_len");
                 let res = call_extern(
                     builder,
@@ -3985,7 +3989,7 @@ fn lower_method_call(
                 Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
             }
             "is_empty" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_batch_{key}_len");
                 let res = call_extern(
                     builder,
@@ -4001,7 +4005,7 @@ fn lower_method_call(
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "is_full" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_batch_{key}_len");
                 let res = call_extern(
                     builder,
@@ -4023,7 +4027,7 @@ fn lower_method_call(
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
             "capacity" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let cap = match len {
                     ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
                     ArrayLen::Param(_) => {
@@ -4034,7 +4038,7 @@ fn lower_method_call(
                 Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(cap) })
             }
             "clear" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_batch_{key}_clear");
                 let _ = call_extern(
                     builder,
@@ -4051,7 +4055,7 @@ fn lower_method_call(
         },
         Ty::Vec(_elem) => match method.as_str() {
             "len" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_vec_{key}_len");
                 let res = call_extern(
                     builder,
@@ -4065,7 +4069,7 @@ fn lower_method_call(
                 Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
             }
             "is_empty" => {
-                let key = recv.ty.key();
+                let key = recv_ty.key();
                 let fname = format!("__cl_vec_{key}_len");
                 let res = call_extern(
                     builder,
@@ -4106,7 +4110,7 @@ fn lower_method_call(
                 let zero = builder.ins().iconst(types::I8, 0);
                 let is_none = builder.ins().icmp(IntCC::Equal, tag, zero);
                 emit_cond_fault(builder, state, is_none, 5001);
-                let opt_ty = recv.ty.clone();
+                let opt_ty = recv_ty.clone();
                 let poff_key = format!("ty.{}.payload_off", opt_ty.key());
                 let poff = load_layout(builder, shared, state, &poff_key)?;
                 let paddr = builder.ins().iadd(recv_addr, poff);
@@ -4129,7 +4133,7 @@ fn lower_method_call(
                 builder.ins().brif(is_some, some_block, &[], none_block, &[]);
                 state.terminated = true;
                 switch_block(builder, state, some_block);
-                let opt_ty = recv.ty.clone();
+                let opt_ty = recv_ty.clone();
                 let poff_key = format!("ty.{}.payload_off", opt_ty.key());
                 let poff = load_layout(builder, shared, state, &poff_key)?;
                 let paddr = builder.ins().iadd(recv_addr, poff);
@@ -5000,7 +5004,11 @@ fn lower_for(
                 ValKind::Addr(a) => *a,
                 _ => return Err("PendingBatch::drain receiver must be an address".to_string()),
             };
-            let Ty::PendingBatch(elem, len) = &recv.ty else {
+            let recv_ty = match &recv.ty {
+                Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
+                t => t.clone(),
+            };
+            let Ty::PendingBatch(elem, len) = &recv_ty else {
                 return Err("drain() is only supported on PendingBatch".to_string());
             };
             let elem = (**elem).clone();
@@ -5009,7 +5017,7 @@ fn lower_for(
                 .ok_or_else(|| "PendingBatch::drain requires a concrete capacity".to_string())?;
             let arr_ty = Ty::Array(Box::new(elem.clone()), ArrayLen::Const(n));
             let arr_addr = alloc_local(builder, state, &arr_ty, shared.model)?;
-            let key = recv.ty.key();
+            let key = recv_ty.key();
             let drain_fname = format!("__cl_batch_{key}_drain");
             let drain_res = call_extern(
                 builder,
