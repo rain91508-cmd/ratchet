@@ -60,9 +60,9 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
   calls it with the concrete layout descriptor.
 - Latency/probe bodies: `#[latency]` compute bodies (including f64
   divide/sqrt), `#[probe(expr = ...)]` evaluators, and
-  `#[probe(rw, target = self.field)]` evaluators are compiled by Cranelift;
-  the generated latency compute method and probe evaluator call the compiled
-  functions. Complex rw targets (e.g. array elements) remain rustc-compiled.
+  `#[probe(rw, target = self.field)]` / `self.field[i]` evaluators (state,
+  Pending, Next, Poison) are compiled by Cranelift; the generated latency
+  compute method and probe evaluator call the compiled functions.
 - Module-tree support: `emit-tree` preserves source module paths in the stub,
   qualifies cross-module type/helper paths, disambiguates same-name helpers by
   module and arity, and widens private module items needed by root wrappers.
@@ -91,5 +91,5 @@ for foreign pure helpers); its `build.rs` links `model.o` into the test binary.
 
 ## Not yet implemented
 
-- Complex `#[probe(rw, target = ...)]` targets beyond a direct field (e.g.
-  array elements) remain rustc-compiled.
+- Incremental per-function cache, span-carrying diagnostics, and the Cargo
+  driver; the M3 testbench tier remains rustc-compiled.

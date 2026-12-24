@@ -1321,25 +1321,106 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                         sig,
                     });
                 } else if let Some(target) = &f.probe_target {
-                    let target_field = match target {
+                    let parsed = match target {
                         syn::Expr::Field(fe) => match (&*fe.base, &fe.member) {
                             (syn::Expr::Path(p), syn::Member::Named(n))
                                 if p.path.is_ident("self") =>
                             {
-                                Some(n.to_string())
+                                Some((n.to_string(), None))
                             }
                             _ => None,
                         },
+                        syn::Expr::Index(ie) => {
+                            let idx = match &*ie.index {
+                                syn::Expr::Lit(l) => match &l.lit {
+                                    syn::Lit::Int(i) => i.base10_parse::<usize>().ok(),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            match (&*ie.expr, idx) {
+                                (syn::Expr::Field(fe), Some(idx)) => match (&*fe.base, &fe.member) {
+                                    (syn::Expr::Path(p), syn::Member::Named(n))
+                                        if p.path.is_ident("self") =>
+                                    {
+                                        Some((n.to_string(), Some(idx)))
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     };
-                    let Some(tname) = target_field else {
+                    let Some((tname, tidx)) = parsed else {
                         continue;
                     };
                     let Some(tf) = sd.fields.iter().find(|x| x.name == tname) else {
                         continue;
                     };
                     let tident = syn::Ident::new(&tname, proc_macro2::Span::call_site());
-                    let (body, ret) = match &tf.ty {
+                    let elem_ty = if let Some(idx) = tidx {
+                        match &tf.ty {
+                            Ty::Array(elem, _) => {
+                                let lit = syn::LitInt::new(&idx.to_string(), proc_macro2::Span::call_site());
+                                let place: syn::Expr = syn::parse_quote!(self.#tident[#lit]);
+                                let (body, ret) = match &**elem {
+                                    Ty::Poison(inner) => (
+                                        syn::parse_quote!({
+                                            if #place.is_init() {
+                                                Some(#place.get())
+                                            } else {
+                                                None
+                                            }
+                                        }),
+                                        Ty::Option(inner.clone()),
+                                    ),
+                                    Ty::Pending(inner) | Ty::Next(inner) => (
+                                        syn::parse_quote!({
+                                            if #place.valid() {
+                                                Some(#place.peek())
+                                            } else {
+                                                None
+                                            }
+                                        }),
+                                        Ty::Option(inner.clone()),
+                                    ),
+                                    Ty::Probe(_) | Ty::Caller(_, _) | Ty::LatencyCaller(_, _) | Ty::CompHandle(_) => {
+                                        continue;
+                                    }
+                                    other => (
+                                        syn::parse_quote!({ Some(#place) }),
+                                        Ty::Option(Box::new(other.clone())),
+                                    ),
+                                };
+                                actions.push(ActionDef {
+                                    name: aname,
+                                    kind: ActionKind::Probe,
+                                    self_kind: SelfKind::Ref,
+                                    args: Vec::new(),
+                                    ret,
+                                    body,
+                                    vis: syn::Visibility::Inherited,
+                                    sig,
+                                });
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    } else {
+                        tf.ty.clone()
+                    };
+                    let (body, ret) = match &elem_ty {
+                        Ty::Poison(inner) => (
+                            syn::parse_quote!({
+                                if self.#tident.is_init() {
+                                    Some(self.#tident.get())
+                                } else {
+                                    None
+                                }
+                            }),
+                            Ty::Option(inner.clone()),
+                        ),
                         Ty::Pending(inner) | Ty::Next(inner) => (
                             syn::parse_quote!({
                                 if self.#tident.valid() {
