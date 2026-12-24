@@ -537,3 +537,27 @@ pair-required. No corpus verdict changes; no CI job
 skip-with-lines. Verdict/measurement/re-price
 (20-40 pw meaningful coverage):
 docs/FORMAL_TIER3_SPIKE.md.
+
+## StorageManager seam + sliced proofs (2026-12-23)
+
+Encoder: bare `None`/unit-variant match patterns resolved
+as variant patterns (syn parses them as identifier
+bindings; arms were unconditional, later arms dead,
+StorageManager walks no-ops); match guard fallthrough
+fixed. Encoding diff 56 corpus + SM fixture: DecodeCL,
+ExecuteCL, TopPipelineCL, SerDivCL, StorageManager
+change, 52 byte-identical. Regression
+`encoder_bare_none_pattern_and_guard_fallthrough`.
+
+Machinery: `Expr::simplify`, `prove_step_sliced`,
+`prove_safety_sliced`, `SlicedProof`. Differential vs
+full unrolled step on FetchCL + planted SAT.
+
+StorageManager: invariant (count + protocol + exact
+chains/partition/tail/reservation-order) base+step and
+per-class safety proven both solvers 30 s timeout,
+occupancy case splits recorded in c2 tests
+`c2_g3_storage_manager_refinement`,
+`c2_g3_sm_chain_preservation`, `c2_g3_sm_safety`,
+`c2_g3_sm_controls`. Caller protocol named (tid/index
+bounds, destructive availability); projection retired.

@@ -254,3 +254,15 @@ controls, witness re-drive, and the StorageManager
 full-encode spot-check (state 60, inputs 57, step 2,679)
 all reproduce. No verdict changed; the macro-scan
 asterisk on the C1 verdicts is retired.
+
+## StorageManager seam addendum (2026-12-23)
+
+Superseded by the C2 addendum of the same date
+(docs/FORMAL_C2.md, "StorageManager seam closed"): the
+full encoding now discharges by decomposition (sliced
+step proofs, strengthened chain/partition/protocol
+invariant, named caller-protocol assumptions), the count
+projection is retired, and a bare-`None` match-pattern
+encoder defect found during the diagnosis is fixed with
+its encoding diff recorded there. The seam text above
+stands as the original record.

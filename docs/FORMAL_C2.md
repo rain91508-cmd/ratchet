@@ -696,3 +696,66 @@ helper / with arguments / duplicated; axiom on non-callee
 unbounded loop; action-only marker assumed at a caller
 site; internal bound-callee discharge inside a hierarchy
 top.
+
+## StorageManager seam closed (2026-12-23)
+
+The tabled Unknown above is retired. Diagnosis first:
+the count invariant alone is not inductive over arbitrary
+boundary state (concrete counterexamples: pending request
+with foreign tid, incoherent clear/reset chain,
+over-queued release+pop), and the full step query
+(2,580 assignments after the encoder fix below) is
+solver-hard even cone-of-influence sliced (1,237
+assignments for next free/count) because BV64 dynamic-index
+muxes and loop unrolls survive slicing. Single-pending-
+batch ablations are Unknown at 10 s unsimplified and
+instant with constant propagation, which priced the fix:
+decomposition, not timeout.
+
+Encoder defect found and fixed on the way: syn parses a
+bare `None` pattern (and bare unit-variant names) as an
+identifier binding, so `None => ..` match arms encoded
+unconditional and every later arm dead; linked-list walks
+of the StorageManager shape (`reachable`/`count_entries`)
+encoded as no-ops, and squash commit was inert. Match
+guard fallthrough had the same shape (remaining condition
+excluded the pattern alone). Encoding diff over 56 corpus
++ StorageManager fixture: DecodeCL, ExecuteCL,
+TopPipelineCL, SerDivCL, StorageManager change (steps
+shrink); other 52 byte-identical. Regression fixture
+`encoder_bare_none_pattern_and_guard_fallthrough`.
+
+New discharge machinery: `Expr::simplify` (substitution +
+constant folding) and `prove_step_sliced` /
+`prove_safety_sliced` (cone-of-influence slice + constant
+propagation over case constants, clause-group goals,
+named environment assumptions), differentially gated
+against full unrolled `prove_invariant` on FetchCL with a
+planted-goal SAT control.
+
+StorageManager verdict (DEPTH=4, one thread, FTQ mode,
+unit caps; both solvers pair-required, 30 s timeout):
+strengthened boundary invariant proven clause-group by
+clause-group — count, pending protocol, exact thread/free
+chain lengths with partition and tail coherence,
+reservation order — base at init, boot tick establishes
+the chain invariant, alloc/push occupancy case split
+where symbolic occupancy is solver-hard (chain step:
+z3 UNSAT ~59 s / cvc5 Unknown at 60 s symbolic, seconds
+per case). Safety proven per obligation class
+(assert/batch-full/guard-overflow/oob/option-unwrap/
+overflow; oob/overflow occupancy-split). Non-vacuity by
+reachable-state clause evaluation; negative controls:
+dropping the destructive-availability environment
+assumption and dropping the chain clauses are each SAT
+with witness on both solvers.
+
+Named caller protocol (every verdict modulo exactly
+this): tid arguments name the single thread, index
+arguments in range, and a newly queued release/pop has
+an entry available at its commit point. Readiness does
+not enforce these (per-cycle caps only), so they are
+assumptions, not model guarantees. The count projection
+is retired as the discharge vehicle; its invariant is
+the count clause group. BMC-3 Unknown is superseded by
+the inductive safety proof.
