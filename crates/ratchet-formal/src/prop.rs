@@ -21,14 +21,116 @@
 //! error naming the leaf.
 
 use crate::smt::Expr;
+use crate::spec::{substitute_params, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
 use crate::ts::TransitionSystem;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Arithmetic expression over property leaves (Tier 2
+/// value specs / guarded division in invariant and
+/// property predicates): leaves, constants, `+`/`-`/`*`,
+/// guarded `/`/`%` (Rust truncation), negation, and a
+/// signedness/width marker from a value spec's declared
+/// return type or a cast. Direct leaf arithmetic is
+/// unsigned (matching leaf comparisons); a value spec
+/// carries its declared signedness/width into the
+/// expansion so signed division truncates as Rust does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PropExpr {
+    Leaf(String),
+    Const(i128),
+    Neg(Box<PropExpr>),
+    Bin(&'static str, Box<PropExpr>, Box<PropExpr>),
+    /// Signedness/width context: (signed, width).
+    Typed(Box<PropExpr>, bool, u32),
+}
+
+impl PropExpr {
+    pub fn leaves(&self, out: &mut BTreeSet<String>) {
+        match self {
+            PropExpr::Leaf(name) => {
+                out.insert(name.clone());
+            }
+            PropExpr::Const(_) => {}
+            PropExpr::Neg(e) | PropExpr::Typed(e, ..) => e.leaves(out),
+            PropExpr::Bin(_, a, b) => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+    fn wrap(v: i128, ctx: Option<(bool, u32)>) -> i128 {
+        match ctx {
+            None => v,
+            Some((signed, w)) => {
+                if w >= 128 {
+                    return v;
+                }
+                let masked = v & ((1i128 << w) - 1);
+                if signed && masked >= (1i128 << (w - 1)) {
+                    masked - (1i128 << w)
+                } else {
+                    masked
+                }
+            }
+        }
+    }
+    /// Concrete evaluation; None on division by zero (the
+    /// guard conjunct/disjunct decides the property then)
+    /// or a missing leaf.
+    pub fn eval(
+        &self,
+        row: &BTreeMap<String, u128>,
+        ctx: Option<(bool, u32)>,
+    ) -> Option<i128> {
+        match self {
+            PropExpr::Leaf(name) => {
+                let v = *row.get(name)? as i128;
+                Some(Self::wrap(v, ctx))
+            }
+            PropExpr::Const(v) => Some(Self::wrap(*v, ctx)),
+            PropExpr::Neg(e) => Some(Self::wrap(-e.eval(row, ctx)?, ctx)),
+            PropExpr::Typed(e, signed, w) => e.eval(row, Some((*signed, *w))),
+            PropExpr::Bin(op, a, b) => {
+                let x = a.eval(row, ctx)?;
+                let y = b.eval(row, ctx)?;
+                let v = match *op {
+                    "+" => x.wrapping_add(y),
+                    "-" => x.wrapping_sub(y),
+                    "*" => x.wrapping_mul(y),
+                    "/" => {
+                        if y == 0 {
+                            return None;
+                        }
+                        x.wrapping_div(y)
+                    }
+                    "%" => {
+                        if y == 0 {
+                            return None;
+                        }
+                        x.wrapping_rem(y)
+                    }
+                    _ => unreachable!(),
+                };
+                Some(Self::wrap(v, ctx))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prop {
     /// Leaf comparison: leaf <op> const, op in ==,!=,<,<=,>,>=;
     /// bare leaf is `leaf != 0`, `!leaf` is `leaf == 0`.
     Leaf { name: String, op: &'static str, value: i128 },
+    /// Arithmetic comparison (Tier 2): value-spec calls and
+    /// guarded division in invariant/property predicates,
+    /// e.g. `hist == count`, `room(count, cap) >= 1`,
+    /// `d != 0 && x / d == q` (the division arm).
+    ArithCmp {
+        lhs: PropExpr,
+        op: &'static str,
+        rhs: PropExpr,
+    },
     Not(Box<Prop>),
     And(Vec<Prop>),
     Or(Vec<Prop>),
@@ -68,6 +170,10 @@ impl Prop {
             Prop::Leaf { name, .. } => {
                 out.insert(name.clone());
             }
+            Prop::ArithCmp { lhs, rhs, .. } => {
+                lhs.leaves(out);
+                rhs.leaves(out);
+            }
             Prop::Not(p)
             | Prop::Next(p)
             | Prop::Delay(_, p)
@@ -89,7 +195,7 @@ impl Prop {
     /// property may inspect. `always` is unbounded (None).
     pub fn window(&self) -> Option<u32> {
         match self {
-            Prop::Leaf { .. } => Some(0),
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => Some(0),
             Prop::Not(p) => p.window(),
             Prop::And(v) | Prop::Or(v) => {
                 let mut m = 0;
@@ -126,6 +232,20 @@ impl Prop {
                     "<=" => v <= *value,
                     ">" => v > *value,
                     ">=" => v >= *value,
+                    _ => unreachable!(),
+                })
+            }
+            Prop::ArithCmp { lhs, op, rhs } => {
+                let row = rows.get(t)?;
+                let x = lhs.eval(row, None)?;
+                let y = rhs.eval(row, None)?;
+                Some(match *op {
+                    "==" => x == y,
+                    "!=" => x != y,
+                    "<" => x < y,
+                    "<=" => x <= y,
+                    ">" => x > y,
+                    ">=" => x >= y,
                     _ => unreachable!(),
                 })
             }
@@ -330,8 +450,129 @@ impl Prop {
                 }
             }
         };
+        // Arithmetic-expression compilation (Tier 2): leaves
+        // at their census sort, constants resized to the
+        // sibling width, division truncating (BV bvsdiv/
+        // bvudiv by signedness context; Int via div_trunc so
+        // Euclidean SMT div never leaks). Signed INT_MIN/-1
+        // wraps in BV on this surface (named totalization;
+        // contract/spec predicates raise an obligation
+        // instead).
+        fn compile_arith(
+            e: &PropExpr,
+            ts: &TransitionSystem,
+            t: usize,
+            ctx: Option<(bool, u32)>,
+        ) -> Result<(Expr, Option<(bool, u32)>), String> {
+            use crate::smt::Sort;
+            match e {
+                PropExpr::Leaf(name) => {
+                    let expr = ts
+                        .leaves
+                        .get(name)
+                        .map(|leaf| ts.at_cycle(leaf, t))
+                        .ok_or_else(|| {
+                            format!("property leaf `{name}` is not in the census")
+                        })?;
+                    Ok((expr, ctx))
+                }
+                PropExpr::Const(v) => {
+                    let expr = match ctx {
+                        Some((_, w)) => Expr::bv(*v as u128, w),
+                        None => Expr::bv(*v as u128, 64),
+                    };
+                    Ok((expr, ctx))
+                }
+                PropExpr::Neg(inner) => {
+                    let (expr, c) = compile_arith(inner, ts, t, ctx)?;
+                    let expr = match expr.sort() {
+                        Sort::Int => Expr::sub(Expr::int(0), expr),
+                        Sort::Bv(_) => Expr::BvNeg(Box::new(expr)),
+                        Sort::Bool => {
+                            return Err(
+                                "negation of bool leaf in property arithmetic (named refusal)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    Ok((expr, c))
+                }
+                PropExpr::Typed(inner, signed, w) => {
+                    compile_arith(inner, ts, t, Some((*signed, *w)))
+                }
+                PropExpr::Bin(op, a, b) => {
+                    let (x, cx) = compile_arith(a, ts, t, ctx)?;
+                    let (y, cy) = compile_arith(b, ts, t, ctx)?;
+                    let signed = cx.map(|(s, _)| s).unwrap_or(false)
+                        || cy.map(|(s, _)| s).unwrap_or(false)
+                        || ctx.map(|(s, _)| s).unwrap_or(false);
+                    if x.sort() == Sort::Bool || y.sort() == Sort::Bool {
+                        return Err(
+                            "bool leaf in property arithmetic (named refusal)".to_string()
+                        );
+                    }
+                    let expr = match *op {
+                        "+" => Expr::add(x, y),
+                        "-" => Expr::sub(x, y),
+                        "*" => Expr::mul(x, y),
+                        "/" => Expr::div_trunc(x, y, signed),
+                        "%" => Expr::rem_trunc(x, y, signed),
+                        _ => unreachable!(),
+                    };
+                    Ok((expr, ctx.or(cx).or(cy)))
+                }
+            }
+        }
         Ok(match self {
             Prop::Leaf { name, op, value } => leaf_expr(name, op, *value, t),
+            Prop::ArithCmp { lhs, op, rhs } => {
+                let (x, cx) = compile_arith(lhs, ts, t, None)?;
+                let (y, cy) = compile_arith(rhs, ts, t, None)?;
+                let signed = cx.map(|(s, _)| s).unwrap_or(false)
+                    || cy.map(|(s, _)| s).unwrap_or(false);
+                // Bool leaves compare as booleans only under
+                // ==/!= against a constant.
+                if x.sort() == crate::smt::Sort::Bool
+                    || y.sort() == crate::smt::Sort::Bool
+                {
+                    return Err(
+                        "bool leaf in arithmetic comparison (named refusal)".to_string()
+                    );
+                }
+                match *op {
+                    "==" => Expr::eq(x, y),
+                    "!=" => Expr::eq(x, y).not(),
+                    "<" => {
+                        if signed {
+                            Expr::slt(x, y)
+                        } else {
+                            Expr::ult(x, y)
+                        }
+                    }
+                    "<=" => {
+                        if signed {
+                            Expr::sle(x, y)
+                        } else {
+                            Expr::ule(x, y)
+                        }
+                    }
+                    ">" => {
+                        if signed {
+                            Expr::sgt(x, y)
+                        } else {
+                            Expr::ugt(x, y)
+                        }
+                    }
+                    ">=" => {
+                        if signed {
+                            Expr::sge(x, y)
+                        } else {
+                            Expr::uge(x, y)
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
             Prop::Not(p) => p.compile_inner(ts, t, depth)?.not(),
             Prop::And(v) => Expr::and(
                 v.iter()
@@ -400,15 +641,54 @@ impl Prop {
 
 /// Parse a property from a syn expression (attribute tokens).
 pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
+    parse_prop_guarded(e, &SpecRegistry::default())
+}
+
+/// Parse a property with Tier 1 `#[spec]` predicate helpers
+/// visible: spec calls expand by parameter substitution
+/// before property parsing, with the same recursion/depth
+/// refusals as contract lowering.
+pub fn parse_prop_with_specs(
+    e: &syn::Expr,
+    specs: &SpecRegistry,
+) -> Result<Prop, String> {
+    parse_prop_guarded(e, specs)
+}
+
+fn parse_prop_guarded(e: &syn::Expr, specs: &SpecRegistry) -> Result<Prop, String> {
+    let guards = collect_prop_guards(e, specs, &mut Vec::new());
+    parse_prop_inner(e, specs, &mut Vec::new(), &guards)
+}
+
+fn parse_prop_inner(
+    e: &syn::Expr,
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+    guards: &[PropExpr],
+) -> Result<Prop, String> {
     match e {
-        syn::Expr::Paren(p) => parse_prop(&p.expr),
-        syn::Expr::Group(g) => parse_prop(&g.expr),
+        // Bool literal (also the constant-folded form of a
+        // bound-variable comparison after quantification
+        // unrolling): empty conjunction/disjunction.
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Bool(b) => Ok(if b.value {
+                Prop::And(vec![])
+            } else {
+                Prop::Or(vec![])
+            }),
+            _ => Err("literal in property".into()),
+        },
+        syn::Expr::Paren(p) => parse_prop_inner(&p.expr, specs, spec_stack, guards),
+        syn::Expr::Group(g) => parse_prop_inner(&g.expr, specs, spec_stack, guards),
         syn::Expr::Path(p) => {
             let id = p.path.segments.last().unwrap().ident.to_string();
             Ok(Prop::leaf(&id))
         }
-        syn::Expr::Field(f) => {
-            // self.count / count.valid style leaf names: join path
+        syn::Expr::Field(_) | syn::Expr::Index(_) => {
+            // self.count / count.valid / req[0].valid style
+            // leaf names: join path (Tier 2 family leaves;
+            // the index is a literal after quantification
+            // unrolling).
             fn path_of(e: &syn::Expr) -> Option<String> {
                 match e {
                     syn::Expr::Path(p) => {
@@ -422,6 +702,12 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                             None
                         }
                     }
+                    syn::Expr::Index(ix) => {
+                        let base = path_of(&ix.expr)?;
+                        let k = const_int(&ix.index).ok()?;
+                        Some(format!("{base}[{k}]"))
+                    }
+                    syn::Expr::Paren(p) => path_of(&p.expr),
                     _ => None,
                 }
             }
@@ -430,7 +716,7 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
             Ok(Prop::leaf(&name))
         }
         syn::Expr::Unary(u) => {
-            let inner = parse_prop(&u.expr)?;
+            let inner = parse_prop_inner(&u.expr, specs, spec_stack, guards)?;
             match u.op {
                 syn::UnOp::Not(_) => Ok(Prop::Not(Box::new(inner))),
                 _ => Err("unary op in property".into()),
@@ -439,9 +725,28 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
         syn::Expr::Binary(b) => {
             use syn::BinOp::*;
             match b.op {
-                And(_) => Ok(Prop::And(vec![parse_prop(&b.left)?, parse_prop(&b.right)?])),
-                Or(_) => Ok(Prop::Or(vec![parse_prop(&b.left)?, parse_prop(&b.right)?])),
+                And(_) => Ok(Prop::And(vec![parse_prop_inner(&b.left, specs, spec_stack, guards)?, parse_prop_inner(&b.right, specs, spec_stack, guards)?])),
+                Or(_) => Ok(Prop::Or(vec![parse_prop_inner(&b.left, specs, spec_stack, guards)?, parse_prop_inner(&b.right, specs, spec_stack, guards)?])),
                 Eq(_) | Ne(_) | Lt(_) | Le(_) | Gt(_) | Ge(_) => {
+                    // Constant comparison (bound variable
+                    // substituted by a literal): fold.
+                    if let (Ok(l), Ok(r)) =
+                        (const_int(&b.left), const_int(&b.right))
+                    {
+                        let v = match b.op {
+                            Eq(_) => l == r,
+                            Ne(_) => l != r,
+                            Lt(_) => l < r,
+                            Le(_) => l <= r,
+                            Gt(_) => l > r,
+                            _ => l >= r,
+                        };
+                        return Ok(if v {
+                            Prop::And(vec![])
+                        } else {
+                            Prop::Or(vec![])
+                        });
+                    }
                     let op = match b.op {
                         Eq(_) => "==",
                         Ne(_) => "!=",
@@ -450,15 +755,29 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                         Gt(_) => ">",
                         _ => ">=",
                     };
-                    let leaf = parse_prop(&b.left)?;
-                    let name = match leaf {
-                        Prop::Leaf { name, .. } => name,
-                        _ => return Err("comparison LHS must be a leaf".into()),
-                    };
-                    let value = const_int(&b.right)?;
-                    Ok(Prop::cmp(&name, op, value))
+                    // Arithmetic comparison (Tier 2): value
+                    // specs, ghost/state leaf arithmetic, and
+                    // guarded division on either side. The
+                    // leaf-vs-const form keeps its existing
+                    // AST node.
+                    let lhs = parse_prop_expr(&b.left, specs, spec_stack, guards)?;
+                    let rhs = parse_prop_expr(&b.right, specs, spec_stack, guards)?;
+                    match (&lhs, &rhs) {
+                        (PropExpr::Leaf(name), PropExpr::Const(value)) => {
+                            Ok(Prop::cmp(name, op, *value))
+                        }
+                        _ => Ok(Prop::ArithCmp { lhs, op, rhs }),
+                    }
                 }
-                other => Err("binary op in property".to_string()),
+                Div(_) | Rem(_) => Err(
+                    "unguarded division in property predicate: division is admitted only inside an arithmetic comparison with a const divisor or a syntactic nonzero guard (d != 0 && x / d == q), or in a contract/spec predicate with a named guard obligation (named refusal)"
+                        .to_string(),
+                ),
+                Add(_) | Sub(_) | Mul(_) => Err(
+                    "arithmetic expression in property predicate must be inside a comparison (named refusal)"
+                        .to_string(),
+                ),
+                _other => Err("binary op in property".to_string()),
             }
         }
         syn::Expr::Call(c) => {
@@ -469,9 +788,12 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                 _ => return Err("property combinator form".into()),
             };
             let args: Vec<&syn::Expr> = c.args.iter().collect();
-            let prop_arg = |i: usize| -> Result<Box<Prop>, String> {
-                Ok(Box::new(parse_prop(
+            let mut prop_arg = |i: usize| -> Result<Box<Prop>, String> {
+                Ok(Box::new(parse_prop_inner(
                     args.get(i).ok_or("combinator arity")?,
+                    specs,
+                    spec_stack,
+                    guards,
                 )?))
             };
             let int_arg = |i: usize| -> Result<u32, String> {
@@ -489,6 +811,12 @@ pub fn parse_prop(e: &syn::Expr) -> Result<Prop, String> {
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
                 "always" => Ok(Prop::Always(prop_arg(0)?)),
+                "forall" | "exists" => {
+                    expand_prop_quantifier(fname.as_str(), &args, specs, spec_stack, guards)
+                }
+                other if specs.get(other).is_some() => {
+                    expand_prop_spec(other, &args, specs, spec_stack, guards)
+                }
                 other => Err(format!(
                     "unknown property combinator `{other}` (refused, never dropped)"
                 )),
@@ -516,16 +844,30 @@ fn const_int(e: &syn::Expr) -> Result<i128, String> {
 
 /// `#[invariant(<prop>)]`
 pub fn parse_prop_attr(a: &syn::Attribute) -> Result<Prop, String> {
+    parse_prop_attr_with_specs(a, &SpecRegistry::default())
+}
+
+pub fn parse_prop_attr_with_specs(
+    a: &syn::Attribute,
+    specs: &SpecRegistry,
+) -> Result<Prop, String> {
     let expr: syn::Expr = a
         .parse_args()
         .map_err(|e| format!("invariant attribute: {e}"))?;
-    parse_prop(&expr)
+    parse_prop_with_specs(&expr, specs)
 }
 
 /// `#[assert_prop(name, <prop>)]` — also accepts an
 /// `events(a, b)` declaration between name and property,
 /// naming interface-event leaves for census purposes.
 pub fn parse_named_prop_attr(a: &syn::Attribute) -> Result<(String, Prop), String> {
+    parse_named_prop_attr_with_specs(a, &SpecRegistry::default())
+}
+
+pub fn parse_named_prop_attr_with_specs(
+    a: &syn::Attribute,
+    specs: &SpecRegistry,
+) -> Result<(String, Prop), String> {
     let args: syn::punctuated::Punctuated<syn::Expr, syn::Token![,]> = a
         .parse_args_with(syn::punctuated::Punctuated::parse_terminated)
         .map_err(|e| format!("property attribute: {e}"))?;
@@ -537,7 +879,7 @@ pub fn parse_named_prop_attr(a: &syn::Attribute) -> Result<(String, Prop), Strin
         syn::Expr::Path(p) => p.path.segments.last().unwrap().ident.to_string(),
         _ => return Err("property name must be an identifier".into()),
     };
-    let prop = parse_prop(args.last().unwrap())?;
+    let prop = parse_prop_with_specs(args.last().unwrap(), specs)?;
     Ok((name, prop))
 }
 
@@ -555,4 +897,508 @@ pub struct NamedProp {
     pub kind: PropKind,
     pub name: Option<String>,
     pub prop: Prop,
+}
+
+/// Expand one `#[spec]` call in a property predicate by
+/// parameter substitution, then parse the expanded body.
+/// Arity and coarse parameter-kind (bool vs integer leaf)
+/// mismatches refuse by name; the expanded form must parse
+/// as a property, so out-of-fragment bodies refuse naming
+/// the spec.
+fn expand_prop_spec(
+    name: &str,
+    args: &[&syn::Expr],
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+    guards: &[PropExpr],
+) -> Result<Prop, String> {
+    let def = specs.get(name).expect("spec checked by caller");
+    if spec_stack.iter().any(|n| n == name) {
+        return Err(format!(
+            "recursive spec `{name}` in property (expansion cycle {} -> {name}; named refusal)",
+            spec_stack.join(" -> ")
+        ));
+    }
+    if spec_stack.len() >= MAX_SPEC_DEPTH {
+        return Err(format!(
+            "spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{name}` in property (named refusal)"
+        ));
+    }
+    if args.len() != def.params.len() {
+        return Err(format!(
+            "spec `{name}` takes {} argument(s), got {} (named refusal)",
+            def.params.len(),
+            args.len()
+        ));
+    }
+    let mut subst: BTreeMap<String, syn::Expr> = BTreeMap::new();
+    for ((pname, pty), arg) in def.params.iter().zip(args.iter()) {
+        let bool_arg = matches!(arg, syn::Expr::Lit(l) if matches!(l.lit, syn::Lit::Bool(_)))
+            || matches!(arg, syn::Expr::Binary(b) if matches!(b.op,
+                syn::BinOp::And(_) | syn::BinOp::Or(_) | syn::BinOp::Eq(_)
+                | syn::BinOp::Ne(_) | syn::BinOp::Lt(_) | syn::BinOp::Le(_)
+                | syn::BinOp::Gt(_) | syn::BinOp::Ge(_)))
+            || matches!(arg, syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)));
+        match pty {
+            SpecParamTy::Bool if !bool_arg && matches!(arg, syn::Expr::Lit(_)) => {
+                return Err(format!(
+                    "spec `{name}` parameter `{pname}`: integer literal for bool parameter (named refusal)"
+                ));
+            }
+            SpecParamTy::Int { .. } if bool_arg => {
+                return Err(format!(
+                    "spec `{name}` parameter `{pname}`: bool argument for integer parameter (named refusal)"
+                ));
+            }
+            _ => {}
+        }
+        subst.insert(pname.clone(), (*arg).clone());
+    }
+    if def.ret != SpecParamTy::Bool {
+        return Err(format!(
+            "value spec `{name}` used as a predicate in property (compare its value: {name}(..) == ..; named refusal)"
+        ));
+    }
+    let expanded = substitute_params(&def.body, &subst);
+    let mut body_guards: Vec<PropExpr> = guards.to_vec();
+    body_guards.extend(collect_prop_guards(&expanded, specs, spec_stack));
+    spec_stack.push(name.to_string());
+    let out = parse_prop_inner(&expanded, specs, spec_stack, &body_guards)
+        .map_err(|e| format!("in spec `{name}`: {e}"));
+    spec_stack.pop();
+    out
+}
+
+/// Bounded quantification in property predicates (Tier 2):
+/// `forall(i, lo..hi, pred)` / `exists(i, lo..hi, pred)`,
+/// also `lo..=hi`. The property surface has no census const
+/// parameters, so range bounds are integer literals only; a
+/// named/dynamic bound refuses by name. Unrolls by
+/// substituting the bound variable with each literal and
+/// parsing each instance (family leaves `req[i].valid`
+/// become `req[0].valid`, census-validated at bind time).
+/// Nested quantification reusing the same bound variable
+/// (shadowing) refuses by name. Empty range: forall is the
+/// empty conjunction, exists the empty disjunction.
+fn expand_prop_quantifier(
+    kind: &str,
+    args: &[&syn::Expr],
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+    guards: &[PropExpr],
+) -> Result<Prop, String> {
+    if args.len() != 3 {
+        return Err(format!(
+            "{kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
+            args.len()
+        ));
+    }
+    let var = match args[0] {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            p.path.segments[0].ident.to_string()
+        }
+        _ => {
+            return Err(format!(
+                "{kind} bound variable must be an identifier (named refusal)"
+            ))
+        }
+    };
+    if matches!(var.as_str(), "forall" | "exists" | "self" | "true" | "false")
+        || specs.get(&var).is_some()
+    {
+        return Err(format!(
+            "{kind} bound variable `{var}` shadows an existing binding (named refusal)"
+        ));
+    }
+    // Shadowing scan: a nested forall/exists binding the same
+    // variable anywhere in the body refuses by name.
+    fn shadows(e: &syn::Expr, var: &str) -> bool {
+        match e {
+            syn::Expr::Call(c) => {
+                let fname = match &*c.func {
+                    syn::Expr::Path(p) => {
+                        p.path.segments.last().map(|s| s.ident.to_string())
+                    }
+                    _ => None,
+                };
+                if matches!(fname.as_deref(), Some("forall") | Some("exists")) {
+                    if let Some(syn::Expr::Path(p)) = c.args.first() {
+                        if p.path.segments.len() == 1
+                            && p.path.segments[0].ident == var
+                        {
+                            return true;
+                        }
+                    }
+                }
+                c.args.iter().any(|a| shadows(a, var))
+            }
+            syn::Expr::Binary(b) => shadows(&b.left, var) || shadows(&b.right, var),
+            syn::Expr::Unary(u) => shadows(&u.expr, var),
+            syn::Expr::Paren(p) => shadows(&p.expr, var),
+            syn::Expr::Group(g) => shadows(&g.expr, var),
+            syn::Expr::Field(f) => shadows(&f.base, var),
+            syn::Expr::Index(ix) => shadows(&ix.expr, var) || shadows(&ix.index, var),
+            syn::Expr::MethodCall(mc) => {
+                shadows(&mc.receiver, var) || mc.args.iter().any(|a| shadows(a, var))
+            }
+            _ => false,
+        }
+    }
+    if shadows(args[2], &var) {
+        return Err(format!(
+            "{kind} bound variable `{var}` is shadowed by a nested quantification (named refusal)"
+        ));
+    }
+    let bound = |e: &syn::Expr| -> Result<i128, String> {
+        const_int(e).map_err(|_| {
+            format!(
+                "dynamic quantification range bound in {kind} (property ranges are integer literals only; named refusal)"
+            )
+        })
+    };
+    let (lo, hi) = match args[1] {
+        syn::Expr::Range(r) => {
+            let lo = match &r.start {
+                Some(e) => bound(e)?,
+                None => 0,
+            };
+            let end = match &r.end {
+                Some(e) => bound(e)?,
+                None => {
+                    return Err(format!(
+                        "{kind} range needs a literal end bound (named refusal)"
+                    ))
+                }
+            };
+            let hi = match r.limits {
+                syn::RangeLimits::HalfOpen(_) => end,
+                syn::RangeLimits::Closed(_) => end + 1,
+            };
+            (lo, hi)
+        }
+        _ => {
+            return Err(format!(
+                "{kind} range must be lo..hi or lo..=hi with literal bounds (named refusal)"
+            ))
+        }
+    };
+    if hi - lo > crate::contract::MAX_QUANT_RANGE {
+        return Err(format!(
+            "{kind} range size {} exceeds the named cap {} (named refusal)",
+            hi - lo,
+            crate::contract::MAX_QUANT_RANGE
+        ));
+    }
+    let mut terms = Vec::new();
+    for k in lo..hi {
+        let lit: syn::Expr = syn::parse_quote!(#k);
+        let mut subst = BTreeMap::new();
+        subst.insert(var.clone(), lit);
+        let instance = substitute_params(args[2], &subst);
+        terms.push(parse_prop_inner(&instance, specs, spec_stack, guards)?);
+    }
+    Ok(if kind == "forall" {
+        Prop::And(terms)
+    } else {
+        Prop::Or(terms)
+    })
+}
+
+/// Parse a property predicate from source text (the `sva!`
+/// arithmetic-predicate path: the macro expands in-block
+/// specs by token substitution and hands the comparison
+/// text here, so division-guard and census rules are the
+/// same as the attribute surface).
+pub fn parse_prop_str(text: &str, specs: &SpecRegistry) -> Result<Prop, String> {
+    let expr: syn::Expr =
+        syn::parse_str(text).map_err(|e| format!("property parse: {e}"))?;
+    parse_prop_with_specs(&expr, specs)
+}
+
+/// Leaf path name for property arithmetic: `count`,
+/// `self.count`, `req[0].valid`, `push_req.valid`.
+fn prop_leaf_path(e: &syn::Expr) -> Option<String> {
+    fn path_of(e: &syn::Expr) -> Option<String> {
+        match e {
+            syn::Expr::Path(p) => {
+                Some(p.path.segments.last().unwrap().ident.to_string())
+            }
+            syn::Expr::Field(f) => {
+                let base = path_of(&f.base)?;
+                if let syn::Member::Named(id) = &f.member {
+                    Some(format!("{base}.{}", id))
+                } else {
+                    None
+                }
+            }
+            syn::Expr::Index(ix) => {
+                let base = path_of(&ix.expr)?;
+                let k = const_int(&ix.index).ok()?;
+                Some(format!("{base}[{k}]"))
+            }
+            syn::Expr::Paren(p) => path_of(&p.expr),
+            syn::Expr::Group(g) => path_of(&g.expr),
+            _ => None,
+        }
+    }
+    let name = path_of(e)?;
+    Some(name.strip_prefix("self.").unwrap_or(&name).to_string())
+}
+
+/// Collect syntactic division guards from a property
+/// predicate, mirroring contract lowering: nonzero test as
+/// an `&&` conjunct, zero test as an `||` disjunct. The
+/// property surface has no obligation channel, so an
+/// unguarded dynamic division refuses by name at parse.
+fn collect_prop_guards(
+    e: &syn::Expr,
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+) -> Vec<PropExpr> {
+    fn is_zero(e: &syn::Expr) -> bool {
+        matches!(const_int(e), Ok(0))
+    }
+    fn is_one(e: &syn::Expr) -> bool {
+        matches!(const_int(e), Ok(1))
+    }
+    fn test_denom(e: &syn::Expr, nonzero: bool) -> Option<syn::Expr> {
+        match e {
+            syn::Expr::Paren(p) => test_denom(&p.expr, nonzero),
+            syn::Expr::Group(g) => test_denom(&g.expr, nonzero),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                test_denom(&u.expr, !nonzero)
+            }
+            syn::Expr::Binary(b) => {
+                use syn::BinOp::*;
+                match (b.op, nonzero) {
+                    (Ne(_), true) | (Eq(_), false) => {
+                        if is_zero(&b.right) {
+                            Some((*b.left).clone())
+                        } else if is_zero(&b.left) {
+                            Some((*b.right).clone())
+                        } else {
+                            None
+                        }
+                    }
+                    (Gt(_), true) if is_zero(&b.right) => Some((*b.left).clone()),
+                    (Lt(_), true) if is_zero(&b.left) => Some((*b.right).clone()),
+                    (Ge(_), true) if is_one(&b.right) => Some((*b.left).clone()),
+                    (Le(_), true) if is_one(&b.left) => Some((*b.right).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    fn walk(
+        e: &syn::Expr,
+        specs: &SpecRegistry,
+        spec_stack: &mut Vec<String>,
+        out: &mut Vec<PropExpr>,
+    ) {
+        match e {
+            syn::Expr::Paren(p) => walk(&p.expr, specs, spec_stack, out),
+            syn::Expr::Group(g) => walk(&g.expr, specs, spec_stack, out),
+            syn::Expr::Unary(u) => walk(&u.expr, specs, spec_stack, out),
+            syn::Expr::Binary(b) => {
+                let nonzero = match b.op {
+                    syn::BinOp::And(_) => Some(true),
+                    syn::BinOp::Or(_) => Some(false),
+                    _ => None,
+                };
+                if let Some(nonzero) = nonzero {
+                    for side in [&b.left, &b.right] {
+                        if let Some(denom) = test_denom(side, nonzero) {
+                            if let Ok(parsed) =
+                                parse_prop_expr(&denom, specs, spec_stack, &[])
+                            {
+                                if !out.contains(&parsed) {
+                                    out.push(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+                walk(&b.left, specs, spec_stack, out);
+                walk(&b.right, specs, spec_stack, out);
+            }
+            syn::Expr::Call(c) => {
+                for a in &c.args {
+                    walk(a, specs, spec_stack, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(e, specs, spec_stack, &mut out);
+    out
+}
+
+/// Parse an arithmetic expression in a property/invariant
+/// predicate (Tier 2): leaves, constants, `+`/`-`/`*`,
+/// guarded `/`/`%`, negation, casts (signedness/width),
+/// and value-spec calls expanded by substitution with the
+/// declared return signedness/width as context. A predicate
+/// spec in arithmetic position, an unguarded dynamic
+/// division, and a const-zero divisor refuse by name.
+fn parse_prop_expr(
+    e: &syn::Expr,
+    specs: &SpecRegistry,
+    spec_stack: &mut Vec<String>,
+    guards: &[PropExpr],
+) -> Result<PropExpr, String> {
+    match e {
+        syn::Expr::Paren(p) => parse_prop_expr(&p.expr, specs, spec_stack, guards),
+        syn::Expr::Group(g) => parse_prop_expr(&g.expr, specs, spec_stack, guards),
+        syn::Expr::Lit(_) => Ok(PropExpr::Const(const_int(e)?)),
+        syn::Expr::Path(_) | syn::Expr::Field(_) | syn::Expr::Index(_) => {
+            match prop_leaf_path(e) {
+                Some(name) => Ok(PropExpr::Leaf(name)),
+                None => Err("leaf path form in property arithmetic".to_string()),
+            }
+        }
+        syn::Expr::Unary(u) => match u.op {
+            syn::UnOp::Neg(_) => {
+                if let Ok(v) = const_int(e) {
+                    return Ok(PropExpr::Const(v));
+                }
+                Ok(PropExpr::Neg(Box::new(parse_prop_expr(
+                    &u.expr,
+                    specs,
+                    spec_stack,
+                    guards,
+                )?)))
+            }
+            _ => Err("unary op in property arithmetic".to_string()),
+        },
+        syn::Expr::Cast(c) => {
+            let ty = match &*c.ty {
+                syn::Type::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let (signed, width) = match ty.as_str() {
+                "u8" => (false, 8),
+                "i8" => (true, 8),
+                "u16" => (false, 16),
+                "i16" => (true, 16),
+                "u32" => (false, 32),
+                "i32" => (true, 32),
+                "u64" | "usize" => (false, 64),
+                "i64" | "isize" => (true, 64),
+                "u128" => (false, 128),
+                "i128" => (true, 128),
+                _ => {
+                    return Err(format!(
+                        "cast to `{ty}` in property arithmetic outside fragment (named refusal)"
+                    ))
+                }
+            };
+            Ok(PropExpr::Typed(
+                Box::new(parse_prop_expr(&c.expr, specs, spec_stack, guards)?),
+                signed,
+                width,
+            ))
+        }
+        syn::Expr::Binary(b) => {
+            use syn::BinOp::*;
+            let op = match b.op {
+                Add(_) => "+",
+                Sub(_) => "-",
+                Mul(_) => "*",
+                Div(_) => "/",
+                Rem(_) => "%",
+                _ => {
+                    return Err(
+                        "binary op in property arithmetic outside fragment (named refusal)"
+                            .to_string(),
+                    )
+                }
+            };
+            let lhs = parse_prop_expr(&b.left, specs, spec_stack, guards)?;
+            let rhs = parse_prop_expr(&b.right, specs, spec_stack, guards)?;
+            if op == "/" || op == "%" {
+                match &rhs {
+                    PropExpr::Const(0) => {
+                        return Err(
+                            "division by const zero in property predicate (named refusal)"
+                                .to_string(),
+                        )
+                    }
+                    PropExpr::Const(_) => {}
+                    denom if guards.contains(denom) => {}
+                    _ => {
+                        return Err(
+                            "unguarded dynamic division in property/invariant predicate: guard the denominator nonzero in the predicate (d != 0 && x / d == q), use a const divisor, or state it in a contract/spec predicate where the guard is a named obligation (named refusal)"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+            Ok(PropExpr::Bin(op, Box::new(lhs), Box::new(rhs)))
+        }
+        syn::Expr::Call(c) => {
+            let fname = match &*c.func {
+                syn::Expr::Path(p) => {
+                    p.path.segments.last().unwrap().ident.to_string()
+                }
+                _ => return Err("call form in property arithmetic".to_string()),
+            };
+            let Some(def) = specs.get(&fname) else {
+                return Err(format!(
+                    "call `{fname}` in property arithmetic is not a #[spec] value helper (named refusal)"
+                ));
+            };
+            if def.ret == SpecParamTy::Bool {
+                return Err(format!(
+                    "predicate spec `{fname}` used as a value in property arithmetic (named refusal)"
+                ));
+            }
+            if spec_stack.iter().any(|n| n == &fname) {
+                return Err(format!(
+                    "recursive spec `{fname}` in property (expansion cycle {} -> {fname}; named refusal)",
+                    spec_stack.join(" -> ")
+                ));
+            }
+            if spec_stack.len() >= MAX_SPEC_DEPTH {
+                return Err(format!(
+                    "spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{fname}` in property (named refusal)"
+                ));
+            }
+            if c.args.len() != def.params.len() {
+                return Err(format!(
+                    "spec `{fname}` takes {} argument(s), got {} (named refusal)",
+                    def.params.len(),
+                    c.args.len()
+                ));
+            }
+            let subst: BTreeMap<String, syn::Expr> = def
+                .params
+                .iter()
+                .map(|(pname, _)| pname.clone())
+                .zip(c.args.iter().cloned())
+                .collect();
+            let expanded = substitute_params(&def.body, &subst);
+            spec_stack.push(fname.clone());
+            let inner = parse_prop_expr(&expanded, specs, spec_stack, guards)
+                .map_err(|e| format!("in spec `{fname}`: {e}"));
+            spec_stack.pop();
+            let inner = inner?;
+            match def.ret {
+                SpecParamTy::Int { width, signed } => {
+                    Ok(PropExpr::Typed(Box::new(inner), signed, width))
+                }
+                SpecParamTy::Bool => unreachable!(),
+            }
+        }
+        other => Err(format!(
+            "expression form in property arithmetic outside fragment: {} (named refusal)",
+            quote::ToTokens::to_token_stream(other)
+        )),
+    }
 }

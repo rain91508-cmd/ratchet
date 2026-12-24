@@ -350,3 +350,349 @@ Open items: Decode provenance chain as contracts
 capacity inductive bound in the flattened pipeline;
 SM full-encoding discharge; FpDivSqrtCL data-dependent
 loop; nested hierarchy.
+
+## Re-verification addendum (2026-12-22, encoder macro-scan fix)
+
+Re-run under the fixed encoder (see the census in the
+`docs/FORMAL_C1.md` addendum: only `TopPipelineCL`'s
+schedule DAG changed; every transition system, contract,
+caller site, and method summary is byte-identical, so
+every C2 discharge query is the same query). Results
+reproduce verdict-for-verdict: all corpus contracts
+proven + non-vacuous on both solvers (ensures, cover,
+violable, non-trivial legs); assume/guarantee composition
+and the `IncrStage.send` site residue unchanged; broken
+and vacuous contract negative controls unchanged,
+including witness simulator re-drive. Hierarchy:
+differentials reproduce; BMC-6 clean on both solvers --
+`TopCL` 0.10/0.41 s, `BufferValidReadyCL` 0.02/0.04 s,
+`TopPipelineCL` 0.16/2.66 s (z3/cvc5). ExecuteCL under
+site contracts: assert/oob/slot-lifecycle proven,
+div-zero/overflow genuine SAT, exactly as tabled above.
+StorageManager seam unchanged: invariant base proven,
+step Unknown on both solvers at 30 s, BMC-3 Unknown on
+both solvers. No verdict changed; the macro-scan
+asterisk on the C2 verdicts is retired.
+
+## Tier 1 spec reuse addendum (2026-12-23)
+
+`#[spec]` pure predicate helpers (bool return only,
+scalar/bool parameters, single predicate-expression body)
+are callable from `#[requires]`/`#[ensures]`, invariant,
+and property predicates, expanded at census time into the
+existing contract fragment. Semantics is substitution:
+parameters bind to call-site argument expressions (lowered
+in the call-site census, phase, and `ok` permission,
+sort-checked against declared parameter types); free
+`self.`/`ok`/`ret`/`old(..)`/`post(..)` leaves in the body
+bind at the call site. A body capturing a method argument
+by name refuses by name (pass it as a parameter).
+Recursion (direct/mutual) and expansion depth over the
+named cap (16) refuse by name; after expansion the
+existing fragment validation runs unchanged, so an
+out-of-fragment body (division, non-spec calls, dynamic
+index) refuses at the use site naming the spec. Wrong
+arity/type and unknown spec names refuse by name.
+Value-returning specs are Tier 2 and refuse by name at
+definition. The combinator form gains
+`spec::SpecPredicate::call(..)`, the same substitution
+over abstract leaves. In `sva!`, specs are declared
+in-block (`spec name(params) = <prop>;`) because the macro
+cannot see `#[spec]` functions elsewhere in the crate;
+expansion semantics (substitution, cycle/depth refusal,
+census validation of substituted leaves) are the same.
+
+Corpus contracts rewritten via specs: BypassQueueCL
+enq/deq (`queue_has_room`, `queue_nonempty`), CcFifoCL enq
+(`fifo_has_room`, `batch_has_room`, `batch_grew`), ArbiterCL
+recv (`index_in_range`, `slot_free`). Differential gate:
+spec-expanded contracts and transition steps byte-identical
+to the hand-inlined source text for all three
+(`spec_corpus_differential_byte_identical`). Negative
+controls, hygiene (old/post/ok call-site binding, nested
+specs, parameter shadowing), invariant and `sva!` expansion,
+and combinator substitution are pinned in
+`crates/ratchet-formal/tests/spec_tier1.rs` (6 tests).
+No verdict changes: expansion is encoding-identical by
+construction and by differential.
+
+## Tier 2 spec definitions + bounded quantification addendum (2026-12-23)
+
+Components 1-2 of the Tier 2 plan (ghost state, value
+specs, division, totality, axioms remain separate rulings).
+
+**Named spec definitions.** A closed `#[spec]` — body roots
+only its parameters, other specs, and const parameters —
+is now a formal object: the body lowers once over
+parameter variables and registers as a `FunDef`, emitted
+as SMT-LIB `define-fun` on every discharge query that
+references it; call sites are `Expr::App` over the
+argument expressions, so substitution, renaming, and
+caller-projection classification see call-site leaves
+through the argument list. Definition names are mangled
+`spec__<source>__<body-hash>` (FNV-1a over params+body),
+so same-named specs with different bodies (different
+specializations, Int- vs BV-bound batch parameters) never
+collide in one query. A spec whose body captures
+call-site leaves (`self.`/`ok`/`ret`/`old(..)`/`post(..)`,
+or an enclosing bound variable) keeps the Tier 1
+expansion form, byte-identical to hand-inlined. Spec
+identity is named in verdicts: `Contract.specs_used`,
+`ContractProof.specs_used`, and the proof summary
+(`specs [queue_has_room]`). The combinator form mirrors
+this: `SpecPredicate::call` is a named application,
+`fun_def()` the definition, `expand()` the Tier 1 form.
+Invariant/property/`sva!` predicates keep expansion (the
+Prop AST has no application node).
+
+Differential re-gate (encoding form changed, verdicts
+must not move): define-fun form vs expansion form agree
+under both solvers (xor UNSAT) for every corpus contract
+predicate; expanded-back contracts byte-identical to
+hand-inlined (Tier 1 differential, re-gated). Solver
+measurement: discharge legs 0.02-0.06 s per solver, same
+band as the Tier 1 expansion form — define-fun sharing
+introduces no Unknowns, so no expansion+CSE fallback.
+Encoding diff over the 56-entry corpus: define-fun form
+appears exactly on BypassQueueCL/CcFifoCL/ArbiterCL
+contracts (plus TopCL/TopPipelineCL through hierarchy
+flattening); every other contract is application-free
+and unchanged. Census unchanged 55/56.
+
+**Bounded quantification.** `forall(i, lo..hi, pred)` /
+`exists(i, lo..hi, pred)` (also `lo..=hi`) in
+requires/ensures, invariant/property predicates, and
+`sva!`. Contract ranges are const (literals, const
+parameters, casts, `+`/`-`/`*` of consts); property/`sva!`
+ranges are integer literals only (no census consts
+there). Unrolling at census/parse time keeps encoding in
+the QF logics. The bound variable is an unsigned literal
+per element; it may index family leaves
+(`self.req[i].valid()`, `req[i].valid`) and appear in
+comparisons (constant-folded in property surfaces).
+Hygiene: shadowing a spec parameter, enclosing bound
+variable, method argument, family index, const
+parameter, spec name, or contract leaf root refuses by
+name; dynamic range bounds and range size over the
+named cap (1024) refuse by name. Empty range: forall
+true, exists false. Composition: quantified conjuncts
+classify per unrolled instance — arg/ret/ok-only
+instances project to the caller; state-mentioning
+instances are named residue (requires) / dropped-and-
+named (ensures), one per element. Non-vacuity legs are
+unchanged per use site.
+
+ArbiterCL recv is rewritten with a quantified frame
+ensures: every other request slot's valid/consumed is
+unchanged, `forall(i, 0..N, ...)`. Verdict identical to
+the pre-quantification contract (4 per-index legs,
+proven + non-vacuous, both solvers); planted frame
+mutation SATs on all legs. Negative controls also pin:
+planted spec-definition mutation (`batch_grew` +2) SAT,
+planted quantified invariant broken at one index SAT
+(BMC + concrete evaluator), dynamic/shadowed/cap/unbound
+refusals by name in contract and invariant surfaces,
+quantified projection/residue naming at a caller site.
+Gates: `crates/ratchet-formal/tests/spec_tier2.rs`
+(9 tests). No verdict moves: corpus contract discharge
+reproduces proven + non-vacuous on both solvers.
+
+## Tier 2 ghost state + value specs / guarded division addendum (2026-12-23)
+
+**Ghost state.** `#[ghost(default = <expr>)] pub hist: i64`
+declares a history field; `ghost!(self.hist = <expr>);`
+(also `+=`/`-=`/`*=`, whole-field target only) updates it
+at a named schedule point in a `#[callee]`/`#[once]`/
+`#[commit]` body. Binding is by textual program point: the
+update executes under its enclosing control-flow condition
+and the action's called/attempt condition, the RHS reads
+the SSA values current at that point (pre-update ghost,
+state/pending as of that schedule position, locals,
+arguments), and the write is visible to later ghost
+updates in the same tick and to the post-call snapshot. A
+bare ghost leaf in a contract ensures is the call-point
+value, `post(self.hist)` the after-body value; in an
+invariant/property it is the tick-boundary value. The RHS
+is pure (interface calls and slot mutations inside
+`ghost!` refuse by name) and charges no schedule touches:
+ghost is a sink, like a probe expression.
+
+Ghost is a real Rust field, so the simulator tracks it
+concretely and the test harness can read it; reset
+restores the default. Model code reading or writing ghost
+outside `ghost!` is an error by name at every layer
+(derive field-class touch assertion, elaboration summary
+backstop, formal encoder, SV emitter). Ghost is excluded
+from SV emission (byte-identical with/without, asserted),
+FST, and KDB signal sets; the design snapshot names it
+with class `#[ghost]` and no trace definitions. The
+formal encoder carries it as an extra boundary state leaf
+with init = declared default and update constraints from
+each `ghost!` point. Composition is callee-private: a
+ghost ensures conjunct is dropped-and-named
+(`ghost-private ensures: ...`) at a caller site, a ghost
+requires conjunct is named residue
+(`ghost-private requires: ...`); the caller can neither
+assume nor discharge ghost facts. Monitor/refinement
+binding of a ghost leaf refuses by name (no SV
+counterpart).
+
+Corpus demonstration: `BypassQueueCL` gains
+`#[ghost(default = 0)] hist: i64`, incremented on accepted
+enqueue, decremented on accepted dequeue; enq/deq ensures
+gain `post(self.hist) == self.hist +/- 1`. The history
+invariant `hist == count + (accepted uncommitted enq) -
+(accepted uncommitted deq)` (a bypassed pair nets zero)
+is proven inductive (base + step UNSAT, both solvers)
+and by BMC to depth 8; enq/deq contracts discharge
+proven + non-vacuous with the ghost conjuncts. Simulator
+differential: 1,280 cycles of concrete ghost replay agree
+with the encoding; planted ghost-update divergence
+(`+= 2`) is caught by the invariant step (SAT) and a
+planted ensures divergence does not discharge. Encoding
+diff over the 56 corpus entries: exactly BypassQueueCL
+and its hierarchy tops TopCL/TopPipelineCL change (one
+added state leaf each: 18->19, 30->31, 283->284); every
+other entry is hash-identical. Census unchanged 55/56,
+FpDivSqrtCL the only refusal.
+
+**Value specs.** `#[spec]` helpers may return an integer
+type in addition to `bool`. A closed value spec is a
+named `define-fun` with BV/Int return sort (`Expr::App`
+carries its return sort); a captured-leaf value spec
+expands. Callable in contract, invariant, and `sva!`
+arithmetic: property predicates gain arithmetic
+comparisons (`hist == count`, `room(count, cap) >= 1`)
+with a typed context carrying the spec's declared
+signedness/width. Sort misuse refuses by name (value spec
+as bare predicate, predicate spec as value, bool/int
+equality). Define-fun vs expansion agreement is xor-UNSAT
+on both solvers. The corpus demonstration adds
+`queue_room(count, cap) -> u32` to the BypassQueueCL enq
+ensures (`queue_room(self.count, N as u32) >= 1`).
+
+**Guarded division.** `/` and `%` are admitted in
+contract/spec predicates only (model-body rules
+unchanged), with Rust truncation semantics: quotient
+truncates toward zero, remainder takes the dividend's
+sign. Admission: a const nonzero divisor; a denominator
+guarded nonzero by the enclosing predicate (a nonzero
+test as a `&&` conjunct, or a zero test as a `||`
+disjunct — the totalized value at zero is masked by the
+guard, sound under negation); otherwise a named guard
+obligation `!(denom == 0)` returned with the predicate.
+Requires obligations project to the caller when they
+mention only arg/ret/ok and are named residue
+(`division guard: ...`) otherwise; ensures obligations
+are never assumed — discharge proves each as a leg.
+Spec-body obligations bubble to the use site after
+parameter substitution (a syntactic guard at the use site
+discharges them); quantified bodies collect per unrolled
+instance. Signed `INT_MIN / -1` raises a second named
+obligation; the const form refuses by name. Const zero
+divisors refuse by name. In property/invariant/`sva!`
+predicates, which have no obligation channel, a dynamic
+denominator must be syntactically guarded in the same
+predicate or refuses by name; signed `INT_MIN / -1` there
+wraps in BV (named totalization).
+
+Encoding: BV uses `bvsdiv`/`bvsrem` (signed) or
+`bvudiv`/`bvurem` (unsigned), which already truncate.
+SMT-LIB Int `div`/`mod` are Euclidean, so Int truncation
+is encoded explicitly over absolute values
+(`q = sign * (|a| div |b|)`, `r = a - q*b`); queries
+carrying Int division/remainder or variable-variable
+multiplication upgrade to the nonlinear logics
+(`QF_NIA`/`QF_AUFBVNIA`). Negative Int literals are
+spelled `(- n)`. Directed differential vs Rust concrete
+evaluation covers negative operands in BV and Int sorts;
+the guard obligation excludes the division-by-zero
+totalization from every proof.
+
+Gates: `crates/ratchet-formal/tests/spec_tier2_ghost_value.rs`
+(12 tests, solvers-required), simulator ghost test,
+derive ghost error test, driver fixtures `clean-ghost`
+(accept) / `ghost-wiring` (reject). Totality and axioms
+remain later Tier 2 components.
+
+
+## Tier 2 totality class + axiom surface addendum (2026-12-23)
+
+Totality: `#[never_panics]` on callee/once/commit
+actions is a contract verdict leg over per-action fault
+attribution (every obligation class the action raises,
+inlined helpers and bound callees included, guard
+evaluation charged conservatively to the containing
+action). The action's own call legality is excluded from
+its query, so call readiness is proved; a callee called
+while not ready does not run and the fault charges to
+the caller as `call-fault`. `#[total]` adds the
+bounded-loop census (const for-range, fixed iterator
+cap, proven counter bound, concrete unroll/break;
+census listed in the verdict). This is not a general
+termination prover: unbounded/data-dependent/dynamic/
+unproven-counter loops in a total body refuse by name,
+including through bound-callee inlining; the
+FpDivSqrtCL normalization-loop shape is the exemplar
+refusal. Composition: caller assumes callee
+never_panics only conditional on requires (argument part
+discharged at site, state part named residue), listed in
+the verdict; never_panics alone does not prove readiness.
+Internal bound-callee markers in hierarchy tops discharge
+at their own component encoding (in-top discharge
+refuses by name; faults charge to the containing action).
+
+Axioms: `#[axiom]` / `#[axiom(name = "...")]` callee
+contracts assume ensures without discharge, opt-in only,
+default off. Every dependent verdict lists the axiom
+(unconditional `axioms [...]` in contract and caller
+summaries; verdict `assumed (axiom [...]; ensures not
+discharged)`, never proven); ensures and its division
+guards are named not-run; cover/requires-violable/
+ensures-nontrivial still run. Axiom + never_panics on one
+method, and axiom + a second proven contract on one
+method, both list both parts with the proven part
+discharged. Corpus use: none — demonstration is a
+blackbox/FFI-shaped fixture only, scan-asserted that no
+corpus contract carries an axiom.
+
+Corpus demonstration verdicts old -> new: BypassQueueCL
+enq/deq, PipeValidCL enq/deq, CcFifoCL enq ensures-proven
+-> total proven (never-panics UNSAT both solvers,
+bounded-loop census listed); PipeReadyCL enq/deq
+ensures-proven -> proven incl. never-panics. Hierarchy
+tops (TopCL, BufferValidReadyCL, TopPipelineCL) carry
+the markers through flattening. IncrStage is deliberately
+unmarked: its overflow shape, marked in a fixture, FAILS
+never_panics SAT both solvers with witness
+`req.payload = u64::MAX`, re-driven through the encoding
+(overflow violation) and the simulator (genuine overflow
+panic). Planted assert/div-zero FAILs under weak requires
+and discharges under the guarding requires.
+
+Encoder defect found by the totality probe and fixed:
+the signed add/sub/mul overflow obligation's lower bound
+was `-2^width` instead of `MIN`, so signed underflow
+below `MIN` never fired (e.g. `i64::MIN - 1` discharged
+clean). The bound is now `MIN` sign-extended; regression
+fixture FAILs never_panics with witness `x = i64::MIN`.
+Encoding diff over the 56-entry corpus is exactly 9
+lines: shape changes only on the 7 demonstration
+components/tops; contract-predicate changes only on
+TopCL/TopPipelineCL (hierarchy rename of ghost/div-guard
+leaves, consistency fix); transition-system obligation
+changes only where the signed-overflow bound occurs
+(BypassQueueCL, TopCL, TopPipelineCL, ExecuteCL,
+SerDivCL). Sites, method summaries, state and step
+counts unchanged on all 56; census unchanged 55/56
+encode, FpDivSqrtCL the only refusal.
+
+Gates: `crates/ratchet-formal/tests/spec_tier2_totality_axiom.rs`
+(9 tests, solvers-required, pair-required), derive marker
+validation test, driver fixture `clean-totality-axiom`
+(accept). Refusals by name: totality marker on pure
+helper / with arguments / duplicated; axiom on non-callee
+/ without ensures / bad listing name; total body with
+unbounded loop; action-only marker assumed at a caller
+site; internal bound-callee discharge inside a hierarchy
+top.

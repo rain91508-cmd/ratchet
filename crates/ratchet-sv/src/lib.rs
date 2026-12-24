@@ -174,6 +174,27 @@ pub struct Mutations {
     pub break_reset_commit: bool,
 }
 
+/// SV emission policy for one probe layer (spec §1 probe
+/// layers, ruled Q8): chosen per layer at emission, never in
+/// the component. `Strip` is the default for every layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProbePolicy {
+    /// Probes emit nothing: no port, no logic, synthesis output
+    /// identical to the same component without probes.
+    #[default]
+    Strip,
+    /// Observation output ports `probe_<field>` on the module,
+    /// driven combinationally by the computed expression (read
+    /// probe) or the target's settled payload version (`rw`
+    /// probe; force itself emits no SV input, Q7).
+    Ports,
+    /// A separate bind module `<module>_probe_<layer>` bound to
+    /// the component module, exposing the same observation
+    /// signals as bind ports driven from the module's internal
+    /// settled versions via the bind connection.
+    Bind,
+}
+
 /// Per-instance specialization (D6) and emission options.
 #[derive(Clone, Debug, Default)]
 pub struct EmitConfig {
@@ -215,6 +236,9 @@ pub struct EmitConfig {
     /// (which yosys silently misbinds). Default off; emission
     /// is otherwise unchanged.
     pub expose_versions: bool,
+    /// Probe layer -> emission policy (Q8). Layers absent here
+    /// strip (the default).
+    pub probe_policy: BTreeMap<String, ProbePolicy>,
 }
 
 impl EmitConfig {
@@ -254,6 +278,12 @@ impl EmitConfig {
     }
     pub fn expose_versions(mut self) -> Self {
         self.expose_versions = true;
+        self
+    }
+    /// Set the SV emission policy for one probe layer (Q8:
+    /// strip default, ports/bind per layer).
+    pub fn probe_layer(mut self, layer: &str, policy: ProbePolicy) -> Self {
+        self.probe_policy.insert(layer.to_string(), policy);
         self
     }
 }
@@ -344,6 +374,35 @@ pub enum PortKind {
     Caller,
 }
 
+/// One leaf slice of a packed port value (C3 packed-slice
+/// binding): the leaf suffix spelled as the formal encoder
+/// spells it (`` for a scalar, `.field`, `.0`, `[i]`,
+/// `.is_some` / `.value...`, `.tag` / `.v<variant>.<j>...`)
+/// and the inclusive bit range it occupies in the packed
+/// port. Struct/tuple/option fields pack MSB-first in
+/// declaration order, array element 0 sits at the LSB end,
+/// and enum variant payloads overlay right-aligned below
+/// the tag, so payload slices of different variants overlap.
+/// The tag slice width is the SV tag width (the formal
+/// census carries an 8-bit tag leaf, which truncates to
+/// it); a single-variant enum has no tag bits and no tag
+/// slice. `enum_variants` is the variant count on a tag
+/// slice (0 on every other slice), so a consumer can state
+/// the representable tag range exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortSlice {
+    pub suffix: String,
+    pub hi: u32,
+    pub lo: u32,
+    pub enum_variants: u32,
+}
+
+impl PortSlice {
+    pub fn width(&self) -> u32 {
+        self.hi + 1 - self.lo
+    }
+}
+
 /// One ready/valid port group on the emitted module. Port names are
 /// `<prefix>_valid`, `<prefix>_ready`, and `<prefix>_arg` /
 /// `<prefix>_ret` when the corresponding width is nonzero. A
@@ -366,6 +425,34 @@ pub struct PortGroup {
     pub ret_type: String,
     /// Caller `rdy`-only site: only the ready input exists.
     pub rdy_only: bool,
+    /// Leaf slices of the packed `arg` / `ret` ports
+    /// (packed-slice binding substrate). Populated only
+    /// when `expose_versions` was set for the emission
+    /// (additive, default off, like the observation ports);
+    /// empty otherwise, and empty for a unit arg/ret.
+    /// A multi-argument callee packs its arguments as a
+    /// tuple, so leaf suffixes carry the argument index
+    /// (`.0...`, `.1...`).
+    pub arg_slices: Vec<PortSlice>,
+    pub ret_slices: Vec<PortSlice>,
+}
+
+/// One emitted probe observation point (Q8 ports/bind policy;
+/// stripped probes do not appear).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbePort {
+    /// Port/wire name: `probe_<field>`.
+    pub name: String,
+    pub field: String,
+    pub layer: String,
+    pub width: u32,
+    pub policy: ProbePolicy,
+    /// `rw` probe (force/release Q7): observation port only --
+    /// force is a CL-sim testbench action with no SV force
+    /// input (named exclusion, spec probe layers).
+    pub rw: bool,
+    /// Storage target as written (`pc`, `regs[3]`) for `rw`.
+    pub target: Option<String>,
 }
 
 /// The result of one emission.
@@ -387,6 +474,8 @@ pub struct Emitted {
     /// version signals (C3). Empty for blackbox shells (the
     /// body, and its state, is external).
     pub signals: Vec<VersionSignal>,
+    /// Probe observation points emitted under ports/bind policy.
+    pub probe_ports: Vec<ProbePort>,
 }
 
 /// Emission failure. Every unlowerable shape is a named hole in the
@@ -472,6 +561,9 @@ pub struct DesignConfig {
     /// (`obs_<instance>_<leaf>_<phase>`); see
     /// [`EmitConfig::expose_versions`].
     pub expose_versions: bool,
+    /// Probe layer -> emission policy for every instance (Q8);
+    /// per-instance overrides merge over this.
+    pub probe_policy: BTreeMap<String, ProbePolicy>,
 }
 
 impl DesignConfig {
@@ -499,6 +591,10 @@ impl DesignConfig {
     }
     pub fn expose_versions(mut self) -> Self {
         self.expose_versions = true;
+        self
+    }
+    pub fn probe_layer(mut self, layer: &str, policy: ProbePolicy) -> Self {
+        self.probe_policy.insert(layer.to_string(), policy);
         self
     }
 }

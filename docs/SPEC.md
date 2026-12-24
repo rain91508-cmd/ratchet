@@ -1,4 +1,91 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.13)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.22)
+
+v0.22 (2026-12-23): cfg struct retired [ruled 2026-12-23]:
+parameterization is const generics passed individually plus
+plain config fields for enum/table/value config; there is no cfg
+record driving types or topology. `cfg.<field>` in type/default
+position is a named macro error pointing at the const generic
+parameter (`Bits<WIDTH>`, `[T; DEPTH]`). Runtime-value dispatch
+to a const generic over a declared set (<= 32, outside-set named
+fault, never silent widening) remains `ratchet::specialize!`.
+This supersedes the v0.21 cfg type-position lift, removed before
+any stdlib/Nova use; the example is `ParamRegFileCL`.
+
+v0.20 (2026-12-23): formal Tier 2 totality class + axiom
+surface (§12 formal contract surface): `#[never_panics]`
+on `#[callee]`/`#[once]`/`#[commit]` actions (no fault
+under requires + invariant, discharged as a contract
+verdict leg), `#[total]` = never_panics + bounded-loop
+census (not a general termination prover; unbounded or
+data-dependent loop in a total body refuses by name),
+`#[axiom]` / `#[axiom(name = "...")]` callee contracts
+(ensures assumed without discharge, opt-in only, every
+dependent verdict lists the axiom). Corpus demonstration
+marks queue enq/deq-class callees only; no corpus verdict
+depends on an axiom. Additive: existing models compile
+unchanged.
+
+v0.19 (2026-12-23): formal Tier 2 ghost state + value
+specs/guarded division (§12 formal contract surface):
+`#[ghost(default = expr)]` history fields updated only
+through `ghost!(self.<field> = expr)` (`+=`/`-=`/`*=`),
+never read by model code, excluded from SV/FST/KDB,
+encoded as extra boundary state leaves, callee-private in
+contract composition; `#[spec]` integer value helpers in
+contract/invariant/property/`sva!` arithmetic (closed =
+define-fun, captured-leaf expands); division/modulo in
+contract/spec predicates with const divisor or
+guarded-nonzero denominator (named obligation), Rust
+truncation semantics. Totality and axioms remain later
+Tier 2 components. Additive: existing models compile
+unchanged.
+v0.18 (2026-12-23): probe force/release (§1, ruled Q7
+follow-up): `#[probe(rw, layer = "...", target = self.<field>)]`
+names one storage field (`#[state]`/`#[pending]` slot/`#[next]`,
+or literal-index element); `ProbeHandle::force(v)` is a serial
+testbench action between ticks, held and reapplied at tick
+boundaries (state/pending after COMMIT before ONCE, `#[next]`
+at end of ONCE), `release()` retains the last forced value, a
+reset tick clears held forces; read-only/disabled-layer/
+during-tick force are named errors. SV ports/bind observe the
+target, force emits no SV input; formal excludes force
+(proofs under no-force); FST/KDB name the target, no new
+signal. Additive: existing models compile unchanged.
+v0.17 (2026-12-23): API/impl split (§3, ruled Q1/Q2/Q3):
+`#[cl_interface]` named contract traits with per-method summary
+bounds (Q2), `implements = Ifc<T>` on `#[cl_impl]` (shim +
+registration) or `#[cl_component]` (record only), elaboration
+refinement check per declared method, contract-typed
+`ContractCaller<IfcMethod<T>>` caller fields additive beside
+signature `Caller<A, R>` (Q3), elaboration-time backend selection
+only — post-elaboration InstanceChoice-style selection rejected
+(Q1). SV resolves contract arg/ret from the declaration and emits
+the chosen impl; formal encodes contract caller as Caller<Arg,Ret>;
+snapshot records contracts. Additive: existing models compile
+unchanged.
+v0.16 (2026-12-23): probe layers (§1, ruled Q6–Q9): separate
+computed probe fields `#[probe(layer = "...", expr = ...)]
+name: Probe<T>` sampled end-of-tick, typed `ProbeHandle<T>` via
+`Sim::probe`, flat layer registry + `Sim::set_layer` toggle,
+checked-code read ban at macro/elaboration/driver layers, SV
+policy strip (default) / ports / bind per layer at emission,
+formal exclusion, snapshot/KDB layer naming. Force/release is a
+follow-up (Q7). Additive: existing models compile unchanged.
+v0.15 (2026-12-22): `Const<T>` elaboration-constant values in the
+type (§1, ruled Q4/Q5): minting restricted to config (plain)
+fields via the generated `cfg_<field>()` accessor, literals/const
+generics via `const_lit!(...)`, and operations on `Const` values;
+explicit one-way `.get()` extraction, no `Deref` (Q4); `Const`
+fields as a field class deferred, config fields are the storage
+(Q5). Topology sites take `Const<bool>`/`Const<usize>`
+(`Sim::add_if`/`add_named_if`/`add_count`, `present_if`,
+`bind_if`, §3); const reads are non-touching in derived summaries
+(§4). Additive: existing models compile unchanged.
+v0.14 (2026-12-22): parallel execution mode (TODO 3, user-ordered
+toggleable): `Sim::set_parallel_threads(n)` / `set_parallel(bool)`,
+default off, serial path unchanged when off; ONCE actions execute
+in DAG-level batches of pairwise-independent, component-disjoint
+actions, observably identical to serial (§6 "Parallel execution").
 
 v0.13 (2026-12-22): topology is config **[both ruled (a),
 2026-12-22]** (§3 "Topology is config", §11 item 1):
@@ -113,20 +200,26 @@ refer to the checklist.
 ## 1. Component
 
 A CL component is a Rust struct marked `#[cl_component]`, built by a
-`construct` function. Size-affecting parameters are const generics;
-everything else is a `Config` struct (the `cfg_` convention, R31, is
-kept as field naming inside `Config`). A component type is
-**`cfg`-dependent**: its declaration is elaborated with `cfg` in
-scope as an elaboration constant, exactly as if `cfg` fields were
-const generics — so a field may be sized by either
-(`data: [T; cfg.depth]`, `send: [Caller<I>; cfg.n_ports]`),
-`construct(cfg)` returns the dependent type `Component(cfg)`, and
-`Sim::new(..)` carries it. This is what makes §3's `cfg`-sized
-interface arrays stateable under §1's fixed-size rule: once `cfg`
-is given, every size is a fixed elaboration constant. Topology
+`construct` function. Parameterization is **const generics passed
+individually** (`FifoCL::<32, 64>`, or generic propagation from the
+parent, ending at the TB) for size/mode, plus **plain config
+fields** (construct-time only, never written afterwards) for
+enum/table/value config (`coeffs: [i32; K]`, `rdw: Rdw`). There is
+no cfg record: a cfg struct driving types/topology is retired
+[v0.22, ruled 2026-12-23], and `cfg.<field>` in type/default
+position is a named macro error pointing at the const generic
+parameter. Sizes are therefore fixed elaboration constants under
+the fixed-size rule. A runtime value that must select a const
+generic dispatches over a declared set:
+`ratchet::specialize!(width in [4, 8, 13] => WIDTH { .. })` binds
+the parameter per declared value (set capped at 32, compile-time
+guard); a value outside the set is a named elaboration fault,
+never silent widening. Each specialization is a distinct
+monomorphized design; changing a parameter is a new elaboration,
+there is no in-place resize. Topology
 is config in the same sense **[ruled 2026-12-22]**: which child
 instances exist and how they are wired is decided at elaboration
-from `cfg`/const generics, never by a value computed during
+from const generics/plain config, never by a value computed during
 simulation — §3 "Topology is config" states the two rulings
 (optional children, conditional wiring) normatively.
 
@@ -143,7 +236,7 @@ pub struct QueueCL<T, const N: usize> {
 }
 
 impl QueueCL<T, N> {
-    pub fn construct(cfg: Config) -> Self { .. }
+    pub fn construct() -> Self { .. }
 }
 ```
 
@@ -167,13 +260,13 @@ A model that reads a location which may be unwritten tracks
 validity explicitly (a valid-bit array alongside the data — the
 structure the hardware itself has when correctness depends on
 it). Defaults are const expressions and may use
-`Config`/const generics (`#[state] pc: u64 = cfg.reset_pc;`).
+const generics / plain config fields (`#[state] pc: u64 = RESET_PC;`).
 
 - The default **is** the reset value. A component starts in its
   default state; no reset cycle is needed to reach a known state.
-  `cfg`-dependent defaults are evaluated in `construct` and the
-  component stores its `Config`, so the generated reset reapplies
-  the captured values.
+  Config-dependent defaults are evaluated in `construct` from
+  plain config fields, so the generated reset reapplies the
+  captured values.
 - If a reset signal is asserted, its behavior is **generated**:
   state := defaults, every `#[pending]` slot invalidated, every
   `#[next]` valid bit cleared — recursively, into every
@@ -404,7 +497,7 @@ Rules:
 ### Fixed-size storage — no dynamic containers
 
 Every field of a component is a fixed-size structure whose size
-is determined at elaboration, from `cfg` and const generics:
+is determined at elaboration, from const generics:
 scalars, fixed arrays `[T; N]`, structs, tuples, enums. There are
 no growable containers in component storage — no `Vec`, no hash
 map, no Python-dict analogue. A bounded collection is a fixed
@@ -413,7 +506,7 @@ an associative lookup is a fixed array searched explicitly, or a
 declared structure — never an invisible CAM. Elaboration itself
 (`construct`, the testbench) is ordinary code and may use `Vec`
 and friends as scratch — an array accumulated in a `Vec` during
-`construct` is frozen into a `[T; N]` field, `N` a `cfg` value,
+`construct` is frozen into a `[T; N]` field, `N` a const generic,
 before `construct` returns; the restriction is on what a
 constructed component *holds*. Message and payload types are struct-shaped —
 named fields, fixed layout (PyMTL3's `@dataclass` rule R28);
@@ -484,6 +577,235 @@ fault in every profile already; float arithmetic is IEEE-defined
 in every profile (float `abs` included — it is unavailable in
 checked bodies only because the method whitelist is name-based;
 spell `if x < 0.0 { -x } else { x }`).
+
+### Elaboration constants in the type — `Const<T>` **[ruled Q4/Q5, 2026-12-22]**
+
+`Const<T: Copy>` is a value fixed at elaboration: a config value,
+a const generic, a literal, or a computation over other `Const`
+values. It makes "this value is an elaboration constant" stateable
+in a signature and enforced by rustc — in particular at topology
+sites (§3), where a data-dependent condition is then a type error
+at the site instead of a late lowerer rejection.
+
+**Minting is restricted.** There is no public constructor from a
+plain `T` and no `From<T>`; a runtime value cannot become a
+`Const<T>`. The minting channels are exactly:
+
+- **Config fields**: plain fields are the config storage (§1,
+  frozen after `construct` — plain writes in actions are phase
+  violations), and a plain field gets a generated accessor
+  `self.cfg_<field>() -> Const<T>`. Generation is unconditional
+  for scalar/`Bits`/array/tuple/`Option` config types and for
+  generic config parameters (deferring `where T: Copy` bound);
+  a concrete named config type opts in with `#[const_cfg]` on the
+  field — the macro cannot prove `Copy` for a named type, and an
+  accessor mentioning `Const<T>` over a non-`Copy` plain field
+  (embedded component, aliased handle) would be a
+  definition-time error in existing models, since a concrete
+  `where T: Copy` clause does not defer. Heap/wiring/storage
+  fields — `Vec`, handles, caller interfaces, slots — never get
+  an accessor, opt-in included (named error). The accessor is
+  generated only for plain
+  fields, so `self.cfg_<state>()` is rejected by name at compile
+  time (field-class assertion) with elaboration and driver
+  backstops. A public `Const::from_cfg(v)` was considered and
+  rejected: as a plain function of `T` it would be a forgeable
+  constructor, and the guarantee would rest on convention.
+- **Literals, const generics, const items**: `const_lit!(expr)`
+  evaluates `expr` in an inline `const` block, so rustc itself
+  rejects a runtime value. `const_lit!(self.x)` is rejected by
+  name in checked bodies, naming the accessor spelling.
+  `Const::TRUE` / `Const::FALSE` are the bool literals.
+- **Operations on `Const` values**: arithmetic (`+ - * / %`,
+  unary `-`), bitwise (`& | ^ !`, bool logic included), shifts by
+  a `Const` amount, and comparisons (`== != < <= > >=`, `Const`
+  against `Const` only) yield `Const` values. Integer ops cover
+  the plain integer types; `Const<Bits<N>>` ops wrap modulo 2^N
+  and its views (`slice`/`zext`/`sext`/`concat`/`to_u64`) stay
+  `Const`. Checked casts `as_usize()` / `as_u64()` / `as_i64()`
+  fault by name out of range. A `#[cl_pure]` helper taking and
+  returning `Const<T>` is automatically const-propagating.
+
+**Extraction is explicit and one-way [Q4].** `.get()` yields the
+plain `T`; there is no `Deref` and no way back. The noise is the
+point: every const-to-runtime crossing is visible at its site.
+
+**`Const` fields are deferred [Q5].** There is no `#[state] x:
+Const<T>` frozen-state field class; config (plain) fields are the
+storage, and `Const<T>` is the value type that flows from them.
+(Holding a `Const<T>` value in a plain field is ordinary config
+storage; its accessor returns it directly, and it traces as a
+config leaf, §9.1.)
+
+**Overflow pinning applies identically.** Plain-integer `Const`
+arithmetic faults on overflow in every profile (implemented as
+`checked_*` plus a named fault, so the semantics do not depend on
+the consuming crate's profile pin); wrapping is spelled
+`wrapping_*` / `saturating_*` / `checked_*` (`checked_*` returns
+`Option<Const<T>>`), and `Const<Bits<N>>` arithmetic wraps by
+definition, as `Bits<N>` does.
+
+**Summary treatment: const reads are non-touching (§4).** A
+`self.cfg_<field>()` read charges a *const read* in the derived
+summary and nothing else — no schedule edge, no parallel
+touch-set entry, no field-read charge — because the value is
+fixed at elaboration. (Plain-field reads already resolved to
+nothing; the const-read part makes the guarantee explicit and
+checked: naming a non-plain field is a named error, never a
+silent charge against simulation-time data.)
+
+**Enforcement.** rustc types at topology sites and signatures;
+the macro layer rejects spelled mints (`Const::from_cfg`,
+`Const::from`, `Const::literal`, the hidden mint primitive) in
+checked bodies by name; the rustc driver rejects a mint call in
+checked code — including macro-unchecked local code it recurses
+into (trait/`Clone`/`Drop` impls) — whose argument is neither a
+compile-time constant nor a direct plain-field read, so a runtime
+value cannot be laundered through unchecked code. SV lowering
+folds `Const` values (config localparams, §11 item 1) and the
+formal layer encodes them as the config constants they are; the
+late named topology error (§3) remains as backstop for
+un-annotated sites.
+
+### Probe layers — declared observation points **[ruled Q6–Q9, 2026-12-22; force/release Q7 follow-up]**
+
+A probe is a separate component field (Q6, computed probes):
+
+```rust
+#[probe(layer = "debug", expr = self.pc + self.base)]
+pub pc_probe: Probe<u64>,
+```
+
+The expression is evaluated **end-of-tick** — after COMMIT +
+ONCE settle, the same point waveform sampling uses (§9.1) — so
+it reads settled state, final slot/next versions, and config
+values. It must be total at that point (guard slot peeks with
+`valid()`, as in an action). Sampling runs on reset ticks too,
+after reset. A probe field is never a `cl_new` parameter and
+carries no default; `layer` and `expr` are both required, the
+field type must be `Probe<T: Copy>`, and a missing piece is a
+named macro error.
+
+**`Probe<T>` is not `T`.** No arithmetic, no `Deref`, no
+extraction in checked code: reading, writing, or method-calling
+a probe field inside an action, callee, guard, or pure helper
+is a named error at every enforcement layer — macro field-class
+assertion for spelled touches, elaboration summary backstop,
+and the rustc driver (type-based place walk, so alias-hidden
+and nested forms reject; probe accessor calls reject likewise).
+The generated evaluator is itself checked code, so a probe expr
+may not read another probe, including itself. Observation can
+therefore never feed design logic, change scheduling, or enter
+a parallel touch set: probes are sinks with no summary charge.
+
+**Layers are flat strings [Q9]** (ASCII alphanumeric, `_`,
+`-`), collected in a design-level registry
+(`Sim::layers()`, snapshot `layers`). Layers are enabled by
+default; `Sim::set_layer(name, on)` toggles end-of-tick
+sampling for the whole layer — disabling removes the
+expression-evaluation cost and leaves handle values stale, not
+cleared. Naming an undeclared layer is a named error listing
+the registry. There is no layer tree in v1.
+
+**Testbench access** is a typed handle:
+`sim.probe::<T>("fetch.pc_probe") -> ProbeHandle<T>`, path =
+FST/snapshot scope path + field name; a missing path or type
+mismatch is a named error listing the declared probes.
+`handle.sample()` returns the last sampled value (`None`
+before the first tick with the layer enabled). Obtaining or
+sampling a handle never disturbs scheduling.
+
+**SV policy is per layer at emission [Q8]**, never in the
+component: `EmitConfig::probe_layer(layer, policy)` /
+`DesignConfig::probe_layer`. `Strip` is the default — stripped
+probes emit nothing and the SV is identical to the same
+component without probes. `Ports` emits an observation output
+port `probe_<field>` driven combinationally by the computed
+expression over the settled field versions at the end of the
+ONCE comb. `Bind` emits the same signal as an internal wire
+plus a `<module>_probe_<layer>` bind module observing it.
+Naming an undeclared layer in the policy is a named emission
+error; ports/bind on a blackbox component is a named error
+(the expression cannot lower over an external body). An `rw`
+probe under ports/bind observes its target's settled payload
+version (stale payload register while a slot/next is invalid
+or Poison uninit, where the CL handle samples `None`); force
+itself emits **no SV force input** — it is a CL-sim testbench
+action with no synthesis meaning (named exclusion; an SV
+testbench that needs it forces the target register
+hierarchically). In
+hierarchy emission the policy applies to every instance;
+probe ports on a leaf module are left unconnected by the
+wrapper (observation is opt-in at the boundary that wants it).
+
+**Formal/FST/KDB.** Probes are excluded from the formal
+encoding — no state variable, no property leaf; referencing
+one in a body or property is a named refusal. `rw` force is
+likewise not modeled as a formal input: proofs are stated
+under no-force (named exclusion). Probe fields are not FST
+signals: the design signals they compute from trace as
+themselves, and the probe value is observable via the handle;
+a forced value traces under its target's own FST signal name
+(`fetch.pc[63:0]`, slot valid/payload leaves), with no probe
+signal added. The design snapshot exports probes (path, layer,
+type, value leaves in §9.1 leaf layout, `rw` target path) and
+the layer registry; the KDB listing names probe fields with
+their layer and `rw` target, while KDB signals remain exactly
+the FST signal set.
+
+**Force/release [Q7].** An `rw` probe names one storage
+field instead of a computed expression:
+
+```rust
+#[probe(rw, layer = "debug", target = self.pc)]
+pub pc_force: Probe<u64>,
+```
+
+A computed expression is not invertible, so `rw` + `expr` is a
+named macro error, as are `target` without `rw` and `rw`
+without `target`. The target must be a direct place —
+`self.<field>` or `self.<field>[<literal index>]` — naming a
+`#[state]` field (`T` or `Poison<T>`), a `#[pending]`
+`Pending<T>` slot, or a `#[next]` `Next<T>` field whose
+payload type is spelled exactly as the probe's `Probe<T>`
+inner type. Plain (config) fields reject (config storage
+feeds `Const`/topology), as do caller/probe fields,
+`PendingBatch` (occupancy has no single-value force in v1),
+unknown fields, and two `rw` probes targeting one storage
+field in a component (one force owner). Sampling an `rw`
+probe reads the target end-of-tick: `Some(value)` for state,
+payload-while-valid for slot/next and value-while-init for
+Poison, `None` while invalid/uninit.
+
+`handle.force(v)` / `handle.release()` are serial testbench
+actions **between ticks** (error injection; the RAL-backdoor
+consumer). `force(v)` writes the target storage immediately —
+the handle samples `v` at once — and the force is **held**:
+reapplied at every tick boundary while held, after COMMIT and
+before ONCE for state/pending targets (so auto-commit and
+commit blocks cannot overwrite it before ONCE reads it; a
+pending force sets valid+payload, bypassing the
+set-on-valid-unconsumed fault, and re-injects each tick until
+consumed-and-released) and at end of ONCE for `#[next]`
+targets (overriding the design's next write, so the forced
+value auto-commits). Re-forcing replaces the held value.
+`release()` stops reapplying and leaves the target at its
+last forced value — no restore; design writes proceed from
+the next tick. A reset tick clears every held force (error
+injection does not persist across reinitialization).
+`handle.forced()` / `is_rw()` / `target()` query the held
+state. Named errors: forcing or releasing a read-only probe,
+forcing while the probe's layer is disabled, disabling a
+layer with a held force (release first), and force/release
+during a tick — inside an action, callee, guard, pure helper,
+or tick closure (checked code cannot name the handle at all:
+the macro/elaboration/driver read ban covers `force`/
+`release` accessor calls). Force creates no schedule/RAW
+edge and no parallel touch-set entry: application is serial
+at the tick boundary, outside the DAG and parallel batches.
+There is still no resolve direction (driving design data
+from a probe value in checked code) — the read ban above is
+exactly that exclusion; force is testbench-only.
 
 ## 2. Phase-typed `self` — the state discipline is a type rule
 
@@ -851,8 +1173,8 @@ pub struct Top {
 }
 
 impl Top {
-    pub fn construct(cfg: Config) -> Self {
-        let queue = QueueCL::construct(cfg);
+    pub fn construct() -> Self {
+        let queue = QueueCL::construct();
         bind(recv, queue.enq);            // calls to Top.recv land in queue.enq
         ..
     }
@@ -881,6 +1203,75 @@ derived summary (§4) and checks **declared ⊇ derived** — the
 declaration must cover everything the target may do; a target
 whose derived summary exceeds the declaration is a `bind` error.
 Scheduling then uses the derived summary (the tighter one).
+
+### API/impl split — named interface contracts **[ruled Q1/Q2/Q3, 2026-12-22]**
+
+An interface is a named trait declaring callee signatures plus a
+**per-method summary bound** (Q2 — bounds are per method over the
+derived summary parts, not a footprint class):
+
+```rust
+#[cl_interface]
+pub trait QueueIfc<T> {
+    #[callee(vis = bypass, sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn enq(&mut self, msg: T);
+    #[callee(sets = 2, consumes = 0, calls = 0)]
+    fn deq(&mut self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn peek(&self) -> T;
+}
+```
+
+Bound keys: `vis` (strongest visibility class allowed; `pipe`
+rejects a bypass impl, `bypass` admits either), `sets`,
+`consumes`, `payload`, `valid`, `peeks`, `consumed`, `control`,
+`pushes`, `gets`, `takes`, `field_reads`, `field_writes`, `calls`,
+and the totals `reads` / `writes`. Counts are over syntactic
+summary entries (§4 may-set: setting slot A or slot B counts 2).
+An omitted part is unbounded. The bound cannot name the impl's
+fields — it bounds the *shape* of the effect, which is what a
+caller compiled against the contract may rely on; scheduling still
+uses the impl's derived summary (the tighter one), never the bound.
+
+A component declares it implements the interface on its impl block,
+`#[cl_impl(implements = QueueIfc<T>)]`: the macro generates the
+trait-impl shim forwarding every `#[callee]` method (signatures
+rustc-checked against the contract) and records the contracts at
+registration. Elaboration then checks, for every declared
+interface method, that the component has that `#[callee]` method
+and its derived summary refines the bound — bound or not, whether
+or not any caller is bound through the contract. A violation is a
+named elaboration error (`bind: PipeQueueCL.enq summary exceeds
+QueueIfc.enq contract (set-writes=2, contract allows 1)`). The
+component-side spelling `#[cl_component(implements = QueueIfc<T>)]`
+records the same contracts without generating the shim, for an
+interface declaring a subset of the component's callees (trait
+impl written manually); both spellings may appear.
+
+The contract-typed caller field (Q3, additive — signature
+`Caller<A, R>` is unchanged and ported models compile as before)
+is `#[caller] enq: ContractCaller<QueueIfcEnq<T>>` (marker type per
+method, aliased `queue_ifc::Enq<T>`). The marker fixes the
+argument/return types and the bound; `bind_contract` checks the
+method name and bound at bind time and elaboration re-checks
+against the registered summary.
+
+Selection is **elaboration-time only** (Q1): a plain config value in `construct`
+picks the impl component (stdlib pattern: a `QueueBackend` enum),
+and the elaborated design contains exactly the chosen impl — SV
+emission emits the chosen impl only, resolving a contract caller's
+arg/ret types from the interface declaration in the source set
+(absent declaration is a named emission error, never a guessed
+width). Post-elaboration selection (InstanceChoice-style define
+choice among elaborated cases) is **rejected**: it would break
+topology-is-config — the elaborated design would no longer be a
+function of elaboration parameters alone, and schedule/formal/FST/KDB would become
+per-case. Synthesis-time IP swap is served by blackbox + elaboration
+selection. Formal encoding treats a contract caller as
+`Caller<Arg, Ret>`; the bound is the assume/guarantee boundary
+checked at elaboration, not re-proved. The design snapshot records
+declared contracts per component and per bound caller field, so
+KDB/docs can name the interface an instance implements.
 
 ### Interface-only subcomponent access **[ruled 2026-12-22]**
 
@@ -988,12 +1379,13 @@ Consequences:
 
 ### Interface arrays and indexed families
 
-`cfg` values are **elaboration-time constants**: supplied when
-the program starts, frozen before the first tick. Structure is
-built from them freely, and what cannot happen is a structure
-that resizes from a value computed during simulation.
+Const generics and plain config values are **elaboration-time
+constants**: supplied when the program starts, frozen before the
+first tick. Structure is built from them freely, and what cannot
+happen is a structure that resizes from a value computed during
+simulation.
 
-- **Caller arrays**: `#[caller] send: [Caller<I>; cfg.n]`, bound
+- **Caller arrays**: `#[caller] send: [Caller<I>; N]`, bound
   in a `construct` loop (`bind(send[i], ports[i].enq)`). A call
   site may index an array with a *dynamic* index
   (`send[idx].try_call(..)`): all elements share one interface
@@ -1002,7 +1394,7 @@ that resizes from a value computed during simulation.
   time. Unique call site is per method *per instance*; the one
   textual site serves all instances.
 - **Indexed callee families**: one component may provide a
-  family `recv[i]`, `i in 0..cfg.n` — an array of callee entries
+  family `recv[i]`, `i in 0..N` — an array of callee entries
   on one component, each a distinct method identity with its own
   unique call site and its own slots (`pending.req[i]`). `bind`
   takes a **bind-time index** (`bind(req[i], arb.recv_at(i))`);
@@ -1070,6 +1462,23 @@ otherwise:
   schedule or emit. (The same applies to wiring under a
   data-dependent loop; loops over elaboration-constant ranges
   unroll, as caller-array binds already do.)
+- **The `Const<T>` spelling (§1).** The topology helpers take the
+  condition/count as `Const<bool>` / `Const<usize>`, so the
+  elaboration-constant requirement is a rustc type rule at the
+  site: `sim.add_if(cond, || Child::construct(..))` and
+  `sim.add_named_if(name, cond, make)` create the optional child
+  (the creating closure runs only in the present config; the
+  result is the `Option<CompHandle<T>>` value), `present_if(cond,
+  make)` is the same presence selection over an already-spelled
+  creation, `bind_if(cond, || bind(..))` guards wiring, and
+  `sim.add_count(count, |i| Child::construct(..))` replicates by
+  an elaboration-constant count. Mint the condition from a config
+  field (`top.cfg_enable()`, after `cl_new` has stored the config)
+  or a const generic (`const_lit!(ENABLE != 0)`); the existing
+  `if`-guarded spelling keeps working unchanged. Bind the
+  condition to a local before `bind_if` when it is read through a
+  handle borrow, so the borrow temporary does not live across the
+  wiring closure.
 
 ## 4. `#[once]` — the `@update_once` equivalent
 
@@ -1433,6 +1842,51 @@ cycle N+1, exactly PyMTL3's pending-buffer latency. The two-phase
 structure replaces PyMTL3's double-buffer flip and its two
 assignment operators.
 
+### Parallel execution (TODO 3)
+
+Parallel execution is a simulator mode, not a language feature:
+no model annotations, no parallelism constructs in model code.
+`Sim::set_parallel_threads(n)` sets the total thread count
+including the caller (0 or 1 = off; `set_parallel(bool)` uses
+`available_parallelism`); the default is **off**, and the serial
+path is unchanged when off. The mode is toggleable between ticks.
+
+When on, the ONCE phase executes the elaborated plan instead of
+the serial schedule: actions are grouped by longest-path level in
+the schedule DAG (§5) — same level means incomparable, so effects
+commute by ambiguity rejection, the same invariance the
+`sched_seed` hook (§5.4) relies on — and each level is partitioned
+in schedule order into interval batches whose physical touch sets
+(own component plus every callee target component named by a call
+site, `rdy` included; callee bodies make no interface calls, §2)
+are pairwise disjoint. Batches run on a persistent worker pool
+with a barrier per batch; the calling thread participates.
+External testbench closures are serial steps at their schedule
+position, on the calling thread. COMMIT and reset stay serial.
+A granularity gate (`set_parallel_min_actions`, default 32) keeps
+ticks with fewer `#[once]` actions serial even when the mode is
+on, so small models pay no synchronization; the pool spawns
+lazily at the first parallel batch.
+
+Observable equivalence: results, cycle counts, and end-of-tick
+trace/FST samples are identical to serial execution for every
+thread count. A faulting batch reports the earliest fault in
+schedule order; no later batch or level runs, and the cycle is
+neither sampled nor advanced. Same-batch peers of a faulting
+action run to completion — there is no rollback of component
+state — so post-fault state is not part of the equivalence claim
+(the serial fault likewise leaves earlier actions' effects in
+place). Panic payloads are identical; the default panic hook
+names the worker thread.
+
+Soundness rests on elaboration, not on `Send` bounds: component
+storage is `Rc<RefCell<T>>`, and concurrent actions never borrow
+the same component (disjoint touch sets), never call through the
+same caller cell (unique calling action, §3), and checked bodies
+contain no statics, thread-locals, `unsafe`, or
+interior-mutability types (macro + driver), so the only shared
+mutable locations reachable from an action are its touch set's.
+
 ## 7. Standard CL components (stdlib equivalents)
 
 Defined by behavior, matching the skill. Users write no `order`
@@ -1614,7 +2068,12 @@ header's end-time is finalized at finish, as the format requires).
   `sim.add_named("fetch", ..)` / `sim.name_comp(id, "top.fetch")`
   name instances (dots nest scopes); unnamed components trace under
   their type name, duplicates disambiguated with `_0`/`_1` suffixes.
-  Field structure nests below the component scope.
+  Field structure nests below the component scope. A leaf wider
+  than one bit carries its range in the stored FST variable name
+  (`pc[31:0]`, array element `regs[3][63:0]`); a scalar leaf is
+  bare (`valid`) — the WHAT/KDB waveform-name construction
+  (path plus `[msb:lsb]` iff `msb != lsb`), so an FST dump and a
+  KDB of the same design name-match signal for signal.
 - **Signals per field**: `#[state]` and plain fields dump their
   value; `#[pending]` dumps `<name>.valid`, `<name>.consumed`, and
   `<name>.payload…` (payload held stale when invalid, valid bit
@@ -1628,7 +2087,15 @@ header's end-time is finalized at finish, as the format requires).
   uninit). Caller fields dump nothing themselves — the interface
   signals live at the callee (below). `CompHandle` plain fields are
   hierarchy links and dump nothing; the target component traces as
-  its own scope.
+  its own scope. A plain field holding a `Const<T>` value (§1)
+  dumps as the config leaf of its inner type — same signal name
+  and width as the plain `T`, no wrapper segment — in the FST dump
+  and in the design snapshot alike. `#[probe]` fields dump
+  nothing (§1 probe layers): the signals they compute from dump
+  as themselves; the probe value is read via `ProbeHandle` and
+  named, with its layer (and `rw` target), in the design
+  snapshot. A held force (Q7) shows in the target's own leaves
+  at its tick-boundary apply point; no force signal is dumped.
 - **Interface signals**: per bound callee method instance (indexed
   families per index, `recv[0]`, `recv[1]`, …), under the callee
   component: `<method>.rdy` (derived readiness sampled at end of
@@ -1796,3 +2263,186 @@ derivation is a syntactic computation over a restricted body
 grammar, no type-directed analysis needed.
 
 The formal direction is **noted, not com
+### Formal contract surface — `#[spec]` Tier 1 + Tier 2 **[ruled 2026-12-23]**
+
+A `#[spec]` function is a pure helper: bool return
+(predicate spec, Tier 1) or scalar-integer return (value
+spec, Tier 2), scalar/bool parameters, single-expression
+body. It is callable from
+`#[requires]`/`#[ensures]`, `#[invariant]`, and property
+predicates, and expands at census time into the existing
+contract fragment by substitution: parameters bind to
+call-site arguments; free `self.`/`ok`/`ret`/`old(..)`/
+`post(..)` leaves in the body bind at the call site.
+Capturing a method argument by name, recursion, and
+out-of-fragment bodies refuse by name. In `sva!`, specs
+are declared in-block (`spec name(params) = <prop>;`)
+with the same expansion semantics.
+
+Tier 2 (components 1-2, ruled 2026-12-23): a closed
+spec (body roots only parameters, other specs, const
+parameters) is a named formal object, discharged as an
+SMT `define-fun` referenced by name at call sites, with
+spec identity named in verdicts; captured-leaf specs
+keep expansion. Bounded quantification
+`forall(i, lo..hi, pred)` / `exists(i, lo..hi, pred)`
+over const ranges is part of the contract, invariant,
+property, and `sva!` surfaces, unrolled at census/parse
+time; dynamic ranges and bound-variable shadowing
+refuse by name. Totality and axioms remain later Tier 2
+components, not part of this surface.
+
+Tier 2 (ghost state, ruled 2026-12-23): a
+`#[ghost(default = <expr>)]` field is formal-only history
+state. The default is required and is the ghost init
+value; ghost storage is plain data (wiring/slot/probe
+types refuse by name). The only model-code write is a
+ghost update statement `ghost!(self.<field> = <expr>)`
+(also `+=`/`-=`/`*=`, whole-field only) in a
+`#[callee]`/`#[once]`/`#[commit]` body — never in a guard
+or pure helper. Binding is by program point, unambiguous
+against pre/post snapshots: the update executes at its
+textual schedule point under the enclosing control-flow
+condition and the action called/attempt condition; the
+right-hand side is a pure expression (interface/slot
+effects refuse by name) reading ghost/state/plain values,
+slot/batch queries, locals, and arguments as of that
+point (the pre-update ghost value for compound/self
+reads); the write is visible to later ghost updates in
+the tick and to the post-call snapshot. In contracts a
+bare ghost leaf is the call-point (pre) value and
+`post(self.<field>)` the after-body value; in an
+invariant/property the leaf is the tick-boundary value.
+Model code reading or directly writing a ghost field is
+a compile/elaboration error by name (macro field-class
+assertion, elaboration backstop, formal-encoder and
+SV-emitter refusals); ghost state is readable only in
+contracts, invariants, properties/`sva!`, ghost-update
+right-hand sides, and the test harness (the field itself,
+via `borrow()`). Ghost updates charge no schedule touches
+(ghost is a sink, like a probe expression), so the derived
+schedule is unchanged. The simulator stores and updates
+the field concretely and resets it to its default with
+the design; it is excluded from SV emission (byte-identical
+output with/without ghost fields, asserted; `ghost!(..)`
+strips, any other ghost access in checked code refuses
+emission by name), from FST signals, and from KDB (whose
+signal set is the FST set; the design snapshot names the
+field with class `#[ghost]` and no trace definitions).
+Formally a ghost field encodes as extra boundary state
+leaves with init from the default and update constraints
+at the ghost-update schedule points. Composition is
+callee-private: a ghost conjunct in a callee `#[ensures]`
+is dropped from the caller projection and named
+`ghost-private ensures`, and a ghost `#[requires]`
+conjunct is named residue `ghost-private requires` — a
+caller can neither assume nor discharge callee ghost
+state. A ghost leaf has no SV counterpart: monitor/
+refinement binding of a ghost leaf refuses by name.
+
+Tier 2 (value specs + guarded division, ruled
+2026-12-23): a value spec returns a scalar integer and is
+callable in arithmetic positions of contract, invariant,
+property, and `sva!` predicates (in `sva!` declared
+in-block like predicate specs, untyped: arithmetic is
+unsigned unless a cast spells signedness, e.g.
+`(x as i32) / 2`). Closed value specs are `define-fun`
+objects with the declared return sort; captured-leaf
+value specs expand. Using a value spec as a predicate or
+a predicate spec as a value refuses by name, as do
+recursion and non-scalar returns. Property/invariant/
+`sva!` predicates admit arithmetic comparisons over
+leaves, value specs, `+`/`-`/`*`, casts, and guarded
+division; leaf-vs-constant comparisons keep their
+existing form. Division/modulo is admitted in
+contract/spec predicates only (model-body division rules
+are unchanged) under one of: a const nonzero divisor; a
+syntactic nonzero guard in the same predicate (nonzero
+test as an `&&` conjunct, zero test as an `||`
+disjunct); or a named guard obligation
+(denominator != 0) discharged at the use site — a
+`#[requires]` guard over argument/return/ok leaves
+becomes a caller obligation, over state/ghost leaves
+named residue (`division guard:` / `ghost-private
+division guard:`); an `#[ensures]` guard is a proof
+obligation leg of the callee discharge, never assumed.
+Division inside a spec body bubbles its obligation to
+the use site, where a syntactic guard drops it. A const
+zero divisor refuses by name. Property/invariant/`sva!`
+predicates have no obligation channel: dynamic division
+there must be syntactically guarded or refuses by name.
+Semantics is Rust integer division: truncation toward
+zero, `%` takes the sign of the dividend, in both
+bit-vector encoding (`bvsdiv`/`bvsrem` signed,
+`bvudiv`/`bvurem` unsigned) and Int encoding (truncation
+built explicitly over absolute values; SMT-LIB Euclidean
+`div`/`mod` never leaks). Signed `INT_MIN / -1` (and
+`% -1`) in a contract/spec predicate raises a second
+named obligation unless the divisor is a const other
+than -1 or the numerator a const other than INT_MIN; the
+const/const form refuses by name. On the
+property/invariant surface the same corner wraps in
+bit-vector arithmetic (named totalization); the guard
+obligation covers division by zero wherever an
+obligation channel exists.
+
+Tier 2 (totality class + axiom surface, ruled
+2026-12-23): `#[never_panics]` (bare) on a
+`#[callee]`/`#[once]`/`#[commit]` method is a contract
+verdict leg: no fault of any obligation class the action
+raises — division by zero, overflow, slot/batch
+lifecycle, readiness/call fault, `assert!`, poison,
+loop-bound, and every other recorded class, including
+inlined helpers, guard evaluation, and bound callees
+charged to the containing action — under the method's
+`#[requires]` (callee) plus invariant and auto-invariant.
+It is discharged over the per-action fault attribution
+recorded at encoding; the action's own call legality
+(`attempt => ok`) is excluded from the query, so
+readiness of its calls is proved, not assumed by
+legality. A callee called while not ready does not run:
+that is the caller's call fault, charged to the caller
+action. Marking a callee does not claim the component's
+commit action; commit is marked separately. Pure helpers
+refuse the marker by name, as do arguments and duplicates.
+`#[total]` (bare) is `never_panics` plus a bounded-loop
+census: every loop in the body must be bounded by
+construction — const for-range with trip count, fixed
+iterator/batch cap, while with proven counter bound, or
+concrete unroll/break — and the census is listed in the
+verdict. This is not a general termination prover: an
+unbounded, data-dependent, dynamic-bound, or
+unproven-counter-bound loop in a `#[total]` body (or in a
+bound callee inlined into one) refuses by name at
+encoding. Composition follows the existing projection
+discipline: a caller may assume a callee's never_panics
+only conditional on its requires — the argument part is
+discharged at the call site, the state part is named
+residue — and the assumption is listed in the caller
+verdict; assuming never_panics alone does not prove the
+call was ready, which must come from the ensures
+projection. An internal bound callee's marker in a
+hierarchy top is discharged at its own component
+encoding; discharging it inside the top refuses by name,
+and its faults charge to the containing action there.
+
+`#[axiom]` (bare, or `#[axiom(name = "...")]` with a flat
+listing name; default name `<component>.<method>`) on a
+`#[callee]` contract assumes its `#[ensures]` without
+discharge. It is opt-in only and off by default; an axiom
+without an ensures predicate, or on a non-callee method,
+refuses by name. Every verdict depending on an axiom
+lists it: contract and caller summaries carry an
+unconditional `axioms [...]` listing (empty when none),
+an axiom-dependent verdict reads `assumed (axiom [...];
+ensures not discharged)` and is never counted proven,
+and the ensures leg (with its division guards) is named
+not-run with reason. Non-vacuity legs that do not assume
+the ensures — cover, requires-violable,
+ensures-nontrivial — still run. An axiom contract may
+also carry `#[never_panics]`/`#[total]`, and a second
+proven contract on the same method discharges normally;
+both are listed at composition sites, and only the
+assumed part is unproven. Corpus use is none by default:
+the demonstration is a blackbox/FFI-shaped fixture, and
+no corpus verdict gains an axiom dependency.

@@ -4,7 +4,7 @@ Ratchet advances one tooth per cycle and cannot slip backward. The design
 began from an investigation of Anthropic's Rattle and is built on plain Rust.
 
 Prototype implementation of the Ratchet CL spec (docs/SPEC.md in this repo,
-v0.11, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
+v0.18, §12: plain Rust base, no Rattle, no rustc fork). Attribute proc macros +
 syntactic summary derivation + elaborator with ambiguity rejection + tick simulator
 + FST waveform tracing (§9.1).
 
@@ -32,6 +32,7 @@ compiler/check-fixtures.sh   # driver rejection/acceptance fixtures
 ```
 
 Agents writing CL models: see `skills/ratchet-cl-modeling/SKILL.md`.
+Agents writing UVM-style tests: see `skills/ratchet-uvm-verify/SKILL.md`.
 
 ## Using Ratchet from a model crate
 
@@ -96,10 +97,18 @@ path/to/ratchet/compiler/check.sh --manifest-path Cargo.toml
   (rustc_private, pinned nightly-2026-12-22 in
   `compiler/rust-toolchain.toml`), `check.sh` (run it over a model
   crate), `check-fixtures.sh` + `fixtures/` (rejection fixtures).
-  `docs/SPEC.md` — the language spec (v0.13). `docs/SV_EXPLORATION.md` —
+  `docs/SPEC.md` — the language spec (v0.18). `docs/SV_EXPLORATION.md` —
   SystemVerilog generation: synthesizable subset, lowering, D1–D10 rulings.
 - `skills/ratchet-cl-modeling/SKILL.md` — modeling skill for agents writing
   CL models with Ratchet.
+- `skills/ratchet-uvm-verify/SKILL.md` — UVM-style verification skill
+  (ratchet-verify: agents, sequences, scoreboards, coverage, CRG, RAL),
+  with detailed references under `skills/ratchet-uvm-verify/references/`.
+- `crates/ratchet-kdb` — KDB design-database emitter for WHAT
+  integration (TODO 4, `docs/KDB.md`): hierarchy, signals, and
+  field-level driver relations from a live elaborated `Sim` (via the
+  `ratchet::design` snapshot export), naming-identical to the FST
+  trace; dependency-free protobuf + raw-block zstd encoding.
 - `crates/ratchet-stdlib` — §7 `BypassQueueCL`/`PipeQueueCL`/`NormalQueueCL`,
   `DelayPipeDeqCL<D>`/`DelayPipeDeq0CL`, `DelayPipeSendCL<D>`/`DelayPipeSend0CL`,
   `ArbiterCL<N>` (fixed-priority + round-robin over indexed family `recv[i]`),

@@ -1,13 +1,15 @@
 //! Cache replacement policies and the tagged reorder queue
 //! translated from Rocket Chip `freechips.rocketchip.util`
 //! (library translation tranche item 12): `PseudoLRU`,
-//! `TrueLRU`, and the CAM form of `ReorderQueue`.
+//! `TrueLRU`, the set-indexed `SeqPLRU` and `SetAssocLRU`
+//! wrappers, and the CAM form of `ReorderQueue`.
 //!
 //! # Attribution and licensing (file level; not blanket MIT-OR-Apache)
 //!
 //! Translated from Rocket Chip
 //! `src/main/scala/util/Replacement.scala` (`PseudoLRU`,
-//! `TrueLRU`) and `src/main/scala/util/ReorderQueue.scala`
+//! `TrueLRU`, `SeqPLRU`, `SetAssocLRU`) and
+//! `src/main/scala/util/ReorderQueue.scala`
 //! (CAM branch), revision
 //! `052ab7b5bfc43d21022399bdb3561874286a3eaa` (both files carry
 //! `See LICENSE.Berkeley for license details` and
@@ -66,6 +68,10 @@
 //!   multi-touch `access(Seq[Valid[UInt]])` form is the fold
 //!   of `pure::*_next` over the valid touches in order, as
 //!   upstream `get_next_state(state, touch_ways)` defines it.
+//!   Ready class E under this mapping: no ready signal
+//!   upstream to mask — `access` is always accepted once per
+//!   cycle and `way()`/`state_read()` read registered state,
+//!   cycle-exact.
 //! - `touch` is truncated to `ceil(log2(ways))` bits, as
 //!   upstream (`get_next_state` pads/extracts to that width).
 //!   Out-of-range touches (`ways <= touch < 2^ceil(log2(ways))`,
@@ -83,11 +89,84 @@
 //!   TrueLRU `ways <= 8` (28 state bits); `construct` asserts.
 //!   `ways = 1` is degenerate (zero state bits, victim always
 //!   0, access is a no-op), matching upstream.
-//! - Not translated: `RandomReplacement` (LFSR policy),
-//!   `SeqPLRU`/`SetAssocLRU` set-indexed wrappers (embed the
-//!   pure helpers over a per-set state array instead; the
-//!   `SyncReadMem` read timing of `SeqPLRU` is a memory
-//!   contract, not a policy contract).
+//! - Not translated: `RandomReplacement` / `SeqRandom`
+//!   (LFSR policies).
+//!
+//! # Set-indexed wrappers: `SeqPlruCL` and `SetAssocLruCL`
+//!
+//! `SeqPlruCL<SETS, WAYS>` is upstream `SeqPLRU(n_sets,
+//! n_ways)`: per-set PLRU state in a synchronous-read memory,
+//! one read port and one write port, E-class under the
+//! mapping below (ready is one call per callee per cycle;
+//! there is no other ready upstream).
+//!
+//! - `access(set)` presents the read address in cycle N;
+//!   the read data (`current_state()`, upstream
+//!   `current_state`) and `way()` (upstream `way`, the PLRU
+//!   victim of `current_state`) are valid from cycle N+1
+//!   and hold until the next `access` lands. `way()` in
+//!   the access cycle still reflects the previous read.
+//!   Before any `access`, `current_state` is zero.
+//! - `update(SeqPlruUpdate { valid, hit, set, way })` is
+//!   upstream `update(valid, hit, set, way)`: when `valid`,
+//!   `state[set] := plru_next(current_state, hit ? way :
+//!   way())` at the cycle edge. Note the next state is
+//!   computed from `current_state` (the last read), not
+//!   from `state[set]` re-read: the caller is expected to
+//!   `access(set)` in an earlier cycle and `update` for
+//!   that set while `current_state` holds its state, as
+//!   upstream. `valid = false` writes nothing (the call
+//!   still occupies the cycle's one update slot).
+//! - Read-under-write hazard, preserved not fixed: an
+//!   `access(set)` in the same cycle as an `update` writing
+//!   the same set captures the *pre-write* state
+//!   (`SyncReadMem` read-under-write = old; no bypass), so
+//!   back-to-back same-set accesses see stale state and a
+//!   second update computed from it overwrites (loses) the
+//!   first update. This is upstream semantics; a parent
+//!   that needs the fresh state must space same-set
+//!   accesses or bypass itself.
+//! - Reset refinement: upstream the state memory is
+//!   uninitialized (contents undefined until each set's
+//!   first update). Here every set resets to zero, the
+//!   `RegInit(0)` value of the single-set and `SetAssocLRU`
+//!   forms; equivalence is stated under that refinement.
+//! - `set` must be `< SETS` (asserted; for `update`, only
+//!   when `valid`). Upstream the address is
+//!   `ceil(log2(n_sets))` bits and out-of-range values are
+//!   a decode don't-care. `WAYS` caps as `PseudoLruCL`.
+//!
+//! `SetAssocLruCL<SETS, WAYS, PLRU, LANES>` is upstream
+//! `SetAssocLRU(n_sets, n_ways, policy)`: per-set state in
+//! a register vector (reset zero, as upstream `RegInit`),
+//! `PLRU = true` for `"plru"`, `false` for `"lru"`
+//! (`TrueLRU`, so `WAYS <= 8` then; `WAYS <= 32` for PLRU).
+//! E-class under the mapping below.
+//!
+//! - `way(set)` is combinational from the registered
+//!   per-set state (upstream `way(set)`): an access in
+//!   cycle N is visible to `way(set)` from cycle N+1, and
+//!   `way(set)` in the access cycle returns the pre-access
+//!   victim. `state_read(set)` exposes the packed per-set
+//!   state (observation query; upstream has no such port).
+//! - `access(SetAssocAccess { set, touch_way })` is the
+//!   single-touch form (upstream `access(set, touch_way)`).
+//! - `access_lane(idx, Option<SetAssocAccess>)`, a family
+//!   of `LANES` callees, is the simultaneous form
+//!   (upstream `access(sets, touch_ways)` with
+//!   `LANES = sets.size`): lane `idx` presents
+//!   `Some({set, touch_way})` for a valid touch or `None`
+//!   for an invalid lane. Per set, the valid touches
+//!   targeting it fold in lane order over that set's state
+//!   (upstream per-set `get_next_state(state, set_touch_ways)`
+//!   fold); sets with no valid touch are unchanged, and
+//!   several lanes may target the same set in one cycle.
+//! - The two access forms are alternatives upstream; if
+//!   both are presented in one cycle here, the pinned
+//!   order is single access first, then the lane fold
+//!   (upstream order would depend on parent call order).
+//!   One `access` and one call per lane per cycle; a
+//!   second call is not ready. `set < SETS` asserted.
 //!
 //! # ReorderQueue CAM: interface mapping and pinned order
 //!
@@ -168,6 +247,18 @@
 //!   replayed exactly, ready included (this block is E class
 //!   under the mapping above). Randomized tests cross-check a
 //!   golden slot model in the test file, quirk included.
+//! - Set-indexed wrappers: directed tests pin the
+//!   `SeqPLRU` read latency, hold, hit/miss update, and
+//!   same-set read-under-write stale hazard (including the
+//!   lost first update), and the `SetAssocLRU` pre-access
+//!   victim, same-set lane fold order, and invalid lanes,
+//!   for both policies; randomized tests cross-check
+//!   independent golden models of the contracts above
+//!   (built on the SV-verified pure helpers) over
+//!   non-power-of-two set/way counts, with schedule-seed
+//!   invariance. No separate firtool fixture: the wrappers
+//!   add only the memory/register-vector timing stated
+//!   above around the already-replayed policy functions.
 //! - Formal (2026-12-22, yosys 0.72 / sby / smtbmc+bitwuzla):
 //!   the CL components emitted to SV by ratchet-sv were
 //!   mitered against the firtool SV above (reset held two
@@ -180,6 +271,25 @@
 //!   formal-only debug ports on copies of both sides).
 
 use ratchet::{cl_component, cl_impl, Bits, ClTrace, Pending, Poison, TraceValue};
+
+/// `SeqPlruCL` update beat (upstream
+/// `update(valid, hit, set, way)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SeqPlruUpdate {
+    pub valid: bool,
+    pub hit: bool,
+    pub set: u32,
+    pub way: u32,
+}
+
+/// `SetAssocLruCL` access beat (upstream
+/// `access(set, touch_way)`; one lane of the simultaneous
+/// form is `Option<SetAssocAccess>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SetAssocAccess {
+    pub set: u32,
+    pub touch_way: u32,
+}
 
 /// `ReorderQueueCamCL` enqueue beat (upstream
 /// `ReorderQueueWrite { data, tag }`).
@@ -546,6 +656,238 @@ impl<const WAYS: usize> TrueLruCL<WAYS> {
         if self.req.valid() {
             let touch = self.req.consume();
             self.state = pure::lru_next::<WAYS>(self.state, touch);
+        }
+    }
+}
+
+// ============================ SeqPLRU / SetAssocLRU ============================
+
+/// Rocket Chip `SeqPLRU(SETS, WAYS)`: per-set PLRU state in
+/// a synchronous-read memory. `access(set)` in cycle N makes
+/// `current_state()` / `way()` reflect that set from cycle
+/// N+1; `update(..)` writes `plru_next(current_state, ..)`
+/// back. Same-set read-under-write returns the pre-write
+/// state (stale hazard preserved). E-class under the
+/// module-doc mapping, zero reset refinement included.
+#[cl_component(synth)]
+pub struct SeqPlruCL<const SETS: usize, const WAYS: usize> {
+    #[state(default = [Bits::<32>::ZERO; SETS])]
+    pub state: [Bits<32>; SETS],
+    /// Registered read data (upstream `current_state`).
+    #[state(default = Bits::<32>::ZERO)]
+    pub cur_state: Bits<32>,
+    #[pending]
+    pub access_req: Pending<u32>,
+    #[pending]
+    pub update_req: Pending<SeqPlruUpdate>,
+}
+
+impl<const SETS: usize, const WAYS: usize> SeqPlruCL<SETS, WAYS> {
+    pub fn construct() -> Self {
+        assert!(SETS >= 1, "SeqPlruCL requires SETS >= 1");
+        assert!(
+            WAYS >= 1 && WAYS <= 32,
+            "SeqPlruCL requires 1 <= WAYS <= 32"
+        );
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SETS: usize, const WAYS: usize> SeqPlruCL<SETS, WAYS> {
+    /// Present the read set (upstream `access(set)`); the
+    /// state lands in `current_state()` at the cycle edge.
+    #[callee]
+    pub fn access(&mut self, set: u32) {
+        assert!((set as usize) < SETS, "SeqPlruCL access set out of range");
+        self.access_req.set(set);
+    }
+
+    /// Write back the updated state (upstream
+    /// `update(valid, hit, set, way)`): on `valid`,
+    /// `state[set] := plru_next(current_state, hit ? way :
+    /// way())` at the cycle edge.
+    #[callee]
+    pub fn update(&mut self, msg: SeqPlruUpdate) {
+        if msg.valid {
+            assert!(
+                (msg.set as usize) < SETS,
+                "SeqPlruCL update set out of range"
+            );
+        }
+        self.update_req.set(msg);
+    }
+
+    /// Victim way of the last-read state (upstream `way`).
+    #[callee]
+    pub fn way(&self) -> u32 {
+        pure::plru_way::<WAYS>(self.cur_state)
+    }
+
+    /// Last-read packed state (upstream `current_state`).
+    #[callee]
+    pub fn current_state(&self) -> Bits<32> {
+        self.cur_state
+    }
+
+    #[commit]
+    pub fn up_state(&mut self) {
+        // Capture the read data from the pre-edge memory
+        // first: a same-cycle update writing the read set
+        // is not bypassed (read-under-write = old), the
+        // upstream SyncReadMem hazard.
+        let mut captured: Option<Bits<32>> = None;
+        if self.access_req.valid() {
+            let set = self.access_req.consume();
+            captured = Some(self.state[set as usize]);
+        }
+        if self.update_req.valid() {
+            let msg = self.update_req.consume();
+            if msg.valid {
+                let touch = if msg.hit {
+                    msg.way
+                } else {
+                    pure::plru_way::<WAYS>(self.cur_state)
+                };
+                self.state[msg.set as usize] = pure::plru_next::<WAYS>(self.cur_state, touch);
+            }
+        }
+        if let Some(v) = captured {
+            self.cur_state = v;
+        }
+    }
+}
+
+/// Rocket Chip `SetAssocLRU(SETS, WAYS, policy)`: per-set
+/// state in a register vector, combinational `way(set)`,
+/// single access plus a `LANES`-wide simultaneous access
+/// family (per-set fold in lane order). `PLRU = true` is
+/// `"plru"`, `false` is `"lru"` (TrueLRU). E-class under
+/// the module-doc mapping.
+#[cl_component(synth)]
+pub struct SetAssocLruCL<const SETS: usize, const WAYS: usize, const PLRU: bool, const LANES: usize>
+{
+    #[state(default = [Bits::<32>::ZERO; SETS])]
+    pub state: [Bits<32>; SETS],
+    #[pending]
+    pub access_req: Pending<SetAssocAccess>,
+    #[pending(vis = bypass)]
+    pub lane_req: Vec<Pending<Option<SetAssocAccess>>>,
+}
+
+impl<const SETS: usize, const WAYS: usize, const PLRU: bool, const LANES: usize>
+    SetAssocLruCL<SETS, WAYS, PLRU, LANES>
+{
+    pub fn construct() -> Self {
+        assert!(SETS >= 1, "SetAssocLruCL requires SETS >= 1");
+        assert!(LANES >= 1, "SetAssocLruCL requires LANES >= 1");
+        assert!(
+            WAYS >= 1 && (if PLRU { WAYS <= 32 } else { WAYS <= 8 }),
+            "SetAssocLruCL requires 1 <= WAYS <= 32 (plru) / 8 (lru)"
+        );
+        let mut s = Self::cl_new();
+        s.lane_req = (0..LANES).map(|_| Pending::new()).collect();
+        s
+    }
+}
+
+#[cl_impl]
+impl<const SETS: usize, const WAYS: usize, const PLRU: bool, const LANES: usize>
+    SetAssocLruCL<SETS, WAYS, PLRU, LANES>
+{
+    /// Single touch (upstream `access(set, touch_way)`);
+    /// lands at the cycle edge.
+    #[callee]
+    pub fn access(&mut self, msg: SetAssocAccess) {
+        assert!(
+            (msg.set as usize) < SETS,
+            "SetAssocLruCL access set out of range"
+        );
+        self.access_req.set(msg);
+    }
+
+    /// One lane of the simultaneous access (upstream
+    /// `access(sets, touch_ways)`): `Some` is a valid
+    /// touch, `None` an invalid lane. Per set, valid
+    /// touches fold in lane order at the cycle edge.
+    #[callee(family, vis = bypass)]
+    pub fn access_lane(&mut self, idx: usize, msg: Option<SetAssocAccess>) {
+        if let Some(m) = msg {
+            assert!(
+                (m.set as usize) < SETS,
+                "SetAssocLruCL access_lane set out of range"
+            );
+        }
+        self.lane_req[idx].set(msg);
+    }
+
+    /// Combinational victim of `set` (upstream `way(set)`).
+    #[callee]
+    pub fn way(&self, set: u32) -> u32 {
+        assert!((set as usize) < SETS, "SetAssocLruCL way set out of range");
+        if PLRU {
+            pure::plru_way::<WAYS>(self.state[set as usize])
+        } else {
+            pure::lru_way::<WAYS>(self.state[set as usize])
+        }
+    }
+
+    /// Packed state of `set` (observation query).
+    #[callee]
+    pub fn state_read(&self, set: u32) -> Bits<32> {
+        assert!(
+            (set as usize) < SETS,
+            "SetAssocLruCL state_read set out of range"
+        );
+        self.state[set as usize]
+    }
+
+    #[commit]
+    pub fn up_state(&mut self) {
+        // Per set: fold the single access (pinned first,
+        // see module docs), then the valid lane touches
+        // targeting the set in lane order, over the
+        // pre-edge state; untouched sets keep their state.
+        let mut s = 0usize;
+        while s < SETS {
+            let mut next = self.state[s];
+            if self.access_req.valid() {
+                let msg = self.access_req.peek();
+                if msg.set as usize == s {
+                    next = if PLRU {
+                        pure::plru_next::<WAYS>(next, msg.touch_way)
+                    } else {
+                        pure::lru_next::<WAYS>(next, msg.touch_way)
+                    };
+                }
+            }
+            let mut lane = 0usize;
+            while lane < LANES {
+                if self.lane_req[lane].valid() {
+                    if let Some(msg) = self.lane_req[lane].peek() {
+                        if msg.set as usize == s {
+                            next = if PLRU {
+                                pure::plru_next::<WAYS>(next, msg.touch_way)
+                            } else {
+                                pure::lru_next::<WAYS>(next, msg.touch_way)
+                            };
+                        }
+                    }
+                }
+                lane = lane.wrapping_add(1);
+            }
+            self.state[s] = next;
+            s = s.wrapping_add(1);
+        }
+        if self.access_req.valid() {
+            self.access_req.consume();
+        }
+        let mut lane = 0usize;
+        while lane < LANES {
+            if self.lane_req[lane].valid() {
+                self.lane_req[lane].consume();
+            }
+            lane = lane.wrapping_add(1);
         }
     }
 }

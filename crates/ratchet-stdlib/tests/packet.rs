@@ -984,6 +984,105 @@ fn packet_fifo_randomized_golden() {
 }
 
 #[test]
+fn packet_fifo_depth0_never_ready_never_valid() {
+    // PAYLOAD_DEPTH = 0 upstream is a wire gated by the
+    // param FIFO: source.valid (param readable) resets 0,
+    // the wire ready is source.valid & source.ready, and
+    // the param enqueue is qualified by the wire ready, so
+    // the param FIFO can never fill and no beat ever
+    // transfers (module docs). Directed: hold a
+    // single-beat packet, then a multi-beat packet, with
+    // the consumer always ready; nothing is ever accepted
+    // or presented, for every param depth / buffered.
+    fn directed<const PAD: usize, const BUF: bool>() {
+        let mut h = PfH::<0, PAD, BUF>::new(None);
+        for cyc in 0..10 {
+            let o = h.cycle(Some(beat(true, true, 0xA0 + cyc, 7)), true);
+            assert_eq!(
+                (o.ready, o.accepted, o.peek, o.deq),
+                (false, false, None, None),
+                "PAD={PAD} BUF={BUF} single-beat cycle {cyc}"
+            );
+        }
+        for cyc in 0..10 {
+            let last = cyc == 9;
+            let o = h.cycle(Some(beat(cyc == 0, last, 0xB0 + cyc, 9)), true);
+            assert_eq!(
+                (o.ready, o.accepted, o.peek, o.deq),
+                (false, false, None, None),
+                "PAD={PAD} BUF={BUF} multi-beat cycle {cyc}"
+            );
+        }
+    }
+    directed::<0, false>();
+    directed::<0, true>();
+    directed::<2, false>();
+    directed::<2, true>();
+
+    // Levels stay 0.
+    let mut sim = Sim::new();
+    let comp = sim.add(PacketFifoCL::<u64, u64, 0, 2, true>::construct());
+    let mut enq = Caller::unbound();
+    bind(
+        &mut enq,
+        &comp,
+        PacketFifoCL::<u64, u64, 0, 2, true>::enq_ref(),
+    );
+    let mut pay_level = Caller::unbound();
+    bind(
+        &mut pay_level,
+        &comp,
+        PacketFifoCL::<u64, u64, 0, 2, true>::payload_level_ref(),
+    );
+    let mut param_level = Caller::unbound();
+    bind(
+        &mut param_level,
+        &comp,
+        PacketFifoCL::<u64, u64, 0, 2, true>::param_level_query_ref(),
+    );
+    sim.declare_external(&enq);
+    sim.declare_external(&pay_level);
+    sim.declare_external(&param_level);
+    sim.elaborate().expect("elaborate depth-0 packet fifo");
+    for cyc in 0..5 {
+        sim.tick_with(|| {
+            assert!(!enq.rdy(), "depth-0 enq never ready");
+            assert!(enq.try_call(beat(true, true, cyc, 1)).is_none());
+            assert_eq!(pay_level.try_call(()), Some(0));
+            assert_eq!(param_level.try_call(()), Some(0));
+        });
+    }
+}
+
+#[test]
+fn packet_fifo_depth0_randomized_golden() {
+    // Golden model is the upstream-equation invariant:
+    // ready = peek = deq = absent on every cycle, whatever
+    // valid/ready/framing pattern is presented.
+    fn run<const PAD: usize, const BUF: bool>(seed: u64) {
+        let mut h = PfH::<0, PAD, BUF>::new(None);
+        let mut rng = Lcg(seed);
+        for cyc in 0..300u64 {
+            let valid = if rng.pct(75) {
+                Some(beat(rng.pct(30), rng.pct(30), cyc, rng.below(16)))
+            } else {
+                None
+            };
+            let o = h.cycle(valid, rng.pct(60));
+            assert_eq!(
+                (o.ready, o.accepted, o.peek, o.deq),
+                (false, false, None, None),
+                "PAD={PAD} BUF={BUF} seed {seed} cycle {cyc}"
+            );
+        }
+    }
+    run::<0, false>(1);
+    run::<0, true>(42);
+    run::<1, false>(7);
+    run::<3, true>(99);
+}
+
+#[test]
 fn sched_seed_invariant() {
     let run_arb = |seed: Option<u64>| -> Vec<ArbObs> {
         let mut h = ArbH::new(seed);

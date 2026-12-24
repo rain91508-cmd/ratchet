@@ -89,7 +89,11 @@
 //! # `prim_fifo_sync` contract (E for `DEPTH >= 1`)
 //!
 //! `PrimFifoSyncCL<W, DEPTH, PASS, OUTPUT_ZERO, SECURE>` maps
-//! `Width/Pass/Depth/OutputZeroIfEmpty/Secure` in order.
+//! upstream `Width` to `W`, `Depth` to `DEPTH`, `Pass` to
+//! `PASS`, `OutputZeroIfEmpty` to `OUTPUT_ZERO`, and `Secure`
+//! to `SECURE`. Note the declared order puts `DEPTH` before
+//! `PASS`, unlike the upstream parameter order
+//! (`Width/Pass/Depth/OutputZeroIfEmpty/Secure`).
 //! `NeverClears` is not a parameter: it only asserts `clr_i`
 //! stays low, so tying `clr()` unused is the same design.
 //!
@@ -203,7 +207,23 @@
 //! directly. Result at landing: formal proofs pass, replay
 //! and golden-model tests pass in debug and release.
 
-use ratchet::{cl_component, cl_impl, Bits, Pending, PendingBatch, Poison, TraceValue};
+use ratchet::{cl_component, cl_impl, spec, Bits, Pending, PendingBatch, Poison, TraceValue};
+
+// Tier 1 spec helpers (formal contract reuse).
+#[spec]
+pub fn fifo_has_room(count: u32, cap: u32) -> bool {
+    count < cap
+}
+
+#[spec]
+pub fn batch_has_room(len: i64) -> bool {
+    len < 1
+}
+
+#[spec]
+pub fn batch_grew(pre_len: i64, post_len: i64) -> bool {
+    post_len == pre_len + 1
+}
 
 /// PULP `cc_fifo` with `FallThrough = 0`. See module documentation.
 #[cl_component(synth)]
@@ -238,8 +258,9 @@ impl<T: Copy + TraceValue + 'static, const DEPTH: usize> CcFifoCL<T, DEPTH> {
     // does NOT make a full FIFO writable (upstream
     // `full_o = status_cnt_q == Depth`).
     #[callee(rdy = self.count < DEPTH as u32, vis = pipe)]
-    #[requires(self.count < DEPTH as u32 && self.push_batch.len() < 1)]
-    #[ensures(ok && post(self.push_batch.len()) == self.push_batch.len() + 1)]
+    #[total]
+    #[requires(fifo_has_room(self.count, DEPTH as u32) && batch_has_room(self.push_batch.len()))]
+    #[ensures(ok && batch_grew(self.push_batch.len(), post(self.push_batch.len())))]
     pub fn enq(&mut self, msg: T) {
         self.push_batch.push(msg);
     }

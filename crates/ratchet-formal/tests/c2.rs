@@ -42,10 +42,14 @@ fn c2_g1_contract_discharge_corpus() {
     if !solver_gate("c2_g1_contract_discharge_corpus") {
         return;
     }
+    // BypassQueue enq/deq are #[total] (Tier 2 totality):
+    // discharge under the strengthened invariant (ghost
+    // history equation + occupied-entry initialization).
+    let bypass_inv = bypass_queue_totality_invariant(4);
     // (component, method, invariant)
     let cases: Vec<(&str, &str, Option<Expr>)> = vec![
-        ("BypassQueueCL", "enq", Some(bypass_queue_invariant(4))),
-        ("BypassQueueCL", "deq", Some(bypass_queue_invariant(4))),
+        ("BypassQueueCL", "enq", Some(bypass_inv.clone())),
+        ("BypassQueueCL", "deq", Some(bypass_inv)),
         ("PipeValidCL", "enq", None),
         ("PipeValidCL", "deq", None),
         ("PipeReadyCL", "enq", None),
@@ -104,14 +108,20 @@ fn c2_g1_contract_surface_refusals() {
         .err()
         .expect("ok in requires must refuse");
     assert!(e.contains("ok"), "{e}");
-    // Division: out of fragment, named.
-    let e = encode(
+    // Tier 2 division: const divisor admitted; const-zero
+    // divisor refuses by name.
+    encode(
         &[&base("#[ensures(v / 2 == 1)]")],
         &EncodeConfig::new("PlantCL"),
     )
+    .expect("const-divisor division admitted (Tier 2)");
+    let e = encode(
+        &[&base("#[ensures(v / 0 == 1)]")],
+        &EncodeConfig::new("PlantCL"),
+    )
     .err()
-    .expect("division must refuse");
-    assert!(e.contains("division"), "{e}");
+    .expect("const-zero division must refuse");
+    assert!(e.contains("division by const zero"), "{e}");
     // Contract on a once block: named refusal.
     let src = "use ratchet::{cl_component, cl_impl, Pending};
         #[cl_component(synth)]

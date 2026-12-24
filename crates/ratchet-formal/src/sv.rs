@@ -17,15 +17,30 @@
 //!   silently shift its meaning.)
 //! - a callee input leaf `<m>_called`: the fire condition
 //!   `<m>_valid && <m>_ready` (combinational).
-//! - a callee argument leaf `<m>_arg0` (scalar): `<m>_arg`.
-//! - a callee return leaf `<m>_ret` (scalar): `<m>_ret`.
+//! - a callee argument leaf `<m>_arg0<suffix>`: the leaf's
+//!   slice of the packed `<m>_arg` port (packed-slice
+//!   binding over the emitter's `PortGroup::arg_slices`
+//!   table; a scalar argument is the whole port).
+//! - a callee return leaf `<m>_ret<suffix>`: its slice of
+//!   `<m>_ret`.
 //! - a caller-environment ok leaf `<f>_site<k>_ok`:
 //!   the caller port group's `<prefix>_ready` input.
-//! - a caller return leaf (scalar): `<prefix>_ret` input.
+//! - a caller return leaf `<f>_site<k>_ret<suffix>`: its
+//!   slice of the `<prefix>_ret` input.
 //!
-//! Refused by name: composite (struct/enum/Option/array)
-//! argument/return leaves (packed-slice binding is not yet
-//! generated), leaves with no version signal and no port
+//! Packed layout is the emitter's (struct/tuple/option
+//! MSB-first in declaration order, array element 0 at the
+//! LSB end, enum tag above right-aligned variant payloads);
+//! the formal census leaf may be wider than its slice
+//! (8-bit enum tag, widened integer fields) and truncates
+//! to it. An enum *payload* leaf binds only under its tag,
+//! so it refuses by name here (the tag leaf binds); the
+//! refinement miter compares payload slices under the tag
+//! condition instead.
+//!
+//! Refused by name: enum payload leaves, composite leaves
+//! whose emission carries no slice table (no
+//! `expose_versions`), leaves with no version signal and no port
 //! (plain config fields, blackbox state), state leaves
 //! whose `v` phase or observation port is absent
 //! (emission without `expose_versions`), and unknown leaves.
@@ -48,7 +63,7 @@
 use crate::encode::Encoded;
 use crate::prop::{NamedProp, Prop, PropKind};
 use crate::smt::{Expr, Sort};
-use ratchet_sv::{LeafClass, PortGroup, PortKind, VersionSignal};
+use ratchet_sv::{LeafClass, PortGroup, PortKind, PortSlice, VersionSignal};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -109,10 +124,13 @@ fn width_adjust(expr: &str, from: u32, to: u32) -> String {
         expr.to_string()
     } else if from < to {
         format!("{{{}'b0, {expr}}}", to - from)
-    } else if to == 1 {
-        format!("{expr}[0]")
     } else {
-        format!("{expr}[{}:0]", to - 1)
+        // Mask form: part-select on a compound operand is
+        // not accepted by yosys. The masked value equals the
+        // truncation; surrounding width bookkeeping stays
+        // value-correct (masked high bits are zero).
+        let mask = if to >= 128 { u128::MAX } else { (1u128 << to) - 1 };
+        format!("({expr} & {from}'h{mask:x})")
     }
 }
 
@@ -121,6 +139,394 @@ fn sort_width(sort: Sort) -> Option<u32> {
         Sort::Bool => Some(1),
         Sort::Bv(w) => Some(w),
         Sort::Int => None,
+    }
+}
+
+
+// ===================== packed-slice binding =====================
+//
+// A composite arg/ret value crosses the SV boundary as one
+// packed port; the formal side carries it as census leaves
+// keyed by suffix. The emitter's slice table
+// (`PortGroup::arg_slices` / `ret_slices`, populated under
+// `expose_versions`) says where each leaf sits in the port.
+// Packing (environment leaves -> DUT port) and slice
+// comparison (DUT port vs computed leaves) are generated
+// from that one table; the layout itself is gated
+// differentially against simulator field values, so a
+// wrong-but-consistent table cannot pass silently.
+
+/// One census leaf of a packed value: suffix, SV expression
+/// for its value, and its formal width in bits. The leaf
+/// may be wider than its port slice (truncation, e.g. the
+/// 8-bit enum tag); narrower refuses by name (the extension
+/// sign is not in the census).
+#[derive(Clone, Debug)]
+pub struct PackedLeaf {
+    pub suffix: String,
+    pub expr: String,
+    pub width: u32,
+}
+
+/// Result of packing census leaves into a port expression.
+#[derive(Clone, Debug)]
+pub struct PackedBinding {
+    /// Packed port value, exactly the port width.
+    pub expr: String,
+    /// Representability assumptions on the environment
+    /// leaves (enum tag below the variant count; a
+    /// single-variant tag leaf is 0). The environment
+    /// supplies CL values, whose tags are in range by
+    /// construction; without this the truncated tag bits
+    /// would alias an out-of-range census tag onto a
+    /// variant the reference does not select.
+    pub assumptions: Vec<String>,
+}
+
+fn is_simple_ident(expr: &str) -> bool {
+    !expr.is_empty()
+        && expr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !expr.chars().next().unwrap().is_ascii_digit()
+}
+
+/// Enum payload conditions in a leaf suffix: each
+/// `.v<variant>.` segment contributes (tag suffix, variant).
+/// A payload leaf is only the packed value while every
+/// enclosing tag selects its variant.
+fn enum_conditions(suffix: &str) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let mut rest = suffix;
+    let mut base = String::new();
+    while let Some(pos) = rest.find(".v") {
+        let after = &rest[pos + 2..];
+        let digits: usize = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || !after[digits..].starts_with('.') {
+            base.push_str(&rest[..pos + 2]);
+            rest = &rest[pos + 2..];
+            continue;
+        }
+        let variant: u32 = after[..digits].parse().unwrap();
+        out.push((format!("{base}{}.tag", &rest[..pos]), variant));
+        base.push_str(&rest[..pos + 2 + digits]);
+        rest = &rest[pos + 2 + digits..];
+    }
+    out
+}
+
+/// Option payload conditions in a leaf suffix: each
+/// `.value` segment contributes the sibling `.is_some`
+/// suffix. A value leaf is only the packed value while
+/// every enclosing Option is present; when absent the
+/// packed bits are stale (not CL-observable), mirroring
+/// the enum payload rule. A struct field spelled `value`
+/// has no sibling `is_some` leaf and is not guarded
+/// (checked at the use site).
+fn option_conditions(suffix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = suffix;
+    let mut base = String::new();
+    while let Some(pos) = rest.find(".value") {
+        let after = &rest[pos + 6..];
+        if after.is_empty() || after.starts_with('.') || after.starts_with('[') {
+            out.push(format!("{}{}.is_some", base, &rest[..pos]));
+            base.push_str(&rest[..pos + 6]);
+            rest = &rest[pos + 6..];
+        } else {
+            base.push_str(&rest[..pos + 6]);
+            rest = &rest[pos + 6..];
+        }
+    }
+    out
+}
+
+/// Match census leaves to port slices. Returns matched
+/// (slice, leaf) pairs and leaves with no slice (only a
+/// single-variant enum tag leaf, which occupies no bits).
+fn match_slices<'a>(
+    ctx: &str,
+    slices: &'a [PortSlice],
+    port_width: u32,
+    leaves: &'a [PackedLeaf],
+) -> Result<(Vec<(&'a PortSlice, &'a PackedLeaf)>, Vec<&'a PackedLeaf>), String> {
+    if port_width > 0 && slices.is_empty() {
+        return Err(format!(
+            "{ctx}: packed port of {port_width} bits has no slice table              (emission without expose_versions; packed-slice binding refused by name)"
+        ));
+    }
+    let mut matched = Vec::new();
+    for slice in slices {
+        if slice.lo > slice.hi || slice.hi >= port_width.max(1) && port_width > 0 {
+            return Err(format!(
+                "{ctx}: slice `{}` [{}:{}] outside {port_width}-bit port (refused by name)",
+                slice.suffix, slice.hi, slice.lo
+            ));
+        }
+        let leaf = leaves
+            .iter()
+            .find(|l| l.suffix == slice.suffix)
+            .ok_or_else(|| {
+                format!(
+                    "{ctx}: port slice `{}` has no census leaf (packed-slice binding refused by name)",
+                    slice.suffix
+                )
+            })?;
+        if leaf.width < slice.width() {
+            return Err(format!(
+                "{ctx}: leaf `{}` width {} narrower than its port slice {}                  (extension sign unknown; packed-slice binding refused by name)",
+                leaf.suffix,
+                leaf.width,
+                slice.width()
+            ));
+        }
+        matched.push((slice, leaf));
+    }
+    let mut unmatched = Vec::new();
+    for leaf in leaves {
+        if !slices.iter().any(|sl| sl.suffix == leaf.suffix) {
+            if leaf.suffix == ".tag" || leaf.suffix.ends_with(".tag") {
+                unmatched.push(leaf);
+            } else {
+                return Err(format!(
+                    "{ctx}: census leaf `{}` has no port slice (packed-slice binding refused by name)",
+                    leaf.suffix
+                ));
+            }
+        }
+    }
+    Ok((matched, unmatched))
+}
+
+fn tag_leaf<'a>(leaves: &'a [PackedLeaf], suffix: &str) -> Option<&'a PackedLeaf> {
+    leaves.iter().find(|l| l.suffix == suffix)
+}
+
+/// Pack census leaves into the packed port expression.
+/// Leaf expressions must be simple identifiers (input
+/// wires); truncation to the slice width is a bit-select.
+pub fn pack_leaves(
+    ctx: &str,
+    slices: &[PortSlice],
+    port_width: u32,
+    leaves: &[PackedLeaf],
+) -> Result<PackedBinding, String> {
+    let (matched, unmatched) = match_slices(ctx, slices, port_width, leaves)?;
+    let mut assumptions = Vec::new();
+    for (slice, leaf) in &matched {
+        if slice.enum_variants > 0 {
+            assumptions.push(format!(
+                "({} < {}'d{})",
+                leaf.expr, leaf.width, slice.enum_variants
+            ));
+        }
+    }
+    for leaf in &unmatched {
+        assumptions.push(format!("({} == {}'d0)", leaf.expr, leaf.width));
+    }
+    if port_width == 0 {
+        return Ok(PackedBinding {
+            expr: "1'b0".to_string(),
+            assumptions,
+        });
+    }
+    for (_, leaf) in &matched {
+        if !is_simple_ident(&leaf.expr) {
+            return Err(format!(
+                "{ctx}: leaf `{}` expression `{}` is not a simple wire                  (packed-slice binding refused by name)",
+                leaf.suffix, leaf.expr
+            ));
+        }
+    }
+    let mut sorted = matched.clone();
+    sorted.sort_by_key(|(sl, _)| std::cmp::Reverse(sl.hi));
+    let overlaps = sorted.windows(2).any(|w| w[1].0.hi >= w[0].0.lo);
+    let expr = if !overlaps {
+        // Concatenation MSB-first, zero-filled gaps (enum
+        // payload padding above a shorter variant).
+        let mut parts: Vec<String> = Vec::new();
+        let mut next_hi = port_width;
+        for (slice, leaf) in &sorted {
+            if slice.hi + 1 < next_hi {
+                parts.push(format!("{}'b0", next_hi - slice.hi - 1));
+            }
+            let sw = slice.width();
+            if leaf.width == sw {
+                parts.push(leaf.expr.clone());
+            } else if sw == 1 {
+                parts.push(format!("{}[0]", leaf.expr));
+            } else {
+                parts.push(format!("{}[{}:0]", leaf.expr, sw - 1));
+            }
+            next_hi = slice.lo;
+        }
+        if next_hi > 0 {
+            parts.push(format!("{next_hi}'b0"));
+        }
+        if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            format!("{{{}}}", parts.join(", "))
+        }
+    } else {
+        // Overlapping slices are enum variant payloads
+        // overlaid right-aligned: select per bit under the
+        // tag condition. An overlap with no tag condition
+        // is not a shape this binding generates.
+        let mut bits: Vec<String> = Vec::new();
+        for bit in (0..port_width).rev() {
+            let mut terms: Vec<String> = Vec::new();
+            for (slice, leaf) in &matched {
+                if bit < slice.lo || bit > slice.hi {
+                    continue;
+                }
+                let leaf_bit = format!("{}[{}]", leaf.expr, bit - slice.lo);
+                let conds = enum_conditions(&slice.suffix);
+                if conds.is_empty() {
+                    terms.push(leaf_bit);
+                } else {
+                    let mut cond_parts = Vec::new();
+                    for (tag_suffix, variant) in &conds {
+                        let tag = tag_leaf(leaves, tag_suffix).ok_or_else(|| {
+                            format!(
+                                "{ctx}: enum payload slice `{}` has no tag leaf `{tag_suffix}` (refused by name)",
+                                slice.suffix
+                            )
+                        })?;
+                        cond_parts.push(format!(
+                            "({} == {}'d{variant})",
+                            tag.expr, tag.width
+                        ));
+                    }
+                    terms.push(format!(
+                        "({} ? {leaf_bit} : 1'b0)",
+                        cond_parts.join(" && ")
+                    ));
+                }
+            }
+            match terms.len() {
+                0 => bits.push("1'b0".to_string()),
+                1 => bits.push(terms.pop().unwrap()),
+                _ => {
+                    // At most one term may be unconditional.
+                    bits.push(format!("({})", terms.join(" | ")));
+                }
+            }
+        }
+        format!("{{{}}}", bits.join(", "))
+    };
+    Ok(PackedBinding { expr, assumptions })
+}
+
+/// Correspondence clauses comparing a packed DUT port
+/// against computed census leaves, one per slice. Enum
+/// payload slices compare only under their tag condition
+/// (inactive payload bits carry the active variant) and
+/// Option value slices only while the sibling `is_some`
+/// leaf is set (absent-Option bits are stale); padding
+/// bits above a shorter variant are unchecked (not
+/// CL-observable). A single-variant tag leaf, which has
+/// no slice, must be 0.
+pub fn slice_compare_clauses(
+    ctx: &str,
+    port_expr: &str,
+    slices: &[PortSlice],
+    port_width: u32,
+    leaves: &[PackedLeaf],
+) -> Result<Vec<String>, String> {
+    let (matched, unmatched) = match_slices(ctx, slices, port_width, leaves)?;
+    let mut clauses = Vec::new();
+    for (slice, leaf) in &matched {
+        let port_slice = if slice.lo == 0 && slice.hi + 1 == port_width {
+            port_expr.to_string()
+        } else if slice.hi == slice.lo {
+            format!("{port_expr}[{}]", slice.hi)
+        } else {
+            format!("{port_expr}[{}:{}]", slice.hi, slice.lo)
+        };
+        let eq = format!(
+            "({port_slice} == {})",
+            width_adjust(&leaf.expr, leaf.width, slice.width())
+        );
+        let conds = enum_conditions(&slice.suffix);
+        let mut guards = Vec::new();
+        for (tag_suffix, variant) in &conds {
+            let tag = tag_leaf(leaves, tag_suffix).ok_or_else(|| {
+                format!(
+                    "{ctx}: enum payload slice `{}` has no tag leaf `{tag_suffix}` (refused by name)",
+                    slice.suffix
+                )
+            })?;
+            guards.push(format!("({} != {}'d{variant})", tag.expr, tag.width));
+        }
+        for is_some_suffix in option_conditions(&slice.suffix) {
+            // Guard only when the sibling is_some leaf is
+            // part of this port's leaf set (a struct field
+            // spelled `value` has none and compares plainly).
+            if let Some(is_some) = leaves.iter().find(|l| l.suffix == is_some_suffix) {
+                guards.push(format!("({} == 1'b0)", is_some.expr));
+            }
+        }
+        if guards.is_empty() {
+            clauses.push(eq);
+        } else {
+            clauses.push(format!("({} || {eq})", guards.join(" || ")));
+        }
+    }
+    for leaf in &unmatched {
+        clauses.push(format!("({} == {}'d0)", leaf.expr, leaf.width));
+    }
+    Ok(clauses)
+}
+
+/// The slice expression for one leaf of a packed port, for
+/// property-leaf binding. Enum payload leaves refuse by
+/// name (exact only under their tag); a single-variant tag
+/// leaf binds to constant 0.
+pub fn packed_leaf_expr(
+    ctx: &str,
+    port_expr: &str,
+    slices: &[PortSlice],
+    port_width: u32,
+    suffix: &str,
+    leaf_width: u32,
+) -> Result<String, String> {
+    if !enum_conditions(suffix).is_empty() {
+        return Err(format!(
+            "{ctx}: enum payload leaf `{suffix}` is exact only under its tag              (packed-slice binding refused by name)"
+        ));
+    }
+    if port_width > 0 && slices.is_empty() {
+        return Err(format!(
+            "{ctx}: packed port of {port_width} bits has no slice table              (emission without expose_versions; packed-slice binding refused by name)"
+        ));
+    }
+    match slices.iter().find(|sl| sl.suffix == suffix) {
+        Some(slice) => {
+            if leaf_width < slice.width() {
+                return Err(format!(
+                    "{ctx}: leaf `{suffix}` width {leaf_width} narrower than its port slice {}                      (extension sign unknown; packed-slice binding refused by name)",
+                    slice.width()
+                ));
+            }
+            let port_slice = if slice.lo == 0 && slice.hi + 1 == port_width {
+                port_expr.to_string()
+            } else if slice.hi == slice.lo {
+                format!("{port_expr}[{}]", slice.hi)
+            } else {
+                format!("{port_expr}[{}:{}]", slice.hi, slice.lo)
+            };
+            Ok(width_adjust(&port_slice, slice.width(), leaf_width))
+        }
+        None => {
+            if suffix == ".tag" || suffix.ends_with(".tag") {
+                Ok(format!("{leaf_width}'d0"))
+            } else {
+                Err(format!(
+                    "{ctx}: leaf `{suffix}` has no port slice (packed-slice binding refused by name)"
+                ))
+            }
+        }
     }
 }
 
@@ -141,6 +547,14 @@ pub fn bind_leaf(
         )
     })?;
     let sort = leaf_expr.sort();
+    // Tier 2 ghost state has no SV counterpart: binding a
+    // ghost leaf to the SV path refuses by name (ghost is
+    // formal-only history, excluded from emission).
+    if enc.ghost_leaves.iter().any(|g| g == leaf) {
+        return Err(format!(
+            "ghost leaf `{leaf}` has no SV binding (Tier 2 ghost state): ghost state is formal-only history, excluded from SV emission/monitor/refinement (refused by name)"
+        ));
+    }
     // Boundary-state leaf: version-signal table.
     if let Some(sig) = signals.iter().find(|s| s.leaf == leaf) {
         let v = sig.v.as_ref().ok_or_else(|| {
@@ -190,69 +604,103 @@ pub fn bind_leaf(
             });
         }
     }
-    if let Some(rest) = leaf.strip_suffix("_arg0") {
-        if let Some(g) = ports
-            .iter()
-            .find(|g| g.kind == PortKind::Callee && g.prefix == rest)
-        {
-            let width = sort_width(sort).ok_or_else(|| {
-                format!("leaf `{leaf}`: Int-sorted argument leaf (refused by name)")
-            })?;
-            if g.arg_width != width {
-                return Err(format!(
-                    "leaf `{leaf}`: composite argument (port width {} != leaf width {width}); packed-slice arg binding refused by name",
-                    g.arg_width
-                ));
+    // Callee argument leaves: `<prefix>_arg<k><suffix>`.
+    // A multi-argument callee packs its arguments as a
+    // tuple, so the slice suffix carries the argument
+    // index (`.<k><suffix>`); a single argument's slice
+    // suffix is the leaf suffix itself.
+    for g in ports.iter().filter(|g| g.kind == PortKind::Callee) {
+        if let Some(rest) = leaf.strip_prefix(&format!("{}_arg", g.prefix)) {
+            let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 {
+                let k: usize = rest[..digits].parse().unwrap();
+                let suffix = &rest[digits..];
+                if suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with('[') {
+                    let width = sort_width(sort).ok_or_else(|| {
+                        format!("leaf `{leaf}`: Int-sorted argument leaf (refused by name)")
+                    })?;
+                    let indexed = format!(".{k}{suffix}");
+                    let slice_suffix =
+                        if g.arg_slices.iter().any(|sl| sl.suffix == suffix) {
+                            suffix.to_string()
+                        } else {
+                            indexed
+                        };
+                    let expr = packed_leaf_expr(
+                        &format!("leaf `{leaf}`"),
+                        &format!("{}_arg", g.prefix),
+                        &g.arg_slices,
+                        g.arg_width,
+                        &slice_suffix,
+                        width,
+                    )?;
+                    return Ok(BoundLeaf {
+                        leaf: leaf.to_string(),
+                        class: BoundClass::CalleeArg,
+                        sort,
+                        width,
+                        timing: Timing::Comb,
+                        expr,
+                        init: 0,
+                        uninit: false,
+                    });
+                }
             }
-            return Ok(BoundLeaf {
-                leaf: leaf.to_string(),
-                class: BoundClass::CalleeArg,
-                sort,
-                width,
-                timing: Timing::Comb,
-                expr: format!("{rest}_arg"),
-                init: 0,
-                uninit: false,
-            });
         }
     }
-    if leaf.contains("_arg0.") || leaf.contains("_ret.") {
-        return Err(format!(
-            "leaf `{leaf}`: composite argument/return leaf; packed-slice binding refused by name"
-        ));
-    }
-    if let Some(prefix) = leaf.strip_suffix("_ret") {
-        if let Some(g) = ports
-            .iter()
-            .find(|g| g.kind == PortKind::Callee && g.prefix == prefix)
-        {
-            let width = sort_width(sort).ok_or_else(|| {
-                format!("leaf `{leaf}`: Int-sorted return leaf (refused by name)")
-            })?;
-            if g.ret_width != width {
-                return Err(format!(
-                    "leaf `{leaf}`: composite return (port width {} != leaf width {width}); packed-slice ret binding refused by name",
-                    g.ret_width
-                ));
+    // Callee return leaves: `<prefix>_ret<suffix>`.
+    for g in ports.iter().filter(|g| g.kind == PortKind::Callee) {
+        if let Some(suffix) = leaf.strip_prefix(&format!("{}_ret", g.prefix)) {
+            if suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with('[') {
+                let width = sort_width(sort).ok_or_else(|| {
+                    format!("leaf `{leaf}`: Int-sorted return leaf (refused by name)")
+                })?;
+                let expr = packed_leaf_expr(
+                    &format!("leaf `{leaf}`"),
+                    &format!("{}_ret", g.prefix),
+                    &g.ret_slices,
+                    g.ret_width,
+                    suffix,
+                    width,
+                )?;
+                return Ok(BoundLeaf {
+                    leaf: leaf.to_string(),
+                    class: BoundClass::CalleeRet,
+                    sort,
+                    width,
+                    timing: Timing::Comb,
+                    expr,
+                    init: 0,
+                    uninit: false,
+                });
             }
-            return Ok(BoundLeaf {
-                leaf: leaf.to_string(),
-                class: BoundClass::CalleeRet,
-                sort,
-                width,
-                timing: Timing::Comb,
-                expr: format!("{prefix}_ret"),
-                init: 0,
-                uninit: false,
-            });
         }
     }
     // Caller-environment leaves: `<field>_site<k>_ok`,
-    // `<field>[<i>]_site<k>_ok`, and `_ret` forms.
-    for (suffix, class) in [("_ok", BoundClass::CallerOk), ("_ret", BoundClass::CallerRet)] {
-        if let Some(base) = leaf.strip_suffix(suffix) {
-            if let Some((field_part, site_part)) = base.rsplit_once("_site") {
-                if let Ok(site) = site_part.parse::<usize>() {
+    // `<field>[<i>]_site<k>_ok`, and `_ret<suffix>` forms.
+    if let Some((field_part, site_rest)) = leaf.rsplit_once("_site") {
+        let digits: usize = site_rest
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if digits > 0 {
+            if let Ok(site) = site_rest[..digits].parse::<usize>() {
+                let tail = &site_rest[digits..];
+                let parsed = if tail == "_ok" {
+                    Some((BoundClass::CallerOk, ""))
+                } else if let Some(suffix) = tail.strip_prefix("_ret") {
+                    if suffix.is_empty()
+                        || suffix.starts_with('.')
+                        || suffix.starts_with('[')
+                    {
+                        Some((BoundClass::CallerRet, suffix))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((class, suffix)) = parsed {
                     let (field, elem) = match field_part.split_once('[') {
                         Some((f, rest)) => {
                             let i: usize = rest
@@ -291,15 +739,14 @@ pub fn bind_leaf(
                     })?;
                     let expr = match class {
                         BoundClass::CallerOk => format!("{}_ready", group.prefix),
-                        _ => {
-                            if group.ret_width != width {
-                                return Err(format!(
-                                    "leaf `{leaf}`: composite caller return (port width {} != leaf width {width}); packed-slice binding refused by name",
-                                    group.ret_width
-                                ));
-                            }
-                            format!("{}_ret", group.prefix)
-                        }
+                        _ => packed_leaf_expr(
+                            &format!("leaf `{leaf}`"),
+                            &format!("{}_ret", group.prefix),
+                            &group.ret_slices,
+                            group.ret_width,
+                            suffix,
+                            width,
+                        )?,
                     };
                     return Ok(BoundLeaf {
                         leaf: leaf.to_string(),
@@ -350,7 +797,7 @@ pub struct Monitor {
 
 fn past_depth(prop: &Prop) -> u32 {
     match prop {
-        Prop::Leaf { .. } => 0,
+        Prop::Leaf { .. } | Prop::ArithCmp { .. } => 0,
         Prop::Past(p) => 1 + past_depth(p),
         Prop::Not(p)
         | Prop::Next(p)
@@ -458,6 +905,65 @@ pub fn emit_monitor(
                 } else {
                     format!("({v} {op} {})", lit(*value as u128, b.width))
                 }
+            }
+            Prop::ArithCmp { lhs, op, rhs } => {
+                // Arithmetic comparison monitor (Tier 2):
+                // SV arithmetic truncates like Rust; signed
+                // context (value-spec return type / cast)
+                // spells $signed so division/remainder and
+                // comparisons take the signed reading. A
+                // ghost leaf never reaches here: it has no
+                // SV binding and bind_prop refuses it by
+                // name (ghost state is not in the SV path).
+                fn arith(
+                    e: &crate::prop::PropExpr,
+                    d: i64,
+                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                    leaf_at: &dyn Fn(&str, i64) -> String,
+                    ctx: Option<(bool, u32)>,
+                ) -> Result<(String, u32, bool), String> {
+                    use crate::prop::PropExpr;
+                    match e {
+                        PropExpr::Leaf(name) => {
+                            let b = by_leaf.get(name.as_str()).ok_or_else(|| {
+                                format!("monitor leaf `{name}` has no binding (refused by name)")
+                            })?;
+                            Ok((leaf_at(name, d), b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
+                        }
+                        PropExpr::Const(v) => {
+                            let w = ctx.map(|(_, w)| w).unwrap_or(64);
+                            Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
+                        }
+                        PropExpr::Neg(inner) => {
+                            let (x, w, signed) = arith(inner, d, by_leaf, leaf_at, ctx)?;
+                            Ok((format!("(-{x})"), w, signed))
+                        }
+                        PropExpr::Typed(inner, signed, w) => {
+                            let (x, _, _) =
+                                arith(inner, d, by_leaf, leaf_at, Some((*signed, *w)))?;
+                            Ok((x, *w, *signed))
+                        }
+                        PropExpr::Bin(bop, a, b) => {
+                            let (x, wx, sx) = arith(a, d, by_leaf, leaf_at, ctx)?;
+                            let (y, wy, sy) = arith(b, d, by_leaf, leaf_at, ctx)?;
+                            let signed = sx || sy;
+                            let (x, y) = if signed {
+                                (format!("$signed({x})"), format!("$signed({y})"))
+                            } else {
+                                (x, y)
+                            };
+                            Ok((format!("({x} {bop} {y})"), wx.max(wy), signed))
+                        }
+                    }
+                }
+                let (x, _, sx) = arith(lhs, d, by_leaf, leaf_at, None)?;
+                let (y, _, sy) = arith(rhs, d, by_leaf, leaf_at, None)?;
+                let (x, y) = if sx || sy {
+                    (format!("$signed({x})"), format!("$signed({y})"))
+                } else {
+                    (x, y)
+                };
+                format!("({x} {op} {y})")
             }
             Prop::Not(p) => format!("(!{})", prop_expr(p, d, by_leaf, leaf_at)?),
             Prop::And(v) => {
@@ -845,6 +1351,9 @@ pub fn expr_to_sv(
                 ))
             }
         }
+        Expr::App(name, _, _) => Err(format!(
+            "spec application `{name}` in SV emission (refused by name; expand_apps first)"
+        )),
         Expr::Concat(a, b) => {
             let (sa, wa) = expr_to_sv(a, vars, None)?;
             let (sb, wb) = expr_to_sv(b, vars, None)?;
@@ -1072,4 +1581,168 @@ pub fn emit_config_for(cfg: &crate::encode::EncodeConfig) -> ratchet_sv::EmitCon
         out = out.order_before(a, b);
     }
     out
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    fn slice(suffix: &str, hi: u32, lo: u32, variants: u32) -> PortSlice {
+        PortSlice {
+            suffix: suffix.to_string(),
+            hi,
+            lo,
+            enum_variants: variants,
+        }
+    }
+    fn leaf(suffix: &str, expr: &str, width: u32) -> PackedLeaf {
+        PackedLeaf {
+            suffix: suffix.to_string(),
+            expr: expr.to_string(),
+            width,
+        }
+    }
+
+    #[test]
+    fn pack_struct_msb_first_with_truncation() {
+        // Struct { clr: bool, en: bool, d: u8 } at 10 bits;
+        // the census d leaf is wider and truncates.
+        let slices = vec![
+            slice(".clr", 9, 9, 0),
+            slice(".en", 8, 8, 0),
+            slice(".d", 7, 0, 0),
+        ];
+        let leaves = vec![
+            leaf(".clr", "in_clr", 1),
+            leaf(".en", "in_en", 1),
+            leaf(".d", "in_d", 64),
+        ];
+        let packed = pack_leaves("t", &slices, 10, &leaves).unwrap();
+        assert_eq!(packed.expr, "{in_clr, in_en, in_d[7:0]}");
+        assert!(packed.assumptions.is_empty());
+    }
+
+    #[test]
+    fn pack_array_element_zero_at_lsb() {
+        let slices = vec![slice("[0]", 3, 0, 0), slice("[1]", 7, 4, 0)];
+        let leaves = vec![leaf("[0]", "in_a0", 4), leaf("[1]", "in_a1", 4)];
+        let packed = pack_leaves("t", &slices, 8, &leaves).unwrap();
+        assert_eq!(packed.expr, "{in_a1, in_a0}");
+    }
+
+    #[test]
+    fn pack_enum_payload_overlay_under_tag() {
+        // Enum with 3 variants: tag [9:8], payload region
+        // [7:0]; v0 payload 8 bits, v1 payload 4 bits
+        // right-aligned, v2 unit.
+        let slices = vec![
+            slice(".tag", 9, 8, 3),
+            slice(".v0.0", 7, 0, 0),
+            slice(".v1.0", 3, 0, 0),
+        ];
+        let leaves = vec![
+            leaf(".tag", "in_tag", 8),
+            leaf(".v0.0", "in_v0", 8),
+            leaf(".v1.0", "in_v1", 4),
+        ];
+        let packed = pack_leaves("t", &slices, 10, &leaves).unwrap();
+        assert_eq!(packed.assumptions, vec!["(in_tag < 8'd3)".to_string()]);
+        assert!(packed.expr.contains("(in_tag == 8'd0) ? in_v0[7]"), "{}", packed.expr);
+        assert!(packed.expr.contains("(in_tag == 8'd1) ? in_v1[0]"), "{}", packed.expr);
+        let clauses =
+            slice_compare_clauses("t", "ret", &slices, 10, &leaves).unwrap();
+        assert!(clauses.iter().any(|c| c.contains("ret[9:8]")), "{clauses:?}");
+        assert!(
+            clauses.iter().any(|c| c.contains("in_tag != 8'd0") && c.contains("ret[7:0]")),
+            "{clauses:?}"
+        );
+        assert!(
+            clauses.iter().any(|c| c.contains("in_tag != 8'd1") && c.contains("ret[3:0]")),
+            "{clauses:?}"
+        );
+        // Property-leaf binding: tag binds, payload refuses.
+        assert_eq!(
+            packed_leaf_expr("t", "ret", &slices, 10, ".tag", 8).unwrap(),
+            "{6'b0, ret[9:8]}"
+        );
+        let e = packed_leaf_expr("t", "ret", &slices, 10, ".v0.0", 8).unwrap_err();
+        assert!(e.contains("exact only under its tag"), "{e}");
+    }
+
+    #[test]
+    fn pack_single_variant_tag_leaf_assumed_zero() {
+        let slices = vec![slice(".v0.0", 7, 0, 0)];
+        let leaves = vec![leaf(".tag", "in_tag", 8), leaf(".v0.0", "in_v0", 8)];
+        let packed = pack_leaves("t", &slices, 8, &leaves).unwrap();
+        assert_eq!(packed.expr, "in_v0");
+        assert_eq!(packed.assumptions, vec!["(in_tag == 8'd0)".to_string()]);
+        assert_eq!(
+            packed_leaf_expr("t", "ret", &slices, 8, ".tag", 8).unwrap(),
+            "8'd0"
+        );
+    }
+
+#[test]
+    fn compare_option_value_guarded_by_is_some() {
+        // Option<u8>: is_some [8], value [7:0]. The value
+        // slice compares only while is_some is set; absent
+        // bits are stale. A struct field spelled `value`
+        // with no sibling is_some compares plainly.
+        let slices = vec![slice(".is_some", 8, 8, 0), slice(".value", 7, 0, 0)];
+        let leaves = vec![
+            leaf(".is_some", "out_is_some", 1),
+            leaf(".value", "out_value", 64),
+        ];
+        let clauses =
+            slice_compare_clauses("t", "ret", &slices, 9, &leaves).unwrap();
+        assert!(
+            clauses
+                .iter()
+                .any(|c| c.contains("out_is_some == 1'b0") && c.contains("ret[7:0]")),
+            "{clauses:?}"
+        );
+        assert!(
+            clauses.iter().any(|c| c == "(ret[8] == out_is_some)"),
+            "{clauses:?}"
+        );
+        let slices = vec![slice(".value", 7, 0, 0)];
+        let leaves = vec![leaf(".value", "out_value", 8)];
+        let clauses =
+            slice_compare_clauses("t", "ret", &slices, 8, &leaves).unwrap();
+        assert_eq!(clauses, vec!["(ret == out_value)".to_string()]);
+    }
+
+    #[test]
+    fn pack_refusals_by_name() {
+        // No slice table.
+        let e = pack_leaves("t", &[], 8, &[leaf("", "in_x", 8)]).unwrap_err();
+        assert!(e.contains("no slice table"), "{e}");
+        // Leaf narrower than slice: extension sign unknown.
+        let e = pack_leaves(
+            "t",
+            &[slice(".d", 7, 0, 0)],
+            8,
+            &[leaf(".d", "in_d", 4)],
+        )
+        .unwrap_err();
+        assert!(e.contains("narrower"), "{e}");
+        // Slice with no census leaf.
+        let e = pack_leaves(
+            "t",
+            &[slice(".d", 7, 0, 0), slice(".e", 8, 8, 0)],
+            9,
+            &[leaf(".d", "in_d", 8)],
+        )
+        .unwrap_err();
+        assert!(e.contains("no census leaf"), "{e}");
+        // Census leaf with no slice (not a tag).
+        let e = pack_leaves(
+            "t",
+            &[slice(".d", 7, 0, 0)],
+            8,
+            &[leaf(".d", "in_d", 8), leaf(".e", "in_e", 1)],
+        )
+        .unwrap_err();
+        assert!(e.contains("no port slice"), "{e}");
+    }
 }

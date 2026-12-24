@@ -174,6 +174,12 @@ bind(&mut stage.borrow_mut().send, &sink, Sink::recv_ref());
 ```
 
 - `Caller<A, R>`: `A` argument type (`()` for none), `R` return type.
+- API/impl contract (spec §3): `#[cl_interface] trait QueueIfc<T> { #[callee(vis = bypass, sets = 1, calls = 0)] fn enq(&mut self, msg: T); .. }`
+  declares signatures + per-method summary bounds. Impl declares
+  `#[cl_impl(implements = QueueIfc<T>)]` (shim generated, bound checked at elaboration);
+  contract-typed caller field is `#[caller] enq: ContractCaller<QueueIfcEnq<T>>`
+  (alias `queue_ifc::Enq<T>`), bound with `bind_contract(..)`. Backend selection is
+  cfg in construct only — no post-elaboration choice.
 - Bind with the generated `<method>_ref()` constructor; indexed family entries take the index:
 `ArbiterCL::recv_ref(i)`.
 - Every caller field must be bound before `elaborate()`. Bindings are frozen at elaboration;
@@ -818,6 +824,18 @@ sim.trace_finish().expect("trace finish");
   start. A mid-run write error stops sampling, simulation continues, `trace_finish()` reports
   it.
 
+Probes (spec §1 probe layers): declare observation points in the component —
+`#[probe(layer = "debug", expr = self.pc + self.base)] pc_probe: Probe<u64>` (computed,
+sampled end-of-tick) or, for testbench error injection,
+`#[probe(rw, layer = "debug", target = self.pc)] pc_force: Probe<u64>` (target one
+state/pending-slot/next field; a computed expr is not invertible). Read via
+`sim.probe::<u64>("fetch.pc_probe").sample()`; layers toggle with `sim.set_layer`.
+`handle.force(v)` between ticks writes the target and holds it (reapplied at tick
+boundaries; state/pending after COMMIT, next at end of ONCE), `handle.release()`
+retains the last forced value, reset clears forces. Checked code may never touch a
+probe field or handle. SV strip is default; ports/bind observe per layer, force emits
+no SV input.
+
 ## 11. Synthesizable subset (`synth` marker, SV P0)
 
 SystemVerilog generation is unparked (spec §11 item 1, D1–D10 in
@@ -908,3 +926,5 @@ wired into CI (`templates/model-ci.yml`) so it cannot be skipped; overflow pin p
 - [ ] No witness assertion that merely silences an ambiguity the design hasn't actually decided.
 - [ ] Synth-intended components marked `#[cl_component(synth)]` (blackbox for external units);
 closure holds; div/mod cost report read (`sim.sv_report()` / driver `ratchet-sv:` lines) (§11).
+
+Parameterization: const generics individually + plain config fields; no cfg record (retired v0.22). `cfg.<field>` in type position is a named error; dispatch runtime values with `ratchet::specialize!`.

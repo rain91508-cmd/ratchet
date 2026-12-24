@@ -62,7 +62,11 @@
 //!   `match_detected` are query callees reading registered state, so
 //!   they return the pre-step value in the step cycle and the updated
 //!   value from the next cycle — Amaranth's registered-output timing.
-//!   No `step` call = valid/start both low (hold).
+//!   No `step` call = valid/start both low (hold). Ready class E under
+//!   this mapping (catalog aliases inherit it): no ready signal upstream
+//!   to mask — `step` is always accepted once per cycle and outputs are
+//!   registered, cycle-exact against the source-read Amaranth semantics
+//!   (no Amaranth simulation was run; see judges above).
 //! - ECC is pure combinational helpers (as in SV), generic over data
 //!   width DW, parity width PW and codeword width CW as separate
 //!   const generics (stable Rust cannot compute CW from DW in a type);

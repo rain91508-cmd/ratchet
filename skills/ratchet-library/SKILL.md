@@ -56,10 +56,11 @@ push slot is extra buffering. Details: `docs/library/core.md`, `elastic.md`,
 | Translated fixed/RR grant semantics | `arbiters::{ChiselArbiter,ChiselRrArbiter,PrimArbiterFixed,CcStreamArbiter}CL` | P-class masked ready |
 | Locked bursts | `arbiters::ChiselLocking{,Rr}ArbiterCL`, `ChiselLockUntilReleaseRrArbiterCL` | `LockBeat`/`ReleaseBeat` per-beat attributes |
 | Packet mux/demux | `packet::{PacketArbiter,PacketDispatcher}CL` | packet-locked, P-class; invalid sel sinks |
-| Packet FIFO | `packet::PacketFifoCL` | E-class; readable after last beat |
+| Packet FIFO | `packet::PacketFifoCL` | E-class; readable after last beat; payload depth 0 is degenerate never-ready (upstream wire gated by param FIFO), not passthrough |
 | Header insertion/removal | `packet::{PacketizerCL,DepacketizerCL}` | LiteX byte-oriented headers, keep/byte-enable and truncation contract |
 | Arbitrary-ratio gearbox | `gearbox::GearboxCL<I,O,LCM,MSB>` | E-class, `level()` query |
 | Pack / up-convert | `gearbox::{Pack,UpConverter}CL` | token count, early-last |
+| Unpack / down-convert | `gearbox::{Unpack,DownConverter}CL` | P-class slot, slice 0 in enq cycle; down param = final-slice token |
 
 Details: `docs/library/arbiters.md`, `packet.md`, `gearbox.md`.
 
@@ -69,9 +70,9 @@ Details: `docs/library/arbiters.md`, `packet.md`, `gearbox.md`.
 |---|---|
 | clr/load/en counter, overflow flag | `counters::{Counter,DeltaCounter}CL<W,STICKY>` |
 | Wrap-at-N counter | `counters::WrapCounterCL<N>` |
-| Programmable trip/last counter | `counters::TripCounterCL` | exact-count stop/last behavior; see family contract |
-| LFSR widths 3..=168 | `lfsr::PrimLfsrCL` Galois/Fibonacci, seed/entropy/reseed |
-| Cache replacement per set | `replacement::pure::{plru,lru}_{way,next}` embed; `PseudoLruCL`/`TrueLruCL` component form |
+| Programmable trip/last counter | `counters::TripCounterCL` — exact-count stop/last behavior; see family contract |
+| LFSR widths 3..=168 | `lfsr::PrimLfsrCL` Galois/Fibonacci, seed/entropy/reseed, perm + NonLinearOut PRINCE SBox layer (pow2 W>=16) |
+| Cache replacement per set | `replacement::pure::{plru,lru}_{way,next}` embed; `PseudoLruCL`/`TrueLruCL` single-set; `SeqPlruCL` sync-read per-set (1-cycle access, stale same-set hazard preserved); `SetAssocLruCL<SETS,WAYS,PLRU,LANES>` reg-vec per-set, comb `way(set)`, lane fold |
 | Tag-matched reorder storage | `replacement::ReorderQueueCamCL` (no-match deq frees slot 0 — upstream quirk) |
 | CRC processor | `crc_ecc::CrcProcessorCL` + catalog aliases, 1 word/cycle |
 | SECDED | `crc_ecc::pure::{ecc_encode,ecc_decode}` combinational |

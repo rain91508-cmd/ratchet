@@ -9,6 +9,9 @@ Source: `crates/ratchet-stdlib/src/replacement.rs`; tests:
 |---|---|---|
 | `PseudoLruCL<WAYS>` | `1 <= WAYS <= 32` (asserted) | `construct()`; `access(touch: u32)`; queries `way() -> u32`, `state_read() -> Bits<32>` |
 | `TrueLruCL<WAYS>` | `1 <= WAYS <= 8` (asserted) | `construct()`; `access(touch: u32)`; queries `way() -> u32`, `state_read() -> Bits<32>` |
+| `SeqPlruCL<SETS, WAYS>` | `SETS >= 1`, `1 <= WAYS <= 32` (asserted) | `construct()`; `access(set: u32)`, `update(SeqPlruUpdate)`; queries `way() -> u32`, `current_state() -> Bits<32>` |
+| `SetAssocLruCL<SETS, WAYS, PLRU, LANES>` | `SETS, LANES >= 1`; `WAYS <= 32` if `PLRU`, `<= 8` if not (asserted) | `construct()`; `access(SetAssocAccess)`, family `access_lane(idx, Option<SetAssocAccess>)`; queries `way(set) -> u32`, `state_read(set) -> Bits<32>` |
+| `SeqPlruUpdate` / `SetAssocAccess` | — | `{ valid, hit, set, way }` / `{ set, touch_way }` |
 | `ReorderQueueCamCL<T, N>` | `T: Copy + TraceValue`, `N` = slots | `construct()`; `enq(ReorderEnq<T>)`, `query(tag: u32) -> Option<T>`, `deq(tag: u32) -> Option<T>` |
 | `ReorderEnq<T>` | — | `{ tag: u32, data: T }` |
 | `pure::plru_way::<WAYS>(state: Bits<32>) -> u32` | `WAYS <= 32` | combinational victim |
@@ -30,7 +33,26 @@ above the packed width are masked off on input and zero on output.
   `way()` from cycle N+1, and `way()` in the access cycle returns the pre-access
   victim. Upstream `miss` is `access(way)`: call `access(way())` from one parent
   action. Multi-touch is the fold of `pure::*_next` over the valid touches in order.
-  No ready class is stated for the policy components in the header.
+  Ready class E for the policy components: no ready signal upstream to mask, access always accepted once per cycle, registered-state reads.
+- `SeqPlruCL` (upstream `SeqPLRU`, **E**): per-set PLRU state in a
+  synchronous-read memory. `access(set)` in cycle N makes
+  `current_state()`/`way()` reflect that set from cycle N+1, holding
+  until the next access; `update({valid, hit, set, way})` writes
+  `plru_next(current_state, hit ? way : way())` to `state[set]` at the
+  edge when `valid` (computed from the last read, not re-read).
+  Same-set read-under-write captures the pre-write state (no bypass):
+  back-to-back same-set accesses see stale state and a second update
+  from it loses the first — upstream hazard, preserved. Upstream the
+  state memory is uninitialized; here every set resets to zero (the
+  `RegInit(0)` refinement). `set < SETS` asserted.
+- `SetAssocLruCL` (upstream `SetAssocLRU`, **E**): per-set register
+  vector, reset zero; `PLRU = true` is `"plru"`, `false` is `"lru"`.
+  `way(set)` is combinational from registered state (access in cycle N
+  visible from N+1). `access({set, touch_way})` is the single form;
+  `access_lane(idx, Option<..>)` is the simultaneous form — per set,
+  valid lane touches fold in lane order, invalid lanes (`None`) are
+  no-ops, several lanes may hit one set. If both forms are presented
+  in one cycle, single folds first, then lanes (pinned).
 - Reset state is all-zero: PLRU victim is way 0; TrueLRU victim is the highest way.
   `WAYS = 1` is degenerate (zero state bits, victim always 0, access is a no-op).
 - `ReorderQueueCamCL` is the CAM form (`N` slots, each data + tag + free bit, all free
@@ -59,8 +81,7 @@ above the packed width are masked off on input and zero on output.
   deq free second. The only slot both can touch is slot 0 via the no-match free when
   slot 0 was the lowest free slot: the enq data/tag are written but the slot ends the
   cycle free, so the entry is lost. Otherwise both updates land.
-- Not translated: `RandomReplacement` (LFSR policy); `SeqPLRU`/`SetAssocLRU`
-  set-indexed wrappers (embed the pure helpers over a per-set state array instead);
+- Not translated: `RandomReplacement` / `SeqRandom` (LFSR policies);
   the direct-mapped `ReorderQueue` branch (slot index is the tag).
 
 ## Equivalence
@@ -81,6 +102,13 @@ above the packed width are masked off on input and zero on output.
   seeded random); per-cycle (`enq.ready`, `deq.matches`, `deq.data` masked on
   no-match) trace embedded and replayed exactly, ready included. Randomized tests
   cross-check a golden slot model, quirk included.
+- Set-indexed wrappers: directed tests pin `SeqPLRU` read latency,
+  hold, hit/miss update, and the same-set stale hazard with lost first
+  update, and `SetAssocLRU` pre-access victim, same-set lane fold
+  order, and invalid lanes for both policies; randomized golden models
+  (on the SV-verified pure helpers) over non-power-of-two sets/ways,
+  schedule-seed invariant. No separate firtool fixture — the wrappers
+  add only the stated memory/register-vector timing.
 - Formal (2026-12-22, yosys 0.72 / sby / smtbmc+bitwuzla): the components emitted to
   SV by `ratchet-sv` were mitered against the firtool SV (reset held two cycles,
   inputs idle) and proved by k-induction: `PseudoLruCL<4>` and `TrueLruCL<4>` (`way`
@@ -92,7 +120,8 @@ above the packed width are masked off on input and zero on output.
 ## Source and attribution (from the file header)
 
 Translated from Rocket Chip `src/main/scala/util/Replacement.scala` (`PseudoLRU`,
-`TrueLRU`) and `src/main/scala/util/ReorderQueue.scala` (CAM branch), revision
+`TrueLRU`, `SeqPLRU`, `SetAssocLRU`) and `src/main/scala/util/ReorderQueue.scala`
+(CAM branch), revision
 `052ab7b5bfc43d21022399bdb3561874286a3eaa` (both files carry `See LICENSE.Berkeley for
 license details` and `See LICENSE.SiFive for license details`). The Berkeley license is
 BSD-3-Clause style: Copyright (c) 2012-2014, The Regents of the University of
@@ -116,7 +145,10 @@ level; not blanket MIT-OR-Apache.
 ```rust
 use ratchet::{bind, Bits, Caller, Sim};
 use ratchet_stdlib::replacement::pure;
-use ratchet_stdlib::replacement::{PseudoLruCL, ReorderEnq, ReorderQueueCamCL, TrueLruCL};
+use ratchet_stdlib::replacement::{
+    PseudoLruCL, ReorderEnq, ReorderQueueCamCL, SeqPlruCL, SeqPlruUpdate, SetAssocAccess,
+    SetAssocLruCL, TrueLruCL,
+};
 
 let mut sim = Sim::new();
 let dut = sim.add(PseudoLruCL::<4>::construct());
@@ -135,4 +167,27 @@ let mut enq = Caller::unbound();
 bind(&mut enq, &roq, ReorderQueueCamCL::<u64, 3>::enq_ref());
 // per cycle: if enq.rdy() { enq.try_call(ReorderEnq { tag, data }); }
 //            let got: Option<u64> = deq.try_call(tag).expect("deq always ready");
+
+let seq = sim.add(SeqPlruCL::<64, 4>::construct());
+let mut seq_access = Caller::unbound();
+bind(&mut seq_access, &seq, SeqPlruCL::<64, 4>::access_ref());
+let mut seq_update = Caller::unbound();
+bind(&mut seq_update, &seq, SeqPlruCL::<64, 4>::update_ref());
+let mut seq_way = Caller::unbound();
+bind(&mut seq_way, &seq, SeqPlruCL::<64, 4>::way_ref());
+// cycle N: seq_access.try_call(set);
+// cycle N+1: let victim = seq_way.try_call(()).expect("way");
+//            seq_update.try_call(SeqPlruUpdate { valid, hit, set, way });
+
+let sa = sim.add(SetAssocLruCL::<64, 4, true, 2>::construct());
+let mut sa_way = Caller::unbound();
+bind(&mut sa_way, &sa, SetAssocLruCL::<64, 4, true, 2>::way_ref());
+let mut sa_lane0 = Caller::unbound();
+bind(
+    &mut sa_lane0,
+    &sa,
+    SetAssocLruCL::<64, 4, true, 2>::access_lane_ref(0),
+);
+// per cycle: let victim = sa_way.try_call(set).expect("way");
+//            sa_lane0.try_call(Some(SetAssocAccess { set, touch_way }));
 ```

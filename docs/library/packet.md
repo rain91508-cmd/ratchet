@@ -19,7 +19,7 @@ LiteX source RTL.
 |---|---|---|---|---|
 | `PacketArbiterCL<T, P, N>` | `T, P: Copy + TraceValue + 'static`, `const N: usize >= 1` | 1 holding slot per master | grant switch: 1 cycle; reset grant 0 can transfer in cycle 0; granted beat presented same cycle it lands in slot | P |
 | `PacketDispatcherCL<T, P, N, ONE_HOT>` | `T, P` as above, `const N: usize >= 1`, `const ONE_HOT: bool` | 1 input holding slot | beat presented on routed output same cycle it lands in slot; route locks at first-beat edge | P |
-| `PacketFifoCL<T, P, PAYLOAD_DEPTH, PARAM_DEPTH, BUFFERED>` | `T, P` as above, `const PAYLOAD_DEPTH: usize >= 1`, `const PARAM_DEPTH: usize`, `const BUFFERED: bool` | payload `PAYLOAD_DEPTH` (+1 if buffered, depth >= 2); param `PARAM_DEPTH + 1` internal | packet readable only after whole packet arrives; then inner-FIFO latency (see below) | E |
+| `PacketFifoCL<T, P, PAYLOAD_DEPTH, PARAM_DEPTH, BUFFERED>` | `T, P` as above, `const PAYLOAD_DEPTH: usize`, `const PARAM_DEPTH: usize`, `const BUFFERED: bool` | payload `PAYLOAD_DEPTH` (+1 if buffered, depth >= 2); param `PARAM_DEPTH + 1` internal; payload depth 0 is degenerate (see below) | packet readable only after whole packet arrives; then inner-FIFO latency (see below) | E |
 | `PacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_FIRST, WITH_ERROR>` | byte-aligned `DATA_BITS` (8–512), `PARAM_BITS` (1–512), `HEADER_BYTES` (1–512), fixed `FIELDS` count and signal flags | saved data tail for unaligned headers | one input/output step per cycle | CL↔SV |
 | `DepacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_ERROR>` | same widths/layout and keep/error flags; no `WITH_FIRST` | saved data tail for unaligned headers | one input/output step per cycle | CL↔SV |
 
@@ -123,8 +123,7 @@ phantom-packet gating is replicated: both writes happen only on an accepted
 Callees: `enq(&mut self, msg: PacketBeat<T, P>)`,
 `deq(&mut self) -> PacketBeat<T, P>`, `peek(&self) -> PacketBeat<T, P>`,
 queries `payload_level(&self) -> u32` and `param_level_query(&self) -> u32`
-(inner FIFO levels; note the query callee is named `param_level_query`, not
-`param_level`). `peek`/`deq` readiness is param-readable **and**
+(inner FIFO levels). `peek`/`deq` readiness is param-readable **and**
 payload-readable; upstream output `valid` is param-readable alone, and the
 two coincide on every reachable state, including malformed framing.
 
@@ -142,6 +141,14 @@ FIFOs in `sync_fifo` in buffered/depth-1 cases, hence implemented here):
   (`PipeValid`): capacity 1, writable = `!valid | re` (combinational
   refill), readable = `valid`, latency 1. Applies to payload FIFO when
   `PAYLOAD_DEPTH == 1` and to param FIFO when `PARAM_DEPTH == 0`.
+- `PAYLOAD_DEPTH == 0` (any `PARAM_DEPTH`/`BUFFERED`): upstream the
+  payload FIFO is a wire, but gated by the param FIFO — `source.valid`
+  is param-readable (resets 0), the wire ready is
+  `source.valid & source.ready`, and the param enqueue is qualified by
+  the wire ready, so the param FIFO can never fill and no beat ever
+  transfers. Reproduced exactly, E-class: `enq` never ready,
+  `peek`/`deq` never ready, levels stay 0. Not a passthrough; bind
+  producer to consumer directly for depth-0 pass-through.
 
 E-class: sink `ready` (including depth-1 refill ready), output
 `valid`/data/framing/param, and transfer cycles are cycle-exact, `ready`
@@ -194,8 +201,9 @@ let cycle: PacketHeaderCycle<32, 24, 1> = PacketHeaderCycle {
   (P-class), not a wire. `N = 0` not provided for arbiter or dispatcher
   (`construct` asserts `N >= 1`); dispatcher `N = 0` upstream leaves
   `master.ready` undriven-low.
-- `PAYLOAD_DEPTH == 0` excluded (upstream wire; `construct` asserts
-  `PAYLOAD_DEPTH >= 1`).
+- `PAYLOAD_DEPTH == 0` is the degenerate never-ready/never-valid
+  composition above (upstream wire gated dead by the param FIFO), not
+  excluded and not a passthrough.
 - `BUFFERED = true` with `PAYLOAD_DEPTH >= 2` and `PARAM_DEPTH == 0` is
   excluded (`construct` asserts against it): param FIFO is then the depth-1
   `Buffer` (latency 1) while payload is buffered (latency 2), so upstream
@@ -234,6 +242,11 @@ compares each synth-marked block against emitted SV for 64 cycles with a
 first enabled, and source stalls. Both Verilator and Icarus pass. These checks
 establish CL↔emitted-SV agreement only for the tested configurations; no
 LiteX-generated RTL replay or formal proof was run for Packetizer/Depacketizer.
+
+Depth 0 is covered by directed + randomized tests against the
+upstream-equation invariant (ready/peek/deq absent every cycle, levels
+0) over `PARAM_DEPTH` 0..3, both `BUFFERED` values; there is no RTL
+fixture for it because the upstream behaviour is the invariant itself.
 
 Formal sequential equivalence (yosys `equiv_induct` of `ratchet-sv`-emitted
 SV against the LiteX Verilog) was attempted for `PacketFifoCL` and is blocked

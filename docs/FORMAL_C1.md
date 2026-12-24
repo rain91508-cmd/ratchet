@@ -209,3 +209,48 @@ Trace rendering kept.
 - FpDivSqrtCL data-dependent loop encoding.
 - Stronger auto-invariant (slot coherence) to move
   BMC-clean components to proven-inductive.
+
+## Re-verification addendum (2026-12-22, encoder macro-scan fix)
+
+The C4 sweep found and fixed an encoder summary-scan gap:
+macro statements and comma-list macro bodies were skipped,
+so caller calls inside `assert!(...)` carried no schedule
+touches. This addendum records the re-verification of the
+verdicts above under the fixed encoder; the original
+tables stand unrewritten.
+
+Census (encoding diff, fixed vs pre-fix encoder, all 56
+corpus entries at the corpus specialization plus the
+StorageManager fixture): 56 of 57 encodings are
+byte-identical in transition system, properties,
+contracts, caller sites, and method summaries. The sole
+difference is `TopPipelineCL`'s schedule DAG, which gains
+the execute-to-fetch redirect vis edge (its asserted
+`redirect.try_call` / `retire.try_call` touches); its
+transition system -- step, constraints, obligations,
+leaves, executed schedule order -- is byte-identical, so
+every discharge query built from it is the same query.
+Source scan cross-check: `ExecuteCL` is the only corpus
+component with caller calls inside a macro; standalone
+its encoding is unchanged (caller sites are environment
+inputs there), and the StorageManager fixture's 15
+`assert!`s contain no caller calls.
+
+Re-run under the fixed encoder (pair-required z3+cvc5,
+solvers and tools required, original timeouts): census
+55/56 encode, `FpDivSqrtCL` refused by name. Safety
+sweep: proven inductive 11 (the 10 above plus
+`BufferValidReadyCL`, which encodes since C2 hierarchy
+flattening), BMC-6 clean 32, BMC SAT genuine 1
+(`IncrStage`), Unknown 11 (`SinkCL`, `GearboxCL`,
+`ChiselLockingArbiterCL`, `ChiselLockingRrArbiterCL`,
+`CcStreamArbiterCL`, `ExecuteCL`, `TopPipelineCL`,
+`PseudoLruCL`, `TrueLruCL`, `MultiplierCL`, `SerDivCL`
+-- load-sensitive timeouts at the 20 s table cap, the
+same class as tabled above; `TopPipelineCL` safety was
+not in the original sweep, hierarchy tops being refused
+then), refused 1. Component invariants, negative
+controls, witness re-drive, and the StorageManager
+full-encode spot-check (state 60, inputs 57, step 2,679)
+all reproduce. No verdict changed; the macro-scan
+asterisk on the C1 verdicts is retired.

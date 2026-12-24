@@ -1486,7 +1486,19 @@ impl Campaign {
                 for (leaf, expr) in &summary.pre {
                     subst.insert(format!("pre:{leaf}"), expr.clone());
                 }
-                let requires = contract.requires.subst(&subst);
+                // Tier 2: the sampler speaks the expansion
+                // form (its incremental solver protocol has
+                // no define-fun registration); spec
+                // applications expand back before sampling.
+                let defs: BTreeMap<String, crate::smt::FunDef> = contract
+                    .spec_defs
+                    .iter()
+                    .map(|d| (d.name.clone(), d.clone()))
+                    .collect();
+                let requires = contract
+                    .requires
+                    .expand_apps(&defs)
+                    .subst(&subst);
                 // Census: every abstract leaf must resolve.
                 let mut fv = BTreeMap::new();
                 requires.free_vars(&mut fv);

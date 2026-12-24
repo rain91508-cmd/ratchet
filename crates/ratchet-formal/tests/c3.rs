@@ -95,6 +95,16 @@ fn emit_dut(name: &str) -> Dut {
     }
 }
 
+/// Tool-absent discipline: skip-with-lines and pass
+/// (tool_gate panics instead under
+/// RATCHET_FORMAL_REQUIRE_TOOLS=1). Returns false when the
+/// caller must skip; never assert after a skip.
+fn tools_present(test: &str, tools: &[(&str, &str)]) -> bool {
+    tools
+        .iter()
+        .all(|(env, bin)| tool_gate(test, env, bin).is_some())
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "ratchet-c3-{tag}-{}",
@@ -139,8 +149,16 @@ fn c3_g1_leaf_binding_census() {
                 .collect::<Vec<_>>()
         );
         // Every boundary-state leaf must bind through the
-        // version-signal table.
+        // version-signal table, except Tier 2 ghost leaves:
+        // ghost state has no SV counterpart and binding it
+        // refuses by name.
         for v in &enc.ts.state {
+            if enc.ghost_leaves.contains(&v.name) {
+                let e = bind_leaf(&enc, &dut.signals, &dut.ports, &v.name)
+                    .unwrap_err();
+                assert!(e.contains("ghost leaf"), "{name} {}: {e}", v.name);
+                continue;
+            }
             let b = bind_leaf(&enc, &dut.signals, &dut.ports, &v.name)
                 .unwrap_or_else(|e| panic!("{name} state leaf {}: {e}", v.name));
             assert_eq!(b.timing, Timing::Registered, "{name} {}", v.name);
@@ -542,18 +560,13 @@ fn assert_prop(name: &str, prop: Prop) -> NamedProp {
 
 #[test]
 fn c3_g1_monitor_differential() {
-    // Tool-absent discipline: skip-with-lines, never red for a
-    // missing optional tool. Gate both tools up front so the
-    // work-happened assertions below only run when the
-    // differential actually ran.
-    if tool_gate(
+    if !tools_present(
         "c3_g1_monitor_differential",
-        "RATCHET_FORMAL_IVERILOG",
-        "iverilog",
-    )
-    .is_none()
-        || tool_gate("c3_g1_monitor_differential", "RATCHET_FORMAL_VVP", "vvp").is_none()
-    {
+        &[
+            ("RATCHET_FORMAL_IVERILOG", "iverilog"),
+            ("RATCHET_FORMAL_VVP", "vvp"),
+        ],
+    ) {
         return;
     }
     let enq = |v: u128| -> Vec<(&'static str, u128)> {
@@ -849,10 +862,7 @@ fn sby_bmc(name: &str, named: &NamedProp, depth: u32, expect_pass: bool) {
         "[options]\nmode bmc\ndepth {depth}\n\n[engines]\nsmtbmc z3\n\n[script]\nverilog_defines -D RATCHET_FORMAL_ASSERT\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
     );
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
-    let path = std::env::var("PATH").unwrap_or_default();
-    let extra = format!(
-        "/Local/chenpeng/tools/oss-cad-suite/bin:/Local/chenpeng/codon-ir-test/z3deps/bin:{path}"
-    );
+    let extra = engine_path(&sby);
     let run = run_tool_env(
         &sby,
         &["-f", "check.sby"],
@@ -938,4 +948,1353 @@ fn c3_g1_yosys_and_sby() {
         10,
         true,
     );
+}
+
+// ---------- packed-slice binding differential ----------
+//
+// Hand-written packed layouts, derived from the struct
+// declarations in the stdlib sources (declaration order,
+// MSB-first; enum tag above the payload region), NOT from
+// the emitter slice table. The table test asserts the
+// emitter table equals these; the Icarus differential
+// drives/samples the DUT through these layouts against
+// transition-system leaf values (and, for CounterCL,
+// simulator field values), so a wrong-but-consistent
+// slice table cannot pass silently.
+
+type HandSlices = &'static [(&'static str, u32, u32)];
+
+const COUNTER_STEP_ARG: HandSlices = &[
+    (".clr", 11, 11),
+    (".en", 10, 10),
+    (".load", 9, 9),
+    (".down", 8, 8),
+    (".d", 7, 0),
+];
+const ARB_SEND_ARG: HandSlices = &[(".data", 95, 32), (".idx", 31, 0)];
+const OPTION_U64_RET: HandSlices = &[(".is_some", 64, 64), (".value", 63, 0)];
+const PACKET_BEAT: HandSlices = &[
+    (".first", 129, 129),
+    (".last", 128, 128),
+    (".payload", 127, 64),
+    (".param", 63, 0),
+];
+// FetchPkt { pc: u32, instr: Instr, fresh: bool },
+// Instr { op: Op (7 unit variants, 3-bit tag), rd: u8,
+// rs1: u8, rs2: u8, imm: i64, target: u32 }.
+const FETCH_PKT: HandSlices = &[
+    (".pc", 155, 124),
+    (".instr.op.tag", 123, 121),
+    (".instr.rd", 120, 113),
+    (".instr.rs1", 112, 105),
+    (".instr.rs2", 104, 97),
+    (".instr.imm", 96, 33),
+    (".instr.target", 32, 1),
+    (".fresh", 0, 0),
+];
+// DecPkt { pc, instr, fresh, latency: u32 }.
+const DEC_PKT: HandSlices = &[
+    (".pc", 187, 156),
+    (".instr.op.tag", 155, 153),
+    (".instr.rd", 152, 145),
+    (".instr.rs1", 144, 137),
+    (".instr.rs2", 136, 129),
+    (".instr.imm", 128, 65),
+    (".instr.target", 64, 33),
+    (".fresh", 32, 32),
+    (".latency", 31, 0),
+];
+
+fn hand_slices(name: &str, prefix: &str, is_arg: bool) -> Option<HandSlices> {
+    match (name, prefix, is_arg) {
+        ("CounterCL", "step", true) => Some(COUNTER_STEP_ARG),
+        ("ChiselArbiterCL", "send", true) => Some(ARB_SEND_ARG),
+        ("ChiselArbiterCL", "out_data", false) => Some(OPTION_U64_RET),
+        ("PacketArbiterCL", p, _) if p.starts_with("enq") => Some(PACKET_BEAT),
+        ("PacketArbiterCL", "deq" | "peek", false) => Some(PACKET_BEAT),
+        ("FetchCL", "send", true) => Some(FETCH_PKT),
+        ("DecodeCL", "deq_in", false) => Some(FETCH_PKT),
+        ("DecodeCL", "send", true) => Some(DEC_PKT),
+        _ => None,
+    }
+}
+
+#[test]
+fn c3_packed_slice_table() {
+    // Emitter slice table equals the hand layout, and
+    // composite property leaves bind to their slices.
+    for (name, prefix, is_arg) in [
+        ("CounterCL", "step", true),
+        ("ChiselArbiterCL", "send", true),
+        ("ChiselArbiterCL", "out_data", false),
+        ("PacketArbiterCL", "enq_0", true),
+        ("PacketArbiterCL", "deq", false),
+        ("FetchCL", "send", true),
+        ("DecodeCL", "deq_in", false),
+        ("DecodeCL", "send", true),
+    ] {
+        let dut = emit_dut(name);
+        let g = dut
+            .ports
+            .iter()
+            .find(|g| g.prefix == prefix)
+            .unwrap_or_else(|| panic!("{name} port {prefix}"));
+        let slices = if is_arg { &g.arg_slices } else { &g.ret_slices };
+        let got: Vec<(&str, u32, u32)> = slices
+            .iter()
+            .map(|s| (s.suffix.as_str(), s.hi, s.lo))
+            .collect();
+        assert_eq!(
+            got,
+            hand_slices(name, prefix, is_arg).unwrap(),
+            "{name} {prefix} slice table"
+        );
+    }
+    // Enum tag slice carries the variant count.
+    let dut = emit_dut("FetchCL");
+    let send = dut.ports.iter().find(|g| g.prefix == "send").unwrap();
+    let tag = send
+        .arg_slices
+        .iter()
+        .find(|s| s.suffix == ".instr.op.tag")
+        .unwrap();
+    assert_eq!(tag.enum_variants, 7);
+    // Composite property-leaf binding spot checks.
+    let (enc, _) = corpus_enc("CounterCL");
+    let dut = emit_dut("CounterCL");
+    assert_eq!(
+        bind_leaf(&enc, &dut.signals, &dut.ports, "step_arg0.en")
+            .unwrap()
+            .expr,
+        "step_arg[10]"
+    );
+    let (enc, _) = corpus_enc("PacketArbiterCL");
+    let dut = emit_dut("PacketArbiterCL");
+    assert_eq!(
+        bind_leaf(&enc, &dut.signals, &dut.ports, "deq_ret.payload")
+            .unwrap()
+            .expr,
+        "deq_ret[127:64]"
+    );
+    let (enc, _) = corpus_enc("DecodeCL");
+    let dut = emit_dut("DecodeCL");
+    let tag_leaf =
+        bind_leaf(&enc, &dut.signals, &dut.ports, "deq_in_site0_ret.instr.op.tag")
+            .unwrap();
+    assert!(
+        tag_leaf.expr.contains("deq_in_ret[123:121]"),
+        "{}",
+        tag_leaf.expr
+    );
+    assert_eq!(tag_leaf.width, 8);
+    // Without expose_versions there is no slice table and
+    // composite binding refuses by name.
+    let (_, entry) = corpus_enc("CounterCL");
+    let plain = emit(
+        &source_files(entry.file),
+        &emit_config_for(&corpus_config("CounterCL")),
+    )
+    .unwrap();
+    assert!(plain.ports.iter().all(|g| g.arg_slices.is_empty()));
+    let (enc, _) = corpus_enc("CounterCL");
+    let e = bind_leaf(&enc, &plain.signals, &plain.ports, "step_arg0.en").unwrap_err();
+    assert!(e.contains("no slice table"), "{e}");
+    // Every census leaf of the 16 formerly refused
+    // components now binds.
+    for name in [
+        "DeltaCounterCL",
+        "CounterCL",
+        "WrapCounterCL",
+        "CrcProcessorCL",
+        "ChiselArbiterCL",
+        "ChiselRrArbiterCL",
+        "ChiselLockingArbiterCL",
+        "ChiselLockingRrArbiterCL",
+        "ChiselLockUntilReleaseRrArbiterCL",
+        "CcStreamArbiterCL",
+        "PrimArbiterFixedCL",
+        "PacketArbiterCL",
+        "FetchCL",
+        "DecodeCL",
+        "ExecuteCL",
+        "ReorderQueueCamCL",
+    ] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        for leaf in enc.ts.leaves.keys() {
+            bind_leaf(&enc, &dut.signals, &dut.ports, leaf)
+                .unwrap_or_else(|e| panic!("{name} leaf {leaf}: {e}"));
+        }
+    }
+    println!("packed slice tables match hand layouts; 16/16 bind censuses full");
+}
+
+/// One packed differential run: DUT under Icarus, driven
+/// and sampled through the hand layouts, compared against
+/// transition-system leaf values per cycle. Returns the
+/// mismatch count (0 expected; the planted run swaps two
+/// CounterCL arg fields in the drive and must mismatch).
+fn packed_differential(name: &str, cycles: usize, seed: u64, plant_swap: bool) -> usize {
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let ts = &enc.ts;
+    // Stimulus: masked random leaf inputs, distinct
+    // directed values on the first cycles so field swaps
+    // are observable; enum tag inputs stay representable.
+    let mut rng = Lcg(seed | 1);
+    let mut state = ts.initial_state();
+    let mut stim: Vec<BTreeMap<String, u128>> = Vec::new();
+    let mut expected: Vec<BTreeMap<String, u128>> = Vec::new();
+    for cyc in 0..cycles {
+        let mut inputs: BTreeMap<String, u128> = BTreeMap::new();
+        for (i, v) in ts.inputs.iter().enumerate() {
+            let w = match v.sort {
+                ratchet_formal::Sort::Bool => 1,
+                ratchet_formal::Sort::Bv(w) => w,
+                ratchet_formal::Sort::Int => 8,
+            };
+            let mask = if w >= 128 { u128::MAX } else { (1u128 << w) - 1 };
+            let mut val = if v.name.ends_with("_called") || v.name.ends_with("_ok") {
+                rng.below(2) as u128
+            } else if cyc < 4 {
+                ((i as u128 + 1) * 37 + cyc as u128 * 11) & mask
+            } else {
+                (rng.next() as u128) & mask
+            };
+            if v.name.ends_with(".op.tag") {
+                val %= 7;
+            }
+            inputs.insert(v.name.clone(), val);
+        }
+        let (_, _, _, legal, _) = ts.eval_tick(&state, &inputs);
+        if !legal {
+            for (k, v) in inputs.iter_mut() {
+                if k.ends_with("_called") {
+                    *v = 0;
+                }
+            }
+            let (_, _, _, legal, _) = ts.eval_tick(&state, &inputs);
+            assert!(legal, "{name}: stimulus cycle {cyc} illegal after clearing called");
+        }
+        let (env, next, outputs, legal, _) = ts.eval_tick(&state, &inputs);
+        assert!(legal);
+        // Expected sampled values, keyed like the TB display.
+        let mut exp: BTreeMap<String, u128> = BTreeMap::new();
+        for g in &dut.ports {
+            match g.kind {
+                PortKind::Callee => {
+                    let m = enc
+                        .methods
+                        .iter()
+                        .find(|m| m.called_input == format!("{}_called", g.prefix));
+                    if let Some(m) = m {
+                        exp.insert(
+                            format!("{}_ready", g.prefix),
+                            m.rdy.eval(&env) & 1,
+                        );
+                    }
+                    if g.ret_width > 0 {
+                        let slices = hand_slices(name, &g.prefix, false)
+                            .map(|h| h.to_vec())
+                            .unwrap_or_else(|| vec![("", g.ret_width - 1, 0)]);
+                        for (suffix, hi, lo) in slices {
+                            let out_name = format!("{}_ret{suffix}", g.prefix);
+                            if let Some(v) = outputs.get(&out_name) {
+                                let w = hi - lo + 1;
+                                exp.insert(
+                                    format!("{}_ret{}", g.prefix, sanitize(suffix)),
+                                    v & ((1u128 << w) - 1),
+                                );
+                            }
+                        }
+                    }
+                }
+                PortKind::Caller => {
+                    let site = enc.caller_sites.iter().find(|s| {
+                        s.field == g.name
+                            && s.elem == g.caller_index
+                            && (g.site_index == Some(s.site)
+                                || (g.site_index.is_none() && s.site == 0))
+                    });
+                    if let Some(site) = site {
+                        if site.op != "rdy" {
+                            let attempt = site.attempt.eval(&env) & 1;
+                            exp.insert(format!("{}_valid", g.prefix), attempt);
+                            if g.arg_width > 0 && attempt == 1 {
+                                for (suffix, e) in &site.arg_leaves {
+                                    let slices = hand_slices(name, &g.prefix, true)
+                                        .map(|h| h.to_vec())
+                                        .unwrap_or_else(|| vec![("", g.arg_width - 1, 0)]);
+                                    if let Some((_, hi, lo)) =
+                                        slices.iter().find(|(s, _, _)| s == suffix)
+                                    {
+                                        let w = hi - lo + 1;
+                                        exp.insert(
+                                            format!(
+                                                "{}_arg{}",
+                                                g.prefix,
+                                                sanitize(suffix)
+                                            ),
+                                            e.eval(&env) & ((1u128 << w) - 1),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expected.push(exp);
+        stim.push(inputs);
+        state = next;
+    }
+    // Testbench.
+    let mut tb = String::new();
+    tb.push_str("`timescale 1ns/1ps\nmodule tb;\n    logic clk = 0;\n    logic rst = 1;\n");
+    for g in &dut.ports {
+        match g.kind {
+            PortKind::Callee => {
+                tb.push_str(&format!("    logic {}_valid = 0;\n", g.prefix));
+                tb.push_str(&format!("    logic {}_ready;\n", g.prefix));
+                if g.arg_width > 0 {
+                    tb.push_str(&format!(
+                        "    logic [{}:0] {}_arg = 0;\n",
+                        g.arg_width - 1,
+                        g.prefix
+                    ));
+                }
+                if g.ret_width > 0 {
+                    tb.push_str(&format!(
+                        "    logic [{}:0] {}_ret;\n",
+                        g.ret_width - 1,
+                        g.prefix
+                    ));
+                }
+            }
+            PortKind::Caller => {
+                if !g.rdy_only {
+                    tb.push_str(&format!("    logic {}_valid;\n", g.prefix));
+                    if g.arg_width > 0 {
+                        tb.push_str(&format!(
+                            "    logic [{}:0] {}_arg;\n",
+                            g.arg_width - 1,
+                            g.prefix
+                        ));
+                    }
+                }
+                tb.push_str(&format!("    logic {}_ready = 0;\n", g.prefix));
+                if g.ret_width > 0 && !g.rdy_only {
+                    tb.push_str(&format!(
+                        "    logic [{}:0] {}_ret = 0;\n",
+                        g.ret_width - 1,
+                        g.prefix
+                    ));
+                }
+            }
+        }
+    }
+    for sig in &dut.signals {
+        for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+            if let Some(ps) = slot {
+                if let Some(obs) = &ps.obs {
+                    if ps.width <= 1 {
+                        tb.push_str(&format!("    logic {obs};\n"));
+                    } else {
+                        tb.push_str(&format!("    logic [{}:0] {obs};\n", ps.width - 1));
+                    }
+                }
+            }
+        }
+    }
+    tb.push_str(&format!("    {} dut (.clk(clk), .rst(rst)", dut.module));
+    for g in &dut.ports {
+        tb.push_str(&format!(", .{}_valid({}_valid)", g.prefix, g.prefix));
+        tb.push_str(&format!(", .{}_ready({}_ready)", g.prefix, g.prefix));
+        if g.arg_width > 0 {
+            tb.push_str(&format!(", .{}_arg({}_arg)", g.prefix, g.prefix));
+        }
+        if g.ret_width > 0 && !g.rdy_only {
+            tb.push_str(&format!(", .{}_ret({}_ret)", g.prefix, g.prefix));
+        }
+    }
+    for sig in &dut.signals {
+        for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+            if let Some(ps) = slot {
+                if let Some(obs) = &ps.obs {
+                    tb.push_str(&format!(", .{obs}({obs})"));
+                }
+            }
+        }
+    }
+    tb.push_str(");\n    initial begin\n        #2 clk = 1; #5 clk = 0; rst = 0;\n");
+    // Hand-pack assignment for one port from leaf values.
+    let pack_assign = |port: &str,
+                       slices: &[(String, u32, u32)],
+                       values: &BTreeMap<String, u128>|
+     -> String {
+        let mut sorted: Vec<_> = slices.to_vec();
+        sorted.sort_by_key(|(_, hi, _)| std::cmp::Reverse(*hi));
+        let parts: Vec<String> = sorted
+            .iter()
+            .map(|(suffix, hi, lo)| {
+                let w = hi - lo + 1;
+                let v = values.get(suffix).copied().unwrap_or(0) & ((1u128 << w) - 1);
+                format!("{w}'d{v}")
+            })
+            .collect();
+        if parts.len() == 1 {
+            format!("        {port} = {};\n", parts[0])
+        } else {
+            format!("        {port} = {{{}}};\n", parts.join(", "))
+        }
+    };
+    for inputs in &stim {
+        for g in &dut.ports {
+            match g.kind {
+                PortKind::Callee => {
+                    let called = inputs
+                        .get(&format!("{}_called", g.prefix))
+                        .copied()
+                        .unwrap_or(0);
+                    tb.push_str(&format!("        {}_valid = {called};\n", g.prefix));
+                    if g.arg_width > 0 {
+                        let mut values: BTreeMap<String, u128> = BTreeMap::new();
+                        if let Some(m) = enc
+                            .methods
+                            .iter()
+                            .find(|m| m.called_input == format!("{}_called", g.prefix))
+                        {
+                            for (_, leaves) in &m.arg_inputs {
+                                for (suffix, input) in leaves {
+                                    values.insert(
+                                        suffix.clone(),
+                                        inputs.get(input).copied().unwrap_or(0),
+                                    );
+                                }
+                            }
+                        }
+                        if plant_swap && name == "CounterCL" && g.prefix == "step" {
+                            let en = values.get(".en").copied().unwrap_or(0);
+                            let load = values.get(".load").copied().unwrap_or(0);
+                            values.insert(".en".into(), load);
+                            values.insert(".load".into(), en);
+                        }
+                        let slices: Vec<(String, u32, u32)> =
+                            hand_slices(name, &g.prefix, true)
+                                .map(|h| {
+                                    h.iter()
+                                        .map(|(s, hi, lo)| (s.to_string(), *hi, *lo))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec![("".into(), g.arg_width - 1, 0)]);
+                        tb.push_str(&pack_assign(
+                            &format!("{}_arg", g.prefix),
+                            &slices,
+                            &values,
+                        ));
+                    }
+                }
+                PortKind::Caller => {
+                    let site = enc.caller_sites.iter().find(|s| {
+                        s.field == g.name
+                            && s.elem == g.caller_index
+                            && (g.site_index == Some(s.site)
+                                || (g.site_index.is_none() && s.site == 0))
+                    });
+                    let ready = site
+                        .and_then(|s| inputs.get(&s.ok_input).copied())
+                        .unwrap_or(0);
+                    tb.push_str(&format!("        {}_ready = {ready};\n", g.prefix));
+                    if g.ret_width > 0 && !g.rdy_only {
+                        let mut values: BTreeMap<String, u128> = BTreeMap::new();
+                        if let Some(site) = site {
+                            for (suffix, input, _) in &site.ret_inputs {
+                                values.insert(
+                                    suffix.clone(),
+                                    inputs.get(input).copied().unwrap_or(0),
+                                );
+                            }
+                        }
+                        let slices: Vec<(String, u32, u32)> =
+                            hand_slices(name, &g.prefix, false)
+                                .map(|h| {
+                                    h.iter()
+                                        .map(|(s, hi, lo)| (s.to_string(), *hi, *lo))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec![("".into(), g.ret_width - 1, 0)]);
+                        tb.push_str(&pack_assign(
+                            &format!("{}_ret", g.prefix),
+                            &slices,
+                            &values,
+                        ));
+                    }
+                }
+            }
+        }
+        // Sample ready/valid and every hand slice.
+        let mut disp = String::from("        #4 $display(\"CYC");
+        let mut args: Vec<String> = Vec::new();
+        for g in &dut.ports {
+            match g.kind {
+                PortKind::Callee => {
+                    disp.push_str(&format!(" {}_ready=%0d", g.prefix));
+                    args.push(format!("{}_ready", g.prefix));
+                    if g.ret_width > 0 {
+                        let slices = hand_slices(name, &g.prefix, false)
+                            .map(|h| h.to_vec())
+                            .unwrap_or_else(|| vec![("", g.ret_width - 1, 0)]);
+                        for (suffix, hi, lo) in slices {
+                            disp.push_str(&format!(
+                                " {}_ret{}=%0d",
+                                g.prefix,
+                                sanitize(suffix)
+                            ));
+                            args.push(if hi == lo {
+                                format!("{}_ret[{hi}]", g.prefix)
+                            } else {
+                                format!("{}_ret[{hi}:{lo}]", g.prefix)
+                            });
+                        }
+                    }
+                }
+                PortKind::Caller => {
+                    if !g.rdy_only {
+                        disp.push_str(&format!(" {}_valid=%0d", g.prefix));
+                        args.push(format!("{}_valid", g.prefix));
+                        if g.arg_width > 0 {
+                            let slices = hand_slices(name, &g.prefix, true)
+                                .map(|h| h.to_vec())
+                                .unwrap_or_else(|| vec![("", g.arg_width - 1, 0)]);
+                            for (suffix, hi, lo) in slices {
+                                disp.push_str(&format!(
+                                    " {}_arg{}=%0d",
+                                    g.prefix,
+                                    sanitize(suffix)
+                                ));
+                                args.push(if hi == lo {
+                                    format!("{}_arg[{hi}]", g.prefix)
+                                } else {
+                                    format!("{}_arg[{hi}:{lo}]", g.prefix)
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tb.push_str(&format!("{disp}\", {});\n", args.join(", ")));
+        tb.push_str("        #1 clk = 1; #5 clk = 0;\n");
+    }
+    tb.push_str("        $finish;\n    end\nendmodule\n");
+    let dir = temp_dir(&format!("packed-{name}-{}", plant_swap as u8));
+    std::fs::write(dir.join("dut.sv"), &dut.sv).unwrap();
+    std::fs::write(dir.join("tb.sv"), &tb).unwrap();
+    let Some(iverilog) = tool_gate(
+        "c3_packed_slice_differential",
+        "RATCHET_FORMAL_IVERILOG",
+        "iverilog",
+    ) else {
+        return 0;
+    };
+    let run = run_tool(
+        &iverilog,
+        &["-g2012", "-o", "sim", "dut.sv", "tb.sv"],
+        &dir,
+        Duration::from_secs(60),
+    );
+    assert!(
+        run.success,
+        "{name} iverilog compile failed:\n{}\n{}",
+        run.stdout, run.stderr
+    );
+    let Some(vvp) = tool_gate("c3_packed_slice_differential", "RATCHET_FORMAL_VVP", "vvp")
+    else {
+        return 0;
+    };
+    let run = run_tool(&vvp, &["sim"], &dir, Duration::from_secs(60));
+    assert!(run.success, "{name} sim failed: {}", run.stderr);
+    let mut rows: Vec<BTreeMap<String, u128>> = Vec::new();
+    for line in run.stdout.lines() {
+        if let Some(rest) = line.strip_prefix("CYC ") {
+            let mut row = BTreeMap::new();
+            for part in rest.split_whitespace() {
+                if let Some((k, v)) = part.split_once('=') {
+                    row.insert(k.to_string(), v.parse::<u128>().unwrap_or(u128::MAX));
+                }
+            }
+            rows.push(row);
+        }
+    }
+    assert_eq!(rows.len(), cycles, "{name}: sim cycle count");
+    let mut mismatches = 0usize;
+    let mut compared = 0usize;
+    for (cyc, (row, exp)) in rows.iter().zip(expected.iter()).enumerate() {
+        for (k, want) in exp {
+            compared += 1;
+            let got = row.get(k).copied().unwrap_or(u128::MAX);
+            if got != *want {
+                mismatches += 1;
+                if mismatches <= 5 {
+                    println!("{name} cycle {cyc} {k}: DUT {got} != TS {want}");
+                }
+            }
+        }
+    }
+    println!(
+        "{name}: packed differential {compared} slice values compared, {mismatches} mismatches{}",
+        if plant_swap { " (planted en/load swap)" } else { "" }
+    );
+    mismatches
+}
+
+#[test]
+fn c3_packed_slice_differential() {
+    if !tools_present(
+        "c3_packed_slice_differential",
+        &[
+            ("RATCHET_FORMAL_IVERILOG", "iverilog"),
+            ("RATCHET_FORMAL_VVP", "vvp"),
+        ],
+    ) {
+        return;
+    }
+    for (name, seed) in [
+        ("CounterCL", 0xc001u64),
+        ("ChiselArbiterCL", 0xa2b1),
+        ("PacketArbiterCL", 0x9a01),
+        ("FetchCL", 0xfe7c),
+        ("DecodeCL", 0xdec0),
+    ] {
+        let mismatches = packed_differential(name, 48, seed, false);
+        assert_eq!(mismatches, 0, "{name} packed differential");
+    }
+    // Planted divergence: swapping the en/load field bits
+    // in the drive (a layout error) must be caught.
+    let planted = packed_differential("CounterCL", 48, 0xc001, true);
+    assert!(planted > 0, "planted en/load swap must be caught");
+    // Simulator field values: CounterCL driven in the CL
+    // simulator with struct field tuples; the same tuples
+    // hand-packed into the DUT must give the simulator's q.
+    counter_simulator_differential();
+}
+
+fn counter_simulator_differential() {
+    use ratchet::{bind, Bits, Caller, Sim};
+    use ratchet_stdlib::counters::{CounterCL, CounterInputs};
+    let dut = emit_dut("CounterCL");
+    let mut rng = Lcg(0x51a7);
+    let mut sim = Sim::new();
+    let c = sim.add(CounterCL::<8, false>::construct());
+    let mut step = Caller::unbound();
+    let mut q = Caller::unbound();
+    bind(&mut step, &c, CounterCL::step_ref());
+    bind(&mut q, &c, CounterCL::q_ref());
+    let step_id = sim.declare_external(&step);
+    let q_id = sim.declare_external(&q);
+    sim.elaborate().expect("elaborate");
+    let cycles = 40usize;
+    let mut drives: Vec<u128> = Vec::new();
+    let mut want_q: Vec<u128> = Vec::new();
+    for _ in 0..cycles {
+        let inp = CounterInputs::<8> {
+            clr: rng.below(8) == 0,
+            en: rng.below(2) == 0,
+            load: rng.below(4) == 0,
+            down: rng.below(2) == 0,
+            d: Bits::<8>::from_u64(rng.below(256)),
+        };
+        let mut got_q = None;
+        {
+            let mut step_part = || {
+                let _ = step.try_call(inp);
+            };
+            let mut q_part = || {
+                got_q = q.try_call(());
+            };
+            sim.tick_parts(&mut [(step_id, &mut step_part), (q_id, &mut q_part)]);
+        }
+        want_q.push(got_q.map(|v| v.to_u64() as u128).unwrap_or(u128::MAX));
+        drives.push(
+            (inp.clr as u128) << 11
+                | (inp.en as u128) << 10
+                | (inp.load as u128) << 9
+                | (inp.down as u128) << 8
+                | inp.d.to_u64() as u128,
+        );
+    }
+    let mut tb = String::new();
+    tb.push_str("`timescale 1ns/1ps\nmodule tb;\n    logic clk = 0;\n    logic rst = 1;\n");
+    tb.push_str("    logic step_valid = 1; logic step_ready; logic [11:0] step_arg = 0;\n");
+    tb.push_str("    logic q_valid = 1; logic q_ready; logic [7:0] q_ret;\n");
+    tb.push_str("    logic overflow_valid = 0; logic overflow_ready; logic overflow_ret;\n");
+    for sig in &dut.signals {
+        for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+            if let Some(ps) = slot {
+                if let Some(obs) = &ps.obs {
+                    if ps.width <= 1 {
+                        tb.push_str(&format!("    logic {obs};\n"));
+                    } else {
+                        tb.push_str(&format!("    logic [{}:0] {obs};\n", ps.width - 1));
+                    }
+                }
+            }
+        }
+    }
+    tb.push_str(&format!(
+        "    {} dut (.clk(clk), .rst(rst), .step_valid(step_valid), .step_ready(step_ready), \
+         .step_arg(step_arg), .q_valid(q_valid), .q_ready(q_ready), .q_ret(q_ret), \
+         .overflow_valid(overflow_valid), .overflow_ready(overflow_ready), \
+         .overflow_ret(overflow_ret)",
+        dut.module
+    ));
+    for sig in &dut.signals {
+        for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+            if let Some(ps) = slot {
+                if let Some(obs) = &ps.obs {
+                    tb.push_str(&format!(", .{obs}({obs})"));
+                }
+            }
+        }
+    }
+    tb.push_str(");\n    initial begin\n        #2 clk = 1; #5 clk = 0; rst = 0;\n");
+    for drive in &drives {
+        tb.push_str(&format!(
+            "        step_arg = 12'd{drive};\n        #4 $display(\"CYC q=%0d\", q_ret);\n        #1 clk = 1; #5 clk = 0;\n"
+        ));
+    }
+    tb.push_str("        $finish;\n    end\nendmodule\n");
+    let dir = temp_dir("packed-counter-sim");
+    std::fs::write(dir.join("dut.sv"), &dut.sv).unwrap();
+    std::fs::write(dir.join("tb.sv"), &tb).unwrap();
+    let Some(iverilog) = tool_gate(
+        "c3_packed_slice_differential",
+        "RATCHET_FORMAL_IVERILOG",
+        "iverilog",
+    ) else {
+        return;
+    };
+    let run = run_tool(
+        &iverilog,
+        &["-g2012", "-o", "sim", "dut.sv", "tb.sv"],
+        &dir,
+        Duration::from_secs(60),
+    );
+    assert!(run.success, "counter sim iverilog:\n{}\n{}", run.stdout, run.stderr);
+    let Some(vvp) = tool_gate("c3_packed_slice_differential", "RATCHET_FORMAL_VVP", "vvp")
+    else {
+        return;
+    };
+    let run = run_tool(&vvp, &["sim"], &dir, Duration::from_secs(60));
+    assert!(run.success, "counter sim run: {}", run.stderr);
+    let got: Vec<u128> = run
+        .stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("CYC q="))
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(got.len(), cycles);
+    assert_eq!(got, want_q, "DUT q vs simulator q under hand-packed fields");
+    println!("CounterCL: DUT q matches simulator q for {cycles} cycles (hand-packed struct fields)");
+}
+
+// ---------- G2: CL<->SV inductive refinement ----------
+
+fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
+    match name {
+        "BypassQueueCL" | "PipeQueueCL" => Some(bypass_queue_invariant(4)),
+        "NormalQueueCL" => {
+            // Depth-4 queue; a pending push may ride a full
+            // queue when a pop is also pending (unlike the
+            // bypass queue invariant).
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("count", 32);
+            let head = Expr::bv_var("head", 32);
+            let tail = Expr::bv_var("tail", 32);
+            Some(Expr::and(vec![
+                Expr::ule(count.clone(), Expr::bv(4, 32)),
+                Expr::ult(head.clone(), Expr::bv(4, 32)),
+                Expr::ult(tail.clone(), Expr::bv(4, 32)),
+                Expr::eq(
+                    tail,
+                    Expr::urem(Expr::add(head, count.clone()), Expr::bv(4, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("push_req.valid"),
+                    Expr::or(vec![
+                        Expr::ult(count.clone(), Expr::bv(4, 32)),
+                        Expr::bool_var("pop_req.valid"),
+                    ]),
+                ),
+                Expr::implies(
+                    Expr::bool_var("pop_req.valid"),
+                    Expr::ugt(count, Expr::bv(0, 32)),
+                ),
+            ]))
+        }
+        "CcFifoCL" | "CcFifoFallThroughCL" | "CcStreamFifoCL" | "CcStreamFifoFallThroughCL" => {
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("count", 32);
+            let head = Expr::bv_var("head", 32);
+            let tail = Expr::bv_var("tail", 32);
+            Some(Expr::and(vec![
+                Expr::ule(count.clone(), Expr::bv(4, 32)),
+                Expr::ult(head.clone(), Expr::bv(4, 32)),
+                Expr::ult(tail.clone(), Expr::bv(4, 32)),
+                Expr::eq(
+                    tail,
+                    Expr::urem(Expr::add(head, count), Expr::bv(4, 32)),
+                ),
+                Expr::ule(
+                    Expr::int_var("push_batch.len"),
+                    Expr::int(1),
+                ),
+            ]))
+        }
+        "TopCL" => {
+            // Queue child invariant, instance-prefixed leaves.
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("queue.count", 32);
+            let head = Expr::bv_var("queue.head", 32);
+            let tail = Expr::bv_var("queue.tail", 32);
+            Some(Expr::and(vec![
+                Expr::ule(count.clone(), Expr::bv(4, 32)),
+                Expr::ult(head.clone(), Expr::bv(4, 32)),
+                Expr::ult(tail.clone(), Expr::bv(4, 32)),
+                Expr::eq(
+                    tail,
+                    Expr::urem(Expr::add(head, count.clone()), Expr::bv(4, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("queue.push_req.valid"),
+                    Expr::ult(count.clone(), Expr::bv(4, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("queue.pop_req.valid"),
+                    Expr::ugt(count.clone(), Expr::bv(0, 32)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("queue.bypassed.valid"),
+                    Expr::and(vec![
+                        Expr::eq(count, Expr::bv(0, 32)),
+                        Expr::bool_var("queue.push_req.valid"),
+                    ]),
+                ),
+            ]))
+        }
+        "SyncFifoCL" | "SyncFifoBufferedCL" => {
+            use ratchet_formal::Expr;
+            Some(Expr::and(vec![
+                Expr::ult(Expr::bv_var("head", 32), Expr::bv(4, 32)),
+                Expr::ult(Expr::bv_var("tail", 32), Expr::bv(4, 32)),
+            ]))
+        }
+        _ => None,
+    }
+}
+
+/// PATH for sby engine subprocesses, derived from the
+/// configured tool locations (no host paths baked in).
+fn engine_path(sby: &std::path::Path) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    for var in ["RATCHET_FORMAL_Z3", "RATCHET_FORMAL_CVC5"] {
+        if let Ok(p) = std::env::var(var) {
+            if let Some((dir, _)) = p.rsplit_once('/') {
+                dirs.push(dir.to_string());
+            }
+        }
+    }
+    if let Some(dir) = sby.parent() {
+        dirs.push(dir.to_string_lossy().into_owned());
+    }
+    dirs.push(std::env::var("PATH").unwrap_or_default());
+    dirs.join(":")
+}
+
+enum SbyVerdict {
+    Pass,
+    Fail,
+    Unknown,
+}
+
+fn sby_run(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (SbyVerdict, std::time::Duration, String) {
+    let Some(sby) = tool_gate("c3_g2_sby", "RATCHET_FORMAL_SBY", "sby") else {
+        return (SbyVerdict::Unknown, Duration::ZERO, "sby absent (skip)".into());
+    };
+    let dir = temp_dir(&format!("refine-{tag}-{mode}-{engine}"));
+    std::fs::write(dir.join("design.sv"), sv).unwrap();
+    let defines = if mode == "prove" {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT"
+    };
+    let cfg = format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
+    );
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", engine_path(&sby))],
+    );
+    let verdict = if run.timed_out {
+        SbyVerdict::Unknown
+    } else if run.success {
+        SbyVerdict::Pass
+    } else {
+        SbyVerdict::Fail
+    };
+    (verdict, run.elapsed, format!("{}\n{}", run.stdout, run.stderr))
+}
+
+/// Prove one component: sby prove (k-induction) with both
+/// engines (agreement required) + BMC base from reset.
+fn refine_component(name: &str, timeout_s: u64) -> Result<Vec<String>, String> {
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )?;
+    let mut lines = Vec::new();
+    for note in &miter.notes {
+        lines.push(format!("{name}: note: {note}"));
+    }
+    for engine in ["z3", "cvc5"] {
+        let (v, elapsed, out) =
+            sby_run(name, &miter.sv, &miter.top, "prove", 4, engine, timeout_s);
+        match v {
+            SbyVerdict::Pass => {
+                lines.push(format!("{name}: prove {engine} PASS {elapsed:?}"));
+            }
+            SbyVerdict::Fail => {
+                return Err(format!(
+                    "{name}: prove {engine} FAIL (counterexample) {elapsed:?}\n{out}"
+                ));
+            }
+            SbyVerdict::Unknown => {
+                return Err(format!(
+                    "{name}: prove {engine} Unknown (timeout {timeout_s}s, tabled)"
+                ));
+            }
+        }
+    }
+    let (v, elapsed, out) = sby_run(name, &miter.sv, &miter.top, "bmc", 6, "z3", timeout_s);
+    match v {
+        SbyVerdict::Pass => lines.push(format!("{name}: bmc-base z3 PASS {elapsed:?}")),
+        SbyVerdict::Fail => {
+            return Err(format!("{name}: bmc-base FAIL {elapsed:?}\n{out}"));
+        }
+        SbyVerdict::Unknown => {
+            return Err(format!("{name}: bmc-base Unknown (timeout, tabled)"));
+        }
+    }
+    Ok(lines)
+}
+
+#[test]
+fn c3_g2_refinement_core() {
+    if !tools_present(
+        "c3_g2_refinement_core",
+        &[
+            ("RATCHET_FORMAL_SBY", "sby"),
+            ("RATCHET_FORMAL_Z3", "z3"),
+            ("RATCHET_FORMAL_CVC5", "cvc5"),
+        ],
+    ) {
+        return;
+    }
+    // Representative shapes: slot queues, pipe registers,
+    // batch FIFO, hierarchy top (forwarded interfaces),
+    // plain state stage, packed-slice composite callee
+    // argument (CounterCL struct arg) and composite
+    // caller argument + Option return (FetchCL).
+    for name in [
+        "PipeValidCL",
+        "PipeReadyCL",
+        "BypassQueueCL",
+        "NormalQueueCL",
+        "CcFifoCL",
+        "IncrStage",
+        "BufferValidReadyCL",
+        "TopCL",
+        "CounterCL",
+        "FetchCL",
+        // PackCL: bare struct-literal generic inference
+        // regression (deq via a local `beat`, peek inline;
+        // both must return the accumulated chunks).
+        "PackCL",
+    ] {
+        match refine_component(name, 180) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("{l}");
+                }
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Regression (2026-12-23): PackCL deq constructs its beat
+/// in a local (`let beat = PacketBeat { payload:
+/// self.chunks, .. }; beat`) while peek returns the literal
+/// inline. The bare literal carries no generic arguments;
+/// resolving it without inferring `PacketBeat`'s parameters
+/// from the field values substituted the config `T = u64`
+/// for the payload type, dropping the chunk-array leaves
+/// on the local round-trip, and the missing return leaves
+/// were silently zero-filled — reference deq payload was
+/// all-None while CL simulator and emitted SV both return
+/// the accumulated chunks. Concrete encoder replay of the
+/// BMC counterexample shape: single-beat packet, then
+/// same-cycle enq refill + deq + peek.
+#[test]
+fn c3_packcl_deq_peek_encoder_replay() {
+    let (enc, _) = corpus_enc("PackCL");
+    let ts = &enc.ts;
+    let mut state = ts.initial_state();
+    let cycle = |state: &BTreeMap<String, u128>,
+                 inputs: &[(&str, u128)]|
+     -> (BTreeMap<String, u128>, BTreeMap<String, u128>) {
+        let inputs: BTreeMap<String, u128> =
+            inputs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let (_, next, outputs, legal, violated) =
+            ts.eval_tick(state, &inputs);
+        assert!(legal, "PackCL replay cycle must be legal");
+        assert!(violated.is_empty(), "obligations violated: {violated:?}");
+        (next, outputs)
+    };
+    // Enqueue a single-beat packet: payload 42, param 7.
+    let (next, _) = cycle(
+        &state,
+        &[
+            ("enq_called", 1),
+            ("enq_arg0.first", 1),
+            ("enq_arg0.last", 1),
+            ("enq_arg0.payload", 42),
+            ("enq_arg0.param", 7),
+        ],
+    );
+    state = next;
+    // Same-cycle refill enqueue + deq + peek.
+    let (_, outputs) = cycle(
+        &state,
+        &[
+            ("enq_called", 1),
+            ("enq_arg0.first", 1),
+            ("enq_arg0.last", 0),
+            ("enq_arg0.payload", 2),
+            ("enq_arg0.param", 9),
+            ("deq_called", 1),
+            ("peek_called", 1),
+        ],
+    );
+    assert_eq!(outputs["deq_ret.payload[0].is_some"], 1);
+    assert_eq!(outputs["deq_ret.payload[0].value"], 42);
+    assert_eq!(outputs["deq_ret.payload[1].is_some"], 0);
+    assert_eq!(outputs["deq_ret.param"], 7);
+    for (name, v) in &outputs {
+        if let Some(suffix) = name.strip_prefix("deq_ret") {
+            assert_eq!(
+                outputs[&format!("peek_ret{suffix}")],
+                *v,
+                "deq/peek return leaf {suffix} must agree"
+            );
+        }
+    }
+}
+
+#[test]
+fn c3_g2_refinement_refusals() {
+    // ArbiterCL: caller site-count correspondence gap.
+    let (enc, _) = corpus_enc("ArbiterCL");
+    let dut = emit_dut("ArbiterCL");
+    let err = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .err()
+    .expect("ArbiterCL refinement must refuse by name");
+    println!("ArbiterCL refused: {err}");
+    assert!(err.contains("refused by name"), "{err}");
+}
+
+#[test]
+fn c3_g2_negative_controls() {
+    if !tools_present(
+        "c3_g2_negative_controls",
+        &[("RATCHET_FORMAL_SBY", "sby"), ("RATCHET_FORMAL_Z3", "z3")],
+    ) {
+        return;
+    }
+    // Planted SV divergence: break the slot valid equation
+    // in the emitted PipeValidCL; refinement must fail.
+    let (enc, _) = corpus_enc("PipeValidCL");
+    let dut = emit_dut("PipeValidCL");
+    let mutated = dut.sv.replacen(
+        "out_valid_d = out_valid_c & ~out_consumed_c;",
+        "out_valid_d = out_valid_c;",
+        1,
+    );
+    assert_ne!(mutated, dut.sv, "mutation anchor must exist");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &mutated,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .expect("miter for mutated DUT");
+    let (v, elapsed, _) = sby_run(
+        "PipeValidCL-mutsv",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        8,
+        "z3",
+        120,
+    );
+    println!("planted SV divergence: bmc verdict elapsed={elapsed:?}");
+    assert!(
+        matches!(v, SbyVerdict::Fail),
+        "planted SV divergence must be caught with a counterexample"
+    );
+    // Planted CL-side mutation: PipeReadyCL reference
+    // against PipeValidCL DUT must not refine.
+    let (enc_ready, _) = corpus_enc("PipeReadyCL");
+    let miter2 = ratchet_formal::refine::emit_miter(
+        &enc_ready,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    );
+    match miter2 {
+        Ok(m2) => {
+            let (v, elapsed, _) = sby_run(
+                "PipeValidCL-mutcl",
+                &m2.sv,
+                &m2.top,
+                "bmc",
+                8,
+                "z3",
+                120,
+            );
+            println!("planted CL mutation: bmc verdict elapsed={elapsed:?}");
+            assert!(
+                matches!(v, SbyVerdict::Fail),
+                "planted CL-side mutation must be caught"
+            );
+        }
+        Err(e) => println!("planted CL mutation refused at miter build: {e}"),
+    }
+
+    // Packed-slice negative controls on a newly unlocked
+    // component (CounterCL, struct argument).
+    let (enc_counter, _) = corpus_enc("CounterCL");
+    let dut_counter = emit_dut("CounterCL");
+    // Planted SV divergence: swap the en/load field bits
+    // where the packed arg port is unpacked.
+    let mutated_sv = dut_counter.sv.replacen(
+        "inp_1 = step_arg;",
+        "inp_1 = {step_arg[11], step_arg[9], step_arg[10], step_arg[8:0]};",
+        1,
+    );
+    assert_ne!(mutated_sv, dut_counter.sv, "SV mutation anchor must exist");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc_counter,
+        &mutated_sv,
+        &dut_counter.module,
+        &dut_counter.ports,
+        &dut_counter.signals,
+        None,
+    )
+    .expect("miter for mutated CounterCL DUT");
+    let (v, elapsed, _) = sby_run(
+        "CounterCL-mutsv",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        8,
+        "z3",
+        120,
+    );
+    println!("CounterCL planted SV layout divergence: bmc elapsed={elapsed:?}");
+    assert!(
+        matches!(v, SbyVerdict::Fail),
+        "planted SV packed-layout divergence must be caught with a counterexample"
+    );
+    // Planted CL mutation: reference encoded from source
+    // with the load/enable priority swapped in the counter
+    // next-state helper, against the original DUT.
+    let mut sources: Vec<String> = stdlib_sources("counters")
+        .into_iter()
+        .map(|t| t.to_string())
+        .collect();
+    let mutated_src = sources[0]
+        .replacen("if inp.load {", "if inp.en {", 1)
+        .replacen("if !inp.en {", "if !inp.load {", 1);
+    assert_ne!(mutated_src, sources[0], "CL mutation anchors must exist");
+    sources[0] = mutated_src;
+    let source_refs: Vec<&str> = sources.iter().map(|t| t.as_str()).collect();
+    let enc_mut = ratchet_formal::encode(&source_refs, &corpus_config("CounterCL"))
+        .expect("encode mutated CounterCL");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc_mut,
+        &dut_counter.sv,
+        &dut_counter.module,
+        &dut_counter.ports,
+        &dut_counter.signals,
+        None,
+    )
+    .expect("miter for mutated CounterCL reference");
+    let (v, elapsed, _) = sby_run(
+        "CounterCL-mutcl",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        8,
+        "z3",
+        120,
+    );
+    println!("CounterCL planted CL mutation: bmc elapsed={elapsed:?}");
+    assert!(
+        matches!(v, SbyVerdict::Fail),
+        "planted CL-side mutation on a packed component must be caught"
+    );
+}
+
+/// Full corpus sweep (manual/ledger run, gated by env):
+/// classify every corpus component proven / Unknown /
+/// refused-by-name. Prints one line per component.
+#[test]
+fn c3_g2_refinement_sweep() {
+    if std::env::var("RATCHET_FORMAL_C3_SWEEP").is_err() {
+        println!("SKIP c3_g2_refinement_sweep (set RATCHET_FORMAL_C3_SWEEP=1)");
+        return;
+    }
+    let timeout_s: u64 = std::env::var("RATCHET_FORMAL_C3_SWEEP_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    for entry in STDLIB_CORPUS {
+        let name = entry.name;
+        let enc = match encode_corpus_entry(entry) {
+            Ok(e) => e,
+            Err(e) => {
+                println!("SWEEP {name}: ENCODE-REFUSED {e}");
+                continue;
+            }
+        };
+        let dut = match std::panic::catch_unwind(|| emit_dut(name)) {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown panic".into());
+                println!("SWEEP {name}: EMIT-REFUSED {msg}");
+                continue;
+            }
+        };
+        let inv = invariant_for(name);
+        let miter = match ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("SWEEP {name}: REFUSED {e}");
+                continue;
+            }
+        };
+        let mut verdicts = Vec::new();
+        for engine in ["z3", "cvc5"] {
+            let (v, elapsed, _) =
+                sby_run(name, &miter.sv, &miter.top, "prove", 4, engine, timeout_s);
+            verdicts.push(match v {
+                SbyVerdict::Pass => format!("{engine}=PASS({:.1}s)", elapsed.as_secs_f64()),
+                SbyVerdict::Fail => format!("{engine}=FAIL({:.1}s)", elapsed.as_secs_f64()),
+                SbyVerdict::Unknown => format!("{engine}=UNKNOWN"),
+            });
+        }
+        let (v, elapsed, _) =
+            sby_run(name, &miter.sv, &miter.top, "bmc", 6, "z3", timeout_s);
+        verdicts.push(match v {
+            SbyVerdict::Pass => format!("bmc=PASS({:.1}s)", elapsed.as_secs_f64()),
+            SbyVerdict::Fail => format!("bmc=FAIL({:.1}s)", elapsed.as_secs_f64()),
+            SbyVerdict::Unknown => "bmc=UNKNOWN".to_string(),
+        });
+        println!("SWEEP {name}: {} notes={:?}", verdicts.join(" "), miter.notes);
+    }
+}
+
+/// Manual single-component refinement probe (env-driven).
+#[test]
+fn c3_g2_debug_one() {
+    let Ok(name) = std::env::var("RATCHET_FORMAL_C3_ONE") else {
+        println!("SKIP c3_g2_debug_one");
+        return;
+    };
+    let mode = std::env::var("RATCHET_FORMAL_C3_MODE").unwrap_or_else(|_| "bmc".into());
+    let depth: u32 = std::env::var("RATCHET_FORMAL_C3_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let (enc, _) = corpus_enc(&name);
+    let dut = emit_dut(&name);
+    let inv = invariant_for(&name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap_or_else(|e| panic!("miter {name}: {e}"));
+    println!("{name} notes={:?}", miter.notes);
+    if let Ok(path) = std::env::var("RATCHET_FORMAL_C3_DUMP") {
+        std::fs::write(&path, &miter.sv).unwrap();
+        println!("miter dumped to {path}");
+    }
+    let engine = std::env::var("RATCHET_FORMAL_C3_ENGINE").unwrap_or_else(|_| "z3".into());
+    let (v, elapsed, out) = sby_run(&name, &miter.sv, &miter.top, &mode, depth, &engine, 300);
+    let verdict = match v {
+        SbyVerdict::Pass => "PASS",
+        SbyVerdict::Fail => "FAIL",
+        SbyVerdict::Unknown => "UNKNOWN",
+    };
+    println!("{name} {mode} depth {depth} {engine}: {verdict} {elapsed:?}");
+    if verdict == "FAIL" {
+        println!("{out}");
+    }
 }

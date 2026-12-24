@@ -159,6 +159,11 @@ struct Derived {
     takes: Vec<(String, ElemKind)>,
     gets: Vec<(String, ElemKind)>,
     field_reads: Vec<String>,
+    // Tier 2 ghost updates: ghost!(self.<field> = ..) targets.
+    // Not summary touches; recorded for the class assertion.
+    ghost_updates: Vec<String>,
+    // `self.cfg_<field>()` const reads (§1 Const<T>): non-touching.
+    const_reads: Vec<String>,
     field_writes: Vec<String>,
     helper_mut: Vec<String>,
     helper_ref: Vec<String>,
@@ -208,6 +213,7 @@ impl Derived {
         parts.extend(slot_vec("gets", &self.gets));
         parts.extend(slot_vec("consume_before_set", &self.consume_before_set));
         for (name, v) in [
+            ("const_reads", &self.const_reads),
             ("field_reads", &self.field_reads),
             ("field_writes", &self.field_writes),
             ("helper_mut", &self.helper_mut),
@@ -288,6 +294,14 @@ enum TouchKind {
     Control,
     /// `call`/`try_call`/`rdy`: legal only through `#[caller]`.
     Call,
+    /// `self.cfg_<field>()` const read (§1 `Const<T>`): legal only
+    /// on a plain (config) own field — never state/pending/next
+    /// (simulation-time data), never a handle/caller field.
+    Const,
+    /// Tier 2 `ghost!(self.<field> = ..)`: legal only on a
+    /// #[ghost] field; every other touch kind on a ghost
+    /// field is a compile error (ghost is formal-only).
+    Ghost,
 }
 
 impl TouchKind {
@@ -296,6 +310,8 @@ impl TouchKind {
             TouchKind::Touch => "touch",
             TouchKind::Control => "control",
             TouchKind::Call => "call",
+            TouchKind::Const => "const",
+            TouchKind::Ghost => "ghost",
         }
     }
 }
@@ -341,6 +357,12 @@ impl Derived {
         }
         for (f, _, _) in &self.calls {
             push(f, TouchKind::Call);
+        }
+        for f in &self.const_reads {
+            push(f, TouchKind::Const);
+        }
+        for f in &self.ghost_updates {
+            push(f, TouchKind::Ghost);
         }
         out
     }
@@ -467,7 +489,11 @@ fn descriptor_path(func: &Expr) -> Option<TokenStream2> {
 /// (`Cursor::At(idx)` — payload enums in either spelling, tuple or
 /// struct variant), and tuple structs (`Point(x, y)`); the driver
 /// verifies the resolved target really is a constructor, not a
-/// capitalized function. Anything
+/// capitalized function. Plain-data runtime constructors are
+/// likewise exempt: `Bits<N>` (§1) and the local
+/// `PendingBatch::new`/`::default` / `Poison::uninit` /
+/// `Default::default` forms the SV emitter lowers with packed
+/// occupancy/init bits. Anything
 /// else — a bare free function, a bare `Msg::decode(...)`, `std::...`,
 /// a closure variable — is rejected: the helper must be macro-visible,
 /// and the path shape is what makes that a syntactic question. (Before
@@ -486,6 +512,54 @@ fn check_call_target(func: &Expr) -> Option<Error> {
             }
             if segs.len() == 2 && segs[0] == "Bits" {
                 return None; // Bits<N> constructors: plain-data value construction (§1)
+            }
+            // Local PendingBatch/Poison construction (§1/§2): the
+            // emitter lowers these values with packed occupancy /
+            // init bits (SV P4), so a checked body may mint one as a
+            // fixed-size temporary, exactly as it mints Bits<N>.
+            // Admitted spellings mirror the emitter's constructor
+            // forms, any module prefix included
+            // (`ratchet::PendingBatch::new()`): PendingBatch::new /
+            // ::default, Poison::uninit, and Default::default (the
+            // batch form; Poison has no Default impl). Name-based
+            // like Bits: a local type spelled PendingBatch whose
+            // `new` is an unchecked body is the syntactic ceiling —
+            // the driver recurses the resolved local call and
+            // rejects static/interior-mutability effects, and its
+            // temporaries walk rejects a heap/interior-mutability
+            // result type (so Default::default cannot launder a
+            // Vec/Box/RefCell temporary past the driver).
+            if segs.len() >= 2 {
+                let (ty, ctor) = (&segs[segs.len() - 2], segs[segs.len() - 1].as_str());
+                if (ty == "PendingBatch" && matches!(ctor, "new" | "default"))
+                    || (ty == "Poison" && ctor == "uninit")
+                    || (ty == "Default" && ctor == "default")
+                {
+                    return None;
+                }
+            }
+            // Const<T> minting (§1): there is no public constructor
+            // from a plain value, so a spelled mint in a checked
+            // body is a forge attempt, named as such. Legal mints
+            // are `self.cfg_<field>()` (config field) and
+            // `const_lit!(...)` (literal / const generic); ops on
+            // Const values need no mint.
+            if segs.len() >= 2
+                && segs[segs.len() - 2] == "Const"
+                && matches!(
+                    segs[segs.len() - 1].as_str(),
+                    "from_cfg" | "from" | "literal" | "new" | "__cl_mint"
+                )
+            {
+                return err(format!(
+                    "const (§1): call `{}` in a CL body would mint a Const<T> \
+                     from a plain value; Const<T> has no public constructor \
+                     and no From<T> — mint from a config field with \
+                     `self.cfg_<field>()`, from a literal/const generic with \
+                     `const_lit!(...)`, or compute from other Const values; \
+                     a runtime value cannot become an elaboration constant",
+                    segs.join("::")
+                ));
             }
             err(format!(
                 "purity (§2): call `{}` in a CL body must be spelled \
@@ -525,8 +599,15 @@ const READ_METHODS: &[&str] = &[
     "ilog2", "count_ones", "count_zeros", "leading_zeros",
     "trailing_zeros", "rotate_left", "rotate_right", "swap_bytes",
     "to_be", "to_le", "from_be", "from_le",
-    // container / slice queries
-    "len", "is_empty", "contains", "starts_with", "ends_with", "first",
+    // container / slice queries. `is_full`/`capacity` are the
+    // PendingBatch occupancy queries (§1 ruling A) and `is_init`
+    // the Poison init test, admitted on plain locals exactly as
+    // `len`/`is_empty`/`get` already were; on a `self` field they
+    // charge control/get reads in the Deriver arm below, never
+    // this plain-value tier. `size_hint` is the drain/iter
+    // snapshot query the emitter lowers.
+    "len", "is_empty", "is_full", "capacity", "is_init", "size_hint",
+    "contains", "starts_with", "ends_with", "first",
     "last", "get", "as_slice", "iter",
     // Option / Result queries
     "is_some", "is_none", "is_ok", "is_err", "unwrap", "expect",
@@ -535,6 +616,8 @@ const READ_METHODS: &[&str] = &[
     "clone", "into_iter",
     // Bits<N> operations (§1): plain-data value methods
     "to_u64", "to_u128", "to_i128", "to_bool", "is_zero", "width",
+    // Const<T> checked casts (§1): Const<int> -> Const<usize/u64/i64>
+    "as_usize", "as_u64", "as_i64",
     "slice", "concat", "zext", "sext", "sign_extend",
     // iterator adapters (inline closures are walked by the same rules)
     // No `sum`/`product`: plain-integer folds whose overflow
@@ -550,7 +633,14 @@ const READ_METHODS: &[&str] = &[
 /// (never on a `self` field or the tracked parameter, where the
 /// mutation would be invisible to the derived summary).
 const LOCAL_MUT_METHODS: &[&str] = &[
-    "push", "pop", "insert", "remove", "clear", "truncate", "extend",
+    // `drain` is the local PendingBatch consume (§1 ruling A) and
+    // `next` advances a local drain/iter snapshot; both mutate
+    // only the plain local receiver, like `push`/`clear`. On a
+    // `self` field drain charges the consume-write in the Deriver
+    // arm below (this tier is never reached for field receivers,
+    // and a self-rooted deep path gets the read tier only).
+    "push", "pop", "insert", "remove", "clear", "drain", "next",
+    "truncate", "extend",
     "append", "sort", "sort_by_key", "reverse", "swap", "fill", "resize",
     "retain", "dedup", "set", // Bits<N>::set on a plain local (§1)
 ];
@@ -572,10 +662,19 @@ fn is_local_mut_method(name: &str) -> bool {
 /// expressions by the same rules. Any other macro invocation can
 /// expand to arbitrary unchecked code and is rejected.
 const MACRO_WHITELIST: &[&str] = &[
+    // `const_lit!(expr)` mints Const<T> from a literal / const
+    // generic / constant expression (§1); the expansion is an
+    // inline const block, so rustc rejects a runtime value, and
+    // check_macro rejects a `self` rooted argument by name (config
+    // fields mint through `self.cfg_<field>()`).
+    "const_lit",
     // No `debug_assert` family: compiled out in release, so the
     // model's meaning would flip with build profile (spec §1);
     // spell `assert!`.
     "assert", "assert_eq", "assert_ne",
+    // Tier 2 ghost update: ghost!(self.<ghost-field> = expr);
+    // the Deriver special-cases it (pure RHS, no touches).
+    "ghost",
     "panic", "unreachable", "todo", "unimplemented",
     // No `format!` / `vec!`: both materialize a heap temporary
     // (String / Vec), and temporaries are fixed-size plain data
@@ -604,7 +703,38 @@ fn check_macro(mac: &syn::Macro) -> Result<Vec<Expr>, Error> {
     }
     let parser = Punctuated::<Expr, Token![,]>::parse_terminated;
     if let Ok(exprs) = parser.parse2(mac.tokens.clone()) {
-        return Ok(exprs.into_iter().collect());
+        let exprs: Vec<Expr> = exprs.into_iter().collect();
+        if segs[0] == "const_lit" {
+            if exprs.len() != 1 {
+                return Err(Error::new_spanned(
+                    mac,
+                    "const (§1): `const_lit!(...)` takes exactly one constant \
+                     expression (a literal, const generic, or constant \
+                     expression over them)",
+                ));
+            }
+            // A `self` rooted argument is a config-field read
+            // spelled through the literal mint; name the right
+            // spelling instead of letting the const block fail
+            // with a generic rustc error.
+            fn mentions_self(ts: &TokenStream2) -> bool {
+                ts.clone().into_iter().any(|tt| match tt {
+                    proc_macro2::TokenTree::Ident(id) => id == "self",
+                    proc_macro2::TokenTree::Group(g) => mentions_self(&g.stream()),
+                    _ => false,
+                })
+            }
+            if mentions_self(&mac.tokens) {
+                return Err(Error::new_spanned(
+                    mac,
+                    "const (§1): `const_lit!(self.<field>)` cannot mint from a \
+                     config field; spell the config read \
+                     `self.cfg_<field>()` (the generated accessor), and \
+                     reserve `const_lit!(...)` for literals and const generics",
+                ));
+            }
+        }
+        return Ok(exprs);
     }
     Err(Error::new_spanned(
         mac,
@@ -788,6 +918,176 @@ impl Deriver {
             .push((field.to_string(), elem, op, top, order));
     }
 
+    /// Tier 2 ghost update (also compound-assign forms):
+    /// (also //): the only model-code write to a
+    /// #[ghost] field. The RHS is walked for purity errors but
+    /// records no summary touches (ghost is a sink, like a
+    /// probe expression); interface/slot effects in the RHS
+    /// refuse by name.
+    fn walk_ghost_macro(&mut self, mac: &syn::Macro) {
+        let expr: Expr = match syn::parse2(mac.tokens.clone()) {
+            Ok(e) => e,
+            Err(e) => {
+                self.errors
+                    .push(Error::new_spanned(mac, format!("ghost! argument parse: {e}")));
+                return;
+            }
+        };
+        let (lhs, rhs) = match &expr {
+            Expr::Assign(a) => (&a.left, &a.right),
+            Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ) =>
+            {
+                (&b.left, &b.right)
+            }
+            _ => {
+                self.errors.push(Error::new_spanned(
+                    mac,
+                    "ghost! form is ghost!(self.<ghost-field> = <expr>) (also +=/-=/*=): a single whole-field assignment (Tier 2 ghost state)",
+                ));
+                return;
+            }
+        };
+        let field = match &**lhs {
+            Expr::Field(f) => match (&*f.base, &f.member) {
+                (Expr::Path(p), syn::Member::Named(id)) if p.path.is_ident("self") => {
+                    id.to_string()
+                }
+                _ => {
+                    self.errors.push(Error::new_spanned(
+                        mac,
+                        "ghost! target must be a whole ghost field self.<field> (element/field-of-field ghost updates are outside the Tier 2 surface; named refusal)",
+                    ));
+                    return;
+                }
+            },
+            _ => {
+                self.errors.push(Error::new_spanned(
+                    mac,
+                    "ghost! target must be a whole ghost field self.<field> (named refusal)",
+                ));
+                return;
+            }
+        };
+        Derived::push_unique(&mut self.d.ghost_updates, field);
+        fn scan_effects(e: &Expr, errors: &mut Vec<Error>) {
+            match e {
+                Expr::MethodCall(c) => {
+                    let m = c.method.to_string();
+                    if matches!(
+                        m.as_str(),
+                        "call" | "try_call" | "rdy" | "set" | "consume"
+                            | "try_consume" | "push" | "drain" | "clear"
+                            | "take" | "peek_mut"
+                    ) {
+                        errors.push(Error::new_spanned(
+                            e,
+                            format!(
+                                "ghost! RHS calls `{m}`: ghost updates are pure history writes; interface/slot effects belong in the action body (Tier 2 ghost state)"
+                            ),
+                        ));
+                    }
+                    scan_effects(&c.receiver, errors);
+                    for a in &c.args {
+                        scan_effects(a, errors);
+                    }
+                }
+                Expr::Assign(_) => errors.push(Error::new_spanned(
+                    e,
+                    "assignment inside ghost! RHS: ghost updates are pure history writes (Tier 2 ghost state)",
+                )),
+                Expr::Binary(b) => {
+                    scan_effects(&b.left, errors);
+                    scan_effects(&b.right, errors);
+                }
+                Expr::Unary(u) => scan_effects(&u.expr, errors),
+                Expr::Paren(p) => scan_effects(&p.expr, errors),
+                Expr::Group(g) => scan_effects(&g.expr, errors),
+                Expr::Cast(c) => scan_effects(&c.expr, errors),
+                Expr::Field(f) => scan_effects(&f.base, errors),
+                Expr::Index(ix) => {
+                    scan_effects(&ix.expr, errors);
+                    scan_effects(&ix.index, errors);
+                }
+                Expr::Call(c) => {
+                    scan_effects(&c.func, errors);
+                    for a in &c.args {
+                        scan_effects(a, errors);
+                    }
+                }
+                Expr::If(i) => scan_effects(&i.cond, errors),
+                Expr::Macro(m) => errors.push(Error::new_spanned(
+                    e,
+                    format!(
+                        "macro inside ghost! RHS is outside the Tier 2 ghost surface (named refusal): {}",
+                        m.mac
+                            .path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.to_string())
+                            .unwrap_or_default()
+                    ),
+                )),
+                _ => {}
+            }
+        }
+        scan_effects(rhs, &mut self.errors);
+        // Walk RHS for checked-code errors, then discard every
+        // touch it recorded (ghost reads charge no schedule).
+        // descriptor_refs stay: a pure-helper call in the RHS
+        // must still reference its summary descriptor.
+        let lens = (
+            self.d.valid_tests.len(),
+            self.d.peeks.len(),
+            self.d.consumed_tests.len(),
+            self.d.control_tests.len(),
+            self.d.batch_pushes.len(),
+            self.d.batch_checks.len(),
+            self.d.set_writes.len(),
+            self.d.consume_writes.len(),
+            self.d.payload_writes.len(),
+            self.d.takes.len(),
+            self.d.gets.len(),
+            self.d.field_reads.len(),
+            self.d.const_reads.len(),
+            self.d.field_writes.len(),
+            self.d.helper_mut.len(),
+            self.d.helper_ref.len(),
+            self.d.calls.len(),
+            self.d.helper_calls.len(),
+            self.d.consume_before_set.len(),
+            self.d.op_seq.len(),
+            self.d.order,
+        );
+        self.walk_expr(rhs, false);
+        self.d.valid_tests.truncate(lens.0);
+        self.d.peeks.truncate(lens.1);
+        self.d.consumed_tests.truncate(lens.2);
+        self.d.control_tests.truncate(lens.3);
+        self.d.batch_pushes.truncate(lens.4);
+        self.d.batch_checks.truncate(lens.5);
+        self.d.set_writes.truncate(lens.6);
+        self.d.consume_writes.truncate(lens.7);
+        self.d.payload_writes.truncate(lens.8);
+        self.d.takes.truncate(lens.9);
+        self.d.gets.truncate(lens.10);
+        self.d.field_reads.truncate(lens.11);
+        self.d.const_reads.truncate(lens.12);
+        self.d.field_writes.truncate(lens.13);
+        self.d.helper_mut.truncate(lens.14);
+        self.d.helper_ref.truncate(lens.15);
+        self.d.calls.truncate(lens.16);
+        self.d.helper_calls.truncate(lens.17);
+        self.d.consume_before_set.truncate(lens.18);
+        self.d.op_seq.truncate(lens.19);
+        self.d.order = lens.20;
+    }
+
     fn walk_block(&mut self, block: &syn::Block, top: bool) {
         for stmt in &block.stmts {
             self.walk_stmt(stmt, top);
@@ -816,6 +1116,16 @@ impl Deriver {
     }
 
     fn walk_macro(&mut self, mac: &syn::Macro) {
+        let mac_name = mac
+            .path
+            .segments
+            .last()
+            .map(|seg| seg.ident.to_string())
+            .unwrap_or_default();
+        if mac_name == "ghost" {
+            self.walk_ghost_macro(mac);
+            return;
+        }
         match check_macro(mac) {
             Ok(exprs) => {
                 for e in &exprs {
@@ -885,6 +1195,25 @@ impl Deriver {
                     }
                 }
                 if is_self(&mc.receiver) {
+                    // `self.cfg_<field>()` (§1 Const<T>): mint from
+                    // a plain (config) field. Charged as a const
+                    // read — non-touching (no schedule edge, no
+                    // touch-set entry, no field-read charge) — and
+                    // asserted plain-only against the field-class
+                    // constants. A user pure method spelled
+                    // `cfg_<name>` in the same impl keeps the pure
+                    // path below (method_kinds wins).
+                    if !self.method_kinds.contains_key(&op) {
+                        if let Some(field) = op.strip_prefix("cfg_") {
+                            if !field.is_empty() && mc.args.is_empty() {
+                                Derived::push_unique(
+                                    &mut self.d.const_reads,
+                                    field.to_string(),
+                                );
+                                return;
+                            }
+                        }
+                    }
                     match self.method_kinds.get(&op) {
                         Some(MethodKind::Callee)
                         | Some(MethodKind::Once)
@@ -972,7 +1301,9 @@ impl Deriver {
                         "take" => {
                             Derived::push_unique(&mut self.d.takes, (field, elem));
                         }
-                        "get" => {
+                        // Poison get / init test (§1): both read the
+                        // state cell, so both charge a get.
+                        "get" | "is_init" => {
                             Derived::push_unique(&mut self.d.gets, (field, elem));
                         }
                         "call" | "try_call" | "rdy" => {
@@ -1389,6 +1720,11 @@ enum FieldClassKind {
     Next,
     Caller,
     Plain,
+    Probe,
+    /// Tier 2 ghost state: formal-only history field, updated
+    /// only through `ghost!(..)`, never read by model code,
+    /// excluded from SV/FST/KDB.
+    Ghost,
 }
 
 struct CompField {
@@ -1400,6 +1736,31 @@ struct CompField {
     field_vis: Option<VisKind>,
     default: Option<Expr>,
     uninit: bool,
+    /// `#[const_cfg]` on a plain field: generate the `cfg_<field>()`
+    /// Const accessor for a named config type (§1). Opt-in because
+    /// the macro cannot prove `Copy` for a named type, and an
+    /// accessor mentioning `Const<T>` for a non-`Copy` plain field
+    /// (an embedded component, an aliased handle) would break
+    /// existing models at definition time.
+    const_cfg: bool,
+    /// `#[probe(layer = "...", expr = ...)]` (spec §1 probe
+    /// layers, ruled Q6/Q9) or the `rw` form
+    /// `#[probe(rw, layer = "...", target = self.<field>)]`
+    /// (force/release Q7). Only on Probe class fields.
+    probe: Option<ProbeAttr>,
+}
+
+/// Parsed `#[probe(...)]` attribute: flat layer name plus either
+/// a computed `expr` (read probe, Q6) or `rw` + storage `target`
+/// (force/release, Q7). Exactly one of expr/target, and target
+/// requires rw -- a computed expression is not invertible, so
+/// force is only defined on a direct storage field.
+#[derive(Clone)]
+pub struct ProbeAttr {
+    pub layer: String,
+    pub expr: Option<Expr>,
+    pub rw: bool,
+    pub target: Option<Expr>,
 }
 
 pub struct CompStruct {
@@ -1411,6 +1772,12 @@ pub struct CompStruct {
     /// From `#[cl_component(synth|blackbox)]` (D1/D8); set by the
     /// item entry point, which receives the attribute tokens.
     synth: SynthKind,
+    /// From `#[cl_component(implements = Ifc<T>)]` (§3 API/impl):
+    /// interface trait types this component declares it implements.
+    /// Registration records their contracts for elaboration bound
+    /// checks; the trait impl itself is generated by
+    /// `#[cl_impl(implements = ..)]` or written manually.
+    implements: Vec<Type>,
 }
 
 impl Parse for CompStruct {
@@ -1456,6 +1823,8 @@ impl Parse for CompStruct {
             // expansion, so the spec's surface form cannot reach a
             // proc macro on stable Rust.
             let mut class = FieldClassKind::Plain;
+            let mut const_cfg = false;
+            let mut probe: Option<ProbeAttr> = None;
             let mut field_vis = None;
             let mut kept_attrs = Vec::new();
             let mut default = default;
@@ -1486,6 +1855,136 @@ impl Parse for CompStruct {
                             }
                         }
                     }
+                    Some("const_cfg") => const_cfg = true,
+                    Some("probe") => {
+                        class = FieldClassKind::Probe;
+                        let mut layer: Option<String> = None;
+                        let mut expr: Option<Expr> = None;
+                        let mut rw = false;
+                        let mut target: Option<Expr> = None;
+                        for (key, value) in parse_attr_args(&attr)? {
+                            match key.to_string().as_str() {
+                                "layer" => {
+                                    let v = value.ok_or_else(|| {
+                                        Error::new_spanned(&key, "layer requires a string literal")
+                                    })?;
+                                    match &v {
+                                        Expr::Lit(l) => match &l.lit {
+                                            syn::Lit::Str(s) => layer = Some(s.value()),
+                                            _ => {
+                                                return Err(Error::new_spanned(
+                                                    &v,
+                                                    "probe layer must be a string literal (flat layer names, spec §1 Q9)",
+                                                ))
+                                            }
+                                        },
+                                        _ => {
+                                            return Err(Error::new_spanned(
+                                                &v,
+                                                "probe layer must be a string literal (flat layer names, spec §1 Q9)",
+                                            ))
+                                        }
+                                    }
+                                }
+                                "expr" => {
+                                    expr = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(&key, "expr requires an expression")
+                                    })?);
+                                }
+                                "target" => {
+                                    target = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(
+                                            &key,
+                                            "target requires a storage place: target = self.<field> (probe force/release, spec probe Q7)",
+                                        )
+                                    })?);
+                                }
+                                "rw" => {
+                                    if value.is_some() {
+                                        return Err(Error::new_spanned(
+                                            &key,
+                                            "rw is a bare flag: #[probe(rw, layer = \"...\", target = self.<field>)] (probe force/release, spec probe Q7)",
+                                        ));
+                                    }
+                                    rw = true;
+                                }
+                                other => {
+                                    return Err(Error::new_spanned(
+                                        &key,
+                                        format!(
+                                            "unknown #[probe] argument `{other}` (expected layer = \"...\" and expr = ..., or rw + target = self.<field>)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        let layer = layer.ok_or_else(|| {
+                            Error::new(
+                                f_name.span(),
+                                "#[probe] requires layer = \"...\" (flat layer name, spec §1 probe layers Q9)",
+                            )
+                        })?;
+                        if layer.is_empty()
+                            || !layer
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        {
+                            return Err(Error::new(
+                                f_name.span(),
+                                format!(
+                                    "probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; spec §1 Q9)"
+                                ),
+                            ));
+                        }
+                        if rw && expr.is_some() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(rw, ...)] takes target = self.<field>, not expr = ...: a computed probe expression is not invertible, so force is only defined on a direct storage field (probe force/release, spec probe Q7)",
+                            ));
+                        }
+                        if target.is_some() && !rw {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe] target = ... requires the rw flag: #[probe(rw, layer = \"...\", target = self.<field>)] (probe force/release, spec probe Q7)",
+                            ));
+                        }
+                        if rw && target.is_none() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe(rw, ...)] requires target = self.<field>: the storage field force writes (probe force/release, spec probe Q7)",
+                            ));
+                        }
+                        if !rw && expr.is_none() {
+                            return Err(Error::new(
+                                f_name.span(),
+                                "#[probe] requires expr = ... (computed probe, spec §1 Q6): the expression is evaluated end-of-tick against the settled component",
+                            ));
+                        }
+                        probe = Some(ProbeAttr { layer, expr, rw, target });
+                    }
+                    Some("ghost") => {
+                        class = FieldClassKind::Ghost;
+                        for (key, value) in parse_attr_args(&attr)? {
+                            match key.to_string().as_str() {
+                                "default" => {
+                                    default = Some(value.ok_or_else(|| {
+                                        Error::new_spanned(
+                                            &key,
+                                            "ghost default requires an expression: #[ghost(default = expr)] is the ghost init value",
+                                        )
+                                    })?);
+                                }
+                                other => {
+                                    return Err(Error::new_spanned(
+                                        &key,
+                                        format!(
+                                            "unknown #[ghost] argument `{other}` (expected default = expr; Tier 2 ghost state)"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     Some("next") => class = FieldClassKind::Next,
                     Some("caller") => class = FieldClassKind::Caller,
                     Some("pending") => {
@@ -1507,6 +2006,31 @@ impl Parse for CompStruct {
                     _ => kept_attrs.push(attr),
                 }
             }
+            if probe.is_some() && inner_of(&ty, "Probe").is_none() {
+                return Err(Error::new(
+                    f_name.span(),
+                    "#[probe] field must have type Probe<T> (spec §1 probe layers): Probe<T> is not T, carries no arithmetic, and is sampled end-of-tick into a typed ProbeHandle<T>",
+                ));
+            }
+            if class == FieldClassKind::Ghost {
+                let ty_text = ty.to_token_stream().to_string();
+                for banned in ["CompHandle", "Caller", "Pending", "Next <", "Probe", "Poison"] {
+                    if ty_text.contains(banned) {
+                        return Err(Error::new(
+                            f_name.span(),
+                            format!(
+                                "#[ghost] field type holds `{banned}`: ghost state is plain formal-only data, not wiring/slot/probe storage (Tier 2 ghost state)"
+                            ),
+                        ));
+                    }
+                }
+            }
+            if const_cfg && class != FieldClassKind::Plain {
+                return Err(Error::new(
+                    f_name.span(),
+                    "#[const_cfg] is only for plain (config) fields: Const<T> is minted only from plain (config) fields, const generics, and literals (spec §1)",
+                ));
+            }
             fields.push(CompField {
                 attrs: kept_attrs,
                 vis: f_vis,
@@ -1516,9 +2040,11 @@ impl Parse for CompStruct {
                 field_vis,
                 default,
                 uninit,
+                const_cfg,
+                probe,
             });
         }
-        Ok(CompStruct { attrs, vis, name, generics, fields, synth: SynthKind::None })
+        Ok(CompStruct { attrs, vis, name, generics, fields, synth: SynthKind::None, implements: Vec::new() })
     }
 }
 
@@ -1542,6 +2068,120 @@ fn shape_of(ty: &Type) -> ShapeKind {
         }
         _ => ShapeKind::Single,
     }
+}
+
+/// `Const<T>` config accessors (§1, ruled Q4/Q5): a plain (config)
+/// field gets a generated `cfg_<field>(&self) -> Const<T>` accessor
+/// — the mint for config values, since `Const<T>` has no public
+/// constructor from a plain `T`. Returns `Some(known_copy)` when
+/// an accessor should be generated unconditionally: `known_copy`
+/// types (scalars, `Bits<N>`, arrays/tuples/`Option` of them) need
+/// no bound; a type mentioning a component generic parameter gets
+/// a `where T: Copy` method bound (the obligation defers to
+/// instantiation). A concrete named type gets no accessor by
+/// default: the macro cannot prove `Copy`, and an accessor
+/// mentioning `Const<T>` over a non-`Copy` plain field (embedded
+/// component, aliased handle) is a definition-time error in
+/// existing models — a concrete `where T: Copy` clause does not
+/// defer. Named `Copy` config types opt in with `#[const_cfg]` on
+/// the field. Heap/wiring/storage types (`Vec`, `String`, handles,
+/// caller interfaces, slots) never get an accessor, opt-in
+/// included: they are not `Copy` config scalars, and a
+/// handle/caller mint would launder wiring into data.
+fn const_accessor_copy(ty: &Type, generic_params: &[String]) -> Option<bool> {
+    const SCALARS: &[&str] = &[
+        "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
+        "u16", "u32", "u64", "u128", "usize",
+    ];
+    const NEVER: &[&str] = &[
+        "Vec", "String", "Box", "Rc", "Arc", "Weak", "RefCell", "Cell", "UnsafeCell",
+        "OnceCell", "Mutex", "RwLock", "HashMap", "BTreeMap", "HashSet", "BTreeSet",
+        "CompHandle", "Caller", "ContractCaller", "MethodRef", "Pending", "PendingBatch", "Next",
+        "Poison",
+    ];
+    match ty {
+        Type::Array(a) => const_accessor_copy(&a.elem, generic_params),
+        Type::Tuple(t) => {
+            let mut known = true;
+            for e in &t.elems {
+                match const_accessor_copy(e, generic_params) {
+                    Some(k) => known = known && k,
+                    None => return None,
+                }
+            }
+            Some(known)
+        }
+        Type::Path(p) => {
+            let seg = p.path.segments.last()?;
+            let name = seg.ident.to_string();
+            if NEVER.contains(&name.as_str()) {
+                return None;
+            }
+            if SCALARS.contains(&name.as_str()) && p.path.segments.len() == 1 {
+                return Some(true);
+            }
+            if name == "Bits" {
+                return Some(true);
+            }
+            if name == "Option" || name == "Const" {
+                // Option<T> / Const<T> are Copy iff T is; the
+                // accessor returns Const<Option<T>> / the stored
+                // Const<T> itself (see expand_component).
+                if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                    for a in &args.args {
+                        if let syn::GenericArgument::Type(inner) = a {
+                            return const_accessor_copy(inner, generic_params);
+                        }
+                    }
+                }
+                return Some(false);
+            }
+            // Named type mentioning a generic parameter: mintable
+            // iff Copy, stated as a deferring method bound. A
+            // concrete named type: no accessor unless the field
+            // opts in with #[const_cfg] (see above).
+            if generic_params.iter().any(|g| {
+                ty.to_token_stream()
+                    .to_string()
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|tok| tok == g)
+            }) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Is this type spelled `Const<...>` (a stored config value; the
+/// accessor returns it directly instead of minting a wrapper)?
+fn is_const_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident == "Const")
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Heap/wiring/storage head type: never a `Const` config value,
+/// `#[const_cfg]` opt-in included.
+fn const_cfg_never(ty: &Type) -> bool {
+    const NEVER: &[&str] = &[
+        "Vec", "String", "Box", "Rc", "Arc", "Weak", "RefCell", "Cell", "UnsafeCell",
+        "OnceCell", "Mutex", "RwLock", "HashMap", "BTreeMap", "HashSet", "BTreeSet",
+        "CompHandle", "Caller", "ContractCaller", "MethodRef", "Pending", "PendingBatch", "Next",
+        "Poison",
+    ];
+    ty.to_token_stream()
+        .to_string()
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|tok| NEVER.contains(&tok))
 }
 
 fn type_contains(ty: &Type, needle: &str) -> bool {
@@ -1601,7 +2241,7 @@ fn banned_type_in(tokens: &TokenStream2) -> Option<String> {
 /// `call`/`try_call`/`rdy` through a `#[caller]` field. Exact ident
 /// tokens only; an alias hiding one is the driver/elaboration
 /// backstop's job (resolved types / registration probe).
-const HANDLE_TYPES: &[&str] = &["CompHandle", "Caller", "MethodRef"];
+const HANDLE_TYPES: &[&str] = &["CompHandle", "Caller", "ContractCaller", "MethodRef"];
 
 fn handle_types_in(tokens: &TokenStream2) -> Vec<String> {
     fn scan(ts: &TokenStream2, out: &mut Vec<String>) {
@@ -1759,6 +2399,37 @@ fn while_is_bounded(cond: &Expr) -> bool {
     }
 }
 
+/// A range bound with a statically evident value: a literal, a
+/// const / const-generic path (SCREAMING, `Type::CONST`, or a
+/// single uppercase letter), or arithmetic/casts over those. A
+/// field read (`self.n`), a local, or a call (`batch.len()`) is
+/// data-dependent: the emitter unrolls only const ranges and
+/// batch drain/as_slice/iter views, so a data-dependent range
+/// bound is a named subset exclusion, not a silent truncation.
+fn range_bound_is_const(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) => true,
+        Expr::Path(p) => match p.path.segments.last() {
+            Some(seg) => {
+                let n = seg.ident.to_string();
+                is_screaming(&n)
+                    || (n.len() == 1
+                        && n.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                    || (p.path.segments.len() >= 2 && is_capitalized(&n))
+            }
+            None => false,
+        },
+        Expr::Paren(p) => range_bound_is_const(&p.expr),
+        Expr::Group(g) => range_bound_is_const(&g.expr),
+        Expr::Unary(u) => range_bound_is_const(&u.expr),
+        Expr::Binary(b) => {
+            range_bound_is_const(&b.left) && range_bound_is_const(&b.right)
+        }
+        Expr::Cast(c) => range_bound_is_const(&c.expr),
+        _ => false,
+    }
+}
+
 struct SynthWalker<'a> {
     method: &'a str,
     scan: SynthScan,
@@ -1801,6 +2472,11 @@ impl SynthWalker<'_> {
             .last()
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
+        if name == "ghost" {
+            // Tier 2 ghost updates are excluded from SV
+            // emission; the synth subset scan does not see them.
+            return;
+        }
         if name == "assert" || name == "debug_assert" {
             // Side-effecting assert (report §5): the call lowers
             // unconditionally at its program point and `ready` is
@@ -1850,6 +2526,28 @@ impl SynthWalker<'_> {
                 self.block(&w.body);
             }
             Expr::ForLoop(f) => {
+                if let Expr::Range(r) = &*f.expr {
+                    let start_ok = r
+                        .start
+                        .as_deref()
+                        .map(range_bound_is_const)
+                        .unwrap_or(true);
+                    let end_ok = r
+                        .end
+                        .as_deref()
+                        .map(range_bound_is_const)
+                        .unwrap_or(false);
+                    if !start_ok || !end_ok {
+                        self.scan.findings.push(format!(
+                            "data-dependent `for` range bound in synth action `{}`; \
+                             the loop must unroll statically — spell a const range, \
+                             a fixed array, or batch drain/as_slice/iter (live \
+                             occupancy rides the packed count, capacity is the \
+                             static bound)",
+                            self.method
+                        ));
+                    }
+                }
                 self.expr(&f.expr);
                 self.block(&f.body);
             }
@@ -2241,10 +2939,259 @@ fn embedded_probe_tokens(ty: &Type, expr: TokenStream2) -> TokenStream2 {
     }
 }
 
+fn type_head_name(ty: &Type) -> String {
+    match ty {
+        Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default(),
+        Type::Array(a) => type_head_name(&a.elem),
+        _ => String::new(),
+    }
+}
+
+/// Storage kind an `rw` probe target resolves to (Q7): decides
+/// the sample read and the force write the registration emits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeTargetKind {
+    /// `#[state]` plain `T` (incl. whole-array/struct state).
+    State,
+    /// `#[state]` `Poison<T>`: sample is `None` while uninit,
+    /// force sets init + value.
+    Poison,
+    /// `#[pending]` `Pending<T>` slot: sample is the payload
+    /// while valid (`None` otherwise), force sets valid+payload.
+    Pending,
+    /// `#[next]` `Next<T>`: sample is the value while valid,
+    /// force sets valid+value at end of ONCE.
+    Next,
+}
+
+struct ProbeTarget {
+    field: Ident,
+    index: Option<usize>,
+    kind: ProbeTargetKind,
+    /// As written for snapshot/KDB: `pc`, `regs[3]`.
+    display: String,
+}
+
+/// Validate one `#[probe(rw, target = ...)]` against the
+/// component's fields (Q7): target must be `self.<field>` or
+/// `self.<field>[<literal>]` naming a `#[state]` / `#[pending]`
+/// slot / `#[next]` field whose payload type is spelled exactly
+/// as the probe's `Probe<T>` inner type. Config/plain fields
+/// reject (Const/topology storage is not forceable), as do
+/// caller/probe fields and `PendingBatch` (occupancy lifecycle
+/// has no single-value force in v1).
+fn probe_target_of(
+    comp: &CompStruct,
+    probe_field: &CompField,
+    target: &Expr,
+) -> syn::Result<ProbeTarget> {
+    let bad_place = || {
+        Error::new_spanned(
+            target,
+            "#[probe(rw, ...)] target must be a direct storage place: target = self.<field> or self.<field>[<literal index>] (probe force/release, spec probe Q7)",
+        )
+    };
+    let (field_name, index) = match target {
+        Expr::Field(fe) => {
+            let syn::Member::Named(member) = &fe.member else {
+                return Err(bad_place());
+            };
+            match &*fe.base {
+                Expr::Path(p) if p.path.is_ident("self") => (member.clone(), None),
+                _ => return Err(bad_place()),
+            }
+        }
+        Expr::Index(ie) => {
+            let idx = match &*ie.index {
+                Expr::Lit(l) => match &l.lit {
+                    Lit::Int(i) => i.base10_parse::<usize>().map_err(|_| bad_place())?,
+                    _ => return Err(bad_place()),
+                },
+                _ => return Err(bad_place()),
+            };
+            match &*ie.expr {
+                Expr::Field(fe) => {
+                    let syn::Member::Named(member) = &fe.member else {
+                        return Err(bad_place());
+                    };
+                    match &*fe.base {
+                        Expr::Path(p) if p.path.is_ident("self") => {
+                            (member.clone(), Some(idx))
+                        }
+                        _ => return Err(bad_place()),
+                    }
+                }
+                _ => return Err(bad_place()),
+            }
+        }
+        _ => return Err(bad_place()),
+    };
+    let Some(tf) = comp.fields.iter().find(|g| g.name == field_name) else {
+        return Err(Error::new_spanned(
+            target,
+            format!(
+                "#[probe(rw, ...)] target `self.{field_name}` names no field of {} (probe force/release, spec probe Q7)",
+                comp.name
+            ),
+        ));
+    };
+    let inner = inner_of(&probe_field.ty, "Probe").expect("probe type checked at parse");
+    let elem_ty: Type = match index {
+        Some(_) => match &tf.ty {
+            Type::Array(a) => (*a.elem).clone(),
+            _ => {
+                return Err(Error::new_spanned(
+                    target,
+                    format!(
+                        "#[probe(rw, ...)] target `self.{field_name}[..]` indexes a non-array field (probe force/release, spec probe Q7)"
+                    ),
+                ))
+            }
+        },
+        None => tf.ty.clone(),
+    };
+    let mismatch = |want: &str| {
+        Error::new_spanned(
+            target,
+            format!(
+                "#[probe(rw, ...)] target `self.{field_name}` must have type {want} to match Probe<{}> (spelled exactly; probe force/release, spec probe Q7)",
+                inner.to_token_stream()
+            ),
+        )
+    };
+    let kind = match tf.class {
+        FieldClassKind::State => {
+            if type_key(&elem_ty) == type_key(&inner) {
+                ProbeTargetKind::State
+            } else if inner_of(&elem_ty, "Poison")
+                .map(|t| type_key(&t) == type_key(&inner))
+                .unwrap_or(false)
+            {
+                ProbeTargetKind::Poison
+            } else {
+                return Err(mismatch(&format!(
+                    "{} or Poison<{}>",
+                    inner.to_token_stream(),
+                    inner.to_token_stream()
+                )));
+            }
+        }
+        FieldClassKind::Pending => {
+            if inner_of(&elem_ty, "PendingBatch").is_some() {
+                return Err(Error::new_spanned(
+                    target,
+                    format!(
+                        "#[probe(rw, ...)] target `self.{field_name}` is a PendingBatch: batch occupancy has no single-value force in v1; force a Pending<T> slot or state field instead (probe force/release, spec probe Q7)"
+                    ),
+                ));
+            }
+            if inner_of(&elem_ty, "Pending")
+                .map(|t| type_key(&t) == type_key(&inner))
+                .unwrap_or(false)
+            {
+                ProbeTargetKind::Pending
+            } else {
+                return Err(mismatch(&format!(
+                    "Pending<{}>",
+                    inner.to_token_stream()
+                )));
+            }
+        }
+        FieldClassKind::Next => {
+            if inner_of(&elem_ty, "Next")
+                .map(|t| type_key(&t) == type_key(&inner))
+                .unwrap_or(false)
+            {
+                ProbeTargetKind::Next
+            } else {
+                return Err(mismatch(&format!(
+                    "Next<{}>",
+                    inner.to_token_stream()
+                )));
+            }
+        }
+        FieldClassKind::Plain => {
+            return Err(Error::new_spanned(
+                target,
+                format!(
+                    "#[probe(rw, ...)] target `self.{field_name}` is a plain (config) field: config storage feeds Const/topology and is not forceable; target a #[state], #[pending] slot, or #[next] field (probe force/release, spec probe Q7)"
+                ),
+            ));
+        }
+        FieldClassKind::Caller | FieldClassKind::Probe | FieldClassKind::Ghost => {
+            return Err(Error::new_spanned(
+                target,
+                format!(
+                    "#[probe(rw, ...)] target `self.{field_name}` is not storage: target a #[state], #[pending] slot, or #[next] field (probe force/release, spec probe Q7)"
+                ),
+            ));
+        }
+    };
+    let display = match index {
+        Some(i) => format!("{field_name}[{i}]"),
+        None => field_name.to_string(),
+    };
+    Ok(ProbeTarget {
+        field: field_name,
+        index,
+        kind,
+        display,
+    })
+}
+
 pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     check_attrs(&comp.attrs)?;
     for f in &comp.fields {
         check_attrs(&f.attrs)?;
+        // Cfg struct retired (v0.22): `cfg.<field>` in type/default
+        // position is a named error pointing at const generics.
+        // Parameterization is const generics individually plus
+        // plain config fields for enum/table/value config.
+        let mut toks = f.ty.to_token_stream().to_string();
+        if let Some(def) = &f.default {
+            toks.push(' ');
+            toks.push_str(&def.to_token_stream().to_string());
+        }
+        if toks.contains("cfg .") {
+            return Err(Error::new_spanned(
+                &f.name,
+                format!(
+                    "`cfg.` in type position on field `{}`: the cfg struct is retired (spec \u{00a7}1, v0.22) \u{2014} size types with a const generic parameter instead (`Bits<WIDTH>`, `[T; DEPTH]`, `PendingBatch<T, CAP>`), dispatch a runtime value over a declared set with `ratchet::specialize!`, and keep enum/table/value config in plain config fields",
+                    f.name
+                ),
+            ));
+        }
+    }
+    // rw probe targets (Q7), validated once: probe field name ->
+    // resolved storage target. Two rw probes forcing one target
+    // in a component is a named error (held forces would fight
+    // in registration order).
+    let mut probe_targets: HashMap<String, ProbeTarget> = HashMap::new();
+    for f in &comp.fields {
+        if let Some(pa) = &f.probe {
+            if pa.rw {
+                let t = probe_target_of(comp, f, pa.target.as_ref().expect("rw target"))?;
+                if let Some(other) = probe_targets
+                    .iter()
+                    .find(|(_, o)| o.display == t.display)
+                    .map(|(k, _)| k.clone())
+                {
+                    return Err(Error::new_spanned(
+                        &f.name,
+                        format!(
+                            "rw probes `{other}` and `{}` both target `self.{}`: one storage field, one force owner (probe force/release, spec probe Q7)",
+                            f.name, t.display
+                        ),
+                    ));
+                }
+                probe_targets.insert(f.name.to_string(), t);
+            }
+        }
     }
     let name = &comp.name;
     let vis = &comp.vis;
@@ -2313,7 +3260,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
         if matches!(
             f.class,
-            FieldClassKind::State | FieldClassKind::Pending | FieldClassKind::Next
+            FieldClassKind::State
+                | FieldClassKind::Pending
+                | FieldClassKind::Next
+                | FieldClassKind::Ghost
         ) {
             if let Some(b) = banned_type_in(&f.ty.to_token_stream()) {
                 return Err(Error::new_spanned(
@@ -2341,10 +3291,12 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Caller => wiring
                     .iter()
                     .any(|w| w == "CompHandle" || w == "MethodRef"),
-                FieldClassKind::Plain => wiring.iter().any(|w| w == "Caller"),
+                FieldClassKind::Plain => wiring.iter().any(|w| w == "Caller" || w == "ContractCaller"),
                 FieldClassKind::State
                 | FieldClassKind::Pending
-                | FieldClassKind::Next => true,
+                | FieldClassKind::Next
+                | FieldClassKind::Probe
+                | FieldClassKind::Ghost => true,
             };
             if bad {
                 return Err(Error::new_spanned(
@@ -2369,8 +3321,10 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         // child component). Alias-hidden forms are the driver's
         // resolved-type walk.
         if comp.synth != SynthKind::None {
-            let exempt = f.class == FieldClassKind::Plain
-                && !handle_types_in(&f.ty.to_token_stream()).is_empty();
+            let exempt = (f.class == FieldClassKind::Plain
+                && !handle_types_in(&f.ty.to_token_stream()).is_empty())
+                || f.class == FieldClassKind::Probe
+                || f.class == FieldClassKind::Ghost;
             if !exempt {
                 if let Some(b) = synth_banned_in(&f.ty.to_token_stream()) {
                     return Err(Error::new_spanned(
@@ -2417,11 +3371,19 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     ));
                 }
             }
+            FieldClassKind::Ghost => {
+                if f.default.is_none() || f.uninit {
+                    return Err(Error::new_spanned(
+                        &f.name,
+                        "#[ghost] field requires default = expr (Tier 2 ghost state: the default is the ghost init value; uninit ghost state has no meaning)",
+                    ));
+                }
+            }
             _ => {
                 if f.default.is_some() || f.uninit {
                     return Err(Error::new_spanned(
                         &f.name,
-                        "only #[state] fields carry defaults (§1)",
+                        "only #[state]/#[ghost] fields carry defaults (§1); #[probe] fields carry layer + expr in the attribute",
                     ));
                 }
             }
@@ -2446,6 +3408,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Next => "next",
                 FieldClassKind::Caller => "caller",
                 FieldClassKind::Plain => "plain",
+                FieldClassKind::Probe => "probe",
+                FieldClassKind::Ghost => "ghost",
             };
             let marker = format_ident!("field_{}", class_name);
             quote!(
@@ -2510,14 +3474,33 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 ShapeKind::Array => quote!(::std::array::from_fn(|_| ::ratchet::Next::new())),
                 ShapeKind::Vec => quote!(::std::vec::Vec::new()),
             },
-            FieldClassKind::Caller => match shape {
-                ShapeKind::Single => quote!(::ratchet::Caller::unbound()),
-                ShapeKind::Array => quote!(::std::array::from_fn(|_| ::ratchet::Caller::unbound())),
-                ShapeKind::Vec => quote!(::std::vec::Vec::new()),
-            },
+            FieldClassKind::Caller => {
+                // Contract-typed caller (§3 API/impl, Q3) constructs
+                // through its own unbound(); signature Caller as before.
+                let ctor = if type_head_name(&f.ty) == "ContractCaller"
+                    || (shape != ShapeKind::Single
+                        && f.ty.to_token_stream().to_string().contains("ContractCaller"))
+                {
+                    quote!(::ratchet::ContractCaller::unbound())
+                } else {
+                    quote!(::ratchet::Caller::unbound())
+                };
+                match shape {
+                    ShapeKind::Single => ctor,
+                    ShapeKind::Array => {
+                        quote!(::std::array::from_fn(|_| #ctor))
+                    }
+                    ShapeKind::Vec => quote!(::std::vec::Vec::new()),
+                }
+            }
             FieldClassKind::Plain => {
                 let n = &f.name;
                 quote!(#n)
+            }
+            FieldClassKind::Probe => quote!(::ratchet::Probe::__cl_new()),
+            FieldClassKind::Ghost => {
+                let d = f.default.as_ref().unwrap();
+                quote!(#d)
             }
         }
     };
@@ -2569,6 +3552,12 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     reset_stmts.push(quote!(for e in self.#n.iter_mut() { e.__cl_invalidate(); }))
                 }
             },
+            FieldClassKind::Ghost => {
+                // Ghost state resets with the design: history
+                // restarts at the declared init value.
+                let d = f.default.as_ref().unwrap();
+                reset_stmts.push(quote!(self.#n = #d;));
+            }
             _ => {}
         }
     }
@@ -2635,6 +3624,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 FieldClassKind::Next => quote!(::ratchet::FieldClass::Next),
                 FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
                 FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
+                FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
+                FieldClassKind::Ghost => quote!(::ratchet::FieldClass::Ghost),
             };
             let fvis = match f.field_vis {
                 Some(v) => {
@@ -2658,6 +3649,20 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                 quote!(None)
             };
             let batch = f.class == FieldClassKind::Pending && is_batch_type(&f.ty);
+            let probe_layer = match &f.probe {
+                Some(pa) => {
+                    let layer = &pa.layer;
+                    quote!(Some(#layer.to_string()))
+                }
+                None => quote!(None),
+            };
+            let probe_target = match probe_targets.get(&f.name.to_string()) {
+                Some(t) => {
+                    let d = &t.display;
+                    quote!(Some(#d.to_string()))
+                }
+                None => quote!(None),
+            };
             let fty = &f.ty;
             let probe = embedded_probe_tokens(&f.ty, quote!(&rc.borrow().#n));
             quote!({
@@ -2672,6 +3677,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     handle: !__cl_embedded.is_empty(),
                     embedded: __cl_embedded,
                     layout: { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#fty>::new().__cl_layout() },
+                    probe_layer: #probe_layer,
+                    probe_target: #probe_target,
                 }
             })
         })
@@ -2684,27 +3691,176 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         }
         let n = &f.name;
         let fname = f.name.to_string();
+        let contract = f.ty.to_token_stream().to_string().contains("ContractCaller");
         match shape_of(&f.ty) {
-            ShapeKind::Single => caller_regs.push(quote!(
-                reg.caller_field(
-                    comp,
-                    #fname,
-                    None,
-                    rc.borrow().#n.inner.clone()
-                        as ::std::rc::Rc<dyn ::ratchet::CallerState>,
-                );
-            )),
-            ShapeKind::Array | ShapeKind::Vec => caller_regs.push(quote!(
-                for (i, c) in rc.borrow().#n.iter().enumerate() {
+            ShapeKind::Single => {
+                let cell = if contract {
+                    quote!(rc.borrow().#n.inner.inner.clone())
+                } else {
+                    quote!(rc.borrow().#n.inner.clone())
+                };
+                caller_regs.push(quote!(
                     reg.caller_field(
                         comp,
                         #fname,
-                        Some(i),
-                        c.inner.clone() as ::std::rc::Rc<dyn ::ratchet::CallerState>,
+                        None,
+                        #cell as ::std::rc::Rc<dyn ::ratchet::CallerState>,
                     );
-                }
-            )),
+                ))
+            }
+            ShapeKind::Array | ShapeKind::Vec => {
+                let cell = if contract {
+                    quote!(c.inner.inner.clone())
+                } else {
+                    quote!(c.inner.clone())
+                };
+                caller_regs.push(quote!(
+                    for (i, c) in rc.borrow().#n.iter().enumerate() {
+                        reg.caller_field(
+                            comp,
+                            #fname,
+                            Some(i),
+                            #cell as ::std::rc::Rc<dyn ::ratchet::CallerState>,
+                        );
+                    }
+                ))
+            }
         }
+    }
+
+    // Probe registration (§1 probe layers): one registry entry
+    // per #[probe] field. The evaluator method is marked
+    // action_probe for the driver (checked code: probe reads
+    // inside the expr itself reject, synth subset applies); the
+    // sampling closure is unmarked glue that stores the result.
+    // An rw probe (Q7) evaluates its storage target as
+    // Option<T> (None while a slot/next is invalid or Poison is
+    // uninit) and registers an apply closure writing the held
+    // force value into the target.
+    let trace_bound_probe = trace_bound_params(&comp.generics);
+    let mut probe_regs: Vec<TokenStream2> = Vec::new();
+    let mut probe_methods: Vec<TokenStream2> = Vec::new();
+    for f in &comp.fields {
+        let Some(pa) = &f.probe else { continue };
+        let layer = &pa.layer;
+        let n = &f.name;
+        let fname = f.name.to_string();
+        let inner = inner_of(&f.ty, "Probe").expect("probe type checked at parse");
+        let eval_name = format_ident!("__cl_probe_{}", fname.trim_start_matches("r#"));
+        let target = probe_targets.get(&fname);
+        let (sample_store, target_arg, apply_arg, apply_at_end) = match target {
+            None => {
+                let expr = pa.expr.as_ref().expect("read probe expr");
+                probe_methods.push(quote!(
+                    #[doc(hidden)]
+                    #[cfg_attr(ratchet_driver, ratchet_cl::action_probe)]
+                    pub fn #eval_name(&self) -> #inner {
+                        #expr
+                    }
+                ));
+                (
+                    quote!(__cl_store(__cl_v)),
+                    quote!(None),
+                    quote!(None),
+                    false,
+                )
+            }
+            Some(t) => {
+                let tf = &t.field;
+                let place = match t.index {
+                    Some(i) => quote!(self.#tf[#i]),
+                    None => quote!(self.#tf),
+                };
+                let read = match t.kind {
+                    ProbeTargetKind::State => quote!(::std::option::Option::Some(#place)),
+                    ProbeTargetKind::Poison => quote!(
+                        if #place.is_init() {
+                            ::std::option::Option::Some(#place.get())
+                        } else {
+                            ::std::option::Option::None
+                        }
+                    ),
+                    ProbeTargetKind::Pending | ProbeTargetKind::Next => quote!(
+                        if #place.valid() {
+                            ::std::option::Option::Some(#place.peek())
+                        } else {
+                            ::std::option::Option::None
+                        }
+                    ),
+                };
+                probe_methods.push(quote!(
+                    #[doc(hidden)]
+                    #[cfg_attr(ratchet_driver, ratchet_cl::action_probe)]
+                    pub fn #eval_name(&self) -> ::std::option::Option<#inner> {
+                        #read
+                    }
+                ));
+                let write_place = match t.index {
+                    Some(i) => quote!(rc_apply.borrow_mut().#tf[#i]),
+                    None => quote!(rc_apply.borrow_mut().#tf),
+                };
+                let write = match t.kind {
+                    ProbeTargetKind::State => quote!(#write_place = __cl_v;),
+                    ProbeTargetKind::Poison => quote!(#write_place.set(__cl_v);),
+                    ProbeTargetKind::Pending => {
+                        quote!(#write_place.__cl_force_set(__cl_v);)
+                    }
+                    ProbeTargetKind::Next => quote!(#write_place.set(__cl_v);),
+                };
+                let display = &t.display;
+                (
+                    quote!(__cl_store_opt(__cl_v)),
+                    quote!(Some(#display.to_string())),
+                    quote!(Some({
+                        let rc_apply = rc.clone();
+                        ::std::rc::Rc::new(move || {
+                            let __cl_f = rc_apply.borrow().#n.forced();
+                            if let ::std::option::Option::Some(__cl_v) = __cl_f {
+                                #write
+                            }
+                        }) as ::std::rc::Rc<dyn ::std::ops::Fn()>
+                    })),
+                    t.kind == ProbeTargetKind::Next,
+                )
+            }
+        };
+        let path = quote!(path);
+        let out = quote!(out);
+        let describe = describe_dispatch(&inner, &trace_bound_probe, &path, &out);
+        probe_regs.push(quote!({
+            let rc_probe = rc.clone();
+            let rc_cell = rc.clone();
+            let rc_forced = rc.clone();
+            let rc_is = rc.clone();
+            let rc_clear = rc.clone();
+            reg.probe(
+                comp,
+                #fname,
+                #layer,
+                ::std::rc::Rc::new(move || {
+                    let __cl_v = rc_probe.borrow().#eval_name();
+                    rc_probe.borrow().#n.#sample_store;
+                }),
+                rc_cell.borrow().#n.__cl_cell()
+                    as ::std::rc::Rc<dyn ::std::any::Any>,
+                ::std::any::type_name::<#inner>().to_string(),
+                ::std::rc::Rc::new(
+                    move |path: &mut ::std::vec::Vec<::std::string::String>,
+                          out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                        #describe
+                    },
+                ),
+                #target_arg,
+                #apply_arg,
+                #apply_at_end,
+                rc_forced.borrow().#n.__cl_forced_cell()
+                    as ::std::rc::Rc<dyn ::std::any::Any>,
+                ::std::rc::Rc::new(move || rc_is.borrow().#n.forced().is_some()),
+                ::std::rc::Rc::new(move || {
+                    rc_clear.borrow().#n.__cl_forced_cell().set(None)
+                }),
+            );
+        }));
     }
 
     // Waveform-trace metadata per field (§9.1).
@@ -2719,7 +3875,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
     // #[cl_impl] (which cannot see this struct): 0 state, 1 pending,
     // 2 next, 3 caller, 4 plain own field, 5 plain field whose type
     // spells a subcomponent handle / method reference (directly, in
-    // a container, or nested in a spelled generic argument). Action
+    // a container, or nested in a spelled generic argument),
+    // 6 probe field. Action
     // touches assert against these at compile time; alias-hidden and
     // plain-struct-nested handles are the driver/elaboration
     // backstops' resolved-type checks.
@@ -2739,6 +3896,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                         5
                     }
                 }
+                FieldClassKind::Probe => 6,
+                FieldClassKind::Ghost => 7,
             };
             let cname = format_ident!(
                 "__CL_FIELD_CLASS_{}",
@@ -2759,6 +3918,75 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
         SynthKind::Blackbox => quote!(#[cfg_attr(ratchet_driver, ratchet_cl::blackbox)]),
         SynthKind::None => quote!(),
     };
+    // Generated `cfg_<field>()` Const<T> accessors for plain
+    // (config) fields (§1): the config mint. Plain fields are
+    // frozen after construct (plain writes in actions are phase
+    // violations), so the minted value is an elaboration constant.
+    let generic_params: Vec<String> = comp
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut cfg_accessors: Vec<TokenStream2> = Vec::new();
+    for f in comp
+        .fields
+        .iter()
+        .filter(|f| f.class == FieldClassKind::Plain)
+    {
+        let classification = const_accessor_copy(&f.ty, &generic_params);
+        if f.const_cfg && const_cfg_never(&f.ty) {
+            return Err(Error::new(
+                f.name.span(),
+                "#[const_cfg] on a heap/wiring/storage field: Const<T> config values are Copy data minted from plain (config) fields; handles, caller interfaces, and slots are wiring, not config (spec §1)",
+            ));
+        }
+        if classification.is_none() && !f.const_cfg {
+            continue;
+        }
+        let fname = &f.name;
+        let fty = &f.ty;
+        let accessor = format_ident!(
+            "cfg_{}",
+            fname.to_string().trim_start_matches("r#")
+        );
+        let (ret_ty, body) = if is_const_type(fty) {
+            (quote!(#fty), quote!(self.#fname))
+        } else {
+            (
+                quote!(::ratchet::Const<#fty>),
+                quote!(::ratchet::Const::__cl_mint(self.#fname)),
+            )
+        };
+        // A deferring bound only where a generic parameter makes
+        // it defer; #[const_cfg] on a concrete named type is the
+        // author's Copy assertion, checked by rustc in the body.
+        let bound = if classification == Some(false) {
+            quote!(where #fty: ::std::marker::Copy)
+        } else {
+            quote!()
+        };
+        cfg_accessors.push(quote!(
+            /// Elaboration-constant read of this config field
+            /// as `Const<T>` (spec §1): non-touching in the
+            /// derived summary; extract with `.get()`.
+            pub fn #accessor(&self) -> #ret_ty #bound {
+                #body
+            }
+        ));
+    }
+    let interface_regs: Vec<TokenStream2> = comp
+        .implements
+        .iter()
+        .map(|ifc| {
+            quote!(
+                reg.interfaces(comp, <Self as #ifc>::__cl_contracts());
+            )
+        })
+        .collect();
     let gen_decl: TokenStream2 = if comp.generics.params.is_empty() {
         quote!()
     } else {
@@ -2789,6 +4017,9 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
             pub fn cl_new(#(#plain_params),*) -> Self {
                 Self { #(#inits,)* }
             }
+
+            #(#cfg_accessors)*
+            #(#probe_methods)*
 
             #[doc(hidden)]
             pub fn __cl_reset(&mut self) {
@@ -2826,6 +4057,8 @@ pub fn expand_component(comp: &CompStruct) -> syn::Result<TokenStream2> {
                     ::std::rc::Rc::new(move || rc_clear.borrow_mut().__cl_clear()),
                 );
                 #(#caller_regs)*
+                #(#probe_regs)*
+                #(#interface_regs)*
                 comp
             }
         }
@@ -2842,6 +4075,19 @@ struct CalleeArgs {
 
 
 pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
+    expand_impl_with(item_impl, &[])
+}
+
+/// `#[cl_impl(implements = Ifc<T>)]` (§3 API/impl): additionally
+/// generate the trait-impl shim forwarding every `#[callee]` method
+/// to the inherent method (signatures then rustc-checked against
+/// the interface) and record the contracts at registration. An
+/// interface declaring a subset of the component's callees uses
+/// the component-side spelling plus a manual trait impl instead.
+pub fn expand_impl_with(
+    item_impl: &ItemImpl,
+    implements: &[Type],
+) -> syn::Result<TokenStream2> {
     check_attrs(&item_impl.attrs)?;
     // First pass: method kinds.
     let mut method_kinds: HashMap<String, MethodKind> = HashMap::new();
@@ -2862,6 +4108,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
 
     let mut out_methods: Vec<TokenStream2> = Vec::new();
     let mut registrations: Vec<TokenStream2> = Vec::new();
+    let mut callee_sigs: Vec<TokenStream2> = Vec::new();
     let mut errors: Vec<Error> = Vec::new();
     // §3 interface-only check constants referenced from registration,
     // so a generic component's checks evaluate when it is added even
@@ -2931,6 +4178,69 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                         errors.push(e);
                     }
                 }
+                Some("never_panics") | Some("total") | Some("axiom") => {
+                    // Tier 2 totality / axiom surface: stripped
+                    // from the emitted item; the formal crate
+                    // reads them from source text. Kind and
+                    // argument shape are validated here so a
+                    // misplaced marker is a compile error, not
+                    // a silently ignored annotation.
+                    let ckind = attr_ident(attr).unwrap();
+                    let kind_ok = match ckind.as_str() {
+                        "axiom" => kind == MethodKind::Callee,
+                        _ => kind != MethodKind::Pure,
+                    };
+                    if !kind_ok {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            format!(
+                                "{} (named refusal)",
+                                if ckind == "axiom" {
+                                    "#[axiom] contracts apply to #[callee] methods only"
+                                        .to_string()
+                                } else {
+                                    format!(
+                                        "#[{ckind}] applies to #[callee]/#[once]/#[commit] methods only, not pure helpers"
+                                    )
+                                }
+                            ),
+                        ));
+                    }
+                    if let Err(e) = validate_totality_attr(&ckind, attr) {
+                        errors.push(e);
+                    }
+                    // Duplicate markers refuse by name.
+                    let dup = m
+                        .attrs
+                        .iter()
+                        .filter(|a| attr_ident(a).as_deref() == Some(ckind.as_str()))
+                        .count()
+                        > 1;
+                    if dup
+                        && m.attrs
+                            .iter()
+                            .find(|a| attr_ident(a).as_deref() == Some(ckind.as_str()))
+                            .is_some_and(|a| std::ptr::eq(a, attr))
+                    {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            format!("duplicate #[{ckind}] attribute (named refusal)"),
+                        ));
+                    }
+                    // An axiom assumes an ensures; without one
+                    // there is nothing to assume.
+                    if ckind == "axiom"
+                        && !m
+                            .attrs
+                            .iter()
+                            .any(|a| attr_ident(a).as_deref() == Some("ensures"))
+                    {
+                        errors.push(Error::new_spanned(
+                            attr,
+                            "#[axiom] needs an #[ensures] predicate to assume (named refusal)",
+                        ));
+                    }
+                }
                 _ => kept_attrs.push(attr.clone()),
             }
         }
@@ -2959,6 +4269,15 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             syn::ReturnType::Type(_, t) => (**t).clone(),
         };
 
+        if kind == MethodKind::Callee && !callee_args.family {
+            let sig = &m.sig;
+            let arg_idents: Vec<&Ident> = args.iter().map(|(i, _)| i).collect();
+            callee_sigs.push(quote!(
+                #sig {
+                    self.#mname(#(#arg_idents),*)
+                }
+            ));
+        }
         let family_param: Option<String> = if callee_args.family {
             match args.first() {
                 Some((ident, _)) => Some(ident.to_string()),
@@ -3066,6 +4385,27 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
         deriver.finalize(guard_derived.as_ref());
         errors.extend(deriver.errors);
         let derived = deriver.d;
+        // Tier 2 ghost updates live at named schedule points:
+        // callee/once/commit bodies only, never a guard (a
+        // pure test) or a pure helper (no schedule point).
+        if kind == MethodKind::Pure && !derived.ghost_updates.is_empty() {
+            errors.push(Error::new_spanned(
+                &m.sig,
+                format!(
+                    "Tier 2 ghost state: ghost!(..) in pure method `{mname_str}` has no schedule point; ghost updates belong in #[callee]/#[once]/#[commit] bodies"
+                ),
+            ));
+        }
+        if let Some(g) = &guard_derived {
+            if !g.ghost_updates.is_empty() {
+                errors.push(Error::new_spanned(
+                    &m.sig,
+                    format!(
+                        "Tier 2 ghost state: ghost!(..) in guard of `{mname_str}`; a guard is a pure test and has no schedule point for a ghost update"
+                    ),
+                ));
+            }
+        }
 
         // Interior-mutability type names anywhere in the body or guard
         // (constructors, casts, turbofish, local annotations):
@@ -3147,7 +4487,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             );
             let (cond, msg) = match touch {
                 TouchKind::Touch => (
-                    quote!(Self::#class_const != 5 && Self::#class_const != 3),
+                    quote!(Self::#class_const != 5 && Self::#class_const != 3 && Self::#class_const != 6 && Self::#class_const != 7),
                     format!(
                         "interface-only access (§3): `{mname_str}` touches field \
                          `{field}` directly in an action body, but `{field}` is a \
@@ -3156,7 +4496,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                          interface (call/try_call/rdy) — for observability add a \
                          query #[callee] on the child and call it through a caller \
                          field, or read the child from testbench code via borrow(); \
-                         construct/bind code may touch handles"
+                         construct/bind code may touch handles; a #[probe] field                          (probe layers, §1) likewise may not be read in checked                          code — probes are observation only and never feed design                          logic; read the sampled value from testbench code via                          Sim::probe::<T>(...) ProbeHandle::sample(); a #[ghost]                          field (Tier 2 ghost state) likewise may not be read or                          written in model code outside ghost!(..) — ghost state                          is formal-only history, readable in contracts/                          invariants/sva! and the test harness"
                     ),
                 ),
                 TouchKind::Control => (
@@ -3168,6 +4508,27 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
                          direct access — keep the count in config, reach children \
                          through #[caller] interfaces (call/try_call/rdy), and use \
                          a query #[callee] for observability"
+                    ),
+                ),
+                TouchKind::Const => (
+                    quote!(Self::#class_const == 4),
+                    format!(
+                        "const (§1): `{mname_str}` mints a Const<T> with \
+                         `self.cfg_{field}()`, but `{field}` is not a plain \
+                         (config) field; Const<T> is minted only from plain \
+                         (config) fields, const generics, and literals — \
+                         state/pending/next fields hold simulation-time \
+                         data, and handle/caller fields are wiring"
+                    ),
+                ),
+                TouchKind::Ghost => (
+                    quote!(Self::#class_const == 7),
+                    format!(
+                        "Tier 2 ghost state: `{mname_str}` ghost-updates field \
+                         `{field}` with ghost!(..), but `{field}` is not a \
+                         #[ghost] field; ghost!(..) writes ghost fields only \
+                         (declare #[ghost(default = ..)] or write the field \
+                         directly if it is design state)"
                     ),
                 ),
                 TouchKind::Call => (
@@ -3581,12 +4942,32 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
     let (impl_generics, _, where_clause) = generics.split_for_impl();
     let self_ty = &item_impl.self_ty;
     let impl_attrs = &item_impl.attrs;
+    let shims: Vec<TokenStream2> = implements
+        .iter()
+        .map(|ifc| {
+            quote!(
+                impl #impl_generics #ifc for #self_ty #where_clause {
+                    #(#callee_sigs)*
+                }
+            )
+        })
+        .collect();
+    let interface_regs: Vec<TokenStream2> = implements
+        .iter()
+        .map(|ifc| {
+            quote!(
+                reg.interfaces(comp, <Self as #ifc>::__cl_contracts());
+            )
+        })
+        .collect();
 
     Ok(quote!(
         #(#impl_attrs)*
         impl #impl_generics #self_ty #where_clause {
             #(#out_methods)*
         }
+
+        #(#shims)*
 
         impl #impl_generics ::ratchet::ClActions for #self_ty #where_clause {
             fn cl_register_actions(
@@ -3596,6 +4977,7 @@ pub fn expand_impl(item_impl: &ItemImpl) -> syn::Result<TokenStream2> {
             ) {
                 #(#all_check_refs)*
                 #(#registrations)*
+                #(#interface_regs)*
             }
         }
     ))
@@ -3704,7 +5086,13 @@ fn check_pure_use(tree: &syn::UseTree) -> syn::Result<()> {
                      #[cl_pure] module; helpers take plain values or one own-field \
                      reference, never a subcomponent handle or caller interface",
                 ))
-            } else if is_capitalized(&n.ident.to_string()) {
+            } else if is_capitalized(&n.ident.to_string())
+                || n.ident == "const_lit"
+            {
+                // Type re-exports, plus the `const_lit!` macro
+                // (§1 Const<T>): its expansion is an inline const
+                // block, checked by rustc, not unchecked code
+                // answering to a `pure::` spelling.
                 Ok(())
             } else {
                 Err(Error::new_spanned(
@@ -4416,7 +5804,15 @@ impl PureWalk<'_> {
                         ),
                     ));
                 }
-                if self.is_tracked(&mc.receiver) {
+                let tracked_recv = self.tracked_root(&mc.receiver);
+                if tracked_recv {
+                    // Rooted at the tracked parameter through
+                    // index/field/deref steps (`a[i].set(..)`,
+                    // `(*batch).push(..)`): the op charges the
+                    // tracked field exactly as the bare-parameter
+                    // form does. (Exact-path-only matching left
+                    // indexed batch/poison ops uncharged once the
+                    // plain-local tier admitted their names.)
                     let op = match method.as_str() {
                         "set" => Some("Set"),
                         // Batch ops (§1 ruling A) through the tracked
@@ -4433,8 +5829,12 @@ impl PureWalk<'_> {
                         "consumed" => Some("ConsumedTest"),
                         "peek_mut" => Some("PayloadWrite"),
                         "take" => Some("Take"),
-                        "get" => Some("Get"),
+                        "get" | "is_init" => Some("Get"),
                         _ if is_read_method(&method) => Some("Read"),
+                        // Any other mutating container method rooted
+                        // at the tracked parameter is a whole-field
+                        // write charge, not an invisible mutation.
+                        _ if is_local_mut_method(&method) => Some("Write"),
                         _ => None,
                     };
                     match op {
@@ -4450,6 +5850,21 @@ impl PureWalk<'_> {
                         }
                         Some(op) => self.push_op(op, top),
                         None => {
+                            // Probe force/release/sample on a
+                            // handle parameter (Q7): name it --
+                            // force is a testbench action between
+                            // ticks, never checked code.
+                            if matches!(
+                                method.as_str(),
+                                "force" | "release" | "sample" | "forced"
+                            ) {
+                                return Err(Error::new_spanned(
+                                    expr,
+                                    format!(
+                                        "probe force/release (spec probe layers Q7): `.{method}()` in checked code; force/release/sample are testbench actions between ticks via ProbeHandle, never inside an action, callee, guard, or pure helper"
+                                    ),
+                                ));
+                            }
                             return Err(Error::new_spanned(
                                 expr,
                                 format!(
@@ -4480,6 +5895,26 @@ impl PureWalk<'_> {
                         ));
                     }
                     self.expr(&mc.receiver, false)?;
+                }
+                // Index expressions inside a tracked receiver
+                // (`a[pure::idx()].set(..)`) are checked like any
+                // other subexpression. (A plain receiver was
+                // already walked whole above.)
+                if tracked_recv {
+                    let mut recv = &*mc.receiver;
+                    loop {
+                        match recv {
+                            Expr::Index(ix) => {
+                                self.expr(&ix.index, false)?;
+                                recv = &ix.expr;
+                            }
+                            Expr::Field(f) => recv = &f.base,
+                            Expr::Paren(p) => recv = &p.expr,
+                            Expr::Group(g) => recv = &g.expr,
+                            Expr::Unary(u) => recv = &u.expr,
+                            _ => break,
+                        }
+                    }
                 }
                 for a in &mc.args {
                     self.call_arg(a, None)?;
@@ -4814,6 +6249,487 @@ mod tests {
     }
 
     #[test]
+    fn totality_axiom_marker_validation() {
+        // Tier 2 totality / axiom markers: bare
+        // #[never_panics] / #[total] on callee/once/commit,
+        // #[axiom] (bare or name = "...") on callee with
+        // ensures. Everything else refuses by name at macro
+        // time; markers are stripped from the expansion.
+        let ok = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    #[total]
+                    #[requires(true)]
+                    #[ensures(ok)]
+                    pub fn enq(&mut self, v: u8) {
+                        self.req.set(v);
+                    }
+                    #[callee]
+                    #[axiom(name = "ffi_echo")]
+                    #[never_panics]
+                    #[ensures(ok)]
+                    pub fn ffi(&mut self, v: u8) {
+                        self.req.set(v);
+                    }
+                    #[once]
+                    #[never_panics]
+                    pub fn drain(&mut self) {}
+                    #[commit]
+                    #[total]
+                    pub fn up(&mut self) {}
+                }
+            ),
+        )
+        .expect("totality/axiom expansion ok")
+        .to_string();
+        for marker in ["never_panics", "total", "axiom"] {
+            assert!(!ok.contains(marker), "marker {marker} stripped: {ok}");
+        }
+        let cases: Vec<(TokenStream2, &str)> = vec![
+            (
+                quote!(impl C {
+                    #[once]
+                    #[axiom]
+                    #[ensures(ok)]
+                    pub fn go(&mut self) {}
+                }),
+                "#[axiom] contracts apply to #[callee] methods only",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[axiom]
+                    pub fn go(&mut self) {}
+                }),
+                "#[axiom] needs an #[ensures]",
+            ),
+            (
+                quote!(impl C {
+                    #[total]
+                    pub fn helper(&mut self) {}
+                }),
+                "not pure helpers",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[total(3)]
+                    pub fn go(&mut self) {}
+                }),
+                "#[total] takes no arguments",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[total]
+                    #[total]
+                    pub fn go(&mut self) {}
+                }),
+                "duplicate #[total]",
+            ),
+            (
+                quote!(impl C {
+                    #[callee]
+                    #[axiom(name = "not a name!")]
+                    #[ensures(ok)]
+                    pub fn go(&mut self) {}
+                }),
+                "not a flat listing name",
+            ),
+        ];
+        for (ts, needle) in cases {
+            let msg = expand_impl_item(quote!(), ts)
+                .err()
+                .unwrap_or_else(|| panic!("must refuse ({needle})"))
+                .to_string();
+            assert!(msg.contains(needle), "{needle}: {msg}");
+            assert!(msg.contains("named refusal"), "{msg}");
+        }
+        // Outside #[cl_impl] the marker macros validate
+        // argument shape and pass the item through.
+        expand_totality_attr_item("total", quote!(), quote!(fn f() {}))
+            .expect("bare total passes through");
+        let msg = expand_totality_attr_item("total", quote!(3), quote!(fn f() {}))
+            .err()
+            .expect("total with arguments refuses")
+            .to_string();
+        assert!(msg.contains("#[total] takes no arguments"), "{msg}");
+        expand_totality_attr_item(
+            "axiom",
+            quote!(name = "ffi_echo"),
+            quote!(fn f() {}),
+        )
+        .expect("named axiom passes through");
+    }
+
+    #[test]
+    fn probe_field_parse_and_errors() {
+        // Probe layers (§1 Q6/Q9): separate computed field,
+        // flat layer string, Probe<T> type, no defaults.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub pc: u64,
+                pub base: u64,
+                #[probe(layer = "debug", expr = self.pc + self.base)]
+                pub pc_probe: Probe<u64>,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("probe expansion ok")
+            .to_string();
+        assert!(out.contains("__cl_probe_pc_probe"), "{out}");
+        assert!(out.contains("field_probe"), "{out}");
+        assert!(out.contains("Probe"), "{out}");
+
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(expr = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "layer",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug")]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "expr",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "de bug", expr = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "flat",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug", expr = self.pc)]
+                        pub p: u64,
+                    }
+                ),
+                "Probe<T>",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug", expr = self.pc, default = 0)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "probe",
+            ),
+        ] {
+            // Parse-time and expansion-time errors both surface
+            // as the compile error a user sees.
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+    }
+
+    #[test]
+    fn ghost_field_and_update_errors() {
+        // Tier 2 ghost state: field marker + class code 7,
+        // default required, wiring types refused.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub count: u32,
+                #[ghost(default = 0)]
+                pub hist: i64,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("ghost expansion ok")
+            .to_string();
+        assert!(out.contains("field_ghost"), "{out}");
+        assert!(out.contains("__CL_FIELD_CLASS_hist : u8 = 7"), "{out}");
+        assert!(out.contains("Ghost"), "{out}");
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[ghost]
+                        pub hist: i64,
+                    }
+                ),
+                "requires default",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[ghost(default = 0)]
+                        pub hist: Pending<u8>,
+                    }
+                ),
+                "ghost",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[ghost(default = 0, layer = "x")]
+                        pub hist: i64,
+                    }
+                ),
+                "unknown #[ghost] argument",
+            ),
+        ] {
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+        // ghost! in a callee body: summary carries no touch
+        // for the ghost field; the class assertion requires
+        // class 7. A plain read of the field asserts class
+        // != 7 (compile error naming ghost state).
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn inc(&mut self) {
+                        ghost!(self.hist += 1);
+                    }
+                }
+            ),
+        )
+        .expect("ghost update expansion ok")
+        .to_string();
+        assert!(out.contains("__CL_IFC_inc_hist_ghost"), "{out}");
+        assert!(out.contains("== 7"), "{out}");
+        let out = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn peek_hist(&mut self) -> i64 {
+                        self.hist
+                    }
+                }
+            ),
+        )
+        .expect("read expansion ok (const assertion fires)")
+        .to_string();
+        assert!(out.contains("!= 7"), "{out}");
+        assert!(out.contains("ghost"), "{out}");
+        // ghost! in a pure method / guard: named error.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    pub fn helper(&mut self) {
+                        ghost!(self.hist += 1);
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("pure ghost must fail")
+        .to_string();
+        assert!(msg.contains("pure method"), "{msg}");
+        // Slot effect inside ghost! RHS: named error.
+        let msg = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[callee]
+                    pub fn inc(&mut self) {
+                        ghost!(self.hist = self.req.consume() as i64);
+                    }
+                }
+            ),
+        )
+        .err()
+        .expect("ghost RHS effect must fail")
+        .to_string();
+        assert!(msg.contains("ghost! RHS calls"), "{msg}");
+        // Value spec signature: integer return accepted,
+        // non-scalar refused by name.
+        expand_spec_item(quote!(
+            pub fn room(count: u32, cap: u32) -> u32 { cap - count }
+        ))
+        .expect("value spec ok");
+        let msg = expand_spec_item(quote!(
+            pub fn bad(x: u32) -> f32 { x as f32 }
+        ))
+        .err()
+        .expect("bad spec return must fail")
+        .to_string();
+        assert!(msg.contains("value spec"), "{msg}");
+    }
+
+    #[test]
+    fn rw_probe_parse_and_errors() {
+        // Force/release (Q7): rw + target on storage fields.
+        let comp: CompStruct = syn::parse2(quote!(
+            pub struct C {
+                #[state(default = 0)]
+                pub pc: u64,
+                #[next]
+                pub pc_next: Next<u64>,
+                #[pending(vis = bypass)]
+                pub redir: Pending<u64>,
+                #[probe(rw, layer = "debug", target = self.pc)]
+                pub pc_force: Probe<u64>,
+                #[probe(rw, layer = "debug", target = self.redir)]
+                pub redir_force: Probe<u64>,
+            }
+        ))
+        .expect("parse component");
+        let out = expand_component(&comp)
+            .expect("rw probe expansion ok")
+            .to_string();
+        assert!(out.contains("__cl_force_set"), "{out}");
+        assert!(out.contains("pc_force"), "{out}");
+
+        for (ts, needle) in [
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", expr = self.pc + 1)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "not invertible",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(layer = "debug", target = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "requires the rw flag",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug")]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "requires target",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        pub base: u64,
+                        #[probe(rw, layer = "debug", target = self.base)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "not forceable",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", target = self.pc + 1)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "direct storage place",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u32,
+                        #[probe(rw, layer = "debug", target = self.pc)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "must have type",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[pending]
+                        pub batch: PendingBatch<u64, 4>,
+                        #[probe(rw, layer = "debug", target = self.batch)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "PendingBatch",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", target = self.pc)]
+                        pub p: Probe<u64>,
+                        #[probe(rw, layer = "perf", target = self.pc)]
+                        pub q: Probe<u64>,
+                    }
+                ),
+                "one force owner",
+            ),
+            (
+                quote!(
+                    pub struct C {
+                        #[state(default = 0)]
+                        pub pc: u64,
+                        #[probe(rw, layer = "debug", target = self.nope)]
+                        pub p: Probe<u64>,
+                    }
+                ),
+                "names no field",
+            ),
+        ] {
+            let msg = match syn::parse2::<CompStruct>(ts) {
+                Ok(comp) => expand_component(&comp)
+                    .err()
+                    .expect("expansion must fail")
+                    .to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(needle), "{needle}: {msg}");
+        }
+    }
+
+    #[test]
     fn mismatched_next_shape_rejected() {
         let msg = component_err(quote!(
             pub struct C {
@@ -5104,6 +7020,135 @@ mod tests {
             }
         ));
         assert!(msg.contains("single-field"), "{msg}");
+    }
+
+    #[test]
+    fn const_mint_forge_spellings_rejected() {
+        // Const<T> (§1): no public constructor from a plain value.
+        // Every spelled mint in a checked body is a named forge
+        // error; the legal mints are self.cfg_<field>() and
+        // const_lit!(...).
+        for ts in [
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Const::from_cfg(self.x);
+                    }
+                }
+            },
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = Const::from(self.x);
+                    }
+                }
+            },
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = ratchet::Const::__cl_mint(self.x);
+                    }
+                }
+            },
+            quote! {
+                impl C {
+                    #[once]
+                    pub fn up(&mut self) {
+                        let _c = const_lit!(self.x);
+                    }
+                }
+            },
+        ] {
+            let msg = impl_err(ts);
+            assert!(
+                msg.contains("onst") && msg.contains("cfg_"),
+                "{msg}"
+            );
+        }
+        // The same forge inside a #[cl_pure] helper.
+        let msg = pure_err(quote! {
+            pub mod pure {
+                pub fn forge(x: u64) -> Const<u64> { Const::from_cfg(x) }
+            }
+        });
+        assert!(msg.contains("Const"), "{msg}");
+    }
+
+    #[test]
+    fn const_read_summary_and_assertion_emitted() {
+        // self.cfg_shift() charges a const read (non-touching) and
+        // emits the plain-only class assertion; const_lit! is a
+        // whitelisted macro whose argument is walked.
+        let out = impl_out(quote! {
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    let k = self.cfg_shift() + const_lit!(1u64);
+                    self.x_next.set(k.get());
+                }
+            }
+        });
+        assert!(out.contains("const_reads"), "{out}");
+        assert!(out.contains("__CL_IFC_up_shift_const"), "{out}");
+        assert!(
+            !out.contains("field_reads . push (\"shift\""),
+            "const read must not charge a field read: {out}"
+        );
+    }
+
+    #[test]
+    fn cfg_accessors_generated_for_plain_fields_only() {
+        let comp: CompStruct = syn::parse2(quote! {
+            pub struct C {
+                #[state(default = 0)]
+                pub x: u64,
+                pub shift: u64,
+                pub mode: Mode,
+                #[const_cfg]
+                pub opt_mode: Mode,
+                pub coeffs: [i32; 4],
+                pub child: CompHandle<Leaf>,
+                pub frozen: Vec<u64>,
+                pub stored: Const<u64>,
+            }
+        })
+        .expect("parse");
+        let out = expand_component(&comp).expect("expansion ok").to_string();
+        assert!(out.contains("fn cfg_shift"), "{out}");
+        // Concrete named type: no accessor by default (Copy is
+        // unprovable in the macro; generating one would break
+        // existing models with non-Copy plain fields).
+        assert!(!out.contains("fn cfg_mode"), "named field: {out}");
+        assert!(out.contains("fn cfg_opt_mode"), "#[const_cfg] opt-in: {out}");
+        assert!(out.contains("fn cfg_coeffs"), "{out}");
+        assert!(out.contains("fn cfg_stored"), "{out}");
+        assert!(!out.contains("fn cfg_x"), "state field: {out}");
+        assert!(!out.contains("fn cfg_child"), "handle field: {out}");
+        assert!(!out.contains("fn cfg_frozen"), "Vec field: {out}");
+        // Generic config parameter: accessor with deferring bound.
+        let comp: CompStruct = syn::parse2(quote! {
+            pub struct G<P> {
+                pub cfg: P,
+                pub stored: Const<P>,
+            }
+        })
+        .expect("parse generic");
+        let out = expand_component(&comp).expect("expansion ok").to_string();
+        assert!(out.contains("fn cfg_cfg"), "generic field: {out}");
+        assert!(out.contains("fn cfg_stored"), "generic stored: {out}");
+        // #[const_cfg] on wiring is a named error.
+        let comp: CompStruct = syn::parse2(quote! {
+            pub struct W {
+                #[const_cfg]
+                pub child: CompHandle<Leaf>,
+            }
+        })
+        .expect("parse wiring");
+        let err = expand_component(&comp).err().expect("must reject").to_string();
+        assert!(err.contains("wiring"), "{err}");
     }
 
     fn pure_err(ts: TokenStream2) -> String {
@@ -5429,6 +7474,164 @@ mod tests {
         ))
         .expect("parse");
         expand_impl(&item).expect("whitelisted methods ok");
+    }
+
+    #[test]
+    fn local_batch_poison_construction_and_ops_accepted() {
+        // SV P4 emitter lowers local PendingBatch/Poison values
+        // (packed occupancy/init); the purity whitelist admits
+        // minting and operating on them as fixed-size temporaries
+        // in action bodies, guards' bodies, component pure
+        // methods, and #[cl_pure] helpers.
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[callee(rdy = {
+                    let mut g: PendingBatch<u64, 4> = PendingBatch::new();
+                    g.push(0);
+                    self.batch.len() + g.len() < 5
+                })]
+                pub fn recv(&mut self, v: u64) -> u64 {
+                    let mut b: PendingBatch<u64, 4> = PendingBatch::new();
+                    b.push(v);
+                    let mut c = PendingBatch::<u64, 2>::default();
+                    c.push(b[0]);
+                    let mut d: PendingBatch<u64, 2> = Default::default();
+                    d.push(c[0]);
+                    let mut e: PendingBatch<u64, 2> =
+                        ratchet::PendingBatch::new();
+                    e.push(d[0]);
+                    let meta = b.len() as u64
+                        + b.capacity() as u64
+                        + if b.is_empty() { 1 } else { 0 }
+                        + if b.is_full() { 2 } else { 0 }
+                        + if e.is_full() { 4 } else { 0 };
+                    let slice_sum = b.as_slice()[0];
+                    let iter_sum = b
+                        .iter()
+                        .copied()
+                        .fold(0u64, |acc, x| acc.wrapping_add(x));
+                    let mut drained = b.drain();
+                    let first = drained.next().unwrap_or(0);
+                    let rest = drained.count() as u64;
+                    c.clear();
+                    let mut p: Poison<u64> = Poison::uninit();
+                    let was_init = p.is_init();
+                    p.set(v.wrapping_add(1));
+                    let mut a = [Poison::<u64>::uninit(), Poison::uninit()];
+                    a[0].set(p.get());
+                    a[1].set(if a[0].is_init() { a[0].get() } else { 0 });
+                    self.batch.push(v);
+                    meta + slice_sum + iter_sum + first + rest
+                        + if was_init { 8 } else { 0 }
+                        + a[1].get()
+                }
+                #[once]
+                pub fn up(&mut self) {
+                    let mut b: PendingBatch<u64, 2> = PendingBatch::new();
+                    b.push(self.x);
+                    for v in b.drain() {
+                        self.x_next.set(v);
+                    }
+                    let mut p = Poison::<u64>::uninit();
+                    p.set(self.x);
+                    if p.is_init() {
+                        self.x_next.set(p.get());
+                    }
+                }
+                pub fn helper(&self, v: u64) -> u64 {
+                    let mut b: PendingBatch<u64, 2> = PendingBatch::new();
+                    b.push(v);
+                    let mut p: Poison<u64> = Poison::uninit();
+                    p.set(b[0]);
+                    p.get()
+                }
+            }
+        ))
+        .expect("parse");
+        expand_impl(&item).expect("local batch/poison in bodies ok");
+
+        // #[cl_pure] helpers mint, return, and operate on locals,
+        // including indexed tracked-parameter element ops.
+        let m: syn::ItemMod = syn::parse2(quote!(
+            pub mod pure {
+                pub fn empty_batch() -> PendingBatch<u64, 4> {
+                    PendingBatch::new()
+                }
+                pub fn poison_array() -> [Poison<u64>; 2] {
+                    [Poison::uninit(), Poison::uninit()]
+                }
+                pub fn digest(v: u64) -> u64 {
+                    let mut b = empty_batch();
+                    b.push(v);
+                    let mut a = poison_array();
+                    a[0].set(b[0]);
+                    let mut d = b.drain();
+                    d.next().unwrap_or(0) + a[0].get()
+                        + if a[1].is_init() { 1 } else { 0 }
+                        + if b.is_full() { 2 } else { 0 }
+                        + b.capacity() as u64
+                }
+                pub fn fill(a: &mut [Poison<u64>; 2], v: u64) -> u64 {
+                    a[0].set(v);
+                    a[1].set(a[0].get());
+                    if a[1].is_init() { a[1].get() } else { 0 }
+                }
+                pub fn drain_all(b: &mut PendingBatch<u64, 4>) -> u64 {
+                    let n = b.len() as u64 + b.capacity() as u64
+                        + if b.is_full() { 1 } else { 0 };
+                    b.drain().fold(n, |acc, x| acc.wrapping_add(x))
+                }
+            }
+        ))
+        .expect("parse mod");
+        let out = expand_pure(&m).expect("local batch/poison in pure ok").to_string();
+        // Indexed tracked ops charge the tracked field (Set/Get),
+        // they do not fall through the plain-local tier uncharged.
+        assert!(out.contains("HelperOp :: Set"), "{out}");
+        assert!(out.contains("HelperOp :: Get"), "{out}");
+        assert!(out.contains("HelperOp :: Drain"), "{out}");
+        assert!(out.contains("HelperOp :: ControlTest"), "{out}");
+    }
+
+    #[test]
+    fn local_batch_poison_escape_spellings_still_rejected() {
+        // Widening construction does not admit escape/storage
+        // channels: heap boxing, Vec minting, statics, and
+        // unchecked associated constructors stay rejected by name.
+        for body in [
+            "let mut b: PendingBatch<u64, 2> = PendingBatch::new(); \
+             b.push(self.x); let _boxed = Box::new(b);",
+            "let mut b: PendingBatch<u64, 2> = PendingBatch::new(); \
+             b.push(self.x); let mut v = Vec::new(); v.push(b);",
+            "let mut p: Poison<u64> = Poison::uninit(); \
+             p.set(self.x); SAVED.store(p.get());",
+            "let _b = PendingBatch::evil();",
+            "let _p = Poison::new();",
+            "let _n = Next::new();",
+            "let _s = Pending::new();",
+        ] {
+            let src = format!(
+                "impl C {{ #[once] pub fn up(&mut self) {{ {body} }} }}"
+            );
+            let item: ItemImpl = syn::parse_str(&src).expect("parse");
+            let msg = expand_impl(&item).expect_err("must reject").to_string();
+            assert!(
+                msg.contains("purity"),
+                "{body}: {msg}"
+            );
+        }
+        // Same in a #[cl_pure] helper.
+        let msg = pure_err(quote!(
+            pub mod pure {
+                pub fn f(v: u64) -> u64 {
+                    let mut b: PendingBatch<u64, 2> = PendingBatch::new();
+                    b.push(v);
+                    let _boxed = Box::new(b);
+                    v
+                }
+            }
+        ));
+        assert!(msg.contains("pure::foo"), "{msg}");
     }
 
     #[test]
@@ -6109,6 +8312,45 @@ mod tests {
     }
 
     #[test]
+    fn synth_data_dependent_for_range_finding() {
+        // Data-dependent range bounds are a named subset
+        // exclusion (static unroll only); const ranges, const
+        // generics, and batch drain views produce no finding.
+        let item: ItemImpl = syn::parse2(quote!(
+            impl C {
+                #[once]
+                pub fn up(&mut self) {
+                    for i in 0..self.n {
+                        self.x += i as u64;
+                    }
+                    for i in 0..4 {
+                        self.x += i as u64;
+                    }
+                    for i in 0..N {
+                        self.x += i as u64;
+                    }
+                    for i in 0..MAX_ENTRIES {
+                        self.x += i as u64;
+                    }
+                    for v in self.batch.drain() {
+                        self.x += v;
+                    }
+                    while self.flag {
+                        self.x -= 1;
+                    }
+                }
+            }
+        ))
+        .expect("parse impl");
+        let out = expand_impl(&item).expect("expansion ok").to_string();
+        assert!(out.contains("data-dependent `for` range bound"), "{out}");
+        assert!(out.contains("unbounded `while`"), "{out}");
+        // Exactly two findings (data range + unbounded while).
+        assert!(out.contains("__CL_SYNTH_up_1"), "{out}");
+        assert!(!out.contains("__CL_SYNTH_up_2"), "{out}");
+    }
+
+    #[test]
     fn synth_callee_port_type_assertion_and_family_exempt() {
         let item: ItemImpl = syn::parse2(quote!(
             impl C {
@@ -6486,6 +8728,16 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
     if f.class == FieldClassKind::Caller {
         return None;
     }
+    // Probe fields are not FST signals (§1/§9.1): the design
+    // signals they compute from are traced as themselves; the
+    // probe value is observable via ProbeHandle and named in the
+    // design snapshot / KDB layer grouping.
+    if f.class == FieldClassKind::Probe || f.class == FieldClassKind::Ghost {
+        // Ghost fields are not FST signals (Tier 2): formal-
+        // only history, readable by the test harness through
+        // the field itself, never traced.
+        return None;
+    }
     if f.class == FieldClassKind::Plain && type_contains(&f.ty, "CompHandle") {
         return None;
     }
@@ -6543,7 +8795,18 @@ fn field_trace_tokens(f: &CompField, bound: &[String]) -> Option<TokenStream2> {
             ),
         )
     };
+    let class_tokens = match f.class {
+        FieldClassKind::State => quote!(::ratchet::FieldClass::State),
+        FieldClassKind::Pending => quote!(::ratchet::FieldClass::Pending),
+        FieldClassKind::Next => quote!(::ratchet::FieldClass::Next),
+        FieldClassKind::Caller => quote!(::ratchet::FieldClass::Caller),
+        FieldClassKind::Plain => quote!(::ratchet::FieldClass::Plain),
+        FieldClassKind::Probe => quote!(::ratchet::FieldClass::Probe),
+                FieldClassKind::Ghost => quote!(::ratchet::FieldClass::Ghost),
+    };
     Some(quote!(::ratchet::FieldTrace {
+        name: ::std::string::String::from(#fname),
+        class: #class_tokens,
         describe: ::std::rc::Rc::new({
             let rc = rc.clone();
             move |path: &mut ::std::vec::Vec<::std::string::String>,
@@ -6640,6 +8903,148 @@ fn method_trace_meta_tokens(
 }
 
 // ---------- #[derive(ClTrace)] ----------
+
+/// Macro-time division guard check for sva! arithmetic
+/// predicates (Tier 2): every `/`/`%` denominator must be a
+/// nonzero constant or syntactically guarded nonzero in the
+/// same predicate (`d != 0 && x / d == q`,
+/// `d == 0 || x / d == q`). Unguarded dynamic division and
+/// const-zero divisors refuse by name at macro time; the
+/// formal property parser enforces the identical rule.
+fn check_sva_division_guards(text: &str) -> Result<(), String> {
+    let expr: Expr = syn::parse_str(text)
+        .map_err(|e| format!("sva!: arithmetic predicate parse: {e} (named refusal)"))?;
+    fn text_of(e: &Expr) -> String {
+        e.to_token_stream().to_string()
+    }
+    fn const_val(e: &Expr) -> Option<i128> {
+        match e {
+            Expr::Lit(l) => match &l.lit {
+                syn::Lit::Int(v) => v.base10_parse::<i128>().ok(),
+                _ => None,
+            },
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+                const_val(&u.expr).map(|v| -v)
+            }
+            Expr::Paren(p) => const_val(&p.expr),
+            Expr::Group(g) => const_val(&g.expr),
+            _ => None,
+        }
+    }
+    fn test_denom(e: &Expr, nonzero: bool) -> Option<String> {
+        match e {
+            Expr::Paren(p) => test_denom(&p.expr, nonzero),
+            Expr::Group(g) => test_denom(&g.expr, nonzero),
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                test_denom(&u.expr, !nonzero)
+            }
+            Expr::Binary(b) => {
+                use syn::BinOp::*;
+                match (b.op, nonzero) {
+                    (Ne(_), true) | (Eq(_), false) => {
+                        if const_val(&b.right) == Some(0) {
+                            Some(text_of(&b.left))
+                        } else if const_val(&b.left) == Some(0) {
+                            Some(text_of(&b.right))
+                        } else {
+                            None
+                        }
+                    }
+                    (Gt(_), true) if const_val(&b.right) == Some(0) => {
+                        Some(text_of(&b.left))
+                    }
+                    (Lt(_), true) if const_val(&b.left) == Some(0) => {
+                        Some(text_of(&b.right))
+                    }
+                    (Ge(_), true) if const_val(&b.right) == Some(1) => {
+                        Some(text_of(&b.left))
+                    }
+                    (Le(_), true) if const_val(&b.left) == Some(1) => {
+                        Some(text_of(&b.right))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fn collect(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Paren(p) => collect(&p.expr, out),
+            Expr::Group(g) => collect(&g.expr, out),
+            Expr::Unary(u) => collect(&u.expr, out),
+            Expr::Binary(b) => {
+                let nonzero = match b.op {
+                    syn::BinOp::And(_) => Some(true),
+                    syn::BinOp::Or(_) => Some(false),
+                    _ => None,
+                };
+                if let Some(nonzero) = nonzero {
+                    for side in [&b.left, &b.right] {
+                        if let Some(d) = test_denom(side, nonzero) {
+                            if !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                    }
+                }
+                collect(&b.left, out);
+                collect(&b.right, out);
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    collect(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk(e: &Expr, guards: &[String]) -> Result<(), String> {
+        match e {
+            Expr::Binary(b) => {
+                if matches!(b.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_)) {
+                    match const_val(&b.right) {
+                        Some(0) => {
+                            return Err(
+                                "sva!: division by const zero in arithmetic predicate (named refusal)"
+                                    .to_string(),
+                            )
+                        }
+                        Some(_) => {}
+                        None if guards.contains(&text_of(&b.right)) => {}
+                        None => {
+                            return Err(format!(
+                                "sva!: unguarded dynamic division by `{}` in arithmetic predicate: guard the denominator nonzero in the predicate (d != 0 && x / d == q) or use a const divisor (named refusal)",
+                                text_of(&b.right)
+                            ))
+                        }
+                    }
+                }
+                walk(&b.left, guards)?;
+                walk(&b.right, guards)
+            }
+            Expr::Unary(u) => walk(&u.expr, guards),
+            Expr::Paren(p) => walk(&p.expr, guards),
+            Expr::Group(g) => walk(&g.expr, guards),
+            Expr::Cast(c) => walk(&c.expr, guards),
+            Expr::Field(f) => walk(&f.base, guards),
+            Expr::Index(ix) => {
+                walk(&ix.expr, guards)?;
+                walk(&ix.index, guards)
+            }
+            Expr::Call(c) => {
+                for a in &c.args {
+                    walk(a, guards)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    let mut guards = Vec::new();
+    collect(&expr, &mut guards);
+    walk(&expr, &guards)
+}
 
 /// Expand `#[derive(ClTrace)]` on a struct or enum: `TraceValue`
 /// impl flattening fields to leaves (enums: tag leaf plus per-variant
@@ -6949,48 +9354,80 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
 
 /// Expand a `#[cl_component]` struct item. `attr` carries the
 /// optional `synth` / `blackbox` marker (D1/D8).
+/// Parse `synth|blackbox|implements = Type, ...` (§3 API/impl).
+fn parse_component_attr(
+    attr: TokenStream2,
+) -> syn::Result<(Option<&'static str>, Vec<Type>)> {
+    let mut synth = None;
+    let mut implements = Vec::new();
+    if attr.is_empty() {
+        return Ok((synth, implements));
+    }
+    syn::parse::Parser::parse2(
+        |input: ParseStream| {
+            while !input.is_empty() {
+                let ident: Ident = input.parse()?;
+                match ident.to_string().as_str() {
+                    "synth" | "blackbox" => {
+                        if synth.is_some() {
+                            return Err(Error::new_spanned(
+                                &ident,
+                                "#[cl_component] takes at most one of `synth` / `blackbox`",
+                            ));
+                        }
+                        synth = Some(if ident == "synth" { "synth" } else { "blackbox" });
+                    }
+                    "implements" => {
+                        input.parse::<Token![=]>()?;
+                        implements.push(input.parse::<Type>()?);
+                    }
+                    other => {
+                        return Err(Error::new_spanned(
+                            &ident,
+                            format!(
+                                "unknown #[cl_component] argument `{other}` (expected `synth`, `blackbox`, or `implements = Ifc<T>`, D1/D8, §3)"
+                            ),
+                        ));
+                    }
+                }
+                if input.peek(Token![,]) {
+                    input.parse::<Token![,]>()?;
+                }
+            }
+            Ok(())
+        },
+        attr,
+    )?;
+    Ok((synth, implements))
+}
+
 pub fn expand_component_item(
     attr: TokenStream2,
     item: TokenStream2,
 ) -> syn::Result<TokenStream2> {
     let mut comp: CompStruct = syn::parse2(item)?;
-    if !attr.is_empty() {
-        let idents: Vec<Ident> = syn::parse::Parser::parse2(
-            syn::punctuated::Punctuated::<Ident, Token![,]>::parse_terminated,
-            attr,
-        )?
-        .into_iter()
-        .collect();
-        for ident in &idents {
-            match ident.to_string().as_str() {
-                "synth" if comp.synth == SynthKind::None => comp.synth = SynthKind::Synth,
-                "blackbox" if comp.synth == SynthKind::None => {
-                    comp.synth = SynthKind::Blackbox
-                }
-                "synth" | "blackbox" => {
-                    return Err(Error::new_spanned(
-                        ident,
-                        "#[cl_component] takes at most one of `synth` / `blackbox`",
-                    ));
-                }
-                other => {
-                    return Err(Error::new_spanned(
-                        ident,
-                        format!(
-                            "unknown #[cl_component] argument `{other}` (expected                              `synth` or `blackbox`, D1/D8)"
-                        ),
-                    ));
-                }
-            }
-        }
+    let (synth, implements) = parse_component_attr(attr)?;
+    match synth {
+        Some("synth") => comp.synth = SynthKind::Synth,
+        Some(_) => comp.synth = SynthKind::Blackbox,
+        None => {}
     }
+    comp.implements = implements;
     expand_component(&comp)
 }
 
-/// Expand a `#[cl_impl]` impl-block item.
-pub fn expand_impl_item(item: TokenStream2) -> syn::Result<TokenStream2> {
+/// Expand a `#[cl_impl]` impl-block item, optionally with
+/// `implements = Ifc<T>` (§3 API/impl).
+pub fn expand_impl_item(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
     let item_impl: ItemImpl = syn::parse2(item)?;
-    expand_impl(&item_impl)
+    let (synth, implements) = parse_component_attr(attr)?;
+    if synth.is_some() {
+        return Err(Error::new(
+            proc_macro2::Span::call_site(),
+            "#[cl_impl] takes only `implements = Ifc<T>` (§3 API/impl); synth/blackbox belong on #[cl_component]",
+        ));
+    }
+    expand_impl_with(&item_impl, &implements)
 }
 
 /// Expand a `#[derive(ClTrace)]` struct/enum item.
@@ -7028,6 +9465,8 @@ pub fn expand_pure_item(item: TokenStream2) -> syn::Result<TokenStream2> {
 // leaf census at bind time.
 
 const FORMAL_COMBINATORS: &[&str] = &[
+    "forall",
+    "exists",
     "next",
     "delay",
     "delay_range",
@@ -7127,7 +9566,13 @@ pub fn expand_formal_attr_item(
     let named = kind != "invariant";
     let mut seen_first_ident = false;
     let mut prev_was_dot = false;
-    for t in &flat {
+    // Tier 2 bounded quantification: the ident after
+    // `forall(` / `exists(` is a bound variable; it joins
+    // the census for the rest of the attribute (the formal
+    // crate refuses shadowing/dynamic ranges by name).
+    let mut bound_vars: Vec<String> = Vec::new();
+    let mut expect_bound_var = false;
+    for (idx, t) in flat.iter().enumerate() {
         match t {
             proc_macro2::TokenTree::Ident(id) => {
                 let name = id.to_string();
@@ -7137,9 +9582,29 @@ pub fn expand_formal_attr_item(
                     continue;
                 }
                 seen_first_ident = true;
+                // Tier 1 spec call: ident followed by '(' is a
+                // #[spec] reference; the formal crate verifies
+                // the spec exists and expands it. Argument
+                // leaves are still census-checked below.
+                let is_spec_call = matches!(
+                    flat.get(idx + 1),
+                    Some(proc_macro2::TokenTree::Ident(m))
+                        if m.to_string() == "__formal_lparen"
+                ) && !FORMAL_COMBINATORS.contains(&name.as_str());
+                if expect_bound_var {
+                    bound_vars.push(name.clone());
+                    expect_bound_var = false;
+                    prev_was_dot = false;
+                    continue;
+                }
+                if name == "forall" || name == "exists" {
+                    expect_bound_var = true;
+                }
                 if prev_was_dot
+                    || is_spec_call
                     || name.starts_with("__formal_")
                     || FORMAL_COMBINATORS.contains(&name.as_str())
+                    || bound_vars.contains(&name)
                     || name == "self"
                     || name == "true"
                     || name == "false"
@@ -7186,6 +9651,13 @@ struct SvaParser {
     pos: usize,
     census: Vec<String>,
     sequences: std::collections::HashMap<String, TokenStream2>,
+    /// Tier 1 spec declarations inside sva! :
+    /// name -> (params, body tokens). The macro cannot see
+    /// #[spec] functions elsewhere in the crate, so sva!
+    /// specs are declared in-block with the same expansion
+    /// semantics (substitution, cycle/depth refusal).
+    specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    spec_stack: Vec<String>,
 }
 
 impl SvaParser {
@@ -7258,6 +9730,8 @@ impl SvaParser {
                     pos: 0,
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
                 })
             }
             _ => Err(self.err("expected parenthesized group in sva! DSL".into())),
@@ -7328,6 +9802,8 @@ impl SvaParser {
                             pos: 0,
                             census: self.census.clone(),
                             sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
                         },
                         _ => unreachable!(),
                     };
@@ -7428,6 +9904,46 @@ impl SvaParser {
         self.primary()
     }
     fn primary(&mut self) -> syn::Result<TokenStream2> {
+        // Tier 2 arithmetic comparison predicate (value
+        // specs, ghost/state leaf arithmetic, guarded
+        // division). $system functions, quantification, and
+        // bare sequence/spec-predicate references keep the
+        // existing paths.
+        if !self.peek_punct('$') {
+            let first_ident = match self.peek() {
+                Some(proc_macro2::TokenTree::Ident(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            let skip = matches!(
+                first_ident.as_deref(),
+                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually")
+            );
+            if !skip {
+                if let Some(end) = self.scan_arith() {
+                    // A lone sequence/spec-predicate reference
+                    // before a boolean boundary is not
+                    // arithmetic (the arithmetic was in a
+                    // later conjunct).
+                    let lone_ref = end == self.pos + 1
+                        || (first_ident
+                            .as_ref()
+                            .is_some_and(|n| {
+                                self.sequences.contains_key(n)
+                                    || self.specs.contains_key(n)
+                            })
+                            && matches!(
+                                self.toks.get(self.pos + 1),
+                                Some(proc_macro2::TokenTree::Group(g))
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Parenthesis
+                            )
+                            && end == self.pos + 2);
+                    if !lone_ref {
+                        return self.arith_primary(end);
+                    }
+                }
+            }
+        }
         // $past/$rose/$fell/$stable
         if self.eat_punct('$') {
             let fname = match self.next() {
@@ -7437,6 +9953,8 @@ impl SvaParser {
             let mut sub = self.group()?;
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
+            sub.specs = self.specs.clone();
+            sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
             return Ok(match fname.as_str() {
                 "past" => quote!(::ratchet_formal::prop::Prop::Past(Box::new(#inner))),
@@ -7473,8 +9991,41 @@ impl SvaParser {
             let mut sub = self.group()?;
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
+            sub.specs = self.specs.clone();
+            sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
             return self.maybe_repetition(inner);
+        }
+        // integer literal comparison: constant fold (bound
+        // variable substituted by a literal in forall/exists)
+        if matches!(self.peek(), Some(proc_macro2::TokenTree::Literal(_))) {
+            let l = self.int_lit()?;
+            let op = if self.eat_punct('=') && self.eat_punct('=') {
+                "=="
+            } else if self.eat_punct('!') && self.eat_punct('=') {
+                "!="
+            } else if self.eat_punct('<') {
+                if self.eat_punct('=') { "<=" } else { "<" }
+            } else if self.eat_punct('>') {
+                if self.eat_punct('=') { ">=" } else { ">" }
+            } else {
+                return Err(self.err("expected comparison after literal in sva! DSL".into()));
+            };
+            let r = self.int_lit()?;
+            let v = match op {
+                "==" => l == r,
+                "!=" => l != r,
+                "<" => l < r,
+                "<=" => l <= r,
+                ">" => l > r,
+                _ => l >= r,
+            };
+            let folded = if v {
+                quote!(::ratchet_formal::prop::Prop::And(vec![]))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::Or(vec![]))
+            };
+            return self.maybe_repetition(folded);
         }
         // leaf / sequence reference / predicate
         let name = match self.next() {
@@ -7489,15 +10040,68 @@ impl SvaParser {
         if ["strong", "weak", "s_until", "until", "s_eventually"].contains(&name.as_str()) {
             return Err(self.refused(&name));
         }
-        // field path a.b.c
+        if name == "true" || name == "false" {
+            let folded = if name == "true" {
+                quote!(::ratchet_formal::prop::Prop::And(vec![]))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::Or(vec![]))
+            };
+            return self.maybe_repetition(folded);
+        }
+        // Tier 2 bounded quantification:
+        // forall(i, lo..hi, pred) / exists(i, lo..hi, pred),
+        // unrolled at macro time over literal bounds.
+        if (name == "forall" || name == "exists")
+            && matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+        {
+            return self.expand_sva_quantifier(&name);
+        }
+        // Tier 1 spec call: name(args) with name declared by
+        // an in-block `spec` declaration. Expand by token
+        // substitution and parse the result as a property.
+        if self.specs.contains_key(&name)
+            && matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+        {
+            return self.expand_sva_spec(&name);
+        }
+        // field path a.b.c, with Tier 2 family index a[0].b
+        // (bracket group holding an integer literal; `[*n]`
+        // repetition brackets are left for maybe_repetition).
         let mut leaf = name.clone();
-        while self.peek_punct('.') {
-            self.pos += 1;
-            match self.next() {
-                Some(proc_macro2::TokenTree::Ident(id)) => {
-                    leaf = format!("{leaf}.{}", id);
+        loop {
+            if self.peek_punct('.') {
+                self.pos += 1;
+                match self.next() {
+                    Some(proc_macro2::TokenTree::Ident(id)) => {
+                        leaf = format!("{leaf}.{}", id);
+                    }
+                    _ => return Err(self.err("bad field path in sva! DSL".into())),
                 }
-                _ => return Err(self.err("bad field path in sva! DSL".into())),
+            } else if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket
+                    && matches!(g.stream().into_iter().next(),
+                        Some(proc_macro2::TokenTree::Literal(_))))
+            {
+                let mut sub = match self.next() {
+                    Some(proc_macro2::TokenTree::Group(g)) => SvaParser {
+                        toks: g.stream().into_iter().collect(),
+                        pos: 0,
+                        census: self.census.clone(),
+                        sequences: self.sequences.clone(),
+                        specs: self.specs.clone(),
+                        spec_stack: self.spec_stack.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                let k = sub.int_lit()?;
+                if sub.peek().is_some() || k < 0 {
+                    return Err(self.err("bad family index in sva! DSL".into()));
+                }
+                leaf = format!("{leaf}[{k}]");
+            } else {
+                break;
             }
         }
         // sequence reference (no comparison following)
@@ -7553,6 +10157,698 @@ impl SvaParser {
         };
         self.maybe_repetition(base)
     }
+
+    /// Tier 2 arithmetic predicate scan: at the current
+    /// position, is there an arithmetic comparison
+    /// (`hist == count`, `room(count, cap) >= 1`,
+    /// `count / 2 == q`, `d != 0 && x / d == q`)? Returns
+    /// the end position of the tokens to collect. A chain
+    /// containing division is collected whole so the
+    /// syntactic nonzero guard stays in the same predicate;
+    /// otherwise collection stops at the first `&&`/`||`
+    /// so boolean precedence is unchanged. Leaf-vs-literal
+    /// comparisons and bare leaves keep the existing paths.
+    fn scan_arith(&self) -> Option<usize> {
+        fn punct_at(toks: &[proc_macro2::TokenTree], i: usize) -> Option<char> {
+            match toks.get(i) {
+                Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
+                _ => None,
+            }
+        }
+        fn group_has_div(g: &proc_macro2::Group) -> bool {
+            g.stream().into_iter().any(|t| match t {
+                proc_macro2::TokenTree::Punct(p) => p.as_char() == '/' || p.as_char() == '%',
+                proc_macro2::TokenTree::Group(inner) => group_has_div(&inner),
+                _ => false,
+            })
+        }
+        let mut spec_cmp = false;
+        if let Some(proc_macro2::TokenTree::Ident(id)) = self.toks.get(self.pos) {
+            if self.specs.contains_key(&id.to_string())
+                && matches!(self.toks.get(self.pos + 1),
+                    Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+            {
+                if let Some(c) = punct_at(&self.toks, self.pos + 2) {
+                    if matches!(c, '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%') {
+                        spec_cmp = true;
+                    }
+                }
+            }
+        }
+        let mut i = self.pos;
+        let mut has_arith = false;
+        let mut has_div = false;
+        let mut cmp_nonlit = false;
+        let mut bool_boundary: Option<usize> = None;
+        while i < self.toks.len() {
+            match &self.toks[i] {
+                proc_macro2::TokenTree::Group(g) => {
+                    if g.delimiter() == proc_macro2::Delimiter::Bracket {
+                        let first = g.stream().into_iter().next();
+                        if matches!(&first, Some(proc_macro2::TokenTree::Punct(p))
+                            if matches!(p.as_char(), '*' | '-' | '='))
+                        {
+                            break;
+                        }
+                    }
+                    if group_has_div(g) {
+                        has_div = true;
+                        has_arith = true;
+                    }
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Punct(p) => {
+                    let c = p.as_char();
+                    match c {
+                        ';' | '#' => break,
+                        '|' => {
+                            if punct_at(&self.toks, i + 1) == Some('|') {
+                                if bool_boundary.is_none() {
+                                    bool_boundary = Some(i);
+                                }
+                                i += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        '&' => {
+                            if punct_at(&self.toks, i + 1) == Some('&') {
+                                if bool_boundary.is_none() {
+                                    bool_boundary = Some(i);
+                                }
+                                i += 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        '-' if punct_at(&self.toks, i + 1) == Some('>') => break,
+                        '+' | '*' | '/' | '%' => {
+                            has_arith = true;
+                            if c == '/' || c == '%' {
+                                has_div = true;
+                            }
+                            i += 1;
+                        }
+                        '-' => {
+                            if i > self.pos {
+                                has_arith = true;
+                            }
+                            i += 1;
+                        }
+                        '=' | '!' | '<' | '>' => {
+                            let mut j = i + 1;
+                            if punct_at(&self.toks, j) == Some('=') {
+                                j += 1;
+                            }
+                            match self.toks.get(j) {
+                                Some(proc_macro2::TokenTree::Ident(_))
+                                | Some(proc_macro2::TokenTree::Group(_)) => {
+                                    cmp_nonlit = true;
+                                }
+                                Some(proc_macro2::TokenTree::Punct(q))
+                                    if q.as_char() == '-'
+                                        && matches!(
+                                            self.toks.get(j + 1),
+                                            Some(proc_macro2::TokenTree::Ident(_))
+                                        ) =>
+                                {
+                                    cmp_nonlit = true;
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if !has_arith && !cmp_nonlit && !spec_cmp {
+            return None;
+        }
+        if has_div {
+            Some(i)
+        } else {
+            Some(bool_boundary.unwrap_or(i))
+        }
+    }
+
+    /// Expand in-block spec calls inside collected arithmetic
+    /// tokens (value specs substitute their body; recursion
+    /// and depth refuse by name, as in expand_sva_spec).
+    fn expand_spec_tokens(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+        stack: &mut Vec<String>,
+    ) -> syn::Result<Vec<proc_macro2::TokenTree>> {
+        let mut out: Vec<proc_macro2::TokenTree> = Vec::new();
+        let mut i = 0;
+        let mut prev_dot = false;
+        while i < toks.len() {
+            match &toks[i] {
+                proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                    let name = id.to_string();
+                    let is_call = self.specs.contains_key(&name)
+                        && matches!(toks.get(i + 1),
+                            Some(proc_macro2::TokenTree::Group(g))
+                                if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+                    if is_call {
+                        if stack.iter().any(|n| n == &name) {
+                            return Err(self.err(format!(
+                                "sva!: recursive spec `{name}` (expansion cycle {} -> {name}; named refusal)",
+                                stack.join(" -> ")
+                            )));
+                        }
+                        if stack.len() >= 16 {
+                            return Err(self.err(format!(
+                                "sva!: spec expansion depth cap 16 exceeded at `{name}` (named refusal)"
+                            )));
+                        }
+                        let (params, body) = self.specs.get(&name).cloned().unwrap();
+                        let arg_toks: Vec<proc_macro2::TokenTree> = match &toks[i + 1] {
+                            proc_macro2::TokenTree::Group(g) => {
+                                g.stream().into_iter().collect()
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut args: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+                        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+                        for t in arg_toks {
+                            if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                                args.push(std::mem::take(&mut cur));
+                            } else {
+                                cur.push(t);
+                            }
+                        }
+                        if !cur.is_empty() || !args.is_empty() {
+                            args.push(cur);
+                        }
+                        if args.len() != params.len() {
+                            return Err(self.err(format!(
+                                "sva!: spec `{name}` takes {} argument(s), got {} (named refusal)",
+                                params.len(),
+                                args.len()
+                            )));
+                        }
+                        fn substitute(
+                            toks: &[proc_macro2::TokenTree],
+                            params: &[String],
+                            args: &[Vec<proc_macro2::TokenTree>],
+                            out: &mut Vec<proc_macro2::TokenTree>,
+                        ) {
+                            let mut prev_dot = false;
+                            for t in toks {
+                                match t {
+                                    proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                                        let idname = id.to_string();
+                                        if let Some(k) =
+                                            params.iter().position(|p| p == &idname)
+                                        {
+                                            out.push(proc_macro2::TokenTree::Group(
+                                                proc_macro2::Group::new(
+                                                    proc_macro2::Delimiter::Parenthesis,
+                                                    args[k].iter().cloned().collect(),
+                                                ),
+                                            ));
+                                        } else {
+                                            out.push(t.clone());
+                                        }
+                                        prev_dot = false;
+                                    }
+                                    proc_macro2::TokenTree::Group(g) => {
+                                        let inner: Vec<proc_macro2::TokenTree> =
+                                            g.stream().into_iter().collect();
+                                        let mut sub_out = Vec::new();
+                                        substitute(&inner, params, args, &mut sub_out);
+                                        out.push(proc_macro2::TokenTree::Group(
+                                            proc_macro2::Group::new(
+                                                g.delimiter(),
+                                                sub_out.into_iter().collect(),
+                                            ),
+                                        ));
+                                        prev_dot = false;
+                                    }
+                                    proc_macro2::TokenTree::Punct(punct) => {
+                                        prev_dot = punct.as_char() == '.';
+                                        out.push(t.clone());
+                                    }
+                                    other => {
+                                        prev_dot = false;
+                                        out.push(other.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let mut expanded = Vec::new();
+                        substitute(&body, &params, &args, &mut expanded);
+                        stack.push(name.clone());
+                        let expanded = self.expand_spec_tokens(&expanded, stack)?;
+                        stack.pop();
+                        out.push(proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                            proc_macro2::Delimiter::Parenthesis,
+                            expanded.into_iter().collect(),
+                        )));
+                        i += 2;
+                        prev_dot = false;
+                        continue;
+                    }
+                    out.push(toks[i].clone());
+                    prev_dot = false;
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner: Vec<proc_macro2::TokenTree> =
+                        g.stream().into_iter().collect();
+                    let expanded = self.expand_spec_tokens(&inner, stack)?;
+                    out.push(proc_macro2::TokenTree::Group(proc_macro2::Group::new(
+                        g.delimiter(),
+                        expanded.into_iter().collect(),
+                    )));
+                    prev_dot = false;
+                    i += 1;
+                }
+                proc_macro2::TokenTree::Punct(punct) => {
+                    prev_dot = punct.as_char() == '.';
+                    out.push(toks[i].clone());
+                    i += 1;
+                }
+                other => {
+                    prev_dot = false;
+                    out.push(other.clone());
+                    i += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tier 2 arithmetic predicate primary: collect the
+    /// comparison tokens, census-validate root leaves,
+    /// expand in-block value specs, check division guards
+    /// at macro time, and emit a runtime parse through the
+    /// formal property parser (same AST/rules as the
+    /// attribute surface; in-block specs are untyped, so
+    /// arithmetic is unsigned unless a cast spells
+    /// signedness, e.g. `(x as i32) / 2`).
+    fn arith_primary(&mut self, end: usize) -> syn::Result<TokenStream2> {
+        let collected: Vec<proc_macro2::TokenTree> =
+            self.toks[self.pos..end].to_vec();
+        self.pos = end;
+        if !self.census.is_empty() {
+            fn scan(
+                toks: &[proc_macro2::TokenTree],
+                census: &[String],
+                specs: &std::collections::HashMap<
+                    String,
+                    (Vec<String>, Vec<proc_macro2::TokenTree>),
+                >,
+            ) -> Option<String> {
+                let mut prev_dot = false;
+                let mut prev_as = false;
+                for t in toks {
+                    match t {
+                        proc_macro2::TokenTree::Ident(id) => {
+                            let name = id.to_string();
+                            if !prev_dot
+                                && !prev_as
+                                && name != "as"
+                                && name != "true"
+                                && name != "false"
+                                && !specs.contains_key(&name)
+                                && !census.contains(&name)
+                            {
+                                return Some(name);
+                            }
+                            prev_as = name == "as";
+                            prev_dot = false;
+                        }
+                        proc_macro2::TokenTree::Group(g) => {
+                            let inner: Vec<_> = g.stream().into_iter().collect();
+                            if let Some(bad) = scan(&inner, census, specs) {
+                                return Some(bad);
+                            }
+                            prev_dot = false;
+                            prev_as = false;
+                        }
+                        proc_macro2::TokenTree::Punct(punct) => {
+                            prev_dot = punct.as_char() == '.';
+                            prev_as = false;
+                        }
+                        _ => {
+                            prev_dot = false;
+                            prev_as = false;
+                        }
+                    }
+                }
+                None
+            }
+            if let Some(bad) = scan(&collected, &self.census, &self.specs) {
+                return Err(self.err(format!(
+                    "sva!: leaf `{bad}` is not in the declared census ({}) — unknown leaf",
+                    self.census.join(", ")
+                )));
+            }
+        }
+        let mut stack = self.spec_stack.clone();
+        let expanded = self.expand_spec_tokens(&collected, &mut stack)?;
+        let text: TokenStream2 = expanded.into_iter().collect();
+        let text = text.to_string();
+        check_sva_division_guards(&text).map_err(|e| self.err(e))?;
+        let base = quote!({
+            match ::ratchet_formal::prop::parse_prop_str(
+                #text,
+                &::ratchet_formal::spec::SpecRegistry::default(),
+            ) {
+                Ok(p) => p,
+                Err(e) => panic!("sva! arithmetic predicate refused: {e}"),
+            }
+        });
+        self.maybe_repetition(base)
+    }
+
+    /// Expand an in-block sva! spec call by token
+    /// substitution. Recursion and depth overflow refuse by
+    /// name; substituted leaves are census-validated by the
+    /// sub-parse.
+    fn expand_sva_spec(&mut self, name: &str) -> syn::Result<TokenStream2> {
+        if self.spec_stack.iter().any(|n| n == name) {
+            return Err(self.err(format!(
+                "sva!: recursive spec `{name}` (expansion cycle {} -> {name}; named refusal)",
+                self.spec_stack.join(" -> ")
+            )));
+        }
+        if self.spec_stack.len() >= 16 {
+            return Err(self.err(format!(
+                "sva!: spec expansion depth cap 16 exceeded at `{name}` (named refusal)"
+            )));
+        }
+        let (params, body) = self.specs.get(name).cloned().unwrap();
+        let mut arg_parser = self.group()?;
+        // Split argument tokens on top-level commas.
+        let mut args: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+        while let Some(t) = arg_parser.next() {
+            if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                args.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(t);
+            }
+        }
+        if !cur.is_empty() || !args.is_empty() {
+            args.push(cur);
+        }
+        if args.len() != params.len() {
+            return Err(self.err(format!(
+                "sva!: spec `{name}` takes {} argument(s), got {} (named refusal)",
+                params.len(),
+                args.len()
+            )));
+        }
+        fn substitute(
+            toks: &[proc_macro2::TokenTree],
+            params: &[String],
+            args: &[Vec<proc_macro2::TokenTree>],
+            out: &mut Vec<proc_macro2::TokenTree>,
+        ) {
+            let mut prev_dot = false;
+            for t in toks {
+                match t {
+                    proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                        let idname = id.to_string();
+                        if let Some(i) = params.iter().position(|p| p == &idname) {
+                            // Single-token / leaf-path arguments
+                            // substitute bare so leaf comparisons
+                            // still parse; compound arguments
+                            // parenthesize.
+                            let arg = &args[i];
+                            let bare = arg.len() == 1
+                                || arg.iter().all(|a| match a {
+                                    proc_macro2::TokenTree::Ident(_) => true,
+                                    proc_macro2::TokenTree::Punct(punct) => {
+                                        punct.as_char() == '.'
+                                    }
+                                    _ => false,
+                                });
+                            if bare {
+                                out.extend(arg.iter().cloned());
+                            } else {
+                                out.push(proc_macro2::TokenTree::Group(
+                                    proc_macro2::Group::new(
+                                        proc_macro2::Delimiter::Parenthesis,
+                                        arg.iter().cloned().collect(),
+                                    ),
+                                ));
+                            }
+                        } else {
+                            out.push(t.clone());
+                        }
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner: Vec<proc_macro2::TokenTree> =
+                            g.stream().into_iter().collect();
+                        let mut sub_out = Vec::new();
+                        substitute(&inner, params, args, &mut sub_out);
+                        out.push(proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                g.delimiter(),
+                                sub_out.into_iter().collect(),
+                            ),
+                        ));
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Punct(punct) => {
+                        prev_dot = punct.as_char() == '.';
+                        out.push(t.clone());
+                    }
+                    other => {
+                        prev_dot = false;
+                        out.push(other.clone());
+                    }
+                }
+            }
+        }
+        let mut expanded = Vec::new();
+        substitute(&body, &params, &args, &mut expanded);
+        let mut sub = SvaParser {
+            toks: expanded,
+            pos: 0,
+            census: self.census.clone(),
+            sequences: self.sequences.clone(),
+            specs: self.specs.clone(),
+            spec_stack: {
+                let mut st = self.spec_stack.clone();
+                st.push(name.to_string());
+                st
+            },
+        };
+        let inner = sub.prop()?;
+        if sub.peek().is_some() {
+            return Err(self.err(format!(
+                "sva!: trailing tokens after expanding spec `{name}` (named refusal)"
+            )));
+        }
+        self.maybe_repetition(inner)
+    }
+    /// Expand `forall(i, lo..hi, pred)` / `exists(..)` by
+    /// unrolling: substitute the bound variable with each
+    /// literal in the range and parse each instance as a
+    /// property. Bounds are integer literals only (dynamic
+    /// bound refuses by name); nested quantification reusing
+    /// the bound variable (shadowing) refuses by name; range
+    /// size is capped. Family leaves `req[i].valid` become
+    /// `req[0].valid`, census-validated by root.
+    fn expand_sva_quantifier(&mut self, kind: &str) -> syn::Result<TokenStream2> {
+        let mut arg_parser = self.group()?;
+        let mut parts: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+        while let Some(t) = arg_parser.next() {
+            if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                parts.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(t);
+            }
+        }
+        if !cur.is_empty() || !parts.is_empty() {
+            parts.push(cur);
+        }
+        if parts.len() != 3 {
+            return Err(self.err(format!(
+                "sva!: {kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
+                parts.len()
+            )));
+        }
+        let var = match parts[0].as_slice() {
+            [proc_macro2::TokenTree::Ident(id)] => id.to_string(),
+            _ => {
+                return Err(self.err(format!(
+                    "sva!: {kind} bound variable must be an identifier (named refusal)"
+                )))
+            }
+        };
+        if self.specs.contains_key(&var) || self.census.contains(&var) {
+            return Err(self.err(format!(
+                "sva!: {kind} bound variable `{var}` shadows an existing binding (named refusal)"
+            )));
+        }
+        // Range: int .. int | int ..= int
+        let range = &parts[1];
+        let int_at = |toks: &[proc_macro2::TokenTree], i: usize| -> Option<i128> {
+            match toks.get(i) {
+                Some(proc_macro2::TokenTree::Literal(l)) => l
+                    .to_string()
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                    .parse()
+                    .ok(),
+                _ => None,
+            }
+        };
+        let is_punct = |toks: &[proc_macro2::TokenTree], i: usize, c: char| {
+            matches!(toks.get(i), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == c)
+        };
+        let (lo, hi) = if range.len() == 4
+            && is_punct(range, 1, '.')
+            && is_punct(range, 2, '.')
+        {
+            match (int_at(range, 0), int_at(range, 3)) {
+                (Some(lo), Some(hi)) => (lo, hi),
+                _ => {
+                    return Err(self.err(format!(
+                        "sva!: dynamic quantification range bound in {kind} (literal bounds only; named refusal)"
+                    )))
+                }
+            }
+        } else if range.len() == 5
+            && is_punct(range, 1, '.')
+            && is_punct(range, 2, '.')
+            && is_punct(range, 3, '=')
+        {
+            match (int_at(range, 0), int_at(range, 4)) {
+                (Some(lo), Some(hi)) => (lo, hi + 1),
+                _ => {
+                    return Err(self.err(format!(
+                        "sva!: dynamic quantification range bound in {kind} (literal bounds only; named refusal)"
+                    )))
+                }
+            }
+        } else {
+            return Err(self.err(format!(
+                "sva!: {kind} range must be lo..hi or lo..=hi with literal bounds (named refusal)"
+            )));
+        };
+        if hi - lo > 1024 {
+            return Err(self.err(format!(
+                "sva!: {kind} range size {} exceeds the named cap 1024 (named refusal)",
+                hi - lo
+            )));
+        }
+        // Shadowing scan over body tokens (recursive).
+        fn shadows(toks: &[proc_macro2::TokenTree], var: &str) -> bool {
+            let mut i = 0;
+            while i < toks.len() {
+                match &toks[i] {
+                    proc_macro2::TokenTree::Ident(id)
+                        if id.to_string() == "forall" || id.to_string() == "exists" =>
+                    {
+                        if let Some(proc_macro2::TokenTree::Group(g)) = toks.get(i + 1) {
+                            let inner: Vec<_> = g.stream().into_iter().collect();
+                            if matches!(inner.first(),
+                                Some(proc_macro2::TokenTree::Ident(v)) if v.to_string() == var)
+                            {
+                                return true;
+                            }
+                            if shadows(&inner, var) {
+                                return true;
+                            }
+                        }
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner: Vec<_> = g.stream().into_iter().collect();
+                        if shadows(&inner, var) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            false
+        }
+        if shadows(&parts[2], &var) {
+            return Err(self.err(format!(
+                "sva!: {kind} bound variable `{var}` is shadowed by a nested quantification (named refusal)"
+            )));
+        }
+        fn substitute_var(
+            toks: &[proc_macro2::TokenTree],
+            var: &str,
+            lit: &proc_macro2::TokenTree,
+            out: &mut Vec<proc_macro2::TokenTree>,
+        ) {
+            let mut prev_dot = false;
+            for t in toks {
+                match t {
+                    proc_macro2::TokenTree::Ident(id)
+                        if !prev_dot && id.to_string() == var =>
+                    {
+                        out.push(lit.clone());
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Group(g) => {
+                        let inner: Vec<_> = g.stream().into_iter().collect();
+                        let mut sub_out = Vec::new();
+                        substitute_var(&inner, var, lit, &mut sub_out);
+                        out.push(proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                g.delimiter(),
+                                sub_out.into_iter().collect(),
+                            ),
+                        ));
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Punct(punct) => {
+                        prev_dot = punct.as_char() == '.';
+                        out.push(t.clone());
+                    }
+                    other => {
+                        prev_dot = false;
+                        out.push(other.clone());
+                    }
+                }
+            }
+        }
+        let mut terms = Vec::new();
+        for k in lo..hi {
+            let lit = proc_macro2::TokenTree::Literal(
+                proc_macro2::Literal::i128_unsuffixed(k),
+            );
+            let mut expanded = Vec::new();
+            substitute_var(&parts[2], &var, &lit, &mut expanded);
+            let mut sub = SvaParser {
+                toks: expanded,
+                pos: 0,
+                census: self.census.clone(),
+                sequences: self.sequences.clone(),
+                specs: self.specs.clone(),
+                spec_stack: self.spec_stack.clone(),
+            };
+            let inner = sub.prop()?;
+            if sub.peek().is_some() {
+                return Err(self.err(format!(
+                    "sva!: trailing tokens in {kind} body instance (named refusal)"
+                )));
+            }
+            terms.push(inner);
+        }
+        let combined = if kind == "forall" {
+            quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*]))
+        } else {
+            quote!(::ratchet_formal::prop::Prop::Or(vec![#(#terms),*]))
+        };
+        self.maybe_repetition(combined)
+    }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
     /// `[*]` unbounded and `[->n]`/`[=n]` goto are refused.
     fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
@@ -7563,6 +10859,8 @@ impl SvaParser {
                     pos: 0,
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
                 },
                 _ => unreachable!(),
             };
@@ -7611,6 +10909,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         pos: 0,
         census: Vec::new(),
         sequences: std::collections::HashMap::new(),
+        specs: std::collections::HashMap::new(),
+        spec_stack: Vec::new(),
     };
     let mut out: Vec<TokenStream2> = Vec::new();
     while p.peek().is_some() {
@@ -7630,6 +10930,41 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 }
             }
             p.expect_punct(';')?;
+            continue;
+        }
+        if p.eat_ident("spec") {
+            let name = match p.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => return Err(p.err("spec name expected in sva! DSL".into())),
+            };
+            let mut params: Vec<String> = Vec::new();
+            {
+                let mut sub = p.group()?;
+                while sub.peek().is_some() {
+                    match sub.next() {
+                        Some(proc_macro2::TokenTree::Ident(id)) => {
+                            params.push(id.to_string())
+                        }
+                        Some(proc_macro2::TokenTree::Punct(punct))
+                            if punct.as_char() == ',' => {}
+                        _ => return Err(p.err("bad spec parameter list in sva! DSL".into())),
+                    }
+                }
+            }
+            p.expect_punct('=')?;
+            let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
+            while let Some(t) = p.peek().cloned() {
+                if matches!(&t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ';') {
+                    break;
+                }
+                body.push(p.next().unwrap());
+            }
+            p.expect_punct(';')?;
+            if p.specs.insert(name.clone(), (params, body)).is_some() {
+                return Err(p.err(format!(
+                    "sva!: spec `{name}` defined twice (named refusal)"
+                )));
+            }
             continue;
         }
         if p.eat_ident("sequence") {
@@ -7672,6 +11007,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         let mut sub = p.group()?;
         sub.census = p.census.clone();
         sub.sequences = p.sequences.clone();
+        sub.specs = p.specs.clone();
+        sub.spec_stack = p.spec_stack.clone();
         // @(posedge clk) — canonical clock, checked.
         sub.expect_punct('@')?;
         let mut clock = sub.group()?;
@@ -7686,6 +11023,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             let mut dsub = sub.group()?;
             dsub.census = sub.census.clone();
             dsub.sequences = sub.sequences.clone();
+            dsub.specs = sub.specs.clone();
+            dsub.spec_stack = sub.spec_stack.clone();
             disable = Some(dsub.prop()?);
         }
         let body = sub.prop()?;
@@ -7724,6 +11063,78 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
 // the formal crate), `old(..)`/`post(..)`, or an ALL_CAPS
 // const parameter. Anything else is a hard compile error
 // naming the leaf, never silently dropped.
+
+/// Tier 2 totality / axiom markers: `#[never_panics]` and
+/// `#[total]` are bare; `#[axiom]` is bare or
+/// `#[axiom(name = "...")]` with a flat listing name. Any
+/// other argument refuses by name.
+fn validate_totality_attr(kind: &str, attr: &Attribute) -> syn::Result<()> {
+    match &attr.meta {
+        syn::Meta::Path(_) => Ok(()),
+        syn::Meta::List(l) if kind == "axiom" => {
+            let toks = l.tokens.to_string();
+            // name = "..." only; parse as a name-value pair.
+            let nv: syn::MetaNameValue = syn::parse2(l.tokens.clone()).map_err(|_| {
+                Error::new_spanned(
+                    attr,
+                    "#[axiom] takes no argument or name = \"...\" (named refusal)",
+                )
+            })?;
+            if !nv.path.is_ident("name") {
+                return Err(Error::new_spanned(
+                    attr,
+                    "#[axiom] takes no argument or name = \"...\" (named refusal)",
+                ));
+            }
+            let name = match &nv.value {
+                syn::Expr::Lit(el) => match &el.lit {
+                    syn::Lit::Str(s) => s.value(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return Err(Error::new_spanned(
+                    attr,
+                    format!(
+                        "#[axiom(name = ...)] name `{name}` is not a flat listing name (ASCII alphanumeric, `_`, `-`, `.`; named refusal) [{toks}]"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(Error::new_spanned(
+            attr,
+            format!("#[{kind}] takes no arguments (named refusal)"),
+        )),
+    }
+}
+
+pub fn expand_totality_attr_item(
+    kind: &str,
+    attr: TokenStream2,
+    item: TokenStream2,
+) -> syn::Result<TokenStream2> {
+    // Outside #[cl_impl] the marker is inert: validate its
+    // argument shape, emit the item unchanged. Inside
+    // #[cl_impl], expand_impl strips and kind-validates it
+    // before this macro would ever run.
+    if !attr.is_empty() {
+        if kind != "axiom" {
+            return Err(Error::new(
+                proc_macro2::Span::call_site(),
+                format!("#[{kind}] takes no arguments (named refusal)"),
+            ));
+        }
+        let fake: Attribute = syn::parse_quote!(#[axiom(#attr)]);
+        validate_totality_attr(kind, &fake)?;
+    }
+    Ok(item)
+}
 
 pub fn expand_contract_attr_item(
     kind: &str,
@@ -7772,7 +11183,7 @@ fn validate_contract_attr(
         }
     }
     let mut roots = Vec::new();
-    collect_contract_roots(&expr, &mut roots);
+    collect_contract_roots(&expr, &mut roots, &[]);
     for root in roots {
         let is_const = root.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             && root
@@ -7791,50 +11202,455 @@ fn validate_contract_attr(
     Ok(())
 }
 
-fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>) {
+fn collect_contract_roots(e: &syn::Expr, out: &mut Vec<String>, bound: &[String]) {
     match e {
         syn::Expr::Path(p) => {
             if let Some(seg) = p.path.segments.first() {
-                out.push(seg.ident.to_string());
+                let name = seg.ident.to_string();
+                if !bound.contains(&name) {
+                    out.push(name);
+                }
             }
         }
-        syn::Expr::Field(f) => collect_contract_roots(&f.base, out),
+        syn::Expr::Field(f) => collect_contract_roots(&f.base, out, bound),
         syn::Expr::Index(ix) => {
-            collect_contract_roots(&ix.expr, out);
-            collect_contract_roots(&ix.index, out);
+            collect_contract_roots(&ix.expr, out, bound);
+            collect_contract_roots(&ix.index, out, bound);
         }
         syn::Expr::MethodCall(mc) => {
-            collect_contract_roots(&mc.receiver, out);
+            collect_contract_roots(&mc.receiver, out, bound);
             for a in &mc.args {
-                collect_contract_roots(a, out);
+                collect_contract_roots(a, out, bound);
+            }
+        }
+        syn::Expr::Range(r) => {
+            if let Some(start) = &r.start {
+                collect_contract_roots(start, out, bound);
+            }
+            if let Some(end) = &r.end {
+                collect_contract_roots(end, out, bound);
             }
         }
         syn::Expr::Call(c) => {
             // old(..) / post(..) are phase wrappers, not leaves.
-            let is_phase = match &*c.func {
-                syn::Expr::Path(p) => p
-                    .path
-                    .segments
-                    .last()
-                    .map(|s| matches!(s.ident.to_string().as_str(), "old" | "post"))
-                    .unwrap_or(false),
-                _ => false,
+            // forall(var, lo..hi, pred) / exists(..) bind var
+            // for the predicate; range roots are census-checked
+            // (the formal crate refuses dynamic ranges by name).
+            // Any other plain call is a #[spec] reference: the
+            // formal crate verifies the spec exists; argument
+            // roots are census-checked.
+            let fname = match &*c.func {
+                syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+                    Some(p.path.segments[0].ident.to_string())
+                }
+                _ => None,
             };
-            if !is_phase {
-                collect_contract_roots(&c.func, out);
-            }
-            for a in &c.args {
-                collect_contract_roots(a, out);
+            match fname.as_deref() {
+                Some("forall") | Some("exists") if c.args.len() == 3 => {
+                    collect_contract_roots(&c.args[1], out, bound);
+                    let mut inner = bound.to_vec();
+                    if let syn::Expr::Path(p) = &c.args[0] {
+                        if p.path.segments.len() == 1 {
+                            inner.push(p.path.segments[0].ident.to_string());
+                        }
+                    }
+                    collect_contract_roots(&c.args[2], out, &inner);
+                }
+                Some(_) => {
+                    for a in &c.args {
+                        collect_contract_roots(a, out, bound);
+                    }
+                }
+                None => {
+                    collect_contract_roots(&c.func, out, bound);
+                    for a in &c.args {
+                        collect_contract_roots(a, out, bound);
+                    }
+                }
             }
         }
         syn::Expr::Binary(b) => {
-            collect_contract_roots(&b.left, out);
-            collect_contract_roots(&b.right, out);
+            collect_contract_roots(&b.left, out, bound);
+            collect_contract_roots(&b.right, out, bound);
         }
-        syn::Expr::Unary(u) => collect_contract_roots(&u.expr, out),
-        syn::Expr::Paren(p) => collect_contract_roots(&p.expr, out),
-        syn::Expr::Group(g) => collect_contract_roots(&g.expr, out),
-        syn::Expr::Cast(c) => collect_contract_roots(&c.expr, out),
+        syn::Expr::Unary(u) => collect_contract_roots(&u.expr, out, bound),
+        syn::Expr::Paren(p) => collect_contract_roots(&p.expr, out, bound),
+        syn::Expr::Group(g) => collect_contract_roots(&g.expr, out, bound),
+        syn::Expr::Cast(c) => collect_contract_roots(&c.expr, out, bound),
         _ => {}
+    }
+}
+
+// ============================ #[cl_interface] ============================
+//
+// API/impl split (§3, ruled Q1/Q2/Q3 2026-12-22): a trait declaring
+// callee signatures plus a per-method summary bound.
+//
+// ```ignore
+// #[cl_interface]
+// pub trait QueueIfc<T> {
+//     #[callee(vis = bypass, sets = 1, calls = 0)]
+//     fn enq(&mut self, msg: T);
+//     #[callee(sets = 2, reads = 4, calls = 0)]
+//     fn deq(&mut self) -> T;
+// }
+// ```
+//
+// Expansion: the trait itself (bound attrs stripped, signatures
+// rustc-checked at the impl shim), a `__cl_contracts()` default
+// method carrying the bounds as data, one marker type per method
+// (`QueueIfcEnq<T>`, aliased `queue_ifc::Enq<T>`) implementing
+// `MethodContract` for `ContractCaller<..>`, and nothing else.
+// Selection stays elaboration-time (Q1): no choice point, no
+// post-elaboration selection.
+
+fn camel_case(s: &str) -> String {
+    s.split('_')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let mut c = p.chars();
+            match c.next() {
+                Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+fn snake_case(s: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Bound tokens from `#[callee(vis = pipe, sets = 1, ...)]` on an
+/// interface method. Unknown keys are named errors; omitted parts
+/// are unbounded.
+fn interface_bound_tokens(attr: Option<&Attribute>) -> syn::Result<TokenStream2> {
+    let mut fields: Vec<TokenStream2> = Vec::new();
+    if let Some(attr) = attr {
+        for (key, value) in parse_attr_args(attr)? {
+            let value = value.ok_or_else(|| {
+                Error::new_spanned(&key, "interface bound requires a value (e.g. sets = 1)")
+            })?;
+            match key.to_string().as_str() {
+                "vis" => {
+                    let v = parse_vis_value(&value)?.tokens();
+                    fields.push(quote!(vis: Some(#v)));
+                }
+                "sets" => fields.push(quote!(max_sets: Some(#value))),
+                "consumes" => fields.push(quote!(max_consumes: Some(#value))),
+                "payload" => fields.push(quote!(max_payload_writes: Some(#value))),
+                "valid" => fields.push(quote!(max_valid_tests: Some(#value))),
+                "peeks" => fields.push(quote!(max_peeks: Some(#value))),
+                "consumed" => fields.push(quote!(max_consumed_tests: Some(#value))),
+                "control" => fields.push(quote!(max_control_tests: Some(#value))),
+                "pushes" => fields.push(quote!(max_batch_pushes: Some(#value))),
+                "gets" => fields.push(quote!(max_gets: Some(#value))),
+                "takes" => fields.push(quote!(max_takes: Some(#value))),
+                "field_reads" => fields.push(quote!(max_field_reads: Some(#value))),
+                "field_writes" => fields.push(quote!(max_field_writes: Some(#value))),
+                "calls" => fields.push(quote!(max_calls: Some(#value))),
+                "reads" => fields.push(quote!(max_reads: Some(#value))),
+                "writes" => fields.push(quote!(max_writes: Some(#value))),
+                other => {
+                    return Err(Error::new_spanned(
+                        &key,
+                        format!(
+                            "unknown interface bound `{other}` (expected vis, sets, consumes, payload, valid, peeks, consumed, control, pushes, gets, takes, field_reads, field_writes, calls, reads, or writes; §3 API/impl)"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(quote!(::ratchet::MethodBound {
+        #(#fields,)*
+        ..::std::default::Default::default()
+    }))
+}
+
+pub fn expand_interface_item(item: TokenStream2) -> syn::Result<TokenStream2> {
+    let tr: syn::ItemTrait = syn::parse2(item)?;
+    check_attrs(&tr.attrs)?;
+    if !tr.supertraits.is_empty() {
+        return Err(Error::new_spanned(
+            &tr.supertraits,
+            "#[cl_interface] supertraits are not supported in v1 (§3 API/impl): declare one flat contract trait",
+        ));
+    }
+    let name = &tr.ident;
+    let name_str = name.to_string();
+    let vis = &tr.vis;
+    let generics = &tr.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let type_params: Vec<&Ident> = generics
+        .params
+        .iter()
+        .map(|p| match p {
+            syn::GenericParam::Type(t) => Ok(&t.ident),
+            other => Err(Error::new_spanned(
+                other,
+                "#[cl_interface] v1 supports type parameters only (§3 API/impl)",
+            )),
+        })
+        .collect::<syn::Result<_>>()?;
+    let marker_generics = if type_params.is_empty() {
+        quote!()
+    } else {
+        quote!(<#(#type_params),*>)
+    };
+    let phantom = if type_params.is_empty() {
+        quote!(::std::marker::PhantomData<()>)
+    } else {
+        quote!(::std::marker::PhantomData<fn() -> (#(#type_params,)*)>)
+    };
+
+    let mut trait_methods: Vec<TokenStream2> = Vec::new();
+    let mut contracts: Vec<TokenStream2> = Vec::new();
+    let mut markers: Vec<TokenStream2> = Vec::new();
+    let mut aliases: Vec<TokenStream2> = Vec::new();
+    for item in &tr.items {
+        let m = match item {
+            syn::TraitItem::Fn(m) => m,
+            other => {
+                return Err(Error::new_spanned(
+                    other,
+                    "#[cl_interface] declares callee methods only in v1 (§3 API/impl): no associated types/consts",
+                ));
+            }
+        };
+        if m.default.is_some() {
+            return Err(Error::new_spanned(
+                &m.sig,
+                "#[cl_interface] methods have no default body (§3 API/impl): the impl component provides the body",
+            ));
+        }
+        let mname = &m.sig.ident;
+        let mname_str = mname.to_string();
+        let bound_attr = m
+            .attrs
+            .iter()
+            .find(|a| attr_ident(a).as_deref() == Some("callee"));
+        let bound = interface_bound_tokens(bound_attr)?;
+        let kept: Vec<&Attribute> = m
+            .attrs
+            .iter()
+            .filter(|a| attr_ident(a).as_deref() != Some("callee"))
+            .collect();
+        check_attrs(&kept.iter().map(|a| (*a).clone()).collect::<Vec<_>>())?;
+        let sig = &m.sig;
+        trait_methods.push(quote!(#(#kept)* #sig;));
+        contracts.push(quote!(
+            ::ratchet::ContractInfo::new(#name_str, #mname_str, #bound)
+        ));
+        // Marker type for ContractCaller<..>.
+        let arg_tys: Vec<Type> = m
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|a| match a {
+                syn::FnArg::Typed(t) => Some((*t.ty).clone()),
+                _ => None,
+            })
+            .collect();
+        let arg_ty: TokenStream2 = match arg_tys.len() {
+            0 => quote!(()),
+            1 => {
+                let t = &arg_tys[0];
+                quote!(#t)
+            }
+            _ => quote!((#(#arg_tys),*)),
+        };
+        let ret_ty: TokenStream2 = match &m.sig.output {
+            syn::ReturnType::Default => quote!(()),
+            syn::ReturnType::Type(_, t) => quote!(#t),
+        };
+        let camel = camel_case(&mname_str);
+        let marker = format_ident!("{}{}", name_str, camel);
+        let alias = format_ident!("{}", camel);
+        markers.push(quote!(
+            /// Contract marker for one interface method (§3 API/impl):
+            /// `ContractCaller<#marker<..>>` is the contract-typed
+            /// caller field for this method.
+            #vis struct #marker #marker_generics(#phantom);
+            impl #impl_generics ::ratchet::MethodContract for #marker #ty_generics #where_clause {
+                type Arg = #arg_ty;
+                type Ret = #ret_ty;
+                const INTERFACE: &'static str = #name_str;
+                const METHOD: &'static str = #mname_str;
+                fn bound() -> ::ratchet::MethodBound {
+                    #bound
+                }
+            }
+        ));
+        aliases.push(quote!(
+            #vis use super::#marker as #alias;
+        ));
+    }
+    if trait_methods.is_empty() {
+        return Err(Error::new_spanned(
+            name,
+            "#[cl_interface] declares at least one callee method (§3 API/impl)",
+        ));
+    }
+    let module = format_ident!("{}", snake_case(&name_str));
+    let attrs = &tr.attrs;
+    Ok(quote!(
+        #(#attrs)*
+        #vis trait #name #generics #where_clause {
+            #(#trait_methods)*
+            /// Per-method contract bounds as data (§3 API/impl);
+            /// registration records these for elaboration checks.
+            #[doc(hidden)]
+            fn __cl_contracts() -> ::std::vec::Vec<::ratchet::ContractInfo> {
+                vec![#(#contracts),*]
+            }
+        }
+        #(#markers)*
+        /// Method marker aliases: `ContractCaller<#module::Method<..>>`.
+        #[allow(non_snake_case)]
+        #vis mod #module {
+            #(#aliases)*
+        }
+    ))
+}
+
+// ============================ #[spec] ============================
+// Tier 1 spec reuse: `#[spec]` on a pure predicate helper
+// (bool return only, scalar/bool parameters, single
+// predicate-expression body), callable from
+// #[requires]/#[ensures]/invariant/property predicates and
+// expanded at census time by the formal crate, which reads
+// the definition from source text. The macro validates the
+// signature shape and strips the attribute; the function
+// itself is emitted unchanged (it remains ordinary Rust).
+// Value-returning specs are Tier 2 and refuse by name.
+
+fn validate_spec_sig(sig: &syn::Signature) -> syn::Result<()> {
+    let name = sig.ident.to_string();
+    if !sig.generics.params.is_empty() {
+        return Err(Error::new_spanned(
+            sig,
+            format!("#[spec] `{name}`: generic spec parameters are outside the spec fragment (named refusal)"),
+        ));
+    }
+    // Tier 2 value specs: bool predicate or integer value.
+    let ret_ok = match &sig.output {
+        syn::ReturnType::Type(_, ty) => matches!(&**ty, syn::Type::Path(p)
+            if p.path.segments.len() == 1 && matches!(
+                p.path.segments[0].ident.to_string().as_str(),
+                "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64"
+                    | "i64" | "u128" | "i128" | "usize" | "isize"
+            )),
+        syn::ReturnType::Default => false,
+    };
+    if !ret_ok {
+        return Err(Error::new_spanned(
+            sig,
+            format!("#[spec] `{name}` must return bool (predicate spec) or an integer scalar (Tier 2 value spec; named refusal)"),
+        ));
+    }
+    for input in &sig.inputs {
+        match input {
+            syn::FnArg::Receiver(_) => {
+                return Err(Error::new_spanned(
+                    sig,
+                    format!("#[spec] `{name}` takes no self receiver (named refusal)"),
+                ))
+            }
+            syn::FnArg::Typed(t) => {
+                let ty_name = match &*t.ty {
+                    syn::Type::Path(p) if p.path.segments.len() == 1 => {
+                        p.path.segments[0].ident.to_string()
+                    }
+                    _ => String::new(),
+                };
+                if !matches!(
+                    ty_name.as_str(),
+                    "bool"
+                        | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64"
+                        | "u128" | "i128" | "usize" | "isize"
+                ) {
+                    return Err(Error::new_spanned(
+                        &t.ty,
+                        format!("#[spec] `{name}` parameter type outside scalar/bool fragment (named refusal)"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn expand_spec_item(item: TokenStream2) -> syn::Result<TokenStream2> {
+    if let Ok(mut f) = syn::parse2::<syn::ItemFn>(item.clone()) {
+        validate_spec_sig(&f.sig)?;
+        if !matches!(f.block.stmts.as_slice(), [syn::Stmt::Expr(_, None)]) {
+            return Err(Error::new_spanned(
+                &f.sig,
+                format!(
+                    "#[spec] `{}` body must be a single expression (predicate or value; named refusal)",
+                    f.sig.ident
+                ),
+            ));
+        }
+        f.attrs.retain(|a| {
+            a.path()
+                .segments
+                .last()
+                .is_none_or(|s| s.ident != "spec")
+        });
+        return Ok(quote!(#f));
+    }
+    let mut m: syn::ImplItemFn = syn::parse2(item).map_err(|e| {
+        Error::new(
+            proc_macro2::Span::call_site(),
+            format!("#[spec] applies to a free or associated predicate function: {e}"),
+        )
+    })?;
+    validate_spec_sig(&m.sig)?;
+    if !matches!(m.block.stmts.as_slice(), [syn::Stmt::Expr(_, None)]) {
+        return Err(Error::new_spanned(
+            &m.sig,
+            format!(
+                "#[spec] `{}` body must be a single expression (predicate or value; named refusal)",
+                m.sig.ident
+            ),
+        ));
+    }
+    m.attrs.retain(|a| {
+        a.path()
+            .segments
+            .last()
+            .is_none_or(|s| s.ident != "spec")
+    });
+    Ok(quote!(#m))
+}
+
+#[cfg(test)]
+mod cfg_retired_tests {
+    #[test]
+    fn cfg_type_position_named_error() {
+        let item: proc_macro2::TokenStream = quote::quote! {
+            pub struct Bad {
+                pub width: usize,
+                pub data: Bits<{ cfg.width }>,
+            }
+        };
+        let err = super::expand_component_item(proc_macro2::TokenStream::new(), item)
+            .expect_err("cfg type position must reject");
+        let msg = err.to_string();
+        assert!(msg.contains("cfg struct is retired"), "{msg}");
+        assert!(msg.contains("const generic"), "{msg}");
     }
 }

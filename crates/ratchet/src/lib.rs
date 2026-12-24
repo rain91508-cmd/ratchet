@@ -1,6 +1,6 @@
 //! CL (cycle-level) hardware modeling in plain Rust.
 //!
-//! Implements the Ratchet CL spec (docs/SPEC.md v0.11, §12 Rust base):
+//! Implements the Ratchet CL spec (docs/SPEC.md v0.17, §12 Rust base):
 //! phase discipline checked at elaboration, `Pending<T>` two-bit slots
 //! and `PendingBatch<T, N>` occupancy-as-control batches (ruling A),
 //! `Next<T>` valid-bit fields with auto-commit, derived callee `rdy`,
@@ -14,20 +14,32 @@
 //! makes every effect a syntactic field path or an interface call).
 
 pub use ratchet_macros::{
-    assert_prop, assume_prop, cl_component, cl_impl, cl_pure, cover_prop, ensures, invariant,
-    requires, sva, ClTrace,
+    assert_prop, assume_prop, axiom, cl_component, cl_impl, cl_interface, cl_pure, cover_prop,
+    ensures, ghost, invariant, never_panics, requires, spec, sva, total, ClTrace,
 };
 
 mod bits;
+mod const_val;
+pub mod interface;
+pub mod design;
+mod probe;
 mod sim;
+mod tap;
 pub mod sv;
 mod summary;
 pub mod trace;
 
 pub use bits::{Bits, MAX_BITS};
+pub use const_val::Const;
+pub use probe::{Probe, ProbeHandle};
+pub use interface::{bind_contract, check_contract, ContractCaller, ContractInfo, MethodBound, MethodContract};
 pub use sim::{
-    bind, bind_declared, CompHandle, DeclaredSummary, ElabError, ExternalId, MethodRef, Sim,
+    bind, bind_declared, bind_if, present_if, CompHandle, DeclaredSummary, ElabError,
+    ExternalId, MethodRef, Sim,
 };
+pub use tap::{TapEvent, TapReceiver, TapRecv};
+#[doc(hidden)]
+pub use tap::{TapQueue, TapRecorder};
 pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
     HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
@@ -41,6 +53,43 @@ pub use trace::{
 };
 #[doc(hidden)]
 pub use trace::{TraceDescribeDispatch, TraceSampleDispatch};
+
+/// Dispatch a runtime value to a declared specialization set
+/// (spec \u{00a7}1): each declared value binds the named const
+/// generic parameter for the block, so `Comp::<WIDTH>::construct()`
+/// monomorphizes exactly the declared set. A value outside the set
+/// is a named elaboration fault \u{2014} never silent widening to a
+/// maximum. Declared sets are capped at 32 values (compile-time
+/// guard); split the sweep or propagate the parameter generically
+/// beyond that. Parameterization is const generics individually
+/// plus plain config fields; there is no cfg record (retired
+/// v0.22).
+///
+/// ```ignore
+/// let fifo = ratchet::specialize!(depth in [4, 8, 16] => DEPTH {
+///     FifoCL::<DEPTH>::construct()
+/// });
+/// ```
+#[macro_export]
+macro_rules! specialize {
+    ($value:tt in [$($v:literal),+ $(,)?] => $param:ident $block:block) => {{
+        const __CL_SPEC_SET: &[usize] = &[$($v),+];
+        const _: () = assert!(
+            __CL_SPEC_SET.len() <= 32,
+            "specialization: declared set exceeds 32 values (compile-time guard, spec \u{00a7}1); split the sweep or propagate the const generic parameter"
+        );
+        match $value as usize {
+            $($v => {
+                const $param: usize = $v;
+                $block
+            })+
+            __cl_other => panic!(
+                "specialization: value {} not in declared specialization set {:?} (spec \u{00a7}1); add it to the declared set or fix the value \u{2014} never silent widening",
+                __cl_other, __CL_SPEC_SET
+            ),
+        }
+    }};
+}
 
 use std::cell::{Ref, RefCell, RefMut};
 use std::rc::Rc;
@@ -161,6 +210,18 @@ impl<T: Copy> Pending<T> {
     #[doc(hidden)]
     pub fn __cl_trace_payload(&self) -> Option<&T> {
         self.payload.as_ref()
+    }
+
+    /// Probe force (spec probe layers Q7): overwrite payload, set
+    /// valid, clear consumed -- bypassing the
+    /// set-on-valid-unconsumed fault, because a held force
+    /// re-injects every tick by design. Only generated
+    /// probe-apply code calls this.
+    #[doc(hidden)]
+    pub fn __cl_force_set(&mut self, v: T) {
+        self.payload = Some(v);
+        self.valid = true;
+        self.consumed = false;
     }
 }
 
@@ -606,6 +667,10 @@ pub struct CallerInner<A, R> {
     pub rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     pub call_fn: Option<Rc<dyn Fn(A) -> R>>,
     pub declared: Option<DeclaredSummary>,
+    /// Interface contract this caller was bound under (§3 API/impl),
+    /// via `bind_contract`; elaboration re-checks the bound against
+    /// the registered method summary.
+    pub contract: Option<ContractInfo>,
     /// Argument/return trace metadata from the bound `MethodRef`
     /// (§9.1); `None` until bound.
     pub trace_meta: Option<MethodTraceMeta<A, R>>,
@@ -613,6 +678,10 @@ pub struct CallerInner<A, R> {
     /// restored by `trace_finish`, so the untraced call path is
     /// literally the pre-tracing one.
     pub trace_orig_call_fn: Option<Rc<dyn Fn(A) -> R>>,
+    /// Monitor tap queues (ratchet-verify MVP §9); empty = untapped,
+    /// call path unchanged. Installed by `Sim::tap`, removed when
+    /// the `TapReceiver` drops.
+    pub taps: Vec<TapRecorder<A, R>>,
 }
 
 /// A caller interface field (§3): holds the callee interface of another
@@ -638,8 +707,10 @@ impl<A, R> Caller<A, R> {
                 rdy_fn: None,
                 call_fn: None,
                 declared: None,
+                contract: None,
                 trace_meta: None,
                 trace_orig_call_fn: None,
+                taps: Vec::new(),
             })),
         }
     }
@@ -655,6 +726,16 @@ impl<A, R> Caller<A, R> {
             Some(f) => f(),
             None => panic!("CL hard error: rdy() on an unbound Caller interface"),
         }
+    }
+
+    /// Begin recording a call to any installed monitor taps:
+    /// each recorder clones the args now (before the transfer
+    /// consumes them) and returns a finisher for the return value.
+    /// Empty when untapped (one empty-vec check), so the untapped
+    /// call path is unchanged and bound-free.
+    fn begin_taps(&self, args: &A) -> Vec<Box<dyn FnOnce(&R)>> {
+        let inner = self.inner.borrow();
+        inner.taps.iter().map(|t| t(args)).collect()
     }
 
     /// The transfer. Requires `rdy()` true at the call point; faults in
@@ -679,7 +760,12 @@ impl<A, R> Caller<A, R> {
             .call_fn
             .clone()
             .expect("bound caller has a call_fn");
-        f(args)
+        let finishers = self.begin_taps(&args);
+        let ret = f(args);
+        for finish in finishers {
+            finish(&ret);
+        }
+        ret
     }
 
     /// Atomic test-and-transfer: if `rdy()`, execute and return
@@ -694,7 +780,12 @@ impl<A, R> Caller<A, R> {
                 .call_fn
                 .clone()
                 .expect("bound caller has a call_fn");
-            Some(f(args))
+            let finishers = self.begin_taps(&args);
+            let ret = f(args);
+            for finish in finishers {
+                finish(&ret);
+            }
+            Some(ret)
         } else {
             None
         }

@@ -58,8 +58,9 @@
 //! by `R` alone). A vacuous contract fails one of these by
 //! name.
 
-use crate::encode::{CallerSite, Encoded, MethodSummary};
-use crate::smt::{check_both, Expr, Query, SolverResult, Sort};
+use crate::encode::{ActionFaults, CallerSite, Encoded, MethodSummary};
+use crate::spec::{expr_roots, SpecParamTy, SpecRegistry, MAX_SPEC_DEPTH};
+use crate::smt::{check_both, Expr, FunDef, Query, SolverResult, Sort, Verdict};
 use std::collections::BTreeMap;
 
 /// One callee contract, as parsed from source attributes or
@@ -76,6 +77,62 @@ pub struct Contract {
     /// its predicates do not mention the mismatched leaves.
     pub arg_shape: Option<Vec<(String, Sort)>>,
     pub ret_shape: Option<Vec<(String, Sort)>>,
+    /// Tier 2 spec definitions referenced by the predicates
+    /// (define-fun form). Empty for combinator contracts that
+    /// use no specs, and for captured-leaf specs, which keep
+    /// the Tier 1 expansion form.
+    pub spec_defs: Vec<FunDef>,
+    /// Source `#[spec]` names used by the predicates, in
+    /// first-use order (spec identity in verdicts).
+    pub specs_used: Vec<String>,
+    /// Ghost-state leaf names (Tier 2 ghost state): conjuncts
+    /// mentioning `pre:`/`post:` ghost leaves are callee-
+    /// private — a caller cannot assume ghost ensures, and a
+    /// ghost requires is a named residue, never projected.
+    pub ghost_leaves: Vec<String>,
+    /// Division-guard obligations from `requires` (Tier 2
+    /// guarded division): denominator-nonzero (and signed
+    /// INT_MIN/-1) predicates over abstract leaves that no
+    /// syntactic guard in the predicate discharges. The
+    /// caller discharges the arg-only part at the site; the
+    /// state part is named residue. Callee-side discharge
+    /// assumes them (they are part of the precondition's
+    /// well-definedness).
+    pub requires_div_guards: Vec<Expr>,
+    /// Division-guard obligations from `ensures`: discharged
+    /// callee-side from invariant + requires + called (an
+    /// obligation leg per guard), never assumed.
+    pub ensures_div_guards: Vec<Expr>,
+    /// Method kind: "callee" | "once" | "commit".
+    /// Contracts (requires/ensures/axiom) are callee-only;
+    /// never_panics/total also mark once/commit actions.
+    pub kind: String,
+    /// Whether source carried a requires/ensures predicate
+    /// (combinator contracts always do). An action-only
+    /// never_panics/total marker has no predicate legs.
+    pub has_contract_predicate: bool,
+    /// Tier 2 totality: `#[never_panics]` — no fault
+    /// (div-zero, overflow, slot/batch lifecycle,
+    /// readiness/call fault, assert, and every other
+    /// obligation class the action raises) under requires
+    /// + invariant, discharged as a contract verdict leg.
+    pub never_panics: bool,
+    /// Tier 2 totality: `#[total]` — never_panics plus a
+    /// bounded-loop census over the action body (including
+    /// inlined helpers/bound callees). Loops bounded by
+    /// construction only; this is not a general
+    /// termination prover, and an unbounded/data-dependent
+    /// loop in a total body refuses by name.
+    pub total: bool,
+    /// Tier 2 axiom: listing name of the assumed ensures,
+    /// when `#[axiom]` marks this contract. The ensures is
+    /// assumed without discharge (opt-in only, default
+    /// off); every verdict depending on it lists this name.
+    pub axiom: Option<String>,
+    /// Whether the axiom name was spelled explicitly
+    /// (`#[axiom(name = "...")]`) rather than defaulted to
+    /// `<component>.<method>` (hierarchy renaming).
+    pub axiom_explicit: bool,
 }
 
 impl Contract {
@@ -87,10 +144,40 @@ impl Contract {
             ensures,
             arg_shape: None,
             ret_shape: None,
+            spec_defs: Vec::new(),
+            specs_used: Vec::new(),
+            ghost_leaves: Vec::new(),
+            requires_div_guards: Vec::new(),
+            ensures_div_guards: Vec::new(),
+            kind: "callee".to_string(),
+            has_contract_predicate: true,
+            never_panics: false,
+            total: false,
+            axiom: None,
+            axiom_explicit: false,
         }
     }
     pub fn name(&self) -> String {
         format!("{}.{}", self.component, self.method)
+    }
+    /// Combinator form of `#[never_panics]`.
+    pub fn never_panics(mut self) -> Contract {
+        self.never_panics = true;
+        self
+    }
+    /// Combinator form of `#[total]` (implies never_panics).
+    pub fn total(mut self) -> Contract {
+        self.total = true;
+        self.never_panics = true;
+        self
+    }
+    /// Combinator form of `#[axiom(name = "...")]`: the
+    /// ensures is assumed without discharge and every
+    /// dependent verdict lists `name`.
+    pub fn axiom(mut self, name: &str) -> Contract {
+        self.axiom = Some(name.to_string());
+        self.axiom_explicit = true;
+        self
     }
 }
 
@@ -129,6 +216,16 @@ fn mentions_state(e: &Expr) -> bool {
     free_var_names(e)
         .iter()
         .any(|n| n.starts_with("pre:") || n.starts_with("post:"))
+}
+
+fn mentions_ghost(e: &Expr, ghost_leaves: &[String]) -> bool {
+    free_var_names(e).iter().any(|n| {
+        let leaf = n
+            .strip_prefix("pre:")
+            .or_else(|| n.strip_prefix("post:"))
+            .unwrap_or(n);
+        ghost_leaves.iter().any(|g| g == leaf)
+    })
 }
 
 /// Substitution map for callee-side discharge of one method
@@ -256,19 +353,119 @@ pub struct ContractProof {
     /// `R ∧ I ∧ ¬E` with pre/post/ret/ok abstracted free.
     /// SAT = ensures not implied by requires alone.
     pub ensures_nontrivial: Leg,
+    /// Source spec names the contract predicates reference.
+    pub specs_used: Vec<String>,
+    /// Ensures division-guard obligation legs (Tier 2):
+    /// `I ∧ auto ∧ called ∧ R ∧ ¬guard` per summary per
+    /// guard. UNSAT = guard discharged callee-side.
+    pub div_guard_legs: Vec<(String, Leg)>,
+    /// Tier 2 totality legs: per action,
+    /// `I ∧ auto ∧ called ∧ R ∧ fault(action)` where fault
+    /// is every obligation class the action raises plus
+    /// call-fault, with the action's own call legality
+    /// excluded. UNSAT = never_panics discharged. Empty
+    /// when the contract carries no totality marker.
+    pub never_panics_legs: Vec<(String, Leg)>,
+    /// Whether the contract is `#[total]` (never_panics
+    /// plus the bounded-loop census in `loop_census`).
+    pub total: bool,
+    /// Bounded-loop census entries for the action(s).
+    pub loop_census: Vec<String>,
+    /// Axiom listing names this verdict depends on: the
+    /// contract's own `#[axiom]` plus any axiom contract
+    /// assumed at a caller site inside the action. Always
+    /// listed in the summary (empty = no axiom dependency);
+    /// a verdict that silently depends on an axiom is a
+    /// defect.
+    pub axioms_used: Vec<String>,
+    /// Ensures assumed under an axiom, not discharged.
+    pub ensures_assumed: bool,
+    /// Named legs not run, with reasons (axiom ensures /
+    /// div-guards assumed; predicate legs of an action-only
+    /// totality marker).
+    pub not_run: Vec<String>,
+    /// Caller-site requires residue the never-panics legs
+    /// are conditional on (state conjuncts the caller
+    /// cannot discharge), named exactly.
+    pub requires_residue: Vec<String>,
+    /// Callee never_panics/total contracts assumed at
+    /// caller sites inside the action, conditional on
+    /// their requires (arg part discharged as an
+    /// obligation in the leg; state part in
+    /// `requires_residue`).
+    pub never_panics_assumed: Vec<String>,
+    /// Caller-site contracts assumed in the never-panics
+    /// legs (proven and axiom alike, both listed).
+    pub contracts_used: Vec<String>,
 }
 
 impl ContractProof {
+    /// Ensures discharged (not assumed): legs present and
+    /// all UNSAT, div-guards discharged.
+    pub fn ensures_proven(&self) -> bool {
+        !self.ensures_assumed
+            && !self.ensures_legs.is_empty()
+            && self.ensures_legs.iter().all(|(_, l)| leg_unsat(l))
+            && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
+    /// Never-panics discharged: legs present and all UNSAT.
+    pub fn never_panics_proven(&self) -> bool {
+        !self.never_panics_legs.is_empty()
+            && self.never_panics_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
+    /// Fully proven with no axiom dependency. An
+    /// axiom-assumed ensures is never `proven`, however
+    /// the other legs (never_panics, a second proven
+    /// contract) discharge.
     pub fn proven(&self) -> bool {
-        !self.ensures_legs.is_empty() && self.ensures_legs.iter().all(|(_, l)| leg_unsat(l))
+        self.axioms_used.is_empty()
+            && !self.ensures_assumed
+            && (self.ensures_proven()
+                || (self.ensures_legs.is_empty() && self.never_panics_proven()))
+            && self
+                .never_panics_legs
+                .iter()
+                .all(|(_, l)| leg_unsat(l))
+            && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
+    /// One-line verdict naming assumption vs proof.
+    pub fn verdict(&self) -> String {
+        if self.ensures_assumed {
+            let mut v = format!(
+                "assumed (axiom [{}]; ensures not discharged)",
+                self.axioms_used.join(", ")
+            );
+            if self.never_panics_proven() {
+                v.push_str("; never-panics proven");
+            }
+            v
+        } else if self.proven() {
+            if self.never_panics_proven() && self.total {
+                "proven (total: never-panics + bounded-loop census)".to_string()
+            } else if self.never_panics_proven() {
+                "proven (incl. never-panics)".to_string()
+            } else {
+                "proven".to_string()
+            }
+        } else {
+            "not proven".to_string()
+        }
     }
     pub fn non_vacuous(&self) -> bool {
         // Cover + nontrivial are the vacuity legs. The
         // violable leg distinguishes a restrictive
         // precondition (SAT) from one implied by the
         // invariant (UNSAT, e.g. requires(true)); neither
-        // is vacuous by itself.
-        leg_sat(&self.cover) && leg_sat(&self.ensures_nontrivial)
+        // is vacuous by itself. An action-only totality
+        // marker has no predicate: its nontrivial leg is
+        // named not-run and cover (action reachable under
+        // the invariant) is the vacuity leg that runs.
+        let nontrivial_ok = leg_sat(&self.ensures_nontrivial)
+            || self
+                .not_run
+                .iter()
+                .any(|n| n.starts_with("ensures-nontrivial:"));
+        leg_sat(&self.cover) && nontrivial_ok
     }
     pub fn summary(&self) -> String {
         let legs: Vec<String> = self
@@ -276,12 +473,84 @@ impl ContractProof {
             .iter()
             .map(|(n, l)| format!("{n} {}", leg_summary(l)))
             .collect();
+        let specs = if self.specs_used.is_empty() {
+            String::new()
+        } else {
+            format!(" specs [{}]", self.specs_used.join(", "))
+        };
+        let guards = if self.div_guard_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " div-guards [{}]",
+                self.div_guard_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        let never = if self.never_panics_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " never-panics [{}]",
+                self.never_panics_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        let loops = if self.total {
+            format!(
+                " total loops [{}]",
+                if self.loop_census.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.loop_census.join("; ")
+                }
+            )
+        } else {
+            String::new()
+        };
+        let assumed = if self.ensures_assumed {
+            " ensures-assumed"
+        } else {
+            ""
+        };
+        let not_run = if self.not_run.is_empty() {
+            String::new()
+        } else {
+            format!(" not-run [{}]", self.not_run.join("; "))
+        };
+        let residue = if self.requires_residue.is_empty() {
+            String::new()
+        } else {
+            format!(" residue [{}]", self.requires_residue.join("; "))
+        };
+        let contracts_used = if self.contracts_used.is_empty() {
+            String::new()
+        } else {
+            format!(" contracts [{}]", self.contracts_used.join(", "))
+        };
+        let np_assumed = if self.never_panics_assumed.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " never-panics-assumed [{}]",
+                self.never_panics_assumed.join(", ")
+            )
+        };
+        // Axiom listing is unconditional: every verdict
+        // summary names its axiom dependencies, empty or not.
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
-            leg_summary(&self.ensures_nontrivial)
+            leg_summary(&self.ensures_nontrivial),
+            self.axioms_used.join(", ")
         )
     }
 }
@@ -297,14 +566,45 @@ pub fn discharge_contract(
     contract: &Contract,
     invariant: Option<&Expr>,
 ) -> Result<ContractProof, String> {
+    discharge_contract_with_sites(enc, contract, invariant, &[])
+}
+
+/// Discharge with caller-site contracts for sites inside
+/// the action: their ensures projections are assumed in
+/// the never-panics legs only (so a call fault can be
+/// discharged by a downstream `ensures(ok)`), their
+/// requires arg parts are obligations in those legs, and
+/// their state residue / axiom / never-panics assumptions
+/// are listed in the proof. The ensures leg itself does
+/// not assume site contracts, so it carries no site
+/// dependency.
+pub fn discharge_contract_with_sites(
+    enc: &Encoded,
+    contract: &Contract,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+) -> Result<ContractProof, String> {
     let summaries: Vec<&MethodSummary> = enc
         .methods
         .iter()
         .filter(|m| m.name == contract.method)
         .collect();
-    if summaries.is_empty() {
+    let records: Vec<&ActionFaults> = enc
+        .action_faults
+        .iter()
+        .filter(|r| r.method == contract.method)
+        .collect();
+    if summaries.is_empty() && records.is_empty() {
         return Err(format!(
             "contract {}: no callee method `{}` in encoding of {} (named refusal)",
+            contract.name(),
+            contract.method,
+            enc.ts.name
+        ));
+    }
+    if summaries.is_empty() && (contract.has_contract_predicate || contract.axiom.is_some()) {
+        return Err(format!(
+            "contract {}: no callee method `{}` in encoding of {} (predicate/axiom contracts are callee-only; named refusal)",
             contract.name(),
             contract.method,
             enc.ts.name
@@ -319,80 +619,353 @@ pub fn discharge_contract(
             q.assert(ts.at_cycle(auto, t));
         }
     };
+    let mut not_run: Vec<String> = Vec::new();
+    let ensures_assumed = contract.axiom.is_some();
+    // Ensures legs: discharged, unless this is an axiom
+    // contract (assumed, named not-run) or an action-only
+    // totality marker (no predicate).
     let mut ensures_legs = Vec::new();
-    for summary in &summaries {
-        let subst = callee_subst(summary, contract)?;
-        let mut q = Query::new();
-        ts.unroll_tick(&mut q, 0);
-        inv_at(&mut q, 0);
-        q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
-        for other in &enc.methods {
-            if other.called_input != summary.called_input {
-                q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
+    if ensures_assumed {
+        not_run.push(format!(
+            "ensures: assumed under axiom {} (not discharged)",
+            contract.axiom.as_deref().unwrap_or("?")
+        ));
+    } else if !contract.has_contract_predicate {
+        not_run.push(
+            "ensures: action-only totality marker, no contract predicate".to_string(),
+        );
+    } else {
+        for summary in &summaries {
+            let subst = callee_subst(summary, contract)?;
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            ts.unroll_tick(&mut q, 0);
+            inv_at(&mut q, 0);
+            q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+            for other in &enc.methods {
+                if other.called_input != summary.called_input {
+                    q.assert(Expr::bool_var(format!("{}@0", other.called_input)).not());
+                }
+            }
+            q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+            // Requires division guards are precondition
+            // well-definedness: assumed callee-side, discharged
+            // by the caller at the site (or named residue).
+            for g in &contract.requires_div_guards {
+                q.assert(ts.at_cycle(&g.subst(&subst), 0));
+            }
+            q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
+            ensures_legs.push((summary.base.clone(), check_both(&q)));
+        }
+    }
+    // Ensures division guards: obligation legs, proved from
+    // invariant + requires (+ its guards) + called, per
+    // summary. A guard that does not discharge is a SAT leg
+    // naming the denominator predicate, never assumed --
+    // except under an axiom, where the guard is part of
+    // the assumed ensures and named not-run.
+    let mut div_guard_legs = Vec::new();
+    if ensures_assumed && !contract.ensures_div_guards.is_empty() {
+        not_run.push(format!(
+            "ensures div-guards ({}): assumed with the axiom ensures (not discharged)",
+            contract.ensures_div_guards.len()
+        ));
+    } else {
+        for summary in &summaries {
+            let subst = callee_subst(summary, contract)?;
+            for (gi, g) in contract.ensures_div_guards.iter().enumerate() {
+                let mut q = Query::new();
+                q.define_all(&contract.spec_defs);
+                ts.unroll_tick(&mut q, 0);
+                inv_at(&mut q, 0);
+                q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+                for other in &enc.methods {
+                    if other.called_input != summary.called_input {
+                        q.assert(
+                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
+                        );
+                    }
+                }
+                q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+                for rg in &contract.requires_div_guards {
+                    q.assert(ts.at_cycle(&rg.subst(&subst), 0));
+                }
+                q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
+                div_guard_legs.push((
+                    format!("{} guard{gi} {g}", summary.base),
+                    check_both(&q),
+                ));
             }
         }
-        q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
-        q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
-        ensures_legs.push((summary.base.clone(), check_both(&q)));
     }
-    // Cover: bounded unroll from init, method called under R
-    // at some tick (first summary; family index 0).
-    let summary = summaries[0];
-    let subst = callee_subst(summary, contract)?;
-    // Adaptive cover depth: most preconditions are reachable
-    // in 1-2 ticks; the full 4-tick unroll is only needed
-    // when shallower covers are definitely UNSAT. (Log-array
-    // sinks time out on the 4-tick cover under load while
-    // the 1-tick cover is immediate.)
-    let mut cover = None;
-    for depth in [1usize, 2, 4] {
-        let mut q = Query::new();
-        ts.unroll(&mut q, depth);
-        let mut covers = Vec::new();
-        for t in 0..depth {
-            covers.push(Expr::and(vec![
-                Expr::bool_var(format!("{}@{t}", summary.called_input)),
-                ts.at_cycle(&contract.requires.subst(&subst), t),
-            ]));
+    // Never-panics legs (Tier 2 totality): per action, no
+    // fault term the action raises -- every obligation
+    // class plus call-fault -- under invariant + auto +
+    // requires, with the action's own call legality
+    // excluded so readiness is proved, not assumed.
+    // Callee context is called-once (legality called => ok
+    // stands: being called while not ready is the caller's
+    // fault, the body does not run); once/commit actions
+    // run unconditionally in the tick.
+    let mut never_panics_legs = Vec::new();
+    let mut loop_census: Vec<String> = Vec::new();
+    if contract.never_panics || contract.total {
+        // Records to discharge: one per callee summary, or
+        // every once/commit action of the method.
+        let leg_records: Vec<&ActionFaults> = if summaries.is_empty() {
+            records.clone()
+        } else {
+            let mut v = Vec::new();
+            for summary in &summaries {
+                let rec = records
+                    .iter()
+                    .find(|r| r.base == summary.base)
+                    .ok_or_else(|| {
+                        format!(
+                            "contract {}: no action fault record for `{}` in encoding of {} (named refusal)",
+                            contract.name(),
+                            summary.base,
+                            enc.ts.name
+                        )
+                    })?;
+                v.push(*rec);
+            }
+            v
+        };
+        for rec in &leg_records {
+            for l in &rec.loops {
+                if contract.total && l.starts_with("unbounded:") {
+                    return Err(format!(
+                        "contract {}: #[total] body contains {l}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)",
+                        contract.name()
+                    ));
+                }
+                if !loop_census.contains(l) {
+                    loop_census.push(l.clone());
+                }
+            }
         }
-        q.assert(Expr::or(covers));
-        let leg = check_both(&q);
-        let definite_unsat = leg_unsat(&leg);
-        cover = Some(leg);
-        if !definite_unsat {
-            break;
+        for rec in &leg_records {
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            for site in sites {
+                q.define_all(&site.spec_defs);
+            }
+            unroll_tick_excluding(ts, &mut q, &rec.call_constraints);
+            inv_at(&mut q, 0);
+            if let Some(summary) = summaries.iter().find(|m| m.base == rec.base) {
+                let subst = callee_subst(summary, contract)?;
+                q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+                for other in &enc.methods {
+                    if other.called_input != summary.called_input {
+                        q.assert(
+                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
+                        );
+                    }
+                }
+                if contract.has_contract_predicate {
+                    q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+                    for g in &contract.requires_div_guards {
+                        q.assert(ts.at_cycle(&g.subst(&subst), 0));
+                    }
+                }
+            }
+            for site in sites {
+                q.assert(ts.at_cycle(&site.ensures_assumption, 0));
+            }
+            let mut bad: Vec<Expr> =
+                rec.faults.iter().map(|(_, e)| e.clone()).collect();
+            for site in sites {
+                bad.push(site.requires_obligation.clone().not());
+            }
+            q.assert(ts.at_cycle(&Expr::or(bad), 0));
+            let mut classes: Vec<String> = Vec::new();
+            for (class, _) in &rec.faults {
+                if !classes.contains(class) {
+                    classes.push(class.clone());
+                }
+            }
+            never_panics_legs.push((
+                format!(
+                    "{} fault-classes [{}]",
+                    rec.base,
+                    if classes.is_empty() {
+                        "none".to_string()
+                    } else {
+                        classes.join(", ")
+                    }
+                ),
+                check_both(&q),
+            ));
         }
     }
-    let cover = cover.unwrap();
-    // Requires violable + ensures nontrivial over abstract
-    // leaves, with the invariant read over pre: leaves.
-    let abstract_inv = invariant.map(|inv| {
-        let map: BTreeMap<String, Expr> = ts
-            .state
-            .iter()
-            .map(|v| (v.name.clone(), Expr::var(format!("pre:{}", v.name), v.sort)))
-            .collect();
-        inv.subst(&map)
-    });
-    let mut q = Query::new();
-    if let Some(inv) = &abstract_inv {
-        q.assert(inv.clone());
+    // Cover + non-vacuity. Predicate contracts: cover is
+    // requires reachable with the method called within a
+    // bounded unroll from init; violable/nontrivial over
+    // abstract leaves. These legs run under an axiom too
+    // (they do not assume the ensures). Action-only
+    // totality markers: cover is the action tick reachable
+    // under the invariant; violable/nontrivial are named
+    // not-run (no predicate to be vacuous).
+    let not_run_leg = |why: &str| -> Leg {
+        let mk = || SolverResult {
+            solver: "not-run".to_string(),
+            verdict: Verdict::Unknown(format!("not run: {why}")),
+            elapsed: std::time::Duration::ZERO,
+        };
+        (mk(), mk())
+    };
+    let (cover, requires_violable, ensures_nontrivial) =
+        if contract.has_contract_predicate {
+            let summary = summaries[0];
+            let subst = callee_subst(summary, contract)?;
+            // Adaptive cover depth: most preconditions are
+            // reachable in 1-2 ticks; the full 4-tick unroll
+            // is only needed when shallower covers are
+            // definitely UNSAT.
+            let mut cover = None;
+            for depth in [1usize, 2, 4] {
+                let mut q = Query::new();
+                q.define_all(&contract.spec_defs);
+                ts.unroll(&mut q, depth);
+                let mut covers = Vec::new();
+                for t in 0..depth {
+                    covers.push(Expr::and(vec![
+                        Expr::bool_var(format!("{}@{t}", summary.called_input)),
+                        ts.at_cycle(&contract.requires.subst(&subst), t),
+                    ]));
+                }
+                q.assert(Expr::or(covers));
+                let leg = check_both(&q);
+                let definite_unsat = leg_unsat(&leg);
+                cover = Some(leg);
+                if !definite_unsat {
+                    break;
+                }
+            }
+            let cover = cover.unwrap();
+            let abstract_inv = invariant.map(|inv| {
+                let map: BTreeMap<String, Expr> = ts
+                    .state
+                    .iter()
+                    .map(|v| {
+                        (v.name.clone(), Expr::var(format!("pre:{}", v.name), v.sort))
+                    })
+                    .collect();
+                inv.subst(&map)
+            });
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            if let Some(inv) = &abstract_inv {
+                q.assert(inv.clone());
+            }
+            q.assert(contract.requires.clone().not());
+            let requires_violable = check_both(&q);
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            if let Some(inv) = &abstract_inv {
+                q.assert(inv.clone());
+            }
+            q.assert(contract.requires.clone());
+            q.assert(contract.ensures.clone().not());
+            let ensures_nontrivial = check_both(&q);
+            (cover, requires_violable, ensures_nontrivial)
+        } else {
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            ts.unroll_tick(&mut q, 0);
+            inv_at(&mut q, 0);
+            let cover = check_both(&q);
+            not_run.push(
+                "requires-violable: action-only totality marker, no requires predicate"
+                    .to_string(),
+            );
+            not_run.push(
+                "ensures-nontrivial: action-only totality marker, no ensures predicate"
+                    .to_string(),
+            );
+            (
+                cover,
+                not_run_leg("action-only totality marker"),
+                not_run_leg("action-only totality marker"),
+            )
+        };
+    // Axiom / residue / assumption listing: own axiom plus
+    // every site dependency the never-panics legs assumed.
+    let mut axioms_used: Vec<String> = Vec::new();
+    if let Some(name) = &contract.axiom {
+        axioms_used.push(name.clone());
     }
-    q.assert(contract.requires.clone().not());
-    let requires_violable = check_both(&q);
-    let mut q = Query::new();
-    if let Some(inv) = &abstract_inv {
-        q.assert(inv.clone());
+    let mut requires_residue: Vec<String> = Vec::new();
+    let mut never_panics_assumed: Vec<String> = Vec::new();
+    let mut contracts_used: Vec<String> = Vec::new();
+    for site in sites {
+        if !contracts_used.contains(&site.contract_name) {
+            contracts_used.push(site.contract_name.clone());
+        }
+        for name in &site.axioms_used {
+            if !axioms_used.contains(name) {
+                axioms_used.push(name.clone());
+            }
+        }
+        for r in &site.requires_residue {
+            if !requires_residue.contains(r) {
+                requires_residue.push(r.clone());
+            }
+        }
+        if let Some(name) = &site.never_panics_assumed {
+            if !never_panics_assumed.contains(name) {
+                never_panics_assumed.push(name.clone());
+            }
+        }
     }
-    q.assert(contract.requires.clone());
-    q.assert(contract.ensures.clone().not());
-    let ensures_nontrivial = check_both(&q);
     Ok(ContractProof {
         ensures_legs,
         cover,
         requires_violable,
         ensures_nontrivial,
+        specs_used: contract.specs_used.clone(),
+        div_guard_legs,
+        never_panics_legs,
+        total: contract.total,
+        loop_census,
+        axioms_used,
+        ensures_assumed,
+        not_run,
+        requires_residue,
+        never_panics_assumed,
+        contracts_used,
     })
+}
+
+/// One tick at cycle 0 with named legality constraints
+/// excluded (one occurrence each): the never-panics query
+/// shape, where the action's own `attempt => ok` call
+/// constraints must not assume the readiness being proved.
+fn unroll_tick_excluding(
+    ts: &crate::ts::TransitionSystem,
+    q: &mut Query,
+    exclude: &[Expr],
+) {
+    for a in &ts.step {
+        let lhs = Expr::var(format!("{}@0", a.target), a.sort);
+        q.assert(Expr::eq(lhs, ts.at_cycle(&a.expr, 0)));
+    }
+    let mut excluded: Vec<Expr> = exclude.to_vec();
+    for c in &ts.constraints {
+        if let Some(pos) = excluded.iter().position(|e| e == c) {
+            excluded.remove(pos);
+            continue;
+        }
+        q.assert(ts.at_cycle(c, 0));
+    }
+    for (name, expr) in &ts.next_state {
+        let lhs = Expr::var(
+            format!("{name}@1"),
+            ts.state_sort(name).expect("next var"),
+        );
+        q.assert(Expr::eq(lhs, ts.at_cycle(expr, 0)));
+    }
 }
 
 /// Caller-side site discharge: what the caller must prove
@@ -415,6 +988,25 @@ pub struct SiteContract {
     /// Ensures conjuncts dropped from the caller projection
     /// because they mention callee state.
     pub ensures_dropped: Vec<String>,
+    /// Tier 2 spec definitions the projected predicates
+    /// reference; registered on the caller query.
+    pub spec_defs: Vec<FunDef>,
+    /// Source spec names used by the contract.
+    pub specs_used: Vec<String>,
+    /// Contract identity (`Component.method`) assumed at
+    /// this site.
+    pub contract_name: String,
+    /// Axiom listing names this site's assumption depends
+    /// on (the contract's `#[axiom]`, if any). Every
+    /// caller verdict built from this site lists them.
+    pub axioms_used: Vec<String>,
+    /// Callee never_panics/total contract assumed at this
+    /// site, conditional on its requires: the arg part is
+    /// discharged as `requires_obligation`, the state part
+    /// is named in `requires_residue`. The assumption does
+    /// not by itself make a `call` ready -- readiness is
+    /// the ensures projection's `ok` content.
+    pub never_panics_assumed: Option<String>,
 }
 
 fn site_subst(site: &CallerSite, contract: &Contract) -> Result<BTreeMap<String, Expr>, String> {
@@ -491,6 +1083,14 @@ fn site_subst(site: &CallerSite, contract: &Contract) -> Result<BTreeMap<String,
 
 /// Build the caller-side contract instance at one site.
 pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteContract, String> {
+    if contract.kind != "callee" || !contract.has_contract_predicate {
+        return Err(format!(
+            "contract {} at site {}.{}: action-only totality marker has no caller-site contract (named refusal)",
+            contract.name(),
+            site.field,
+            site.site
+        ));
+    }
     if let (Some(arg_shape), Some(ret_shape)) = (&contract.arg_shape, &contract.ret_shape) {
         // Leaf order differs by construction (declaration
         // order vs sorted map order); compare as sets.
@@ -526,7 +1126,11 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
     let mut residue = Vec::new();
     for c in conjuncts(&contract.requires) {
         if mentions_state(&c) {
-            residue.push(format!("{c}"));
+            if mentions_ghost(&c, &contract.ghost_leaves) {
+                residue.push(format!("ghost-private requires: {c}"));
+            } else {
+                residue.push(format!("{c}"));
+            }
         } else {
             for name in free_var_names(&c) {
                 if !subst.contains_key(&name) {
@@ -541,11 +1145,40 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
             req_parts.push(c.subst(&subst));
         }
     }
+    // Requires division guards (Tier 2): arg/ret/ok-only
+    // guards are caller obligations at the site; state (or
+    // ghost) guards are named residue.
+    for g in &contract.requires_div_guards {
+        if mentions_state(g) {
+            let kind = if mentions_ghost(g, &contract.ghost_leaves) {
+                "ghost-private division guard"
+            } else {
+                "division guard"
+            };
+            residue.push(format!("{kind}: {g}"));
+        } else {
+            for name in free_var_names(g) {
+                if !subst.contains_key(&name) {
+                    return Err(format!(
+                        "contract {} at site {}.{}: division guard leaf `{name}` does not match the site argument/return shape (wrong contract at site; named refusal)",
+                        contract.name(),
+                        site.field,
+                        site.site
+                    ));
+                }
+            }
+            req_parts.push(g.subst(&subst));
+        }
+    }
     let mut ens_parts = Vec::new();
     let mut dropped = Vec::new();
     for c in conjuncts(&contract.ensures) {
         if mentions_state(&c) {
-            dropped.push(format!("{c}"));
+            if mentions_ghost(&c, &contract.ghost_leaves) {
+                dropped.push(format!("ghost-private ensures: {c}"));
+            } else {
+                dropped.push(format!("{c}"));
+            }
         } else {
             for name in free_var_names(&c) {
                 if !subst.contains_key(&name) {
@@ -565,6 +1198,15 @@ pub fn contract_at_site(site: &CallerSite, contract: &Contract) -> Result<SiteCo
         ensures_assumption: Expr::implies(attempt, Expr::and(ens_parts)),
         requires_residue: residue,
         ensures_dropped: dropped,
+        spec_defs: contract.spec_defs.clone(),
+        specs_used: contract.specs_used.clone(),
+        contract_name: contract.name(),
+        axioms_used: contract.axiom.iter().cloned().collect(),
+        never_panics_assumed: if contract.never_panics || contract.total {
+            Some(contract.name())
+        } else {
+            None
+        },
     })
 }
 
@@ -586,6 +1228,9 @@ pub fn caller_discharge_bad(
 ) -> Leg {
     let ts = &enc.ts;
     let mut q = Query::new();
+    for s in sites {
+        q.define_all(&s.spec_defs);
+    }
     ts.unroll_tick(&mut q, 0);
     if let Some(inv) = invariant {
         q.assert(ts.at_cycle(inv, 0));
@@ -604,6 +1249,113 @@ pub fn caller_discharge_bad(
     check_both(&q)
 }
 
+/// Caller-side verdict with its full dependency listing:
+/// axiom names, never-panics assumptions, and requires
+/// residue are always named (empty lists explicit), so a
+/// caller verdict cannot silently depend on an axiom or
+/// an undischarged precondition.
+pub struct CallerProof {
+    pub leg: Leg,
+    pub contracts_used: Vec<String>,
+    pub axioms_used: Vec<String>,
+    pub never_panics_assumed: Vec<String>,
+    pub requires_residue: Vec<String>,
+    pub ensures_dropped: Vec<String>,
+    pub specs_used: Vec<String>,
+}
+
+impl CallerProof {
+    pub fn proven(&self) -> bool {
+        leg_unsat(&self.leg) && self.axioms_used.is_empty()
+    }
+    pub fn verdict(&self) -> String {
+        if leg_unsat(&self.leg) && !self.axioms_used.is_empty() {
+            format!(
+                "assumed (axiom [{}]; ensures not discharged)",
+                self.axioms_used.join(", ")
+            )
+        } else if leg_unsat(&self.leg) {
+            "proven".to_string()
+        } else {
+            "not proven".to_string()
+        }
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "caller discharge {} contracts [{}] axioms [{}] never-panics-assumed [{}] residue [{}] dropped [{}] specs [{}]",
+            leg_summary(&self.leg),
+            self.contracts_used.join(", "),
+            self.axioms_used.join(", "),
+            self.never_panics_assumed.join(", "),
+            self.requires_residue.join("; "),
+            self.ensures_dropped.join("; "),
+            self.specs_used.join(", ")
+        )
+    }
+}
+
+fn caller_proof(leg: Leg, sites: &[SiteContract]) -> CallerProof {
+    let mut proof = CallerProof {
+        leg,
+        contracts_used: Vec::new(),
+        axioms_used: Vec::new(),
+        never_panics_assumed: Vec::new(),
+        requires_residue: Vec::new(),
+        ensures_dropped: Vec::new(),
+        specs_used: Vec::new(),
+    };
+    for site in sites {
+        if !proof.contracts_used.contains(&site.contract_name) {
+            proof.contracts_used.push(site.contract_name.clone());
+        }
+        for name in &site.axioms_used {
+            if !proof.axioms_used.contains(name) {
+                proof.axioms_used.push(name.clone());
+            }
+        }
+        if let Some(name) = &site.never_panics_assumed {
+            if !proof.never_panics_assumed.contains(name) {
+                proof.never_panics_assumed.push(name.clone());
+            }
+        }
+        for r in &site.requires_residue {
+            if !proof.requires_residue.contains(r) {
+                proof.requires_residue.push(r.clone());
+            }
+        }
+        for d in &site.ensures_dropped {
+            if !proof.ensures_dropped.contains(d) {
+                proof.ensures_dropped.push(d.clone());
+            }
+        }
+        for n in &site.specs_used {
+            if !proof.specs_used.contains(n) {
+                proof.specs_used.push(n.clone());
+            }
+        }
+    }
+    proof
+}
+
+/// `caller_discharge` with the dependency listing.
+pub fn caller_discharge_proof(
+    enc: &Encoded,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+) -> CallerProof {
+    caller_proof(caller_discharge(enc, invariant, sites), sites)
+}
+
+/// `caller_discharge_bad` with the dependency listing.
+pub fn caller_discharge_bad_proof(
+    enc: &Encoded,
+    invariant: Option<&Expr>,
+    sites: &[SiteContract],
+    bad_pred: &Expr,
+) -> CallerProof {
+    caller_proof(caller_discharge_bad(enc, invariant, sites, bad_pred), sites)
+}
+
 /// Leaf census for contract-expression lowering, built by
 /// the encoder from the component specialization. Signedness
 /// rides along because comparisons are sign-aware.
@@ -619,8 +1371,15 @@ pub struct ContractCensus {
     pub family_param: Option<String>,
     pub batch_fields: Vec<String>,
     pub slot_fields: Vec<String>,
+    /// Ghost-state leaf names in the census (Tier 2): state
+    /// leaves that are callee-private at composition.
+    pub ghost_leaves: Vec<String>,
+    /// Tier 1 `#[spec]` predicate helpers visible at this
+    /// contract site, expanded during lowering.
+    pub specs: SpecRegistry,
 }
 
+#[derive(Clone)]
 struct Lowered {
     expr: Expr,
     signed: bool,
@@ -648,27 +1407,245 @@ fn coerce_lit(a: Lowered, b: &Lowered) -> Lowered {
     a
 }
 
+/// Lowering state threaded through contract-expression
+/// lowering: spec expansion stack (cycle/depth), Tier 2 spec
+/// definitions registered by closed spec calls, source spec
+/// names used, and bound quantification variables in scope.
+#[derive(Default)]
+struct LowerState {
+    stack: Vec<String>,
+    defs: Vec<FunDef>,
+    used: Vec<String>,
+    bound: Vec<String>,
+    /// Denominator expressions known nonzero from syntactic
+    /// guards in the enclosing predicate (`d != 0 && ..`,
+    /// `d == 0 || ..`): division by one of these needs no
+    /// obligation.
+    guards: Vec<Expr>,
+    /// Division-guard obligations accumulated while lowering
+    /// (denominator-nonzero / INT_MIN/-1 predicates over
+    /// abstract leaves), in first-use order, deduplicated.
+    obligations: Vec<Expr>,
+}
+
+impl LowerState {
+    fn note_used(&mut self, name: &str) {
+        if !self.used.iter().any(|n| n == name) {
+            self.used.push(name.to_string());
+        }
+    }
+    fn register(&mut self, def: FunDef) {
+        if !self.defs.iter().any(|d| d.name == def.name) {
+            self.defs.push(def);
+        }
+    }
+    fn obligate(&mut self, guard: Expr) {
+        if !self.obligations.contains(&guard) {
+            self.obligations.push(guard);
+        }
+    }
+}
+
+/// Maximum bounded-quantification range size (named cap).
+pub const MAX_QUANT_RANGE: i128 = 1024;
+
 /// Lower one `#[requires]`/`#[ensures]` expression to the
 /// abstract-leaf predicate. Fragment: literals, arg/ret/ok
-/// leaves, `self.` state leaves (bare = pre, `old(..)` =
-/// pre, `post(..)` = post), slot `valid()`/`consumed()`,
-/// batch `len()`, family `self.f[idx].valid()`, casts to
-/// integer types, `!`/`-`, `&&`/`||`, comparisons,
-/// `+`/`-`/`*`. Everything else refuses by name.
+/// leaves, `self.` state/ghost leaves (bare = pre,
+/// `old(..)` = pre, `post(..)` = post), slot
+/// `valid()`/`consumed()`, batch `len()`, family
+/// `self.f[idx].valid()`, casts to integer types, `!`/`-`,
+/// `&&`/`||`, comparisons, `+`/`-`/`*`, guarded division
+/// `/`/`%` (Tier 2: const divisor, syntactically guarded
+/// denominator, or a named guard obligation returned to the
+/// caller; Rust truncation semantics), `#[spec]` predicate
+/// and value calls (Tier 2: closed specs become named
+/// define-fun applications, captured-leaf specs keep Tier 1
+/// expansion), and bounded quantification
+/// `forall(i, lo..hi, pred)` / `exists(i, lo..hi, pred)`
+/// unrolled over a const range. Everything else refuses by
+/// name. Returns the predicate, the spec definitions it
+/// references, the source spec names used, and the
+/// division-guard obligations it raised.
 pub fn lower_contract_expr(
     e: &syn::Expr,
     census: &ContractCensus,
     allow_ok: bool,
     ctx: &str,
-) -> Result<Expr, String> {
-    let out = lower_expr(e, census, allow_ok, ctx, None)?;
+) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>), String> {
+    let mut state = LowerState::default();
+    collect_guards(e, census, allow_ok, ctx, None, &BTreeMap::new(), &mut state);
+    let out = lower_expr(
+        e,
+        census,
+        allow_ok,
+        ctx,
+        None,
+        &BTreeMap::new(),
+        &mut state,
+    )?;
     if out.expr.sort() != Sort::Bool {
         return Err(format!(
             "{ctx}: contract predicate must be bool, got {:?} (named refusal)",
             out.expr.sort()
         ));
     }
-    Ok(out.expr)
+    Ok((out.expr, state.defs, state.used, state.obligations))
+}
+
+/// Collect syntactic division guards from a predicate: a
+/// nonzero test (`d != 0`, `!(d == 0)`, `d > 0`, `0 < d`,
+/// `d >= 1`, `1 <= d`) as a conjunct of an `&&` guards
+/// divisions in the sibling conjuncts, and a zero test
+/// (`d == 0`, `!(d != 0)`, `d <= 0` for unsigned reading is
+/// not used) as a disjunct of an `||` guards divisions in
+/// the sibling disjuncts — in both cases the division
+/// subterm's totalized value at `d == 0` is masked by the
+/// guard, so no obligation is owed. Guards are denominator
+/// expressions lowered in the current census/env/phase;
+/// a guard denominator containing division itself is not
+/// collected (its own obligation stands).
+#[allow(clippy::too_many_arguments)]
+fn collect_guards(
+    e: &syn::Expr,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) {
+    fn contains_div(e: &syn::Expr) -> bool {
+        match e {
+            syn::Expr::Binary(b) => {
+                matches!(b.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_))
+                    || contains_div(&b.left)
+                    || contains_div(&b.right)
+            }
+            syn::Expr::Unary(u) => contains_div(&u.expr),
+            syn::Expr::Paren(p) => contains_div(&p.expr),
+            syn::Expr::Group(g) => contains_div(&g.expr),
+            syn::Expr::Cast(c) => contains_div(&c.expr),
+            syn::Expr::Call(c) => c.args.iter().any(contains_div),
+            syn::Expr::MethodCall(mc) => {
+                contains_div(&mc.receiver) || mc.args.iter().any(contains_div)
+            }
+            _ => false,
+        }
+    }
+    fn is_zero(e: &syn::Expr) -> bool {
+        match e {
+            syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Int(i) if i.base10_digits() == "0"),
+            syn::Expr::Paren(p) => is_zero(&p.expr),
+            syn::Expr::Group(g) => is_zero(&g.expr),
+            syn::Expr::Cast(c) => is_zero(&c.expr),
+            _ => false,
+        }
+    }
+    fn is_one(e: &syn::Expr) -> bool {
+        match e {
+            syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Int(i) if i.base10_digits() == "1"),
+            syn::Expr::Paren(p) => is_one(&p.expr),
+            syn::Expr::Group(g) => is_one(&g.expr),
+            syn::Expr::Cast(c) => is_one(&c.expr),
+            _ => false,
+        }
+    }
+    // Denominator expression a test proves nonzero (for
+    // `&&`) or zero (for `||`), if it is such a test.
+    fn test_denom(e: &syn::Expr, nonzero: bool) -> Option<syn::Expr> {
+        match e {
+            syn::Expr::Paren(p) => test_denom(&p.expr, nonzero),
+            syn::Expr::Group(g) => test_denom(&g.expr, nonzero),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+                test_denom(&u.expr, !nonzero)
+            }
+            syn::Expr::Binary(b) => {
+                use syn::BinOp::*;
+                match (b.op, nonzero) {
+                    (Ne(_), true) | (Eq(_), false) => {
+                        if is_zero(&b.right) {
+                            Some((*b.left).clone())
+                        } else if is_zero(&b.left) {
+                            Some((*b.right).clone())
+                        } else {
+                            None
+                        }
+                    }
+                    (Gt(_), true) if is_zero(&b.right) => Some((*b.left).clone()),
+                    (Lt(_), true) if is_zero(&b.left) => Some((*b.right).clone()),
+                    (Ge(_), true) if is_one(&b.right) => Some((*b.left).clone()),
+                    (Le(_), true) if is_one(&b.left) => Some((*b.right).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    match e {
+        syn::Expr::Paren(p) => {
+            collect_guards(&p.expr, census, allow_ok, ctx, phase, env, state)
+        }
+        syn::Expr::Group(g) => {
+            collect_guards(&g.expr, census, allow_ok, ctx, phase, env, state)
+        }
+        syn::Expr::Unary(u) => {
+            collect_guards(&u.expr, census, allow_ok, ctx, phase, env, state)
+        }
+        syn::Expr::Binary(b) => {
+            let nonzero = match b.op {
+                syn::BinOp::And(_) => Some(true),
+                syn::BinOp::Or(_) => Some(false),
+                _ => None,
+            };
+            if let Some(nonzero) = nonzero {
+                for side in [&b.left, &b.right] {
+                    if let Some(denom) = test_denom(side, nonzero) {
+                        if !contains_div(&denom) {
+                            // Lower in a scratch state so guard
+                            // collection itself raises no
+                            // obligations/definitions.
+                            let mut scratch = LowerState {
+                                stack: state.stack.clone(),
+                                ..Default::default()
+                            };
+                            if let Ok(lowered) =
+                                lower_expr(&denom, census, allow_ok, ctx, phase, env, &mut scratch)
+                            {
+                                if !state.guards.contains(&lowered.expr) {
+                                    state.guards.push(lowered.expr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            collect_guards(&b.left, census, allow_ok, ctx, phase, env, state);
+            collect_guards(&b.right, census, allow_ok, ctx, phase, env, state);
+        }
+        syn::Expr::Call(c) => {
+            // old(..)/post(..) phase wrappers: guards inside
+            // bind at that phase.
+            let fname = match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let inner_phase = match fname.as_str() {
+                "old" => Some("pre:"),
+                "post" => Some("post:"),
+                _ => phase,
+            };
+            for a in &c.args {
+                collect_guards(a, census, allow_ok, ctx, inner_phase, env, state);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn lower_expr(
@@ -677,17 +1654,37 @@ fn lower_expr(
     allow_ok: bool,
     ctx: &str,
     phase: Option<&str>, // "pre:" / "post:" for self leaves
+    env: &BTreeMap<String, Lowered>, // spec parameters
+    state: &mut LowerState,
 ) -> Result<Lowered, String> {
     match e {
-        syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase),
-        syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase),
+        syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase, env, state),
+        syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => {
                 let v: i128 = i
                     .base10_digits()
                     .parse()
                     .map_err(|_| format!("{ctx}: bad integer literal"))?;
-                Ok(lit_expr(v))
+                // A typed suffix fixes width/signedness
+                // (`2147483648i32` is BV32, so INT_MIN / -1
+                // is recognized); unsuffixed literals keep
+                // the BV64 default and coerce to context.
+                let (w, signed) = match i.suffix() {
+                    "i8" => (8, true),
+                    "i16" => (16, true),
+                    "i32" => (32, true),
+                    "i64" | "isize" => (64, true),
+                    "u8" => (8, false),
+                    "u16" => (16, false),
+                    "u32" => (32, false),
+                    "u64" | "usize" => (64, false),
+                    _ => return Ok(lit_expr(v)),
+                };
+                Ok(Lowered {
+                    expr: Expr::bv(v as u128, w),
+                    signed,
+                })
             }
             syn::Lit::Bool(b) => Ok(Lowered {
                 expr: Expr::Bool(b.value),
@@ -708,6 +1705,9 @@ fn lower_expr(
                 return Err(format!(
                     "{ctx}: path `{name}` outside contract fragment (named refusal)"
                 ));
+            }
+            if let Some(v) = env.get(&name) {
+                return Ok(v.clone());
             }
             match name.as_str() {
                 "ok" => {
@@ -741,11 +1741,11 @@ fn lower_expr(
                 )),
             }
         }
-        syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase),
+        syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase, env),
         syn::Expr::MethodCall(mc) => {
             let mname = mc.method.to_string();
             // self.<slot>.valid() / consumed(), self.<batch>.len()
-            if let Some((field, elem)) = self_field_place(&mc.receiver, census) {
+            if let Some((field, elem)) = self_field_place(&mc.receiver, census, env) {
                 let phase = phase.unwrap_or("pre:");
                 let leaf = match mname.as_str() {
                     "valid" | "consumed" if census.slot_fields.contains(&field) => {
@@ -774,6 +1774,22 @@ fn lower_expr(
                 };
                 return state_leaf(census, &leaf, phase, ctx);
             }
+            // Indexed self place with an unbound index names
+            // the dynamic index, not the method.
+            if let syn::Expr::Index(ix) = &*mc.receiver {
+                if let syn::Expr::Path(p) = &*ix.index {
+                    if p.path.segments.len() == 1 {
+                        let id = p.path.segments[0].ident.to_string();
+                        if Some(&id) != census.family_param.as_ref()
+                            && !matches!(env.get(&id).map(|l| &l.expr), Some(Expr::Bv(_, 64)))
+                        {
+                            return Err(format!(
+                                "{ctx}: dynamic index `{id}` in contract leaf (only the family index or a bound quantification variable; named refusal)"
+                            ));
+                        }
+                    }
+                }
+            }
             Err(format!(
                 "{ctx}: method call `{mname}` outside contract fragment (named refusal)"
             ))
@@ -791,15 +1807,21 @@ fn lower_expr(
             match fname.as_str() {
                 "old" | "post" if c.args.len() == 1 => {
                     let ph = if fname == "old" { "pre:" } else { "post:" };
-                    lower_expr(&c.args[0], census, allow_ok, ctx, Some(ph))
+                    lower_expr(&c.args[0], census, allow_ok, ctx, Some(ph), env, state)
+                }
+                "forall" | "exists" => {
+                    lower_quantifier(&fname, c, census, allow_ok, ctx, phase, env, state)
+                }
+                _ if census.specs.get(&fname).is_some() => {
+                    lower_spec_call(&fname, c, census, allow_ok, ctx, phase, env, state)
                 }
                 _ => Err(format!(
-                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..); named refusal)"
+                    "{ctx}: call `{fname}` outside contract fragment (only old(..)/post(..), forall/exists, and #[spec] predicates; named refusal)"
                 )),
             }
         }
         syn::Expr::Unary(u) => {
-            let v = lower_expr(&u.expr, census, allow_ok, ctx, phase)?;
+            let v = lower_expr(&u.expr, census, allow_ok, ctx, phase, env, state)?;
             match u.op {
                 syn::UnOp::Not(_) => {
                     if v.expr.sort() != Sort::Bool {
@@ -825,8 +1847,8 @@ fn lower_expr(
         }
         syn::Expr::Binary(b) => {
             use syn::BinOp::*;
-            let l = lower_expr(&b.left, census, allow_ok, ctx, phase)?;
-            let r = lower_expr(&b.right, census, allow_ok, ctx, phase)?;
+            let l = lower_expr(&b.left, census, allow_ok, ctx, phase, env, state)?;
+            let r = lower_expr(&b.right, census, allow_ok, ctx, phase, env, state)?;
             let l = coerce_lit(l, &r);
             let r = coerce_lit(r, &l);
             let signed = l.signed || r.signed;
@@ -834,6 +1856,44 @@ fn lower_expr(
                 expr,
                 signed: false,
             };
+            // Sort discipline by name (a value spec in a
+            // bool position, or a predicate spec in an
+            // arithmetic position, refuses here rather than
+            // panicking in an Expr constructor).
+            let bool_op = matches!(
+                b.op,
+                And(_) | Or(_)
+            );
+            if bool_op && (l.expr.sort() != Sort::Bool || r.expr.sort() != Sort::Bool) {
+                return Err(format!(
+                    "{ctx}: boolean operator on non-bool operand(s) {:?}/{:?} (a value spec is not a predicate; named refusal)",
+                    l.expr.sort(),
+                    r.expr.sort()
+                ));
+            }
+            let arith_op = matches!(
+                b.op,
+                Add(_) | Sub(_) | Mul(_) | Div(_) | Rem(_)
+                | Lt(_) | Le(_) | Gt(_) | Ge(_) | Eq(_) | Ne(_)
+            );
+            if arith_op
+                && !matches!(b.op, Eq(_) | Ne(_))
+                && (l.expr.sort() == Sort::Bool || r.expr.sort() == Sort::Bool)
+            {
+                return Err(format!(
+                    "{ctx}: arithmetic/comparison operator on bool operand(s) (a predicate spec is not a value; named refusal)"
+                ));
+            }
+            if matches!(b.op, Eq(_) | Ne(_)) && l.expr.sort() != r.expr.sort() {
+                // Literal-width repair is coerce_pair's job
+                // inside Expr::eq; a Bool vs integer equality
+                // is a sort error by name.
+                if l.expr.sort() == Sort::Bool || r.expr.sort() == Sort::Bool {
+                    return Err(format!(
+                        "{ctx}: equality between bool and integer operand(s) (named refusal)"
+                    ));
+                }
+            }
             match b.op {
                 And(_) => Ok(bool_out(Expr::and(vec![l.expr, r.expr]))),
                 Or(_) => Ok(bool_out(Expr::or(vec![l.expr, r.expr]))),
@@ -871,16 +1931,111 @@ fn lower_expr(
                     expr: Expr::mul(l.expr, r.expr),
                     signed,
                 }),
-                Div(_) | Rem(_) => Err(format!(
-                    "{ctx}: division/remainder in contract predicate outside fragment (named refusal)"
-                )),
+                Div(_) | Rem(_) => {
+                    // Guarded division (Tier 2): Rust
+                    // truncation semantics (toward zero, %
+                    // sign of dividend). Admission: const
+                    // nonzero divisor, denominator guarded
+                    // nonzero by the enclosing predicate, or
+                    // a named guard obligation returned with
+                    // the predicate (discharged at the use
+                    // site or named residue). A const zero
+                    // divisor refuses by name. Signed
+                    // INT_MIN / -1 (Rust overflow panic) is
+                    // a second obligation unless the divisor
+                    // is a const other than -1.
+                    let is_div = matches!(b.op, Div(_));
+                    // Const divisor: a closed denominator
+                    // (literal / const-parameter arithmetic)
+                    // evaluates concretely. App nodes are not
+                    // closed for this purpose (eval refuses
+                    // them), so a spec-valued denominator
+                    // takes the obligation path.
+                    let closed_const = |e: &Expr| -> Option<u128> {
+                        let mut vars = BTreeMap::new();
+                        e.free_vars(&mut vars);
+                        let mut apps = Vec::new();
+                        e.app_names(&mut apps);
+                        if vars.is_empty() && apps.is_empty() {
+                            Some(e.eval(&BTreeMap::new()))
+                        } else {
+                            None
+                        }
+                    };
+                    let denom_const: Option<i128> =
+                        closed_const(&r.expr).map(|v| v as i128);
+                    if denom_const == Some(0) {
+                        return Err(format!(
+                            "{ctx}: division by const zero in contract/spec predicate (named refusal)"
+                        ));
+                    }
+                    if denom_const.is_none() && !state.guards.contains(&r.expr) {
+                        let zero = match r.expr.sort() {
+                            Sort::Int => Expr::int(0),
+                            Sort::Bv(w) => Expr::bv(0, w),
+                            Sort::Bool => {
+                                return Err(format!(
+                                    "{ctx}: division by bool operand (named refusal)"
+                                ))
+                            }
+                        };
+                        state.obligate(Expr::eq(r.expr.clone(), zero).not());
+                    }
+                    if signed {
+                        if let Sort::Bv(w) = l.expr.sort() {
+                            // Const values compare modulo the
+                            // operand width: an unsuffixed -1
+                            // literal lowers at BV64 and
+                            // coerces into the division width.
+                            let mask = (1u128 << w) - 1;
+                            let denom_may_be_minus_one = match denom_const {
+                                Some(v) => (v as u128) & mask == mask,
+                                None => true,
+                            };
+                            if denom_may_be_minus_one && w >= 2 {
+                                let min = Expr::bv(1u128 << (w - 1), w);
+                                let minus_one = Expr::bv((1u128 << w) - 1, w);
+                                // Only obligate when the
+                                // numerator is not a const
+                                // other than INT_MIN.
+                                let numer_const = closed_const(&l.expr)
+                                    .map(|v| v & mask);
+                                if numer_const != Some(1u128 << (w - 1))
+                                    && numer_const.is_none()
+                                {
+                                    state.obligate(
+                                        Expr::and(vec![
+                                            Expr::eq(l.expr.clone(), min),
+                                            Expr::eq(r.expr.clone(), minus_one),
+                                        ])
+                                        .not(),
+                                    );
+                                } else if numer_const == Some(1u128 << (w - 1))
+                                    && denom_const.is_some()
+                                {
+                                    return Err(format!(
+                                        "{ctx}: INT_MIN / -1 division overflow in contract/spec predicate (named refusal)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Lowered {
+                        expr: if is_div {
+                            Expr::div_trunc(l.expr, r.expr, signed)
+                        } else {
+                            Expr::rem_trunc(l.expr, r.expr, signed)
+                        },
+                        signed,
+                    })
+                }
                 _ => Err(format!(
                     "{ctx}: binary op outside contract fragment (named refusal)"
                 )),
             }
         }
         syn::Expr::Cast(c) => {
-            let v = lower_expr(&c.expr, census, allow_ok, ctx, phase)?;
+            let v = lower_expr(&c.expr, census, allow_ok, ctx, phase, env, state)?;
             let ty = match &*c.ty {
                 syn::Type::Path(p) => p
                     .path
@@ -974,7 +2129,11 @@ fn state_leaf(
 
 /// `self.<field>` or `self.<field>[idx]` / `[const]` place:
 /// returns (field, elem-suffix) for slot/batch method forms.
-fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, String)> {
+fn self_field_place(
+    e: &syn::Expr,
+    census: &ContractCensus,
+    env: &BTreeMap<String, Lowered>,
+) -> Option<(String, String)> {
     match e {
         syn::Expr::Field(f) => {
             if let syn::Expr::Path(p) = &*f.base {
@@ -987,7 +2146,7 @@ fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, S
             None
         }
         syn::Expr::Index(ix) => {
-            let (field, _) = self_field_place(&ix.expr, census)?;
+            let (field, _) = self_field_place(&ix.expr, census, env)?;
             let elem = match &*ix.index {
                 syn::Expr::Lit(l) => match &l.lit {
                     syn::Lit::Int(i) => format!("[{}]", i.base10_digits()),
@@ -997,6 +2156,13 @@ fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, S
                     let id = p.path.segments.last()?.ident.to_string();
                     if Some(&id) == census.family_param.as_ref() {
                         "[idx]".to_string()
+                    } else if let Some(Expr::Bv(v, 64)) =
+                        env.get(&id).map(|l| &l.expr)
+                    {
+                        // Bound quantification variable (or a
+                        // spec parameter bound to a literal):
+                        // the index is this unrolled element.
+                        format!("[{v}]")
                     } else {
                         return None;
                     }
@@ -1005,7 +2171,7 @@ fn self_field_place(e: &syn::Expr, census: &ContractCensus) -> Option<(String, S
             };
             Some((field, elem))
         }
-        syn::Expr::Paren(p) => self_field_place(&p.expr, census),
+        syn::Expr::Paren(p) => self_field_place(&p.expr, census, env),
         _ => None,
     }
 }
@@ -1017,12 +2183,14 @@ fn lower_place(
     allow_ok: bool,
     ctx: &str,
     phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
 ) -> Result<Lowered, String> {
     // Flatten to root + suffix path.
     fn flatten(
         e: &syn::Expr,
         census: &ContractCensus,
         ctx: &str,
+        env: &BTreeMap<String, Lowered>,
     ) -> Result<(String, String), String> {
         match e {
             syn::Expr::Path(p) => {
@@ -1035,7 +2203,7 @@ fn lower_place(
                 Ok((name, String::new()))
             }
             syn::Expr::Field(f) => {
-                let (root, suffix) = flatten(&f.base, census, ctx)?;
+                let (root, suffix) = flatten(&f.base, census, ctx, env)?;
                 let member = match &f.member {
                     syn::Member::Named(id) => format!(".{id}"),
                     syn::Member::Unnamed(i) => format!(".{}", i.index),
@@ -1043,7 +2211,7 @@ fn lower_place(
                 Ok((root, format!("{suffix}{member}")))
             }
             syn::Expr::Index(ix) => {
-                let (root, suffix) = flatten(&ix.expr, census, ctx)?;
+                let (root, suffix) = flatten(&ix.expr, census, ctx, env)?;
                 let elem = match &*ix.index {
                     syn::Expr::Lit(l) => match &l.lit {
                         syn::Lit::Int(i) => format!("[{}]", i.base10_digits()),
@@ -1062,9 +2230,13 @@ fn lower_place(
                             .unwrap_or_default();
                         if Some(&id) == census.family_param.as_ref() {
                             "[idx]".to_string()
+                        } else if let Some(Expr::Bv(v, 64)) =
+                            env.get(&id).map(|l| &l.expr)
+                        {
+                            format!("[{v}]")
                         } else {
                             return Err(format!(
-                                "{ctx}: dynamic index `{id}` in contract leaf (only the family index; named refusal)"
+                                "{ctx}: dynamic index `{id}` in contract leaf (only the family index or a bound quantification variable; named refusal)"
                             ));
                         }
                     }
@@ -1076,13 +2248,21 @@ fn lower_place(
                 };
                 Ok((root, format!("{suffix}{elem}")))
             }
-            syn::Expr::Paren(p) => flatten(&p.expr, census, ctx),
+            syn::Expr::Paren(p) => flatten(&p.expr, census, ctx, env),
             _ => Err(format!(
                 "{ctx}: leaf place outside contract fragment (named refusal)"
             )),
         }
     }
-    let (root, suffix) = flatten(e, census, ctx)?;
+    let (root, suffix) = flatten(e, census, ctx, env)?;
+    if let Some(v) = env.get(&root) {
+        if suffix.is_empty() {
+            return Ok(v.clone());
+        }
+        return Err(format!(
+            "{ctx}: spec parameter `{root}{suffix}` is a scalar leaf (named refusal)"
+        ));
+    }
     match root.as_str() {
         "self" => {
             let leaf = suffix.trim_start_matches('.').to_string();
@@ -1106,4 +2286,472 @@ fn lower_place(
             ))
         }
     }
+}
+
+/// Const-evaluate a quantification range bound: integer
+/// literal, const parameter, cast, negation, or `+`/`-`/`*`
+/// of const bounds. Anything else (argument, state leaf,
+/// call) is a dynamic range and refuses by name.
+fn const_bound(e: &syn::Expr, census: &ContractCensus, ctx: &str) -> Result<i128, String> {
+    let dynamic = |what: &str| {
+        format!(
+            "{ctx}: dynamic quantification range bound `{what}` (only literals and const parameters; named refusal)"
+        )
+    };
+    match e {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i
+                .base10_digits()
+                .parse::<i128>()
+                .map_err(|_| dynamic("literal")),
+            _ => Err(dynamic("literal")),
+        },
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            let name = p.path.segments[0].ident.to_string();
+            census
+                .consts
+                .get(&name)
+                .map(|v| *v as i128)
+                .ok_or_else(|| dynamic(&name))
+        }
+        syn::Expr::Cast(c) => const_bound(&c.expr, census, ctx),
+        syn::Expr::Paren(p) => const_bound(&p.expr, census, ctx),
+        syn::Expr::Group(g) => const_bound(&g.expr, census, ctx),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+            Ok(-const_bound(&u.expr, census, ctx)?)
+        }
+        syn::Expr::Binary(b) => {
+            let l = const_bound(&b.left, census, ctx)?;
+            let r = const_bound(&b.right, census, ctx)?;
+            match b.op {
+                syn::BinOp::Add(_) => Ok(l + r),
+                syn::BinOp::Sub(_) => Ok(l - r),
+                syn::BinOp::Mul(_) => Ok(l * r),
+                _ => Err(dynamic("operator")),
+            }
+        }
+        _ => Err(dynamic("expression")),
+    }
+}
+
+/// Bounded quantification (Tier 2): `forall(i, lo..hi, pred)`
+/// / `exists(i, lo..hi, pred)`, also `lo..=hi`. The range is
+/// const (literals / const parameters), known at census, and
+/// unrolls to a conjunction/disjunction over the elements —
+/// encoding stays in the QF logics. The bound variable is an
+/// unsigned integer literal per unrolled element; it may
+/// index family leaves (`self.req[i].valid()`) and appear in
+/// comparisons. Hygiene: the bound variable may not shadow a
+/// spec parameter, an enclosing bound variable, a method
+/// argument, the family index, a const parameter, or a
+/// contract leaf root (`self`/`ok`/`ret`/`result`/`old`/
+/// `post`); shadowing refuses by name. An empty range is
+/// `true` for forall, `false` for exists.
+#[allow(clippy::too_many_arguments)]
+fn lower_quantifier(
+    kind: &str,
+    c: &syn::ExprCall,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    if c.args.len() != 3 {
+        return Err(format!(
+            "{ctx}: {kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
+            c.args.len()
+        ));
+    }
+    let var = match &c.args[0] {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            p.path.segments[0].ident.to_string()
+        }
+        _ => {
+            return Err(format!(
+                "{ctx}: {kind} bound variable must be an identifier (named refusal)"
+            ))
+        }
+    };
+    let shadowed = env.contains_key(&var)
+        || state.bound.contains(&var)
+        || census.args.contains_key(&var)
+        || Some(&var) == census.family_param.as_ref()
+        || census.consts.contains_key(&var)
+        || census.specs.get(&var).is_some()
+        || matches!(
+            var.as_str(),
+            "self" | "ok" | "ret" | "result" | "old" | "post" | "forall" | "exists"
+        );
+    if shadowed {
+        return Err(format!(
+            "{ctx}: {kind} bound variable `{var}` shadows an existing binding (named refusal)"
+        ));
+    }
+    let (lo, hi) = match &c.args[1] {
+        syn::Expr::Range(r) => {
+            let lo = match &r.start {
+                Some(e) => const_bound(e, census, ctx)?,
+                None => 0,
+            };
+            let end = match &r.end {
+                Some(e) => const_bound(e, census, ctx)?,
+                None => {
+                    return Err(format!(
+                        "{ctx}: {kind} range needs a const end bound (named refusal)"
+                    ))
+                }
+            };
+            let hi = match r.limits {
+                syn::RangeLimits::HalfOpen(_) => end,
+                syn::RangeLimits::Closed(_) => end + 1,
+            };
+            (lo, hi)
+        }
+        _ => {
+            return Err(format!(
+                "{ctx}: {kind} range must be lo..hi or lo..=hi with const bounds (named refusal)"
+            ))
+        }
+    };
+    if hi - lo > MAX_QUANT_RANGE {
+        return Err(format!(
+            "{ctx}: {kind} range size {} exceeds the named cap {MAX_QUANT_RANGE} (named refusal)",
+            hi - lo
+        ));
+    }
+    let mut terms = Vec::new();
+    for k in lo..hi {
+        let mut body_env = env.clone();
+        body_env.insert(var.clone(), lit_expr(k));
+        collect_guards(&c.args[2], census, allow_ok, ctx, phase, &body_env, state);
+        state.bound.push(var.clone());
+        let out = lower_expr(&c.args[2], census, allow_ok, ctx, phase, &body_env, state);
+        state.bound.pop();
+        let out = out?;
+        if out.expr.sort() != Sort::Bool {
+            return Err(format!(
+                "{ctx}: {kind} body must be bool, got {:?} (named refusal)",
+                out.expr.sort()
+            ));
+        }
+        terms.push(out.expr);
+    }
+    Ok(Lowered {
+        expr: if kind == "forall" {
+            Expr::and(terms)
+        } else {
+            Expr::or(terms)
+        },
+        signed: false,
+    })
+}
+
+/// Expected body sort for a spec return type, given the
+/// lowered body sort: a 64-bit integer return over an
+/// Int-sorted body (batch-occupancy binding) is Int-sorted;
+/// a literal body resizes to the return width.
+fn spec_ret_sort(def_ret: SpecParamTy, body: &Expr) -> Option<Sort> {
+    match def_ret {
+        SpecParamTy::Bool => {
+            if body.sort() == Sort::Bool {
+                Some(Sort::Bool)
+            } else {
+                None
+            }
+        }
+        SpecParamTy::Int { width, .. } => match body.sort() {
+            Sort::Int if width == 64 => Some(Sort::Int),
+            Sort::Bv(w) if w == width => Some(Sort::Bv(width)),
+            Sort::Bv(64) if matches!(body, Expr::Bv(..)) => Some(Sort::Bv(width)),
+            _ => None,
+        },
+    }
+}
+
+fn check_spec_body_sort(
+    body_ctx: &str,
+    def: &crate::spec::SpecDef,
+    out: Lowered,
+) -> Result<Lowered, String> {
+    match spec_ret_sort(def.ret, &out.expr) {
+        Some(sort) => {
+            let expr = match (&out.expr, sort) {
+                (Expr::Bv(v, _), Sort::Bv(w)) => Expr::bv(*v, w),
+                _ => out.expr,
+            };
+            Ok(Lowered {
+                expr,
+                signed: def.ret.signed(),
+            })
+        }
+        None => Err(format!(
+            "{body_ctx}: spec body sort {:?} does not match declared return type {:?} (named refusal)",
+            out.expr.sort(),
+            def.ret
+        )),
+    }
+}
+
+/// Drop division obligations whose denominator is guarded
+/// nonzero in the outer predicate. Obligation form is
+/// `!(denom == 0)`; the INT_MIN/-1 form always stands.
+fn retain_unguarded(obligations: Vec<Expr>, guards: &[Expr]) -> Vec<Expr> {
+    obligations
+        .into_iter()
+        .filter(|o| match o {
+            Expr::Not(inner) => match &**inner {
+                Expr::Eq(denom, zero)
+                    if matches!(&**zero, Expr::Bv(0, _)) =>
+                {
+                    !guards.contains(denom)
+                }
+                _ => true,
+            },
+            _ => true,
+        })
+        .collect()
+}
+
+/// Lower one `#[spec]` predicate/value call at a contract site.
+///
+/// Tier 2: a *closed* spec — body roots are only its
+/// parameters, other specs, and const parameters — becomes a
+/// named formal object: the body lowers once over parameter
+/// variables, registers as a `FunDef` (emitted `define-fun`),
+/// and the call site is an `Expr::App` over the argument
+/// expressions. A spec whose body captures call-site leaves
+/// (`self.`/`ok`/`ret`/`old(..)`/`post(..)`, or an enclosing
+/// bound variable) keeps the Tier 1 expansion form:
+/// arguments lower in the call-site census/phase/`ok`
+/// permission and bind to parameters (sort-checked), free
+/// leaves in the body bind at the call site. Recursion and
+/// depth overflow refuse by name in both forms; a body
+/// capturing a method argument by name refuses by name.
+#[allow(clippy::too_many_arguments)]
+fn lower_spec_call(
+    fname: &str,
+    c: &syn::ExprCall,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    env: &BTreeMap<String, Lowered>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    let def = census.specs.get(fname).expect("spec checked by caller");
+    if state.stack.iter().any(|n| n == fname) {
+        return Err(format!(
+            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; named refusal)",
+            state.stack.join(" -> ")
+        ));
+    }
+    if state.stack.len() >= MAX_SPEC_DEPTH {
+        return Err(format!(
+            "{ctx}: spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{fname}` (named refusal)"
+        ));
+    }
+    if c.args.len() != def.params.len() {
+        return Err(format!(
+            "{ctx}: spec `{fname}` takes {} argument(s), got {} (named refusal)",
+            def.params.len(),
+            c.args.len()
+        ));
+    }
+    // Capture check: a method-argument root in the body that
+    // is not a parameter is capture and refuses; contract
+    // leaves (self/ok/ret/result/old/post), const parameters,
+    // and other spec names bind at the call site.
+    let mut roots = Vec::new();
+    expr_roots(&def.body, &mut roots);
+    for root in &roots {
+        let is_param = def.params.iter().any(|(n, _)| n == root);
+        if !is_param && census.args.contains_key(root) {
+            return Err(format!(
+                "{ctx}: spec `{fname}` captures method argument `{root}` by name (pass it as a parameter; named refusal)"
+            ));
+        }
+    }
+    // Arguments lower in the call-site context either way.
+    let mut arg_exprs: Vec<Expr> = Vec::new();
+    let mut checked_args: Vec<Lowered> = Vec::new();
+    for ((pname, pty), arg) in def.params.iter().zip(c.args.iter()) {
+        let lowered = lower_expr(arg, census, allow_ok, ctx, phase, env, state)?;
+        let checked = check_spec_arg(fname, pname, *pty, lowered, ctx)?;
+        arg_exprs.push(checked.expr.clone());
+        checked_args.push(checked);
+    }
+    state.note_used(fname);
+    let closed = roots.iter().all(|root| {
+        def.params.iter().any(|(n, _)| n == root)
+            || census.specs.get(root).is_some()
+            || census.consts.contains_key(root)
+    });
+    let body_ctx = format!("{ctx} (in spec `{fname}`)");
+    if closed {
+        // Parameter sorts for the definition: the declared
+        // sort, except an Int-sorted argument (batch
+        // occupancy) binds a 64-bit integer parameter as Int,
+        // matching the expansion form. Different bindings are
+        // different definitions (body hash in the name).
+        let params: Vec<(String, Sort)> = def
+            .params
+            .iter()
+            .zip(checked_args.iter())
+            .map(|((pname, pty), arg)| {
+                let sort = match (pty, arg.expr.sort()) {
+                    (SpecParamTy::Int { width: 64, .. }, Sort::Int) => Sort::Int,
+                    _ => pty.sort(),
+                };
+                (pname.clone(), sort)
+            })
+            .collect();
+        let body_env: BTreeMap<String, Lowered> = def
+            .params
+            .iter()
+            .zip(params.iter())
+            .map(|((pname, pty), (_, sort))| {
+                (
+                    pname.clone(),
+                    Lowered {
+                        expr: Expr::var(pname.clone(), *sort),
+                        signed: pty.signed(),
+                    },
+                )
+            })
+            .collect();
+        let outer_guards = state.guards.clone();
+        let oblig_snapshot = state.obligations.len();
+        collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+        state.stack.push(fname.to_string());
+        let out = lower_expr(
+            &def.body,
+            census,
+            allow_ok,
+            &body_ctx,
+            phase,
+            &body_env,
+            state,
+        );
+        state.stack.pop();
+        state.guards = outer_guards.clone();
+        let out = check_spec_body_sort(&body_ctx, def, out?)?;
+        // Division obligations raised in the body are over
+        // parameter variables; substitute the call arguments
+        // and drop any the call-site predicate guards.
+        let body_obligations: Vec<Expr> =
+            state.obligations.drain(oblig_snapshot..).collect();
+        let subst: BTreeMap<String, Expr> = def
+            .params
+            .iter()
+            .map(|(pname, _)| pname.clone())
+            .zip(arg_exprs.iter().cloned())
+            .collect();
+        for o in retain_unguarded(
+            body_obligations.iter().map(|o| o.subst(&subst)).collect(),
+            &outer_guards,
+        ) {
+            state.obligate(o);
+        }
+        // Closedness audit: body free variables are exactly
+        // the parameters (nested spec applications carry
+        // theirs as arguments). Anything else is a lowering
+        // bug, named rather than silently captured.
+        let mut free = BTreeMap::new();
+        out.expr.free_vars(&mut free);
+        for name in free.keys() {
+            if !params.iter().any(|(p, _)| p == name) {
+                return Err(format!(
+                    "{body_ctx}: closed spec body references free leaf `{name}` (named refusal)"
+                ));
+            }
+        }
+        let mangled = FunDef::mangled_name(fname, &params, &out.expr);
+        let ret_sort = out.expr.sort();
+        state.register(FunDef {
+            name: mangled.clone(),
+            params,
+            body: out.expr,
+        });
+        return Ok(Lowered {
+            expr: Expr::App(mangled, arg_exprs, ret_sort),
+            signed: def.ret.signed(),
+        });
+    }
+    // Tier 1 expansion form for captured-leaf specs.
+    let body_env: BTreeMap<String, Lowered> = def
+        .params
+        .iter()
+        .map(|(pname, _)| pname.clone())
+        .zip(checked_args)
+        .collect();
+    let outer_guards = state.guards.clone();
+    let oblig_snapshot = state.obligations.len();
+    collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+    state.stack.push(fname.to_string());
+    let out = lower_expr(
+        &def.body,
+        census,
+        allow_ok,
+        &body_ctx,
+        phase,
+        &body_env,
+        state,
+    );
+    state.stack.pop();
+    state.guards = outer_guards.clone();
+    let out = check_spec_body_sort(&body_ctx, def, out?)?;
+    let body_obligations: Vec<Expr> =
+        state.obligations.drain(oblig_snapshot..).collect();
+    for o in retain_unguarded(body_obligations, &outer_guards) {
+        state.obligate(o);
+    }
+    Ok(out)
+}
+
+fn check_spec_arg(
+    fname: &str,
+    pname: &str,
+    pty: SpecParamTy,
+    arg: Lowered,
+    ctx: &str,
+) -> Result<Lowered, String> {
+    let ok = match (pty, arg.expr.sort()) {
+        (SpecParamTy::Bool, Sort::Bool) => true,
+        (SpecParamTy::Int { width, .. }, Sort::Bv(w)) => {
+            w == width || matches!(arg.expr, Expr::Bv(_, 64))
+        }
+        // Int-sorted leaves (batch occupancy) bind to 64-bit
+        // integer parameters.
+        (SpecParamTy::Int { width: 64, .. }, Sort::Int) => true,
+        _ => false,
+    };
+    if !ok {
+        return Err(format!(
+            "{ctx}: spec `{fname}` parameter `{pname}`: argument sort {:?} does not match parameter type {pty:?} (named refusal)",
+            arg.expr.sort()
+        ));
+    }
+    // Literal arguments resize to the parameter width, as
+    // they would against a leaf of that width inline. A
+    // non-literal 64-bit argument to a narrower parameter
+    // was accepted above only when literal; guard here.
+    let expr = match (pty, &arg.expr) {
+        (SpecParamTy::Int { width, .. }, Expr::Bv(v, 64)) if width != 64 => {
+            Expr::bv(*v, width)
+        }
+        (SpecParamTy::Int { width, .. }, e)
+            if width != 64 && e.sort() == Sort::Bv(64) =>
+        {
+            return Err(format!(
+                "{ctx}: spec `{fname}` parameter `{pname}`: 64-bit argument does not match parameter width {width} (named refusal)"
+            ));
+        }
+        _ => arg.expr,
+    };
+    Ok(Lowered {
+        expr,
+        signed: pty.signed(),
+    })
 }

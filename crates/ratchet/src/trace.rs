@@ -24,6 +24,7 @@
 //! see the bound syntactically), which is how the stdlib queues
 //! flatten their payloads.
 
+use crate::summary::FieldClass;
 use crate::Bits;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -195,6 +196,19 @@ impl<const N: usize> TraceValue for Bits<N> {
     }
 }
 
+/// `Const<T>` traces as its inner value: a config leaf (§9.1).
+/// Plain (config) fields already dump; a `Const<T>` held in one
+/// dumps the same leaves the plain `T` would, with no wrapper
+/// segment, so FST/KDB naming is unchanged by the wrapper.
+impl<T: TraceValue> TraceValue for crate::Const<T> {
+    fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        T::trace_describe(path, out);
+    }
+    fn trace_sample(&self, out: &mut Vec<TraceLeaf>) {
+        self.get().trace_sample(out);
+    }
+}
+
 impl<T: TraceValue, const N: usize> TraceValue for [T; N] {
     fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
         // Element segment is `name[i]` (GTKWave/Surfer array form):
@@ -338,6 +352,17 @@ impl<const N: usize> TraceSampleDispatch for &Bits<N> {
     }
 }
 
+impl<T: TraceValue> TraceDescribeDispatch for &crate::Const<T> {
+    fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        <crate::Const<T> as TraceValue>::trace_describe(path, out);
+    }
+}
+impl<T: TraceValue> TraceSampleDispatch for &crate::Const<T> {
+    fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
+        self.trace_sample(out);
+    }
+}
+
 impl<T: TraceValue, const N: usize> TraceDescribeDispatch for &[T; N] {
     fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
         <[T; N] as TraceValue>::trace_describe(path, out);
@@ -384,6 +409,11 @@ dispatch_tuple!(A, B, C, D);
 /// `#[cl_component]` at registration. Describe and sample must agree
 /// on leaf order; both closures capture the component handle.
 pub struct FieldTrace {
+    /// Field name, for joining trace leaves back to the field's
+    /// `FieldInfo` (design snapshot, TODO 4).
+    pub name: String,
+    /// Field class, same join.
+    pub class: FieldClass,
     pub describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
     pub sample: Rc<dyn Fn(&mut Vec<TraceLeaf>)>,
 }

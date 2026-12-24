@@ -44,7 +44,64 @@ pub mod rs;
 pub mod saturating;
 pub mod sync_fifo;
 pub mod systolic;
-use ratchet::{cl_component, cl_impl};
+use ratchet::{cl_component, cl_impl, cl_interface, ghost, spec};
+
+// Tier 1 spec helpers (formal contract reuse): pure predicate
+// definitions expanded at census time into contract predicates.
+#[spec]
+pub fn queue_has_room(count: u32, cap: u32) -> bool {
+    count < cap
+}
+
+#[spec]
+pub fn queue_nonempty(count: u32) -> bool {
+    count > 0
+}
+
+// Tier 2 value spec: remaining capacity as an integer value,
+// callable in contract/invariant/property arithmetic.
+#[spec]
+pub fn queue_room(count: u32, cap: u32) -> u32 {
+    cap - count
+}
+
+#[spec]
+pub fn index_in_range(idx: usize, n: usize) -> bool {
+    idx < n
+}
+
+#[spec]
+pub fn slot_free(valid: bool, consumed: bool) -> bool {
+    !valid || consumed
+}
+
+// ============================ queue interface (§3 API/impl) ============================
+//
+// Named contract both queue impls below declare. Per-method summary
+// bounds (ruled Q2): enq sets exactly one pending slot and makes no
+// interface calls; deq may set one of two markers (pop/bypassed);
+// peek is pure. vis = bypass on enq admits both the bypass impl
+// (same-cycle deq) and the pipe impl (registered) — a caller that
+// needs pipe timing declares its own interface with vis = pipe and
+// only PipeQueueCL can implement it.
+#[cl_interface]
+pub trait QueueIfc<T> {
+    #[callee(vis = bypass, sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn enq(&mut self, msg: T);
+    #[callee(sets = 2, consumes = 0, calls = 0)]
+    fn deq(&mut self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn peek(&self) -> T;
+}
+
+/// Backend selection is elaboration-time cfg (ruled Q1): construct
+/// picks the impl component; the elaborated design contains exactly
+/// the chosen one. No post-elaboration selection exists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueueBackend {
+    Bypass,
+    Pipe,
+}
 
 // ============================ queues (§7) ============================
 //
@@ -73,6 +130,13 @@ pub struct BypassQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     pub pop_req: Pending<()>,
     #[pending(vis = bypass)]
     pub bypassed: Pending<()>,
+    /// Tier 2 ghost history: accepted enq minus accepted
+    /// deq. Formal-only: not in SV/FST/KDB, never read by
+    /// model code; the boundary invariant is
+    /// hist == count + pending-enq - pending-deq (accepted
+    /// but uncommitted operations adjust occupancy).
+    #[ghost(default = 0)]
+    pub hist: i64,
 }
 
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
@@ -81,19 +145,23 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     }
 }
 
-#[cl_impl]
+#[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
-    #[requires(self.count < N as u32)]
-    #[ensures(ok && post(self.push_req.valid()))]
+    #[total]
+    #[requires(queue_has_room(self.count, N as u32))]
+    #[ensures(ok && post(self.push_req.valid()) && post(self.hist) == self.hist + 1 && queue_room(self.count, N as u32) >= 1)]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
+        ghost!(self.hist += 1);
     }
 
     #[callee(rdy = self.count > 0 || (self.push_req.valid() && !self.bypassed.valid()))]
-    #[requires(self.count > 0)]
-    #[ensures(ok && post(self.pop_req.valid()))]
+    #[total]
+    #[requires(queue_nonempty(self.count))]
+    #[ensures(ok && post(self.pop_req.valid()) && post(self.hist) == self.hist - 1)]
     pub fn deq(&mut self) -> T {
+        ghost!(self.hist -= 1);
         if self.count == 0 {
             self.bypassed.set(());
             self.push_req.peek()
@@ -157,7 +225,7 @@ impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     }
 }
 
-#[cl_impl]
+#[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> PipeQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = pipe)]
     pub fn enq(&mut self, msg: T) {
@@ -579,8 +647,10 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
-    #[requires(idx < N as usize && (!self.req[idx].valid() || self.req[idx].consumed()))]
-    #[ensures(ok && post(self.req[idx].valid()))]
+    #[requires(index_in_range(idx, N as usize) && slot_free(self.req[idx].valid(), self.req[idx].consumed()))]
+    // Tier 2 quantified frame: every other request slot is
+    // unchanged by recv (valid/consumed), for all i in 0..N.
+    #[ensures(ok && post(self.req[idx].valid()) && forall(i, 0..N, i == idx || (post(self.req[i].valid()) == self.req[i].valid() && post(self.req[i].consumed()) == self.req[i].consumed())))]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);
     }
@@ -732,3 +802,5 @@ impl TopCL {
 
 #[cl_impl]
 impl TopCL {}
+
+pub mod param_regfile;

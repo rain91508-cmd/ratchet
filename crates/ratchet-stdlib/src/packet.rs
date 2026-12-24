@@ -180,10 +180,32 @@
 //!   readable = `valid`, latency 1. This applies to the
 //!   payload FIFO when `PAYLOAD_DEPTH == 1` and to the
 //!   param FIFO when `PARAM_DEPTH == 0`.
-//! - depth == 0 upstream is a wire (`sink.connect(source)`);
-//!   not expressible as a passive component, so
-//!   `PAYLOAD_DEPTH == 0` is excluded (`construct`
-//!   asserts `PAYLOAD_DEPTH >= 1`).
+//! - `PAYLOAD_DEPTH == 0`: the payload FIFO is upstream's
+//!   depth-0 wire (`sink.connect(source)`), but inside
+//!   `PacketFIFO` that wire is gated by the param FIFO, so
+//!   the composed block is degenerate, not a passthrough.
+//!   Upstream equations: `source.valid` is the param FIFO's
+//!   readable; `payload_fifo.sink.ready` (the wire's ready)
+//!   is `source.valid & source.ready`; `sink.ready` is
+//!   `param_fifo.sink.ready & payload_fifo.sink.ready`; and
+//!   the param enqueue is `sink.valid & sink.last &
+//!   payload_fifo.sink.ready`. The param FIFO resets empty,
+//!   so `source.valid = 0`, hence the payload wire is never
+//!   ready, `sink.ready` never asserts, and the param
+//!   enqueue (qualified by the wire's ready, the
+//!   phantom-packet gating) can never fire to make
+//!   `source.valid` assert: by induction the param FIFO
+//!   stays empty and no beat ever transfers, for every
+//!   `PARAM_DEPTH` and `BUFFERED` (the wire ignores
+//!   `buffered`; the param FIFO is never written). This
+//!   translation reproduces that exactly, E-class:
+//!   `enq` is never ready, `peek`/`deq` are never ready,
+//!   and both levels stay 0. (Upstream `source` data /
+//!   framing combinationally mirror the presented sink
+//!   beat while `valid = 0`; that is masked data, as
+//!   elsewhere.) A parent that wants a depth-0 packet
+//!   passthrough should bind producer to consumer
+//!   directly, not use `PacketFIFO` at depth 0.
 //! - `BUFFERED = true` with `PAYLOAD_DEPTH >= 2` and
 //!   `PARAM_DEPTH == 0` is excluded: the param FIFO is
 //!   then the depth-1 `Buffer` (latency 1) while the
@@ -208,7 +230,7 @@
 //! pops a subset of payload pops, and buffered prefetch
 //! keeps the payload output word ahead of the param one),
 //! including malformed framing. `payload_level()` /
-//! `param_level()` queries expose the inner FIFO levels
+//! `param_level_query()` queries expose the inner FIFO levels
 //! (upstream `payload_fifo.level` / `param_fifo.level`).
 //!
 //! Reset is construction defaults / `Sim::tick_reset`:
@@ -232,6 +254,11 @@
 //! plus randomized tests against independent golden models
 //! in the test file cover the same contracts beyond the
 //! fixtures. Results are recorded in `tests/packet.rs`.
+//!
+//! `PAYLOAD_DEPTH == 0` has no replay fixture: its judge
+//! is the upstream-equation invariant above (never ready /
+//! never valid, levels 0), checked by directed and
+//! randomized tests over `PARAM_DEPTH` and `BUFFERED`.
 //!
 //! Formal sequential equivalence (yosys `equiv_induct`
 //! of ratchet-sv-emitted SV against the LiteX Verilog)
@@ -676,7 +703,8 @@ impl<
 /// valid gated on param presence. E-class. See the module
 /// documentation for inner-FIFO semantics per depth /
 /// `BUFFERED`, the phantom-packet gating, and the
-/// `PAYLOAD_DEPTH >= 1` exclusion.
+/// degenerate `PAYLOAD_DEPTH == 0` case (never ready /
+/// never valid, exactly as upstream).
 #[cl_component(synth)]
 pub struct PacketFifoCL<
     T: Copy + TraceValue + 'static,
@@ -746,10 +774,9 @@ impl<
     > PacketFifoCL<T, P, PAYLOAD_DEPTH, PARAM_DEPTH, BUFFERED>
 {
     pub fn construct() -> Self {
-        assert!(
-            PAYLOAD_DEPTH >= 1,
-            "PacketFifoCL requires PAYLOAD_DEPTH >= 1; depth 0 is a wire upstream, bind directly"
-        );
+        // PAYLOAD_DEPTH == 0 is allowed: it is the
+        // degenerate never-ready/never-valid upstream
+        // composition (see module docs), not a passthrough.
         assert!(
             !(BUFFERED && PAYLOAD_DEPTH >= 2 && PARAM_DEPTH == 0),
             "PacketFifoCL buffered payload with depth-1 param FIFO asserts valid before data upstream; excluded, see module docs"
@@ -768,6 +795,8 @@ impl<
     > PacketFifoCL<T, P, PAYLOAD_DEPTH, PARAM_DEPTH, BUFFERED>
 {
     // Sink ready = payload writable & param writable.
+    // PAYLOAD_DEPTH == 0 satisfies neither payload
+    // disjunct, so enq is never ready (module docs).
     // Depth-1 FIFOs have combinational refill ready
     // (`!valid | re`); `re` is the same-cycle transfer
     // claim, sequenced before the producer by `vis = pipe`.
@@ -793,7 +822,7 @@ impl<
             || (!BUFFERED && PAYLOAD_DEPTH >= 2 && self.pay_level > 0))
         && !self.taken.valid())]
     pub fn deq(&mut self) -> PacketBeat<T, P> {
-        let pay = if BUFFERED || PAYLOAD_DEPTH == 1 {
+        let pay = if BUFFERED || PAYLOAD_DEPTH <= 1 {
             self.pay_out_data.get()
         } else {
             self.pay_data[self.pay_head as usize].get()
@@ -826,7 +855,7 @@ impl<
         && ((self.pay_out_valid && (BUFFERED || PAYLOAD_DEPTH == 1))
             || (!BUFFERED && PAYLOAD_DEPTH >= 2 && self.pay_level > 0)))]
     pub fn peek(&self) -> PacketBeat<T, P> {
-        let pay = if BUFFERED || PAYLOAD_DEPTH == 1 {
+        let pay = if BUFFERED || PAYLOAD_DEPTH <= 1 {
             self.pay_out_data.get()
         } else {
             self.pay_data[self.pay_head as usize].get()
@@ -850,7 +879,9 @@ impl<
     /// Payload FIFO level (upstream `payload_fifo.level`).
     #[callee]
     pub fn payload_level(&self) -> u32 {
-        if PAYLOAD_DEPTH == 1 {
+        if PAYLOAD_DEPTH == 0 {
+            0
+        } else if PAYLOAD_DEPTH == 1 {
             self.pay_out_valid as u32
         } else if BUFFERED {
             self.pay_level + self.pay_out_valid as u32
@@ -902,7 +933,11 @@ impl<
             param_in = Some(beat.param);
         }
         // ---- payload FIFO ----
-        if PAYLOAD_DEPTH == 1 {
+        if PAYLOAD_DEPTH == 0 {
+            // Wire upstream, gated dead by the param FIFO:
+            // pay_we/pay_re can never fire (enq/deq never
+            // ready), so there is nothing to update.
+        } else if PAYLOAD_DEPTH == 1 {
             // Buffer (PipeValid): load on !valid | re.
             if !self.pay_out_valid || pay_re {
                 self.pay_out_valid = pay_we;

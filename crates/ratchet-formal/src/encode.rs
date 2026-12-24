@@ -41,6 +41,7 @@ use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
 use crate::ts::{Env, TransitionSystem, Var};
 use std::collections::{BTreeMap, BTreeSet};
+use syn::parse::Parser as _;
 
 #[derive(Clone, Debug, Default)]
 pub struct EncodeConfig {
@@ -58,6 +59,23 @@ pub struct EncodeConfig {
     /// External call sites per callee method (default 1),
     /// chained in program order at the schedule point.
     pub method_sites: BTreeMap<String, usize>,
+    /// Explicit ONCE action order by action index (indices are
+    /// those of `Encoded::schedule_dag` from a base encode of
+    /// the same sources/config). Validated as a legal linear
+    /// extension of the derived DAG. With `schedule_subset`,
+    /// exactly these actions execute (COMMIT skipped): the
+    /// C4 pair-commutativity encoding. Without it, this must
+    /// be a permutation of all actions.
+    pub schedule_order: Option<Vec<usize>>,
+    /// Execute only `schedule_order` actions, skipping COMMIT
+    /// (mid-tick leaf state is the symbolic pre-state).
+    pub schedule_subset: bool,
+    /// Encoder-level mutation for formal negative controls:
+    /// drop these derived schedule edges (action indices)
+    /// before ambiguity/order validation. Recorded in the
+    /// transition system's assumptions; never set by corpus
+    /// configs.
+    pub schedule_drop_edges: Vec<(usize, usize)>,
 }
 
 impl EncodeConfig {
@@ -95,6 +113,43 @@ impl EncodeConfig {
         self.method_sites.insert(k.into(), v);
         self
     }
+    pub fn schedule_order(mut self, order: Vec<usize>) -> Self {
+        self.schedule_order = Some(order);
+        self
+    }
+    pub fn schedule_subset(mut self, order: Vec<usize>) -> Self {
+        self.schedule_order = Some(order);
+        self.schedule_subset = true;
+        self
+    }
+    pub fn schedule_drop_edge(mut self, a: usize, b: usize) -> Self {
+        self.schedule_drop_edges.push((a, b));
+        self
+    }
+}
+
+/// One ONCE schedule action (callee pseudo-action or once
+/// block), as exposed for C4 schedule-invariance checking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduleAction {
+    pub index: usize,
+    pub name: String,
+    pub display: String,
+    /// "once" or "callee".
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    pub site: usize,
+}
+
+/// The derived schedule DAG plus the order this encoding
+/// executed. Edges are (before, after) action indices:
+/// next RAW + vis-generated + accepted order witnesses
+/// (minus any explicitly dropped mutation edges).
+#[derive(Clone, Debug, Default)]
+pub struct ScheduleDag {
+    pub actions: Vec<ScheduleAction>,
+    pub edges: Vec<(usize, usize)>,
+    pub order: Vec<usize>,
 }
 
 pub type EncResult<T> = Result<T, String>;
@@ -268,6 +323,74 @@ impl Val {
     }
 }
 
+/// Expand a `None` placeholder value (Option<()>, is_some
+/// leaf only) to the resolved Option<T> shape, zero-filling
+/// the don't-care value leaves. Recurses through struct /
+/// tuple / array fields so `AllocReq { data: None, .. }`
+/// carries the full leaf set of AllocReq<T>. Any other
+/// shape mismatch is left untouched for the caller's
+/// missing-leaf refusal to name.
+fn expand_none(val: &Val, ty: &Ty) -> Val {
+    match (ty, &val.ty) {
+        (Ty::Option(inner), Ty::Option(vinner)) => {
+            if **vinner == Ty::Unit {
+                let mut leaves = BTreeMap::new();
+                leaves.insert(
+                    ".is_some".to_string(),
+                    val.leaves
+                        .get(".is_some")
+                        .cloned()
+                        .unwrap_or(Expr::Bool(false)),
+                );
+                Val::zero((**inner).clone()).with_prefix(".value", &mut leaves);
+                Val { ty: ty.clone(), leaves }
+            } else {
+                let sub = val.sub(".value", (**vinner).clone());
+                let sub = expand_none(&sub, inner);
+                let mut leaves = BTreeMap::new();
+                leaves.insert(
+                    ".is_some".to_string(),
+                    val.leaves
+                        .get(".is_some")
+                        .cloned()
+                        .unwrap_or(Expr::Bool(false)),
+                );
+                sub.with_prefix(".value", &mut leaves);
+                Val { ty: ty.clone(), leaves }
+            }
+        }
+        (Ty::Struct(_, fields), Ty::Struct(_, _)) => {
+            let mut leaves = BTreeMap::new();
+            for (fname, fty) in fields {
+                let sub = val.sub(&format!(".{fname}"), fty.clone());
+                // sub() loses the value's own type; only
+                // recurse when the leaf shape is Option-like.
+                let sub = if matches!(fty, Ty::Option(_))
+                    && !sub.leaves.contains_key(".value")
+                    && sub.leaves.contains_key(".is_some")
+                {
+                    expand_none(
+                        &Val {
+                            ty: Ty::Option(Box::new(Ty::Unit)),
+                            leaves: sub.leaves.clone(),
+                        },
+                        fty,
+                    )
+                } else {
+                    sub
+                };
+                sub.with_prefix(&format!(".{fname}"), &mut leaves);
+            }
+            // Preserve auxiliary leaves.
+            for (k, v) in &val.leaves {
+                leaves.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Val { ty: ty.clone(), leaves }
+        }
+        _ => val.clone(),
+    }
+}
+
 fn zero_expr(sort: Sort) -> Expr {
     match sort {
         Sort::Bool => Expr::Bool(false),
@@ -351,6 +474,12 @@ struct World {
     enums: BTreeMap<String, EnumDef>,
     fns: Vec<FnDef>,
     consts: BTreeMap<String, syn::Expr>,
+    /// `#[cl_interface]` contracts (§3 API/impl): interface name ->
+    /// (type params, methods (name, arg types, ret type)). A
+    /// contract caller encodes as Caller<Arg, Ret>; the bound is
+    /// the assume/guarantee boundary checked at elaboration, not
+    /// re-proved here.
+    interfaces: BTreeMap<String, (Vec<String>, Vec<(String, Vec<syn::Type>, syn::Type)>)>,
 }
 
 fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
@@ -434,6 +563,34 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     variants,
                     variant_fields,
                 });
+            }
+            syn::Item::Trait(t)
+                if t.attrs.iter().any(|a| attr_name(a) == "cl_interface") =>
+            {
+                let (tp, _) = generic_names(&t.generics);
+                let mut methods = Vec::new();
+                for it in &t.items {
+                    if let syn::TraitItem::Fn(m) = it {
+                        let args: Vec<syn::Type> = m
+                            .sig
+                            .inputs
+                            .iter()
+                            .filter_map(|a| match a {
+                                syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let ret: syn::Type = match &m.sig.output {
+                            syn::ReturnType::Default => syn::parse_quote!(()),
+                            syn::ReturnType::Type(_, ty) => (**ty).clone(),
+                        };
+                        methods.push((m.sig.ident.to_string(), args, ret));
+                    }
+                }
+                world
+                    .interfaces
+                    .entry(t.ident.to_string())
+                    .or_insert((tp, methods));
             }
             syn::Item::Fn(f) => {
                 let (tp, cp) = generic_names(&f.sig.generics);
@@ -750,6 +907,15 @@ fn resolve_ty(
                         .ok_or("Poison without type argument")?;
                     resolve_ty(inner, cfg, subst, world)?
                 }
+                // Const<T> (§1): an elaboration constant; encodes
+                // as its inner type with the config value, exactly
+                // as the plain config field it was minted from.
+                "Const" => {
+                    let inner = type_args
+                        .first()
+                        .ok_or("Const without type argument")?;
+                    resolve_ty(inner, cfg, subst, world)?
+                }
                 _ => {
                     if let Some(def) = world.structs.get(&name) {
                         let mut sub = subst.clone();
@@ -870,12 +1036,19 @@ fn infer_subst(
                 if let (Some(syn::GenericArgument::Type(t)), Ty::Option(inner)) =
                     (args.first(), arg)
                 {
-                    infer_subst(t, inner, cfg, subst, world);
+                    // `None` placeholder: Option<()> carries no
+                    // payload type information.
+                    if **inner != Ty::Unit {
+                        infer_subst(t, inner, cfg, subst, world);
+                    }
                 }
             }
             _ => {
                 if args.is_empty() && p.path.segments.len() == 1 {
-                    // Bare type parameter.
+                    // Bare type parameter: a unit value binds
+                    // () (e.g. PacketBeat param: ()); the None
+                    // placeholder is Option<()> and is skipped
+                    // in the Option arm above, not here.
                     subst.types.entry(name).or_insert_with(|| arg.clone());
                     return;
                 }
@@ -932,6 +1105,24 @@ enum FieldKind {
     Caller { arg: Ty, ret: Ty, family: Option<usize> },
     /// Plain field: config-specialized value type if known.
     Plain { ty: Option<Ty> },
+    /// Probe field (probe layers): observation only, excluded
+    /// from the transition system — no state variable, no
+    /// schedule touch, no property leaf. Referencing it in a
+    /// body/property is a named refusal (checked code may not
+    /// read probes; the macro/driver layers reject it first).
+    /// An `rw` probe (force/release Q7) is excluded likewise:
+    /// force is a testbench action, not modeled as an input;
+    /// proofs are stated under no-force (named exclusion).
+    Probe { ty: Ty, rw: bool },
+    /// Ghost field (Tier 2 ghost state): formal-only history
+    /// state. Encoded as extra boundary-state leaves with
+    /// init from its default and updates only through
+    /// `ghost!(self.<field> = ..)` statements at their
+    /// program points; readable in contracts/invariants/
+    /// properties and by the test harness, never by model
+    /// code (a read outside `ghost!` refuses by name), and
+    /// excluded from SV/FST/KDB by the other layers.
+    Ghost { ty: Ty },
 }
 
 #[derive(Clone)]
@@ -965,6 +1156,16 @@ struct Method {
     /// callee methods only; lowered in encode().
     requires: Option<syn::Expr>,
     ensures: Option<syn::Expr>,
+    /// Tier 2 totality markers: `#[never_panics]` /
+    /// `#[total]` on callee/once/commit methods. `total`
+    /// implies `never_panics` plus the bounded-loop census.
+    never_panics: bool,
+    total: bool,
+    /// Tier 2 axiom contract: `#[axiom]` /
+    /// `#[axiom(name = "...")]` on a callee with ensures.
+    /// Outer None = no axiom; inner None = default listing
+    /// name (`<component>.<method>`).
+    axiom: Option<Option<String>>,
     /// False for plain methods whose signature is outside the
     /// subset (constructors returning Self, Sim arguments):
     /// they are never inlined; calling one refuses by name.
@@ -991,6 +1192,8 @@ struct Component {
     /// from the CompHandle type), applied while lowering
     /// that instance's method bodies.
     instance_substs: BTreeMap<String, Subst>,
+    /// Tier 1 `#[spec]` predicate helpers from the source set.
+    specs: crate::spec::SpecRegistry,
 }
 
 pub struct Encoded {
@@ -1008,6 +1211,57 @@ pub struct Encoded {
     /// Per-external-action callee summaries (call-point
     /// snapshots, readiness formula) for contract discharge.
     pub methods: Vec<MethodSummary>,
+    /// Derived schedule DAG + executed order (C4).
+    pub schedule_dag: ScheduleDag,
+    /// Tier 2 ghost state leaves (boundary leaf names):
+    /// formal-only history with no SV/FST/KDB counterpart.
+    /// Refinement/monitor binding excludes/refuses these by
+    /// name; they are never design-observable.
+    pub ghost_leaves: Vec<String>,
+    /// Tier 2 totality attribution: per-action fault
+    /// predicates (every obligation class raised while
+    /// lowering that action, including inlined helpers and
+    /// bound callees, plus `call-fault` attempt-and-not-ready
+    /// terms) and the bounded-loop census recorded for the
+    /// action. The whole-tick obligation set in
+    /// `ts.obligations` is unchanged; this is the per-action
+    /// projection `#[never_panics]`/`#[total]` discharge
+    /// reads.
+    pub action_faults: Vec<ActionFaults>,
+}
+
+/// One action's (callee site / once / commit) fault
+/// attribution and loop census (Tier 2 totality).
+#[derive(Clone, Debug)]
+pub struct ActionFaults {
+    /// Method name as in `Contract::method`
+    /// (`instance.method` in a hierarchy encoding).
+    pub method: String,
+    /// Action base (`enq`, `recv_0`, once/commit name).
+    pub base: String,
+    /// Display name (`Component.method` /
+    /// `instance.method`).
+    pub action: String,
+    /// "callee" | "once" | "commit".
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    /// (class, bad) fault terms raised in this action.
+    /// Classes are the obligation classes (overflow,
+    /// div-zero, slot-lifecycle, assert, ...) plus
+    /// `call-fault` (a `call` attempt while downstream is
+    /// not ready) and `guard-*` readiness-evaluation faults.
+    pub faults: Vec<(String, Expr)>,
+    /// Tick legality constraints this action's own `call`
+    /// sites contributed (`attempt => ok`). Never-panics
+    /// discharge excludes exactly these, so the call fault
+    /// is proved, not assumed by legality.
+    pub call_constraints: Vec<Expr>,
+    /// Bounded-loop census entries recorded while lowering
+    /// this action (`bounded: ...` / `unbounded: ...`).
+    /// An unbounded entry in a `#[total]` action refuses at
+    /// encode time by name, so a total action's census is
+    /// all-bounded by construction.
+    pub loops: Vec<String>,
 }
 
 /// One textual caller-field site (per family element when
@@ -1018,6 +1272,10 @@ pub struct Encoded {
 /// do not appear here; only environment sites do.
 #[derive(Clone, Debug)]
 pub struct CallerSite {
+    /// Display name of the ONCE action containing the site
+    /// (stable identity across schedule orders; `site`
+    /// numbering itself is lowering-order dependent).
+    pub action: String,
     pub field: String,
     pub site: usize,
     pub op: String,
@@ -1131,6 +1389,7 @@ fn parse_component(
             }
         }
     }
+    let specs = crate::spec::parse_specs(&files)?;
     let subst = Subst::default();
     let mut fields = None;
     let mut methods = Vec::new();
@@ -1145,16 +1404,16 @@ fn parse_component(
                     for a in &s.attrs {
                         match attr_name(a).as_str() {
                             "invariant" => {
-                                invariant = Some(crate::prop::parse_prop_attr(a)?);
+                                invariant = Some(crate::prop::parse_prop_attr_with_specs(a, &specs)?);
                             }
                             "assert_prop" => {
-                                props.push(crate::prop::parse_named_prop_attr(a)?)
+                                props.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             "assume_prop" => {
-                                assumes.push(crate::prop::parse_named_prop_attr(a)?)
+                                assumes.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             "cover_prop" => {
-                                covers.push(crate::prop::parse_named_prop_attr(a)?)
+                                covers.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             _ => {}
                         }
@@ -1205,6 +1464,7 @@ fn parse_component(
             forwarded: BTreeMap::new(),
             instances: Vec::new(),
             instance_substs: BTreeMap::new(),
+            specs,
         },
         world,
     ))
@@ -1525,6 +1785,7 @@ fn parse_hierarchy(
 ) -> EncResult<Component> {
     let top = find_struct(files, &cfg.component)
         .ok_or_else(|| format!("component {} not found", cfg.component))?;
+    let specs = crate::spec::parse_specs(files)?;
     let mut invariant = None;
     let mut props = Vec::new();
     let mut assumes = Vec::new();
@@ -1532,9 +1793,9 @@ fn parse_hierarchy(
     for a in &top.attrs {
         match attr_name(a).as_str() {
             "invariant" => invariant = Some(crate::prop::parse_prop_attr(a)?),
-            "assert_prop" => props.push(crate::prop::parse_named_prop_attr(a)?),
-            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr(a)?),
-            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr(a)?),
+            "assert_prop" => props.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
+            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
+            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
             _ => {}
         }
     }
@@ -1821,6 +2082,7 @@ fn parse_hierarchy(
         forwarded,
         instances: instances.iter().map(|(n, _)| n.clone()).collect(),
         instance_substs,
+        specs,
     })
 }
 
@@ -1835,6 +2097,7 @@ fn parse_field(
     let mut vis = None;
     let mut default = None;
     let mut uninit = false;
+    let mut probe_rw = false;
     for a in &f.attrs {
         match attr_name(a).as_str() {
             "state" => {
@@ -1865,6 +2128,33 @@ fn parse_field(
             }
             "next" => class = "next",
             "caller" => class = "caller",
+            "ghost" => {
+                class = "ghost";
+                if let syn::Meta::List(l) = &a.meta {
+                    let toks: Vec<_> = l.tokens.clone().into_iter().collect();
+                    if let Some(pos) = toks.iter().position(|t| {
+                        matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
+                    }) {
+                        let rhs: proc_macro2::TokenStream =
+                            toks[pos + 1..].iter().cloned().collect();
+                        default = Some(
+                            syn::parse2::<syn::Expr>(rhs)
+                                .map_err(|e| format!("field {name} ghost default: {e}"))?,
+                        );
+                    }
+                }
+            }
+            "probe" => {
+                class = "probe";
+                if let syn::Meta::List(l) = &a.meta {
+                    // Bare `rw` flag token (force/release Q7);
+                    // `rw` as a substring of layer/expr text must
+                    // not count, so match whole ident tokens.
+                    probe_rw = l.tokens.clone().into_iter().any(|t| {
+                        matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "rw")
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -1900,6 +2190,40 @@ fn parse_field(
             FieldKind::Next { ty: resolve_ty(inner, cfg, subst, world)? }
         }
         "caller" => parse_caller_field(&name, &f.ty, cfg, subst, world)?,
+        "ghost" => {
+            if default.is_none() {
+                return err(format!(
+                    "field {name}: #[ghost] requires default = <expr> (the ghost init value; named refusal)"
+                ));
+            }
+            let text = ty_text(&f.ty);
+            if text.contains("CompHandle")
+                || text.contains("Caller")
+                || text.contains("Pending")
+                || text.contains("Next<")
+                || text.contains("Probe")
+                || text.contains("Poison")
+            {
+                return err(format!(
+                    "field {name}: ghost type `{text}` is wiring/slot/probe storage, not ghost data (named refusal)"
+                ));
+            }
+            FieldKind::Ghost {
+                ty: resolve_ty(&f.ty, cfg, subst, world)?,
+            }
+        }
+        "probe" => {
+            let (outer, tys, _) = generic_parts(&f.ty)
+                .ok_or_else(|| format!("field {name}: probe type"))?;
+            if outer != "Probe" {
+                return err(format!("field {name}: expected Probe<T>, got {outer}"));
+            }
+            let inner = tys.first().ok_or("Probe without type argument")?;
+            FieldKind::Probe {
+                ty: resolve_ty(inner, cfg, subst, world)?,
+                rw: probe_rw,
+            }
+        }
         _ => {
             // Plain field: hierarchy handles refuse by name;
             // config-specialized values are supported.
@@ -1996,6 +2320,62 @@ fn parse_pending_field(
     }
 }
 
+fn contract_arg_ret(
+    marker: &syn::Type,
+    cfg: &EncodeConfig,
+    subst: &Subst,
+    world: &World,
+) -> EncResult<(Ty, Ty)> {
+    let segs: Vec<String> = match marker {
+        syn::Type::Path(p) => p.path.segments.iter().map(|s| s.ident.to_string()).collect(),
+        _ => return err("ContractCaller marker must be a type path (§3 API/impl)"),
+    };
+    let (_, marker_args, _) = generic_parts(marker).unwrap_or_default();
+    let camel = |m: &str| -> String {
+        m.split('_')
+            .filter(|x| !x.is_empty())
+            .map(|x| {
+                let mut c = x.chars();
+                match c.next() {
+                    Some(f) => f.to_ascii_uppercase().to_string() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect()
+    };
+    for (iname, (tparams, methods)) in &world.interfaces {
+        for (mname, margs, mret) in methods {
+            let flat = format!("{iname}{}", camel(mname));
+            let last = segs.last().cloned().unwrap_or_default();
+            if last != flat && !(segs.len() >= 2 && last == camel(mname)) {
+                continue;
+            }
+            let mut sub = subst.clone();
+            for (i, tp) in tparams.iter().enumerate() {
+                if let Some(a) = marker_args.get(i) {
+                    sub.types.insert(tp.clone(), resolve_ty(a, cfg, subst, world)?);
+                }
+            }
+            let arg = match margs.len() {
+                0 => Ty::Unit,
+                1 => resolve_ty(&margs[0], cfg, &sub, world)?,
+                _ => Ty::Tuple(
+                    margs
+                        .iter()
+                        .map(|a| resolve_ty(a, cfg, &sub, world))
+                        .collect::<EncResult<Vec<_>>>()?,
+                ),
+            };
+            let ret = resolve_ty(mret, cfg, &sub, world)?;
+            return Ok((arg, ret));
+        }
+    }
+    err(format!(
+        "ContractCaller marker `{}` does not resolve to a #[cl_interface] method in the source set (§3 API/impl)",
+        segs.join("::")
+    ))
+}
+
 fn parse_caller_field(
     name: &str,
     ty: &syn::Type,
@@ -2024,9 +2404,19 @@ fn parse_caller_field(
     };
     let (outer, tys, _) = generic_parts(&inner_ty)
         .ok_or_else(|| format!("field {name}: caller type"))?;
+    if outer == "ContractCaller" {
+        // Contract-typed caller (§3 API/impl): arg/ret from the
+        // interface declaration; encodes as Caller<Arg, Ret>.
+        let marker = tys
+            .first()
+            .ok_or_else(|| format!("field {name}: ContractCaller<Marker> needs a marker"))?;
+        let (arg, ret) = contract_arg_ret(marker, cfg, subst, world)
+            .map_err(|e| format!("field {name}: {e}"))?;
+        return Ok(FieldKind::Caller { arg, ret, family });
+    }
     if outer != "Caller" {
         return err(format!(
-            "field {name}: expected Caller<A,R>, got {outer} (named refusal)"
+            "field {name}: expected Caller<A,R> or ContractCaller<Marker>, got {outer} (named refusal)"
         ));
     }
     let arg = match tys.first() {
@@ -2049,6 +2439,9 @@ fn parse_method(
     let mut kind = MethodKind::Plain;
     let mut requires = None;
     let mut ensures = None;
+    let mut never_panics = false;
+    let mut total = false;
+    let mut axiom: Option<Option<String>> = None;
     let mut guard = None;
     let mut vis = None;
     let mut family = false;
@@ -2103,6 +2496,78 @@ fn parse_method(
             }
             "once" => kind = MethodKind::Once,
             "commit" => kind = MethodKind::Commit,
+            "never_panics" | "total" => {
+                let flag = if attr_name(a) == "total" {
+                    &mut total
+                } else {
+                    &mut never_panics
+                };
+                if *flag {
+                    return err(format!(
+                        "method {}: duplicate #[{}] attribute (named refusal)",
+                        m.sig.ident,
+                        attr_name(a)
+                    ));
+                }
+                if !matches!(a.meta, syn::Meta::Path(_)) {
+                    return err(format!(
+                        "method {}: #[{}] takes no arguments (named refusal)",
+                        m.sig.ident,
+                        attr_name(a)
+                    ));
+                }
+                *flag = true;
+            }
+            "axiom" => {
+                if axiom.is_some() {
+                    return err(format!(
+                        "method {}: duplicate #[axiom] attribute (named refusal)",
+                        m.sig.ident
+                    ));
+                }
+                axiom = Some(match &a.meta {
+                    syn::Meta::Path(_) => None,
+                    syn::Meta::List(l) => {
+                        let nv: syn::MetaNameValue =
+                            syn::parse2(l.tokens.clone()).map_err(|_| {
+                                format!(
+                                    "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                                    m.sig.ident
+                                )
+                            })?;
+                        if !nv.path.is_ident("name") {
+                            return err(format!(
+                                "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                                m.sig.ident
+                            ));
+                        }
+                        let name = match &nv.value {
+                            syn::Expr::Lit(el) => match &el.lit {
+                                syn::Lit::Str(s) => s.value(),
+                                _ => String::new(),
+                            },
+                            _ => String::new(),
+                        };
+                        if name.is_empty()
+                            || !name.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+                            })
+                        {
+                            return err(format!(
+                                "method {}: #[axiom(name = ...)] name `{name}` is not a flat listing name (ASCII alphanumeric, `_`, `-`, `.`; named refusal)",
+                                m.sig.ident
+                            ));
+                        }
+                        Some(name)
+                    }
+                    _ => {
+                        return err(format!(
+                            "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                            m.sig.ident
+                        ))
+                    }
+                });
+            }
             "requires" | "ensures" => {
                 let slot = if attr_name(a) == "requires" {
                     &mut requires
@@ -2180,12 +2645,32 @@ fn parse_method(
             }
         },
     };
+    if axiom.is_some() && kind != MethodKind::Callee {
+        return err(format!(
+            "method {}: #[axiom] contracts apply to #[callee] methods only (named refusal)",
+            m.sig.ident
+        ));
+    }
     if (requires.is_some() || ensures.is_some()) && kind != MethodKind::Callee {
         return err(format!(
             "method {}: #[requires]/#[ensures] contracts apply to #[callee] methods only (named refusal)",
             m.sig.ident
         ));
     }
+    if (never_panics || total) && kind == MethodKind::Plain {
+        return err(format!(
+            "method {}: #[never_panics]/#[total] apply to #[callee]/#[once]/#[commit] methods only, not pure helpers (named refusal)",
+            m.sig.ident
+        ));
+    }
+    if axiom.is_some() && ensures.is_none() {
+        return err(format!(
+            "method {}: #[axiom] needs an #[ensures] predicate to assume (named refusal)",
+            m.sig.ident
+        ));
+    }
+    // #[total] is never_panics plus the bounded-loop census.
+    let never_panics = never_panics || total;
     Ok(Method {
         name: m.sig.ident.to_string(),
         kind,
@@ -2198,6 +2683,9 @@ fn parse_method(
         block: m.block.clone(),
         requires,
         ensures,
+        never_panics,
+        total,
+        axiom,
         usable,
     })
 }
@@ -2393,6 +2881,16 @@ impl<'a> Scanner<'a> {
                 }
             }
             syn::Stmt::Expr(e, _) => self.scan_expr(e, sum),
+            syn::Stmt::Macro(m) => {
+                // assert!(...) as a statement: scan its
+                // expression list (caller calls inside
+                // assert! carry schedule touches).
+                let e = syn::Expr::Macro(syn::ExprMacro {
+                    attrs: Vec::new(),
+                    mac: m.mac.clone(),
+                });
+                self.scan_expr(&e, sum);
+            }
             _ => {}
         }
     }
@@ -2687,8 +3185,27 @@ impl<'a> Scanner<'a> {
             }
             syn::Expr::Let(l) => self.scan_expr(&l.expr, sum),
             syn::Expr::Macro(m) => {
+                // ghost!(..) updates carry no schedule touches:
+                // ghost state is a sink, its RHS reads charge
+                // nothing (like a probe expression).
+                if m.mac.path.segments.last().is_some_and(|seg| seg.ident == "ghost") {
+                    return;
+                }
+                // assert!(expr, "msg") and friends: the token
+                // stream is a comma-separated expression list,
+                // not a single expression. Missing these
+                // touches drops caller-call effects (e.g. a
+                // redirect set inside assert!) from schedule
+                // derivation.
                 if let Ok(e) = syn::parse2::<syn::Expr>(m.mac.tokens.clone()) {
                     self.scan_expr(&e, sum);
+                } else if let Ok(list) =
+                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                        .parse2(m.mac.tokens.clone())
+                {
+                    for e in &list {
+                        self.scan_expr(e, sum);
+                    }
                 }
             }
             _ => {}
@@ -2986,6 +3503,9 @@ impl<'a> RdyWalk<'a> {
                 }
             }
             syn::Expr::Macro(m) => {
+                if m.mac.path.segments.last().is_some_and(|seg| seg.ident == "ghost") {
+                    return;
+                }
                 if let Ok(e) = syn::parse2::<syn::Expr>(m.mac.tokens.clone()) {
                     self.walk_expr(&e, dominating);
                 }
@@ -3064,11 +3584,28 @@ struct Lower<'a> {
     loop_flags: Vec<(Expr, Expr)>, // (break, continue) taken conds
     caller_sites: BTreeMap<String, usize>,
     caller_site_records: Vec<CallerSite>,
+    current_action: String,
     call_counter: usize,
     helper_depth: usize,
     oblig_prefix: String,
     suppress_obligations: bool,
     in_guard: bool,
+    /// Inside a `ghost!(..)` update RHS: ghost fields are
+    /// readable there (and only there, in model code).
+    in_ghost: bool,
+    /// Tier 2 totality attribution: key of the action
+    /// currently lowering (callee base / once / commit
+    /// name); empty outside actions (COMMIT clearing,
+    /// config specialization).
+    fault_action: String,
+    action_faults: BTreeMap<String, Vec<(String, Expr)>>,
+    action_call_constraints: BTreeMap<String, Vec<Expr>>,
+    action_loops: BTreeMap<String, Vec<String>>,
+    /// `#[total]` methods whose bodies are currently
+    /// lowering (the action itself, plus any bound callee
+    /// inlined into it): an unbounded loop inside refuses
+    /// by name against the innermost total context.
+    total_context: Vec<String>,
 }
 
 impl<'a> Lower<'a> {
@@ -3085,7 +3622,58 @@ impl<'a> Lower<'a> {
             return;
         }
         let name = format!("{}{}", self.oblig_prefix, class);
+        // Tier 2 totality: the same fault term is attributed
+        // to the action lowering it (inlined helpers and
+        // bound callees charge to the containing action).
+        if !self.fault_action.is_empty() {
+            self.action_faults
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push((name.clone(), bad.clone()));
+        }
         self.obligations.entry(name).or_default().push(bad);
+    }
+
+    /// Record a `call` readiness fault for the containing
+    /// action: attempting a must-call while downstream is
+    /// not ready. This is not a whole-tick obligation (tick
+    /// legality already constrains attempt => ok); it is
+    /// the per-action term `#[never_panics]` discharge
+    /// proves, excluding the action's own call constraints.
+    fn call_fault(&mut self, cond: &Expr, ok: &Expr) {
+        if self.suppress_obligations || self.fault_action.is_empty() {
+            return;
+        }
+        let bad = Expr::and(vec![cond.clone(), ok.clone().not()]);
+        if !matches!(bad, Expr::Bool(false)) {
+            self.action_faults
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push(("call-fault".to_string(), bad));
+        }
+        self.action_call_constraints
+            .entry(self.fault_action.clone())
+            .or_default()
+            .push(Expr::implies(cond.clone(), ok.clone()));
+    }
+
+    fn record_loop(&mut self, entry: String) {
+        if !self.fault_action.is_empty() {
+            self.action_loops
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push(entry);
+        }
+    }
+
+    /// Named refusal for an unbounded/data-dependent loop
+    /// inside a `#[total]` body, if one is lowering.
+    fn total_loop_refusal(&self, what: &str) -> Option<String> {
+        self.total_context.last().map(|ctx| {
+            format!(
+                "method {ctx}: #[total] body contains {what}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)"
+            )
+        })
     }
 
     fn field(&self, name: &str) -> EncResult<&'a Field> {
@@ -3789,6 +4377,12 @@ impl<'a> Lower<'a> {
             }
         }
         self.prefix = format!("__bind{}_", self.call_counter);
+        // A bound callee marked #[total] keeps its loop
+        // census wherever its body is inlined.
+        let pushed_total = m.total;
+        if pushed_total {
+            self.total_context.push(callee_name.to_string());
+        }
         if let Some(fp) = &m.family_param {
             let v = Val::scalar(
                 Ty::Int { width: 64, signed: false, bits: false },
@@ -3816,6 +4410,7 @@ impl<'a> Lower<'a> {
                         "caller-bound-try-call"
                     });
                     if op == "call" {
+                        self.call_fault(cond, &ok);
                         self.constraints
                             .push(Expr::implies(cond.clone(), ok.clone()));
                     }
@@ -3856,6 +4451,9 @@ impl<'a> Lower<'a> {
         self.ret_val = saved_ret;
         self.ret_ty = saved_ret_ty;
         self.subst = saved_subst;
+        if pushed_total {
+            self.total_context.pop();
+        }
         result
     }
 
@@ -3943,6 +4541,7 @@ impl<'a> Lower<'a> {
                 None => Vec::new(),
             };
             self.caller_site_records.push(CallerSite {
+                action: self.current_action.clone(),
                 field: field.to_string(),
                 site,
                 op: op.to_string(),
@@ -4003,6 +4602,9 @@ impl<'a> Lower<'a> {
                 self.shape("caller-call-site");
                 // Environment assumption: a must-call site is
                 // only executed when downstream is ready.
+                // The readiness fault itself is recorded per
+                // action for #[never_panics] discharge.
+                self.call_fault(cond, &ok);
                 self.constraints
                     .push(Expr::implies(cond.clone(), ok));
                 Ok(ret)
@@ -4199,7 +4801,7 @@ impl<'a> Lower<'a> {
             "add" => {
                 if signed {
                     let ext = Expr::add(a.clone().sext(width + 1), b.clone().sext(width + 1));
-                    let lo = Expr::bv(1u128 << width, width + 1); // -2^(w-1) in w+1 bits
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(width + 1);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, width + 1);
                     Expr::or(vec![
                         Expr::slt(ext.clone(), lo),
@@ -4212,7 +4814,7 @@ impl<'a> Lower<'a> {
             "sub" => {
                 if signed {
                     let ext = Expr::sub(a.clone().sext(width + 1), b.clone().sext(width + 1));
-                    let lo = Expr::bv(1u128 << width, width + 1);
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(width + 1);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, width + 1);
                     Expr::or(vec![
                         Expr::slt(ext.clone(), lo),
@@ -4226,9 +4828,10 @@ impl<'a> Lower<'a> {
                 if signed {
                     let w2 = width * 2;
                     let ext = Expr::mul(a.clone().sext(w2), b.clone().sext(w2));
-                    let lo = Expr::bv((1u128 << (w2 - 1)) + (1u128 << (width - 1)), w2);
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(w2);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, w2);
-                    // lo encodes -2^(w-1); careful when width=128 (w2=256 unsupported)
+                    // lo is MIN sign-extended; width>=64 keeps
+                    // the named no-obligation form below.
                     if width >= 64 {
                         Expr::Bool(false)
                     } else {
@@ -4780,7 +5383,21 @@ impl<'a> Lower<'a> {
         if a.ty == Ty::Unit && b.ty == Ty::Unit {
             return Val::unit();
         }
-        let ty = if a.ty == Ty::Unit { b.ty.clone() } else { a.ty.clone() };
+        // The wider type wins: a `None` placeholder
+        // (Option<()>, is_some leaf only) merged with
+        // Option<T> must not shrink the result to
+        // Option<()> and drop the value leaf (find_free's
+        // `return Some(idx)` merged with tail `None` made
+        // the bound idx a unit, silently zero-filled at
+        // the AllocReq literal).
+        let ty = match (&a.ty, &b.ty) {
+            (Ty::Unit, _) => b.ty.clone(),
+            (_, Ty::Unit) => a.ty.clone(),
+            (Ty::Option(x), Ty::Option(_)) if **x == Ty::Unit => {
+                b.ty.clone()
+            }
+            _ => a.ty.clone(),
+        };
         let mut spec = Vec::new();
         ty.leaves(&mut spec);
         let leaves = spec
@@ -5104,6 +5721,19 @@ impl<'a> Lower<'a> {
                     FieldKind::Caller { .. } => err(format!(
                         "bare #[caller] field {member} read outside formal subset (named refusal)"
                     )),
+                    FieldKind::Probe { .. } => err(format!(
+                        "probe field {member} read in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
+                    )),
+                    FieldKind::Ghost { ty } => {
+                        if self.in_ghost {
+                            self.shape("ghost-read");
+                            Ok(self.read_leaves(&member, ty))
+                        } else {
+                            err(format!(
+                                "ghost field {member} read in model code (Tier 2 ghost state): ghost state is readable only in ghost!(..) updates, contracts, invariants, properties, and the test harness, never by design logic (named refusal)"
+                            ))
+                        }
+                    }
                 };
             }
         }
@@ -5342,14 +5972,80 @@ impl<'a> Lower<'a> {
             .map(|seg| seg.ident.to_string())
             .unwrap_or_default();
         self.shape("struct-value");
-        // Resolve struct type (generic args from path).
+        // Evaluate field values first: a bare struct literal
+        // (`PacketBeat { payload: self.chunks, .. }`) carries
+        // no generic arguments, so the struct's type
+        // parameters must be inferred from the field values
+        // exactly as Rust infers them. Resolving the bare
+        // path alone substitutes same-named component/config
+        // parameters (payload: T -> u64), producing a value
+        // whose type drops the array leaves on any local
+        // round-trip (PackCL deq returning None chunks in the
+        // reference encoding while peek, inline, was right).
+        let mut field_vals: Vec<(String, Val)> = Vec::new();
+        for f in &s.fields {
+            let fname = match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            };
+            let v = self.expr(&f.expr, cond)?;
+            field_vals.push((fname, v));
+        }
+        let rest_base = match &s.rest {
+            Some(rest) => Some(self.expr(rest, cond)?),
+            None => None,
+        };
+        let mut subst = self.subst.clone();
+        if let Some(def) = self.world.structs.get(&name).cloned() {
+            let mut inferred = Subst::default();
+            for (fname, v) in &field_vals {
+                if let Some((_, fty)) =
+                    def.fields.iter().find(|(n, _)| n == fname)
+                {
+                    infer_subst(fty, &v.ty, self.cfg, &mut inferred, self.world);
+                }
+            }
+            if let Some(base) = &rest_base {
+                if let Ty::Struct(_, bfields) = &base.ty {
+                    for (fname, fty) in &def.fields {
+                        if let Some((_, aty)) =
+                            bfields.iter().find(|(n, _)| n == fname)
+                        {
+                            infer_subst(
+                                fty,
+                                aty,
+                                self.cfg,
+                                &mut inferred,
+                                self.world,
+                            );
+                        }
+                    }
+                }
+            }
+            // Inferred bindings for the struct's own parameters
+            // override same-named ambient substitutions;
+            // explicit generic arguments in the path still win
+            // inside resolve_ty.
+            for tp in &def.type_params {
+                if let Some(t) = inferred.types.get(tp) {
+                    subst.types.insert(tp.clone(), t.clone());
+                }
+            }
+            for cp in &def.const_params {
+                if let Some(v) = inferred.consts.get(cp) {
+                    subst.consts.insert(cp.clone(), *v);
+                }
+            }
+        }
+        // Resolve struct type (generic args from path, else
+        // inferred from field values above).
         let ty = resolve_ty(
             &syn::Type::Path(syn::TypePath {
                 qself: None,
                 path: s.path.clone(),
             }),
             self.cfg,
-            &self.subst,
+            &subst,
             self.world,
         )?;
         let fields = match &ty {
@@ -5358,17 +6054,15 @@ impl<'a> Lower<'a> {
         };
         let mut leaves = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        for f in &s.fields {
-            let fname = match &f.member {
-                syn::Member::Named(id) => id.to_string(),
-                syn::Member::Unnamed(i) => i.index.to_string(),
-            };
-            let v = self.expr(&f.expr, cond)?;
+        for (fname, v) in &field_vals {
             seen.insert(fname.clone());
+            let v = match fields.iter().find(|(n, _)| n == fname) {
+                Some((_, fty)) => expand_none(v, fty),
+                None => v.clone(),
+            };
             v.with_prefix(&format!(".{fname}"), &mut leaves);
         }
-        if let Some(rest) = &s.rest {
-            let base = self.expr(rest, cond)?;
+        if let Some(base) = &rest_base {
             for (fname, _) in &fields {
                 if !seen.contains(fname) {
                     let sub = base.sub(
@@ -5384,15 +6078,227 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        // Fill any missing leaves with zero (shorthand forms
-        // are covered above; missing = encoder gap, zero is
-        // the documented default only for ..rest).
+        // Every leaf of the resolved type must be present.
+        // A missing leaf means the resolved type is not the
+        // value's type (generic inference gap); zero-filling
+        // here silently encoded a wrong value, so refuse by
+        // name instead. Extra leaves are retained: operand
+        // merging carries auxiliary leaves (e.g. drain
+        // `.len`) that spec-keyed consumers ignore.
         let mut spec = Vec::new();
         ty.leaves(&mut spec);
-        for (suffix, sort) in spec {
-            leaves.entry(suffix).or_insert_with(|| zero_expr(sort));
+        let missing: Vec<&str> = spec
+            .iter()
+            .map(|(suffix, _)| suffix.as_str())
+            .filter(|suffix| !leaves.contains_key(*suffix))
+            .collect();
+        if !missing.is_empty() {
+            let field_desc: Vec<String> = field_vals
+                .iter()
+                .map(|(fname, v)| {
+                    format!(
+                        "{fname}: {} leaves {:?}",
+                        v.ty.describe(),
+                        v.leaves.keys().collect::<Vec<_>>()
+                    )
+                })
+                .collect();
+            return err(format!(
+                "struct literal {name}: leaves {missing:?} of resolved type {} missing from field values [{field_desc:?}] (named refusal)",
+                ty.describe()
+            ));
         }
         Ok(Val { ty, leaves })
+    }
+
+    /// Tier 2 ghost update lowering: `ghost!(self.<ghost>
+    /// = expr)` and compound `+=`/`-=`/`*=`. The target must
+    /// be a whole `#[ghost]` field; the RHS is a pure
+    /// expression over ghost/state/plain reads, slot/batch
+    /// queries, locals, and arguments — interface calls and
+    /// slot mutations inside `ghost!` refuse by name, since
+    /// a ghost update must not move design state or the
+    /// schedule. Binding is the program point: RHS values
+    /// are the SSA values current here, the write lands
+    /// under the enclosing condition.
+    fn ghost_update(&mut self, inner: &syn::Expr, cond: &Expr) -> EncResult<()> {
+        fn rhs_purity(e: &syn::Expr) -> Result<(), String> {
+            match e {
+                syn::Expr::MethodCall(mc) => {
+                    let mname = mc.method.to_string();
+                    if matches!(
+                        mname.as_str(),
+                        "call" | "try_call" | "rdy" | "set" | "consume"
+                        | "try_consume" | "push" | "drain" | "clear"
+                        | "take" | "peek_mut"
+                    ) {
+                        return Err(format!(
+                            "ghost! update RHS calls .{mname}() (Tier 2 ghost state): a ghost update is a pure expression and must not move design state, call an interface, or consume a slot (named refusal)"
+                        ));
+                    }
+                    rhs_purity(&mc.receiver)?;
+                    for a in &mc.args {
+                        rhs_purity(a)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Assign(_) => Err(
+                    "ghost! update RHS contains an assignment (Tier 2 ghost state; named refusal)"
+                        .to_string(),
+                ),
+                syn::Expr::Binary(b) => {
+                    if matches!(
+                        b.op,
+                        syn::BinOp::AddAssign(_)
+                            | syn::BinOp::SubAssign(_)
+                            | syn::BinOp::MulAssign(_)
+                            | syn::BinOp::DivAssign(_)
+                            | syn::BinOp::RemAssign(_)
+                    ) {
+                        return Err(
+                            "ghost! update RHS contains a compound assignment (Tier 2 ghost state; named refusal)"
+                                .to_string(),
+                        );
+                    }
+                    rhs_purity(&b.left)?;
+                    rhs_purity(&b.right)
+                }
+                syn::Expr::Unary(u) => rhs_purity(&u.expr),
+                syn::Expr::Paren(p) => rhs_purity(&p.expr),
+                syn::Expr::Group(g) => rhs_purity(&g.expr),
+                syn::Expr::Cast(c) => rhs_purity(&c.expr),
+                syn::Expr::Field(f) => rhs_purity(&f.base),
+                syn::Expr::Index(ix) => {
+                    rhs_purity(&ix.expr)?;
+                    rhs_purity(&ix.index)
+                }
+                syn::Expr::Call(c) => {
+                    for a in &c.args {
+                        rhs_purity(a)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::If(i) => {
+                    rhs_purity(&i.cond)?;
+                    for stmt in &i.then_branch.stmts {
+                        if let syn::Stmt::Expr(e, _) = stmt {
+                            rhs_purity(e)?;
+                        }
+                    }
+                    if let Some((_, els)) = &i.else_branch {
+                        rhs_purity(els)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Tuple(t) => {
+                    for e in &t.elems {
+                        rhs_purity(e)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Array(a) => {
+                    for e in &a.elems {
+                        rhs_purity(e)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Struct(st) => {
+                    for f in &st.fields {
+                        rhs_purity(&f.expr)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Macro(m) => Err(format!(
+                    "ghost! update RHS contains macro {}! (Tier 2 ghost state; named refusal)",
+                    m.mac
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| seg.ident.to_string())
+                        .unwrap_or_default()
+                )),
+                _ => Ok(()),
+            }
+        }
+        let (left, right, op) = match inner {
+            syn::Expr::Assign(a) => (&*a.left, &*a.right, None),
+            syn::Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ) =>
+            {
+                (&*b.left, &*b.right, Some(b.op))
+            }
+            _ => {
+                return err(
+                    "ghost! takes one update: ghost!(self.<ghost-field> = expr) or +=/-=/*= (Tier 2 ghost state; named refusal)",
+                )
+            }
+        };
+        let field_name = match left {
+            syn::Expr::Field(f) => match (&*f.base, &f.member) {
+                (syn::Expr::Path(p), syn::Member::Named(id))
+                    if p.path.is_ident("self") =>
+                {
+                    id.to_string()
+                }
+                _ => {
+                    return err(
+                        "ghost! target must be self.<ghost-field> (Tier 2 ghost state; named refusal)",
+                    )
+                }
+            },
+            _ => {
+                return err(
+                    "ghost! target must be a whole self.<ghost-field> (element updates are not in the Tier 2 surface; named refusal)",
+                )
+            }
+        };
+        let field = self.field(&field_name)?.clone();
+        let ty = match &field.kind {
+            FieldKind::Ghost { ty } => ty.clone(),
+            _ => {
+                return err(format!(
+                    "ghost! target self.{field_name} is not a #[ghost] field (Tier 2 ghost state; named refusal)"
+                ))
+            }
+        };
+        rhs_purity(right)?;
+        let saved = self.in_ghost;
+        self.in_ghost = true;
+        let rhs = self.expr(right, cond);
+        self.in_ghost = saved;
+        let rhs = rhs?;
+        let v = match op {
+            None => rhs,
+            Some(o) => {
+                let plain_op = match o {
+                    syn::BinOp::AddAssign(_) => syn::BinOp::Add(Default::default()),
+                    syn::BinOp::SubAssign(_) => syn::BinOp::Sub(Default::default()),
+                    syn::BinOp::MulAssign(_) => syn::BinOp::Mul(Default::default()),
+                    _ => unreachable!(),
+                };
+                let cur = self.read_leaves(&field_name, &ty);
+                self.scalar_binary(&plain_op, cur, rhs, cond)?
+            }
+        };
+        // Coerce scalar RHS to the ghost type where the
+        // shapes line up (literal width repair).
+        let v = if v.ty != ty {
+            match (ty.scalar_sort(), v.ty.scalar_sort()) {
+                (Some(sort), Some(_)) => {
+                    Val::scalar(ty.clone(), coerce_signed(v.expr(), v.ty.is_signed(), sort))
+                }
+                _ => v,
+            }
+        } else {
+            v
+        };
+        self.write_leaves(&field_name, &v, cond);
+        Ok(())
     }
 
     fn macro_expr(&mut self, m: &syn::ExprMacro, cond: &Expr) -> EncResult<Val> {
@@ -5404,6 +6310,32 @@ impl<'a> Lower<'a> {
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
         match name.as_str() {
+            // ghost!(self.<ghost> = expr) / += / -= / *= :
+            // Tier 2 ghost update at this program point. The
+            // RHS reads SSA values current at the point
+            // (pre-update ghost value, state/pending as of
+            // this schedule position, method arguments); the
+            // write is conditional on the enclosing control
+            // flow and action attempt condition, and visible
+            // to later ghost updates in the tick and to the
+            // post-call snapshot. No schedule touch, no
+            // obligation class of its own: RHS arithmetic
+            // obligations (overflow/div-zero) ride the usual
+            // classes, since the simulator evaluates the same
+            // expression concretely.
+            "ghost" => {
+                self.shape("ghost-update");
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("ghost! parse: {e} (named refusal)"))?;
+                self.ghost_update(&inner, cond)?;
+                Ok(Val::unit())
+            }
+            // const_lit!(expr) (§1 Const<T>): transparent.
+            "const_lit" => {
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("const_lit! parse: {e}"))?;
+                self.expr(&inner, cond)
+            }
             "assert" | "debug_assert" => {
                 self.shape("assert-macro");
                 // assert!(cond, "msg", args...): first
@@ -5892,6 +6824,23 @@ impl<'a> Lower<'a> {
                         mc.args.iter().cloned().collect();
                     return self.call_plain_method(&m, &arg_exprs, cond);
                 }
+                // self.cfg_<field>() (§1 Const<T>): const read of
+                // a plain (config) field; encodes as the config
+                // value, non-touching in the summary scan.
+                if let Some(field) = mname.strip_prefix("cfg_") {
+                    if mc.args.is_empty() {
+                        if let Ok(f) = self.field(field) {
+                            if matches!(f.kind, FieldKind::Plain { .. }) {
+                                let e: syn::Expr =
+                                    syn::parse_str(&format!("self.{field}")).unwrap();
+                                return self.expr(&e, cond);
+                            }
+                            return err(format!(
+                                "self.cfg_{field}() mints a Const<T> from a non-plain field; Const<T> is minted only from plain (config) fields, const generics, and literals (spec §1)"
+                            ));
+                        }
+                    }
+                }
                 return err(format!(
                     "method self.{mname} outside formal subset (named refusal)"
                 ));
@@ -6010,6 +6959,16 @@ impl<'a> Lower<'a> {
                         cond,
                     )?;
                     return self.value_method(base, None, &mname, mc, cond);
+                }
+                FieldKind::Probe { .. } => {
+                    return err(format!(
+                        "probe field {field} method {mname} in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
+                    ));
+                }
+                FieldKind::Ghost { .. } => {
+                    return err(format!(
+                        "ghost field {field} method {mname} in model code (Tier 2 ghost state): ghost state is readable only in ghost!(..) updates, contracts, invariants, properties, and the test harness (named refusal)"
+                    ));
                 }
             }
         }
@@ -6141,6 +7100,18 @@ impl<'a> Lower<'a> {
         match mname {
             "clone" => Ok(base),
             "into" => Ok(base),
+            // Const<T> extraction/casts (§1) are transparent
+            // (get with an argument is Bits/slice indexing and
+            // keeps its own arms below).
+            "get" if mc.args.is_empty() => Ok(base),
+            "as_usize" | "as_u64" | "as_i64" if mc.args.is_empty() => {
+                let ty = Ty::Int {
+                    width: 64,
+                    signed: mname == "as_i64",
+                    bits: false,
+                };
+                Ok(Val::scalar(ty, base.expr()))
+            }
             "is_some" | "is_none" => {
                 self.shape("option-test");
                 let is_some = base
@@ -6441,11 +7412,18 @@ impl<'a> Lower<'a> {
                     loop_flags: Vec::new(),
                     caller_sites: BTreeMap::new(),
                     caller_site_records: Vec::new(),
+                    current_action: String::new(),
                     call_counter: 0,
                     helper_depth: 0,
                     oblig_prefix: String::new(),
                     suppress_obligations: false,
                     in_guard: false,
+                    in_ghost: false,
+                    fault_action: String::new(),
+                    action_faults: BTreeMap::new(),
+                    action_call_constraints: BTreeMap::new(),
+                    action_loops: BTreeMap::new(),
+                    total_context: Vec::new(),
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -7272,6 +8250,9 @@ impl<'a> Lower<'a> {
                                     )?;
                                     Ok(())
                                 }
+                                FieldKind::Ghost { .. } => err(format!(
+                                    "assign to ghost field {name} outside ghost!(..) (Tier 2 ghost state): ghost updates are spelled ghost!(self.{name} = ..) at a named schedule point (named refusal)"
+                                )),
                                 _ => err(format!(
                                     "assign to field {name} outside formal subset (named refusal)"
                                 )),
@@ -8037,6 +9018,13 @@ impl<'a> Lower<'a> {
                     if let Some((bound, proven)) = counter_bound {
                         if symbolic_iters > bound {
                             if !proven {
+                                if let Some(msg) = self.total_loop_refusal(&format!(
+                                    "while loop `while {}` with an unproven counter bound",
+                                    quote::ToTokens::to_token_stream(&w.cond)
+                                )) {
+                                    self.loop_flags.pop();
+                                    return err(msg);
+                                }
                                 // Remainder must be dead:
                                 // obligation, discharged by
                                 // solver/BMC, never assumed.
@@ -8054,6 +9042,12 @@ impl<'a> Lower<'a> {
                         }
                     } else if symbolic_iters > 64 {
                         self.loop_flags.pop();
+                        if let Some(msg) = self.total_loop_refusal(&format!(
+                            "data-dependent while loop `while {}`",
+                            quote::ToTokens::to_token_stream(&w.cond)
+                        )) {
+                            return err(msg);
+                        }
                         return err(format!(
                             "while loop unroll bound exceeded at `while {}`: data-dependent loop outside formal subset (named refusal)",
                             quote::ToTokens::to_token_stream(&w.cond)
@@ -8069,6 +9063,24 @@ impl<'a> Lower<'a> {
             }
         }
         self.loop_flags.pop();
+        // Bounded-loop census (Tier 2 totality): a proven
+        // counter bound, or a concrete unroll (condition /
+        // break concrete on every path within the cap), is
+        // bounded by construction. An unproven counter bound
+        // completed above only via its loop-bound obligation
+        // (or the total refusal); record it unbounded.
+        let cond_text = quote::ToTokens::to_token_stream(&w.cond).to_string();
+        match counter_bound {
+            Some((bound, true)) => self.record_loop(format!(
+                "bounded: while {cond_text} (proven counter bound {bound})"
+            )),
+            Some((bound, false)) if symbolic_iters > bound => self.record_loop(format!(
+                "unbounded: while {cond_text} (counter bound {bound} unproven; loop-bound obligation)"
+            )),
+            _ => self.record_loop(format!(
+                "bounded: while {cond_text} (concrete unroll, {symbolic_iters} symbolic iterations)"
+            )),
+        }
         Ok(())
     }
 
@@ -8096,10 +9108,18 @@ impl<'a> Lower<'a> {
         if self.const_eval_cond(&brk, cond) != Some(true)
             && self.const_eval_cond(&self.returned.clone(), cond) != Some(true)
         {
+            if let Some(msg) =
+                self.total_loop_refusal("loop without a concrete break bound")
+            {
+                return err(msg);
+            }
             return err(
                 "loop without concrete break bound outside formal subset (named refusal)",
             );
         }
+        self.record_loop(
+            "bounded: loop (concrete break bound)".to_string(),
+        );
         Ok(())
     }
 
@@ -8108,13 +9128,19 @@ impl<'a> Lower<'a> {
         // Range form: for i in a..b / a..=b with concrete or
         // concrete-local bounds.
         if let syn::Expr::Range(r) = &*fl.expr {
+            let bound_err = |this: &Self, e: String| -> String {
+                this.total_loop_refusal(&format!(
+                    "for loop with a data-dependent bound ({e})"
+                ))
+                .unwrap_or(e)
+            };
             let start = match &r.start {
-                Some(e) => self.const_bound(e, cond)?,
+                Some(e) => self.const_bound(e, cond).map_err(|e| bound_err(self, e))?,
                 None => 0,
             };
             let end = match &r.end {
                 Some(e) => {
-                    let v = self.const_bound(e, cond)?;
+                    let v = self.const_bound(e, cond).map_err(|e| bound_err(self, e))?;
                     if matches!(r.limits, syn::RangeLimits::Closed(_)) {
                         v + 1
                     } else {
@@ -8122,11 +9148,20 @@ impl<'a> Lower<'a> {
                     }
                 }
                 None => {
+                    if let Some(msg) =
+                        self.total_loop_refusal("open-ended for loop range")
+                    {
+                        return err(msg);
+                    }
                     return err(
                         "open-ended range in for loop outside formal subset (named refusal)",
-                    )
+                    );
                 }
             };
+            self.record_loop(format!(
+                "bounded: for range {start}..{end} (trip count {})",
+                end - start
+            ));
             if end - start > 256 {
                 return err("for range unroll bound exceeded (named refusal)");
             }
@@ -8168,6 +9203,9 @@ impl<'a> Lower<'a> {
             return err("for loop unroll bound exceeded (named refusal)");
         }
         let len_expr = v.leaves.get(".len").cloned();
+        self.record_loop(format!(
+            "bounded: for iterator over fixed array/batch drain (cap {cap})"
+        ));
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for j in 0..cap {
             let mut eff = Expr::and(vec![
@@ -8423,7 +9461,14 @@ fn contract_census(
                     );
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } => {}
+            FieldKind::Ghost { ty } => {
+                for (suffix, sort, signed) in leaf_spec_signed(ty) {
+                    let leaf = format!("{}{suffix}", f.name);
+                    census.ghost_leaves.push(leaf.clone());
+                    census.state.insert(leaf, (sort, signed));
+                }
+            }
+            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
     census
@@ -8436,10 +9481,16 @@ fn build_contracts(
 ) -> EncResult<Vec<Contract>> {
     let mut out = Vec::new();
     for m in &comp.methods {
-        if m.requires.is_none() && m.ensures.is_none() {
+        if m.requires.is_none()
+            && m.ensures.is_none()
+            && !m.never_panics
+            && !m.total
+            && m.axiom.is_none()
+        {
             continue;
         }
         let mut census = contract_census(comp, cfg, m);
+        census.specs = comp.specs.clone();
         if let Some((owner, _)) = m.name.split_once("__") {
             if let Some(subst) = comp.instance_substs.get(owner) {
                 for (k, v) in &subst.consts {
@@ -8448,14 +9499,25 @@ fn build_contracts(
             }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let requires = match &m.requires {
-            Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
-            None => Expr::Bool(true),
-        };
-        let ensures = match &m.ensures {
+        let (requires, mut spec_defs, mut specs_used, requires_div_guards) =
+            match &m.requires {
+                Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
+                None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
+            };
+        let (ensures, ens_defs, ens_used, ensures_div_guards) = match &m.ensures {
             Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-            None => Expr::Bool(true),
+            None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
         };
+        for d in ens_defs {
+            if !spec_defs.iter().any(|x| x.name == d.name) {
+                spec_defs.push(d);
+            }
+        }
+        for n in ens_used {
+            if !specs_used.contains(&n) {
+                specs_used.push(n);
+            }
+        }
         let arg_shape: Vec<(String, Sort)> = census
             .args
             .values()
@@ -8468,6 +9530,14 @@ fn build_contracts(
             .iter()
             .map(|(suffix, sort, _)| (suffix.clone(), *sort))
             .collect();
+        let (axiom, axiom_explicit) = match &m.axiom {
+            None => (None, false),
+            Some(None) => (
+                Some(format!("{}.{}", cfg.component, m.name)),
+                false,
+            ),
+            Some(Some(name)) => (Some(name.clone()), true),
+        };
         out.push(Contract {
             component: cfg.component.clone(),
             method: m.name.clone(),
@@ -8475,6 +9545,23 @@ fn build_contracts(
             ensures,
             arg_shape: Some(arg_shape),
             ret_shape: Some(ret_shape),
+            spec_defs,
+            specs_used,
+            ghost_leaves: census.ghost_leaves.clone(),
+            requires_div_guards,
+            ensures_div_guards,
+            kind: match m.kind {
+                MethodKind::Callee => "callee",
+                MethodKind::Once => "once",
+                MethodKind::Commit => "commit",
+                MethodKind::Plain => "plain",
+            }
+            .to_string(),
+            has_contract_predicate: m.requires.is_some() || m.ensures.is_some(),
+            never_panics: m.never_panics,
+            total: m.total,
+            axiom,
+            axiom_explicit,
         });
     }
     Ok(out)
@@ -8488,6 +9575,7 @@ fn rename_hierarchy(
     summaries: &mut [MethodSummary],
     contracts: &mut [Contract],
     caller_sites: &mut [CallerSite],
+    action_faults: &mut [ActionFaults],
 ) {
     let rn = |name: &str| -> String {
         let mut out = name.to_string();
@@ -8569,8 +9657,35 @@ fn rename_hierarchy(
         contract.method = rn(&contract.method);
         contract.requires = re(&contract.requires);
         contract.ensures = re(&contract.ensures);
+        if !contract.axiom_explicit {
+            if let Some(name) = &mut contract.axiom {
+                *name = rn(name);
+            }
+        }
+        for g in contract
+            .requires_div_guards
+            .iter_mut()
+            .chain(contract.ensures_div_guards.iter_mut())
+        {
+            *g = re(g);
+        }
+        for leaf in &mut contract.ghost_leaves {
+            *leaf = rn(leaf);
+        }
+    }
+    for rec in action_faults.iter_mut() {
+        rec.method = rn(&rec.method);
+        rec.base = rn(&rec.base);
+        rec.action = rn(&rec.action);
+        for (_, e) in &mut rec.faults {
+            *e = re(e);
+        }
+        for e in &mut rec.call_constraints {
+            *e = re(e);
+        }
     }
     for site in caller_sites.iter_mut() {
+        site.action = rn(&site.action);
         site.field = rn(&site.field);
         site.attempt = re(&site.attempt);
         for (_, e) in &mut site.arg_leaves {
@@ -8745,7 +9860,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     );
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } => {}
+            FieldKind::Ghost { ty } => {
+                for (suffix, sort) in leaf_spec(ty) {
+                    add_state(
+                        &mut ts,
+                        &mut env,
+                        format!("{}{suffix}", f.name),
+                        sort,
+                        zero_expr(sort),
+                    );
+                }
+            }
+            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
 
@@ -8771,11 +9897,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         loop_flags: Vec::new(),
         caller_sites: BTreeMap::new(),
                     caller_site_records: Vec::new(),
+        current_action: String::new(),
         call_counter: 0,
         helper_depth: 0,
         oblig_prefix: String::new(),
         suppress_obligations: false,
         in_guard: false,
+        in_ghost: false,
+        fault_action: String::new(),
+        action_faults: BTreeMap::new(),
+        action_call_constraints: BTreeMap::new(),
+        action_loops: BTreeMap::new(),
+        total_context: Vec::new(),
     };
 
     // Plain config fields: specialized from config values;
@@ -8828,9 +9961,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         }
     }
 
-    // State defaults: fold literal defaults into init.
+    // State/ghost defaults: fold literal defaults into init.
     for f in &comp.fields {
-        if let (FieldKind::State { ty, .. }, Some(default)) = (&f.kind, &f.default) {
+        let default_ty = match &f.kind {
+            FieldKind::State { ty, .. } => Some(ty),
+            FieldKind::Ghost { ty } => Some(ty),
+            _ => None,
+        };
+        if let (Some(ty), Some(default)) = (default_ty, &f.default) {
             lower.subst = owner_subst(&comp, &f.name);
             lower.suppress_obligations = true;
             if let Ok(v) = lower.expr(default, &Expr::Bool(true)) {
@@ -9106,6 +10244,19 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+    // Encoder-level mutation (formal negative controls only):
+    // dropped edges leave the DAG and their pair leaves the
+    // ambiguity check, exactly as if derivation had missed
+    // the dependency. Recorded in assumptions below.
+    let mut dropped_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(a, b) in &cfg.schedule_drop_edges {
+        if a >= n || b >= n || !edges.remove(&(a, b)) {
+            return err(format!(
+                "schedule_drop_edge {a}->{b}: no such derived edge (named refusal)"
+            ));
+        }
+        dropped_edges.insert((a, b));
+    }
     // Reachability + ambiguity refusal + cycle refusal.
     let mut reach = vec![vec![false; n]; n];
     for &(a, b) in &edges {
@@ -9135,6 +10286,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             if reach[i][j] || reach[j][i] {
                 continue;
             }
+            if dropped_edges.contains(&(i, j))
+                || dropped_edges.contains(&(j, i))
+            {
+                continue;
+            }
             for (f1, e1, o1) in &summaries[i].touches {
                 for (f2, e2, o2) in &summaries[j].touches {
                     if f1 == f2 && e1.overlaps(e2) {
@@ -9159,23 +10315,95 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
-    // Topological order, tie-break by display name.
-    let mut order: Vec<usize> = Vec::new();
-    let mut done = vec![false; n];
-    while order.len() < n {
-        let mut ready: Vec<usize> = (0..n)
-            .filter(|&i| {
-                !done[i]
-                    && !edges
-                        .iter()
-                        .any(|&(a, b)| b == i && !done[a])
+    // Order selection: explicit (C4 alternate extension /
+    // pair subset), validated against the DAG; otherwise
+    // topological with tie-break by display name.
+    let order: Vec<usize> = match &cfg.schedule_order {
+        Some(explicit) => {
+            let mut seen = BTreeSet::new();
+            for &i in explicit {
+                if i >= n || !seen.insert(i) {
+                    return err(format!(
+                        "schedule_order {explicit:?}: invalid or duplicate action index {i} (named refusal)"
+                    ));
+                }
+            }
+            if !cfg.schedule_subset && explicit.len() != n {
+                return err(format!(
+                    "schedule_order {explicit:?}: not a permutation of {n} actions (named refusal)"
+                ));
+            }
+            if cfg.schedule_subset && explicit.is_empty() {
+                return err(
+                    "schedule_subset: empty action subset (named refusal)"
+                        .to_string(),
+                );
+            }
+            let pos: BTreeMap<usize, usize> = explicit
+                .iter()
+                .enumerate()
+                .map(|(p, &i)| (i, p))
+                .collect();
+            for &(a, b) in &edges {
+                if let (Some(&pa), Some(&pb)) = (pos.get(&a), pos.get(&b)) {
+                    if pa > pb {
+                        return err(format!(
+                            "schedule_order {explicit:?}: violates derived edge {} -> {} (named refusal)",
+                            actions[a].display, actions[b].display
+                        ));
+                    }
+                }
+            }
+            explicit.clone()
+        }
+        None => {
+            if cfg.schedule_subset {
+                return err(
+                    "schedule_subset without schedule_order (named refusal)"
+                        .to_string(),
+                );
+            }
+            let mut order: Vec<usize> = Vec::new();
+            let mut done = vec![false; n];
+            while order.len() < n {
+                let mut ready: Vec<usize> = (0..n)
+                    .filter(|&i| {
+                        !done[i]
+                            && !edges
+                                .iter()
+                                .any(|&(a, b)| b == i && !done[a])
+                    })
+                    .collect();
+                ready.sort_by(|&a, &b| {
+                    actions[a].display.cmp(&actions[b].display)
+                });
+                let next =
+                    *ready.first().ok_or("schedule cycle (named refusal)")?;
+                done[next] = true;
+                order.push(next);
+            }
+            order
+        }
+    };
+    let schedule_dag = ScheduleDag {
+        actions: actions
+            .iter()
+            .enumerate()
+            .map(|(i, a)| ScheduleAction {
+                index: i,
+                name: a.name.clone(),
+                display: a.display.clone(),
+                kind: match comp.methods[a.method].kind {
+                    MethodKind::Once => "once".to_string(),
+                    _ => "callee".to_string(),
+                },
+                family_idx: a.family_idx,
+                site: a.site,
             })
-            .collect();
-        ready.sort_by(|&a, &b| actions[a].display.cmp(&actions[b].display));
-        let next = *ready.first().ok_or("schedule cycle (named refusal)")?;
-        done[next] = true;
-        order.push(next);
-    }
+            .collect(),
+        edges: edges.iter().copied().collect(),
+        order: order.clone(),
+    };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
     ts.assumptions.push(
         "external callee calls occur at their derived-schedule points, at most one per site per tick, in schedule order"
@@ -9200,8 +10428,24 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     }
     ts.assumptions
         .push("no reset tick modeled; boundary state starts at field defaults".to_string());
+    for &(a, b) in &dropped_edges {
+        ts.assumptions.push(format!(
+            "schedule mutation (negative control): derived edge {} -> {} dropped",
+            actions[a].display, actions[b].display
+        ));
+    }
+    if cfg.schedule_subset {
+        ts.assumptions.push(
+            "schedule subset encoding: COMMIT skipped, mid-tick leaf state is the symbolic pre-state (C4 pair commutativity)"
+                .to_string(),
+        );
+    }
 
-    // ----- COMMIT phase -----
+    // Tier 2 totality attribution records, one per action.
+    let mut action_fault_records: Vec<ActionFaults> = Vec::new();
+
+    // ----- COMMIT phase (skipped for schedule subsets) -----
+    if !cfg.schedule_subset {
     // Auto-commit paired #[next] fields: `x_next` pairs with
     // state field `x` when both exist with matching leaves.
     for f in &comp.fields {
@@ -9242,11 +10486,36 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         lower.subst = owner_subst(&comp, &m.name);
         lower.shape("commit-block");
         lower.prefix = format!("__commit{commit_idx}_");
+        let fault_key = format!("commit:{}:{commit_idx}", m.name);
         commit_idx += 1;
         lower.returned = Expr::Bool(false);
         lower.ret_val = None;
         lower.ret_ty = Ty::Unit;
-        lower.block_value(&m.block, &Expr::Bool(true))?;
+        lower.fault_action = fault_key.clone();
+        if m.total {
+            lower
+                .total_context
+                .push(action_display(&comp, cfg, &m.name));
+        }
+        let commit_result = lower.block_value(&m.block, &Expr::Bool(true));
+        if m.total {
+            lower.total_context.pop();
+        }
+        lower.fault_action = String::new();
+        commit_result?;
+        action_fault_records.push(ActionFaults {
+            method: m.name.clone(),
+            base: m.name.clone(),
+            action: action_display(&comp, cfg, &m.name),
+            kind: "commit".to_string(),
+            family_idx: None,
+            faults: lower.action_faults.remove(&fault_key).unwrap_or_default(),
+            call_constraints: lower
+                .action_call_constraints
+                .remove(&fault_key)
+                .unwrap_or_default(),
+            loops: lower.action_loops.remove(&fault_key).unwrap_or_default(),
+        });
     }
     lower.prefix = String::new();
     // Clear consumed pending slots at end of COMMIT.
@@ -9276,6 +10545,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         }
     }
 
+    }
     // Post-COMMIT boundary snapshot (C3): the SV register
     // values during this tick's cycle.
     ts.post_commit = ts
@@ -9288,6 +10558,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut method_summaries: Vec<MethodSummary> = Vec::new();
     for &ai in &order {
         let a = &actions[ai];
+        lower.current_action = a.display.clone();
         let m = comp.methods[a.method].clone();
         lower.subst = owner_subst(&comp, &m.name);
         lower.returned = Expr::Bool(false);
@@ -9297,7 +10568,36 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             MethodKind::Once => {
                 lower.shape("once-block");
                 lower.prefix = format!("__once_{}_", m.name);
-                lower.block_value(&m.block, &Expr::Bool(true))?;
+                let fault_key = format!("once:{}", m.name);
+                lower.fault_action = fault_key.clone();
+                if m.total {
+                    lower.total_context.push(a.display.clone());
+                }
+                let once_result = lower.block_value(&m.block, &Expr::Bool(true));
+                if m.total {
+                    lower.total_context.pop();
+                }
+                lower.fault_action = String::new();
+                once_result?;
+                action_fault_records.push(ActionFaults {
+                    method: m.name.clone(),
+                    base: m.name.clone(),
+                    action: a.display.clone(),
+                    kind: "once".to_string(),
+                    family_idx: None,
+                    faults: lower
+                        .action_faults
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    call_constraints: lower
+                        .action_call_constraints
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loops: lower
+                        .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                });
             }
             MethodKind::Callee => {
                 lower.shape("callee-call");
@@ -9307,6 +10607,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     (None, None, 1) => m.name.clone(),
                     (None, None, _) => format!("{}_site{}", m.name, a.site),
                 };
+                let fault_key = format!("callee:{base}");
+                lower.fault_action = fault_key.clone();
+                if m.total {
+                    lower.total_context.push(a.display.clone());
+                }
                 let called = lower.add_input(format!("{base}_called"), Sort::Bool);
                 // Guard + exact derived rdy, evaluated at the
                 // call's schedule point.
@@ -9366,11 +10671,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 let ret = lower.finish_value(tail);
                 let mut ret_exprs = Vec::new();
                 for (suffix, sort) in leaf_spec(&m.ret) {
-                    let leaf = ret
-                        .leaves
-                        .get(&suffix)
-                        .cloned()
-                        .unwrap_or_else(|| zero_expr(sort));
+                    // A missing return leaf is an encoder gap
+                    // (value type narrower than the declared
+                    // return type); zero-filling silently
+                    // encoded a wrong return value (PackCL
+                    // deq payload), so refuse by name.
+                    let leaf = ret.leaves.get(&suffix).cloned().ok_or_else(|| {
+                        format!(
+                            "{}: callee return leaf `{suffix}` missing from lowered value of type {} (named refusal)",
+                            m.name,
+                            ret.ty.describe()
+                        )
+                    })?;
                     let out_expr = Expr::ite(
                         called.clone(),
                         coerce(leaf, sort),
@@ -9395,6 +10707,29 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     rdy: rdy_expr,
                     pre: pre_snapshot,
                     post: post_snapshot,
+                });
+                if m.total {
+                    lower.total_context.pop();
+                }
+                lower.fault_action = String::new();
+                action_fault_records.push(ActionFaults {
+                    method: m.name.clone(),
+                    base: base.clone(),
+                    action: a.display.clone(),
+                    kind: "callee".to_string(),
+                    family_idx: a.family_idx,
+                    faults: lower
+                        .action_faults
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    call_constraints: lower
+                        .action_call_constraints
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loops: lower
+                        .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
                 });
             }
             _ => unreachable!(),
@@ -9437,11 +10772,23 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Caller { family: Some(_), .. } => "caller-family",
             FieldKind::Caller { .. } => "caller-env",
             FieldKind::Plain { .. } => "plain-config-field",
+            FieldKind::Probe { rw: true, .. } => "probe-rw",
+            FieldKind::Probe { .. } => "probe-field",
+            FieldKind::Ghost { .. } => "ghost-field",
         };
         lower.shapes.insert(shape.to_string());
     }
     if !contracts.is_empty() {
         lower.shapes.insert("contract".to_string());
+    }
+    if contracts.iter().any(|c| c.never_panics) {
+        lower.shapes.insert("never-panics".to_string());
+    }
+    if contracts.iter().any(|c| c.total) {
+        lower.shapes.insert("total".to_string());
+    }
+    if contracts.iter().any(|c| c.axiom.is_some()) {
+        lower.shapes.insert("axiom".to_string());
     }
     if !comp.instances.is_empty() {
         lower.shapes.insert("hierarchy-flattened".to_string());
@@ -9474,8 +10821,30 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut caller_sites = lower.caller_site_records.clone();
     drop(lower);
     let mut contracts = contracts;
+    let mut schedule_dag = schedule_dag;
+    let mut action_fault_records = action_fault_records;
     if !comp.instances.is_empty() {
-        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites);
+        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites, &mut action_fault_records);
+        for a in &mut schedule_dag.actions {
+            for inst in &comp.instances {
+                a.name = a.name.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
+    let mut ghost_leaves: Vec<String> = Vec::new();
+    for f in &comp.fields {
+        if let FieldKind::Ghost { ty } = &f.kind {
+            for (suffix, _) in leaf_spec(ty) {
+                ghost_leaves.push(format!("{}{suffix}", f.name));
+            }
+        }
+    }
+    if !comp.instances.is_empty() {
+        for leaf in &mut ghost_leaves {
+            for inst in &comp.instances {
+                *leaf = leaf.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
     }
     Ok(Encoded {
         ts,
@@ -9486,6 +10855,9 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         contracts,
         caller_sites,
         methods: method_summaries,
+        schedule_dag,
+        ghost_leaves,
+        action_faults: action_fault_records,
     })
 }
 

@@ -8,6 +8,7 @@ use crate::trace::{
     FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
 };
 use crate::sv::{DivModSite, SynthClass, TypeLayout};
+use crate::interface::ContractInfo;
 use crate::{CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -138,6 +139,13 @@ pub struct Summary {
     pub gets: Vec<SlotRef>,
     /// Plain `self.field` reads not otherwise classified.
     pub field_reads: Vec<String>,
+    /// `self.cfg_<field>()` const reads (§1 `Const<T>`): reads of a
+    /// plain (config) field through the generated accessor. A const
+    /// read is non-touching — no schedule edge, no parallel
+    /// touch-set entry, no field-read charge (§4) — because the
+    /// value is fixed at elaboration. Elaboration rejects a const
+    /// read naming a non-plain field by name.
+    pub const_reads: Vec<String>,
     /// Plain assignments `self.field = ..` / `self.field[i] = ..`.
     pub field_writes: Vec<String>,
     /// `&mut self.field` passed to a helper whose use of the parameter
@@ -214,6 +222,16 @@ pub enum FieldClass {
     Next,
     Caller,
     Plain,
+    /// Declared probe field (§1 probe layers, ruled Q6): computed
+    /// expression sampled end-of-tick when its layer is enabled.
+    /// Never read by checked code, never schedule state.
+    Probe,
+    /// Tier 2 ghost state: formal-only history field. Stored
+    /// and updated concretely in the simulator (through
+    /// `ghost!(..)` only) so the test harness can read it;
+    /// never read by model code, never schedule state, and
+    /// excluded from SV emission, FST signals, and KDB.
+    Ghost,
 }
 
 impl FieldClass {
@@ -224,6 +242,8 @@ impl FieldClass {
             FieldClass::Next => "#[next]",
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
+            FieldClass::Probe => "#[probe]",
+            FieldClass::Ghost => "#[ghost]",
         }
     }
 }
@@ -339,6 +359,13 @@ pub struct FieldInfo {
     /// computable in the registration context; `None` for generic
     /// payloads and wiring fields (driver layout pass resolves).
     pub layout: Option<TypeLayout>,
+    /// For a `#[probe]` field, its layer name (§1 probe layers,
+    /// flat strings Q9); `None` for every other class.
+    pub probe_layer: Option<String>,
+    /// For a `#[probe(rw, ...)]` field, the storage target as
+    /// written (`pc`, `regs[3]`); `None` for read probes and
+    /// every other class (probe force/release, spec probe Q7).
+    pub probe_target: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +379,10 @@ pub enum ActionKind {
 pub trait CallerState {
     fn target(&self) -> Option<Target>;
     fn declared(&self) -> Option<DeclaredSummary>;
+    /// Interface contract bound via `bind_contract` (§3 API/impl).
+    fn contract(&self) -> Option<ContractInfo> {
+        None
+    }
     /// Argument/return describe closures from the bound method's
     /// trace metadata, if bound.
     fn trace_describe(
@@ -379,6 +410,9 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
     }
     fn declared(&self) -> Option<DeclaredSummary> {
         self.borrow().declared.clone()
+    }
+    fn contract(&self) -> Option<ContractInfo> {
+        self.borrow().contract.clone()
     }
     fn trace_describe(
         &self,
@@ -448,6 +482,11 @@ pub struct CompRecord {
     /// `Sim::add_named` / `Sim::name_comp`; `None` traces under the
     /// type name.
     pub instance_name: Option<String>,
+    /// Interface contracts declared via
+    /// `#[cl_component(implements = Ifc<..>)]` (§3 API/impl):
+    /// elaboration checks each named method exists and its derived
+    /// summary refines the per-method bound.
+    pub interfaces: Vec<ContractInfo>,
     pub fields: Vec<FieldInfo>,
     /// Per-field trace metadata (§9.1), in field order; caller
     /// fields and `CompHandle` plain fields contribute none.
@@ -482,6 +521,38 @@ pub struct MethodRecord {
     pub sv_notes: Vec<String>,
 }
 
+/// One declared probe field (§1 probe layers): the registry entry
+/// the elaborator/simulator sample end-of-tick and the design
+/// snapshot exports. `sample` evaluates the computed expression
+/// against the live component and stores into the probe cell;
+/// `cell` is the same cell, type-erased for `Sim::probe::<T>`
+/// downcasting; `describe` yields the probe value's trace leaves
+/// under a path (snapshot/KDB naming, §9.1 leaf layout).
+pub struct ProbeRecord {
+    pub comp: usize,
+    pub name: String,
+    pub layer: String,
+    pub sample: Rc<dyn Fn()>,
+    pub cell: Rc<dyn std::any::Any>,
+    pub type_name: String,
+    pub describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    /// `rw` probe storage target as written (`pc`, `regs[3]`);
+    /// `None` for a read-only computed probe (Q7).
+    pub target: Option<String>,
+    /// Writes the held force value into the target (no-op when
+    /// released); `None` for read probes.
+    pub apply: Option<Rc<dyn Fn()>>,
+    /// Tick-boundary apply point: end of ONCE for `#[next]`
+    /// targets, after COMMIT before ONCE otherwise.
+    pub apply_at_end: bool,
+    /// Held-force cell, type-erased for handle downcasting.
+    pub forced_cell: Rc<dyn std::any::Any>,
+    pub is_forced: Rc<dyn Fn() -> bool>,
+    pub clear_force: Rc<dyn Fn()>,
+    /// Shared sampling toggle driven by `Sim::set_layer`.
+    pub layer_on: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
 pub struct CallerFieldRecord {
     pub comp: usize,
     pub name: String,
@@ -496,6 +567,7 @@ pub struct Registrar {
     pub actions: Vec<ActionRecord>,
     pub methods: Vec<MethodRecord>,
     pub caller_fields: Vec<CallerFieldRecord>,
+    pub probes: Vec<ProbeRecord>,
 }
 
 impl Registrar {
@@ -505,6 +577,7 @@ impl Registrar {
             actions: Vec::new(),
             methods: Vec::new(),
             caller_fields: Vec::new(),
+            probes: Vec::new(),
         }
     }
 
@@ -523,6 +596,7 @@ impl Registrar {
             name: name.to_string(),
             synth,
             instance_name: None,
+            interfaces: Vec::new(),
             fields,
             trace_fields,
             reset,
@@ -530,6 +604,13 @@ impl Registrar {
             clear,
         });
         id
+    }
+
+    /// Record declared interface contracts for a component
+    /// (§3 API/impl); called by macro-generated registration when
+    /// `implements = ..` is present.
+    pub fn interfaces(&mut self, comp: usize, contracts: Vec<ContractInfo>) {
+        self.comps[comp].interfaces.extend(contracts);
     }
 
     pub fn action(
@@ -588,6 +669,40 @@ impl Registrar {
             name: name.to_string(),
             elem,
             state,
+        });
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn probe(
+        &mut self,
+        comp: usize,
+        name: &str,
+        layer: &str,
+        sample: Rc<dyn Fn()>,
+        cell: Rc<dyn std::any::Any>,
+        type_name: String,
+        describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+        target: Option<String>,
+        apply: Option<Rc<dyn Fn()>>,
+        apply_at_end: bool,
+        forced_cell: Rc<dyn std::any::Any>,
+        is_forced: Rc<dyn Fn() -> bool>,
+        clear_force: Rc<dyn Fn()>,
+    ) {
+        self.probes.push(ProbeRecord {
+            comp,
+            name: name.to_string(),
+            layer: layer.to_string(),
+            sample,
+            cell,
+            type_name,
+            describe,
+            target,
+            apply,
+            apply_at_end,
+            forced_cell,
+            is_forced,
+            clear_force,
+            layer_on: std::rc::Rc::new(std::cell::Cell::new(true)),
         });
     }
 }

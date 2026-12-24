@@ -1,5 +1,10 @@
 //! Elaborator (§3–§5 checks + schedule construction) and tick simulator (§6).
 
+use crate::design::{
+    ActionSnapshot, CallerFieldSnapshot, ComponentSnapshot, DesignSnapshot, FieldSnapshot,
+    InterfacePart, InterfaceSignal, InterfaceSnapshot, MethodSnapshot, ProbeSnapshot,
+    ScheduleStep,
+};
 use crate::summary::{
     ActionKind, CallForm, CallerState, Elem, EmbeddedRef, FieldClass, Registrar, SlotRef,
     Summary, Vis,
@@ -9,14 +14,17 @@ use crate::trace::{
     TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
 };
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
-use crate::{Caller, ClActions, ClComponent, Target};
+use crate::tap::{TapEvent, TapQueue, TapRecorder};
+use crate::{Caller, ClActions, ClComponent, Const, ProbeHandle, TapReceiver, Target};
+use crate::interface::{check_contract, ContractInfo};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug)]
 pub struct ElabError(pub String);
@@ -139,7 +147,62 @@ impl<T> CompHandle<T> {
 
 /// Connect a caller interface to a callee method (§3 `bind`).
 pub fn bind<T: 'static, A: 'static, R: 'static>(caller: &mut Caller<A, R>, comp: &CompHandle<T>, m: MethodRef<T, A, R>) {
-    bind_inner(caller, comp, m, None);
+    bind_inner(caller, comp, m, None, None);
+}
+
+/// `bind` under an interface contract (§3 API/impl); called by
+/// `bind_contract` after its bind-time bound check.
+pub(crate) fn bind_contract_inner<T: 'static, A: 'static, R: 'static>(
+    caller: &mut Caller<A, R>,
+    comp: &CompHandle<T>,
+    m: MethodRef<T, A, R>,
+    contract: ContractInfo,
+) {
+    bind_inner(caller, comp, m, None, Some(contract));
+}
+
+/// Conditional wiring (§3 topology is config, §1 `Const<T>`):
+/// run the wiring closure iff the elaboration-constant condition
+/// holds. The condition is a `Const<bool>`, so a data-dependent
+/// wiring condition is a rustc type error at this site; only the
+/// taken branch is elaborated, exactly as the `if` spelling.
+///
+/// ```ignore
+/// let en = top.borrow().cfg_enable();
+/// bind_if(en, || {
+///     bind(&mut top.borrow_mut().out, &sink, Sink::recv_ref());
+/// });
+/// ```
+///
+/// Bind the condition to a local first when it is read through a
+/// handle borrow: a `top.borrow()` temporary in argument position
+/// lives across the call and collides with the closure's
+/// `borrow_mut`.
+pub fn bind_if(cond: Const<bool>, wiring: impl FnOnce()) {
+    if cond.get() {
+        wiring();
+    }
+}
+
+/// Optional-child presence (§3 topology is config, §1 `Const<T>`):
+/// `Some(handle)` iff the elaboration-constant condition holds,
+/// else `None` — the absent child does not exist in the design.
+/// The creating closure runs only in the present config, so the
+/// absent config creates no instance at all.
+///
+/// ```ignore
+/// let sink: Option<CompHandle<Sink>> =
+///     present_if(const_lit!(ENABLE != 0), || sim.add(Sink::construct()));
+/// ```
+pub fn present_if<T>(
+    cond: Const<bool>,
+    make: impl FnOnce() -> CompHandle<T>,
+) -> Option<CompHandle<T>> {
+    if cond.get() {
+        Some(make())
+    } else {
+        None
+    }
 }
 
 /// `bind` with a declared interface summary; elaboration checks
@@ -150,7 +213,7 @@ pub fn bind_declared<T: 'static, A: 'static, R: 'static>(
     m: MethodRef<T, A, R>,
     declared: DeclaredSummary,
 ) {
-    bind_inner(caller, comp, m, Some(declared));
+    bind_inner(caller, comp, m, Some(declared), None);
 }
 
 thread_local! {
@@ -186,6 +249,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     comp: &CompHandle<T>,
     m: MethodRef<T, A, R>,
     declared: Option<DeclaredSummary>,
+    contract: Option<ContractInfo>,
 ) {
     register_bound_caller(
         &(caller.inner.clone() as Rc<dyn CallerState>),
@@ -195,6 +259,11 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     let rdy_fn = m.rdy_fn.clone();
     let call_fn = m.call_fn.clone();
     let mut inner = caller.inner.borrow_mut();
+    assert!(
+        inner.taps.is_empty(),
+        "bind: rebinding a tapped caller interface; drop the TapReceiver first \
+         (a tap's event stream must never be silently retargeted)"
+    );
     inner.target = Some(Target {
         sim: comp.sim,
         comp: comp.id,
@@ -204,6 +273,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     inner.rdy_fn = Some(Rc::new(move || rdy_fn(&rc1)));
     inner.call_fn = Some(Rc::new(move |a| call_fn(&rc2, a)));
     inner.declared = declared;
+    inner.contract = contract;
     inner.trace_meta = Some(m.trace_meta);
 }
 
@@ -449,6 +519,7 @@ fn resolve(
             .chain(&s.field_writes)
             .chain(&s.helper_mut)
             .chain(&s.helper_ref)
+            .chain(&s.const_reads)
         {
             push!(f, Form::Touch);
         }
@@ -465,6 +536,16 @@ fn resolve(
                      (call/try_call/rdy) — for observability add a query #[callee] \
                      on the child and call it through a caller field, or read the \
                      child from testbench code via borrow()",
+                    reg.comps[comp].name
+                ));
+            }
+            if info.class == FieldClass::Probe {
+                return err(format!(
+                    "{ctx}: probe layers (§1): checked code touches #[probe] \
+                     field `{field}` of {}; probes are observation only and \
+                     never feed design logic — read the sampled value from \
+                     testbench code via Sim::probe::<T>(...) \
+                     ProbeHandle::sample()",
                     reg.comps[comp].name
                 ));
             }
@@ -564,6 +645,18 @@ fn resolve(
             // on plain/caller arrays it is elaboration-time shape.
             FieldClass::State => out.state_reads.push((comp, r.field.clone())),
             FieldClass::Caller | FieldClass::Plain => {}
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): control read of #[probe] field `{}`; probes are observation only",
+                    r.field
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: control read of #[ghost] field `{}` in model code; ghost state is formal-only history, readable in contracts/invariants/sva! and the test harness",
+                    r.field
+                ))
+            }
         }
     }
     for r in &s.takes {
@@ -581,11 +674,42 @@ fn resolve(
     for r in &s.gets {
         match class_of(&r.field)? {
             FieldClass::State => out.state_reads.push((comp, r.field.clone())),
+            // `get()` on a plain (config) field — a `Const<T>`
+            // config value extracted with `.get()` (§1), or a
+            // frozen config container lookup — is a const read:
+            // non-touching, like every plain-field read. (A
+            // handle-containing plain field is already rejected
+            // by the interface-only touch check above.)
+            FieldClass::Plain => {}
             c => {
                 return err(format!(
                     "{ctx}: get() on {} field `{}`",
                     c.name(),
                     r.field
+                ))
+            }
+        }
+    }
+    // Const reads (§1 `Const<T>`): `self.cfg_<field>()` mints a
+    // `Const<T>` from a plain (config) field. Non-touching by
+    // construction — nothing is charged to the resolved summary,
+    // so no schedule edge, no parallel touch-set entry, and no
+    // field-read charge can arise from a const read. Naming a
+    // non-plain field is a named elaboration error (the macro
+    // layer asserts the same at compile time from the field-class
+    // constants; this is the backstop for alias-hidden forms).
+    for f in &s.const_reads {
+        match class_of(f)? {
+            FieldClass::Plain => {}
+            c => {
+                return err(format!(
+                    "{ctx}: const read `self.cfg_{f}()` names {} field `{f}`; \
+                     Const<T> is minted only from plain (config) fields, \
+                     const generics, and literals (spec §1) — a {} field \
+                     holds simulation-time data and cannot be an \
+                     elaboration constant",
+                    c.name(),
+                    c.name()
                 ))
             }
         }
@@ -607,6 +731,16 @@ fn resolve(
                 elem: None,
             }),
             FieldClass::Caller | FieldClass::Plain => {}
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: read of #[ghost] field `{f}` in model code; ghost state is formal-only history and must not feed design logic (readable in contracts/invariants/sva! and the test harness)",
+                ))
+            }
         }
     }
     for f in &s.field_writes {
@@ -628,6 +762,16 @@ fn resolve(
                 ))
             }
             FieldClass::Plain => out.plain_writes.push((comp, f.clone())),
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): assignment to #[probe] field `{f}`; probe values are computed by the declared expr, sampled end-of-tick"
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: direct assignment to #[ghost] field `{f}`; ghost fields are written only through ghost!(self.{f} = ..)"
+                ))
+            }
         }
     }
     for f in &s.helper_ref {
@@ -645,6 +789,16 @@ fn resolve(
                 elem: None,
             }),
             FieldClass::Caller | FieldClass::Plain => {}
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: read of #[ghost] field `{f}` in model code; ghost state is formal-only history and must not feed design logic",
+                ))
+            }
         }
     }
     for f in &s.helper_mut {
@@ -673,6 +827,16 @@ fn resolve(
             FieldClass::Caller | FieldClass::Plain => {
                 out.plain_writes.push((comp, f.clone()))
             }
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): &mut helper reference to #[probe] field `{f}` in checked code; probes are observation only"
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: &mut helper reference to #[ghost] field `{f}` in model code; ghost fields are written only through ghost!(..)"
+                ))
+            }
         }
     }
     for r in &s.helper_writes {
@@ -695,6 +859,18 @@ fn resolve(
                 ))
             }
             FieldClass::Plain => out.plain_writes.push((comp, r.field.clone())),
+            FieldClass::Probe => {
+                return err(format!(
+                    "{ctx}: probe layers (§1): &mut helper write to #[probe] field `{}` in checked code; probes are observation only",
+                    r.field
+                ))
+            }
+            FieldClass::Ghost => {
+                return err(format!(
+                    "{ctx}: Tier 2 ghost state: &mut helper write to #[ghost] field `{}` in model code; ghost fields are written only through ghost!(..)",
+                    r.field
+                ))
+            }
         }
     }
     for r in &s.helper_mut_fields {
@@ -863,6 +1039,262 @@ enum SchedNode {
                      // external interface (§9, corrected 2026-12-21)
 }
 
+/// One step of the parallel execution plan (TODO 3), precomputed at
+/// elaboration: DAG levels in ascending depth, nodes within a level
+/// in schedule order, partitioned into interval batches whose
+/// physical component touch sets are pairwise disjoint. External
+/// pseudo-actions are serial steps (testbench closures are arbitrary
+/// code and run on the calling thread at their schedule position).
+#[derive(Clone, Debug)]
+enum PlanStep {
+    Batch(Vec<usize>), // action indices, schedule order
+    External(usize),
+}
+
+/// Pointer to an action's exec closure, sent to pool workers.
+///
+/// # Soundness (TODO 3)
+/// `Rc<RefCell<T>>` component storage is neither `Send` nor `Sync`,
+/// so parallel execution rests on the elaborator's proofs, not on
+/// the type system:
+///
+/// - Actions in one batch are pairwise incomparable in the schedule
+///   DAG (same longest-path level), so by ambiguity rejection (§5)
+///   every observable pair between them is already sequenced or
+///   unobservable: their effects commute and neither can observe
+///   the other's writes. This is the same invariance `sched_seed`
+///   permutation relies on.
+/// - Their physical touch sets (own component + every callee target
+///   component named by a call site, `rdy` included) are pairwise
+///   disjoint by plan construction, so no two concurrent actions
+///   `borrow_mut` the same component, call through the same caller
+///   cell (unique calling action, §3), or write the same trace
+///   capture cell (one per interface, unique caller). Callee bodies
+///   make no interface calls (§2), so touch sets do not grow
+///   transitively.
+/// - Checked bodies contain no statics, thread-locals, `unsafe`, or
+///   interior-mutability types (macro + driver), and storage holds
+///   no `Rc`/`RefCell` user data (driver storage walk), so the only
+///   shared mutable locations an action can reach are its touch
+///   set's components and caller cells. The trace gate `Cell` is
+///   read-only during a tick (written only between ticks).
+/// - The pointer is dereferenced only inside the batch barrier:
+///   `tick` holds `&mut Sim`, the registrar outlives the batch, and
+///   no batch action runs after the barrier releases. Component
+///   handles are `!Send`/`!Sync` (`Rc`), so safe user code cannot
+///   touch a component from another thread concurrently either.
+#[derive(Clone, Copy)]
+struct ExecPtr(*const Rc<dyn Fn()>);
+
+// SAFETY: see the soundness argument on `ExecPtr`. Concurrent calls
+// through distinct pointers touch disjoint components; the same
+// pointer is claimed by exactly one thread via the batch work
+// counter.
+unsafe impl Send for ExecPtr {}
+unsafe impl Sync for ExecPtr {}
+
+impl ExecPtr {
+    /// # Safety
+    /// Caller must uphold the batch discipline documented on
+    /// `ExecPtr`: disjoint touch sets, barrier-bounded lifetime.
+    unsafe fn call(&self) {
+        // SAFETY: per the type-level argument; the registrar record
+        // this points into is alive for the whole batch.
+        unsafe { (*self.0)() }
+    }
+}
+
+/// One batch of independent actions shared with pool workers.
+/// Workers and the calling thread claim actions by atomic index
+/// (work stealing for uneven action costs); results are collected
+/// per schedule position so fault reporting is deterministic.
+struct BatchWork {
+    execs: Vec<ExecPtr>,
+    next: AtomicUsize,
+    // One slot per action, written only by the thread that claimed
+    // that index and read only after `remaining` reaches zero
+    // (acquire), so no per-slot lock is needed.
+    results: Vec<ResultSlot>,
+    remaining: AtomicUsize,
+    done: (Mutex<()>, Condvar),
+}
+
+struct ResultSlot(std::cell::UnsafeCell<Option<Result<(), Box<dyn std::any::Any + Send>>>>);
+
+// SAFETY: slot i is written by exactly one thread (the claim
+// winner for index i) and read after the batch barrier, which
+// happens-after every write via the `remaining` atomic.
+unsafe impl Sync for ResultSlot {}
+
+impl BatchWork {
+    fn run(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.execs.len() {
+                return;
+            }
+            let exec = self.execs[i];
+            // SAFETY: batch discipline, see `ExecPtr`.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                exec.call()
+            }));
+            // SAFETY: this thread claimed index i; no other thread
+            // writes slot i, and readers wait for the barrier.
+            unsafe { *self.results[i].0.get() = Some(r) };
+            if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let (lock, cv) = &self.done;
+                let _guard = lock.lock().unwrap();
+                cv.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self) {
+        // Spin briefly (the common case: peers finish within
+        // microseconds), then park on the condvar the last
+        // finisher signals.
+        for _ in 0..4000 {
+            if self.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let (lock, cv) = &self.done;
+        let mut guard = lock.lock().unwrap();
+        while self.remaining.load(Ordering::Acquire) > 0 {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+}
+
+/// Persistent worker pool for parallel ONCE execution (TODO 3).
+/// `threads - 1` workers; the calling thread participates as the
+/// remaining thread, so a batch of one never leaves the caller.
+/// Wakeup is a generation broadcast: workers spin briefly on the
+/// generation counter (batch cadence in a running simulation is
+/// microseconds; a condvar wake costs more than a light batch),
+/// then park. One lock + `notify_all` per batch regardless.
+struct Pool {
+    shared: Arc<PoolShared>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+struct PoolShared {
+    generation: AtomicU64,
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+struct PoolState {
+    work: Option<Arc<BatchWork>>,
+    shutdown: bool,
+}
+
+impl Pool {
+    fn new(threads: usize) -> Pool {
+        let workers = threads.saturating_sub(1);
+        let shared = Arc::new(PoolShared {
+            generation: AtomicU64::new(0),
+            state: Mutex::new(PoolState { work: None, shutdown: false }),
+            cv: Condvar::new(),
+        });
+        let mut handles = Vec::new();
+        for w in 0..workers {
+            let shared = shared.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("ratchet-worker-{w}"))
+                    .spawn(move || {
+                        let mut seen = 0u64;
+                        loop {
+                            // Spin, then yield, then park: the
+                            // next batch usually arrives within
+                            // one COMMIT phase.
+                            let mut spins = 0u32;
+                            while shared.generation.load(Ordering::Acquire) == seen {
+                                spins += 1;
+                                if spins < 20_000 {
+                                    std::hint::spin_loop();
+                                } else if spins < 20_100 {
+                                    std::thread::yield_now();
+                                } else {
+                                    let state = shared.state.lock().unwrap();
+                                    if state.shutdown {
+                                        return;
+                                    }
+                                    if shared.generation.load(Ordering::Acquire) == seen {
+                                        drop(shared.cv.wait(state).unwrap());
+                                    }
+                                    spins = 0;
+                                }
+                            }
+                            let (work, shutdown) = {
+                                let state = shared.state.lock().unwrap();
+                                (state.work.clone(), state.shutdown)
+                            };
+                            if shutdown {
+                                return;
+                            }
+                            seen = shared.generation.load(Ordering::Acquire);
+                            if let Some(work) = work {
+                                work.run();
+                            }
+                        }
+                    })
+                    .expect("spawn ratchet worker thread"),
+            );
+        }
+        Pool { shared, handles }
+    }
+
+    /// Run one batch: broadcast to workers, participate, barrier,
+    /// then re-raise the earliest fault in schedule order, if
+    /// any. Later batches/levels do not run after a fault;
+    /// same-batch peers run to completion (no rollback exists for
+    /// component state), the cycle is not sampled and does not
+    /// advance.
+    fn run_batch(&self, execs: Vec<ExecPtr>) {
+        let n = execs.len();
+        let work = Arc::new(BatchWork {
+            execs,
+            next: AtomicUsize::new(0),
+            results: (0..n).map(|_| ResultSlot(std::cell::UnsafeCell::new(None))).collect(),
+            remaining: AtomicUsize::new(n),
+            done: (Mutex::new(()), Condvar::new()),
+        });
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.work = Some(work.clone());
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.cv.notify_all();
+        }
+        work.run();
+        work.wait();
+        for slot in &work.results {
+            // SAFETY: barrier passed; every slot was written by
+            // its claim winner before `remaining` reached zero.
+            let r = unsafe { (*slot.0.get()).take() };
+            if let Some(Err(payload)) = r {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.shutdown = true;
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.cv.notify_all();
+        }
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Handle for one declared external (testbench) interface, returned by
 /// `declare_external`. Used with `tick_parts` to run each interface's
 /// calls at its own pseudo-action position in the schedule.
@@ -890,12 +1322,34 @@ pub struct Sim {
     /// at elaboration when any component is synth/blackbox.
     sv_report: Option<String>,
     seed: Option<u64>,
+    /// Parallel ONCE execution (TODO 3): total threads including
+    /// the caller; 0 = off (default, serial path unchanged).
+    parallel_threads: usize,
+    /// Granularity gate: below this many `#[once]` actions a tick
+    /// stays serial even when parallel mode is on.
+    parallel_min_actions: usize,
+    /// Worker pool, spawned lazily at the first parallel batch so
+    /// toggling on costs nothing for models under the gate.
+    pool: Option<Pool>,
+    /// Precomputed level/batch plan; `None` until elaborated.
+    parallel_plan: Option<Rc<Vec<PlanStep>>>,
     cycle: u64,
+    /// Shared view of `cycle` for monitor taps (set at tick start so
+    /// recorded events carry the cycle in which the call fired).
+    cycle_cell: Rc<Cell<u64>>,
     /// Active FST trace (§9.1); `None` = tracing off, zero cost.
     trace: Option<TraceState>,
     /// Gate applied to a trace started later / mirrored into the
     /// active trace's call-capture gate.
     trace_gate: bool,
+    /// Probe layer toggles (§1 probe layers, Q9 flat registry):
+    /// layer name -> sampling enabled. Absent = enabled (default);
+    /// `set_layer` validates against the declared registry.
+    layers: HashMap<String, bool>,
+    /// True while a tick/reset is executing: probe force/release
+    /// (Q7) are serial testbench actions between ticks and panic
+    /// while this is set (shared with every `ProbeHandle`).
+    ticking: Rc<Cell<bool>>,
 }
 
 /// One bound callee method instance's trace signals:
@@ -903,6 +1357,31 @@ pub struct Sim {
 struct IfaceTrace {
     capture: SharedCapture,
     rdy_fn: Option<Rc<dyn Fn() -> bool>>,
+    arg_widths: Vec<u32>,
+    ret_widths: Vec<u32>,
+}
+
+/// Output of the shared naming/layout pass (`Sim::trace_layout`):
+/// everything FST tracing and the design snapshot need, built once
+/// so both name signals identically.
+struct TraceLayout {
+    comp_paths: Vec<Vec<String>>,
+    scope_component: HashMap<Vec<String>, String>,
+    /// All leaf definitions in FST sample order (fields, then
+    /// interfaces).
+    defs: Vec<TraceSignalDef>,
+    /// Per component, per traced field: (field name, class, leaves).
+    field_defs: Vec<Vec<(String, FieldClass, Vec<TraceSignalDef>)>>,
+    field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>>,
+    /// Distinct bound caller cells (registered fields + externals).
+    cells: Vec<Rc<dyn CallerState>>,
+    interfaces: Vec<IfaceLayout>,
+}
+
+/// One bound interface's layout: target plus part-tagged leaves.
+struct IfaceLayout {
+    target: Target,
+    signals: Vec<InterfaceSignal>,
     arg_widths: Vec<u32>,
     ret_widths: Vec<u32>,
 }
@@ -939,6 +1418,46 @@ impl TickClosure<'_> {
     }
 }
 
+/// Run the testbench closure(s) for one external interface at its
+/// schedule position (§9). Always on the calling thread, serial
+/// and parallel modes alike.
+fn run_external(closure: &mut TickClosure<'_>, i: usize, single_ran: &mut bool) {
+    match closure {
+        TickClosure::None => {}
+        TickClosure::Single(f) => {
+            if !*single_ran {
+                f();
+                *single_ran = true;
+            }
+        }
+        TickClosure::Parts(parts) => {
+            for (id, f) in parts.iter_mut() {
+                if id.idx == i {
+                    f();
+                }
+            }
+        }
+    }
+}
+
+/// Sets `Sim::ticking` for one tick/reset, clearing on drop
+/// (including panic unwind) so probe force/release (Q7) can
+/// reject calls made during a tick.
+struct TickingGuard(Rc<Cell<bool>>);
+
+impl TickingGuard {
+    fn new(cell: &Rc<Cell<bool>>) -> Self {
+        cell.set(true);
+        TickingGuard(cell.clone())
+    }
+}
+
+impl Drop for TickingGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -954,9 +1473,16 @@ impl Sim {
             binding_snapshot: Vec::new(),
             sv_report: None,
             seed: None,
+            parallel_threads: 0,
+            parallel_min_actions: 32,
+            pool: None,
+            parallel_plan: None,
             cycle: 0,
+            cycle_cell: Rc::new(Cell::new(0)),
             trace: None,
             trace_gate: true,
+            layers: HashMap::new(),
+            ticking: Rc::new(Cell::new(false)),
         }
     }
 
@@ -986,6 +1512,50 @@ impl Sim {
         let handle = self.add(comp);
         self.name_comp(handle.id(), name);
         handle
+    }
+
+    /// Conditionally register a component instance (§3 topology
+    /// is config, §1 `Const<T>`): the instance exists iff the
+    /// elaboration-constant condition holds. The creating closure
+    /// runs only in the present config, so the absent config
+    /// creates and registers nothing; the result is the
+    /// `Option<CompHandle<T>>` optional-child value directly.
+    pub fn add_if<T: ClComponent + ClActions>(
+        &mut self,
+        cond: Const<bool>,
+        make: impl FnOnce() -> T,
+    ) -> Option<CompHandle<T>> {
+        if cond.get() {
+            Some(self.add(make()))
+        } else {
+            None
+        }
+    }
+
+    /// `add_if` under an instance name (see `add_named`).
+    pub fn add_named_if<T: ClComponent + ClActions>(
+        &mut self,
+        name: &str,
+        cond: Const<bool>,
+        make: impl FnOnce() -> T,
+    ) -> Option<CompHandle<T>> {
+        if cond.get() {
+            Some(self.add_named(name, make()))
+        } else {
+            None
+        }
+    }
+
+    /// Register `count` instances of a component (§3 topology is
+    /// config, §1 `Const<T>`): the replication count is an
+    /// elaboration constant (`Const<usize>`), never a
+    /// simulation-time value. `make` receives the instance index.
+    pub fn add_count<T: ClComponent + ClActions>(
+        &mut self,
+        count: Const<usize>,
+        mut make: impl FnMut(usize) -> T,
+    ) -> Vec<CompHandle<T>> {
+        (0..count.get()).map(|i| self.add(make(i))).collect()
     }
 
     /// Name (or rename) a registered component for tracing. Must be
@@ -1034,6 +1604,62 @@ impl Sim {
         ExternalId { sim: self.id, idx: self.externals.len() - 1 }
     }
 
+    /// Subscribe a typed monitor tap to a bound caller interface
+    /// (ratchet-verify MVP §9, grill G4): every completed call
+    /// through `caller` — external or internal — is recorded as a
+    /// `(cycle, args, ret)` event on the returned receiver.
+    /// Recording only enqueues, so a tap cannot disturb scheduling
+    /// or results; dropping the receiver unsubscribes. The caller
+    /// must be bound to a component registered in this `Sim`;
+    /// tapping an unbound or foreign caller is a hard error, never
+    /// a silent empty stream.
+    pub fn tap<A: Clone + 'static, R: Clone + 'static>(
+        &mut self,
+        caller: &Caller<A, R>,
+        name: &str,
+    ) -> TapReceiver<A, R> {
+        let target = caller
+            .inner
+            .borrow()
+            .target
+            .clone()
+            .expect("Sim::tap on an unbound Caller; bind first");
+        assert!(
+            target.sim == self.id,
+            "Sim::tap: caller is bound to {}.{} on a component registered \
+             in a different Sim",
+            target.comp,
+            target.method
+        );
+        let queue = Rc::new(RefCell::new(TapQueue::new()));
+        // The clones tap recording needs live in this closure, so
+        // `Caller::call`/`try_call` carry no `Clone` bounds and
+        // non-`Clone` argument types stay callable untapped.
+        let recorder: TapRecorder<A, R> = {
+            let queue = queue.clone();
+            let cycle_cell = self.cycle_cell.clone();
+            Rc::new(move |args: &A| {
+                let args = args.clone();
+                let cycle = cycle_cell.get();
+                let queue = queue.clone();
+                Box::new(move |ret: &R| {
+                    queue.borrow_mut().push(TapEvent {
+                        cycle,
+                        args,
+                        ret: ret.clone(),
+                    });
+                }) as Box<dyn FnOnce(&R)>
+            })
+        };
+        caller.inner.borrow_mut().taps.push(recorder.clone());
+        TapReceiver::new(
+            name.to_string(),
+            queue,
+            recorder,
+            Rc::downgrade(&caller.inner),
+        )
+    }
+
     /// `order` witness assertion (§5): action/method `a` is sequenced
     /// before `b`. Names are `#[once]` block names or `#[callee]` method
     /// names (M(x) = x's unique calling action) within the given
@@ -1056,6 +1682,61 @@ impl Sim {
         assert!(self.trace.is_none(), "set_sched_seed while tracing; trace_finish() first");
         self.seed = Some(seed);
         self.schedule = None;
+        self.parallel_plan = None;
+    }
+
+    /// Parallel execution of independent `#[once]` actions
+    /// (TODO 3, spec §6): `threads` is the total thread count
+    /// including the calling thread; 0 or 1 turns the mode off.
+    /// Default off; the serial path is unchanged when off.
+    /// Toggleable at any time between ticks (before or after
+    /// `elaborate()`); turning off joins the worker pool.
+    ///
+    /// Semantics are observably identical to serial execution:
+    /// actions run in DAG-level batches of pairwise-independent,
+    /// component-disjoint actions (§5 invariance), external
+    /// testbench closures run serially at their schedule position,
+    /// trace sampling is unchanged, and a faulting batch reports
+    /// the earliest fault in schedule order with no later batch
+    /// or level run and the cycle neither sampled nor advanced.
+    pub fn set_parallel_threads(&mut self, threads: usize) {
+        if threads <= 1 {
+            self.parallel_threads = 0;
+            self.pool = None;
+        } else {
+            if self.parallel_threads != threads {
+                // Respawn lazily at the new size on next batch.
+                self.pool = None;
+            }
+            self.parallel_threads = threads;
+        }
+    }
+
+    /// Turn parallel execution on (thread count =
+    /// `available_parallelism`) or off. See
+    /// [`Sim::set_parallel_threads`].
+    pub fn set_parallel(&mut self, on: bool) {
+        if on {
+            let n = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            self.set_parallel_threads(n.max(2));
+        } else {
+            self.set_parallel_threads(0);
+        }
+    }
+
+    /// Current parallel thread count; 0 = off.
+    pub fn parallel_threads(&self) -> usize {
+        self.parallel_threads
+    }
+
+    /// Granularity gate for parallel execution: ticks with fewer
+    /// than `n` `#[once]` actions stay serial even when the mode
+    /// is on (default 32), so small models pay no synchronization.
+    /// Set to 1 to force parallel batches on a small model (tests).
+    pub fn set_parallel_min_actions(&mut self, n: usize) {
+        self.parallel_min_actions = n;
     }
 
     pub fn cycle(&self) -> u64 {
@@ -1304,12 +1985,17 @@ impl Sim {
         let mut bindings: HashMap<(usize, String, Option<usize>), Target> = HashMap::new();
         let mut declared_map: HashMap<(usize, String, Option<usize>), DeclaredSummary> =
             HashMap::new();
+        let mut contract_map: HashMap<(usize, String, Option<usize>), ContractInfo> =
+            HashMap::new();
         for cf in &reg.caller_fields {
             match cf.state.target() {
                 Some(t) => {
                     bindings.insert((cf.comp, cf.name.clone(), cf.elem), t);
                     if let Some(d) = cf.state.declared() {
                         declared_map.insert((cf.comp, cf.name.clone(), cf.elem), d);
+                    }
+                    if let Some(c) = cf.state.contract() {
+                        contract_map.insert((cf.comp, cf.name.clone(), cf.elem), c);
                     }
                 }
                 None => {
@@ -1442,6 +2128,43 @@ impl Sim {
             check("read", &reads, &declared.reads)?;
         }
 
+        // ---- interface contracts (§3 API/impl, ruled Q2) ----
+        // Caller side: bound method summary refines the per-method
+        // bound. Impl side: every declared interface method exists
+        // on the component and refines its bound, bound or not.
+        for (key, contract) in &contract_map {
+            let t = &bindings[key];
+            let def = &reg.methods[method_def(t)?];
+            if def.name != contract.method {
+                return err(format!(
+                    "bind: contract caller {}.{} for {}.{} bound to method `{}` (contract method name must match) (§3 API/impl)",
+                    self.comp_name(key.0), key.1, contract.interface, contract.method, def.name
+                ));
+            }
+            let display = format!("{}.{}", self.comp_name(t.comp), def.name);
+            if let Err(e) = check_contract(contract, &display, &def.summary, def.vis) {
+                return err(e);
+            }
+        }
+        for (ci, comp) in reg.comps.iter().enumerate() {
+            for contract in &comp.interfaces {
+                let Some(def) = reg
+                    .methods
+                    .iter()
+                    .find(|m| m.comp == ci && m.name == contract.method)
+                else {
+                    return err(format!(
+                        "implements: {}.{} declares interface {} but has no #[callee] method `{}` (§3 API/impl)",
+                        comp.name, contract.method, contract.interface, contract.method
+                    ));
+                };
+                let display = format!("{}.{}", comp.name, def.name);
+                if let Err(e) = check_contract(contract, &display, &def.summary, def.vis) {
+                    return err(e);
+                }
+            }
+        }
+
         for state in &self.external_states {
             if let (Some(t), Some(declared)) = (state.target(), state.declared()) {
                 let inst = inst_of(&t);
@@ -1480,6 +2203,12 @@ impl Sim {
         }
         let mut own_rsum: Vec<RSum> = Vec::new();
         let mut merged_rsum: Vec<RSum> = Vec::new();
+        // Physical touch set per action (TODO 3): own component
+        // plus every callee target component named by a call site
+        // (rdy included — the guard evaluation borrows the target).
+        // Callee bodies make no interface calls (§2), so this does
+        // not grow transitively.
+        let mut action_touch: Vec<Vec<usize>> = Vec::new();
         for (ai, a) in reg.actions.iter().enumerate() {
             let display = self.action_display(ai);
             let own = resolve(reg, a.comp, &a.summary, None, &display)?;
@@ -1489,6 +2218,7 @@ impl Sim {
             };
             phase_check(reg, phase, &a.summary, &own, &display)?;
             let mut merged = own.clone();
+            let mut touch: Vec<usize> = vec![a.comp];
             if a.kind == ActionKind::Once {
                 for site in &a.summary.calls {
                     // Resolve call-site targets through bindings.
@@ -1547,6 +2277,9 @@ impl Sim {
                         }
                     };
                     for t in targets {
+                        if !touch.contains(&t.comp) {
+                            touch.push(t.comp);
+                        }
                         let inst = inst_of(&t);
                         merged.extend(&inst.rdy_reads(reg));
                         if site.form != CallForm::Rdy {
@@ -1561,6 +2294,7 @@ impl Sim {
             }
             own_rsum.push(own);
             merged_rsum.push(merged);
+            action_touch.push(touch);
         }
         for (t, callers) in &calling {
             if callers.len() > 1 {
@@ -2152,6 +2886,53 @@ impl Sim {
         };
 
         self.node_names = order.iter().map(|n| node_display[*n].clone()).collect();
+
+        // Parallel plan (TODO 3): longest-path DAG levels; within
+        // a level, schedule order, interval batches with pairwise
+        // disjoint touch sets; externals are serial steps. Same
+        // level => incomparable in the DAG => effects commute by
+        // ambiguity rejection (§5); disjoint touch sets => no two
+        // concurrent actions borrow the same component.
+        {
+            let mut depth = vec![0usize; n_nodes];
+            for &n in &order {
+                for &m in &adj[n] {
+                    depth[m] = depth[m].max(depth[n] + 1);
+                }
+            }
+            let max_depth = depth.iter().max().copied().unwrap_or(0);
+            let mut plan: Vec<PlanStep> = Vec::new();
+            for d in 0..=max_depth {
+                let mut batch: Vec<usize> = Vec::new();
+                let mut batch_touch: Vec<usize> = Vec::new();
+                for &n in &order {
+                    if depth[n] != d {
+                        continue;
+                    }
+                    if n >= once_actions.len() {
+                        if !batch.is_empty() {
+                            plan.push(PlanStep::Batch(std::mem::take(&mut batch)));
+                            batch_touch.clear();
+                        }
+                        plan.push(PlanStep::External(n - once_actions.len()));
+                        continue;
+                    }
+                    let ai = once_actions[n];
+                    let touch = &action_touch[ai];
+                    if touch.iter().any(|c| batch_touch.contains(c)) {
+                        plan.push(PlanStep::Batch(std::mem::take(&mut batch)));
+                        batch_touch.clear();
+                    }
+                    batch_touch.extend(touch.iter().copied());
+                    batch.push(ai);
+                }
+                if !batch.is_empty() {
+                    plan.push(PlanStep::Batch(batch));
+                }
+            }
+            self.parallel_plan = Some(Rc::new(plan));
+        }
+
         self.schedule = Some(
             order
                 .iter()
@@ -2261,7 +3042,28 @@ impl Sim {
         self.tick_inner(TickClosure::Parts(parts));
     }
 
+    /// Run one parallel batch (TODO 3). A singleton batch runs
+    /// inline on the caller (no synchronization, panic propagates
+    /// exactly as serial). Larger batches go to the pool, spawned
+    /// lazily here so toggling the mode on costs nothing until a
+    /// batch actually parallelizes.
+    fn run_batch(&mut self, actions: &[usize]) {
+        if actions.len() == 1 {
+            (self.reg.actions[actions[0]].exec)();
+            return;
+        }
+        if self.pool.is_none() {
+            self.pool = Some(Pool::new(self.parallel_threads));
+        }
+        let execs: Vec<ExecPtr> = actions
+            .iter()
+            .map(|ai| ExecPtr(&self.reg.actions[*ai].exec))
+            .collect();
+        self.pool.as_ref().expect("pool just ensured").run_batch(execs);
+    }
+
     fn tick_inner(&mut self, mut closure: TickClosure<'_>) {
+        let _ticking = TickingGuard::new(&self.ticking);
         let schedule = self
             .schedule
             .clone()
@@ -2288,6 +3090,7 @@ impl Sim {
             }
         }
         self.check_bindings_unchanged();
+        self.cycle_cell.set(self.cycle);
         // COMMIT
         for comp in &self.reg.comps {
             (comp.auto_commit)();
@@ -2300,33 +3103,74 @@ impl Sim {
         for comp in &self.reg.comps {
             (comp.clear)();
         }
-        // ONCE
+        // Held probe forces (Q7), state/pending targets: applied
+        // after COMMIT (auto-commit/commit blocks/clear) and
+        // before ONCE, serially, so ONCE reads the forced value
+        // and no schedule/RAW edge is created -- the force is a
+        // testbench write at the tick boundary, outside the DAG
+        // and every parallel touch set.
+        self.apply_probe_forces(false);
+        // ONCE. Parallel mode (TODO 3) runs the precomputed
+        // level/batch plan when on and over the granularity gate;
+        // otherwise the serial schedule loop below, unchanged.
+        let once_count = schedule
+            .iter()
+            .filter(|n| matches!(n, SchedNode::Action(_)))
+            .count();
+        let use_parallel = self.parallel_threads > 1
+            && once_count >= self.parallel_min_actions
+            && self.parallel_plan.as_ref().is_some_and(|plan| {
+                plan.iter()
+                    .any(|step| matches!(step, PlanStep::Batch(b) if b.len() > 1))
+            });
         let mut single_ran = false;
-        for node in &schedule {
-            match node {
-                SchedNode::Action(ai) => (self.reg.actions[*ai].exec)(),
-                SchedNode::External(i) => match &mut closure {
-                    TickClosure::None => {}
-                    TickClosure::Single(f) => {
-                        if !single_ran {
-                            f();
-                            single_ran = true;
-                        }
+        if use_parallel {
+            let plan = self.parallel_plan.clone().expect("plan checked above");
+            for step in plan.iter() {
+                match step {
+                    PlanStep::Batch(actions) => self.run_batch(actions),
+                    PlanStep::External(i) => {
+                        run_external(&mut closure, *i, &mut single_ran)
                     }
-                    TickClosure::Parts(parts) => {
-                        for (id, f) in parts.iter_mut() {
-                            if id.idx == *i {
-                                f();
-                            }
-                        }
+                }
+            }
+        } else {
+            for node in &schedule {
+                match node {
+                    SchedNode::Action(ai) => (self.reg.actions[*ai].exec)(),
+                    SchedNode::External(i) => {
+                        run_external(&mut closure, *i, &mut single_ran)
                     }
-                },
+                }
             }
         }
+        // Held probe forces (Q7), `#[next]` targets: applied at
+        // end of ONCE, overriding the design's next write, so
+        // the forced value is what auto-commits next tick.
+        self.apply_probe_forces(true);
+        // End-of-tick probe sampling (§1): computed exprs against
+        // the settled component, enabled layers only. Probes are
+        // sinks — no schedule edge, no touch-set entry.
+        self.sample_probes();
         // End-of-tick trace sample (§9.1): after COMMIT + ONCE settle.
         let cycle = self.cycle;
         self.trace_sample(cycle);
         self.cycle += 1;
+    }
+
+    /// Reapply every held `rw` probe force at one tick-boundary
+    /// point (Q7): `at_end=false` after COMMIT before ONCE
+    /// (state/pending targets), `at_end=true` at end of ONCE
+    /// (`#[next]` targets). Serial, outside the schedule DAG
+    /// and parallel batches; a released probe's apply is a no-op.
+    fn apply_probe_forces(&self, at_end: bool) {
+        for rec in &self.reg.probes {
+            if rec.apply_at_end == at_end && rec.layer_on.get() {
+                if let Some(apply) = &rec.apply {
+                    apply();
+                }
+            }
+        }
     }
 
     /// Reset tick (§1, §6): generated reset runs instead of COMMIT/ONCE;
@@ -2334,13 +3178,425 @@ impl Sim {
     /// values (payloads x) when tracing is on (§9.1).
     pub fn tick_reset(&mut self) {
         assert!(self.schedule.is_some(), "Sim::tick_reset before elaborate()");
+        let _ticking = TickingGuard::new(&self.ticking);
         self.check_bindings_unchanged();
+        self.cycle_cell.set(self.cycle);
+        // Reset clears every held probe force (Q7): error
+        // injection does not persist across reinitialization;
+        // re-force after reset if wanted.
+        for rec in &self.reg.probes {
+            (rec.clear_force)();
+        }
         for comp in &self.reg.comps {
             (comp.reset)();
         }
+        self.sample_probes();
         let cycle = self.cycle;
         self.trace_sample(cycle);
         self.cycle += 1;
+    }
+
+
+    /// Shared naming/layout pass for FST tracing and the design
+    /// snapshot (TODO 4): component scope paths (instance names,
+    /// `_0`/`_1` dedup), field leaf definitions joined to field
+    /// names, and bound-interface leaf definitions tagged by part,
+    /// all in FST sample order. `trace_fst_filtered` and
+    /// `design_snapshot` both consume this, so a design database
+    /// built from the snapshot names signals exactly as the FST
+    /// trace of the same `Sim` does.
+    fn trace_layout(&self) -> TraceLayout {
+        // Component scope paths: instance name (dots nest) or type
+        // name; duplicate paths are disambiguated with _0/_1 suffixes.
+        let base_paths: Vec<Vec<String>> = self
+            .reg
+            .comps
+            .iter()
+            .map(|c| {
+                let name = c.instance_name.as_deref().unwrap_or(&c.name);
+                name.split('.').map(|s| s.to_string()).collect::<Vec<_>>()
+            })
+            .collect();
+        let mut path_counts: HashMap<Vec<String>, usize> = HashMap::new();
+        for p in &base_paths {
+            *path_counts.entry(p.clone()).or_default() += 1;
+        }
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+        let comp_paths: Vec<Vec<String>> = base_paths
+            .iter()
+            .map(|p| {
+                if path_counts[p] > 1 {
+                    let i = seen.entry(p.clone()).or_default();
+                    let mut q = p.clone();
+                    if let Some(last) = q.last_mut() {
+                        *last = format!("{last}_{i}");
+                    }
+                    *i += 1;
+                    q
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        // Scope-path -> component type annotation for the header.
+        let mut scope_component: HashMap<Vec<String>, String> = HashMap::new();
+        for (c, p) in self.reg.comps.iter().zip(&comp_paths) {
+            scope_component.insert(p.clone(), c.name.clone());
+        }
+
+        // Signal definitions in sample order: fields, then interfaces.
+        let mut defs: Vec<TraceSignalDef> = Vec::new();
+        let mut field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>> = Vec::new();
+        let mut field_defs: Vec<Vec<(String, FieldClass, Vec<TraceSignalDef>)>> =
+            Vec::new();
+        for (ci, comp) in self.reg.comps.iter().enumerate() {
+            let mut comp_field_defs = Vec::new();
+            for f in &comp.trace_fields {
+                let mut p = comp_paths[ci].clone();
+                let start = defs.len();
+                (f.describe)(&mut p, &mut defs);
+                comp_field_defs.push((
+                    f.name.clone(),
+                    f.class,
+                    defs[start..].to_vec(),
+                ));
+                field_samples.push(f.sample.clone());
+            }
+            field_defs.push(comp_field_defs);
+        }
+
+        // Bound callee method instances: distinct targets reached
+        // through registered caller fields or declared externals.
+        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
+        let mut cell_ids: HashSet<usize> = HashSet::new();
+        for cf in &self.reg.caller_fields {
+            if cell_ids.insert(cf.state.cell_id()) {
+                cells.push(cf.state.clone());
+            }
+        }
+        for st in &self.external_states {
+            if cell_ids.insert(st.cell_id()) {
+                cells.push(st.clone());
+            }
+        }
+        let mut targets: Vec<Target> = Vec::new();
+        for cell in &cells {
+            if let Some(t) = cell.target() {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+        targets.sort_by(|a, b| {
+            (a.comp, &a.method, a.index).cmp(&(b.comp, &b.method, b.index))
+        });
+
+        let mut interfaces: Vec<IfaceLayout> = Vec::new();
+        for t in &targets {
+            let mut p = comp_paths[t.comp].clone();
+            p.push(match t.index {
+                Some(i) => format!("{}[{}]", t.method, i),
+                None => t.method.clone(),
+            });
+            let mut signals: Vec<InterfaceSignal> = Vec::new();
+            let mut rdy_def = TraceSignalDef::new(
+                [p.clone(), vec!["rdy".to_string()]].concat(),
+                1,
+            );
+            rdy_def.kind = TraceKind::Bit;
+            signals.push(InterfaceSignal { part: InterfacePart::Rdy, def: rdy_def });
+            let mut call_def = TraceSignalDef::new(
+                [p.clone(), vec!["call".to_string()]].concat(),
+                1,
+            );
+            call_def.kind = TraceKind::Bit;
+            signals.push(InterfaceSignal { part: InterfacePart::Call, def: call_def });
+            let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
+            let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
+                Some((arg_describe, ret_describe)) => {
+                    let mut arg_defs = Vec::new();
+                    let mut ap = p.clone();
+                    arg_describe(&mut ap, &mut arg_defs);
+                    let arg_widths: Vec<u32> =
+                        arg_defs.iter().map(|d| d.width).collect();
+                    signals.extend(arg_defs.into_iter().map(|def| InterfaceSignal {
+                        part: InterfacePart::Arg,
+                        def,
+                    }));
+                    let mut ret_defs = Vec::new();
+                    let mut rp = p.clone();
+                    ret_describe(&mut rp, &mut ret_defs);
+                    let ret_widths: Vec<u32> =
+                        ret_defs.iter().map(|d| d.width).collect();
+                    signals.extend(ret_defs.into_iter().map(|def| InterfaceSignal {
+                        part: InterfacePart::Ret,
+                        def,
+                    }));
+                    (arg_widths, ret_widths)
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            defs.extend(signals.iter().map(|sig| sig.def.clone()));
+            interfaces.push(IfaceLayout {
+                target: t.clone(),
+                signals,
+                arg_widths,
+                ret_widths,
+            });
+        }
+
+        TraceLayout {
+            comp_paths,
+            scope_component,
+            defs,
+            field_defs,
+            field_samples,
+            cells,
+            interfaces,
+        }
+    }
+
+    /// Declared probe layers (§1, Q9 flat registry): every layer
+    /// name declared by a `#[probe]` field in this design, sorted.
+    pub fn layers(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.reg.probes.iter().map(|p| p.layer.clone()).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Enable/disable end-of-tick sampling for one probe layer
+    /// (§1). Layers are enabled by default; disabling stops the
+    /// computed-expr evaluation cost and leaves handle values
+    /// stale. An undeclared layer name is a named error listing
+    /// the registry — a typo must not silently disable nothing.
+    pub fn set_layer(&mut self, layer: &str, on: bool) {
+        let known = self.layers();
+        assert!(
+            known.iter().any(|l| l == layer),
+            "CL hard error: set_layer(\"{layer}\") names no declared probe layer; declared layers: [{}] (probe layers, spec §1 Q9)",
+            known.join(", ")
+        );
+        if !on {
+            // A held force must not go silently stale behind a
+            // disabled layer (Q7): release first.
+            let held: Vec<&str> = self
+                .reg
+                .probes
+                .iter()
+                .filter(|r| r.layer == layer && (r.is_forced)())
+                .map(|r| r.name.as_str())
+                .collect();
+            assert!(
+                held.is_empty(),
+                "CL hard error: set_layer(\"{layer}\", false) with held probe force(s) [{}]: release them first (probe force/release, spec §1 Q7)",
+                held.join(", ")
+            );
+        }
+        self.layers.insert(layer.to_string(), on);
+        for rec in &self.reg.probes {
+            if rec.layer == layer {
+                rec.layer_on.set(on);
+            }
+        }
+    }
+
+    /// Whether a probe layer's sampling is enabled (default true;
+    /// undeclared layers report false).
+    pub fn layer_enabled(&self, layer: &str) -> bool {
+        self.reg.probes.iter().any(|p| p.layer == layer)
+            && *self.layers.get(layer).unwrap_or(&true)
+    }
+
+    /// Typed handle to a declared probe by full dotted path
+    /// `<component scope>.<probe field>` (§1). The scope is the
+    /// FST/snapshot scope path (instance name, `_0` dedup). A
+    /// missing path or a type mismatch is a named error listing
+    /// the declared probes. Handles sample the last end-of-tick
+    /// value; obtaining one never disturbs scheduling.
+    pub fn probe<T: Copy + 'static>(&self, path: &str) -> ProbeHandle<T> {
+        let layout = self.trace_layout();
+        let mut declared: Vec<String> = Vec::new();
+        for rec in &self.reg.probes {
+            let full = format!("{}.{}", layout.comp_paths[rec.comp].join("."), rec.name);
+            if full == path {
+                let cell = rec
+                    .cell
+                    .clone()
+                    .downcast::<Cell<Option<T>>>()
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
+                            rec.type_name,
+                            std::any::type_name::<T>()
+                        )
+                    });
+                let forced = rec
+                    .forced_cell
+                    .clone()
+                    .downcast::<Cell<Option<T>>>()
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
+                            rec.type_name,
+                            std::any::type_name::<T>()
+                        )
+                    });
+                let target = rec.target.as_ref().map(|t| {
+                    format!("{}.{}", layout.comp_paths[rec.comp].join("."), t)
+                });
+                return ProbeHandle::__cl_new(
+                    full,
+                    rec.layer.clone(),
+                    cell,
+                    forced,
+                    target,
+                    rec.apply.clone(),
+                    rec.layer_on.clone(),
+                    self.ticking.clone(),
+                );
+            }
+            declared.push(full);
+        }
+        panic!(
+            "CL hard error: no probe at `{path}`; declared probes: [{}] (probe layers, spec §1)",
+            declared.join(", ")
+        );
+    }
+
+    fn sample_probes(&self) {
+        for rec in &self.reg.probes {
+            if *self.layers.get(&rec.layer).unwrap_or(&true) {
+                (rec.sample)();
+            }
+        }
+    }
+
+    /// Owned snapshot of the elaborated design (TODO 4): components
+    /// with resolved scope paths and per-field trace leaves, actions
+    /// and methods with derived summaries, caller wiring, externals,
+    /// schedule order, and the full trace signal list — the input
+    /// design-database emitters (e.g. `ratchet-kdb`) consume. Naming
+    /// is the shared FST naming pass, so snapshot paths match an
+    /// FST trace of this `Sim` exactly. Take after `elaborate()`;
+    /// see [`crate::design`] for the contract.
+    pub fn design_snapshot(&self) -> DesignSnapshot {
+        let layout = self.trace_layout();
+        let components = self
+            .reg
+            .comps
+            .iter()
+            .enumerate()
+            .map(|(ci, comp)| ComponentSnapshot {
+                id: ci,
+                type_name: comp.name.clone(),
+                synth: comp.synth,
+                instance_name: comp.instance_name.clone(),
+                scope_path: layout.comp_paths[ci].clone(),
+                interfaces: comp.interfaces.clone(),
+                fields: comp
+                    .fields
+                    .iter()
+                    .map(|info| FieldSnapshot {
+                        trace_defs: layout.field_defs[ci]
+                            .iter()
+                            .find(|(name, _, _)| name == &info.name)
+                            .map(|(_, _, defs)| defs.clone())
+                            .unwrap_or_default(),
+                        info: info.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        DesignSnapshot {
+            components,
+            actions: self
+                .reg
+                .actions
+                .iter()
+                .map(|a| ActionSnapshot {
+                    comp: a.comp,
+                    name: a.name.clone(),
+                    kind: a.kind,
+                    summary: a.summary.clone(),
+                })
+                .collect(),
+            methods: self
+                .reg
+                .methods
+                .iter()
+                .map(|m| MethodSnapshot {
+                    comp: m.comp,
+                    name: m.name.clone(),
+                    summary: m.summary.clone(),
+                    guard: m.guard.clone(),
+                    vis: m.vis,
+                    family: m.family,
+                })
+                .collect(),
+            caller_fields: self
+                .reg
+                .caller_fields
+                .iter()
+                .map(|cf| CallerFieldSnapshot {
+                    comp: cf.comp,
+                    name: cf.name.clone(),
+                    elem: cf.elem,
+                    target: cf.state.target(),
+                    contract: cf.state.contract(),
+                })
+                .collect(),
+            externals: self.externals.clone(),
+            interfaces: layout
+                .interfaces
+                .iter()
+                .map(|iface| InterfaceSnapshot {
+                    target: iface.target.clone(),
+                    signals: iface.signals.clone(),
+                })
+                .collect(),
+            schedule: self
+                .schedule
+                .as_ref()
+                .map(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|n| match n {
+                            SchedNode::Action(ai) => ScheduleStep::Action(*ai),
+                            SchedNode::External(i) => ScheduleStep::External(*i),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            trace_signals: layout.defs.clone(),
+            probes: self
+                .reg
+                .probes
+                .iter()
+                .map(|rec| {
+                    let mut path = layout.comp_paths[rec.comp].clone();
+                    path.push(rec.name.clone());
+                    let mut leaves = Vec::new();
+                    (rec.describe)(&mut path.clone(), &mut leaves);
+                    ProbeSnapshot {
+                        comp: rec.comp,
+                        name: rec.name.clone(),
+                        path: path.join("."),
+                        layer: rec.layer.clone(),
+                        type_name: rec.type_name.clone(),
+                        leaves,
+                        target: rec.target.as_ref().map(|t| {
+                            format!(
+                                "{}.{}",
+                                layout.comp_paths[rec.comp].join("."),
+                                t
+                            )
+                        }),
+                    }
+                })
+                .collect(),
+            layers: self.layers(),
+        }
     }
 
     // ---------- FST waveform tracing (§9.1) ----------
@@ -2386,124 +3642,20 @@ impl Sim {
         }
         let patterns: Vec<String> = exclude.iter().map(|s| s.to_string()).collect();
 
-        // Component scope paths: instance name (dots nest) or type
-        // name; duplicate paths are disambiguated with _0/_1 suffixes.
-        let base_paths: Vec<Vec<String>> = self
-            .reg
-            .comps
-            .iter()
-            .map(|c| {
-                let name = c.instance_name.as_deref().unwrap_or(&c.name);
-                name.split('.').map(|s| s.to_string()).collect::<Vec<_>>()
-            })
-            .collect();
-        let mut path_counts: HashMap<Vec<String>, usize> = HashMap::new();
-        for p in &base_paths {
-            *path_counts.entry(p.clone()).or_default() += 1;
-        }
-        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
-        let comp_paths: Vec<Vec<String>> = base_paths
-            .iter()
-            .map(|p| {
-                if path_counts[p] > 1 {
-                    let i = seen.entry(p.clone()).or_default();
-                    let mut q = p.clone();
-                    if let Some(last) = q.last_mut() {
-                        *last = format!("{last}_{i}");
-                    }
-                    *i += 1;
-                    q
-                } else {
-                    p.clone()
-                }
-            })
-            .collect();
-        // Scope-path -> component type annotation for the header.
-        let mut scope_component: HashMap<Vec<String>, String> = HashMap::new();
-        for (c, p) in self.reg.comps.iter().zip(&comp_paths) {
-            scope_component.insert(p.clone(), c.name.clone());
-        }
-
-        // Signal definitions in sample order: fields, then interfaces.
-        let mut defs: Vec<TraceSignalDef> = Vec::new();
-        let mut field_samples: Vec<Rc<dyn Fn(&mut Vec<TraceLeaf>)>> = Vec::new();
-        for (ci, comp) in self.reg.comps.iter().enumerate() {
-            for f in &comp.trace_fields {
-                let mut p = comp_paths[ci].clone();
-                (f.describe)(&mut p, &mut defs);
-                field_samples.push(f.sample.clone());
-            }
-        }
-
-        // Bound callee method instances: distinct targets reached
-        // through registered caller fields or declared externals.
-        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
-        let mut cell_ids: HashSet<usize> = HashSet::new();
-        for cf in &self.reg.caller_fields {
-            if cell_ids.insert(cf.state.cell_id()) {
-                cells.push(cf.state.clone());
-            }
-        }
-        for st in &self.external_states {
-            if cell_ids.insert(st.cell_id()) {
-                cells.push(st.clone());
-            }
-        }
-        let mut targets: Vec<Target> = Vec::new();
-        for cell in &cells {
-            if let Some(t) = cell.target() {
-                if !targets.contains(&t) {
-                    targets.push(t);
-                }
-            }
-        }
-        targets.sort_by(|a, b| {
-            (a.comp, &a.method, a.index).cmp(&(b.comp, &b.method, b.index))
-        });
+        // Shared naming/layout pass (also feeds design_snapshot).
+        let layout = self.trace_layout();
+        let TraceLayout { scope_component, defs, field_samples, cells, interfaces: iface_layouts, .. } =
+            layout;
 
         let gate: TraceGate = Rc::new(Cell::new(self.trace_gate));
         let mut interfaces: Vec<IfaceTrace> = Vec::new();
         let mut installed: Vec<Rc<dyn CallerState>> = Vec::new();
-        for t in &targets {
-            let mut p = comp_paths[t.comp].clone();
-            p.push(match t.index {
-                Some(i) => format!("{}[{}]", t.method, i),
-                None => t.method.clone(),
-            });
-            let mut rdy_def = TraceSignalDef::new(
-                [p.clone(), vec!["rdy".to_string()]].concat(),
-                1,
-            );
-            rdy_def.kind = TraceKind::Bit;
-            defs.push(rdy_def);
-            let mut call_def = TraceSignalDef::new(
-                [p.clone(), vec!["call".to_string()]].concat(),
-                1,
-            );
-            call_def.kind = TraceKind::Bit;
-            defs.push(call_def);
+        for iface in &iface_layouts {
+            let t = &iface.target;
             let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
-            let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
-                Some((arg_describe, ret_describe)) => {
-                    let mut arg_defs = Vec::new();
-                    let mut ap = p.clone();
-                    arg_describe(&mut ap, &mut arg_defs);
-                    let arg_widths: Vec<u32> =
-                        arg_defs.iter().map(|d| d.width).collect();
-                    defs.extend(arg_defs);
-                    let mut ret_defs = Vec::new();
-                    let mut rp = p.clone();
-                    ret_describe(&mut rp, &mut ret_defs);
-                    let ret_widths: Vec<u32> =
-                        ret_defs.iter().map(|d| d.width).collect();
-                    defs.extend(ret_defs);
-                    (arg_widths, ret_widths)
-                }
-                None => (Vec::new(), Vec::new()),
-            };
             let capture: SharedCapture = Rc::new(RefCell::new(CallCapture {
-                arg: arg_widths.iter().map(|w| leaf_x(*w)).collect(),
-                ret: ret_widths.iter().map(|w| leaf_x(*w)).collect(),
+                arg: iface.arg_widths.iter().map(|w| leaf_x(*w)).collect(),
+                ret: iface.ret_widths.iter().map(|w| leaf_x(*w)).collect(),
                 fired: false,
             }));
             for cell in cells.iter().filter(|c| c.target().as_ref() == Some(t)) {
@@ -2513,8 +3665,8 @@ impl Sim {
             interfaces.push(IfaceTrace {
                 capture,
                 rdy_fn: cell.and_then(|c| c.rdy_fn()),
-                arg_widths,
-                ret_widths,
+                arg_widths: iface.arg_widths.clone(),
+                ret_widths: iface.ret_widths.clone(),
             });
         }
 
@@ -2575,9 +3727,18 @@ impl Sim {
                 TraceKind::Enum => FstVarType::Enum,
                 TraceKind::Logic => FstVarType::Logic,
             };
+            // WHAT/KDB waveform-name contract: the constructed name
+            // is path + "[msb:lsb]" iff msb != lsb, so a width>1
+            // leaf carries its range in the FST variable name
+            // (Icarus convention); scalars stay bare.
+            let fst_name = if def.width > 1 {
+                format!("{var_name}[{}:0]", def.width - 1)
+            } else {
+                var_name.clone()
+            };
             let id = header
                 .var(
-                    var_name,
+                    &fst_name,
                     FstSignalType::bit_vec(def.width),
                     var_type,
                     FstVarDirection::Implicit,

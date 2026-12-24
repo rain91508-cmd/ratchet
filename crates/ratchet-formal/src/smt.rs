@@ -47,6 +47,45 @@ pub enum Expr {
     /// Extract bits [hi:lo].
     Extract(Box<Expr>, u32, u32),
     Concat(Box<Expr>, Box<Expr>),
+    /// Tier 2 named spec application: `spec__name__hash(args)`,
+    /// carrying its return sort (Bool for predicate specs,
+    /// BV/Int for value specs), defined by a `FunDef` carried
+    /// on the query
+    /// and emitted as SMT-LIB `define-fun`. The definition is
+    /// closed (body free variables are exactly its parameters,
+    /// plus nested spec applications); call-site leaves ride
+    /// as arguments, so substitution/renaming/projection
+    /// classification see them through the argument list.
+    App(String, Vec<Expr>, Sort),
+}
+
+/// One named spec definition (Tier 2 formal object): a
+/// parameterized predicate/value function emitted as SMT-LIB
+/// `define-fun`. `name` is the mangled definition name
+/// (`spec__<source>__<body-hash>`), unique per body so two
+/// same-named specs with different bodies (different
+/// specializations) never collide in one query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunDef {
+    pub name: String,
+    pub params: Vec<(String, Sort)>,
+    pub body: Expr,
+}
+
+impl FunDef {
+    /// Mangled definition name for a source spec name + body.
+    pub fn mangled_name(source: &str, params: &[(String, Sort)], body: &Expr) -> String {
+        // FNV-1a over the Debug form: deterministic across runs
+        // and processes (unlike DefaultHasher), which verdict
+        // reproducibility requires.
+        let text = format!("{params:?}{body:?}");
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("spec__{source}__{h:016x}")
+    }
 }
 
 impl Expr {
@@ -62,6 +101,7 @@ impl Expr {
             | Expr::Implies(..)
             | Expr::Eq(..)
             | Expr::BvCmp(..) => Sort::Bool,
+            Expr::App(_, _, s) => *s,
             Expr::Ite(_, a, _) => a.sort(),
             Expr::BvBin(_, a, _) => a.sort(),
             Expr::BvNot(a) | Expr::BvNeg(a) => a.sort(),
@@ -181,6 +221,12 @@ impl Expr {
                 "bvadd" => "+",
                 "bvsub" => "-",
                 "bvmul" => "*",
+                // SMT-LIB Int div/mod are Euclidean; Rust
+                // truncation is built on top of these by
+                // div_trunc/rem_trunc below, never spelled
+                // directly for a Rust `/` or `%`.
+                "bvudiv" | "bvsdiv" => "div",
+                "bvurem" | "bvsrem" => "mod",
                 other => panic!("Int op {other} not in fragment"),
             }
         } else {
@@ -208,6 +254,69 @@ impl Expr {
     }
     pub fn srem(a: Expr, b: Expr) -> Expr {
         Self::bin("bvsrem", a, b)
+    }
+    /// Rust integer division (truncation toward zero) for
+    /// contract/spec predicates. BV: `bvsdiv`/`bvudiv` already
+    /// truncate (signed overflow INT_MIN/-1 wraps in BV; the
+    /// contract layer raises a named obligation for that case
+    /// instead of relying on the wrap, and likewise for a
+    /// zero denominator). Int: SMT-LIB `div` is Euclidean, so
+    /// truncation is encoded explicitly over absolute values:
+    /// q = sign * (|a| div |b|) with Euclidean div on
+    /// nonnegatives, where the two agree.
+    pub fn div_trunc(a: Expr, b: Expr, signed: bool) -> Expr {
+        match a.sort() {
+            Sort::Int => {
+                let abs = |e: &Expr| {
+                    Expr::ite(
+                        Expr::slt(e.clone(), Expr::int(0)),
+                        Expr::sub(Expr::int(0), e.clone()),
+                        e.clone(),
+                    )
+                };
+                let q = Self::bin("bvudiv", abs(&a), abs(&b));
+                let neg = Expr::or(vec![
+                    Expr::and(vec![
+                        Expr::slt(a.clone(), Expr::int(0)),
+                        Expr::sge(b.clone(), Expr::int(0)),
+                    ]),
+                    Expr::and(vec![
+                        Expr::sge(a, Expr::int(0)),
+                        Expr::slt(b, Expr::int(0)),
+                    ]),
+                ]);
+                Expr::ite(neg, Expr::sub(Expr::int(0), q.clone()), q)
+            }
+            Sort::Bv(_) => {
+                if signed {
+                    Self::sdiv(a, b)
+                } else {
+                    Self::udiv(a, b)
+                }
+            }
+            s => panic!("div_trunc on {s:?}"),
+        }
+    }
+    /// Rust integer remainder (sign of the dividend):
+    /// r = a - (a / b) * b with truncating division, in both
+    /// sorts (BV `bvsrem`/`bvurem` already have this reading;
+    /// the Int form is built from div_trunc so the Euclidean
+    /// SMT `mod` never leaks into a Rust `%`).
+    pub fn rem_trunc(a: Expr, b: Expr, signed: bool) -> Expr {
+        match a.sort() {
+            Sort::Int => {
+                let q = Self::div_trunc(a.clone(), b.clone(), true);
+                Expr::sub(a, Expr::mul(q, b))
+            }
+            Sort::Bv(_) => {
+                if signed {
+                    Self::srem(a, b)
+                } else {
+                    Self::urem(a, b)
+                }
+            }
+            s => panic!("rem_trunc on {s:?}"),
+        }
     }
     pub fn bvand(a: Expr, b: Expr) -> Expr {
         Self::bin("bvand", a, b)
@@ -312,6 +421,9 @@ impl Expr {
             Expr::Concat(a, b) => {
                 Expr::Concat(Box::new(a.rename(f)), Box::new(b.rename(f)))
             }
+            Expr::App(name, args, s) => {
+                Expr::App(name.clone(), args.iter().map(|a| a.rename(f)).collect(), *s)
+            }
         }
     }
     /// Substitute variables by expressions (SSA inlining).
@@ -341,6 +453,103 @@ impl Expr {
             Expr::Concat(a, b) => {
                 Expr::Concat(Box::new(a.subst(map)), Box::new(b.subst(map)))
             }
+            Expr::App(name, args, s) => {
+                Expr::App(name.clone(), args.iter().map(|a| a.subst(map)).collect(), *s)
+            }
+        }
+    }
+    /// Spec application names referenced by this expression.
+    pub fn app_names(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::App(name, args, _) => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+                for a in args {
+                    a.app_names(out);
+                }
+            }
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _)
+            | Expr::Extract(a, ..) => a.app_names(out),
+            Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| e.app_names(out)),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b)
+            | Expr::Concat(a, b) => {
+                a.app_names(out);
+                b.app_names(out);
+            }
+            Expr::Ite(c, a, b) => {
+                c.app_names(out);
+                a.app_names(out);
+                b.app_names(out);
+            }
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
+        }
+    }
+    /// Expand spec applications by substitution of their
+    /// definitions (the Tier 1 form). Differential gate
+    /// against the define-fun form; also the concrete-eval
+    /// path. Definitions must be acyclic (validated at
+    /// lowering); a missing definition is an encoder bug.
+    pub fn expand_apps(&self, defs: &BTreeMap<String, FunDef>) -> Expr {
+        match self {
+            Expr::App(name, args, _) => {
+                let def = defs
+                    .get(name)
+                    .unwrap_or_else(|| panic!("expand_apps: no definition for `{name}`"));
+                assert_eq!(
+                    def.params.len(),
+                    args.len(),
+                    "expand_apps: arity mismatch for `{name}`"
+                );
+                let subst: BTreeMap<String, Expr> = def
+                    .params
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .zip(args.iter().map(|a| a.expand_apps(defs)))
+                    .collect();
+                def.body.expand_apps(defs).subst(&subst)
+            }
+            Expr::Not(a) => a.expand_apps(defs).not(),
+            Expr::And(v) => Expr::and(v.iter().map(|e| e.expand_apps(defs)).collect()),
+            Expr::Or(v) => Expr::or(v.iter().map(|e| e.expand_apps(defs)).collect()),
+            Expr::Implies(a, b) => {
+                Expr::implies(a.expand_apps(defs), b.expand_apps(defs))
+            }
+            Expr::Eq(a, b) => Expr::eq(a.expand_apps(defs), b.expand_apps(defs)),
+            Expr::Ite(c, a, b) => Expr::ite(
+                c.expand_apps(defs),
+                a.expand_apps(defs),
+                b.expand_apps(defs),
+            ),
+            Expr::BvBin(op, a, b) => Expr::BvBin(
+                op,
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::BvCmp(op, a, b) => Expr::BvCmp(
+                op,
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::BvNot(a) => Expr::BvNot(Box::new(a.expand_apps(defs))),
+            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.expand_apps(defs))),
+            Expr::ZExt(a, w) => a.expand_apps(defs).zext(*w),
+            Expr::SExt(a, w) => a.expand_apps(defs).sext(*w),
+            Expr::Extract(a, hi, lo) => {
+                Expr::Extract(Box::new(a.expand_apps(defs)), *hi, *lo)
+            }
+            Expr::Concat(a, b) => Expr::Concat(
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => self.clone(),
         }
     }
     pub fn free_vars(&self, out: &mut BTreeMap<String, Sort>) {
@@ -366,6 +575,11 @@ impl Expr {
                 c.free_vars(out);
                 a.free_vars(out);
                 b.free_vars(out);
+            }
+            Expr::App(_, args, _) => {
+                for a in args {
+                    a.free_vars(out);
+                }
             }
         }
     }
@@ -405,6 +619,27 @@ impl Expr {
                         "+" => x + y,
                         "-" => x - y,
                         "*" => x * y,
+                        // Euclidean, matching SMT-LIB div/mod.
+                        // Division by zero is totalized by the
+                        // solvers; the guard obligation (see
+                        // contract lowering) excludes it, and
+                        // concrete eval mirrors the common
+                        // totalization (div x 0 = 0, mod x 0 = x
+                        // for the Euclidean reading used here).
+                        "div" => {
+                            if y == 0 {
+                                0
+                            } else {
+                                x.div_euclid(y)
+                            }
+                        }
+                        "mod" => {
+                            if y == 0 {
+                                x
+                            } else {
+                                x.rem_euclid(y)
+                            }
+                        }
                         other => panic!("eval Int op {other}"),
                     }) as u128;
                 }
@@ -555,6 +790,9 @@ impl Expr {
                 }
             }
             Expr::Extract(a, hi, lo) => (a.eval(env) >> lo) & mask(hi - lo + 1),
+            Expr::App(name, _, _) => {
+                panic!("eval: spec application `{name}` has no definition in concrete evaluation (expand_apps first)")
+            }
             Expr::Concat(a, b) => {
                 let bw = match b.sort() {
                     Sort::Bv(w) => w,
@@ -568,7 +806,14 @@ impl Expr {
         match self {
             Expr::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Expr::Bv(v, 0) => {
-                out.push_str(&format!("{}", *v as i128));
+                // Negative Int literals are not SMT-LIB
+                // numerals (cvc5 rejects `-7`); spell `(- 7)`.
+                let v = *v as i128;
+                if v < 0 {
+                    out.push_str(&format!("(- {})", -v));
+                } else {
+                    out.push_str(&format!("{v}"));
+                }
             }
             Expr::Bv(v, w) => {
                 let masked = if *w >= 128 { *v } else { v & ((1u128 << w) - 1) };
@@ -661,6 +906,19 @@ impl Expr {
                 a.write_smt(out);
                 out.push(')');
             }
+            Expr::App(name, args, _) => {
+                if args.is_empty() {
+                    out.push_str(&smt_name(name));
+                } else {
+                    out.push('(');
+                    out.push_str(&smt_name(name));
+                    for a in args {
+                        out.push(' ');
+                        a.write_smt(out);
+                    }
+                    out.push(')');
+                }
+            }
             Expr::Concat(a, b) => {
                 out.push_str("(concat ");
                 a.write_smt(out);
@@ -698,10 +956,12 @@ pub fn smt_name(n: &str) -> String {
 }
 
 /// One solver query: declarations are derived from the free
-/// variables of the assertions.
+/// variables of the assertions. Tier 2 spec definitions ride
+/// on the query and emit as `define-fun` before the asserts.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub asserts: Vec<Expr>,
+    pub defs: Vec<FunDef>,
 }
 
 impl Query {
@@ -712,23 +972,140 @@ impl Query {
         assert_eq!(e.sort(), Sort::Bool);
         self.asserts.push(e);
     }
+    /// Register a spec definition. Re-registering the identical
+    /// definition is a no-op; the same mangled name with a
+    /// different body is an encoder bug (the name carries a
+    /// body hash, so this cannot arise from lowering).
+    pub fn define(&mut self, def: FunDef) {
+        if let Some(existing) = self.defs.iter().find(|d| d.name == def.name) {
+            assert_eq!(
+                existing, &def,
+                "define: conflicting definitions for `{}`",
+                def.name
+            );
+            return;
+        }
+        self.defs.push(def);
+    }
+    pub fn define_all(&mut self, defs: &[FunDef]) {
+        for d in defs {
+            self.define(d.clone());
+        }
+    }
     pub fn to_smtlib(&self) -> String {
+        // Every spec application must have its definition on
+        // the query; a missing one is an encoder bug, named.
+        let mut used = Vec::new();
+        for a in &self.asserts {
+            a.app_names(&mut used);
+        }
+        for d in &self.defs {
+            d.body.app_names(&mut used);
+        }
+        for name in &used {
+            assert!(
+                self.defs.iter().any(|d| &d.name == name),
+                "query: spec application `{name}` has no definition on the query (encoder bug)"
+            );
+        }
         let mut vars = BTreeMap::new();
         for a in &self.asserts {
             a.free_vars(&mut vars);
         }
-        let mut vars0 = BTreeMap::new();
-        for a in &self.asserts {
-            a.free_vars(&mut vars0);
+        for d in &self.defs {
+            let mut body_vars = BTreeMap::new();
+            d.body.free_vars(&mut body_vars);
+            for (pname, _) in &d.params {
+                body_vars.remove(pname);
+            }
+            vars.extend(body_vars);
         }
-        let has_int = vars0.values().any(|s| *s == Sort::Int);
-        let has_bv = vars0.values().any(|s| matches!(s, Sort::Bv(_)));
+        // Logic from every subterm sort, not only free
+        // variables: a sliced query can carry BV literals
+        // (e.g. (= (_ bv0 64) (_ bv0 64))) with no BV free
+        // variable, and QF_LIA then rejects the query.
+        fn scan(
+            e: &Expr,
+            has_int: &mut bool,
+            has_bv: &mut bool,
+            nonlin: &mut bool,
+        ) {
+            match e.sort() {
+                Sort::Int => *has_int = true,
+                Sort::Bv(_) => *has_bv = true,
+                Sort::Bool => {}
+            }
+            // Int division/remainder (the Euclidean substrate
+            // of div_trunc/rem_trunc) and variable-variable
+            // multiplication are nonlinear: QF_LIA rejects
+            // them outright, so the logic must upgrade.
+            if let Expr::BvBin(op, x, y) = e {
+                if e.sort() == Sort::Int {
+                    let is_const = |e: &Expr| matches!(e, Expr::Bv(..));
+                    match *op {
+                        "div" | "mod" if !is_const(y) => *nonlin = true,
+                        "*" if !is_const(x) && !is_const(y) => {
+                            *nonlin = true
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match e {
+                Expr::Not(x)
+                | Expr::BvNot(x)
+                | Expr::BvNeg(x)
+                | Expr::ZExt(x, _)
+                | Expr::SExt(x, _)
+                | Expr::Extract(x, _, _) => scan(x, has_int, has_bv, nonlin),
+                Expr::And(xs) | Expr::Or(xs) => {
+                    for x in xs {
+                        scan(x, has_int, has_bv, nonlin);
+                    }
+                }
+                Expr::Implies(x, y)
+                | Expr::Eq(x, y)
+                | Expr::BvBin(_, x, y)
+                | Expr::BvCmp(_, x, y)
+                | Expr::Concat(x, y) => {
+                    scan(x, has_int, has_bv, nonlin);
+                    scan(y, has_int, has_bv, nonlin);
+                }
+                Expr::Ite(c, x, y) => {
+                    scan(c, has_int, has_bv, nonlin);
+                    scan(x, has_int, has_bv, nonlin);
+                    scan(y, has_int, has_bv, nonlin);
+                }
+                Expr::App(_, args, _) => {
+                    for a in args {
+                        scan(a, has_int, has_bv, nonlin);
+                    }
+                }
+                Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
+            }
+        }
+        let (mut has_int, mut has_bv, mut nonlin) = (false, false, false);
+        for a in &self.asserts {
+            scan(a, &mut has_int, &mut has_bv, &mut nonlin);
+        }
+        for d in &self.defs {
+            for (_, sort) in &d.params {
+                match sort {
+                    Sort::Int => has_int = true,
+                    Sort::Bv(_) => has_bv = true,
+                    Sort::Bool => {}
+                }
+            }
+            scan(&d.body, &mut has_int, &mut has_bv, &mut nonlin);
+        }
         // Batch occupancy is Int-sorted (count-like state) while
         // payload/width state stays BV; mixed queries need the
         // combined logic (both solvers accept it).
-        let logic = match (has_int, has_bv) {
-            (true, true) => "QF_AUFBVLIA",
-            (true, false) => "QF_LIA",
+        let logic = match (has_int, has_bv, nonlin) {
+            (true, true, true) => "QF_AUFBVNIA",
+            (true, true, false) => "QF_AUFBVLIA",
+            (true, false, true) => "QF_NIA",
+            (true, false, false) => "QF_LIA",
             _ => "QF_BV",
         };
         let mut s = format!("(set-logic {logic})\n");
@@ -747,6 +1124,61 @@ impl Query {
                     s.push_str(&format!("(declare-const {} Int)\n", smt_name(name)))
                 }
             }
+        }
+        // define-fun in dependency order (a body may apply
+        // specs defined earlier in the list; lowering registers
+        // nested definitions before their users, and the sort
+        // below makes any registration order safe). Cycles are
+        // refused at lowering; a cycle here is an encoder bug.
+        let mut ordered: Vec<&FunDef> = Vec::new();
+        let mut pending: Vec<&FunDef> = self.defs.iter().collect();
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain(|d| {
+                let mut deps = Vec::new();
+                d.body.app_names(&mut deps);
+                if deps
+                    .iter()
+                    .all(|n| ordered.iter().any(|o| &o.name == n))
+                {
+                    ordered.push(d);
+                    false
+                } else {
+                    true
+                }
+            });
+            assert!(
+                pending.len() < before,
+                "query: cyclic spec definitions {:?} (encoder bug)",
+                pending.iter().map(|d| &d.name).collect::<Vec<_>>()
+            );
+        }
+        for d in ordered {
+            let params: Vec<String> = d
+                .params
+                .iter()
+                .map(|(pname, sort)| {
+                    let sort_s = match sort {
+                        Sort::Bool => "Bool".to_string(),
+                        Sort::Bv(w) => format!("(_ BitVec {w})"),
+                        Sort::Int => "Int".to_string(),
+                    };
+                    format!("({} {sort_s})", smt_name(pname))
+                })
+                .collect();
+            // Return sort is the body sort: Bool for a
+            // predicate spec, BV/Int for a Tier 2 value spec.
+            let ret_s = match d.body.sort() {
+                Sort::Bool => "Bool".to_string(),
+                Sort::Bv(w) => format!("(_ BitVec {w})"),
+                Sort::Int => "Int".to_string(),
+            };
+            s.push_str(&format!(
+                "(define-fun {} ({}) {ret_s} {})\n",
+                smt_name(&d.name),
+                params.join(" "),
+                d.body.to_smt()
+            ));
         }
         for a in &self.asserts {
             s.push_str("(assert ");

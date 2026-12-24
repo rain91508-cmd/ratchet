@@ -32,8 +32,12 @@ Source: `crates/ratchet-stdlib/src/crc_ecc.rs`; tests:
   `start`+`valid` in the same cycle starts a new computation with the current word.
   One `step` call per cycle (a second call is not ready); `crc()` and
   `match_detected()` are queries reading registered state, returning the pre-step
-  value in the `step` cycle. No `step` call = `valid`/`start` both low (hold). No
-  ready class is stated in the source header.
+  value in the `step` cycle. No `step` call = `valid`/`start` both low (hold).
+  Ready class **E** under this mapping (aliases inherit it): there is no ready
+  signal upstream to mask — `step` is always accepted once per cycle and outputs
+  are registered, cycle-exact against the source-read Amaranth semantics (see
+  Equivalence; no Amaranth simulation was run). ECC helpers are pure
+  combinational, so ready is n/a for them.
 - `match_detected()` reports the register holding the algorithm's residue, i.e. the
   words fed since `start` end with a valid trailing CRC.
 - ECC helpers are pure combinational (zero latency), generic over data width `DW`,

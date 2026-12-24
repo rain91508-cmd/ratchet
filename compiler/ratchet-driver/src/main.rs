@@ -52,7 +52,27 @@
 //!    plain struct) rejects — registration is explicit (`Sim::add`),
 //!    so an embedded instance would never tick. Elaboration catches
 //!    the direct/container forms; this walk catches nesting.
-//! 4. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
+//! 4. **Const minting** (spec §1 `Const<T>`): a call to the
+//!    `Const::__cl_mint` primitive in checked code (including
+//!    macro-unchecked local code the behavior walk recurses into,
+//!    e.g. trait/Clone impls) rejects unless its argument is a
+//!    compile-time constant (`const_lit!(...)`) or a direct read
+//!    of a plain (config) component field (the generated
+//!    `cfg_<field>()` accessor). A runtime value therefore cannot
+//!    be laundered into an elaboration constant.
+//! 8. **Probe layers** (spec §1, ruled Q6–Q9; force/release
+//!    Q7): `Probe<T>` /
+//!    `ProbeHandle<T>` are wiring kinds for checked code — a place
+//!    projecting through a probe-containing field (alias-hidden
+//!    and plain-struct-nested included), a probe value in a place
+//!    or marked signature, and any `Probe`/`ProbeHandle` accessor
+//!    call in checked code reject, so observation can never feed
+//!    design logic. The generated probe evaluator is marked
+//!    `action_probe` and checked as a root (synth subset applies
+//!    on synth components); it may read design fields but not
+//!    probes, including itself. Storage: `Probe<T>` lives only in
+//!    a `#[probe]` field.
+//! 5. **Overflow**: unchecked plain-integer arithmetic (`Add`/`Sub`/
 //!    `Mul`/`Shl`/`Shr`/`Neg` MIR ops, as opposed to the
 //!    `*WithOverflow` checked forms) in checked code rejects, as do
 //!    the overflow-flipping core calls that reach MIR as calls
@@ -345,6 +365,8 @@ impl<'tcx> Checker<'tcx> {
                             return;
                         }
                         "Caller" | "CallerInner" => push("Caller", out),
+                        "Probe" | "ProbeHandle" => push("Probe", out),
+                        "Caller" | "CallerInner" | "ContractCaller" => push("Caller", out),
                         _ => {}
                     }
                     for arg in args.iter() {
@@ -492,7 +514,7 @@ impl<'tcx> Checker<'tcx> {
                     && matches!(
                         name.as_str(),
                         "Pending" | "PendingBatch" | "Next" | "Poison" | "Caller"
-                            | "Bits"
+                            | "ContractCaller" | "Bits" | "Probe"
                     ))
                     || matches!(name.as_str(), "Option" | "Result" | "Vec")
                         && matches!(krate.as_str(), "core" | "alloc" | "std");
@@ -680,6 +702,13 @@ impl<'tcx> Checker<'tcx> {
                                 width,
                             );
                         }
+                        "Probe" => {
+                            let (edesc, ew) = type_args
+                                .first()
+                                .map(|t| self.layout_of(*t, stack))
+                                .unwrap_or(("opaque<?>".into(), None));
+                            return (format!("probe<{}>({edesc})", ew.map(|w| w.to_string()).unwrap_or("?".into())), ew);
+                        }
                         "Caller" => {
                             let a = type_args
                                 .first()
@@ -690,6 +719,13 @@ impl<'tcx> Checker<'tcx> {
                                 .map(|t| self.layout_of(*t, stack).0)
                                 .unwrap_or("?".into());
                             return (format!("caller<{a},{r}>"), Some(0));
+                        }
+                        "ContractCaller" => {
+                            let m = type_args
+                                .first()
+                                .map(|t| format!("{t}"))
+                                .unwrap_or("?".into());
+                            return (format!("contract-caller<{m}>"), Some(0));
                         }
                         "CompHandle" | "MethodRef" => {
                             let inner = type_args
@@ -845,7 +881,9 @@ impl<'tcx> Checker<'tcx> {
         self.cur_local = Some(def);
         self.cur_field_class = Some(class.to_string());
         self.check_ty(ty, span, &mut Vec::new());
-        if !synth.is_empty() {
+        if !synth.is_empty() && class != "ghost" {
+            // Tier 2 ghost state is excluded from SV emission:
+            // no synth-subset walk, no layout fact.
             // SV P0: resolved-type subset walk + layout fact.
             self.check_synth_ty(ty, span, &mut Vec::new());
             let (desc, width) = self.layout_of(ty, &mut Vec::new());
@@ -875,7 +913,17 @@ impl<'tcx> Checker<'tcx> {
             "caller" => wiring
                 .iter()
                 .copied()
-                .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component"))
+                .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component" | "Probe"))
+                .collect(),
+            // ghost: formal-only history data; any wiring in a
+            // ghost field is wiring-as-data (Tier 2 ghost state).
+            "ghost" => wiring.iter().copied().collect(),
+            // probe: exactly the Probe<T> storage itself; any other
+            // wiring inside the probed type is wiring-as-data.
+            "probe" => wiring
+                .iter()
+                .copied()
+                .filter(|k| *k != "Probe")
                 .collect(),
             // plain: handles/method refs are the hierarchy link;
             // a Caller here is never registered, so it can never be
@@ -883,7 +931,7 @@ impl<'tcx> Checker<'tcx> {
             _ => wiring
                 .iter()
                 .copied()
-                .filter(|k| *k == "Caller")
+                .filter(|k| matches!(*k, "Caller" | "Probe"))
                 .collect(),
         };
         if !bad.is_empty() {
@@ -1061,8 +1109,11 @@ impl<'tcx> Checker<'tcx> {
                             | "Next"
                             | "Poison"
                             | "Caller"
+                            | "ContractCaller"
                             | "CompHandle"
                             | "MethodRef"
+                            | "Probe"
+                            | "ProbeHandle"
                     )
                 {
                     let suppress = matches!(name.as_str(), "CompHandle" | "MethodRef");
@@ -1091,7 +1142,7 @@ impl<'tcx> Checker<'tcx> {
                             self.crate_name(eadt.did()) == "ratchet"
                                 && matches!(
                                     self.tcx.item_name(eadt.did()).to_string().as_str(),
-                                    "Pending" | "PendingBatch" | "Next" | "Caller"
+                                    "Pending" | "PendingBatch" | "Next" | "Caller" | "ContractCaller"
                                         | "CompHandle"
                                 )
                         }
@@ -1322,8 +1373,11 @@ impl<'tcx> Checker<'tcx> {
                             | "Next"
                             | "Poison"
                             | "Caller"
+                            | "ContractCaller"
                             | "CompHandle"
                             | "MethodRef"
+                            | "Probe"
+                            | "ProbeHandle"
                             | "Summary"
                             | "SlotRef"
                             | "CallSite"
@@ -1686,6 +1740,22 @@ impl<'tcx> Checker<'tcx> {
                                 wiring.join("/")
                             );
                             if self.local_err_seen.insert(key) {
+                                if wiring.contains(&"Probe") {
+                                    self.err(
+                                        span,
+                                        format!(
+                                            "ratchet driver: {}: Probe<T> read in checked \
+                                             code (probe layers, spec §1): place projects \
+                                             through field `{}` of probe type in checked \
+                                             code; probes are observation only and never \
+                                             feed design logic — read the sampled value \
+                                             from testbench code via Sim::probe::<T>(...) \
+                                             ProbeHandle::sample()",
+                                            self.root, field_name
+                                        ),
+                                    );
+                                    return;
+                                }
                                 self.err(
                                     span,
                                     format!(
@@ -1738,7 +1808,7 @@ impl<'tcx> Checker<'tcx> {
         let wiring: Vec<&str> = self
             .wiring_kinds(place_ty)
             .into_iter()
-            .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component"))
+            .filter(|k| matches!(*k, "CompHandle" | "MethodRef" | "component" | "Probe"))
             .collect();
         if wiring.is_empty() {
             return;
@@ -1763,6 +1833,20 @@ impl<'tcx> Checker<'tcx> {
         }
         let key = format!("ifc|{}|{}", self.root, wiring.join("/"));
         if self.local_err_seen.insert(key) {
+            if wiring.contains(&"Probe") {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: Probe<T> read in checked code \
+                         (probe layers, spec §1): place of probe type `{}` in \
+                         checked code; probes are observation only and never \
+                         feed design logic — read the sampled value from \
+                         testbench code via ProbeHandle::sample()",
+                        self.root, place_ty
+                    ),
+                );
+                return;
+            }
             self.err(
                 span,
                 format!(
@@ -2068,6 +2152,92 @@ impl<'tcx> Checker<'tcx> {
         }
     }
 
+    /// Is a `Const::__cl_mint` argument an elaboration constant:
+    /// a MIR constant operand (literal / const generic /
+    /// `const_lit!(...)` inline const block), or a direct read
+    /// whose first field projection is a plain (config) component
+    /// field (the generated `cfg_<field>()` accessor body, possibly
+    /// indexing/nesting into the frozen config value after it)?
+    fn mint_arg_is_const(&self, body: &Body<'tcx>, op: &Operand<'tcx>) -> bool {
+        self.mint_arg_is_const_depth(body, op, 0)
+    }
+
+    fn mint_arg_is_const_depth(
+        &self,
+        body: &Body<'tcx>,
+        op: &Operand<'tcx>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let place = match op {
+            Operand::Constant(_) => return true,
+            Operand::Copy(place) | Operand::Move(place) => place,
+            _ => return false,
+        };
+        // A bare temporary local (the accessor body copies the
+        // config field into a temp before the mint call): trace
+        // its assignments in this body; every assignment must
+        // itself be a constant / plain-field read, and there must
+        // be at least one (an argument local has none and
+        // rejects, as a runtime parameter should).
+        if place.projection.is_empty() {
+            let mut seen = false;
+            for block in body.basic_blocks.iter() {
+                for stmt in &block.statements {
+                    if let StatementKind::Assign(boxed) = &stmt.kind {
+                        let (lhs, rvalue) = &**boxed;
+                        if lhs.local == place.local && lhs.projection.is_empty() {
+                            seen = true;
+                            let ok = match rvalue {
+                                Rvalue::Use(inner, _) => {
+                                    self.mint_arg_is_const_depth(body, inner, depth + 1)
+                                }
+                                _ => false,
+                            };
+                            if !ok {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            return seen;
+        }
+        let mut base_ty = body.local_decls[place.local].ty;
+        for proj in place.projection.iter() {
+            match proj {
+                ProjectionElem::Deref => {
+                    base_ty = match base_ty.kind() {
+                        ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => inner,
+                        _ => base_ty,
+                    };
+                }
+                ProjectionElem::Field(field_idx, field_ty) => {
+                    // First field projection decides: it must be a
+                    // marked plain (config) component field.
+                    let class = match base_ty.kind() {
+                        ty::Adt(adt, _) if !adt.is_enum() => adt
+                            .non_enum_variant()
+                            .fields
+                            .get(field_idx)
+                            .and_then(|f| f.did.as_local())
+                            .and_then(|local| match marker(self.tcx, local) {
+                                Some((kind, class)) if kind == "field" => Some(class),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    let _ = field_ty;
+                    return class.as_deref() == Some("plain");
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn check_call(
         &mut self,
         body: &Body<'tcx>,
@@ -2235,6 +2405,62 @@ impl<'tcx> Checker<'tcx> {
         }
 
         if krate == "ratchet" {
+            // Const<T> minting (spec §1): the runtime whitelist
+            // does not cover the mint primitive. Its argument
+            // must be a compile-time constant (const_lit!(...))
+            // or a direct plain (config) field read (the
+            // generated cfg_<field>() accessor); anything else is
+            // a runtime value being forged into an elaboration
+            // constant through code the macro layer cannot see
+            // (trait/Clone/Drop impls recursed into here).
+            if def_path.contains("::Const") && def_path.ends_with("::__cl_mint") {
+                let ok = call_args
+                    .first()
+                    .map(|a| self.mint_arg_is_const(body, &a.node))
+                    .unwrap_or(false);
+                if !ok {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: Const<T> mint from a runtime \
+                             value in checked code; Const<T> is minted only \
+                             from a plain (config) field (self.cfg_<field>()), \
+                             a literal/const generic (const_lit!(...)), or \
+                             operations on other Const values (spec §1) — \
+                             there is no public constructor from a plain value",
+                            self.root
+                        ),
+                    );
+                }
+            }
+            // Probe layers (spec §1): the runtime whitelist does
+            // not cover probe accessors. A Probe/ProbeHandle value
+            // obtained without a field projection (helper return,
+            // trait impl) still cannot be sampled in checked code.
+            if (def_path.contains("::Probe") || def_path.contains("::ProbeHandle"))
+                && (def_path.ends_with("::sample")
+                    || def_path.ends_with("::force")
+                    || def_path.ends_with("::release")
+                    || def_path.ends_with("::forced")
+                    || def_path.ends_with("::__cl_store")
+                    || def_path.ends_with("::__cl_store_opt")
+                    || def_path.ends_with("::__cl_cell")
+                    || def_path.ends_with("::__cl_forced_cell")
+                    || def_path.ends_with("::__cl_new"))
+            {
+                self.err(
+                    span,
+                    format!(
+                        "ratchet driver: {}: Probe<T> read in checked code \
+                         (probe layers, spec §1): probe accessor call in \
+                         checked code; probes never feed design logic and \
+                         force/release are testbench actions between ticks \
+                         (probe force/release Q7) — sample/force from \
+                         testbench code via ProbeHandle",
+                        self.root
+                    ),
+                );
+            }
             return; // runtime slot/caller operations
         }
 

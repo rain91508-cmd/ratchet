@@ -1,11 +1,14 @@
 //! Width conversion: LiteX `stream.Gearbox`,
-//! `stream.Pack`, and `stream.Converter`'s up-converter
-//! (`_UpConverter`), translated to Ratchet CL.
+//! `stream.Pack` / `stream.Unpack`, and
+//! `stream.Converter`'s up- and down-converters
+//! (`_UpConverter` / `_DownConverter`), translated to
+//! Ratchet CL.
 //!
 //! # Attribution and licensing (file level; not blanket MIT)
 //!
 //! Translated from LiteX `litex/soc/interconnect/stream.py`
-//! (`Gearbox`, `Pack`, `_UpConverter`, `Converter`),
+//! (`Gearbox`, `Pack`, `Unpack`, `_UpConverter`,
+//! `_DownConverter`, `Converter`),
 //! revision `0795032fce382837c6c8b27ab08e0ea2bf26ecea`.
 //! Copyright (c) 2015 Sebastien Bourdeauducq, 2015-2020
 //! Florent Kermarrec, 2018 Tim 'mithro' Ansell; LiteX
@@ -93,16 +96,75 @@
 //! output word (slices at or beyond it are stale/zero,
 //! masked by the count). Control, `first`/`last`, and
 //! refill ready are as `PackCL`. The identity converter
-//! (`FROM == TO`, latency 0) is a wire — bind directly;
-//! the down-converter / `Unpack` direction is not
-//! translated here (deferred; it is combinational-output
-//! like the dispatcher and wants its own P-class
-//! treatment). E-class under the same idle-flag
-//! assumption as `PackCL`.
+//! (`FROM == TO`, latency 0) is a wire — bind directly.
+//! E-class under the same idle-flag assumption as
+//! `PackCL`.
+//!
+//! # `DownConverterCL<FROM, TO, RATIO, REVERSE>` — P-class
+//!
+//! `stream.Converter(FROM, TO, reverse)` for `FROM > TO`
+//! with `FROM = TO * RATIO`, `RATIO >= 2`, and
+//! `report_valid_token_count = true`: emits one
+//! `Bits<FROM>` beat as `RATIO` `Bits<TO>` slices, chunk
+//! `i` at bits `[i*TO, (i+1)*TO)` (reversed chunk order
+//! with `REVERSE`), one slice per downstream transfer.
+//! Output `first` is the input `first` on slice 0 only,
+//! output `last` is the input `last` on the final slice
+//! only (upstream `sink.first & (mux == 0)` /
+//! `sink.last & (mux == ratio-1)` — framing is gated, not
+//! validated: a `last` input beat still emits all `RATIO`
+//! slices). The output `param` slot carries the upstream
+//! 1-bit `valid_token_count`, which upstream drives with
+//! `mux == ratio-1` (1 on the final slice, 0 otherwise;
+//! ignore it for the `report_valid_token_count = false`
+//! form). There is no early termination: every input beat
+//! produces exactly `RATIO` output beats.
+//!
+//! P-class, combinational ready through: upstream is
+//! latency 0 (`source.valid = sink.valid`,
+//! `sink.ready = last_slice & source.ready`, the producer
+//! holds the wide word while slices drain), which a
+//! passive CL component cannot reproduce. The wide beat
+//! is therefore captured whole into a 1-deep holding slot
+//! on the first cycle it is presented: `enq` is accepted
+//! whenever the slot is free, regardless of downstream
+//! ready, and the beat cannot then be withdrawn or
+//! changed (upstream a producer may drop `valid`
+//! mid-word, pausing `source.valid` with `mux` held, or
+//! present different data on resume). Under the
+//! ready/valid valid-hold protocol — the producer holds
+//! the beat until transfer — the presented slice,
+//! framing, and transfer cycles are cycle-exact against
+//! upstream, including slice 0 in the presentation cycle
+//! (bypass slot) and the next beat's slice 0 in the cycle
+//! after the final slice transfers; only the `enq`
+//! ready waveform differs (asserted into the slot on
+//! presentation, where upstream asserts it only on the
+//! final-slice transfer cycle). The equivalence replay
+//! masks `enq` ready and compares source
+//! valid/data/framing/token-count and transfer cycles.
+//!
+//! # `UnpackCL<T, P, N, REVERSE>` — P-class
+//!
+//! `stream.Unpack(n, layout, reverse)`: emits one input
+//! beat whose payload is `[T; N]` (upstream chunks
+//! `chunk0..chunkN-1`, each a copy of the output payload
+//! layout; `REVERSE` emits chunk `N-1` first) as `N`
+//! output beats of payload `T`, one per downstream
+//! transfer. Output `first`/`last` are gated to the
+//! first/final slice as in `DownConverterCL`; the param
+//! is combinational through upstream, so every slice
+//! carries the input beat's param. `N = 1` upstream is a
+//! combinational passthrough; here it is the same 1-deep
+//! slot (P-class), not a wire. P-class for the same
+//! combinational-ready reason as `DownConverterCL`, with
+//! the same valid-hold exactness and masked `enq` ready.
 //!
 //! Reset is construction defaults / `Sim::tick_reset`:
 //! level/counts 0, no strobe, shift register zero
-//! (upstream reset-less; masked by `level` until written).
+//! (upstream reset-less; masked by `level` until
+//! written), down/unpack slot empty with `mux = 0`
+//! (upstream `mux` reset 0).
 //!
 //! # Equivalence judge
 //!
@@ -112,13 +174,20 @@
 //! revision — Gearbox (8->12 msb-first, 12->8 lsb-first,
 //! 10->2 lsb-first, 3->5 msb-first), Pack `n = 3` both
 //! chunk orders (payload `data[7:0]`, param `tag[3:0]`),
-//! Converter 8->24 both chunk orders with token count —
-//! simulated with Icarus Verilog under valid-hold stimulus
-//! with directed + seeded-random ready patterns, sampled
-//! before each clock edge after reset. Replay compares
-//! ready/valid/data/framing cycle by cycle (stale Pack
-//! chunks and UpConverter slices beyond the token count
-//! masked, as documented above). Directed tests plus
+//! Converter 8->24 both chunk orders with token count,
+//! Converter 24->8 both chunk orders with token count,
+//! Unpack `n = 3` both chunk orders (payload `data[7:0]`,
+//! param `tag[3:0]`) — simulated with Icarus Verilog
+//! under valid-hold stimulus with directed +
+//! seeded-random ready patterns, sampled before each
+//! clock edge after reset. Replay compares
+//! ready/valid/data/framing cycle by cycle for the
+//! E-class blocks (stale Pack chunks and UpConverter
+//! slices beyond the token count masked, as documented
+//! above); for the P-class down/unpack blocks `enq`
+//! ready is masked and source
+//! valid/data/framing/token-count/param plus transfer
+//! cycles are compared. Directed tests plus
 //! randomized tests against independent golden models in
 //! the test file cover further ratios and packet shapes.
 //! Results are recorded in `tests/gearbox.rs`.
@@ -543,6 +612,237 @@ impl<const FROM: usize, const TO: usize, const RATIO: usize, const REVERSE: bool
         } else if load {
             self.first_state = self.first_state || beat_first;
             self.last_state = self.last_state || beat_last;
+        }
+    }
+}
+
+// ============================ DownConverter ============================
+
+/// LiteX `stream.Converter` down direction
+/// (`_DownConverter`, `report_valid_token_count = true`).
+/// P-class (1-deep holding slot, input `ready` waveform
+/// differs; slice presentation/framing/transfer exact
+/// under valid-hold). Output `param` is the upstream
+/// 1-bit `valid_token_count` (`mux == RATIO - 1`). See
+/// the module documentation.
+#[cl_component(synth)]
+pub struct DownConverterCL<
+    const FROM: usize,
+    const TO: usize,
+    const RATIO: usize,
+    const REVERSE: bool,
+> {
+    /// Slice index (upstream `mux`).
+    #[state(default = 0)]
+    pub mux: u32,
+    /// Input holding slot (the P-class buffering).
+    #[pending(vis = bypass)]
+    pub in_req: Pending<PacketBeat<Bits<FROM>>>,
+    #[pending(vis = bypass)]
+    pub taken: Pending<()>,
+}
+
+impl<const FROM: usize, const TO: usize, const RATIO: usize, const REVERSE: bool>
+    DownConverterCL<FROM, TO, RATIO, REVERSE>
+{
+    pub fn construct() -> Self {
+        assert!(TO >= 1, "DownConverterCL TO must be >= 1");
+        assert!(
+            RATIO >= 2,
+            "DownConverterCL requires RATIO >= 2; ratio 1 is a wire, bind directly"
+        );
+        assert!(
+            FROM == TO * RATIO,
+            "DownConverterCL requires FROM == TO * RATIO"
+        );
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const FROM: usize, const TO: usize, const RATIO: usize, const REVERSE: bool>
+    DownConverterCL<FROM, TO, RATIO, REVERSE>
+{
+    /// Present a wide beat. Accepted iff the holding slot
+    /// is free (P-class ready; upstream ready is
+    /// final-slice-and-downstream-ready combinationally).
+    #[callee(vis = bypass)]
+    pub fn enq(&mut self, msg: PacketBeat<Bits<FROM>>) {
+        self.in_req.set(msg);
+    }
+
+    /// Claim the presented slice (`source.valid` is the
+    /// slot being occupied, slice 0 in the `enq` cycle).
+    #[callee(rdy = self.in_req.valid() && !self.taken.valid())]
+    pub fn deq(&mut self) -> PacketBeat<Bits<TO>, u32> {
+        let beat = self.in_req.peek();
+        let chunk = if REVERSE {
+            RATIO - 1 - self.mux as usize
+        } else {
+            self.mux as usize
+        };
+        let base = chunk * TO;
+        let mut data = Bits::<TO>::ZERO;
+        let mut j = 0usize;
+        while j < TO {
+            data.set(j, beat.payload.get(base + j));
+            j += 1;
+        }
+        self.taken.set(());
+        PacketBeat {
+            first: beat.first && self.mux == 0,
+            last: beat.last && self.mux as usize == RATIO - 1,
+            payload: data,
+            param: (self.mux as usize == RATIO - 1) as u32,
+        }
+    }
+
+    /// Presented slice, no claim. Still returns the slice
+    /// in a cycle where `deq` claims it.
+    #[callee(rdy = self.in_req.valid())]
+    pub fn peek(&self) -> PacketBeat<Bits<TO>, u32> {
+        let beat = self.in_req.peek();
+        let chunk = if REVERSE {
+            RATIO - 1 - self.mux as usize
+        } else {
+            self.mux as usize
+        };
+        let base = chunk * TO;
+        let mut data = Bits::<TO>::ZERO;
+        let mut j = 0usize;
+        while j < TO {
+            data.set(j, beat.payload.get(base + j));
+            j += 1;
+        }
+        PacketBeat {
+            first: beat.first && self.mux == 0,
+            last: beat.last && self.mux as usize == RATIO - 1,
+            payload: data,
+            param: (self.mux as usize == RATIO - 1) as u32,
+        }
+    }
+
+    #[commit]
+    pub fn up_state(&mut self) {
+        // Upstream: mux advances on a source transfer,
+        // wrapping after the final slice; the slot frees
+        // at that same edge, so the next beat is accepted
+        // (and presents slice 0) in the next cycle.
+        if self.taken.valid() {
+            self.taken.consume();
+            if self.mux as usize == RATIO - 1 {
+                self.mux = 0;
+                self.in_req.consume();
+            } else {
+                self.mux += 1;
+            }
+        }
+    }
+}
+
+// ============================ Unpack ============================
+
+/// LiteX `stream.Unpack`. P-class (1-deep holding slot,
+/// input `ready` waveform differs; slice
+/// presentation/framing/param/transfer exact under
+/// valid-hold). See the module documentation.
+#[cl_component(synth)]
+pub struct UnpackCL<
+    T: Copy + TraceValue + 'static,
+    P: Copy + TraceValue + 'static,
+    const N: usize,
+    const REVERSE: bool,
+> {
+    /// Slice index (upstream `mux`).
+    #[state(default = 0)]
+    pub mux: u32,
+    /// Input holding slot (the P-class buffering).
+    #[pending(vis = bypass)]
+    pub in_req: Pending<PacketBeat<[T; N], P>>,
+    #[pending(vis = bypass)]
+    pub taken: Pending<()>,
+}
+
+impl<
+        T: Copy + TraceValue + 'static,
+        P: Copy + TraceValue + 'static,
+        const N: usize,
+        const REVERSE: bool,
+    > UnpackCL<T, P, N, REVERSE>
+{
+    pub fn construct() -> Self {
+        assert!(N >= 1, "UnpackCL requires N >= 1");
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<
+        T: Copy + TraceValue + 'static,
+        P: Copy + TraceValue + 'static,
+        const N: usize,
+        const REVERSE: bool,
+    > UnpackCL<T, P, N, REVERSE>
+{
+    /// Present a packed beat. Accepted iff the holding
+    /// slot is free (P-class ready; upstream ready is
+    /// final-slice-and-downstream-ready combinationally).
+    #[callee(vis = bypass)]
+    pub fn enq(&mut self, msg: PacketBeat<[T; N], P>) {
+        self.in_req.set(msg);
+    }
+
+    /// Claim the presented slice (`source.valid` is the
+    /// slot being occupied, slice 0 in the `enq` cycle).
+    #[callee(rdy = self.in_req.valid() && !self.taken.valid())]
+    pub fn deq(&mut self) -> PacketBeat<T, P> {
+        let beat = self.in_req.peek();
+        let chunk = if REVERSE {
+            N - 1 - self.mux as usize
+        } else {
+            self.mux as usize
+        };
+        self.taken.set(());
+        PacketBeat {
+            first: beat.first && self.mux == 0,
+            last: beat.last && self.mux as usize == N - 1,
+            payload: beat.payload[chunk],
+            param: beat.param,
+        }
+    }
+
+    /// Presented slice, no claim. Still returns the slice
+    /// in a cycle where `deq` claims it.
+    #[callee(rdy = self.in_req.valid())]
+    pub fn peek(&self) -> PacketBeat<T, P> {
+        let beat = self.in_req.peek();
+        let chunk = if REVERSE {
+            N - 1 - self.mux as usize
+        } else {
+            self.mux as usize
+        };
+        PacketBeat {
+            first: beat.first && self.mux == 0,
+            last: beat.last && self.mux as usize == N - 1,
+            payload: beat.payload[chunk],
+            param: beat.param,
+        }
+    }
+
+    #[commit]
+    pub fn up_state(&mut self) {
+        // Upstream: mux advances on a source transfer,
+        // wrapping after the final slice; the slot frees
+        // at that same edge, so the next beat is accepted
+        // (and presents slice 0) in the next cycle.
+        if self.taken.valid() {
+            self.taken.consume();
+            if self.mux as usize == N - 1 {
+                self.mux = 0;
+                self.in_req.consume();
+            } else {
+                self.mux += 1;
+            }
         }
     }
 }

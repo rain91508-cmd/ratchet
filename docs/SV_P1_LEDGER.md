@@ -566,10 +566,16 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   the child field, and a present `unwrap()` bind target
   resolves. Wiring under a non-elaboration-constant condition
   is a spec-stated named error (ruled spec, not a hole).
-  Remaining named errors: instances created without `sim.add`,
-  an optional presence not decided by an elaboration constant,
-  and a mixed logic+children component that is unmarked (D1)
-  unless externalized (§Hierarchy).
+  Instances created without `sim.add`: CLOSED (P5) —
+  registration inferred at unambiguous handle uses (field/
+  array/Vec assignment, bind endpoint, unwrap, pass-through;
+  aliasing dedups), noted with shape `inferred-registration`;
+  ambiguous creations are named errors naming component/owner
+  + fix. Optional presence not decided by an elaboration
+  constant and unmarked mixed logic+children (D1) remain
+  named errors; P5 diagnostics name the field/path and the
+  exact fixes (mark synth / externalize / split), D1 not
+  weakened (tests/p5_hier.rs 5/5).
 - Array/`Vec` of `PendingBatch` and array/`Vec` of `Next`: CLOSED
   (P3, per-element versioning like pending-slot-array; paired
   next arrays auto-commit elementwise). Zero-length degenerate
@@ -577,9 +583,10 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   length 0, and capacity-0 batches emit and fault by class on
   element access / push (ZeroStage + negative stages); a
   zero-length caller array remains a named residual. Other
-  residual named errors: whole-array batch `iter`/`as_slice`, a
-  bare batch-array element used as a value, and a method on a
-  batch/next array without an element index.
+  whole-array batch/next `iter`/`as_slice`/`first`/`last`/`get`,
+  bare batch-array element and bare array as value: CLOSED
+  (P5, per-element snapshots). Element methods without an
+  index stay named with the index-an-element remedy.
 - Float/char/str/String/Box/`Vec` storage; `usize`/`isize` in
   storage/payload/ports (D2 ban, enforced).
 - Closures outside bounded sequence adapters (spell a bounded
@@ -609,8 +616,11 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   live entry, where Rust's lazy iterator evaluates only the
   consumed prefix (terminal chains in one expression are
   exact; fault negative controls cover beyond-live-count and
-  short-circuit cases). Residual named errors: `collect`/
-  `sum`/`product` terminals (named, never silent), an adapter
+  short-circuit cases). `collect` CLOSED (P5): bounded array/batch/snapshot targets
+  with `collect_len` length faults, `()`/`Option<()>`
+  terminals; heap targets named. `sum`/`product` stay named
+  matching CL (not whitelist-admitted; overflow profile-flip;
+  spell fold). Residual named: an adapter
   closure touching component state, adapters over a
   non-constant range, and a `&[T]` storage field (capacity is
   not in the type).
@@ -619,11 +629,10 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   carry packed occupancy / per-element init bits across port
   and helper boundaries, so local indexing asserts the full
   `batch_index` len compare and `poison_init` (fault table).
-  Note: CL purity whitelist widening is pending — constructing
-  these values inside a body is not yet CL-admitted, so the
-  equivalence fixture receives them as callee arguments; the
-  emitter side is closed, the whitelist admission is the
-  remaining step.
+  CL purity whitelist widening CLOSED (P5): local
+  PendingBatch/Poison construction + local ops admitted in
+  checked bodies (macro + driver backstop, escape fixtures
+  reject Box/Vec/fake constructors; fixtures 44/44).
 - Integer bit-count family CLOSED: `count_ones`/`count_zeros`/
   `leading_zeros`/`trailing_zeros`/`ilog2` (plus `rotate_left`/
   `rotate_right`/`swap_bytes`, same whitelisted family) lower to
@@ -710,3 +719,23 @@ and wrapping/checked div/rem sites, not only binary div/mod.
   corpus (section above; BufferValidReadyCL via P2
   hierarchy emission). Nova StorageManager corpus entry remains a gate
   item for the next pin bump.
+
+## P5 corpus expansion (2026-12-22)
+
+`tests/corpus_p5.rs` (76 tests): tranche 7-13+, RAM, and
+arithmetic blocks in CL-vs-SV equivalence (Verilator+Icarus,
+directed + seeded randomized, exact incl. ready; no masking).
+Corpus-found emitter bugs fixed: FIR panic at 128-bit bound
+computation; fp_round overflow divergence (helper-call return
+type inference). Rejection classes closed and moved to
+equivalence: turbofish const-generic extraction, type
+inference (helper returns, nested index, struct generics,
+branch joining), unroll-bound generalization, cross-module
+pure-call resolution (missing source stays named),
+associated consts, generic defaults, restricted macro
+expansion for macro-generated twins. Note: several emitted
+designs are multi-megabyte SV (CsaPrefix/DigitSerial/
+RocketAlu); Verilator compile dominates corpus wall time.
+Clean-rejection fixtures pin float/char/str/String/Box/Vec
+storage, match guards, recursion, data-dependent bounds,
+usize storage (compiler fixtures, 44/44).

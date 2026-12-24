@@ -31,8 +31,18 @@ pub fn cl_component(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 #[proc_macro_attribute]
-pub fn cl_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    run(item, ratchet_derive::expand_impl_item)
+pub fn cl_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_impl_item(attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// API/impl split (spec §3): interface contract trait with
+/// per-method summary bounds.
+#[proc_macro_attribute]
+pub fn cl_interface(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    run(item, ratchet_derive::expand_interface_item)
 }
 
 #[proc_macro_attribute]
@@ -116,4 +126,66 @@ pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// Tier 2 totality markers: `#[never_panics]` (no fault
+/// under requires + invariant, discharged as a contract
+/// verdict) and `#[total]` (never_panics plus a bounded-loop
+/// census; not a general termination prover) on
+/// `#[callee]`/`#[once]`/`#[commit]` methods. Inside
+/// `#[cl_impl]` the derive expander kind-validates and strips
+/// them; the formal crate reads them from source text.
+#[proc_macro_attribute]
+pub fn never_panics(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_totality_attr_item("never_panics", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[proc_macro_attribute]
+pub fn total(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_totality_attr_item("total", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Tier 2 axiom contract: `#[axiom]` /
+/// `#[axiom(name = "...")]` on a `#[callee]` method with
+/// `#[ensures]` — the ensures is assumed without discharge,
+/// opt-in only, and every verdict depending on it lists the
+/// axiom name. Inside `#[cl_impl]` the derive expander
+/// kind-validates and strips it; the formal crate reads it
+/// from source text.
+#[proc_macro_attribute]
+pub fn axiom(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match ratchet_derive::expand_totality_attr_item("axiom", attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Spec reuse: `#[spec]` pure helper returning bool (Tier 1
+/// predicate) or an integer value (Tier 2 value spec),
+/// callable from contract/invariant/property predicates and
+/// expanded at census time by the formal crate from source
+/// text. Signature-validated here; emitted unchanged
+/// otherwise.
+#[proc_macro_attribute]
+pub fn spec(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    run(item, ratchet_derive::expand_spec_item)
+}
+
+/// Tier 2 ghost update: `ghost!(self.<ghost-field> = <expr>)`
+/// (also `+=`/`-=`/`*=`), the only model-code write to a
+/// `#[ghost]` field. Expands to the plain assignment so the
+/// simulator tracks the ghost value concretely; the derive
+/// expander validates the form inside `#[cl_impl]` (pure RHS,
+/// no schedule touches) and the formal encoder reads it from
+/// source text as the ghost transition at that schedule
+/// point. SV emission strips it.
+#[proc_macro]
+pub fn ghost(input: TokenStream) -> TokenStream {
+    input
 }

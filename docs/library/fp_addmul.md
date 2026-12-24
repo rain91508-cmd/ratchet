@@ -98,8 +98,7 @@ rational golden; D mul all-modes against an exact-product golden;
 plus a CL component using the helpers through `pure::` calls as a
 model would. No SAT miter (no SV emission of pure helpers yet;
 exhaustive-H foundation coverage plus exact-golden sampling is
-the judge). Result: 5/5 tests pass (verified at this revision;
-the module header defers to the tranche report).
+the judge). Result: 5/5 tests pass.
 
 ## Source / license
 

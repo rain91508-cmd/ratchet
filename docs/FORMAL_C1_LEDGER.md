@@ -254,3 +254,270 @@ G1 (assertion emission; verdict in `docs/FORMAL_C3.md`):
   per-cycle bad/hit agreement incl. planted false
   properties; yosys read/check on exposed emissions;
   sby BMC true-clean / planted-fails.
+
+G2 (CL↔SV refinement; verdict in `docs/FORMAL_C3.md`).
+Miter: reference module from the transition encoding
+beside the exposed DUT; sby prove (k-induction depth 4,
+z3+cvc5 agreement) + BMC base from reset (depth 6);
+60 s/engine sweep timeout, core test 180 s. Correspondence
+and trusted base as stated in `docs/FORMAL_C3.md` G2.
+
+- Proven (both engines + BMC base): BypassQueueCL,
+  PipeQueueCL, NormalQueueCL, IncrStage, DelayPipeDeqCL,
+  DelayPipeDeq0CL, DelayPipeSendCL, DelayPipeSend0CL,
+  SourceCL, TopCL, SpillRegisterCL, StreamRegisterCL,
+  FallThroughRegisterCL, PipeValidCL, PipeReadyCL,
+  BufferValidReadyCL, DelayCL, PrimFifoSyncCL,
+  PrimFifoPassthroughCL, CcFifoCL (core-test timeout;
+  z3/BMC Unknown at the 60 s sweep timeout under load),
+  CcFifoFallThroughCL, CcStreamFifoCL,
+  CcStreamFifoFallThroughCL, SyncFifoCL (post-sweep,
+  family invariants, both engines prove).
+  Queue/FIFO/Top shapes carry a component invariant as
+  induction strengthening.
+- Harness-only (induction FAIL, correspondence held in
+  counterexamples; equivalence harness remains
+  coverage): SyncFifoBufferedCL (BMC-clean depth 6;
+  head/tail invariant insufficient).
+- Unknown (tabled, 60 s/engine): GearboxCL, PseudoLruCL,
+  TrueLruCL.
+- Refused by name at miter build — packed-slice composite
+  argument/return/caller-argument binding not generated:
+  DeltaCounterCL, CounterCL, WrapCounterCL,
+  CrcProcessorCL, ChiselArbiterCL, ChiselRrArbiterCL,
+  ChiselLockingArbiterCL, ChiselLockingRrArbiterCL,
+  ChiselLockUntilReleaseRrArbiterCL, CcStreamArbiterCL,
+  PrimArbiterFixedCL, PacketArbiterCL, FetchCL, DecodeCL,
+  ExecuteCL, ReorderQueueCamCL. Caller site-count
+  correspondence: ArbiterCL.
+- Refused by name at SV emission (emitter-side, before
+  refinement): SinkCL, PacketDispatcherCL, PacketFifoCL,
+  RetireSinkCL (synth opt-in / specialization),
+  PackCL, UpConverterCL (type-inference limit),
+  PrimLfsrCL, MultiplierCL, SerDivCL (turbofish
+  limits), TopPipelineCL (plain-config `imem`
+  specialization not supplied).
+- Encode-refused (pre-existing): FpDivSqrtCL.
+- Negative controls: planted SV slot-equation divergence
+  and planted CL-side reference mutation both fail BMC
+  with counterexamples.
+
+Packed-slice addendum (2026-12-22/23; verdict detail in
+`docs/FORMAL_C3.md` packed-slice addendum; original C3
+lists above unrewritten):
+
+- Emitter shape `port-slices` (ratchet-sv, additive,
+  default-off): `PortGroup::arg_slices` / `ret_slices`
+  under `expose_versions` only, from the same layout
+  walk as state-leaf slicing; SV text unchanged when
+  off. Formal pack/compare/bind over the slice table:
+  wider leaf truncates, narrower refuses by name; enum
+  payload under tag, Option value under `is_some`,
+  padding unchecked; environment tag representability
+  assumed and noted. Enum-payload property leaves still
+  refuse by name.
+- Differential: slice table vs hand layouts; Icarus
+  DUT driven/sampled through hand layouts vs TS leaves
+  (Counter/ChiselArbiter/PacketArbiter/Fetch/Decode,
+  2,186 values, 0 mismatches), simulator differential
+  (CounterCL 40/40), planted bit-swap caught.
+  Negative controls: CounterCL planted SV unpack swap
+  and planted CL en/load mutation both fail BMC.
+- Sweep re-run (56 entries, 60 s/engine + 300 s
+  retries): proven 24 → 31. Newly proven:
+  DeltaCounterCL, CounterCL, WrapCounterCL, FetchCL,
+  DecodeCL, ReorderQueueCamCL (packed-slice), plus
+  PrimLfsrCL (incidental emission). Prove both engines,
+  BMC Unknown at 300 s: ChiselArbiterCL,
+  PrimArbiterFixedCL. CrcProcessorCL z3+BMC pass, cvc5
+  Unknown. Packed-slice refusals: 16 → 0; remaining
+  packed shapes Unknown (arbiter family, PacketArbiterCL,
+  ExecuteCL). Incidental: PackCL BMC FAIL (deq/peek
+  same-cycle semantics, tabled), UpConverterCL /
+  PacketFifoCL / MultiplierCL miter-refused by name,
+  SerDivCL Unknown, emission-refused 10 → 4.
+  ArbiterCL site-count, SyncFifoBufferedCL
+  harness-only, Gearbox/LRU Unknown, FpDivSqrtCL
+  encode-refused: unchanged.
+
+PackCL deq/peek resolution (2026-12-23; detail in
+`docs/FORMAL_C3.md` PackCL addendum): the tabled BMC FAIL
+was a formal-encoder divergence, not SV/model/correspondence.
+Bare struct-literal generic parameters were resolved from
+ambient config instead of inferred from field values,
+dropping array leaves on a local round-trip; missing
+return leaves were silently zero-filled. Fixed by
+field-value inference plus named refusal on missing
+struct-literal/return leaves. The refusal also exposed StorageManager
+AllocReq.idx silently zero-filled (Option<()> merge
+shrinkage in find_free); merge keeps the wider type,
+SM full step 2,679 → 2,686. Encoding diff: only PackCL
+of 56 corpus entries changes. PackCL proves both engines + BMC; proven
+31 → 32, BMC FAIL 1 → 0.
+
+## C4 — schedule-invariance shapes
+
+Per-design schedule invariance (verdict in
+`docs/FORMAL_C4.md`): adjacent incomparable-pair
+commutativity from arbitrary mid-tick leaf state as the
+primary proof, single-action auto-invariant preservation
+discharge, reversed tie-break two-order miter as
+cross-check. Encoder exposes the derived DAG and accepts
+validated explicit orders / action subsets; illegal
+orders refuse by name.
+
+- Corpus sweep (30 s/query/engine timeout, both engines):
+  55/56 proven, 0 Unknown, 1 refused (FpDivSqrtCL,
+  encode refusal above). 433 incomparable pairs total;
+  hierarchy tops included (TopCL, BufferValidReadyCL,
+  TopPipelineCL, PacketDispatcherCL). Timed solver
+  queries: 466, max 0.12 s, sum 12.8 s; most pair terms
+  discharge structurally (unfolded-term equality, no
+  solver search), the rest by cone-sliced miter.
+- Encoder derivation fix found by the sweep: summary
+  scan skipped macro statements and comma-list macro
+  bodies, so caller calls inside `assert!(...)` carried
+  no schedule touches. TopPipelineCL execute→fetch
+  redirect vis edge was missing, leaving a genuinely
+  order-dependent pair incomparable (solver Unknown at
+  30 s, not a divergence of the elaborator schedule).
+  Fixed at the scan; regression test pins the edge.
+- SMT logic selection fix: logic now scanned from every
+  subterm sort, not only free variables (sliced queries
+  with BV literals and no BV free variable were emitted
+  as QF_LIA and rejected by both engines).
+- Negative control is encoder-level (dropped vis edges,
+  recorded in assumptions): no order-dependent component
+  constructible inside the grammar was found; observable
+  unordered pairs are elaboration/encoder refusals.
+
+## Census maintenance — 2026-12-23 (stdlib leftovers)
+
+Library leftovers added a `nonlinear_out` config field to
+PrimLfsrCL (SBox output, legal only at W>=16 power-of-two);
+the corpus specialization (W=8) now supplies
+`nonlinear_out=false`, the only legal value there. Census
+unchanged: 55/56 encode, FpDivSqrtCL the only refusal.
+New stdlib components not yet in the corpus, classified by
+probe encode at corpus-like specialization: DownConverterCL,
+UnpackCL, SeqPlruCL, SetAssocLruCL all encode (the latter
+two with large step terms, 6,530 / 21,729 assignments);
+corpus admission awaits discharge sweeps, separable.
+
+## Tier 1 spec reuse — 2026-12-23
+
+`#[spec]` bool predicate helpers expanded at census time
+into contract/invariant/property predicates (see
+`docs/FORMAL_C2.md` addendum). Shape ledger: no new
+encoding shapes; expansion produces exactly the
+hand-inlined fragment expression, differentially verified
+byte-identical on BypassQueueCL/CcFifoCL/ArbiterCL corpus
+contracts. Census unchanged: 55/56 encode, FpDivSqrtCL
+the only refusal. Refusals by name: recursive spec,
+depth cap 16, wrong arity/type, method-argument capture,
+unknown spec, out-of-fragment body at use site,
+value-returning spec (Tier 2).
+
+
+## Tier 2 spec definitions + bounded quantification — 2026-12-23
+
+Closed `#[spec]` helpers are named formal objects
+(`FunDef`, SMT-LIB `define-fun`, `Expr::App` call sites,
+body-hash-mangled names); captured-leaf specs keep Tier 1
+expansion. Bounded `forall`/`exists` over const ranges
+unrolls at census/parse time in contracts, invariants,
+properties, and `sva!` (see `docs/FORMAL_C2.md`
+addendum). Shape ledger: new encoding shape is the spec
+application node; differential define-fun vs expansion
+agreement (xor UNSAT, both solvers) on all corpus
+contract predicates, discharge legs 0.02-0.06 s — no
+solver degradation, no fallback. ArbiterCL recv gains a
+quantified frame ensures, verdict identical (4 legs
+proven). Encoding diff scoped to
+BypassQueueCL/CcFifoCL/ArbiterCL (+ hierarchy tops).
+Census unchanged: 55/56 encode, FpDivSqrtCL the only
+refusal. Refusals by name: dynamic quantification range,
+bound-variable shadowing, range cap 1024, unbound index.
+
+
+## Tier 2 ghost state + value specs / guarded division — 2026-12-23
+
+Ghost fields (`#[ghost(default = ..)]`, updated only via
+`ghost!(self.<field> = ..)` at named schedule points) are
+extra boundary state leaves with init + update
+constraints; excluded from SV emission (byte-identical
+asserted), FST, and KDB; model reads/writes refuse by
+name at derive/elaboration/encoder/SV layers; contract
+composition is callee-private (ghost ensures
+dropped-named, ghost requires named residue). New shapes:
+`ghost-field`, `ghost-update`, `ghost-read`. Corpus
+demonstration: BypassQueueCL `hist` (accepted enq minus
+accepted deq) history invariant proven inductive + BMC;
+encoding diff scoped to BypassQueueCL/TopCL/
+TopPipelineCL (one added state leaf each). Census
+unchanged: 55/56 encode, FpDivSqrtCL the only refusal.
+
+Value specs: integer-returning `#[spec]` helpers; closed
+form is a `define-fun` with BV/Int return sort
+(`Expr::App` carries its return sort), captured-leaf
+form expands; arithmetic comparisons in
+invariant/property/`sva!` predicates. Guarded division
+in contract/spec predicates: const divisor, syntactic
+nonzero guard, or named guard obligation (caller
+obligation or named residue; ensures obligations proven
+as discharge legs); Rust truncation semantics, BV
+`bvsdiv`/`bvsrem`, Int truncation encoded over absolute
+values (Euclidean SMT `div` never spelled for a Rust
+`/`). Refusals by name: model reads ghost, ghost in
+SV/FST path, unguarded dynamic division in
+property/invariant/`sva!`, const zero divisor, const
+`INT_MIN / -1`, value-spec recursion, sort misuse.
+
+
+## Tier 2 totality class + axiom surface — 2026-12-23
+
+New shapes: `never-panics`, `total`, `axiom` (present
+exactly when a contract carries the marker; scan-asserted
+against the contract set). Per-action fault attribution
+(`Encoded.action_faults`: method, family, fault terms by
+class, own call constraints, loop census) is recorded
+alongside the whole-tick obligations without changing
+them; `call-fault` is an action-level class only, never a
+whole-tick obligation. Loop census entries are
+`bounded: ...` (for range trip count, fixed iterator
+cap, proven counter bound, concrete unroll/break) or
+`unbounded: ...` (unproven counter bound, retaining the
+`loop-bound` obligation when unmarked).
+
+Corpus markers scoped exactly to BypassQueueCL,
+PipeValidCL, PipeReadyCL, CcFifoCL and hierarchy tops
+TopCL, BufferValidReadyCL, TopPipelineCL; axiom markers
+nowhere in the corpus. Census unchanged: 55/56 encode,
+FpDivSqrtCL the only refusal. Encoding diff vs the
+pre-landing hash dump: 9 of 56 lines change — shapes on
+the 7 demonstration components/tops only, contract
+predicates on TopCL/TopPipelineCL only (ghost/div-guard
+hierarchy rename), transition-system obligations on
+BypassQueueCL/TopCL/TopPipelineCL/ExecuteCL/SerDivCL
+only (signed-overflow lower-bound fix: was `-2^width`,
+now `MIN` sign-extended; signed underflow below `MIN`
+previously never fired). Sites, method summaries, state
+and step counts unchanged on all 56.
+
+Verdicts: BypassQueueCL enq/deq, PipeValidCL enq/deq,
+CcFifoCL enq total proven; PipeReadyCL enq/deq proven
+incl. never-panics; all `axioms []`. Negative controls:
+IncrStage overflow shape FAILs never_panics with witness
+re-drive (encoding + simulator); planted assert/div-zero
+FAILs unguarded, discharges guarded; `i64::MIN - 1`
+FAILs with witness. Axiom fixture verdicts read
+`assumed (axiom [ffi_fixture_recv_echo]; ...)` and are
+never proven; caller verdicts list the axiom, the
+never-panics assumption, and residue unconditionally.
+Refusals by name: unbounded/data-dependent loop in
+`#[total]` body (incl. FpDivSqrtCL shape and bound-callee
+inlining), totality marker on pure helper / with
+arguments / duplicated, axiom on non-callee / without
+ensures / bad listing name, action-only marker at a
+caller site, internal bound-callee discharge in a
+hierarchy top.

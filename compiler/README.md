@@ -24,9 +24,10 @@ The proc macros emit inert marker attributes only under
 
 - `ratchet_cl::component` on component structs
 - `ratchet_cl::field_state` / `field_pending` / `field_next` /
-  `field_caller` / `field_plain` on fields
+  `field_caller` / `field_plain` / `field_probe` on fields
 - `ratchet_cl::action_callee` / `action_once` / `action_commit` /
-  `action_guard` / `action_rdy` on action and guard/rdy methods
+  `action_guard` / `action_rdy` on action and guard/rdy methods,
+  `action_probe` on generated probe evaluators
 - `ratchet_cl::pure` on checked helpers, `ratchet_cl::descriptor`
   on summary descriptors (exempt)
 
@@ -148,6 +149,13 @@ containing markers are checked; other crates pass through.
      fn-pointer locals). `dyn`, raw pointers, unsized values, and
      coroutine state reject.
 
+7. **Probe layers** (spec §1 Q6-Q9). `Probe<T>` storage lives
+   only in `#[probe]` fields; checked bodies (including the
+   generated probe evaluator, so a probe expr cannot read
+   another probe) may not project through a probe-containing
+   field or call probe accessors — observation never feeds
+   design logic. Fixtures: `clean-probe`, `probe-read`.
+
 ## Invocation
 
 ```sh
@@ -192,7 +200,7 @@ arithmetic in a local `Add` impl),
 const assertion), `alias-handle-read`, `nested-handle-struct`,
 `foreign-embedded-component` (interface-only access backstops),
 `clean-model`, `clean-batch`, `clean-helper`, `clean-hierarchy`,
-`clean-temporaries` (accumulators, temporary
+`clean-probe`, `probe-read` (probe layers), `clean-temporaries` (accumulators, temporary
 structs, iterator chain over a fixed array, reference
 temporaries).
 
