@@ -1711,6 +1711,15 @@ impl Deriver {
             if drained {
                 segment_max = segment_max.max(segment);
             }
+            // Every push follows a dominating top-level drain: the
+            // batch is emptied before any push, so occupancy at entry
+            // is not part of derived rdy (capacity is constant).
+            if drained && initial == 0 {
+                Derived::push_unique(
+                    &mut self.d.consume_before_set,
+                    (field.clone(), elem),
+                );
+            }
             self.d.batch_checks.push((field, elem, initial, segment_max));
         }
     }
@@ -4827,6 +4836,24 @@ pub fn expand_impl_with(
             } else {
                 format_ident!("Multicycle")
             };
+            let trace_bound = trace_bound_params(&item_impl.generics);
+            let resp_describe_body = describe_dispatch(
+                &ret_ty,
+                &trace_bound,
+                &quote!(path),
+                &quote!(out),
+            );
+            let resp_describe = quote!(
+                path.push(::std::string::String::from("resp"));
+                #resp_describe_body
+                path.pop();
+            );
+            let resp_sample = sample_dispatch(
+                &ret_ty,
+                &trace_bound,
+                &quote!(__cl_resp),
+                &quote!(out),
+            );
             out_methods.push(quote!(
                 /// Latency accept (generated): evaluate compute at
                 /// accept, enqueue result for resp in N cycles.
@@ -4887,6 +4914,18 @@ pub fn expand_impl_with(
                             let __addr = &*rc.borrow() as *const Self as usize;
                             ::ratchet::latency::latency_state::<#ret_ty>(__addr, #mname_str)
                         }),
+                        ::std::rc::Rc::new(
+                            move |path: &mut ::std::vec::Vec<::std::string::String>,
+                                  out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>| {
+                                #resp_describe
+                            },
+                        ),
+                        ::std::rc::Rc::new(
+                            move |__cl_resp: &#ret_ty,
+                                  out: &mut ::std::vec::Vec<::ratchet::TraceLeaf>| {
+                                #resp_sample
+                            },
+                        ),
                     )
                 }
             ));
