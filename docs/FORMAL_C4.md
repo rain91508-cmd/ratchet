@@ -268,3 +268,19 @@ Open items:
   an action is stable across orders (program order is
   fixed); a mismatch refuses by name at miter build
   rather than proving a wrong pairing.
+
+## Re-verification addendum (2026-12-24, bare-None + signed-overflow encoder fixes)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date: schedule DAGs are byte-identical on all 57
+encodings under both fixes, but transition systems
+changed on DecodeCL, ExecuteCL, TopPipelineCL, SerDivCL
+(bare-None) and obligations on BypassQueueCL, TopCL,
+ExecuteCL, TopPipelineCL, SerDivCL (signed-overflow),
+so the corpus sweep was re-run in the formal suite.
+All four bare-None components remain proven with the
+same pair counts (DecodeCL 1 action/0 pairs, ExecuteCL
+1/0, TopPipelineCL 4 actions/3 pairs proven,
+SerDivCL 7 actions/19 pairs proven); BypassQueueCL and
+TopCL remain proven. No C4 verdict changed; the
+asterisks are retired.

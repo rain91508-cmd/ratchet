@@ -561,3 +561,23 @@ occupancy case splits recorded in c2 tests
 `c2_g3_sm_chain_preservation`, `c2_g3_sm_safety`,
 `c2_g3_sm_controls`. Caller protocol named (tid/index
 bounds, destructive availability); projection retired.
+
+## Bare-None + signed-overflow re-verification (2026-12-24)
+
+Census by encoding diff (harness
+`examples/reverify_census.rs`, all discharge inputs
+hashed, 56 corpus + StorageManager fixture): bare-None
+fix changes exactly DecodeCL/ExecuteCL/TopPipelineCL/
+SerDivCL/StorageManager; signed-overflow fix (isolated
+revert) changes obligations on exactly BypassQueueCL/
+TopCL/ExecuteCL/TopPipelineCL/SerDivCL. All affected
+C1/C2/C3/C4/CRG verdicts re-run pair-required at
+original timeouts: no verdict changed except SerDivCL
+refinement Unknown-both → z3-prove-PASS/cvc5-Unknown/
+BMC-Unknown (pair-required not proven; C3 counts
+Unknown 11→10, z3-only 1→2, proven 32). Interaction
+defect: MIN sign-extended literal had no miter SV form
+(ExecuteCL/SerDivCL silently miter-refused); literal
+extension constant-folds in `Expr` constructors +
+miter-builds fixture. Addenda in FORMAL_C1/C2/C3/C4/CRG
+of the same date; original tables unrewritten.

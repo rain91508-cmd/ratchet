@@ -567,3 +567,35 @@ proves on both engines (z3, cvc5) with BMC base pass.
 Verdict counts: proven 31 → 32, BMC FAIL 1 → 0; all other
 classes unchanged. The PackCL deq/peek open item is
 closed; correspondence was not weakened.
+
+## Re-verification addendum (2026-12-24, bare-None + signed-overflow encoder fixes)
+
+Census in the `docs/FORMAL_C1.md` addendum of the same
+date. Refinement re-run for the affected components at
+the sweep timeouts (prove depth 4 both engines, BMC
+depth 6 z3):
+
+| component | old | new |
+|---|---|---|
+| DecodeCL | proven | proven (z3 5.0 s, cvc5 1.6 s, BMC 12.2 s) |
+| ExecuteCL | Unknown (60 s/engine) | Unknown (60 s/engine, all three legs) |
+| SerDivCL | Unknown both engines + BMC (300 s) | z3 prove PASS (180 s), cvc5 Unknown (300 s), BMC Unknown (300 s) |
+| TopPipelineCL | emission-refused (`imem` plain-config) | emission-refused, same named reason |
+
+SerDivCL is the one verdict movement: z3-only prove,
+pair-required not proven, BMC base Unknown — it joins
+CrcProcessorCL in the z3-only class rather than the
+Unknown class. Coverage counts move accordingly:
+Unknown 11→10, z3-only 1→2; proven remains 32 (PackCL
+addendum), all other classes unchanged.
+
+Interaction defect found and fixed here: the
+signed-overflow fix spells the lower bound as MIN
+sign-extended, and sign-extend of a literal had no SV
+form in the miter, silently reclassifying ExecuteCL and
+SerDivCL as miter-refused. Literal extension now
+constant-folds in the `Expr` constructors, with a
+miter-builds regression fixture; the Unknown verdicts
+above are under the folded encoding. BypassQueueCL and
+TopCL (overflow-obligation change) remain in the
+refinement core and prove in the suite.
