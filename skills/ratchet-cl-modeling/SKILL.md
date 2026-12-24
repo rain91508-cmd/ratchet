@@ -17,15 +17,6 @@ or witness) or restructure, never reorder code around it.
 
 ## 1. Components and fields
 
-Cfg-sized types (spec §1): a plain integer config field used in
-type position — `Bits<{cfg.width}>`, `[T; cfg.depth]` — lifts to a
-const generic parameter (`WIDTH`/`DEPTH`); construct asserts cfg
-value == parameter, `cfg_width()` mints `Const<usize>` from the
-parameter. Dispatch a runtime cfg value over a declared set with
-`ratchet::specialize!(width in [4, 8, 13] => WIDTH { .. })`
-(outside-set faults by name). Impl blocks name the parameters:
-`impl<const WIDTH: usize> Comp<WIDTH>`.
-
 ```rust
 use ratchet::{bind, Bits, Caller, Next, Pending, PendingBatch, Poison, Sim};
 use ratchet::{cl_component, cl_impl};
@@ -935,3 +926,5 @@ wired into CI (`templates/model-ci.yml`) so it cannot be skipped; overflow pin p
 - [ ] No witness assertion that merely silences an ambiguity the design hasn't actually decided.
 - [ ] Synth-intended components marked `#[cl_component(synth)]` (blackbox for external units);
 closure holds; div/mod cost report read (`sim.sv_report()` / driver `ratchet-sv:` lines) (§11).
+
+Parameterization: const generics individually + plain config fields; no cfg record (retired v0.22). `cfg.<field>` in type position is a named error; dispatch runtime values with `ratchet::specialize!`.

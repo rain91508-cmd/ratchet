@@ -6,7 +6,6 @@ use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, Tra
 
 pub mod arbiters;
 pub mod bitmanip;
-pub mod cfg_width;
 pub mod counters;
 pub mod crc_ecc;
 pub mod crypto_rounds;
@@ -787,3 +786,5 @@ impl TopCL {
 
 #[cl_impl]
 impl TopCL {}
+
+pub mod param_regfile;

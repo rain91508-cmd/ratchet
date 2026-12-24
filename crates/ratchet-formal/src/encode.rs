@@ -1363,11 +1363,8 @@ fn parse_component(
     let mut world = World::default();
     let mut files = Vec::new();
     for src in sources {
-        // Cfg type-position lift (spec §1): resolve through the
-        // specialization's const parameters.
-        let text = ratchet_sv::cfg_source_transform(src);
         let file: syn::File =
-            syn::parse_str(&text).map_err(|e| format!("source parse: {e}"))?;
+            syn::parse_str(src).map_err(|e| format!("source parse: {e}"))?;
         collect_world(&file.items, &mut world);
         files.push(file);
     }

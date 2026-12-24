@@ -127,7 +127,6 @@ pub mod fuzz;
 mod hier;
 mod lower;
 mod parse;
-pub use parse::cfg_source_transform;
 mod ty;
 
 pub use ty::Ty;

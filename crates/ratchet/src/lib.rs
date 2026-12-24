@@ -42,7 +42,7 @@ pub use tap::{TapEvent, TapReceiver, TapRecv};
 pub use tap::{TapQueue, TapRecorder};
 pub use summary::{
     ActionKind, CallForm, CallSite, CallerState, Elem, EmbeddedRef, FieldClass, FieldInfo,
-    HelperOp, Registrar, Shape, SlotRef, SpecializationInfo, Summary, Vis,
+    HelperOp, Registrar, Shape, SlotRef, Summary, Vis,
 };
 pub use sv::{CostReport, DivModOp, DivModSite, SynthClass, SvLayout, TypeLayout};
 #[doc(hidden)]
@@ -54,19 +54,20 @@ pub use trace::{
 #[doc(hidden)]
 pub use trace::{TraceDescribeDispatch, TraceSampleDispatch};
 
-
-/// Dispatch a runtime cfg value to a declared specialization set
-/// (cfg-width specialization, spec §1): each declared value binds
-/// the named const generic parameter for the block, so
-/// `Comp::<WIDTH>::construct(width)` monomorphizes exactly the
-/// declared set. A value outside the set is a named elaboration
-/// fault — never silent widening to a maximum. Declared sets are
-/// capped at 32 values (compile-time guard); split the sweep or
-/// propagate the parameter generically beyond that.
+/// Dispatch a runtime value to a declared specialization set
+/// (spec \u{00a7}1): each declared value binds the named const
+/// generic parameter for the block, so `Comp::<WIDTH>::construct()`
+/// monomorphizes exactly the declared set. A value outside the set
+/// is a named elaboration fault \u{2014} never silent widening to a
+/// maximum. Declared sets are capped at 32 values (compile-time
+/// guard); split the sweep or propagate the parameter generically
+/// beyond that. Parameterization is const generics individually
+/// plus plain config fields; there is no cfg record (retired
+/// v0.22).
 ///
 /// ```ignore
 /// let fifo = ratchet::specialize!(depth in [4, 8, 16] => DEPTH {
-///     FifoCL::<DEPTH>::construct(depth)
+///     FifoCL::<DEPTH>::construct()
 /// });
 /// ```
 #[macro_export]
@@ -75,7 +76,7 @@ macro_rules! specialize {
         const __CL_SPEC_SET: &[usize] = &[$($v),+];
         const _: () = assert!(
             __CL_SPEC_SET.len() <= 32,
-            "cfg specialization: declared set exceeds 32 values (compile-time guard, spec \u{00a7}1); split the sweep or propagate the const generic parameter"
+            "specialization: declared set exceeds 32 values (compile-time guard, spec \u{00a7}1); split the sweep or propagate the const generic parameter"
         );
         match $value as usize {
             $($v => {
@@ -83,7 +84,7 @@ macro_rules! specialize {
                 $block
             })+
             __cl_other => panic!(
-                "cfg specialization: value {} not in declared specialization set {:?} (spec \u{00a7}1); add it to the declared set or fix the cfg value — never silent widening",
+                "specialization: value {} not in declared specialization set {:?} (spec \u{00a7}1); add it to the declared set or fix the value \u{2014} never silent widening",
                 __cl_other, __CL_SPEC_SET
             ),
         }

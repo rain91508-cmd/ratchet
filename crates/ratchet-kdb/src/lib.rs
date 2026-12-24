@@ -176,12 +176,6 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
             comp.type_name,
             comp.synth.name()
         ));
-        for sp in &comp.specializations {
-            lines.push(format!(
-                "  specialization {} = cfg.{} = {}",
-                sp.param, sp.cfg_field, sp.value
-            ));
-        }
         for f in &comp.fields {
             field_line.insert((comp.id, f.info.name.clone()), (lines.len() + 1) as u32);
             match &f.info.probe_layer {

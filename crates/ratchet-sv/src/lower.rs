@@ -1262,25 +1262,8 @@ pub fn build_model<'w>(
                     ));
                 }
                 let ty = resolver.resolve_type(&fd.ty, &subst)?;
-                // Lifted cfg field (spec §1): plain usize config
-                // whose uppercase name is a supplied const param
-                // is the specialization source, not storage —
-                // width truth is the parameter. Value defaults
-                // to the parameter; config_values may override
-                // only consistently (checked by caller contract).
-                let lifted = cfg
-                    .const_params
-                    .get(&fd.name.to_uppercase())
-                    .copied();
-                if lifted.is_none() {
-                    check_no_usize(&ty, &format!("config field {}", fd.name))?;
-                }
-                let value = cfg
-                    .config_values
-                    .get(&fd.name)
-                    .cloned()
-                    .or_else(|| lifted.map(|v| v.to_string()))
-                    .ok_or_else(|| {
+                check_no_usize(&ty, &format!("config field {}", fd.name))?;
+                let value = cfg.config_values.get(&fd.name).cloned().ok_or_else(|| {
                     EmitError(format!(
                         "config field {}: plain fields are specialized per instance (D6); supply config_values[\"{}\"]",
                         fd.name, fd.name

@@ -1,21 +1,15 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.21)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.22)
 
-v0.21 (2026-12-23): cfg type-position lift (§1): a plain
-integer config field used in type position
-(`Bits<{cfg.width}>`, `[T; cfg.depth]`,
-`PendingBatch<T, cfg.cap>`) is lifted by the derive to a const
-generic parameter (`WIDTH`/`DEPTH`/`CAP`), type uses rewritten
-to the parameter, construct asserts cfg value == parameter
-(named fault on mismatch, width 1..=512, capacity >= 1), and
-`cfg_<field>()` mints `Const<usize>` from the parameter.
-Parent/TB dispatch over a declared set (<= 32) is
-`ratchet::specialize!`; a value outside the set faults by name,
-never silent widening. Specializations are recorded in the
-design snapshot/KDB listing; SV/formal resolve per
-specialization through const parameters. §1's cfg-dependent
-type claim is thereby made honest: dependent type =
-elaboration specialization, not a Rust dependent type.
-Additive: existing models compile unchanged.
+v0.22 (2026-12-23): cfg struct retired [ruled 2026-12-23]:
+parameterization is const generics passed individually plus
+plain config fields for enum/table/value config; there is no cfg
+record driving types or topology. `cfg.<field>` in type/default
+position is a named macro error pointing at the const generic
+parameter (`Bits<WIDTH>`, `[T; DEPTH]`). Runtime-value dispatch
+to a const generic over a declared set (<= 32, outside-set named
+fault, never silent widening) remains `ratchet::specialize!`.
+This supersedes the v0.21 cfg type-position lift, removed before
+any stdlib/Nova use; the example is `ParamRegFileCL`.
 
 v0.20 (2026-12-23): formal Tier 2 totality class + axiom
 surface (§12 formal contract surface): `#[never_panics]`
@@ -206,40 +200,26 @@ refer to the checklist.
 ## 1. Component
 
 A CL component is a Rust struct marked `#[cl_component]`, built by a
-`construct` function. Size-affecting parameters are const generics;
-everything else is plain config fields. A plain integer config
-field may be used **in type position** — `data: Bits<{cfg.width}>`,
-`entries: [T; cfg.depth]`, `send: [Caller<I>; cfg.n_ports]` — and
-the derive lifts it to a const generic parameter (`WIDTH`,
-`DEPTH`, `N_PORTS`): type uses are rewritten to the parameter,
-construct asserts the cfg value equals the parameter (named fault
-on mismatch; `Bits` width 1..=512, batch capacity >= 1), and
-`cfg_<field>()` mints `Const<usize>` from the parameter, never
-from the runtime field value. Rust has no dependent types: this
-is **elaboration specialization** — each cfg value is a distinct
-monomorphized design, topology-is-config consistent, recorded in
-the design snapshot (`specializations`) and the KDB listing.
-Parent/TB dispatch from a runtime cfg value goes through a
-declared set: `ratchet::specialize!(width in [4, 8, 13] => WIDTH
-{ .. })` binds the parameter per declared value (set capped at
-32, compile-time guard); a value outside the set is a named
-elaboration fault, never silent widening. Generic propagation
-(parent const generic chosen by its parent, ending at the TB) is
-the other form and needs no dispatch. The `Bits` form is braced
-(`Bits<{cfg.width}>`) because rustc grammar requires braces for
-const generic expression arguments; array lengths take the bare
-form. Only a direct `cfg.<field>` lifts: derived expressions
-(`cfg.width + 1`), non-plain fields, non-integer config, and
-unknown fields are named macro errors. Value-position cfg reads
-remain `self.cfg_<field>()`; array-repeat defaults may size by
-`cfg.<field>` (`[0u64; cfg.depth]`). SV and formal source layers
-resolve `cfg.<field>` through the specialization's const
-parameters (`EmitConfig`/`EncodeConfig::const_param`); FST leaf
-widths are the specialized widths. Changing cfg is a new
-elaboration; there is no in-place resize. Topology
+`construct` function. Parameterization is **const generics passed
+individually** (`FifoCL::<32, 64>`, or generic propagation from the
+parent, ending at the TB) for size/mode, plus **plain config
+fields** (construct-time only, never written afterwards) for
+enum/table/value config (`coeffs: [i32; K]`, `rdw: Rdw`). There is
+no cfg record: a cfg struct driving types/topology is retired
+[v0.22, ruled 2026-12-23], and `cfg.<field>` in type/default
+position is a named macro error pointing at the const generic
+parameter. Sizes are therefore fixed elaboration constants under
+the fixed-size rule. A runtime value that must select a const
+generic dispatches over a declared set:
+`ratchet::specialize!(width in [4, 8, 13] => WIDTH { .. })` binds
+the parameter per declared value (set capped at 32, compile-time
+guard); a value outside the set is a named elaboration fault,
+never silent widening. Each specialization is a distinct
+monomorphized design; changing a parameter is a new elaboration,
+there is no in-place resize. Topology
 is config in the same sense **[ruled 2026-12-22]**: which child
 instances exist and how they are wired is decided at elaboration
-from `cfg`/const generics, never by a value computed during
+from const generics/plain config, never by a value computed during
 simulation — §3 "Topology is config" states the two rulings
 (optional children, conditional wiring) normatively.
 
@@ -256,7 +236,7 @@ pub struct QueueCL<T, const N: usize> {
 }
 
 impl QueueCL<T, N> {
-    pub fn construct(cfg: Config) -> Self { .. }
+    pub fn construct() -> Self { .. }
 }
 ```
 
@@ -280,13 +260,13 @@ A model that reads a location which may be unwritten tracks
 validity explicitly (a valid-bit array alongside the data — the
 structure the hardware itself has when correctness depends on
 it). Defaults are const expressions and may use
-`Config`/const generics (`#[state] pc: u64 = cfg.reset_pc;`).
+const generics / plain config fields (`#[state] pc: u64 = RESET_PC;`).
 
 - The default **is** the reset value. A component starts in its
   default state; no reset cycle is needed to reach a known state.
-  `cfg`-dependent defaults are evaluated in `construct` and the
-  component stores its `Config`, so the generated reset reapplies
-  the captured values.
+  Config-dependent defaults are evaluated in `construct` from
+  plain config fields, so the generated reset reapplies the
+  captured values.
 - If a reset signal is asserted, its behavior is **generated**:
   state := defaults, every `#[pending]` slot invalidated, every
   `#[next]` valid bit cleared — recursively, into every
@@ -517,7 +497,7 @@ Rules:
 ### Fixed-size storage — no dynamic containers
 
 Every field of a component is a fixed-size structure whose size
-is determined at elaboration, from `cfg` and const generics:
+is determined at elaboration, from const generics:
 scalars, fixed arrays `[T; N]`, structs, tuples, enums. There are
 no growable containers in component storage — no `Vec`, no hash
 map, no Python-dict analogue. A bounded collection is a fixed
@@ -526,7 +506,7 @@ an associative lookup is a fixed array searched explicitly, or a
 declared structure — never an invisible CAM. Elaboration itself
 (`construct`, the testbench) is ordinary code and may use `Vec`
 and friends as scratch — an array accumulated in a `Vec` during
-`construct` is frozen into a `[T; N]` field, `N` a `cfg` value,
+`construct` is frozen into a `[T; N]` field, `N` a const generic,
 before `construct` returns; the restriction is on what a
 constructed component *holds*. Message and payload types are struct-shaped —
 named fields, fixed layout (PyMTL3's `@dataclass` rule R28);
@@ -1193,8 +1173,8 @@ pub struct Top {
 }
 
 impl Top {
-    pub fn construct(cfg: Config) -> Self {
-        let queue = QueueCL::construct(cfg);
+    pub fn construct() -> Self {
+        let queue = QueueCL::construct();
         bind(recv, queue.enq);            // calls to Top.recv land in queue.enq
         ..
     }
@@ -1276,7 +1256,7 @@ argument/return types and the bound; `bind_contract` checks the
 method name and bound at bind time and elaboration re-checks
 against the registered summary.
 
-Selection is **elaboration-time only** (Q1): cfg in `construct`
+Selection is **elaboration-time only** (Q1): a plain config value in `construct`
 picks the impl component (stdlib pattern: a `QueueBackend` enum),
 and the elaborated design contains exactly the chosen impl — SV
 emission emits the chosen impl only, resolving a contract caller's
@@ -1285,8 +1265,8 @@ arg/ret types from the interface declaration in the source set
 width). Post-elaboration selection (InstanceChoice-style define
 choice among elaborated cases) is **rejected**: it would break
 topology-is-config — the elaborated design would no longer be a
-function of cfg alone, and schedule/formal/FST/KDB would become
-per-case. Synthesis-time IP swap is served by blackbox + cfg
+function of elaboration parameters alone, and schedule/formal/FST/KDB would become
+per-case. Synthesis-time IP swap is served by blackbox + elaboration
 selection. Formal encoding treats a contract caller as
 `Caller<Arg, Ret>`; the bound is the assume/guarantee boundary
 checked at elaboration, not re-proved. The design snapshot records
@@ -1399,12 +1379,13 @@ Consequences:
 
 ### Interface arrays and indexed families
 
-`cfg` values are **elaboration-time constants**: supplied when
-the program starts, frozen before the first tick. Structure is
-built from them freely, and what cannot happen is a structure
-that resizes from a value computed during simulation.
+Const generics and plain config values are **elaboration-time
+constants**: supplied when the program starts, frozen before the
+first tick. Structure is built from them freely, and what cannot
+happen is a structure that resizes from a value computed during
+simulation.
 
-- **Caller arrays**: `#[caller] send: [Caller<I>; cfg.n]`, bound
+- **Caller arrays**: `#[caller] send: [Caller<I>; N]`, bound
   in a `construct` loop (`bind(send[i], ports[i].enq)`). A call
   site may index an array with a *dynamic* index
   (`send[idx].try_call(..)`): all elements share one interface
@@ -1413,7 +1394,7 @@ that resizes from a value computed during simulation.
   time. Unique call site is per method *per instance*; the one
   textual site serves all instances.
 - **Indexed callee families**: one component may provide a
-  family `recv[i]`, `i in 0..cfg.n` — an array of callee entries
+  family `recv[i]`, `i in 0..N` — an array of callee entries
   on one component, each a distinct method identity with its own
   unique call site and its own slots (`pending.req[i]`). `bind`
   takes a **bind-time index** (`bind(req[i], arb.recv_at(i))`);

@@ -881,23 +881,7 @@ impl<'tcx> Checker<'tcx> {
         self.cur_local = Some(def);
         self.cur_field_class = Some(class.to_string());
         self.check_ty(ty, span, &mut Vec::new());
-        // Lifted cfg field (spec §1): plain integer config field
-        // whose uppercase name is a const generic parameter of
-        // the component is the specialization source; width
-        // truth is the parameter, not the usize field.
-        let lifted_cfg = class == "plain" && {
-            let parent = self.tcx.parent(def.to_def_id());
-            let want = self.tcx.item_name(def.to_def_id()).to_string().to_uppercase();
-            self.tcx
-                .generics_of(parent)
-                .own_params
-                .iter()
-                .any(|gp| {
-                    gp.name.to_string() == want
-                        && matches!(gp.kind, ty::GenericParamDefKind::Const { .. })
-                })
-        };
-        if !synth.is_empty() && class != "ghost" && !lifted_cfg {
+        if !synth.is_empty() && class != "ghost" {
             // Tier 2 ghost state is excluded from SV emission:
             // no synth-subset walk, no layout fact.
             // SV P0: resolved-type subset walk + layout fact.
