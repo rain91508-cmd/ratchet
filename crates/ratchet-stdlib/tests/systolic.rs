@@ -13,7 +13,7 @@
 //! extremes. Scheduler seeds varied.
 
 use ratchet::{bind, Caller, Sim};
-use ratchet_stdlib::systolic::SystolicWsCL;
+use ratchet_stdlib::systolic::{SystolicOsBeat, SystolicOsCL, SystolicWsCL};
 
 struct Lcg(u64);
 impl Lcg {
@@ -313,4 +313,256 @@ fn full_range_extremes() {
     }
     let mut rng = Lcg(0x1D);
     check_stream::<4, 4>(w, &rand_beats::<4>(&mut rng, 30, 10), Some(5));
+}
+
+struct OsH<const ROWS: usize, const COLS: usize> {
+    sim: Sim,
+    issue: Caller<SystolicOsBeat<ROWS, COLS>, ()>,
+    out: Caller<(), [[i32; COLS]; ROWS]>,
+    out_valid: Caller<(), bool>,
+    cycle: usize,
+}
+
+impl<const ROWS: usize, const COLS: usize> OsH<ROWS, COLS> {
+    fn new(seed: Option<u64>) -> Self {
+        let mut sim = Sim::new();
+        if let Some(seed) = seed {
+            sim.set_sched_seed(seed);
+        }
+        let dut = sim.add(SystolicOsCL::<ROWS, COLS>::construct());
+        let mut h = OsH {
+            sim,
+            issue: Caller::unbound(),
+            out: Caller::unbound(),
+            out_valid: Caller::unbound(),
+            cycle: 0,
+        };
+        bind(&mut h.issue, &dut, SystolicOsCL::issue_ref());
+        bind(&mut h.out, &dut, SystolicOsCL::out_ref());
+        bind(&mut h.out_valid, &dut, SystolicOsCL::out_valid_ref());
+        h.sim.declare_external(&h.issue);
+        h.sim.declare_external(&h.out);
+        h.sim.declare_external(&h.out_valid);
+        h.sim.elaborate().expect("elaborate OS systolic tile");
+        h
+    }
+
+    fn tick(&mut self, beat: Option<SystolicOsBeat<ROWS, COLS>>) -> ([[i32; COLS]; ROWS], bool) {
+        let (issue, out, out_valid) = (&mut self.issue, &mut self.out, &mut self.out_valid);
+        let mut obs = None;
+        self.sim.tick_with(|| {
+            obs = Some((out.try_call(()).unwrap(), out_valid.try_call(()).unwrap()));
+            if let Some(beat) = beat {
+                assert!(issue.try_call(beat).is_some(), "OS issue not ready");
+            }
+        });
+        self.cycle += 1;
+        obs.unwrap()
+    }
+
+    fn reset(&mut self) {
+        self.sim.tick_reset();
+        self.cycle = 0;
+    }
+}
+
+fn os_matrix_golden<const ROWS: usize, const COLS: usize>(
+    a_by_k: &[[i8; ROWS]],
+    b_by_k: &[[i8; COLS]],
+) -> [[i32; COLS]; ROWS] {
+    assert_eq!(a_by_k.len(), b_by_k.len());
+    let mut out = [[0i32; COLS]; ROWS];
+    for r in 0..ROWS {
+        for c in 0..COLS {
+            let mut sum = 0i32;
+            for k in 0..a_by_k.len() {
+                sum = sum.wrapping_add((a_by_k[k][r] as i32).wrapping_mul(b_by_k[k][c] as i32));
+            }
+            out[r][c] = sum;
+        }
+    }
+    out
+}
+
+fn os_beats<const ROWS: usize, const COLS: usize>(
+    a_by_k: &[[i8; ROWS]],
+    b_by_k: &[[i8; COLS]],
+) -> Vec<SystolicOsBeat<ROWS, COLS>> {
+    assert_eq!(a_by_k.len(), b_by_k.len());
+    assert!(
+        !a_by_k.is_empty(),
+        "OS operation needs at least one reduction step"
+    );
+    (0..a_by_k.len())
+        .map(|k| SystolicOsBeat {
+            a: a_by_k[k],
+            b: b_by_k[k],
+            first: k == 0,
+            last: k + 1 == a_by_k.len(),
+        })
+        .collect()
+}
+
+fn check_os_events<const ROWS: usize, const COLS: usize>(
+    schedule: &[Option<SystolicOsBeat<ROWS, COLS>>],
+    events: &[(usize, [[i32; COLS]; ROWS])],
+    seed: Option<u64>,
+) {
+    let last_done = events.last().expect("at least one expected OS result").0;
+    let mut h = OsH::<ROWS, COLS>::new(seed);
+    for t in 0..=last_done + 1 {
+        let beat = schedule.get(t).copied().flatten();
+        let (out, valid) = h.tick(beat);
+        let expected = events.iter().find(|(cycle, _)| *cycle == t);
+        assert_eq!(
+            valid,
+            expected.is_some(),
+            "OS completion pulse at cycle {t}, shape={ROWS}x{COLS}"
+        );
+        if let Some((_, want)) = expected {
+            assert_eq!(out, *want, "OS matrix at cycle {t}, shape={ROWS}x{COLS}");
+        }
+    }
+}
+
+fn check_os_operation<const ROWS: usize, const COLS: usize>(
+    schedule: &[Option<SystolicOsBeat<ROWS, COLS>>],
+    expected: [[i32; COLS]; ROWS],
+    seed: Option<u64>,
+) -> usize {
+    let last_issue = schedule
+        .iter()
+        .rposition(Option::is_some)
+        .expect("OS schedule contains an issued beat");
+    let done_at = last_issue + ROWS + COLS;
+    check_os_events(schedule, &[(done_at, expected)], seed);
+    done_at
+}
+
+fn random_os_case<const ROWS: usize, const COLS: usize>(
+    rng: &mut Lcg,
+    reduction_len: usize,
+    seed: u64,
+) {
+    let a_by_k: Vec<[i8; ROWS]> = (0..reduction_len)
+        .map(|_| core::array::from_fn(|_| rng.i8()))
+        .collect();
+    let b_by_k: Vec<[i8; COLS]> = (0..reduction_len)
+        .map(|_| core::array::from_fn(|_| rng.i8()))
+        .collect();
+    let expected = os_matrix_golden(&a_by_k, &b_by_k);
+    let tokens = os_beats(&a_by_k, &b_by_k);
+    let mut schedule = Vec::new();
+    if rng.next() & 1 != 0 {
+        schedule.push(None);
+    }
+    for token in tokens {
+        for _ in 0..(rng.next() % 4) {
+            schedule.push(None);
+        }
+        schedule.push(Some(token));
+    }
+    check_os_operation(&schedule, expected, Some(seed));
+}
+
+#[test]
+fn os_matrix_golden_rectangles_and_seeded_random() {
+    let a = [[-128i8, 127], [127, -128], [3, -5]];
+    let b = [[127i8, -128, 1], [-128, 127, -2], [11, 13, -17]];
+    let tokens = os_beats(&a, &b);
+    let expected = os_matrix_golden(&a, &b);
+    let schedule = vec![
+        None,
+        Some(tokens[0]),
+        None,
+        Some(tokens[1]),
+        Some(tokens[2]),
+    ];
+    check_os_operation(&schedule, expected, Some(0x05_1A_1C));
+
+    let mut rng = Lcg(0x05_051A_1C);
+    random_os_case::<1, 1>(&mut rng, 1, 0x0101);
+    random_os_case::<2, 3>(&mut rng, 3, 0x0203);
+    random_os_case::<3, 2>(&mut rng, 5, 0x0302);
+    random_os_case::<1, 4>(&mut rng, 2, 0x0104);
+    random_os_case::<4, 2>(&mut rng, 7, 0x0402);
+}
+
+#[test]
+fn os_first_clears_previous_matrix_and_last_sets_exact_schedule() {
+    let a1 = [[2i8, -3], [5, 7]];
+    let b1 = [[11i8, -13, 17], [-19, 23, -29]];
+    let a2 = [[-128i8, 127]];
+    let b2 = [[127i8, -128, 1]];
+    let tokens1 = os_beats(&a1, &b1);
+    let tokens2 = os_beats(&a2, &b2);
+    let want1 = os_matrix_golden(&a1, &b1);
+    let want2 = os_matrix_golden(&a2, &b2);
+
+    let mut schedule = vec![None; 2];
+    for token in tokens1 {
+        schedule.push(Some(token));
+    }
+    let last_issue1 = schedule.len() - 1;
+    let done1 = last_issue1 + 2 + 3;
+    let start2 = done1 + 1;
+    schedule.resize(start2, None);
+    for token in tokens2 {
+        schedule.push(Some(token));
+    }
+    let last_issue2 = schedule.len() - 1;
+    let done2 = last_issue2 + 2 + 3;
+    check_os_events(
+        &schedule,
+        &[(done1, want1), (done2, want2)],
+        Some(0x0F1A_57),
+    );
+}
+
+#[test]
+fn os_reset_discards_partial_operation_and_clears_mesh() {
+    let mut h = OsH::<2, 2>::new(Some(0x0E5E7));
+    let partial = SystolicOsBeat {
+        a: [91, -83],
+        b: [-71, 67],
+        first: true,
+        last: false,
+    };
+    let (_, valid) = h.tick(Some(partial));
+    assert!(!valid);
+    h.reset();
+
+    let a = [[-128i8, 127]];
+    let b = [[-128i8, 127]];
+    let tokens = os_beats(&a, &b);
+    let expected = os_matrix_golden(&a, &b);
+    let schedule = [Some(tokens[0])];
+    check_os_operation(&schedule, expected, Some(0x0E5E7));
+}
+
+#[test]
+fn os_accumulation_wraps_at_i32_width() {
+    // 131,072 products of (-128 * -128) sum to 2^31, which wraps to i32::MIN.
+    const K: usize = 131_072;
+    let a = vec![[-128i8; 1]; K];
+    let b = vec![[-128i8; 1]; K];
+    let expected = os_matrix_golden(&a, &b);
+    assert_eq!(expected, [[i32::MIN]]);
+    let tokens = os_beats(&a, &b);
+    let schedule: Vec<Option<SystolicOsBeat<1, 1>>> = tokens.into_iter().map(Some).collect();
+    check_os_operation(&schedule, expected, Some(0x1_32_0F));
+}
+
+#[test]
+#[should_panic(expected = "beat without first marker")]
+fn os_rejects_beat_without_first() {
+    let mut h = OsH::<1, 1>::new(None);
+    let beat = SystolicOsBeat {
+        a: [1],
+        b: [2],
+        first: false,
+        last: true,
+    };
+    h.tick(Some(beat));
+    h.tick(None);
 }

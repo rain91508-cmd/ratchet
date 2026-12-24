@@ -1,8 +1,10 @@
-# Elastic registers (`ratchet_stdlib::elastic`)
+# Elastic ready/valid components (`ratchet_stdlib::elastic`)
 
-Ready/valid register stages: spill, stream, fall-through, pipe-valid,
-pipe-ready, buffer, and delay. Source: `crates/ratchet-stdlib/src/elastic.rs`;
-tests: `crates/ratchet-stdlib/tests/elastic.rs`.
+Ready/valid register stages and signal-only stream primitives: spill, stream,
+fall-through, pipe-valid, pipe-ready, buffer, delay, PULP stream fork, and
+static stream join. Source: `crates/ratchet-stdlib/src/elastic.rs`; golden tests:
+`crates/ratchet-stdlib/tests/elastic.rs`; emitted-SV checks:
+`crates/ratchet-sv/tests/corpus_tranche.rs`.
 
 Ready classes used in this library: **E** = cycle-exact against the original
 under the call mapping below, `ready_o` waveform included (a combinational
@@ -67,6 +69,18 @@ spill/`BufferValidReadyCL` (or fall-through/`PipeReadyCL`) when a registered
 Payload `T` is opaque: endpoint `first`/`last`/payload/param fields ride
 inside `T` (a struct), as `data_t` does for the PULP blocks.
 
+## Signal-only stream primitives
+
+`StreamForkCL<N>` and `StreamJoinCL<N>` expose one `step` callee and return
+signal bundles for the current cycle; both require `N >= 1`. The fork takes
+`(valid_i, ready_i: [bool; N])` and returns `StreamForkSignals<N>` with
+`ready_o` and per-output `valid_o`. A branch that handshakes is suppressed
+until the final outstanding branch handshakes the input transaction. The
+static join takes `(inp_valid_i: [bool; N], oup_ready_i)` and returns
+`StreamJoinSignals<N>` with `oup_valid_o = AND(inp_valid_i)` and
+`inp_ready_o[i] = oup_valid_o && oup_ready_i` for every input. The original RTL
+blocks contain no data ports, so payload wiring remains outside these models.
+
 ## Quirks / exclusions
 
 - No `clr_i` / flush (`flush_i` tied 0, as upstream `cc_spill_register`):
@@ -78,6 +92,8 @@ inside `T` (a struct), as `data_t` does for the PULP blocks.
   buffer for the wire. `Buffer(false, true)` is `PipeReadyCL`;
   `Buffer(true, false)` (default) is `BufferCL`/`PipeValidCL`.
 - `DelayCL<T, 1>` is `PipeValidCL<T>`; `DelayCL::construct` asserts `N >= 2`.
+- Dynamic-selector `cc_stream_join_dynamic` is not included; `StreamJoinCL` is
+  only the static all-input join.
 
 ## Equivalence
 
@@ -96,6 +112,14 @@ Delay(1), Delay(3)) match exactly. Directed plus randomized tests against an
 independent golden queue model (10 configurations x 4 seeds x 408 cycles)
 cover the contracts beyond the fixture.
 
+The new control-only blocks also pass directed and randomized golden tests:
+fork covers 606 three-output cycles plus a three-cycle `N=1` case, and join
+covers 816 three-input cycles. Their emitted-SV tests compare the same-cycle
+bundles for `N=3` over 262 fork cycles and 272 join cycles; both Verilator and
+Icarus pass. This establishes the signal-model golden contracts and
+CL/emitted-SV agreement; the new fork/join cases have not been replayed directly
+against the pinned upstream RTL.
+
 ## Source, license, attribution
 
 Mixed-license file; split per component (file level, not blanket
@@ -111,6 +135,14 @@ MIT-OR-Apache):
   preamble elects Apache License 2.0 terms, and this translation is
   redistributed under Apache-2.0 with this notice retained. No MIT grant is
   claimed for it.
+- `StreamForkCL` and static `StreamJoinCL`: translated from PULP
+  `src/cc_stream_fork.sv` and the all-input wrapper in `src/cc_stream_join.sv`,
+  revision `7bc4cf929b4140a340bc485cd39cb821e8fac9ed`. Copyright 2018 ETH
+  Zurich and University of Bologna (fork); copyright 2020 ETH Zurich and
+  University of Bologna (join). SHL-0.51 permits the Licensee to elect
+  Apache-2.0; these translations explicitly make that election, retain the
+  changed-file notice, and claim no MIT grant. Full license text:
+  [`licenses/SHL-0.51.txt`](licenses/SHL-0.51.txt).
 - `PipeValidCL`, `PipeReadyCL`, `BufferCL`, `BufferValidReadyCL`, `DelayCL`:
   translated from LiteX `litex/soc/interconnect/stream.py` (`PipeValid`,
   `PipeReady`, `Buffer`, `Delay`), revision

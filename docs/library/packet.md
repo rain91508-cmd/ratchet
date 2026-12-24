@@ -9,7 +9,9 @@ Ready classes used in this library: **E** = cycle-exact against the original
 under the call mapping below, ready waveform included; **P** = presented
 beat/grant/route/transfer cycles exact under valid-hold, but input `ready`
 waveform differs (masked in replay). Arbiter and dispatcher are P;
-`PacketFifoCL` is E.
+`PacketFifoCL` is E. The header transforms are listed separately as **CL↔SV**:
+their validation compares Ratchet CL with emitted SystemVerilog, not with the
+LiteX source RTL.
 
 ## Components
 
@@ -18,9 +20,13 @@ waveform differs (masked in replay). Arbiter and dispatcher are P;
 | `PacketArbiterCL<T, P, N>` | `T, P: Copy + TraceValue + 'static`, `const N: usize >= 1` | 1 holding slot per master | grant switch: 1 cycle; reset grant 0 can transfer in cycle 0; granted beat presented same cycle it lands in slot | P |
 | `PacketDispatcherCL<T, P, N, ONE_HOT>` | `T, P` as above, `const N: usize >= 1`, `const ONE_HOT: bool` | 1 input holding slot | beat presented on routed output same cycle it lands in slot; route locks at first-beat edge | P |
 | `PacketFifoCL<T, P, PAYLOAD_DEPTH, PARAM_DEPTH, BUFFERED>` | `T, P` as above, `const PAYLOAD_DEPTH: usize >= 1`, `const PARAM_DEPTH: usize`, `const BUFFERED: bool` | payload `PAYLOAD_DEPTH` (+1 if buffered, depth >= 2); param `PARAM_DEPTH + 1` internal | packet readable only after whole packet arrives; then inner-FIFO latency (see below) | E |
+| `PacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_FIRST, WITH_ERROR>` | byte-aligned `DATA_BITS` (8–512), `PARAM_BITS` (1–512), `HEADER_BYTES` (1–512), fixed `FIELDS` count and signal flags | saved data tail for unaligned headers | one input/output step per cycle | CL↔SV |
+| `DepacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_ERROR>` | same widths/layout and keep/error flags; no `WITH_FIRST` | saved data tail for unaligned headers | one input/output step per cycle | CL↔SV |
 
 Throughput: 1 beat/cycle in and out for all three (subject to grant/route
 and FIFO full/empty). All use `construct() -> Self` passed to `sim.add(...)`.
+The header transforms also accept one `step(PacketHeaderCycle)` call per
+cycle; that call returns the ready/valid wires for the current cycle.
 
 Beat type: `PacketBeat<T, P = ()> { first: bool, last: bool, payload: T,
 param: P }`, with `PacketBeat::new(first, last, payload, param)` and
@@ -141,6 +147,47 @@ E-class: sink `ready` (including depth-1 refill ready), output
 `valid`/data/framing/param, and transfer cycles are cycle-exact, `ready`
 included in replay.
 
+### `PacketizerCL` and `DepacketizerCL` — header transforms
+
+The two blocks translate LiteX `packet.Packetizer` and `packet.Depacketizer`.
+`PacketHeaderCycle<DATA_BITS, PARAM_BITS, FIELDS>` carries `sink_valid`, the
+sink beat, `source_ready`, and a fixed-size array of field descriptors. Each
+`PacketHeaderField::new(header_bit_offset, param_bit_offset, width_bits,
+swap_field_bytes)` maps a packed parameter range to a header range. Offsets are
+bit offsets; byte-swapped fields must have a byte-multiple width. Keep the
+array ordered as LiteX's sorted field mapping and unchanged from cycle to
+cycle. This explicit step input replaces LiteX's elaboration-time named
+fields so the component can be specialized by the SV emitter.
+
+Both blocks support aligned and unaligned header sizes. `WITH_KEEP` and
+`WITH_ERROR` enable low-lane-first byte masks, shifted with payload data on
+unaligned paths. With `WITH_KEEP = false`, payload is handled in whole words.
+`PacketizerCL` prepends the parameter-derived header, and `WITH_FIRST = true`
+drops beats outside a packet. With keep enabled, `last = true` and `keep = 0`
+on the first beat expresses a header-only packet. For an aligned header,
+Packetizer passes payload beats through after the header words, retaining
+their `first`, `last`, and `param` fields; consequently `first` can be true on
+the header and again on the first forwarded payload beat, matching LiteX.
+`DepacketizerCL` captures the header fields into the output parameter and
+removes the header bytes; header-only packets are dropped. `PacketHeaderResult`
+contains the combinational sink-ready and source valid/beat for the current
+cycle, before the accepted transfers commit at the edge.
+
+Example field layout for one 24-bit parameter in the first three header bytes:
+
+```rust
+use ratchet_stdlib::packet::{PacketHeaderCycle, PacketHeaderField};
+
+let field = PacketHeaderField::new(0, 0, 24, true);
+let cycle: PacketHeaderCycle<32, 24, 1> = PacketHeaderCycle {
+    sink_valid: true,
+    sink: beat,
+    source_ready: true,
+    fields: [field],
+};
+// Call the component's step callee once per cycle with `cycle`.
+```
+
 ## Quirks / exclusions
 
 - `N = 1` arbiter upstream is a direct wire; here the same 1-deep slot
@@ -178,6 +225,16 @@ sink-stall cycles), (4,2) buffered 240 cycles (108 in/out, 44 stall), (1,0)
 240 cycles (40 in/out, 20 stall), all matching cycle by cycle under the
 masking rules above.
 
+Header-transform validation: `tests/packet_header.rs` contains directed and
+seeded-random independent goldens for header lengths 3/4/5, keep and no-keep
+configurations, byte/error shifting, header-only packets, truncation, and
+ready stalls; the four test cases pass. `ratchet-sv/tests/corpus_tranche.rs`
+compares each synth-marked block against emitted SV for 64 cycles with a
+3-byte unaligned header, 32-bit data, 24-bit parameter layout, keep/error and
+first enabled, and source stalls. Both Verilator and Icarus pass. These checks
+establish CL↔emitted-SV agreement only for the tested configurations; no
+LiteX-generated RTL replay or formal proof was run for Packetizer/Depacketizer.
+
 Formal sequential equivalence (yosys `equiv_induct` of `ratchet-sv`-emitted
 SV against the LiteX Verilog) was attempted for `PacketFifoCL` and is blocked
 in the base emitter (named type-inference limit on payload `Poison`
@@ -186,7 +243,7 @@ storage). Replay is the judge; formal equivalence is a follow-up.
 ## Source, license, attribution
 
 Translated from LiteX `litex/soc/interconnect/packet.py` (`Status`,
-`Arbiter`, `Dispatcher`, `PacketFIFO`) and
+`Arbiter`, `Dispatcher`, `PacketFIFO`, `Packetizer`, `Depacketizer`) and
 `litex/soc/interconnect/stream.py` (`SyncFIFO` wrapper), revision
 `0795032fce382837c6c8b27ab08e0ea2bf26ecea`, and Migen
 `migen/genlib/roundrobin.py` (`RoundRobin`, `SP_WITHDRAW`) and

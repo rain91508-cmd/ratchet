@@ -18,7 +18,8 @@
 use ratchet::{bind, Caller, ExternalId, Sim};
 use ratchet_stdlib::elastic::{
     BufferCL, BufferValidReadyCL, DelayCL, FallThroughRegisterCL, PipeReadyCL, PipeValidCL,
-    SpillRegisterCL, StreamRegisterCL,
+    SpillRegisterCL, StreamForkCL, StreamForkSignals, StreamJoinCL, StreamJoinSignals,
+    StreamRegisterCL,
 };
 use std::collections::VecDeque;
 
@@ -652,4 +653,141 @@ fn sched_seed_invariant() {
     };
     assert_eq!(run_seed(None), run_seed(Some(42)));
     assert_eq!(run_seed(None), run_seed(Some(7)));
+}
+
+// ============================ PULP fork / static join ============================
+
+fn run_stream_fork<const N: usize>(stim: &[(bool, [bool; N])]) -> Vec<StreamForkSignals<N>> {
+    let mut sim = Sim::new();
+    let dut = sim.add(StreamForkCL::<N>::construct());
+    let mut step = Caller::unbound();
+    bind(&mut step, &dut, StreamForkCL::<N>::step_ref());
+    sim.declare_external(&step);
+    sim.elaborate().expect("elaborate StreamForkCL");
+
+    stim.iter()
+        .map(|&(valid_i, ready_i)| {
+            let mut observed = None;
+            sim.tick_with(|| observed = step.try_call((valid_i, ready_i)));
+            observed.expect("StreamForkCL step accepted")
+        })
+        .collect()
+}
+
+fn run_stream_join<const N: usize>(stim: &[([bool; N], bool)]) -> Vec<StreamJoinSignals<N>> {
+    let mut sim = Sim::new();
+    let dut = sim.add(StreamJoinCL::<N>::construct());
+    let mut step = Caller::unbound();
+    bind(&mut step, &dut, StreamJoinCL::<N>::step_ref());
+    sim.declare_external(&step);
+    sim.elaborate().expect("elaborate StreamJoinCL");
+
+    stim.iter()
+        .map(|&(valid_i, ready_i)| {
+            let mut observed = None;
+            sim.tick_with(|| observed = step.try_call((valid_i, ready_i)));
+            observed.expect("StreamJoinCL step accepted")
+        })
+        .collect()
+}
+
+fn stream_fork_golden<const N: usize>(
+    served: &mut [bool; N],
+    valid_i: bool,
+    ready_i: [bool; N],
+) -> StreamForkSignals<N> {
+    let valid_o = std::array::from_fn(|i| valid_i && !served[i]);
+    let ready_o = valid_i && (0..N).all(|i| served[i] || ready_i[i]);
+
+    if ready_o {
+        *served = [false; N];
+    } else if valid_i {
+        for i in 0..N {
+            if !served[i] && ready_i[i] {
+                served[i] = true;
+            }
+        }
+    }
+
+    StreamForkSignals { ready_o, valid_o }
+}
+
+fn stream_join_golden<const N: usize>(valid_i: [bool; N], ready_i: bool) -> StreamJoinSignals<N> {
+    let oup_valid_o = valid_i.into_iter().all(|v| v);
+    let inp_ready_o = [oup_valid_o && ready_i; N];
+    StreamJoinSignals {
+        inp_ready_o,
+        oup_valid_o,
+    }
+}
+
+#[test]
+fn stream_fork_directed_and_randomized_vs_golden() {
+    let mut stim = vec![
+        (false, [true; 3]),
+        (true, [false, true, true]),
+        (true, [true, false, true]),
+        (true, [false, false, true]),
+        (true, [true; 3]),
+        (true, [true; 3]),
+    ];
+    let mut rng = Lcg(0x5eed_f04c);
+    // Keep valid asserted throughout the random segment, as a source
+    // must hold valid until the fork accepts the outstanding beat.
+    stim.extend((0..600).map(|_| (true, [rng.chance(50), rng.chance(50), rng.chance(50)])));
+
+    let got = run_stream_fork(&stim);
+    let mut served = [false; 3];
+    for (cycle, &(valid_i, ready_i)) in stim.iter().enumerate() {
+        let expected = stream_fork_golden(&mut served, valid_i, ready_i);
+        assert_eq!(
+            got[cycle], expected,
+            "fork cycle {cycle}, input {valid_i:?}/{ready_i:?}"
+        );
+    }
+
+    let single = run_stream_fork::<1>(&[(false, [true]), (true, [false]), (true, [true])]);
+    assert_eq!(
+        single,
+        vec![
+            StreamForkSignals {
+                ready_o: false,
+                valid_o: [false]
+            },
+            StreamForkSignals {
+                ready_o: false,
+                valid_o: [true]
+            },
+            StreamForkSignals {
+                ready_o: true,
+                valid_o: [true]
+            },
+        ]
+    );
+}
+
+#[test]
+fn stream_join_directed_and_randomized_vs_golden() {
+    let mut stim = Vec::new();
+    for mask in 0..(1u8 << 3) {
+        let valid_i = std::array::from_fn(|i| (mask & (1 << i)) != 0);
+        stim.push((valid_i, false));
+        stim.push((valid_i, true));
+    }
+    let mut rng = Lcg(0x51a7_10a1);
+    stim.extend((0..800).map(|_| {
+        (
+            [rng.chance(50), rng.chance(50), rng.chance(50)],
+            rng.chance(50),
+        )
+    }));
+
+    let got = run_stream_join(&stim);
+    for (cycle, &(valid_i, ready_i)) in stim.iter().enumerate() {
+        assert_eq!(
+            got[cycle],
+            stream_join_golden(valid_i, ready_i),
+            "join cycle {cycle}, input {valid_i:?}/{ready_i:?}"
+        );
+    }
 }
