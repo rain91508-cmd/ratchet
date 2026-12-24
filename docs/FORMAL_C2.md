@@ -833,3 +833,22 @@ changes. The `#[total]` exemplar is unchanged in kind:
 marking `up_engine` `#[total]` still refuses by name on
 the data-dependent normalization loop.
 
+
+## SM chain load-margin addendum (2026-12-24)
+
+c2_g3_sm_chain_preservation post-boot legs now split on
+thread count (0..=4, exhaustive under the count invariant
+in the assume set) in addition to alloc/push occupancy:
+20 whole-goal queries instead of 4. No verdict, goal,
+assume, environment, or timeout change. Measured alone:
+whole-goal per occupancy case z3 ~13 s / cvc5 ~8-12 s
+(~2.3x margin to the 30 s cap, the recurring parallel-load
+Unknown); per-clause decomposition does not shrink the
+cone (519 assignments every clause, free-chain clauses
+carry the hardness); count split worst leg 5.6 s (~5.3x
+margin), wall 91 s to 126 s sequential. Four scoped
+workers cut wall to 53 s but contention inflated the
+worst leg to 10.6 s, so the legs stay sequential. Under
+synthetic load (12 CPU hogs on 16 cores plus external
+load, load average ~26) all 20 legs discharged pair-
+required under the cap, worst leg 19.2 s.
