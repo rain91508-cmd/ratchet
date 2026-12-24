@@ -91,3 +91,14 @@ component instantiation through type aliases and nested const parameters,
 duplicate type/const names across modules, private field widening, and
 const-wrapper qualification. The emit timings above are therefore frontend
 emit speed only, not an end-to-end compiled O3Core.
+
+## Phase 2 changes
+
+- Module-level stub cache under `.ratchet-cache/stub_modules/`, keyed by
+  module path, source item tokens, model shape hash, and (for pure modules)
+  compiled-helper metadata. Unchanged modules are reused on edits; the
+  whole-stub cache still handles exact repeats.
+- One-action edit on full stdlib release: total ~0.32 s (parse 0.18 s,
+  codegen 0.022 s, stub 0.048 s). The stub `module_tree` stage drops from
+  ~0.36 s clean to ~0.037 s on the edit.
+- Clean full stdlib emit remains ~1.0 s; warm manifest-hit emit is ~0.017 s.

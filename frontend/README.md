@@ -85,11 +85,13 @@ test binary.
   cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
   action body; unchanged actions are not recompiled and unchanged object files
   are not rewritten, so Cargo does not relink. The generated stub is cached by
-  source hash plus codegen metadata, generated files are written only when
-  changed, and the unused `ratchet-stdlib` dependency is omitted unless the
-  stub references it. A source manifest records per-file source hashes,
-  generated-file hashes, and object sizes; an unchanged re-emit returns without
-  parsing, codegen, or stub generation. `RATCHET_FRONTEND_TIMING=1` prints
+  source hash plus codegen metadata, and per-module stub text is cached under
+  `.ratchet-cache/stub_modules` so edits only re-expand changed modules.
+  Generated files are written only when changed, and the unused
+  `ratchet-stdlib` dependency is omitted unless the stub references it. A
+  source manifest records per-file source hashes, generated-file hashes, and
+  object sizes; an unchanged re-emit returns without parsing, codegen, or stub
+  generation. `RATCHET_FRONTEND_TIMING=1` prints
   stage timings; a release build (`cargo build --release -p ratchet-frontend`)
   is much faster for repeated emits. Codegen/stub errors carry the action's
   source line and column.

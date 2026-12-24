@@ -35,6 +35,227 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
 }
 
 const MANIFEST_VERSION: u32 = 1;
+const STUB_MODULE_CACHE_VERSION: &str = "1";
+
+fn model_shape_hash(model: &Model) -> u64 {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (name, sd) in &model.structs {
+        let _ = write!(
+            s,
+            "S{}|{}|{}|{}|{}|{}|{}|",
+            name,
+            sd.is_component,
+            sd.rust_name,
+            sd.rust_path,
+            sd.is_generic,
+            sd.type_params.join(","),
+            sd.const_params.join(",")
+        );
+        for f in &sd.fields {
+            let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+        }
+    }
+    for (name, ed) in &model.enums {
+        let _ = write!(
+            s,
+            "E{}|{}|{}|{}|",
+            name,
+            ed.rust_path,
+            ed.is_generic,
+            ed.type_params.join(",")
+        );
+        for v in &ed.variants {
+            let _ = write!(s, "{v};");
+        }
+        for (v, ts) in &ed.variant_fields {
+            let _ = write!(s, "{v}:");
+            for t in ts {
+                let _ = write!(s, "{},", t.key());
+            }
+        }
+    }
+    for (name, c) in &model.consts {
+        let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+    }
+    for inst in &model.instantiations {
+        let _ = write!(
+            s,
+            "I{}|{}|{}|",
+            inst.comp_name,
+            inst.mangled,
+            inst.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(",")
+        );
+        for (n, t, v) in &inst.const_args {
+            let _ = write!(s, "{}:{}={},", n, t.key(), v);
+        }
+    }
+    for (name, c) in &model.components {
+        let _ = write!(
+            s,
+            "K{}|{}|{}|{}|{}|{}|{}|{}|",
+            name,
+            c.module_path.join("::"),
+            c.rust_path,
+            c.rust_name,
+            c.synth,
+            c.is_generic,
+            c.type_params.join(","),
+            c.const_params.join(",")
+        );
+        for f in &c.fields {
+            let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+        }
+        for a in &c.actions {
+            let _ = write!(
+                s,
+                "{}:{:?}:{:?}:{}:{};",
+                a.name,
+                a.kind,
+                a.self_kind,
+                a.args
+                    .iter()
+                    .map(|(n, t)| format!("{n}:{}", t.key()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                a.ret.key()
+            );
+        }
+    }
+    for (name, h) in &model.helper_fns {
+        let _ = write!(
+            s,
+            "H{}|{:?}|{}|{}|{}|",
+            name,
+            h.module,
+            h.is_generic,
+            h.ret.key(),
+            h.args
+                .iter()
+                .map(|(n, t)| format!("{n}:{}", t.key()))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    for (name, hs) in &model.helper_overloads {
+        let _ = write!(s, "O{}|", name);
+        for h in hs {
+            let _ = write!(
+                s,
+                "{:?}:{}:{}:{}|",
+                h.module,
+                h.is_generic,
+                h.ret.key(),
+                h.args
+                    .iter()
+                    .map(|(n, t)| format!("{n}:{}", t.key()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+    }
+    for f in &model.plain_fns {
+        let _ = write!(s, "F{};", f.sig.ident);
+    }
+    fnv1a(&s)
+}
+
+fn cg_helper_hash(cg: &CodegenOutput) -> u64 {
+    let mut keys: Vec<&String> = cg.compiled_helpers.keys().collect();
+    keys.sort();
+    let mut insts: Vec<&str> = cg
+        .helper_instances
+        .iter()
+        .map(|i| i.wrapper_name.as_str())
+        .collect();
+    insts.sort();
+    let mut s = String::new();
+    for k in keys {
+        s.push_str(k);
+        s.push('|');
+    }
+    for i in insts {
+        s.push_str(i);
+        s.push('|');
+    }
+    fnv1a(&s)
+}
+
+fn module_source_hash(model: &Model, path: &[String], include_children: bool) -> u64 {
+    let mut s = String::new();
+    s.push_str(&path.join("::"));
+    s.push('|');
+    for (p, item) in &model.module_items {
+        let matches = if include_children {
+            p.starts_with(path)
+        } else {
+            p == path
+        };
+        if matches {
+            s.push_str(&quote!(#item).to_string());
+            s.push('\n');
+        }
+    }
+    fnv1a(&s)
+}
+
+fn module_cache_key(
+    model: &Model,
+    path: &[String],
+    model_hash: u64,
+    cg_hash: u64,
+    pure: bool,
+) -> u64 {
+    let mut s = format!(
+        "{}|{}|{:016x}|",
+        STUB_MODULE_CACHE_VERSION,
+        path.join("::"),
+        model_hash
+    );
+    let uses_cg = pure
+        || model.module_items.iter().any(|(p, item)| {
+            p == path
+                && matches!(item, syn::Item::Impl(_))
+                && item_has_attr(item, "cl_pure")
+        });
+    if uses_cg {
+        s.push_str(&format!("{:016x}|", cg_hash));
+    }
+    s.push_str(&format!(
+        "{:016x}",
+        module_source_hash(model, path, pure)
+    ));
+    fnv1a(&s)
+}
+
+fn module_cache_path(cache_dir: &Path, path: &[String]) -> std::path::PathBuf {
+    let name = if path.is_empty() {
+        "root".to_string()
+    } else {
+        path.join("__")
+    };
+    cache_dir
+        .join("stub_modules")
+        .join(format!("v{STUB_MODULE_CACHE_VERSION}_{name}.txt"))
+}
+
+fn read_module_cache(path: &Path, key: u64) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (first, rest) = text.split_once('\n')?;
+    if first == format!("// key {key:016x}") {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_module_cache(path: &Path, key: u64, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let content = format!("// key {key:016x}\n{text}");
+    write_if_changed(path, &content)
+}
 
 #[derive(Serialize, Deserialize)]
 struct SourceManifest {
@@ -2146,6 +2367,9 @@ fn emit_module_tree(
     path: &[String],
     out: &mut String,
     cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    model_hash: u64,
+    cg_hash: u64,
 ) -> Result<(), String> {
     let mut children: Vec<String> = Vec::new();
     for (p, _) in &model.module_items {
@@ -2156,53 +2380,71 @@ fn emit_module_tree(
             }
         }
     }
-    for (p, item) in &model.module_items {
-        if p == path {
-            if path.is_empty() {
-                if let syn::Item::Use(u) = item {
-                    let first = match &u.tree {
-                        syn::UseTree::Path(p) => p.ident.to_string(),
-                        _ => String::new(),
-                    };
-                    if first == "ratchet" {
-                        continue;
-                    }
-                    if first == "crate" {
-                        let mut leaves = Vec::new();
-                        use_tree_leaves(&u.tree, &mut leaves);
-                        if leaves.iter().any(|n| n != "*" && !model_has_name(model, n)) {
+    let key = module_cache_key(model, path, model_hash, cg_hash, false);
+    let cache_path = module_cache_path(cache_dir, path);
+    let own = if let Some(cached) = read_module_cache(&cache_path, key) {
+        cached
+    } else {
+        let mut own = String::new();
+        for (p, item) in &model.module_items {
+            if p == path {
+                if path.is_empty() {
+                    if let syn::Item::Use(u) = item {
+                        let first = match &u.tree {
+                            syn::UseTree::Path(p) => p.ident.to_string(),
+                            _ => String::new(),
+                        };
+                        if first == "ratchet" {
                             continue;
+                        }
+                        if first == "crate" {
+                            let mut leaves = Vec::new();
+                            use_tree_leaves(&u.tree, &mut leaves);
+                            if leaves.iter().any(|n| n != "*" && !model_has_name(model, n)) {
+                                continue;
+                            }
                         }
                     }
                 }
-            }
-            if path.is_empty() {
-                emit_source_item(item, model, out, cg)?;
-            } else {
-                let mut it = item.clone();
-                widen_item_vis(&mut it);
-                emit_source_item(&it, model, out, cg)?;
+                if path.is_empty() {
+                    emit_source_item(item, model, &mut own, cg)?;
+                } else {
+                    let mut it = item.clone();
+                    widen_item_vis(&mut it);
+                    emit_source_item(&it, model, &mut own, cg)?;
+                }
             }
         }
-    }
-    out.push_str(&dispatch_traits_source(model, path)?);
-    out.push_str(&dispatch_blanket_impls_source(model, path)?);
+        own.push_str(&dispatch_traits_source(model, path)?);
+        own.push_str(&dispatch_blanket_impls_source(model, path)?);
+        write_module_cache(&cache_path, key, &own)?;
+        own
+    };
+    out.push_str(&own);
     for c in children {
         let mut cp = path.to_vec();
         cp.push(c.clone());
         if model.pure_paths.contains(&cp) {
-            let m = build_module_item(&cp, model);
-            let expanded = ratchet_derive::expand_pure(&m)
-                .map_err(|e| format!("expand_pure {c}: {e}"))?;
-            let mut em: syn::ItemMod = syn::parse2(expanded)
-                .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
-            patch_pure_module(&mut em, &cp, model, cg);
-            widen_module_vis(&mut em);
-            out.push_str(&em.to_token_stream().to_string());
-            out.push_str("\n\n");
+            let key = module_cache_key(model, &cp, model_hash, cg_hash, true);
+            let cache_path = module_cache_path(cache_dir, &cp);
+            let text = if let Some(cached) = read_module_cache(&cache_path, key) {
+                cached
+            } else {
+                let m = build_module_item(&cp, model);
+                let expanded = ratchet_derive::expand_pure(&m)
+                    .map_err(|e| format!("expand_pure {c}: {e}"))?;
+                let mut em: syn::ItemMod = syn::parse2(expanded)
+                    .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
+                patch_pure_module(&mut em, &cp, model, cg);
+                widen_module_vis(&mut em);
+                let text = format!("{}\n\n", em.to_token_stream().to_string());
+                write_module_cache(&cache_path, key, &text)?;
+                text
+            };
+            out.push_str(&text);
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
-            emit_module_tree(model, &cp, out, cg)?;
+            emit_module_tree(model, &cp, out, cg, cache_dir, model_hash, cg_hash)?;
             out.push_str("}\n\n");
         }
     }
@@ -2213,6 +2455,7 @@ pub fn emit_stub(
     model: &Model,
     layouts: &LayoutPlan,
     cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
 ) -> Result<String, String> {
     let mut out = String::new();
     out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
@@ -2222,8 +2465,10 @@ pub fn emit_stub(
     out.push_str(&layout_source(layouts));
 
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let model_hash = model_shape_hash(model);
+    let cg_hash = cg_helper_hash(cg);
     let t = Instant::now();
-    emit_module_tree(model, &[], &mut out, cg)?;
+    emit_module_tree(model, &[], &mut out, cg, cache_dir, model_hash, cg_hash)?;
     if timing {
         eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
     }
@@ -2463,7 +2708,7 @@ fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<
         std::fs::read_to_string(&stub_cache)
             .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
     } else {
-        let stub = emit_stub(&model, &layouts, &cg)?;
+        let stub = emit_stub(&model, &layouts, &cg, &cache_dir)?;
         std::fs::write(&stub_cache, &stub)
             .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
         stub
