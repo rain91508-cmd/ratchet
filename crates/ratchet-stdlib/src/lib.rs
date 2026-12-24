@@ -5,43 +5,45 @@
 use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, TraceValue};
 
 pub mod arbiters;
+pub mod bcd_complex;
 pub mod bitmanip;
+pub mod booth;
+pub mod chunked_mul;
+pub mod const_arith;
+pub mod cshake_kmac;
+pub mod cordic;
 pub mod counters;
 pub mod crc_ecc;
 pub mod crypto_rounds;
+pub mod crypto_cores;
+pub mod csa_prefix;
+pub mod dotprod;
 pub mod elastic;
 pub mod fifo_flagship;
+pub mod fir;
 pub mod fp_addmul;
 pub mod fp_divsqrt;
 pub mod fp_foundation;
 pub mod gearbox;
+pub mod gf;
 pub mod helpers;
+pub mod keccak;
 pub mod lfsr;
+pub mod lowprec_fp;
 pub mod m_unit;
+pub mod ntt;
 pub mod packet;
 pub mod pipeline;
-pub mod replacement;
+pub mod posit;
 pub mod ram;
 pub mod ram_banked;
 pub mod ram_rom_ecc;
-pub mod booth;
-pub mod chunked_mul;
-pub mod csa_prefix;
+pub mod replacement;
 pub mod rocket_alu;
-pub mod cordic;
-pub mod fir;
-pub mod keccak;
-pub mod const_arith;
-pub mod bcd_complex;
-pub mod dotprod;
-pub mod gf;
-pub mod lowprec_fp;
-pub mod ntt;
-pub mod posit;
 pub mod rs;
-pub mod systolic;
 pub mod saturating;
 pub mod sync_fifo;
+pub mod systolic;
 use ratchet::{cl_component, cl_impl, cl_interface, ghost, spec};
 
 // Tier 1 spec helpers (formal contract reuse): pure predicate
@@ -412,7 +414,10 @@ pub struct DelayPipeDeqCL<T: Copy + TraceValue + 'static, const D: usize> {
 
 impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeDeqCL<T, D> {
     pub fn construct() -> Self {
-        assert!(D >= 1, "DelayPipeDeqCL requires D >= 1; use DelayPipeDeq0CL for D = 0");
+        assert!(
+            D >= 1,
+            "DelayPipeDeqCL requires D >= 1; use DelayPipeDeq0CL for D = 0"
+        );
         let mut s = Self::cl_new();
         s.slots = (0..D).map(|_| Pending::new()).collect();
         s
@@ -516,7 +521,10 @@ pub struct DelayPipeSendCL<T: Copy + TraceValue + 'static, const D: usize> {
 
 impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeSendCL<T, D> {
     pub fn construct() -> Self {
-        assert!(D >= 1, "DelayPipeSendCL requires D >= 1; use DelayPipeSend0CL for D = 0");
+        assert!(
+            D >= 1,
+            "DelayPipeSendCL requires D >= 1; use DelayPipeSend0CL for D = 0"
+        );
         let mut s = Self::cl_new();
         s.slots = (0..D).map(|_| Pending::new()).collect();
         s
@@ -773,8 +781,16 @@ impl TopCL {
         let source = sim.add_named("source", SourceCL::construct(base, limit));
         let stage = sim.add_named("stage", IncrStage::construct());
         let queue = sim.add_named("queue", BypassQueueCL::<u64, 4>::construct());
-        bind(&mut source.borrow_mut().out, &stage, IncrStage::recv_req_ref());
-        bind(&mut stage.borrow_mut().send, &queue, BypassQueueCL::enq_ref());
+        bind(
+            &mut source.borrow_mut().out,
+            &stage,
+            IncrStage::recv_req_ref(),
+        );
+        bind(
+            &mut stage.borrow_mut().send,
+            &queue,
+            BypassQueueCL::enq_ref(),
+        );
         let top = sim.add_named(
             "top",
             TopCL::cl_new(source.clone(), stage.clone(), queue.clone()),

@@ -1,16 +1,17 @@
 ---
 name: ratchet-library
-description: Choose reusable components and pure helpers from ratchet_stdlib — queues, FIFOs, elastic registers, arbiters, packet/gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, crypto rounds, RISC-V M/FP arithmetic, RAM/ROM/ECC/banked memory, DSP (CORDIC/FIR), Keccak, const-mult/div. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
+description: Choose reusable components and pure helpers from ratchet_stdlib — queues/FIFOs, elastic stream fork/join, packet/header transforms, gearbox, counters, LFSR, replacement/CAM, CRC/ECC, bit-manipulation, saturating, AES/SHA-2 rounds and iterative cores, RISC-V M/FP arithmetic, RAM/ROM/ECC/banked memory, DSP (CORDIC/FIR), Keccak/cSHAKE/KMAC, systolic tiles, and const-mult/div. Use when a Ratchet model needs a standard block instead of hand-rolling one, or when checking a library block contract, ready class, or license.
 ---
 
 # Ratchet Library Selection
 
-`ratchet_stdlib` blocks are synth-marked (except test helpers) and judged against their
-originals by formal equivalence, stimulus replay, golden models, or KATs — the judge and
-result are recorded per family in `docs/library/<family>.md`. Read the family doc before
-instantiating: contracts differ in latency, ready waveform, and quirks that the type
-signature does not show. Language rules live in the `ratchet-cl-modeling` skill; this
-skill only chooses blocks.
+`ratchet_stdlib` blocks are synth-marked (except test helpers). Each family documents its
+actual validation judge—formal proof, stimulus replay, independent golden model, KAT, or
+CL-versus-emitted-SystemVerilog—in `docs/library/<family>.md`. These checks do not imply
+equivalence to an upstream implementation unless that comparison is explicitly recorded.
+Read the family doc before instantiating: contracts differ in latency, ready waveform, and
+quirks that the type signature does not show. Language rules live in the
+`ratchet-cl-modeling` skill; this skill only chooses blocks.
 
 ## Ready class E vs P — check before composing
 
@@ -40,6 +41,8 @@ skill only chooses blocks.
 | Exact FIFO ready semantics, level queries | `sync_fifo::SyncFifoCL` (FWFT) / `SyncFifoBufferedCL` | no same-cycle refill; `level/writable/readable` |
 | Flagship FIFO, flush/usage | `fifo_flagship::CcFifoCL` / `CcFifoFallThroughCL` (+ stream forms) | no push-when-full even with pop (E) |
 | Byte-enable/secure FIFO | `fifo_flagship::PrimFifoSyncCL` | PASS/OUTPUT_ZERO/SECURE params; Depth0 wire is P-class passthrough |
+| Multi-consumer stream fork | `elastic::StreamForkCL<N>` | one item is retired after every output accepts it |
+| Static stream rendezvous | `elastic::StreamJoinCL<N>` | combines one item from each input; dynamic join is not included |
 
 Queues have no flush — tag and drop at consumer. Capacity counts stored entries; the
 push slot is extra buffering. Details: `docs/library/core.md`, `elastic.md`,
@@ -53,7 +56,8 @@ push slot is extra buffering. Details: `docs/library/core.md`, `elastic.md`,
 | Translated fixed/RR grant semantics | `arbiters::{ChiselArbiter,ChiselRrArbiter,PrimArbiterFixed,CcStreamArbiter}CL` | P-class masked ready |
 | Locked bursts | `arbiters::ChiselLocking{,Rr}ArbiterCL`, `ChiselLockUntilReleaseRrArbiterCL` | `LockBeat`/`ReleaseBeat` per-beat attributes |
 | Packet mux/demux | `packet::{PacketArbiter,PacketDispatcher}CL` | packet-locked, P-class; invalid sel sinks |
-| Packet FIFO | `packet::PacketFifoCL` | E-class; readable after last beat; payload depth 0 degenerate never-ready (upstream wire gated by param FIFO), not passthrough |
+| Packet FIFO | `packet::PacketFifoCL` | E-class; readable after last beat; payload depth 0 is degenerate never-ready (upstream wire gated by param FIFO), not passthrough |
+| Header insertion/removal | `packet::{PacketizerCL,DepacketizerCL}` | LiteX byte-oriented headers, keep/byte-enable and truncation contract |
 | Arbitrary-ratio gearbox | `gearbox::GearboxCL<I,O,LCM,MSB>` | E-class, `level()` query |
 | Pack / up-convert | `gearbox::{Pack,UpConverter}CL` | token count, early-last |
 | Unpack / down-convert | `gearbox::{Unpack,DownConverter}CL` | P-class slot, slice 0 in enq cycle; down param = final-slice token |
@@ -66,6 +70,7 @@ Details: `docs/library/arbiters.md`, `packet.md`, `gearbox.md`.
 |---|---|
 | clr/load/en counter, overflow flag | `counters::{Counter,DeltaCounter}CL<W,STICKY>` |
 | Wrap-at-N counter | `counters::WrapCounterCL<N>` |
+| Programmable trip/last counter | `counters::TripCounterCL` — exact-count stop/last behavior; see family contract |
 | LFSR widths 3..=168 | `lfsr::PrimLfsrCL` Galois/Fibonacci, seed/entropy/reseed, perm + NonLinearOut PRINCE SBox layer (pow2 W>=16) |
 | Cache replacement per set | `replacement::pure::{plru,lru}_{way,next}` embed; `PseudoLruCL`/`TrueLruCL` single-set; `SeqPlruCL` sync-read per-set (1-cycle access, stale same-set hazard preserved); `SetAssocLruCL<SETS,WAYS,PLRU,LANES>` reg-vec per-set, comb `way(set)`, lane fold |
 | Tag-matched reorder storage | `replacement::ReorderQueueCamCL` (no-match deq frees slot 0 — upstream quirk) |
@@ -84,6 +89,16 @@ Details: `docs/library/counters.md`, `lfsr.md`, `replacement.md`, `crc_ecc.md`.
 | AES / SHA-2 rounds | `crypto_rounds::pure::{aes64*,sha256_*,sha512_*}` no round-key XOR in aes64 forms |
 
 Details: `docs/library/helpers.md`, `bitmanip.md`, `saturating.md`, `crypto_rounds.md`.
+
+## Iterative cryptographic cores
+
+| Need | Choose | Contract |
+|---|---|---|
+| AES block encrypt/decrypt | `crypto_cores::AesCoreCL` | AES-128/256; complete key initialization first; same-cycle `init_key` wins and `start` is backpressured |
+| SHA-224/256 compression | `crypto_cores::Sha256CoreCL` | padded 512-bit blocks and explicit chaining; no byte-stream/padding wrapper |
+
+These clocked cores are separate from the combinational round helpers. See
+`docs/library/crypto_cores.md` for sequencing and validation scope.
 
 ## RISC-V arithmetic
 
@@ -109,17 +124,18 @@ Details: `docs/library/m_unit.md`, `fp_foundation.md`, `fp_addmul.md`, `fp_divsq
 | Rotate/vector, sin/cos, magnitude/angle | `cordic::pure::{cordic_rotate_compensated,cordic_sincos,cordic_vector}` or `cordic::{CordicIterCL,CordicPipeCL}` | Q2.30 angle, gain-compensated, range 1.7433 rad, error <2^-18 @20 iters; iter latency ITERS, pipe throughput 1 |
 | FIR filter | `fir::pure::{fir_dot,fir_round_sat}` or `fir::{FirSeqCL,FirParallelCL}` | exact i64 acc (bound asserted), round-half-away+saturate; seq latency/II K, parallel latency 1 throughput 1 |
 | Keccak / SHA3 / SHAKE | `keccak::pure::{keccak_round,keccak_f1600}`, `keccak::{sha3_256,shake128,KeccakF1600CL}` | [u64;25] lanes; component latency 24, throughput 1/24 |
+| cSHAKE / KMAC | `cshake_kmac::{cshake128,cshake256,kmac128,kmac256,kmacxof128,kmacxof256}`; `Sp800185EncodeCL` | SP 800-185 byte-oriented wrappers; fixed-width encoder synth block |
 | Multiply/divide by constant | `const_arith::pure::{const_mul_csd,div_const_u32,div_const_u64,div_const_s32,div_const_s64}` | CSD shift-add network; magic-number division, params exposed, D=0 asserts |
 | Low-precision FP16/BF16/E5M2/E4M3 | `lowprec_fp::pure::*` | explicit OCP/FNUZ naming, OVF/SAT converts, widening FMA, stochastic rounding rbits caller-supplied |
 | Int/FP dot product | `dotprod::pure::{dot4_*,dot2_*,e4m3_dot*}` | acc wrap default, sat explicit; FP dot fused single rounding |
-| Systolic matmul tile | `systolic::SystolicWsCL` | WS int8, valid-only lock-step, no backpressure |
+| Systolic matmul tile | `systolic::{SystolicWsCL,SystolicOsCL}` | signed-int8 WS and OS tiles; valid-only lock-step, no backpressure |
 | GF / AES S-box / GHASH | `gf::pure::*` | poly explicit, GHASH reflected convention |
 | NTT (Kyber/Dilithium) | `ntt::pure::*` | moduli not interchangeable, Montgomery forms pinned |
 | Reed-Solomon | `rs::pure::*` | erasure != error, two parity constructions |
 | BCD / complex Q | `bcd_complex::pure::*` | validity flags; complex single RNE + saturate |
 | Posit / quire | `posit::pure::*`, `posit::QuireAccCL` | pattern RNE, NaR only special, quire exact |
 
-Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`, `cordic.md`, `fir.md`, `keccak.md`, `const_arith.md`, `lowprec_fp.md`, `dotprod.md`, `systolic.md`, `gf.md`, `ntt.md`, `rs.md`, `bcd_complex.md`, `posit.md`.
+Details: `docs/library/csa_prefix.md`, `booth.md`, `chunked_mul.md`, `rocket_alu.md`, `cordic.md`, `fir.md`, `keccak.md`, `cshake_kmac.md`, `const_arith.md`, `lowprec_fp.md`, `dotprod.md`, `systolic.md`, `gf.md`, `ntt.md`, `rs.md`, `bcd_complex.md`, `posit.md`.
 Reference model: `docs/library/pipeline.md`.
 
 ## RAM, ROM, ECC, banked memory
@@ -163,8 +179,13 @@ overclaim them. Copying a file copies its header obligations. Full table:
 
 | Family | SPDX | Obligation |
 |---|---|---|
-| core, pipeline, fp_divsqrt, booth, chunked_mul, cordic, fir, keccak, const_arith, gf, rs | MIT OR Apache-2.0 | authored; either license |
-| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, replacement, saturating, ram, ram_rom_ecc, ram_banked (no explicit SPDX line in header; sources listed there), csa_prefix, rocket_alu, lowprec_fp, dotprod, ntt, bcd_complex | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
+| core, pipeline, fp_divsqrt, booth, chunked_mul, cordic, fir, keccak, cshake_kmac, const_arith, gf, rs | MIT OR Apache-2.0 | authored; either license |
+| elastic (PULP part), fifo_flagship (PULP part), arbiters, bitmanip, counters (PULP part), crc_ecc (ECC part), crypto_rounds, fp_foundation, fp_addmul, helpers (part), lfsr, m_unit, saturating, ram, ram_rom_ecc, csa_prefix, lowprec_fp, dotprod, ntt, bcd_complex | Apache-2.0 (SHL-0.51 election where noted) | retain attribution/license notice; no MIT grant |
 | elastic (LiteX part), sync_fifo, gearbox, packet, crc_ecc (CRC part), helpers (part), ram (Amaranth transparency notice), counters (Chisel part is Apache-2.0) | BSD-2-Clause | retain copyright + conditions; no MIT grant |
+| crypto_cores | Apache-2.0; secworks BSD-2-Clause reference notices retained | retain Apache and BSD notices; no MIT grant |
+| replacement | Apache-2.0 + BSD-3-Clause | retain both SiFive and Berkeley notices; no MIT grant |
+| rocket_alu | Apache-2.0 with Berkeley BSD-3-Clause upstream notice retained | retain attribution and source notices; no MIT grant |
+| ram_banked | no explicit SPDX line; mixed SHL-0.51/Apache-2.0/BSD-3-Clause source obligations per header | retain all source-specific notices; no MIT grant |
+| systolic, posit | BSD-3-Clause | retain copyright, conditions, disclaimer, and non-endorsement; no MIT grant |
 
 Mixed files split per component in their family doc. When in doubt, the file header wins.

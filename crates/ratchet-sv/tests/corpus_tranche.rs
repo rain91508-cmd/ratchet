@@ -21,16 +21,22 @@
 //! silently skipped. `BufferCL` and the CRC catalog types are
 //! type aliases and emit through alias resolution.
 
-use ratchet::{bind, Bits, Caller, CompHandle, Sim};
+use ratchet::{bind, Bits, Caller, CompHandle, ExternalId, Sim};
 use ratchet_stdlib::counters::{
     CounterCL, CounterInputs, DeltaCounterCL, DeltaCounterInputs, WrapCounterCL, WrapCounterInputs,
 };
+use ratchet_stdlib::crypto_cores::{AesBlockRequest, AesCoreCL, Sha256Block, Sha256CoreCL};
 use ratchet_stdlib::crc_ecc::{Crc16X25CL, Crc16XmodemCL, Crc32IsoHdlcCL, CrcInputs};
 use ratchet_stdlib::elastic::{
     BufferCL, BufferValidReadyCL, DelayCL, FallThroughRegisterCL, PipeReadyCL, PipeValidCL,
-    SpillRegisterCL, StreamRegisterCL,
+    SpillRegisterCL, StreamForkCL, StreamJoinCL, StreamRegisterCL,
+};
+use ratchet_stdlib::packet::{
+    DepacketizerCL, PacketHeaderBeat, PacketHeaderCycle, PacketHeaderField, PacketHeaderResult,
+    PacketizerCL,
 };
 use ratchet_stdlib::sync_fifo::{SyncFifoBufferedCL, SyncFifoCL};
+use ratchet_stdlib::systolic::{SystolicOsBeat, SystolicOsCL};
 use ratchet_sv::{emit, EmitConfig, Emitted, PortKind, SourceFile};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -51,9 +57,12 @@ const ELASTIC_SRC: &str = include_str!("../../ratchet-stdlib/src/elastic.rs");
 const FIFO_SRC: &str = include_str!("../../ratchet-stdlib/src/sync_fifo.rs");
 const COUNTERS_SRC: &str = include_str!("../../ratchet-stdlib/src/counters.rs");
 const CRC_SRC: &str = include_str!("../../ratchet-stdlib/src/crc_ecc.rs");
+const PACKET_SRC: &str = include_str!("../../ratchet-stdlib/src/packet.rs");
+const CRYPTO_CORES_SRC: &str = include_str!("../../ratchet-stdlib/src/crypto_cores.rs");
 const HELPERS_SRC: &str = include_str!("../../ratchet-stdlib/src/helpers.rs");
 const HELPERS_FIX_SRC: &str = include_str!("fixtures/corpus_helpers.rs");
 const ECC_FIX_SRC: &str = include_str!("fixtures/corpus_ecc.rs");
+const SYSTOLIC_SRC: &str = include_str!("../../ratchet-stdlib/src/systolic.rs");
 
 fn src1(name: &str, text: &str) -> Vec<SourceFile> {
     vec![SourceFile::new(name, text)]
@@ -839,6 +848,128 @@ elastic_equiv!(
     delay_probes(2),
     delay_extra!(2)
 );
+
+#[test]
+fn equiv_stream_fork_n3() {
+    let mut cycles = vec![
+        (false, [true; 3]),
+        (true, [false, true, true]),
+        (true, [true, false, true]),
+        (true, [false, false, true]),
+        (true, [true; 3]),
+        (true, [true; 3]),
+    ];
+    let seed = 0xF04C_0001;
+    let mut rng = Rng::new(seed);
+    cycles.extend((0..256).map(|_| (true, [rng.bit(50), rng.bit(50), rng.bit(50)])));
+
+    let mut stim = Vec::with_capacity(cycles.len());
+    let mut cl = Vec::with_capacity(cycles.len());
+    let mut sim = Sim::new();
+    let dut = sim.add(StreamForkCL::<3>::construct());
+    let mut step = Caller::unbound();
+    bind(&mut step, &dut, StreamForkCL::<3>::step_ref());
+    sim.declare_external(&step);
+    sim.elaborate().expect("elaborate StreamForkCL");
+    for &(valid_i, ready_i) in &cycles {
+        let ready_mask = ready_i
+            .iter()
+            .enumerate()
+            .fold(0u128, |mask, (i, bit)| mask | ((*bit as u128) << i));
+        let mut obs = Obs::new();
+        let mut arg = None;
+        sim.tick_with(|| {
+            let out = step.try_call((valid_i, ready_i)).expect("step accepted");
+            obs_put(&mut obs, "step_ready", 1);
+            let valid_mask = out
+                .valid_o
+                .iter()
+                .enumerate()
+                .fold(0u128, |mask, (i, bit)| mask | ((*bit as u128) << i));
+            let ret = pack_hex(&[(out.ready_o as u128, 1), (valid_mask, 3)]);
+            obs_put_hex(&mut obs, "step_ret", &ret);
+            arg = Some(pack_hex(&[(valid_i as u128, 1), (ready_mask, 3)]));
+        });
+        stim.push(stim_cycle(&[
+            ("step_valid", 1),
+            (
+                "step_arg",
+                u128::from_str_radix(arg.as_deref().unwrap(), 16).unwrap(),
+            ),
+        ]));
+        cl.push(obs);
+    }
+    let cfg = EmitConfig::new("StreamForkCL").const_param("N", 3);
+    check(
+        "stream_fork_n3",
+        &src1("elastic.rs", ELASTIC_SRC),
+        &cfg,
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
+}
+
+#[test]
+fn equiv_stream_join_n3() {
+    let mut cycles = Vec::new();
+    for mask in 0..8u8 {
+        let valid_i = std::array::from_fn(|i| mask & (1 << i) != 0);
+        cycles.push((valid_i, false));
+        cycles.push((valid_i, true));
+    }
+    let seed = 0xA011_0001;
+    let mut rng = Rng::new(seed);
+    cycles.extend((0..256).map(|_| ([rng.bit(50), rng.bit(50), rng.bit(50)], rng.bit(50))));
+
+    let mut stim = Vec::with_capacity(cycles.len());
+    let mut cl = Vec::with_capacity(cycles.len());
+    let mut sim = Sim::new();
+    let dut = sim.add(StreamJoinCL::<3>::construct());
+    let mut step = Caller::unbound();
+    bind(&mut step, &dut, StreamJoinCL::<3>::step_ref());
+    sim.declare_external(&step);
+    sim.elaborate().expect("elaborate StreamJoinCL");
+    for &(valid_i, ready_i) in &cycles {
+        let valid_mask = valid_i
+            .iter()
+            .enumerate()
+            .fold(0u128, |mask, (i, bit)| mask | ((*bit as u128) << i));
+        let mut obs = Obs::new();
+        let mut arg = None;
+        sim.tick_with(|| {
+            let out = step.try_call((valid_i, ready_i)).expect("step accepted");
+            obs_put(&mut obs, "step_ready", 1);
+            let ready_mask = out
+                .inp_ready_o
+                .iter()
+                .enumerate()
+                .fold(0u128, |mask, (i, bit)| mask | ((*bit as u128) << i));
+            let ret = pack_hex(&[(ready_mask, 3), (out.oup_valid_o as u128, 1)]);
+            obs_put_hex(&mut obs, "step_ret", &ret);
+            arg = Some(pack_hex(&[(valid_mask, 3), (ready_i as u128, 1)]));
+        });
+        stim.push(stim_cycle(&[
+            ("step_valid", 1),
+            (
+                "step_arg",
+                u128::from_str_radix(arg.as_deref().unwrap(), 16).unwrap(),
+            ),
+        ]));
+        cl.push(obs);
+    }
+    let cfg = EmitConfig::new("StreamJoinCL").const_param("N", 3);
+    check(
+        "stream_join_n3",
+        &src1("elastic.rs", ELASTIC_SRC),
+        &cfg,
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
+}
 
 /// BufferValidReadyCL composes PipeValid -> PipeReady through
 /// subcomponent handles and forwarded caller fields. Hierarchy
@@ -2145,4 +2276,751 @@ fn tranche_emission_and_shapes() {
     ] {
         assert!(union.contains(shape), "shape union missing {shape}");
     }
+}
+
+type HeaderBeat = PacketHeaderBeat<32, 24>;
+type HeaderCycle = PacketHeaderCycle<32, 24, 1>;
+type HeaderResult = PacketHeaderResult<32, 24>;
+
+fn packet_header_field() -> PacketHeaderField {
+    PacketHeaderField::new(0, 0, 24, true)
+}
+
+fn pack_header_cycle(cycle: &HeaderCycle) -> String {
+    let mut parts = vec![
+        (cycle.sink_valid as u128, 1),
+        (cycle.sink.first as u128, 1),
+        (cycle.sink.last as u128, 1),
+        (cycle.sink.data.to_u64() as u128, 32),
+        (cycle.sink.keep as u128, 64),
+        (cycle.sink.param.to_u64() as u128, 24),
+        (cycle.sink.error as u128, 64),
+        (cycle.source_ready as u128, 1),
+    ];
+    for field in cycle.fields.iter().rev() {
+        parts.extend([
+            (field.header_bit_offset as u128, 32),
+            (field.param_bit_offset as u128, 32),
+            (field.width_bits as u128, 32),
+            (field.swap_field_bytes as u128, 1),
+        ]);
+    }
+    pack_hex(&parts)
+}
+
+fn pack_header_result(result: HeaderResult) -> String {
+    pack_hex(&[
+        (result.sink_ready as u128, 1),
+        (result.source_valid as u128, 1),
+        (result.source.first as u128, 1),
+        (result.source.last as u128, 1),
+        (result.source.data.to_u64() as u128, 32),
+        (result.source.keep as u128, 64),
+        (result.source.param.to_u64() as u128, 24),
+        (result.source.error as u128, 64),
+    ])
+}
+
+fn header_step_stim(cycle: &HeaderCycle) -> BTreeMap<String, String> {
+    let mut stim = stim_cycle(&[("step_valid", 1)]);
+    stim.insert("step_arg".into(), pack_header_cycle(cycle));
+    stim
+}
+
+fn run_packetizer_sv_case() {
+    let seed = 0x5041_434b_4554;
+    let field = packet_header_field();
+    let inputs = [
+        HeaderBeat::new(
+            false,
+            true,
+            Bits::<32>::from_u64(0xdead_beef),
+            0xf,
+            Bits::from_u64(0),
+            0x5,
+        ),
+        HeaderBeat::new(
+            true,
+            false,
+            Bits::<32>::from_u64(0x4433_2211),
+            0xf,
+            Bits::from_u64(0x123456),
+            0x9,
+        ),
+        HeaderBeat::new(
+            false,
+            true,
+            Bits::<32>::from_u64(0x8877_6655),
+            0x7,
+            Bits::from_u64(0),
+            0x6,
+        ),
+        HeaderBeat::new(
+            true,
+            true,
+            Bits::<32>::from_u64(0x0000_00ee),
+            0,
+            Bits::from_u64(0x654321),
+            0,
+        ),
+    ];
+    let mut index = 0usize;
+    let mut sim = Sim::new();
+    let dut = sim.add(PacketizerCL::<32, 24, 3, 1, true, true, true>::construct());
+    let mut step = Caller::unbound();
+    bind(
+        &mut step,
+        &dut,
+        PacketizerCL::<32, 24, 3, 1, true, true, true>::step_ref(),
+    );
+    sim.declare_external(&step);
+    sim.elaborate().expect("elaborate PacketizerCL");
+
+    let mut stim = Vec::new();
+    let mut cl = Vec::new();
+    for cycle_index in 0..64 {
+        let sink_valid = index < inputs.len();
+        let sink = if sink_valid {
+            inputs[index]
+        } else {
+            HeaderBeat::new(false, false, Bits::from_u64(0), 0, Bits::from_u64(0), 0)
+        };
+        let cycle = HeaderCycle {
+            sink_valid,
+            sink,
+            source_ready: cycle_index % 6 != 2 && cycle_index % 5 != 0,
+            fields: [field],
+        };
+        let mut step_ready = false;
+        let mut returned = None;
+        sim.tick_with(|| {
+            step_ready = step.rdy();
+            returned = step.try_call(cycle);
+        });
+        let result = returned.expect("Packetizer step accepted");
+        let mut obs = Obs::new();
+        obs_put(&mut obs, "step_ready", step_ready as u128);
+        obs_put_hex(&mut obs, "step_ret", &pack_header_result(result));
+        cl.push(obs);
+        stim.push(header_step_stim(&cycle));
+        if sink_valid && result.sink_ready {
+            index += 1;
+        }
+    }
+    assert_eq!(
+        index,
+        inputs.len(),
+        "Packetizer SV stimulus accepted all beats"
+    );
+    check(
+        "equiv_litex_packetizer_header",
+        &src1("packet.rs", PACKET_SRC),
+        &EmitConfig::new("PacketizerCL")
+            .const_param("DATA_BITS", 32)
+            .const_param("PARAM_BITS", 24)
+            .const_param("HEADER_BYTES", 3)
+            .const_param("FIELDS", 1)
+            .const_param("WITH_KEEP", 1)
+            .const_param("WITH_FIRST", 1)
+            .const_param("WITH_ERROR", 1),
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
+}
+
+fn run_depacketizer_sv_case() {
+    let seed = 0x4445_5041_434b;
+    let field = packet_header_field();
+    let inputs = [
+        HeaderBeat::new(
+            true,
+            false,
+            Bits::from_u64(0x1056_3412),
+            0xf,
+            Bits::from_u64(0),
+            0x9,
+        ),
+        HeaderBeat::new(
+            false,
+            false,
+            Bits::from_u64(0x1413_1211),
+            0xf,
+            Bits::from_u64(0),
+            0x6,
+        ),
+        HeaderBeat::new(
+            false,
+            true,
+            Bits::from_u64(0x0000_0015),
+            0x1,
+            Bits::from_u64(0),
+            0x1,
+        ),
+        HeaderBeat::new(
+            true,
+            true,
+            Bits::from_u64(0x0000_5678),
+            0x7,
+            Bits::from_u64(0),
+            0,
+        ),
+    ];
+    let mut index = 0usize;
+    let mut sim = Sim::new();
+    let dut = sim.add(DepacketizerCL::<32, 24, 3, 1, true, true>::construct());
+    let mut step = Caller::unbound();
+    bind(
+        &mut step,
+        &dut,
+        DepacketizerCL::<32, 24, 3, 1, true, true>::step_ref(),
+    );
+    sim.declare_external(&step);
+    sim.elaborate().expect("elaborate DepacketizerCL");
+
+    let mut stim = Vec::new();
+    let mut cl = Vec::new();
+    for cycle_index in 0..64 {
+        let sink_valid = index < inputs.len();
+        let sink = if sink_valid {
+            inputs[index]
+        } else {
+            HeaderBeat::new(false, false, Bits::from_u64(0), 0, Bits::from_u64(0), 0)
+        };
+        let cycle = HeaderCycle {
+            sink_valid,
+            sink,
+            source_ready: cycle_index % 5 != 1 && cycle_index % 7 != 0,
+            fields: [field],
+        };
+        let mut step_ready = false;
+        let mut returned = None;
+        sim.tick_with(|| {
+            step_ready = step.rdy();
+            returned = step.try_call(cycle);
+        });
+        let result = returned.expect("Depacketizer step accepted");
+        let mut obs = Obs::new();
+        obs_put(&mut obs, "step_ready", step_ready as u128);
+        obs_put_hex(&mut obs, "step_ret", &pack_header_result(result));
+        cl.push(obs);
+        stim.push(header_step_stim(&cycle));
+        if sink_valid && result.sink_ready {
+            index += 1;
+        }
+    }
+    assert_eq!(
+        index,
+        inputs.len(),
+        "Depacketizer SV stimulus accepted all beats"
+    );
+    check(
+        "equiv_litex_depacketizer_header",
+        &src1("packet.rs", PACKET_SRC),
+        &EmitConfig::new("DepacketizerCL")
+            .const_param("DATA_BITS", 32)
+            .const_param("PARAM_BITS", 24)
+            .const_param("HEADER_BYTES", 3)
+            .const_param("FIELDS", 1)
+            .const_param("WITH_KEEP", 1)
+            .const_param("WITH_ERROR", 1),
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
+}
+
+#[test]
+fn equiv_litex_packetizer_depacketizer_headers() {
+    run_packetizer_sv_case();
+    run_depacketizer_sv_case();
+}
+
+fn pack_words32<const N: usize>(words: [u32; N]) -> String {
+    let parts: Vec<(u128, u32)> = words.iter().rev().map(|word| (*word as u128, 32)).collect();
+    pack_hex(&parts)
+}
+
+fn pack_aes_key(key: [u32; 8], keylen_256: bool) -> String {
+    let mut parts: Vec<(u128, u32)> = key.iter().rev().map(|word| (*word as u128, 32)).collect();
+    parts.push((keylen_256 as u128, 1));
+    pack_hex(&parts)
+}
+
+fn pack_aes_request(request: AesBlockRequest) -> String {
+    let mut parts: Vec<(u128, u32)> = request
+        .block
+        .iter()
+        .rev()
+        .map(|word| (*word as u128, 32))
+        .collect();
+    parts.push((request.encrypt as u128, 1));
+    pack_hex(&parts)
+}
+
+#[derive(Clone, Copy)]
+enum AesSvCommand {
+    Init([u32; 8], bool),
+    Start(AesBlockRequest),
+}
+
+fn run_aes_core_sv_case() {
+    let seed = 0x4145_535f_5356_0001;
+    let plain = [0x0011_2233, 0x4455_6677, 0x8899_aabb, 0xccdd_eeff];
+    let cipher128 = [0x69c4_e0d8, 0x6a7b_0430, 0xd8cd_b780, 0x70b4_c55a];
+    let key128 = [
+        0x0001_0203, 0x0405_0607, 0x0809_0a0b, 0x0c0d_0e0f, 0, 0, 0, 0,
+    ];
+    let key256 = [
+        0x0001_0203, 0x0405_0607, 0x0809_0a0b, 0x0c0d_0e0f, 0x1011_1213,
+        0x1415_1617, 0x1819_1a1b, 0x1c1d_1e1f,
+    ];
+    let cipher256 = [0x8ea2_b7ca, 0x5167_45bf, 0xeafc_4990, 0x4b49_6089];
+    let commands = [
+        AesSvCommand::Init(key128, false),
+        AesSvCommand::Start(AesBlockRequest { block: plain, encrypt: true }),
+        AesSvCommand::Start(AesBlockRequest { block: cipher128, encrypt: false }),
+        AesSvCommand::Init(key256, true),
+        AesSvCommand::Start(AesBlockRequest { block: plain, encrypt: true }),
+        AesSvCommand::Start(AesBlockRequest { block: cipher256, encrypt: false }),
+    ];
+    let mut sim = Sim::new();
+    let dut = sim.add(AesCoreCL::construct());
+    let mut init = Caller::unbound();
+    let mut start = Caller::unbound();
+    let mut ready = Caller::unbound();
+    let mut result_valid = Caller::unbound();
+    let mut result = Caller::unbound();
+    bind(&mut init, &dut, AesCoreCL::init_key_ref());
+    bind(&mut start, &dut, AesCoreCL::start_ref());
+    bind(&mut ready, &dut, AesCoreCL::ready_ref());
+    bind(&mut result_valid, &dut, AesCoreCL::result_valid_ref());
+    bind(&mut result, &dut, AesCoreCL::result_ref());
+    sim.declare_external(&init);
+    sim.declare_external(&start);
+    sim.declare_external(&ready);
+    sim.declare_external(&result_valid);
+    sim.declare_external(&result);
+    sim.elaborate().expect("elaborate AES core");
+
+    let mut index = 0usize;
+    let mut awaiting_result = false;
+    let mut completed = 0usize;
+    let mut held_cycles = 0usize;
+    let mut stim = Vec::new();
+    let mut cl = Vec::new();
+    for _ in 0..1000 {
+        let (mut init_ready, mut start_ready, mut ready_out, mut valid_out, mut result_out) =
+            (false, false, false, false, [0u32; 4]);
+        let mut attempted = None;
+        let mut just_completed = false;
+        sim.tick_with(|| {
+            init_ready = init.rdy();
+            start_ready = start.rdy();
+            ready_out = ready.try_call(()).unwrap();
+            valid_out = result_valid.try_call(()).unwrap();
+            result_out = result.try_call(()).unwrap();
+            if awaiting_result && valid_out {
+                awaiting_result = false;
+                completed += 1;
+                just_completed = true;
+            }
+            if !awaiting_result && !just_completed && index < commands.len() && ready_out {
+                match commands[index] {
+                    AesSvCommand::Init(key, keylen_256) => {
+                        assert!(init.try_call((key, keylen_256)).is_some());
+                        // The guard makes start readiness depend on the
+                        // same-cycle init input, so sample it after init.
+                        start_ready = start.rdy();
+                        assert!(!start_ready, "init_key must backpressure start");
+                        attempted = Some(commands[index]);
+                    }
+                    AesSvCommand::Start(request) => {
+                        assert!(start.try_call(request).is_some());
+                        attempted = Some(commands[index]);
+                        awaiting_result = true;
+                    }
+                }
+                index += 1;
+            }
+        });
+        let mut cycle = stim_cycle(&[
+            ("ready_valid", 1),
+            ("result_valid_valid", 1),
+            ("result_valid", 1),
+            ("init_key_valid", matches!(attempted, Some(AesSvCommand::Init(..))) as u128),
+            ("start_valid", matches!(attempted, Some(AesSvCommand::Start(..))) as u128),
+        ]);
+        match attempted {
+            Some(AesSvCommand::Init(key, keylen_256)) => {
+                cycle.insert("init_key_arg".into(), pack_aes_key(key, keylen_256));
+            }
+            Some(AesSvCommand::Start(request)) => {
+                cycle.insert("start_arg".into(), pack_aes_request(request));
+            }
+            None => {}
+        }
+        let mut obs = Obs::new();
+        obs_put(&mut obs, "init_key_ready", init_ready as u128);
+        obs_put(&mut obs, "start_ready", start_ready as u128);
+        obs_put(&mut obs, "ready_ret", ready_out as u128);
+        obs_put(&mut obs, "result_valid_ret", valid_out as u128);
+        obs_put_hex(&mut obs, "result_ret", &pack_words32(result_out));
+        stim.push(cycle);
+        cl.push(obs);
+
+        if index == commands.len() && !awaiting_result && completed == 4 && valid_out {
+            held_cycles += 1;
+            if held_cycles == 2 { break; }
+        }
+    }
+    assert_eq!(index, commands.len(), "all AES commands accepted");
+    assert_eq!(completed, 4, "all AES blocks completed");
+    assert_eq!(held_cycles, 2, "AES result-valid held across an idle cycle");
+    check(
+        "equiv_iterative_aes_128_256",
+        &src1("crypto_cores.rs", CRYPTO_CORES_SRC),
+        &EmitConfig::new("AesCoreCL"),
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
+}
+
+#[test]
+fn equiv_aes_same_cycle_init_key_priority() {
+    let seed = 0x4145_535f_4755_4152;
+    let key = [
+        0x0001_0203,
+        0x0405_0607,
+        0x0809_0a0b,
+        0x0c0d_0e0f,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let request = AesBlockRequest {
+        block: [0x0011_2233, 0x4455_6677, 0x8899_aabb, 0xccdd_eeff],
+        encrypt: true,
+    };
+    let mut sim = Sim::new();
+    let dut = sim.add(AesCoreCL::construct());
+    let mut init = Caller::unbound();
+    let mut start = Caller::unbound();
+    bind(&mut init, &dut, AesCoreCL::init_key_ref());
+    bind(&mut start, &dut, AesCoreCL::start_ref());
+    let init_id = sim.declare_external(&init);
+    let start_id = sim.declare_external(&start);
+    sim.elaborate().expect("elaborate AES same-cycle guard");
+
+    let (mut init_ready, mut start_ready) = (false, true);
+    let (mut init_accepted, mut start_accepted) = (false, false);
+    let (sim, init, start) = (&mut sim, &mut init, &mut start);
+    let mut init_part = || {
+        init_ready = init.rdy();
+        init_accepted = init.try_call((key, false)).is_some();
+    };
+    let mut start_part = || {
+        start_ready = start.rdy();
+        start_accepted = start.try_call(request).is_some();
+    };
+    // The supplied list is deliberately reversed; scheduler dependencies,
+    // rather than array order, must give key initialization priority.
+    let mut parts: [(ExternalId, &mut dyn FnMut()); 2] =
+        [(start_id, &mut start_part), (init_id, &mut init_part)];
+    sim.tick_parts(&mut parts);
+    assert!(init_accepted);
+    assert!(!start_ready && !start_accepted);
+
+    let mut cycle = stim_cycle(&[("init_key_valid", 1), ("start_valid", 1)]);
+    cycle.insert("init_key_arg".into(), pack_aes_key(key, false));
+    cycle.insert("start_arg".into(), pack_aes_request(request));
+    let stim = vec![cycle];
+    let mut obs = Obs::new();
+    obs_put(&mut obs, "init_key_ready", init_ready as u128);
+    obs_put(&mut obs, "start_ready", start_ready as u128);
+    check(
+        "equiv_aes_same_cycle_init_key_priority",
+        &src1("crypto_cores.rs", CRYPTO_CORES_SRC),
+        &EmitConfig::new("AesCoreCL"),
+        &stim,
+        &[],
+        &[obs],
+        seed,
+    );
+}
+
+#[derive(Clone, Copy)]
+enum ShaSvCommand {
+    Init(bool, Sha256Block),
+    Next(Sha256Block),
+}
+
+fn pack_sha_init(mode_sha256: bool, block: Sha256Block) -> String {
+    let mut parts = vec![(mode_sha256 as u128, 1)];
+    parts.extend(block.words.iter().rev().map(|word| (*word as u128, 32)));
+    pack_hex(&parts)
+}
+
+fn pack_sha_next(block: Sha256Block) -> String {
+    pack_words32(block.words)
+}
+
+fn run_sha256_core_sv_case() {
+    let seed = 0x5348_4132_5356_0001;
+    let empty_block = Sha256Block {
+        words: [0x8000_0000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    let chained_block = Sha256Block {
+        words: core::array::from_fn(|i| (i as u32).wrapping_mul(0x1020_4081) ^ 0xa5a5_5a5a),
+    };
+    let commands = [
+        ShaSvCommand::Init(true, empty_block),
+        ShaSvCommand::Next(chained_block),
+        ShaSvCommand::Init(false, empty_block),
+    ];
+    let mut sim = Sim::new();
+    let dut = sim.add(Sha256CoreCL::construct());
+    let mut init = Caller::unbound();
+    let mut next = Caller::unbound();
+    let mut ready = Caller::unbound();
+    let mut digest_valid = Caller::unbound();
+    let mut digest = Caller::unbound();
+    bind(&mut init, &dut, Sha256CoreCL::init_ref());
+    bind(&mut next, &dut, Sha256CoreCL::next_ref());
+    bind(&mut ready, &dut, Sha256CoreCL::ready_ref());
+    bind(&mut digest_valid, &dut, Sha256CoreCL::digest_valid_ref());
+    bind(&mut digest, &dut, Sha256CoreCL::digest_ref());
+    sim.declare_external(&init);
+    sim.declare_external(&next);
+    sim.declare_external(&ready);
+    sim.declare_external(&digest_valid);
+    sim.declare_external(&digest);
+    sim.elaborate().expect("elaborate SHA-2 core");
+
+    let mut index = 0usize;
+    let mut awaiting_result = false;
+    let mut completed = 0usize;
+    let mut held_cycles = 0usize;
+    let mut stim = Vec::new();
+    let mut cl = Vec::new();
+    for _ in 0..400 {
+        let (mut init_ready, mut next_ready, mut ready_out, mut valid_out, mut digest_out) =
+            (false, false, false, false, [0u32; 8]);
+        let mut attempted = None;
+        let mut just_completed = false;
+        sim.tick_with(|| {
+            init_ready = init.rdy();
+            next_ready = next.rdy();
+            ready_out = ready.try_call(()).unwrap();
+            valid_out = digest_valid.try_call(()).unwrap();
+            digest_out = digest.try_call(()).unwrap();
+            if awaiting_result && valid_out {
+                awaiting_result = false;
+                completed += 1;
+                just_completed = true;
+            }
+            if !awaiting_result && !just_completed && index < commands.len() && ready_out {
+                match commands[index] {
+                    ShaSvCommand::Init(mode, block) => {
+                        assert!(init.try_call((mode, block)).is_some());
+                        attempted = Some(commands[index]);
+                    }
+                    ShaSvCommand::Next(block) => {
+                        assert!(next.try_call(block).is_some());
+                        attempted = Some(commands[index]);
+                        awaiting_result = true;
+                    }
+                }
+                index += 1;
+            }
+        });
+        let mut cycle = stim_cycle(&[
+            ("ready_valid", 1),
+            ("digest_valid_valid", 1),
+            ("digest_valid", 1),
+            ("init_valid", matches!(attempted, Some(ShaSvCommand::Init(..))) as u128),
+            ("next_valid", matches!(attempted, Some(ShaSvCommand::Next(..))) as u128),
+        ]);
+        match attempted {
+            Some(ShaSvCommand::Init(mode, block)) => {
+                cycle.insert("init_arg".into(), pack_sha_init(mode, block));
+            }
+            Some(ShaSvCommand::Next(block)) => {
+                cycle.insert("next_arg".into(), pack_sha_next(block));
+            }
+            None => {}
+        }
+        let mut obs = Obs::new();
+        obs_put(&mut obs, "init_ready", init_ready as u128);
+        obs_put(&mut obs, "next_ready", next_ready as u128);
+        obs_put(&mut obs, "ready_ret", ready_out as u128);
+        obs_put(&mut obs, "digest_valid_ret", valid_out as u128);
+        obs_put_hex(&mut obs, "digest_ret", &pack_words32(digest_out));
+        stim.push(cycle);
+        cl.push(obs);
+
+        if index == commands.len() && !awaiting_result && completed == 3 && valid_out {
+            held_cycles += 1;
+            if held_cycles == 2 { break; }
+        }
+    }
+    assert_eq!(index, commands.len(), "all SHA commands accepted");
+    assert_eq!(completed, 3, "all SHA blocks completed");
+    assert_eq!(held_cycles, 2, "SHA digest-valid held across an idle cycle");
+    check(
+        "equiv_iterative_sha224_256",
+        &src1("crypto_cores.rs", CRYPTO_CORES_SRC),
+        &EmitConfig::new("Sha256CoreCL"),
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
+}
+
+#[test]
+fn equiv_iterative_aes_cores() {
+    run_aes_core_sv_case();
+}
+
+#[test]
+fn equiv_iterative_sha_cores() {
+    run_sha256_core_sv_case();
+}
+
+fn pack_systolic_os_beat<const ROWS: usize, const COLS: usize>(
+    beat: SystolicOsBeat<ROWS, COLS>,
+) -> String {
+    let mut parts: Vec<(u128, u32)> = beat
+        .a
+        .iter()
+        .rev()
+        .map(|value| (*value as u8 as u128, 8))
+        .collect();
+    parts.extend(
+        beat.b
+            .iter()
+            .rev()
+            .map(|value| (*value as u8 as u128, 8)),
+    );
+    parts.push((beat.first as u128, 1));
+    parts.push((beat.last as u128, 1));
+    pack_hex(&parts)
+}
+
+fn pack_systolic_os_matrix<const ROWS: usize, const COLS: usize>(
+    matrix: [[i32; COLS]; ROWS],
+) -> String {
+    let parts: Vec<(u128, u32)> = matrix
+        .iter()
+        .rev()
+        .flat_map(|row| row.iter().rev())
+        .map(|value| (*value as u32 as u128, 32))
+        .collect();
+    pack_hex(&parts)
+}
+
+#[test]
+fn equiv_systolic_output_stationary() {
+    type Beat = SystolicOsBeat<2, 3>;
+    let seed = 0x051A_1C05;
+    let a_by_k = [
+        [-128i8, 127],
+        [2, -3],
+        [127, -128],
+        [-1, 64],
+    ];
+    let b_by_k = [
+        [127i8, -128, 1],
+        [-128, 127, -2],
+        [3, 4, 5],
+        [-6, 7, 8],
+    ];
+    let tokens: Vec<Beat> = (0..a_by_k.len())
+        .map(|k| Beat {
+            a: a_by_k[k],
+            b: b_by_k[k],
+            first: k == 0,
+            last: k + 1 == a_by_k.len(),
+        })
+        .collect();
+    let schedule = [
+        None,
+        Some(tokens[0]),
+        None,
+        Some(tokens[1]),
+        Some(tokens[2]),
+        None,
+        Some(tokens[3]),
+    ];
+    let total = schedule.len() + 2 + 3 + 2;
+
+    let mut sim = Sim::new();
+    sim.set_sched_seed(seed);
+    let dut = sim.add(SystolicOsCL::<2, 3>::construct());
+    let mut issue = Caller::unbound();
+    let mut out = Caller::unbound();
+    let mut out_valid = Caller::unbound();
+    bind(&mut issue, &dut, SystolicOsCL::issue_ref());
+    bind(&mut out, &dut, SystolicOsCL::out_ref());
+    bind(&mut out_valid, &dut, SystolicOsCL::out_valid_ref());
+    sim.declare_external(&issue);
+    sim.declare_external(&out);
+    sim.declare_external(&out_valid);
+    sim.elaborate().expect("elaborate OS tile for emitted-SV check");
+
+    let mut stim = Vec::new();
+    let mut cl = Vec::new();
+    for cycle_index in 0..total {
+        let beat = schedule.get(cycle_index).copied().flatten();
+        let (mut issue_ready, mut out_ready, mut done_ready, mut matrix, mut done) =
+            (false, false, false, [[0i32; 3]; 2], false);
+        sim.tick_with(|| {
+            issue_ready = issue.rdy();
+            out_ready = out.rdy();
+            done_ready = out_valid.rdy();
+            matrix = out.try_call(()).expect("OS output query accepted");
+            done = out_valid
+                .try_call(())
+                .expect("OS completion query accepted");
+            if let Some(beat) = beat {
+                assert!(issue.try_call(beat).is_some(), "OS issue accepted");
+            }
+        });
+
+        let mut cycle = stim_cycle(&[
+            ("issue_valid", beat.is_some() as u128),
+            ("out_valid", 1),
+            ("out_valid_valid", 1),
+        ]);
+        if let Some(beat) = beat {
+            cycle.insert("issue_arg".into(), pack_systolic_os_beat(beat));
+        }
+        stim.push(cycle);
+
+        let mut obs = Obs::new();
+        obs_put(&mut obs, "issue_ready", issue_ready as u128);
+        obs_put(&mut obs, "out_ready", out_ready as u128);
+        obs_put_hex(&mut obs, "out_ret", &pack_systolic_os_matrix(matrix));
+        obs_put(&mut obs, "out_valid_ready", done_ready as u128);
+        obs_put(&mut obs, "out_valid_ret", done as u128);
+        cl.push(obs);
+    }
+
+    check(
+        "equiv_systolic_output_stationary_2x3",
+        &src1("systolic.rs", SYSTOLIC_SRC),
+        &EmitConfig::new("SystolicOsCL")
+            .const_param("ROWS", 2)
+            .const_param("COLS", 3),
+        &stim,
+        &[],
+        &cl,
+        seed,
+    );
 }
