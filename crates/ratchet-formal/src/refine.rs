@@ -189,6 +189,60 @@ pub fn emit_miter(
     signals: &[VersionSignal],
     invariant: Option<&Expr>,
 ) -> Result<Miter, String> {
+    emit_miter_inner(enc, dut_sv, dut_module, ports, signals, invariant, None)
+}
+
+/// Sliced miter: decompose the asserted conjunction by
+/// correspondence group (`corr_r`, `corr_rnext`,
+/// `corr_io`, `auto_inv`, `inv`) or by clause within a
+/// group (`corr_r[<i>]`, `corr_rnext[<i>]`, `corr_io[<i>]`,
+/// clause order as generated). Assumptions are identical
+/// to the full miter (legality, packed representability,
+/// no obligation, and in prove mode full `corr_r` +
+/// invariants at `$initstate`). The state-correspondence
+/// and invariant assertions (`corr_r`, `auto_inv`, `inv`)
+/// are asserted in every slice: they are the k-induction
+/// hypothesis, and dropping them makes slice FAILs
+/// spurious (measured: CrcProcessorCL `corr_io`-only
+/// prove FAILs z3 from an unreachable state while the
+/// full miter passes). A `corr_r[<i>]` slice asserts that
+/// clause plus `auto_inv`/`inv` instead of full `corr_r`.
+/// Conjunction of slice PASS verdicts (prove + BMC base
+/// per slice) is exactly the full-miter PASS; a slice
+/// FAIL is an induction failure of that slice, tabled
+/// like a full-miter prove FAIL, never a reachable
+/// counterexample by itself. Unknown slice names refuse
+/// by name. This is the C3 analogue of the SM sliced
+/// proving decomposition.
+pub fn emit_miter_sliced(
+    enc: &Encoded,
+    dut_sv: &str,
+    dut_module: &str,
+    ports: &[PortGroup],
+    signals: &[VersionSignal],
+    invariant: Option<&Expr>,
+    slice: &str,
+) -> Result<Miter, String> {
+    emit_miter_inner(
+        enc,
+        dut_sv,
+        dut_module,
+        ports,
+        signals,
+        invariant,
+        Some(slice),
+    )
+}
+
+fn emit_miter_inner(
+    enc: &Encoded,
+    dut_sv: &str,
+    dut_module: &str,
+    ports: &[PortGroup],
+    signals: &[VersionSignal],
+    invariant: Option<&Expr>,
+    slice: Option<&str>,
+) -> Result<Miter, String> {
     // Ghost state (Tier 2) has no SV counterpart: the miter
     // refines observable behavior only, so ghost leaves and
     // their update assignments are excluded from the
@@ -1190,6 +1244,83 @@ pub fn emit_miter(
     m.push_str(&format!("    wire corr_r = {r_expr};\n"));
     m.push_str(&format!("    wire corr_rnext = {rnext_expr};\n"));
     m.push_str(&format!("    wire corr_io = {io_expr};\n"));
+    // Sliced assertion selection: resolve the slice name to
+    // the asserted wire(s); full miter asserts every group.
+    let groups: [(&str, &[String]); 3] = [
+        ("corr_r", &r_clauses),
+        ("corr_rnext", &rnext_clauses),
+        ("corr_io", &io_clauses),
+    ];
+    let mut assert_past: Vec<String> = Vec::new();
+    let mut assert_now: Vec<String> = Vec::new();
+    match slice {
+        None => {
+            assert_past.push("corr_r".to_string());
+            assert_past.push("auto_inv".to_string());
+            if invariant.is_some() {
+                assert_past.push("inv".to_string());
+            }
+            assert_now.push("corr_io".to_string());
+            assert_now.push("corr_rnext".to_string());
+        }
+        Some(name) => {
+            // Induction hypothesis in every slice (see
+            // emit_miter_sliced doc).
+            let mut resolved = false;
+            let is_corr_r_clause = name.starts_with("corr_r[");
+            if !is_corr_r_clause {
+                assert_past.push("corr_r".to_string());
+            }
+            assert_past.push("auto_inv".to_string());
+            if invariant.is_some() {
+                assert_past.push("inv".to_string());
+            }
+            for (gname, clauses) in &groups {
+                if name == *gname {
+                    if *gname != "corr_r" {
+                        assert_now.push(name.to_string());
+                    }
+                    resolved = true;
+                } else if let Some(idx) = name
+                    .strip_prefix(gname)
+                    .and_then(|r| r.strip_prefix('['))
+                    .and_then(|r| r.strip_suffix(']'))
+                {
+                    let i: usize = idx.parse().map_err(|_| {
+                        format!(
+                            "{}: miter slice `{name}` has a non-numeric clause index (refused by name)",
+                            ts.name
+                        )
+                    })?;
+                    let clause = clauses.get(i).ok_or_else(|| {
+                        format!(
+                            "{}: miter slice `{name}` out of range, {gname} has {} clauses (refused by name)",
+                            ts.name,
+                            clauses.len()
+                        )
+                    })?;
+                    let wire = format!("{gname}_{i}");
+                    m.push_str(&format!("    wire {wire} = {clause};\n"));
+                    if *gname == "corr_r" {
+                        assert_past.push(wire);
+                    } else {
+                        assert_now.push(wire);
+                    }
+                    resolved = true;
+                }
+            }
+            if name == "auto_inv" || (name == "inv" && invariant.is_some()) {
+                resolved = true;
+            }
+            if !resolved {
+                return Err(format!(
+                    "{}: unknown miter slice `{name}` (refused by name; groups corr_r/corr_rnext/corr_io/auto_inv/inv, clauses corr_r[i]/corr_rnext[i]/corr_io[i])",
+                    ts.name
+                ));
+            }
+            notes.push(format!("sliced miter: asserting only `{name}`"));
+        }
+    }
     let assume_expr = if assume_clauses.is_empty() {
         "1'b1".to_string()
     } else {
@@ -1210,13 +1341,17 @@ pub fn emit_miter(
         m.push_str("            assume (inv);\n");
     }
     m.push_str("        end\n`endif\n");
-    m.push_str("        if (past_valid) begin\n            assert (corr_r);\n            assert (auto_inv);\n");
-    if invariant.is_some() {
-        m.push_str("            assert (inv);\n");
+    m.push_str("        if (past_valid) begin\n");
+    for w in &assert_past {
+        m.push_str(&format!("            assert ({w});\n"));
     }
     m.push_str(
-        "        end\n        if (!rst) begin\n            assume (legal);\n            assume (packed_assume);\n            assume (!obligations_bad);\n            assert (corr_io);\n            assert (corr_rnext);\n        end\n    end\n`endif\n",
+        "        end\n        if (!rst) begin\n            assume (legal);\n            assume (packed_assume);\n            assume (!obligations_bad);\n",
     );
+    for w in &assert_now {
+        m.push_str(&format!("            assert ({w});\n"));
+    }
+    m.push_str("        end\n    end\n`endif\n");
     m.push_str("endmodule\n`default_nettype wire\n");
     Ok(Miter {
         sv: format!("{dut_sv}\n{sv}{m}"),
