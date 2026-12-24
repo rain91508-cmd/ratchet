@@ -811,3 +811,14 @@ it as a `requires` contract is separable future work, not
 silently assumed here. Original tables and dated addenda
 above stand unrewritten; their 55/56 counts are as of
 their dates.
+
+## FpDivSqrt bounded-unroll addendum (2026-12-24)
+
+Census is now **60/60 encode** (bounded-unroll
+loop-bound obligation; `docs/FORMAL_C1.md` addendum of
+the same date). FpDivSqrtCL carries no
+`#[requires]`/`#[ensures]`/`#[total]` contract, so there
+is no C2 discharge leg for it and no contract verdict
+changes. The `#[total]` exemplar is unchanged in kind:
+marking `up_engine` `#[total]` still refuses by name on
+the data-dependent normalization loop.

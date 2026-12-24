@@ -381,3 +381,51 @@ BMC-6 PrimLfsrCL UNSAT both engines (bmc-clean),
 GearboxCL z3 UNSAT / cvc5 Unknown under parallel load
 (tabled Unknown, load-sensitive allowlist unchanged).
 Counts unchanged.
+
+## FpDivSqrt bounded-unroll addendum (2026-12-24)
+
+Data-dependent `while`/`loop` now bounded-unroll in the
+encoder (64 symbolic iterations for `while`, 256 for bare
+`loop`) with a named `loop-bound` fault-on-exceed
+obligation: the remainder condition must be dead under
+the enclosing path condition, discharged by solver/BMC,
+never assumed — the unproven counter-bound form and the
+auto-synth bounded-unroll rung. `#[total]` still refuses
+by name (bounded by construction only); the loop census
+records the site unbounded. Negative control: a drain
+loop over a u64 state exceeds the unroll and its
+loop-bound obligation is SAT both engines. Also landed:
+`wrapping_div`/`wrapping_rem` (div-zero obligation;
+signed MIN/-1 wraps, exactly BV semantics) and
+struct-literal field width coercion to the declared type
+(`Bits::ZERO` without turbofish had encoded the
+`Bits<128>` dvd leaf of `FpDivSqrtState::IDLE` at the
+ambient W=8, truncating every assignment; found by the
+simulator differential below).
+
+Census: **60/60 encode**, no refusals. FpDivSqrtCL at
+the corpus point W=8/EXP=4/MAN=3: state/inputs/step
+37/8/898, obligations div-zero/loop-bound/slot-lifecycle.
+Encoding-diff census over all 60 corpus entries +
+StorageManager fixture: only FpDivSqrtCL (refused ->
+encoded), FetchCL and TopPipelineCL change; the latter
+two are the struct-literal width coercion on Instr
+literal fields (value-identical truncation to the
+declared u8/u32 widths; step/obligation/DAG counts
+unchanged, verdicts re-run in the suite).
+
+Safety discharge (pair-required, original 20 s cap):
+loop-bound and div-zero obligations are **proven
+inductive** both engines (safety UNSAT z3 0.25 s /
+cvc5 1.55 s and z3 0.08 s / cvc5 0.19 s) — the
+normalization loop bound is discharged, not assumed.
+Slot-lifecycle safety is Unknown at the cap both
+engines; BMC-6 z3 UNSAT 3.96 s / cvc5 Unknown.
+FpDivSqrtCL therefore tables as **Unknown** in the G2
+classification. Corpus safety counts move: proven
+inductive 11, BMC-6 clean 35, BMC SAT genuine 1,
+Unknown 12 -> 13, refused 1 -> 0; total 60. Generic
+legal stepping: 82/200 legal cycles, no obligation
+violations. Simulator differential at the corpus point:
+800 cycles simulator = encoder (req/deq/busy/resp_ready,
+random op/rm/operands).

@@ -634,3 +634,19 @@ PrimLfsrCL seed=1, coeffs=0xb8): PrimLfsrCL prove PASS
 both engines (1.1/1.5 s) + BMC-6 PASS, as before;
 GearboxCL prove/BMC Unknown at 60 s/engine under
 parallel load, as before. No FAIL; counts unchanged.
+
+## FpDivSqrt bounded-unroll addendum (2026-12-24)
+
+FpDivSqrtCL encodes (bounded-unroll loop-bound
+obligation; C1 addendum of the same date) and its miter
+builds after one emitter fix: sign-extend of a compound
+operand now spells the sign bit by shift-and-mask
+replication instead of refusing by name (value-exact;
+the miter is the differential gate). Refinement legs at
+the sweep timeouts (prove depth 4 both engines, BMC
+depth 6 z3, 60 s/engine): **Unknown, tabled**, all three
+legs. No FAIL, no correspondence weakening; packed-slice
+representability note on `req_arg0.op.tag < 2` as usual.
+Coverage counts move: Unknown 12 -> 13, encode-refused
+1 -> 0; proven 33 and all other classes unchanged;
+total 60.

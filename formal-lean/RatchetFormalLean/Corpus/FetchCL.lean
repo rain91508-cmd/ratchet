@@ -63,30 +63,30 @@ private def FetchCL_chunk0 (env cseEnv : Array Nat) : Array Nat :=
   let x43 := ((!x34) && (!x23) && (x21 >= 16))
   let x44 := (if x43 then true else (env[5]! != 0))
   let x45 := (if x43 then true else x24)
-  let x46 := (if (x21 == 14) then 0 else 0)
-  let x47 := (if (x21 == 13) then 0 else x46)
-  let x48 := (if (x21 == 12) then 0 else x47)
-  let x49 := (if (x21 == 11) then 0 else x48)
-  let x50 := (if (x21 == 10) then 0 else x49)
-  let x51 := (if (x21 == 9) then 0 else x50)
-  let x52 := (if (x21 == 8) then 0 else x51)
-  let x53 := (if (x21 == 7) then 0 else x52)
-  let x54 := (if (x21 == 6) then 0 else x53)
-  let x55 := (if (x21 == 5) then 0 else x54)
-  let x56 := (if (x21 == 4) then 0 else x55)
-  let x57 := (if (x21 == 3) then 0 else x56)
-  let x58 := (if (x21 == 2) then 0 else x57)
-  let x59 := (if (x21 == 1) then 0 else x58)
-  let x60 := (if (x21 == 0) then 0 else x59)
-  let x61 := x60
-  let x62 := (if (x21 == 0) then 6 else (if (x21 == 1) then 6 else (if (x21 == 2) then 6 else (if (x21 == 3) then 6 else (if (x21 == 4) then 6 else (if (x21 == 5) then 6 else (if (x21 == 6) then 6 else (if (x21 == 7) then 6 else (if (x21 == 8) then 6 else (if (x21 == 9) then 6 else (if (x21 == 10) then 6 else (if (x21 == 11) then 6 else (if (x21 == 12) then 6 else (if (x21 == 13) then 6 else (if (x21 == 14) then 6 else 6)))))))))))))))
-  let x63 := x60
-  let x64 := x60
-  let x65 := x60
-  let x66 := x60
+  let x46 := (if (x21 == 0) then 0 else (if (x21 == 1) then 0 else (if (x21 == 2) then 0 else (if (x21 == 3) then 0 else (if (x21 == 4) then 0 else (if (x21 == 5) then 0 else (if (x21 == 6) then 0 else (if (x21 == 7) then 0 else (if (x21 == 8) then 0 else (if (x21 == 9) then 0 else (if (x21 == 10) then 0 else (if (x21 == 11) then 0 else (if (x21 == 12) then 0 else (if (x21 == 13) then 0 else (if (x21 == 14) then 0 else 0)))))))))))))))
+  let x47 := (if (x21 == 0) then 6 else (if (x21 == 1) then 6 else (if (x21 == 2) then 6 else (if (x21 == 3) then 6 else (if (x21 == 4) then 6 else (if (x21 == 5) then 6 else (if (x21 == 6) then 6 else (if (x21 == 7) then 6 else (if (x21 == 8) then 6 else (if (x21 == 9) then 6 else (if (x21 == 10) then 6 else (if (x21 == 11) then 6 else (if (x21 == 12) then 6 else (if (x21 == 13) then 6 else (if (x21 == 14) then 6 else 6)))))))))))))))
+  let x48 := (if (x21 == 14) then ((0 / 1) % 256) else ((0 / 1) % 256))
+  let x49 := (if (x21 == 13) then ((0 / 1) % 256) else x48)
+  let x50 := (if (x21 == 12) then ((0 / 1) % 256) else x49)
+  let x51 := (if (x21 == 11) then ((0 / 1) % 256) else x50)
+  let x52 := (if (x21 == 10) then ((0 / 1) % 256) else x51)
+  let x53 := (if (x21 == 9) then ((0 / 1) % 256) else x52)
+  let x54 := (if (x21 == 8) then ((0 / 1) % 256) else x53)
+  let x55 := (if (x21 == 7) then ((0 / 1) % 256) else x54)
+  let x56 := (if (x21 == 6) then ((0 / 1) % 256) else x55)
+  let x57 := (if (x21 == 5) then ((0 / 1) % 256) else x56)
+  let x58 := (if (x21 == 4) then ((0 / 1) % 256) else x57)
+  let x59 := (if (x21 == 3) then ((0 / 1) % 256) else x58)
+  let x60 := (if (x21 == 2) then ((0 / 1) % 256) else x59)
+  let x61 := (if (x21 == 1) then ((0 / 1) % 256) else x60)
+  let x62 := (if (x21 == 0) then ((0 / 1) % 256) else x61)
+  let x63 := x62
+  let x64 := x62
+  let x65 := x62
+  let x66 := (if (x21 == 0) then ((0 / 1) % 4294967296) else (if (x21 == 1) then ((0 / 1) % 4294967296) else (if (x21 == 2) then ((0 / 1) % 4294967296) else (if (x21 == 3) then ((0 / 1) % 4294967296) else (if (x21 == 4) then ((0 / 1) % 4294967296) else (if (x21 == 5) then ((0 / 1) % 4294967296) else (if (x21 == 6) then ((0 / 1) % 4294967296) else (if (x21 == 7) then ((0 / 1) % 4294967296) else (if (x21 == 8) then ((0 / 1) % 4294967296) else (if (x21 == 9) then ((0 / 1) % 4294967296) else (if (x21 == 10) then ((0 / 1) % 4294967296) else (if (x21 == 11) then ((0 / 1) % 4294967296) else (if (x21 == 12) then ((0 / 1) % 4294967296) else (if (x21 == 13) then ((0 / 1) % 4294967296) else (if (x21 == 14) then ((0 / 1) % 4294967296) else ((0 / 1) % 4294967296))))))))))))))))
   let x67 := x25
-  let x68 := x61
-  let x69 := x62
+  let x68 := x46
+  let x69 := x47
   let x70 := x63
   let x71 := x64
   let x72 := x65
@@ -101,7 +101,7 @@ private def FetchCL_chunk0 (env cseEnv : Array Nat) : Array Nat :=
   let x81 := ((!x34) && (!x23) && x75 && (env[20]! != 0) && x25)
   let x82 := (if x81 then false else x41)
   let x83 := (if x81 then true else x42)
-  let x84 := ((!x34) && (!x23) && x75 && (env[20]! != 0) && (x62 == 6))
+  let x84 := ((!x34) && (!x23) && x75 && (env[20]! != 0) && (x47 == 6))
   env |>.push x21 |>.push (if x22 then 1 else 0) |>.push (if x23 then 1 else 0) |>.push (if x24 then 1 else 0) |>.push (if x25 then 1 else 0) |>.push (if x26 then 1 else 0) |>.push x27 |>.push (if x28 then 1 else 0) |>.push x29 |>.push (if x30 then 1 else 0) |>.push (if x31 then 1 else 0) |>.push (if x32 then 1 else 0) |>.push x33 |>.push (if x34 then 1 else 0) |>.push (if x35 then 1 else 0) |>.push x36 |>.push (if x37 then 1 else 0) |>.push x38 |>.push x39 |>.push (if x40 then 1 else 0) |>.push (if x41 then 1 else 0) |>.push (if x42 then 1 else 0) |>.push (if x43 then 1 else 0) |>.push (if x44 then 1 else 0) |>.push (if x45 then 1 else 0) |>.push x46 |>.push x47 |>.push x48 |>.push x49 |>.push x50 |>.push x51 |>.push x52 |>.push x53 |>.push x54 |>.push x55 |>.push x56 |>.push x57 |>.push x58 |>.push x59 |>.push x60 |>.push x61 |>.push x62 |>.push x63 |>.push x64 |>.push x65 |>.push x66 |>.push (if x67 then 1 else 0) |>.push x68 |>.push x69 |>.push x70 |>.push x71 |>.push x72 |>.push x73 |>.push x74 |>.push (if x75 then 1 else 0) |>.push (if x76 then 1 else 0) |>.push x77 |>.push (if x78 then 1 else 0) |>.push x79 |>.push (if x80 then 1 else 0) |>.push (if x81 then 1 else 0) |>.push (if x82 then 1 else 0) |>.push (if x83 then 1 else 0) |>.push (if x84 then 1 else 0)
 private def FetchCL_chunk1 (env cseEnv : Array Nat) : Array Nat :=
   let x85 := (if (env[84]! != 0) then true else (env[44]! != 0))

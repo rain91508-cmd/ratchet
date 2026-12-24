@@ -429,6 +429,38 @@ pub struct DrainCL {
     assert!(e.contains("data-dependent"), "{e}");
     assert!(e.contains("not a general termination prover"), "{e}");
 
+    // Same data-dependent while without #[total]: bounded
+    // unroll (64 symbolic iterations) + named loop-bound
+    // fault-on-exceed obligation, mirroring the auto-synth
+    // bounded-unroll rung. The obligation is real: x > 64
+    // exceeds the unroll, so it is SAT under the
+    // auto-invariant (never assumed, never truncated).
+    let src_plain = src.replace("#[total]\n    ", "");
+    let enc = encode(&[&src_plain], &EncodeConfig::new("DrainCL"))
+        .expect("unmarked data-dependent while encodes bounded-unroll");
+    assert!(
+        enc.ts.shapes.iter().any(|s| s == "data-loop-bound-obligation"),
+        "shapes {:?}",
+        enc.ts.shapes
+    );
+    assert!(
+        enc.ts.obligation_classes().iter().any(|c| c == "loop-bound"),
+        "loop-bound obligation recorded: {:?}",
+        enc.ts.obligation_classes()
+    );
+    if solver_gate("totality_unbounded_loop_refusals") {
+        use ratchet_formal::smt::Expr;
+        let inv = enc.ts.auto_invariant.clone().unwrap_or(Expr::Bool(true));
+        let bad = enc.ts.obligations.iter().find(|(c, _)| c == "loop-bound").unwrap().1.clone();
+        let proof = enc.ts.prove_safety(&inv, &bad);
+        println!("DrainCL loop-bound exceed witness: {}", proof.summary());
+        assert!(
+            proof.safety.0.is_sat() && proof.safety.1.is_sat(),
+            "exceed obligation must be SAT both engines: {}",
+            proof.summary()
+        );
+    }
+
     // Unproven counter bound (limit is an argument): the
     // loop-bound obligation form encodes without #[total],
     // but #[total] refuses it by name -- bounded by
@@ -833,7 +865,7 @@ fn totality_corpus_encoding_diff_scope() {
     for entry in STDLIB_CORPUS {
         let enc = match encode_corpus_entry(entry) {
             Ok(enc) => enc,
-            Err(_) => continue, // FpDivSqrtCL refusal, census-pinned elsewhere
+            Err(_) => continue, // encode refusal, census-pinned elsewhere
         };
         encoded += 1;
         for c in &enc.contracts {
@@ -862,7 +894,7 @@ fn totality_corpus_encoding_diff_scope() {
             entry.name
         );
     }
-    assert_eq!(encoded, 59, "census 59/60 encode");
+    assert_eq!(encoded, 60, "census 60/60 encode");
     marked.sort();
     assert_eq!(
         marked,

@@ -15,7 +15,10 @@
 //!   `#[once]`, `#[commit]`, plain methods and `#[cl_pure]`
 //!   helpers inlined (incl. the `&mut self.field` form);
 //! - bodies: if/else, match, if-let, let-else, bounded
-//!   while/for unrolling, early return, break/continue,
+//!   while/for unrolling (data-dependent `while`/`loop`
+//!   bounded-unroll with a named `loop-bound` fault-on-exceed
+//!   obligation, never assumed; `#[total]` refuses them),
+//!   early return, break/continue,
 //!   struct/tuple/array/Option/enum values, slot/batch/next/
 //!   poison/caller operations, wrapping/saturating/checked
 //!   arithmetic, `Bits` operations, casts (sign-aware),
@@ -382,6 +385,72 @@ fn expand_none(val: &Val, ty: &Ty) -> Val {
                 sub.with_prefix(&format!(".{fname}"), &mut leaves);
             }
             // Preserve auxiliary leaves.
+            for (k, v) in &val.leaves {
+                leaves.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Val { ty: ty.clone(), leaves }
+        }
+        _ => val.clone(),
+    }
+}
+
+/// Coerce a value's scalar leaves to the declared type's
+/// widths, recursively. Struct-literal field values can
+/// carry a width inferred from the value expression alone
+/// (`Bits::ZERO` without turbofish defaults to the ambient
+/// `W` substitution); the declared field type is the width
+/// truth, exactly as Rust type inference fixes it. Without
+/// this, `FpDivSqrtState::IDLE { dvd: Bits::ZERO, .. }`
+/// encoded the `Bits<128>` dvd leaf at width W=8 and every
+/// later assignment truncated to 8 bits (found by the
+/// FpDivSqrtCL simulator differential).
+fn coerce_val_width(val: &Val, ty: &Ty) -> Val {
+    match (ty, &val.ty) {
+        (
+            Ty::Int { width, .. },
+            Ty::Int { width: vw, signed, .. },
+        ) if width != vw => Val::scalar(
+            ty.clone(),
+            coerce_signed(val.expr(), *signed, Sort::Bv(*width)),
+        ),
+        (Ty::Struct(_, fields), Ty::Struct(_, vfields)) => {
+            let mut leaves = BTreeMap::new();
+            for (fname, fty) in fields {
+                let vty = vfields
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| fty.clone());
+                let sub = val.sub(&format!(".{fname}"), vty);
+                coerce_val_width(&sub, fty)
+                    .with_prefix(&format!(".{fname}"), &mut leaves);
+            }
+            for (k, v) in &val.leaves {
+                leaves.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Val { ty: ty.clone(), leaves }
+        }
+        (Ty::Option(inner), Ty::Option(vinner)) => {
+            let mut leaves = BTreeMap::new();
+            leaves.insert(
+                ".is_some".to_string(),
+                val.leaves
+                    .get(".is_some")
+                    .cloned()
+                    .unwrap_or(Expr::Bool(false)),
+            );
+            let sub = val.sub(".value", (**vinner).clone());
+            coerce_val_width(&sub, inner)
+                .with_prefix(".value", &mut leaves);
+            Val { ty: ty.clone(), leaves }
+        }
+        (Ty::Tuple(ts), Ty::Tuple(vts)) if ts.len() == vts.len() => {
+            let mut leaves = BTreeMap::new();
+            for (i, (t, vt)) in ts.iter().zip(vts.iter()).enumerate() {
+                let sub = val.sub(&format!(".{i}"), vt.clone());
+                coerce_val_width(&sub, t)
+                    .with_prefix(&format!(".{i}"), &mut leaves);
+            }
             for (k, v) in &val.leaves {
                 leaves.entry(k.clone()).or_insert_with(|| v.clone());
             }
@@ -6057,7 +6126,7 @@ impl<'a> Lower<'a> {
         for (fname, v) in &field_vals {
             seen.insert(fname.clone());
             let v = match fields.iter().find(|(n, _)| n == fname) {
-                Some((_, fty)) => expand_none(v, fty),
+                Some((_, fty)) => coerce_val_width(&expand_none(v, fty), fty),
                 None => v.clone(),
             };
             v.with_prefix(&format!(".{fname}"), &mut leaves);
@@ -7397,6 +7466,7 @@ impl<'a> Lower<'a> {
                 }
             }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
+            | "wrapping_div" | "wrapping_rem"
             | "saturating_add" | "saturating_sub" | "saturating_mul"
             | "checked_add" | "checked_sub" | "checked_mul"
             | "wrapping_shl" | "wrapping_shr" | "saturating_shl"
@@ -7437,6 +7507,27 @@ impl<'a> Lower<'a> {
                     adapt_literal(other.expr(), &base.expr()),
                     signed,
                 );
+                if mname == "wrapping_div" || mname == "wrapping_rem" {
+                    // Rust wrapping div/rem still panics on a
+                    // zero divisor (named div-zero obligation,
+                    // as plain `/`); the signed MIN / -1 case
+                    // wraps to MIN, which is exactly BV
+                    // bvsdiv/bvsrem semantics, so no overflow
+                    // obligation.
+                    self.shape("divmod");
+                    self.oblig(
+                        "div-zero",
+                        cond,
+                        Expr::eq(y.clone(), Expr::bv(0, width)),
+                    );
+                    let r = match (mname, signed) {
+                        ("wrapping_div", true) => Expr::sdiv(x, y),
+                        ("wrapping_div", false) => Expr::udiv(x, y),
+                        (_, true) => Expr::srem(x, y),
+                        (_, false) => Expr::urem(x, y),
+                    };
+                    return Ok(Val::scalar(ty, r));
+                }
                 let plain = match &mname[mname.find('_').unwrap() + 1..] {
                     "add" => Expr::add(x.clone(), y.clone()),
                     "sub" => Expr::sub(x.clone(), y.clone()),
@@ -9043,6 +9134,12 @@ impl<'a> Lower<'a> {
         }
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         let mut symbolic_iters = 0usize;
+        // Data-dependent loop completed via the bounded-unroll
+        // loop-bound obligation below (fault-on-exceed form,
+        // mirroring the auto-synth bounded-unroll rung): the
+        // census records it unbounded, so #[total] still
+        // refuses by name.
+        let mut data_bound_obligation = false;
         for _ in 0..256 {
             let eff = Expr::and(vec![
                 cond.clone(),
@@ -9097,17 +9194,32 @@ impl<'a> Lower<'a> {
                             break;
                         }
                     } else if symbolic_iters > 64 {
-                        self.loop_flags.pop();
+                        // Bounded unroll of a data-dependent
+                        // loop (64 symbolic iterations, the
+                        // generic cap): the remainder must be
+                        // dead. That is a named `loop-bound`
+                        // obligation -- fault-on-exceed,
+                        // discharged by solver/BMC under the
+                        // invariant and legality, never
+                        // assumed -- exactly the unproven
+                        // counter-bound form above and the
+                        // auto-synth bounded-unroll rung. If
+                        // the obligation is not discharged the
+                        // verdict tables; the encoding never
+                        // silently truncates. #[total] still
+                        // refuses by name: bounded by
+                        // construction only.
                         if let Some(msg) = self.total_loop_refusal(&format!(
                             "data-dependent while loop `while {}`",
                             quote::ToTokens::to_token_stream(&w.cond)
                         )) {
+                            self.loop_flags.pop();
                             return err(msg);
                         }
-                        return err(format!(
-                            "while loop unroll bound exceeded at `while {}`: data-dependent loop outside formal subset (named refusal)",
-                            quote::ToTokens::to_token_stream(&w.cond)
-                        ));
+                        self.shape("data-loop-bound-obligation");
+                        self.oblig("loop-bound", &eff, loop_cond.clone());
+                        data_bound_obligation = true;
+                        break;
                     }
                     let iter_cond = Expr::and(vec![eff, loop_cond]);
                     for (name, v) in binds {
@@ -9132,6 +9244,9 @@ impl<'a> Lower<'a> {
             )),
             Some((bound, false)) if symbolic_iters > bound => self.record_loop(format!(
                 "unbounded: while {cond_text} (counter bound {bound} unproven; loop-bound obligation)"
+            )),
+            _ if data_bound_obligation => self.record_loop(format!(
+                "unbounded: while {cond_text} (data-dependent; bounded unroll 64 + loop-bound obligation)"
             )),
             _ => self.record_loop(format!(
                 "bounded: while {cond_text} (concrete unroll, {symbolic_iters} symbolic iterations)"
@@ -9164,14 +9279,31 @@ impl<'a> Lower<'a> {
         if self.const_eval_cond(&brk, cond) != Some(true)
             && self.const_eval_cond(&self.returned.clone(), cond) != Some(true)
         {
+            // Bounded unroll (256 iterations): the remainder
+            // must be dead -- named `loop-bound` obligation,
+            // fault-on-exceed, never assumed (the
+            // data-dependent `while` form). #[total] refuses
+            // by name.
             if let Some(msg) =
                 self.total_loop_refusal("loop without a concrete break bound")
             {
                 return err(msg);
             }
-            return err(
-                "loop without concrete break bound outside formal subset (named refusal)",
+            self.shape("data-loop-bound-obligation");
+            self.oblig(
+                "loop-bound",
+                &Expr::Bool(true),
+                Expr::and(vec![
+                    cond.clone(),
+                    brk.not(),
+                    self.returned.clone().not(),
+                ]),
             );
+            self.record_loop(
+                "unbounded: loop (data-dependent; bounded unroll 256 + loop-bound obligation)"
+                    .to_string(),
+            );
+            return Ok(());
         }
         self.record_loop(
             "bounded: loop (concrete break bound)".to_string(),
