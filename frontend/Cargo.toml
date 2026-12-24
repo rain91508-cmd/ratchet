@@ -1,0 +1,3 @@
+[workspace]
+members = ["ratchet-frontend"]
+resolver = "2"

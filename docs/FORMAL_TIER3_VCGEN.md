@@ -149,3 +149,11 @@ component, priced by snapshot shape); spec surface integration
 (step 4: `ensures` referencing Lean definitions from Rust);
 corpus-wide semantics instantiation (4–8 pw, step 2
 remainder).
+
+Addendum 2026-12-24 (step 7): CcFifo/Arbiter generated VCs
+are now theorems discharged from generic proofs
+(`docs/FORMAL_TIER3_PROOFS.md`); the CcFifo binding table
+was corrected (attempt binds `inEnq`, batch cap in the
+invariant) after the proof attempt showed the statement-only
+VC false as stated. The statement-only sentences above are
+superseded for these two VCs.

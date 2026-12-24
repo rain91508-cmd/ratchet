@@ -24,3 +24,6 @@ fi
 "$LAKE" exe differential traces/bypass_queue.txt
 (cd .. && cargo test -p ratchet-formal --test tier3_semantics_differential -- --nocapture)
 "$LAKE" exe sem_differential traces
+(cd .. && cargo test -p ratchet-formal --test tier3_corpus -- --nocapture)
+"$LAKE" exe corpus_differential traces/corpus.txt
+"$LAKE" exe corpus_differential --mutation-control traces/corpus.txt

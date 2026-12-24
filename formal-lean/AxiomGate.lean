@@ -28,3 +28,9 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Schedule.arbiter_edgeComplete
 #print axioms RatchetFormalLean.Schedule.top_edgeComplete
 #print axioms RatchetFormalLean.Schedule.dropped_edge_counterexample
+#print axioms RatchetFormalLean.Proofs.ccfifo_enq_vc_generic
+#print axioms RatchetFormalLean.Proofs.arbiter_recv_vc_generic
+#print axioms RatchetFormalLean.Proofs.ccfifo_enq_mutated_ensures_false
+#print axioms RatchetFormalLean.Proofs.arbiter_recv_mutated_ensures_false
+#print axioms RatchetFormalLean.GeneratedVc.CcFifo.enq_vc_generated
+#print axioms RatchetFormalLean.GeneratedVc.Arbiter.recv_vc_generated

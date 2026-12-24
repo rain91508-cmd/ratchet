@@ -1,0 +1,5161 @@
+#![allow(dead_code)]
+
+use crate::layouts::{rust_type, LayoutPlan};
+use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ComponentDef, HelperInstance, Model};
+use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{
+    types, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
+    Type, Value,
+};
+use cranelift_codegen::isa::CallConv;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+
+const LOCAL_STRIDE: usize = 256;
+const STACK_SIZE: usize = 65536;
+
+const FAULT_SET_VALID: i32 = 1;
+const FAULT_CONSUME_INVALID: i32 = 2;
+const FAULT_CONSUME_TWICE: i32 = 3;
+const FAULT_POISON_UNINIT: i32 = 6;
+const FAULT_PEEK_INVALID: i32 = 7;
+const FAULT_NEXT_PEEK_INVALID: i32 = 8;
+const FAULT_NEXT_TAKE_INVALID: i32 = 9;
+const FAULT_CALLER_RDY_UNBOUND: i32 = 10;
+const FAULT_CALLER_CALL_NOT_RDY: i32 = 11;
+const FAULT_TRY_CONSUME_TWICE: i32 = 12;
+const FAULT_PEEK_MUT_INVALID: i32 = 13;
+const FAULT_PEEK_MUT_CONSUMED: i32 = 14;
+const FAULT_NON_EXHAUSTIVE: i32 = 99;
+const FAULT_ADD_OVERFLOW: i32 = 3001;
+const FAULT_SUB_OVERFLOW: i32 = 3002;
+const FAULT_MUL_OVERFLOW: i32 = 3003;
+const FAULT_DIV_ZERO: i32 = 3004;
+const FAULT_DIV_OVERFLOW: i32 = 3005;
+const FAULT_REM_ZERO: i32 = 3006;
+const FAULT_REM_OVERFLOW: i32 = 3007;
+const FAULT_NEG_OVERFLOW: i32 = 3008;
+
+pub struct CodegenOutput {
+    pub faults: Vec<(i32, String)>,
+    pub bits_widths: BTreeSet<usize>,
+    pub bits_slices: BTreeSet<(usize, usize)>,
+    pub bits_exts: BTreeSet<(usize, usize, bool)>,
+    pub bits_concat: BTreeSet<(usize, usize, usize)>,
+    pub struct_binops: BTreeSet<(String, String)>,
+    pub enum_makes: BTreeMap<String, (Ty, String, Vec<Ty>)>,
+    pub enum_fields: BTreeMap<String, (Ty, String, Vec<Ty>)>,
+    pub helper_instances: Vec<HelperInstance>,
+}
+
+struct Shared<'a> {
+    model: &'a Model,
+    layouts: &'a LayoutPlan,
+    externs: HashMap<String, FuncId>,
+    faults: Vec<(i32, String)>,
+    next_assert_code: i32,
+    oob_codes: HashMap<usize, i32>,
+    next_oob_code: i32,
+    bits_widths: BTreeSet<usize>,
+    bits_slices: BTreeSet<(usize, usize)>,
+    bits_exts: BTreeSet<(usize, usize, bool)>,
+    bits_concat: BTreeSet<(usize, usize, usize)>,
+    struct_binops: BTreeSet<(String, String)>,
+    enum_makes: BTreeMap<String, (Ty, String, Vec<Ty>)>,
+    enum_fields: BTreeMap<String, (Ty, String, Vec<Ty>)>,
+    helper_instances: Vec<HelperInstance>,
+}
+
+#[derive(Clone)]
+struct Local {
+    ty: Ty,
+    addr: Value,
+}
+
+#[derive(Clone)]
+enum ValKind {
+    Scalar(Value),
+    Addr(Value),
+    EnumConst { enum_key: String, variant: String },
+    Unit,
+}
+
+#[derive(Clone)]
+struct Val {
+    ty: Ty,
+    kind: ValKind,
+}
+
+#[derive(Clone, Copy)]
+enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+#[derive(Clone, Copy)]
+struct LoopCtx {
+    break_block: Block,
+    continue_block: Block,
+}
+
+struct State {
+    comp_name: String,
+    action_name: String,
+    self_ptr: Value,
+    out_ptr: Value,
+    desc: Value,
+    ret_ty: Ty,
+    local_addrs: Vec<Value>,
+    next_local_idx: usize,
+    scopes: Vec<HashMap<String, Local>>,
+    blocks: Vec<Block>,
+    terminated: bool,
+    const_values: HashMap<String, i128>,
+    const_types: HashMap<String, Ty>,
+    type_subst: HashMap<String, Ty>,
+    loops: Vec<LoopCtx>,
+}
+
+impl State {
+    fn lookup(&self, name: &str) -> Option<Local> {
+        for s in self.scopes.iter().rev() {
+            if let Some(l) = s.get(name) {
+                return Some(l.clone());
+            }
+        }
+        None
+    }
+    fn bind(&mut self, name: String, local: Local) {
+        self.scopes.last_mut().unwrap().insert(name, local);
+    }
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+}
+
+fn state_const_vals(shared: &Shared, state: &State) -> HashMap<String, i128> {
+    let mut m = shared.model.const_vals();
+    for (k, v) in &state.const_values {
+        m.insert(k.clone(), *v);
+    }
+    m
+}
+
+fn sanitize_ident(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn bits_prefix(n: usize) -> String {
+    format!("__cl_bits_{n}")
+}
+
+fn bits_width_from_seg(
+    seg: &syn::PathSegment,
+    shared: &Shared,
+    state: &State,
+    expected: Option<&Ty>,
+) -> Result<usize, String> {
+    match &seg.arguments {
+        syn::PathArguments::AngleBracketed(ab) => {
+            let first = ab.args.first().ok_or("Bits needs a width argument")?;
+            let consts = state_const_vals(shared, state);
+            let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+            let len = match first {
+                syn::GenericArgument::Const(e) => resolve_const_arg(e, &consts, &cp)?,
+                syn::GenericArgument::Type(t) => {
+                    if let syn::Type::Path(tp) = t {
+                        if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                            let id = tp.path.segments[0].ident.to_string();
+                            if let Some(v) = state.const_values.get(&id) {
+                                ArrayLen::Const(*v as usize)
+                            } else if let Some(c) = shared.model.consts.get(&id) {
+                                ArrayLen::Const(c.value as usize)
+                            } else {
+                                return Err(format!("unknown Bits width `{id}`"));
+                            }
+                        } else {
+                            return Err("unsupported Bits width type".to_string());
+                        }
+                    } else {
+                        return Err("unsupported Bits width argument".to_string());
+                    }
+                }
+                _ => return Err("unsupported Bits width argument".to_string()),
+            };
+            len.const_val().ok_or_else(|| "Bits width must be concrete".to_string())
+        }
+        syn::PathArguments::None => match expected {
+            Some(Ty::Bits(ArrayLen::Const(n))) => Ok(*n),
+            _ => Err("cannot infer Bits width".to_string()),
+        },
+        _ => Err("unsupported Bits path arguments".to_string()),
+    }
+}
+
+fn method_turbofish_const(
+    m: &syn::ExprMethodCall,
+    shared: &Shared,
+    state: &State,
+) -> Result<Option<usize>, String> {
+    let Some(tf) = &m.turbofish else {
+        return Ok(None);
+    };
+    let first = tf.args.first().ok_or("empty method turbofish")?;
+    let consts = state_const_vals(shared, state);
+    let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+    let len = match first {
+        syn::GenericArgument::Const(e) => resolve_const_arg(e, &consts, &cp)?,
+        syn::GenericArgument::Type(t) => {
+            if let syn::Type::Path(tp) = t {
+                if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                    let id = tp.path.segments[0].ident.to_string();
+                    if let Some(v) = state.const_values.get(&id) {
+                        ArrayLen::Const(*v as usize)
+                    } else if let Some(c) = shared.model.consts.get(&id) {
+                        ArrayLen::Const(c.value as usize)
+                    } else {
+                        return Err(format!("unknown const `{id}` in method turbofish"));
+                    }
+                } else {
+                    return Err("unsupported method turbofish type".to_string());
+                }
+            } else {
+                return Err("unsupported method turbofish argument".to_string());
+            }
+        }
+        _ => return Err("unsupported method turbofish argument".to_string()),
+    };
+    Ok(Some(
+        len.const_val()
+            .ok_or_else(|| "method turbofish const must be concrete".to_string())?,
+    ))
+}
+
+fn resolve_state_ty(
+    ty: &syn::Type,
+    shared: &Shared,
+    state: &State,
+) -> Result<Ty, String> {
+    let tp: HashSet<String> = state.type_subst.keys().cloned().collect();
+    let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+    let consts = state_const_vals(shared, state);
+    let resolved = resolve_type_with_generics(
+        ty,
+        &consts,
+        &shared.model.struct_names(),
+        &shared.model.enum_names(),
+        Some(&state.comp_name),
+        &tp,
+        &cp,
+        &shared.model.generic_structs,
+    )?;
+    let substituted = subst_ty(&resolved, &state.type_subst, &state.const_values);
+    Ok(rewrite_ty_struct_insts(&substituted, &shared.model.structs))
+}
+
+fn sysv_sig(params: &[Type], returns: &[Type]) -> Signature {
+    let mut sig = Signature::new(CallConv::SystemV);
+    for p in params {
+        sig.params.push(AbiParam::new(*p));
+    }
+    for r in returns {
+        sig.returns.push(AbiParam::new(*r));
+    }
+    sig
+}
+
+fn cl_type(ty: &Ty) -> Result<Type, String> {
+    match ty {
+        Ty::Bool => Ok(types::I8),
+        Ty::Int(i) => match i.bits {
+            8 => Ok(types::I8),
+            16 => Ok(types::I16),
+            32 => Ok(types::I32),
+            64 => Ok(types::I64),
+            _ => Err(format!("unsupported integer width {}", i.bits)),
+        },
+        _ => Err(format!("type {} is not a scalar", ty.key())),
+    }
+}
+
+fn approx_size(ty: &Ty, model: &Model) -> usize {
+    match ty {
+        Ty::Unit => 0,
+        Ty::Bool => 1,
+        Ty::Int(i) => (i.bits / 8) as usize,
+        Ty::Enum(_) | Ty::EnumInst(_, _) => 8,
+        Ty::StructInst(_, _, _) => 64,
+        Ty::Struct(n) => model
+            .structs
+            .get(n)
+            .map(|sd| {
+                let mut off = 0usize;
+                let mut maxa = 1usize;
+                for f in &sd.fields {
+                    let sz = approx_size(&f.ty, model);
+                    let al = approx_align(&f.ty, model);
+                    off = align_up(off, al);
+                    off += sz;
+                    maxa = maxa.max(al);
+                }
+                align_up(off, maxa)
+            })
+            .unwrap_or(64),
+        Ty::Array(e, n) => approx_size(e, model) * n.const_val().unwrap_or(64),
+        Ty::Vec(_) => 24,
+        Ty::PendingBatch(e, n) => {
+            let n = n.const_val().unwrap_or(8);
+            approx_size(e, model) * n + 16
+        }
+        Ty::Bits(_) => 64,
+        Ty::Param(_) => 64,
+        Ty::Tuple(es) => {
+            let mut off = 0usize;
+            let mut maxa = 1usize;
+            for e in es {
+                let sz = approx_size(e, model);
+                let al = approx_align(e, model);
+                off = align_up(off, al);
+                off += sz;
+                maxa = maxa.max(al);
+            }
+            align_up(off, maxa)
+        }
+        Ty::Option(e) => 8 + approx_size(e, model),
+        Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => 8 + approx_size(e, model),
+        Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 16,
+        Ty::CompHandle(_) => 8,
+        Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
+    }
+}
+
+fn approx_align(ty: &Ty, model: &Model) -> usize {
+    match ty {
+        Ty::Unit | Ty::Bool => 1,
+        Ty::Int(i) => ((i.bits / 8) as usize).max(1),
+        Ty::Enum(_) | Ty::EnumInst(_, _) => 1,
+        Ty::StructInst(_, _, _) => 8,
+        Ty::Struct(n) => model
+            .structs
+            .get(n)
+            .map(|sd| {
+                sd.fields
+                    .iter()
+                    .map(|f| approx_align(&f.ty, model))
+                    .max()
+                    .unwrap_or(1)
+            })
+            .unwrap_or(8),
+        Ty::Array(e, _) => approx_align(e, model),
+        Ty::Vec(_) => 8,
+        Ty::PendingBatch(e, _) => approx_align(e, model).max(8),
+        Ty::Bits(_) => 8,
+        Ty::Param(_) => 8,
+        Ty::Tuple(es) => es.iter().map(|e| approx_align(e, model)).max().unwrap_or(1),
+        Ty::Option(e) => approx_align(e, model).max(8),
+        Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => approx_align(e, model).max(8),
+        Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 8,
+        Ty::CompHandle(_) => 8,
+        Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
+    }
+}
+
+fn new_block(builder: &mut FunctionBuilder, state: &mut State) -> Block {
+    let b = builder.create_block();
+    state.blocks.push(b);
+    b
+}
+
+fn switch_block(builder: &mut FunctionBuilder, state: &mut State, b: Block) {
+    builder.switch_to_block(b);
+    state.terminated = false;
+}
+
+fn alloc_local(_builder: &mut FunctionBuilder, state: &mut State, ty: &Ty, model: &Model) -> Result<Value, String> {
+    let need = approx_size(ty, model).max(1);
+    let bytes = align_up(need.max(LOCAL_STRIDE), LOCAL_STRIDE);
+    let slots = (bytes / LOCAL_STRIDE).max(1);
+    let idx = state.next_local_idx;
+    if idx + slots > state.local_addrs.len() {
+        return Err(format!(
+            "stack frame overflow in {}.{} (need {} slots, have {})",
+            state.comp_name,
+            state.action_name,
+            idx + slots,
+            state.local_addrs.len()
+        ));
+    }
+    state.next_local_idx += slots;
+    Ok(state.local_addrs[idx])
+}
+
+fn load_layout(builder: &mut FunctionBuilder, shared: &Shared, state: &State, key: &str) -> Result<Value, String> {
+    let idx = shared
+        .layouts
+        .get(key)
+        .ok_or_else(|| format!("missing layout key `{key}`"))?;
+    let off = (idx * 8) as i32;
+    Ok(builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), state.desc, off))
+}
+
+fn size_of_ty(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+) -> Result<Value, String> {
+    if matches!(ty, Ty::Bits(_)) {
+        return Ok(builder.ins().iconst(types::I64, 64));
+    }
+    if let Some((sz, _)) = ty.size_align_const() {
+        Ok(builder.ins().iconst(types::I64, sz as i64))
+    } else {
+        let key = format!("ty.{}.size", ty.key());
+        if shared.layouts.get(&key).is_some() {
+            load_layout(builder, shared, state, &key)
+        } else {
+            Ok(builder.ins().iconst(types::I64, approx_size(ty, &shared.model) as i64))
+        }
+    }
+}
+
+fn align_of_ty(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    ty: &Ty,
+) -> Result<Value, String> {
+    if let Some((_, al)) = ty.size_align_const() {
+        Ok(builder.ins().iconst(types::I64, al as i64))
+    } else if matches!(ty, Ty::Bits(_)) {
+        Ok(builder.ins().iconst(types::I64, 8))
+    } else {
+        let key = format!("ty.{}.align", ty.key());
+        if shared.layouts.get(&key).is_some() {
+            load_layout(builder, shared, state, &key)
+        } else {
+            Ok(builder.ins().iconst(types::I64, approx_align(ty, &shared.model) as i64))
+        }
+    }
+}
+
+fn tuple_offsets_dynamic(
+    builder: &mut FunctionBuilder,
+    shared: &Shared,
+    state: &State,
+    tys: &[Ty],
+) -> Result<Vec<Value>, String> {
+    let mut off = builder.ins().iconst(types::I64, 0);
+    let mut out = Vec::with_capacity(tys.len());
+    for ty in tys {
+        let al = align_of_ty(builder, shared, state, ty)?;
+        let one = builder.ins().iconst(types::I64, 1);
+        let al_minus_1 = builder.ins().isub(al, one);
+        let sum = builder.ins().iadd(off, al_minus_1);
+        let neg = builder.ins().ineg(al);
+        let aligned = builder.ins().band(sum, neg);
+        out.push(aligned);
+        let sz = size_of_ty(builder, shared, state, ty)?;
+        off = builder.ins().iadd(aligned, sz);
+    }
+    Ok(out)
+}
+
+fn declare_extern(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    name: &str,
+    params: &[Type],
+    returns: &[Type],
+) -> Result<FuncId, String> {
+    if let Some(id) = shared.externs.get(name) {
+        return Ok(*id);
+    }
+    let sig = sysv_sig(params, returns);
+    let id = module
+        .declare_function(name, Linkage::Import, &sig)
+        .map_err(|e| format!("declare {name}: {e}"))?;
+    shared.externs.insert(name.to_string(), id);
+    Ok(id)
+}
+
+fn call_extern(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    name: &str,
+    params: &[Type],
+    returns: &[Type],
+    args: &[Value],
+) -> Result<Vec<Value>, String> {
+    let fid = declare_extern(module, shared, name, params, returns)?;
+    let fref = module.declare_func_in_func(fid, builder.func);
+    let call = builder.ins().call(fref, args);
+    Ok(builder.inst_results(call).to_vec())
+}
+
+fn emit_cond_fault(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    cond_is_fault: Value,
+    code: i32,
+) {
+    let fault_block = new_block(builder, state);
+    let ok_block = new_block(builder, state);
+    builder
+        .ins()
+        .brif(cond_is_fault, fault_block, &[], ok_block, &[]);
+    switch_block(builder, state, fault_block);
+    let c = builder.ins().iconst(types::I32, code as i64);
+    builder.ins().return_(&[c]);
+    state.terminated = true;
+    switch_block(builder, state, ok_block);
+}
+
+fn emit_dynamic_fault(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    code: Value,
+) {
+    let zero = builder.ins().iconst(types::I32, 0);
+    let is_err = builder.ins().icmp(IntCC::NotEqual, code, zero);
+    let fault_block = new_block(builder, state);
+    let ok_block = new_block(builder, state);
+    builder
+        .ins()
+        .brif(is_err, fault_block, &[], ok_block, &[]);
+    switch_block(builder, state, fault_block);
+    builder.ins().return_(&[code]);
+    state.terminated = true;
+    switch_block(builder, state, ok_block);
+}
+
+fn emit_copy(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    dst: Value,
+    src: Value,
+    len: Value,
+) -> Result<(), String> {
+    call_extern(
+        builder,
+        module,
+        shared,
+        "__cl_copy",
+        &[types::I64, types::I64, types::I64],
+        &[],
+        &[dst, src, len],
+    )?;
+    Ok(())
+}
+
+fn load_scalar(builder: &mut FunctionBuilder, val: &Val) -> Result<Value, String> {
+    match &val.kind {
+        ValKind::Scalar(v) => Ok(*v),
+        ValKind::Addr(addr) => {
+            let ty = cl_type(&val.ty)?;
+            Ok(builder
+                .ins()
+                .load(ty, MemFlagsData::trusted(), *addr, 0))
+        }
+        _ => Err(format!("expected scalar value, got {}", val.ty.key())),
+    }
+}
+
+fn store_scalar(builder: &mut FunctionBuilder, val: &Val, addr: Value) -> Result<(), String> {
+    let v = load_scalar(builder, val)?;
+    let ty = cl_type(&val.ty)?;
+    builder.ins().store(MemFlagsData::trusted(), v, addr, 0);
+    let _ = ty;
+    Ok(())
+}
+
+fn enum_tag_with_state(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &State,
+    enum_key: &str,
+    val: &Val,
+) -> Result<Value, String> {
+    match &val.kind {
+        ValKind::EnumConst { variant, .. } => {
+            let key = format!("ty.{enum_key}.v.{variant}.tag");
+            load_layout(builder, shared, state, &key)
+        }
+        ValKind::Addr(addr) => {
+            let name = format!("__cl_enum_{enum_key}_tag");
+            let res = call_extern(
+                builder,
+                module,
+                shared,
+                &name,
+                &[types::I64],
+                &[types::I64],
+                &[*addr],
+            )?;
+            Ok(res[0])
+        }
+        _ => Err(format!("expected enum value, got {}", val.ty.key())),
+    }
+}
+
+fn store_value_state(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    val: &Val,
+    dst: Value,
+) -> Result<(), String> {
+    match &val.kind {
+        ValKind::Unit => Ok(()),
+        ValKind::Scalar(_) => store_scalar(builder, val, dst),
+        ValKind::EnumConst { enum_key, variant } => {
+            let tag_key = format!("ty.{enum_key}.v.{variant}.tag");
+            let tag = load_layout(builder, shared, state, &tag_key)?;
+            let fname = format!("__cl_enum_{enum_key}_from_tag");
+            let res = call_extern(
+                builder,
+                module,
+                shared,
+                &fname,
+                &[types::I64, types::I64],
+                &[types::I32],
+                &[tag, dst],
+            )?;
+            emit_dynamic_fault(builder, state, res[0]);
+            Ok(())
+        }
+        ValKind::Addr(src) => {
+            if matches!(val.ty, Ty::Ref(_) | Ty::RefMut(_)) {
+                builder.ins().store(MemFlagsData::trusted(), *src, dst, 0);
+                return Ok(());
+            }
+            let len = size_of_ty(builder, shared, state, &val.ty)?;
+            emit_copy(builder, module, shared, dst, *src, len)
+        }
+    }
+}
+
+fn lower_block(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    block: &syn::Block,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    state.push_scope();
+    let mut tail: Option<Val> = None;
+    let n = block.stmts.len();
+    for (i, stmt) in block.stmts.iter().enumerate() {
+        if state.terminated {
+            break;
+        }
+        match stmt {
+            syn::Stmt::Local(local) => {
+                lower_let(builder, module, shared, state, local)?;
+            }
+            syn::Stmt::Expr(expr, semi) => {
+                if semi.is_none() && i + 1 == n {
+                    tail = Some(lower_expr(builder, module, shared, state, expr, expected)?);
+                } else {
+                    let _ = lower_expr(builder, module, shared, state, expr, None)?;
+                }
+            }
+            syn::Stmt::Item(_) => {
+                return Err("item statements are not supported in CL bodies".to_string());
+            }
+            syn::Stmt::Macro(m) => {
+                let _ = lower_macro(builder, module, shared, state, &m.mac)?;
+            }
+        }
+    }
+    state.pop_scope();
+    Ok(tail.unwrap_or(Val {
+        ty: Ty::Unit,
+        kind: ValKind::Unit,
+    }))
+}
+
+fn lower_let(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    local: &syn::Local,
+) -> Result<(), String> {
+    let (pat, ann_ty) = match &local.pat {
+        syn::Pat::Type(pt) => {
+            let ty = resolve_state_ty(&pt.ty, shared, state)?;
+            (&*pt.pat, Some(ty))
+        }
+        p => (p, None),
+    };
+    let init = local
+        .init
+        .as_ref()
+        .ok_or_else(|| "let without initializer is not supported".to_string())?;
+    let val = lower_expr(
+        builder,
+        module,
+        shared,
+        state,
+        &init.expr,
+        ann_ty.as_ref(),
+    )?;
+    let ty = ann_ty.unwrap_or_else(|| val.ty.clone());
+    match pat {
+        syn::Pat::Ident(pi) => {
+            let name = pi.ident.to_string();
+            let addr = alloc_local(builder, state, &ty, shared.model)?;
+            store_value_state(builder, module, shared, state, &val, addr)?;
+            state.bind(name, Local { ty, addr });
+            Ok(())
+        }
+        syn::Pat::Wild(_) => Ok(()),
+        syn::Pat::Tuple(tp) => {
+            let elems = ty
+                .tuple_elems()
+                .ok_or_else(|| "tuple pattern on non-tuple".to_string())?
+                .to_vec();
+            let offsets = tuple_offsets_dynamic(builder, shared, state, &elems)?;
+            let src = match &val.kind {
+                ValKind::Addr(a) => *a,
+                _ => return Err("tuple pattern initializer must be an aggregate".to_string()),
+            };
+            for (i, ep) in tp.elems.iter().enumerate() {
+                let ety = elems[i].clone();
+                let eaddr = builder.ins().iadd(src, offsets[i]);
+                let laddr = alloc_local(builder, state, &ety, shared.model)?;
+                let len = size_of_ty(builder, shared, state, &ety)?;
+                emit_copy(builder, module, shared, laddr, eaddr, len)?;
+                match ep {
+                    syn::Pat::Ident(pi) => {
+                        state.bind(pi.ident.to_string(), Local { ty: ety, addr: laddr });
+                    }
+                    syn::Pat::Wild(_) => {}
+                    _ => return Err("unsupported tuple pattern element".to_string()),
+                }
+            }
+            Ok(())
+        }
+        _ => Err("unsupported let pattern".to_string()),
+    }
+}
+
+fn index_i64(builder: &mut FunctionBuilder, v: &Val) -> Result<Value, String> {
+    let raw = load_scalar(builder, v)?;
+    if let Some(it) = v.ty.int() {
+        if it.bits == 64 {
+            return Ok(raw);
+        }
+        if it.bits < 64 {
+            return Ok(if it.signed {
+                builder.ins().sextend(types::I64, raw)
+            } else {
+                builder.ins().uextend(types::I64, raw)
+            });
+        }
+        return Ok(builder.ins().ireduce(types::I64, raw));
+    }
+    Ok(raw)
+}
+
+fn lower_place(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    expr: &syn::Expr,
+) -> Result<(Value, Ty), String> {
+    match expr {
+        syn::Expr::Path(p) if p.path.segments.len() == 1 => {
+            let name = p.path.segments[0].ident.to_string();
+            if name == "self" {
+                return Ok((state.self_ptr, Ty::Struct(state.comp_name.clone())));
+            }
+            let l = state
+                .lookup(&name)
+                .ok_or_else(|| format!("unknown local `{name}`"))?;
+            if matches!(l.ty, Ty::Ref(_) | Ty::RefMut(_)) {
+                let ptr = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), l.addr, 0);
+                return Ok((ptr, l.ty));
+            }
+            Ok((l.addr, l.ty))
+        }
+        syn::Expr::Field(f) => {
+            let (base_addr, mut base_ty) = if let syn::Expr::Call(_) = &*f.base {
+                let v = lower_expr(builder, module, shared, state, &f.base, None)?;
+                match v.kind {
+                    ValKind::Addr(a) => (a, v.ty),
+                    _ => return Err("field access on non-address call result".to_string()),
+                }
+            } else {
+                lower_place(builder, module, shared, state, &f.base)?
+            };
+            if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
+                base_ty = (**inner).clone();
+            }
+            let fname = match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(idx) => idx.index.to_string(),
+            };
+            let sname = match &base_ty {
+                Ty::Struct(n) => n.clone(),
+                _ => return Err(format!("field access on non-struct {}", base_ty.key())),
+            };
+            let sd = shared
+                .model
+                .structs
+                .get(&sname)
+                .ok_or_else(|| format!("unknown struct {sname}"))?;
+            let fd = sd
+                .fields
+                .iter()
+                .find(|x| x.name == fname)
+                .ok_or_else(|| format!("unknown field {sname}.{fname}"))?;
+            let key = format!("ty.s_{sname}.f.{fname}.off");
+            let off = load_layout(builder, shared, state, &key)?;
+            let addr = builder.ins().iadd(base_addr, off);
+            Ok((addr, fd.ty.clone()))
+        }
+        syn::Expr::Index(ix) => {
+            if let syn::Expr::MethodCall(mc) = &*ix.expr {
+                if mc.method == "as_slice" && mc.args.is_empty() {
+                    let recv = lower_expr(builder, module, shared, state, &mc.receiver, None)?;
+                    if let Ty::PendingBatch(elem_ty, _) = &recv.ty {
+                        let recv_addr = match &recv.kind {
+                            ValKind::Addr(a) => *a,
+                            _ => return Err("as_slice receiver must be an address".to_string()),
+                        };
+                        let idx_val = lower_expr(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            &ix.index,
+                            Some(&Ty::Int(IntTy::usize())),
+                        )?;
+                        let idx = index_i64(builder, &idx_val)?;
+                        let key = recv.ty.key();
+                        let len_fname = format!("__cl_batch_{key}_len");
+                        let len_res = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &len_fname,
+                            &[types::I64],
+                            &[types::I64],
+                            &[recv_addr],
+                        )?;
+                        let len = len_res[0];
+                        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                        let oob_code = get_oob_code(shared, &recv.ty);
+                        let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
+                        emit_cond_fault(builder, state, not_in_bounds, oob_code);
+                        let entry_fname = format!("__cl_batch_{key}_entry");
+                        let entry_res = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &entry_fname,
+                            &[types::I64, types::I64],
+                            &[types::I64],
+                            &[recv_addr, idx],
+                        )?;
+                        return Ok((entry_res[0], (**elem_ty).clone()));
+                    }
+                }
+            }
+            let (base_addr, mut base_ty) = lower_place(builder, module, shared, state, &ix.expr)?;
+            if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
+                base_ty = (**inner).clone();
+            }
+            let idx_val = lower_expr(
+                builder,
+                module,
+                shared,
+                state,
+                &ix.index,
+                Some(&Ty::Int(IntTy::usize())),
+            )?;
+            let idx = index_i64(builder, &idx_val)?;
+            if let Ty::PendingBatch(elem_ty, _len) = &base_ty {
+                let elem_ty = (**elem_ty).clone();
+                let key = base_ty.key();
+                let len_fname = format!("__cl_batch_{key}_len");
+                let len_res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &len_fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[base_addr],
+                )?;
+                let len = len_res[0];
+                let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                let oob_code = get_oob_code(shared, &base_ty);
+                let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
+                emit_cond_fault(builder, state, not_in_bounds, oob_code);
+                let entry_fname = format!("__cl_batch_{key}_entry");
+                let entry_res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &entry_fname,
+                    &[types::I64, types::I64],
+                    &[types::I64],
+                    &[base_addr, idx],
+                )?;
+                return Ok((entry_res[0], elem_ty));
+            }
+            if let Ty::Vec(elem_ty) = &base_ty {
+                let elem_ty = (**elem_ty).clone();
+                let key = base_ty.key();
+                let len_fname = format!("__cl_vec_{key}_len");
+                let len_res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &len_fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[base_addr],
+                )?;
+                let len = len_res[0];
+                let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                let oob_code = get_oob_code(shared, &base_ty);
+                let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
+                emit_cond_fault(builder, state, not_in_bounds, oob_code);
+                let data_fname = format!("__cl_vec_{key}_data");
+                let data_res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &data_fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[base_addr],
+                )?;
+                let esize = size_of_ty(builder, shared, state, &elem_ty)?;
+                let off = builder.ins().imul(idx, esize);
+                let addr = builder.ins().iadd(data_res[0], off);
+                return Ok((addr, elem_ty));
+            }
+            let (elem_ty, _len) = base_ty
+                .array_elem()
+                .ok_or_else(|| format!("index on non-array {}", base_ty.key()))?;
+            let elem_ty = elem_ty.clone();
+            let len = match &_len {
+                ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                ArrayLen::Param(_) => {
+                    let key = format!("ty.{}.len", base_ty.key());
+                    load_layout(builder, shared, state, &key)?
+                }
+            };
+            let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+            let oob_code = get_oob_code(shared, &base_ty);
+            let not_in_bounds = builder.ins().icmp_imm_s(IntCC::Equal, in_bounds, 0);
+            emit_cond_fault(builder, state, not_in_bounds, oob_code);
+            let esize = size_of_ty(builder, shared, state, &elem_ty)?;
+            let off = builder.ins().imul(idx, esize);
+            let addr = builder.ins().iadd(base_addr, off);
+            Ok((addr, elem_ty))
+        }
+        syn::Expr::Paren(p) => lower_place(builder, module, shared, state, &p.expr),
+        syn::Expr::Group(g) => lower_place(builder, module, shared, state, &g.expr),
+        _ => Err(format!(
+            "unsupported assignment place: {}",
+            quote::quote!(#expr)
+        )),
+    }
+}
+
+fn get_oob_code(shared: &mut Shared, ty: &Ty) -> i32 {
+    let len = ty.array_elem().and_then(|(_, n)| n.const_val()).unwrap_or(0);
+    if let Some(c) = shared.oob_codes.get(&len) {
+        return *c;
+    }
+    let code = shared.next_oob_code;
+    shared.next_oob_code += 1;
+    shared.oob_codes.insert(len, code);
+    let msg = if matches!(ty, Ty::Vec(_) | Ty::PendingBatch(_, _)) {
+        "index out of bounds: the len is dynamic but the index is out of range".to_string()
+    } else {
+        format!("index out of bounds: the len is {len} but the index is out of range")
+    };
+    shared.faults.push((code, msg));
+    code
+}
+
+fn lower_expr(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    expr: &syn::Expr,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    match expr {
+        syn::Expr::Lit(l) => lower_lit(builder, l, expected),
+        syn::Expr::Path(p) => lower_path(builder, module, shared, state, p, expected),
+        syn::Expr::Unary(u) => lower_unary(builder, module, shared, state, u, expected),
+        syn::Expr::Binary(b) => lower_binary(builder, module, shared, state, b, expected),
+        syn::Expr::Cast(c) => lower_cast(builder, module, shared, state, c),
+        syn::Expr::Field(f) => {
+            let (addr, ty) = lower_place(builder, module, shared, state, &syn::Expr::Field(f.clone()))?;
+            if ty.is_scalar() {
+                let v = builder
+                    .ins()
+                    .load(cl_type(&ty)?, MemFlagsData::trusted(), addr, 0);
+                Ok(Val {
+                    ty,
+                    kind: ValKind::Scalar(v),
+                })
+            } else {
+                Ok(Val {
+                    ty,
+                    kind: ValKind::Addr(addr),
+                })
+            }
+        }
+        syn::Expr::Index(ix) => {
+            let (addr, ty) = lower_place(builder, module, shared, state, &syn::Expr::Index(ix.clone()))?;
+            if ty.is_scalar() {
+                let v = builder
+                    .ins()
+                    .load(cl_type(&ty)?, MemFlagsData::trusted(), addr, 0);
+                Ok(Val {
+                    ty,
+                    kind: ValKind::Scalar(v),
+                })
+            } else {
+                Ok(Val {
+                    ty,
+                    kind: ValKind::Addr(addr),
+                })
+            }
+        }
+        syn::Expr::Struct(s) => lower_struct_lit(builder, module, shared, state, s, expected),
+        syn::Expr::Tuple(t) => lower_tuple_lit(builder, module, shared, state, t, expected),
+        syn::Expr::Array(a) => lower_array_lit(builder, module, shared, state, a, expected),
+        syn::Expr::Repeat(r) => lower_repeat_lit(builder, module, shared, state, r, expected),
+        syn::Expr::Call(c) => lower_call(builder, module, shared, state, c, expected),
+        syn::Expr::MethodCall(m) => lower_method_call(builder, module, shared, state, m, expected),
+        syn::Expr::Macro(m) => lower_macro(builder, module, shared, state, &m.mac),
+        syn::Expr::If(i) => lower_if(builder, module, shared, state, i, expected),
+        syn::Expr::Match(m) => lower_match(builder, module, shared, state, m, expected),
+        syn::Expr::While(w) => lower_while(builder, module, shared, state, w),
+        syn::Expr::Loop(l) => lower_loop(builder, module, shared, state, l),
+        syn::Expr::ForLoop(f) => lower_for(builder, module, shared, state, f),
+        syn::Expr::Break(b) => lower_break(builder, state, b),
+        syn::Expr::Continue(c) => lower_continue(builder, state, c),
+        syn::Expr::Assign(a) => {
+            let (addr, ty) = lower_place(builder, module, shared, state, &a.left)?;
+            let val = lower_expr(builder, module, shared, state, &a.right, Some(&ty))?;
+            store_value_state(builder, module, shared, state, &val, addr)?;
+            Ok(Val {
+                ty: Ty::Unit,
+                kind: ValKind::Unit,
+            })
+        }
+        syn::Expr::Reference(r) => {
+            let (addr, inner_ty) = lower_place(builder, module, shared, state, &r.expr)?;
+            let ty = if r.mutability.is_some() {
+                Ty::RefMut(Box::new(inner_ty))
+            } else {
+                Ty::Ref(Box::new(inner_ty))
+            };
+            Ok(Val { ty, kind: ValKind::Addr(addr) })
+        }
+        syn::Expr::Paren(p) => lower_expr(builder, module, shared, state, &p.expr, expected),
+        syn::Expr::Group(g) => lower_expr(builder, module, shared, state, &g.expr, expected),
+        syn::Expr::Block(b) => lower_block(builder, module, shared, state, &b.block, expected),
+        syn::Expr::Return(r) => {
+            let val = match &r.expr {
+                Some(e) => Some(lower_expr(builder, module, shared, state, e, Some(&state.ret_ty.clone()))?),
+                None => None,
+            };
+            if !state.ret_ty.is_unit() {
+                if let Some(v) = val {
+                    store_value_state(builder, module, shared, state, &v, state.out_ptr)?;
+                }
+            }
+            let zero = builder.ins().iconst(types::I32, 0);
+            builder.ins().return_(&[zero]);
+            state.terminated = true;
+            Ok(Val {
+                ty: Ty::Unit,
+                kind: ValKind::Unit,
+            })
+        }
+        _ => Err(format!(
+            "unsupported expression: {}",
+            quote::quote!(#expr)
+        )),
+    }
+}
+
+fn lower_lit(
+    builder: &mut FunctionBuilder,
+    l: &syn::ExprLit,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    match &l.lit {
+        syn::Lit::Int(i) => {
+            let ty = if let Some(t) = int_ty_from_suffix(i.suffix()) {
+                t
+            } else {
+                match expected {
+                    Some(Ty::Int(it)) => Ty::Int(*it),
+                    _ => Ty::Int(IntTy::new(true, 32)),
+                }
+            };
+            let v = i
+                .base10_parse::<i128>()
+                .map_err(|e| format!("bad int literal: {e}"))?;
+            let cty = cl_type(&ty)?;
+            let val = builder.ins().iconst(cty, v as i64);
+            Ok(Val {
+                ty,
+                kind: ValKind::Scalar(val),
+            })
+        }
+        syn::Lit::Bool(b) => {
+            let val = builder.ins().iconst(types::I8, if b.value { 1 } else { 0 });
+            Ok(Val {
+                ty: Ty::Bool,
+                kind: ValKind::Scalar(val),
+            })
+        }
+        syn::Lit::Str(_) => Ok(Val {
+            ty: Ty::Str,
+            kind: ValKind::Unit,
+        }),
+        _ => Err(format!("unsupported literal: {}", quote::quote!(#l))),
+    }
+}
+
+fn resolve_enum_variant(
+    shared: &Shared,
+    _state: &State,
+    p: &syn::ExprPath,
+    expected: Option<&Ty>,
+) -> Option<(Ty, String, Vec<Ty>)> {
+    let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+    for i in 0..segs.len().saturating_sub(1) {
+        let mut ename = segs[i].clone();
+        if let Some(target) = shared.model.type_aliases.get(&ename) {
+            ename = target.clone();
+        }
+        let Some(ed) = shared.model.enums.get(&ename) else {
+            continue;
+        };
+        let vname = segs[i + 1].clone();
+        if !ed.variants.iter().any(|v| v == &vname) {
+            continue;
+        }
+        let raw_fields = ed.variant_fields.get(&vname).cloned().unwrap_or_default();
+        if ed.is_generic {
+            let args = match expected {
+                Some(Ty::EnumInst(n, ts)) if n == &ename => ts.clone(),
+                _ => return None,
+            };
+            let mut map = HashMap::new();
+            for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
+                map.insert(tp.clone(), arg.clone());
+            }
+            let fields = raw_fields
+                .iter()
+                .map(|t| subst_ty_simple(t, &map))
+                .collect();
+            return Some((Ty::EnumInst(ename, args), vname, fields));
+        }
+        return Some((Ty::Enum(ename), vname, raw_fields));
+    }
+    None
+}
+
+fn subst_ty_simple(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Param(n) => map.get(n).cloned().unwrap_or_else(|| ty.clone()),
+        Ty::Array(e, l) => Ty::Array(Box::new(subst_ty_simple(e, map)), l.clone()),
+        Ty::Vec(e) => Ty::Vec(Box::new(subst_ty_simple(e, map))),
+        Ty::PendingBatch(e, l) => Ty::PendingBatch(Box::new(subst_ty_simple(e, map)), l.clone()),
+        Ty::Bits(l) => Ty::Bits(l.clone()),
+        Ty::Tuple(es) => Ty::Tuple(es.iter().map(|e| subst_ty_simple(e, map)).collect()),
+        Ty::Option(e) => Ty::Option(Box::new(subst_ty_simple(e, map))),
+        Ty::Pending(e) => Ty::Pending(Box::new(subst_ty_simple(e, map))),
+        Ty::Next(e) => Ty::Next(Box::new(subst_ty_simple(e, map))),
+        Ty::Poison(e) => Ty::Poison(Box::new(subst_ty_simple(e, map))),
+        Ty::Probe(e) => Ty::Probe(Box::new(subst_ty_simple(e, map))),
+        Ty::Caller(a, r) => Ty::Caller(
+            Box::new(subst_ty_simple(a, map)),
+            Box::new(subst_ty_simple(r, map)),
+        ),
+        Ty::LatencyCaller(a, r) => Ty::LatencyCaller(
+            Box::new(subst_ty_simple(a, map)),
+            Box::new(subst_ty_simple(r, map)),
+        ),
+        Ty::Ref(e) => Ty::Ref(Box::new(subst_ty_simple(e, map))),
+        Ty::RefMut(e) => Ty::RefMut(Box::new(subst_ty_simple(e, map))),
+        Ty::StructInst(n, ts, cs) => Ty::StructInst(
+            n.clone(),
+            ts.iter().map(|t| subst_ty_simple(t, map)).collect(),
+            cs.clone(),
+        ),
+        Ty::EnumInst(n, ts) => Ty::EnumInst(
+            n.clone(),
+            ts.iter().map(|t| subst_ty_simple(t, map)).collect(),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+fn lower_path(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    p: &syn::ExprPath,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if p.path.segments.len() == 2 && p.path.segments[0].ident == "Bits" {
+        let vname = p.path.segments[1].ident.to_string();
+        if vname == "ZERO" || vname == "ONES" {
+            let n = bits_width_from_seg(&p.path.segments[0], shared, state, expected)?;
+            shared.bits_widths.insert(n);
+            let ty = Ty::Bits(ArrayLen::Const(n));
+            let addr = alloc_local(builder, state, &ty, shared.model)?;
+            let fname = format!("{}_zero", bits_prefix(n));
+            let fname = if vname == "ONES" {
+                format!("{}_ones", bits_prefix(n))
+            } else {
+                fname
+            };
+            let _ = call_extern(
+                builder,
+                module,
+                shared,
+                &fname,
+                &[types::I64],
+                &[],
+                &[addr],
+            )?;
+            return Ok(Val { ty, kind: ValKind::Addr(addr) });
+        }
+    }
+    if p.path.segments.len() == 1 {
+        let name = p.path.segments[0].ident.to_string();
+        if name == "self" {
+            return Ok(Val {
+                ty: Ty::Struct(state.comp_name.clone()),
+                kind: ValKind::Addr(state.self_ptr),
+            });
+        }
+        if let Some(l) = state.lookup(&name) {
+            if matches!(l.ty, Ty::Ref(_) | Ty::RefMut(_)) {
+                let ptr = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), l.addr, 0);
+                return Ok(Val {
+                    ty: l.ty,
+                    kind: ValKind::Addr(ptr),
+                });
+            }
+            if l.ty.is_scalar() {
+                let v = builder
+                    .ins()
+                    .load(cl_type(&l.ty)?, MemFlagsData::trusted(), l.addr, 0);
+                return Ok(Val {
+                    ty: l.ty,
+                    kind: ValKind::Scalar(v),
+                });
+            }
+            return Ok(Val {
+                ty: l.ty,
+                kind: ValKind::Addr(l.addr),
+            });
+        }
+        if let Some(v) = state.const_values.get(&name).copied() {
+            let ty = state
+                .const_types
+                .get(&name)
+                .cloned()
+                .unwrap_or(Ty::Int(IntTy::usize()));
+            let cty = cl_type(&ty)?;
+            let val = builder.ins().iconst(cty, v as i64);
+            return Ok(Val {
+                ty,
+                kind: ValKind::Scalar(val),
+            });
+        }
+        if let Some(c) = shared.model.consts.get(&name) {
+            let ty = c.ty.clone();
+            let cty = cl_type(&ty)?;
+            let v = builder.ins().iconst(cty, c.value as i64);
+            return Ok(Val {
+                ty,
+                kind: ValKind::Scalar(v),
+            });
+        }
+        if name == "None" {
+            let ty = expected
+                .cloned()
+                .ok_or_else(|| "cannot infer Option type for None".to_string())?;
+            if !ty.is_option() {
+                return Err("None used with non-Option expected type".to_string());
+            }
+            let addr = alloc_local(builder, state, &ty, shared.model)?;
+            let zero = builder.ins().iconst(types::I8, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero, addr, 0);
+            return Ok(Val {
+                ty,
+                kind: ValKind::Addr(addr),
+            });
+        }
+        return Err(format!("unknown path `{name}`"));
+    }
+    if let Some((ety, vname, fields)) = resolve_enum_variant(shared, state, p, expected) {
+        if fields.is_empty() {
+            return Ok(Val {
+                ty: ety.clone(),
+                kind: ValKind::EnumConst {
+                    enum_key: ety.key(),
+                    variant: vname,
+                },
+            });
+        }
+    }
+    Err(format!("unsupported path {}", quote::quote!(#p)))
+}
+
+fn lower_unary(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    u: &syn::ExprUnary,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    match u.op {
+        syn::UnOp::Not(_) => {
+            let v = lower_expr(builder, module, shared, state, &u.expr, Some(&Ty::Bool))?;
+            if let Ty::Bits(ArrayLen::Const(n)) = &v.ty {
+                let n = *n;
+                shared.bits_widths.insert(n);
+                let vp = val_ptr(builder, module, shared, state, &v)?;
+                let out_ty = Ty::Bits(ArrayLen::Const(n));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let fname = format!("{}_not", bits_prefix(n));
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64],
+                    &[],
+                    &[vp, out_addr],
+                )?;
+                return Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) });
+            }
+            let s = load_scalar(builder, &v)?;
+            let zero = builder.ins().iconst(types::I8, 0);
+            let r = builder.ins().icmp(IntCC::Equal, s, zero);
+            Ok(Val {
+                ty: Ty::Bool,
+                kind: ValKind::Scalar(r),
+            })
+        }
+        syn::UnOp::Neg(_) => {
+            let v = lower_expr(builder, module, shared, state, &u.expr, expected)?;
+            if let Ty::Bits(ArrayLen::Const(n)) = &v.ty {
+                let n = *n;
+                shared.bits_widths.insert(n);
+                let vp = val_ptr(builder, module, shared, state, &v)?;
+                let out_ty = Ty::Bits(ArrayLen::Const(n));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let fname = format!("{}_neg", bits_prefix(n));
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64],
+                    &[],
+                    &[vp, out_addr],
+                )?;
+                return Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) });
+            }
+            let ty = v.ty.clone();
+            let it = ty.int().ok_or("negation on non-integer")?;
+            let s = load_scalar(builder, &v)?;
+            if it.signed {
+                let min = if it.bits == 64 {
+                    i64::MIN
+                } else {
+                    -(1i64 << (it.bits - 1))
+                };
+                let is_min = builder.ins().icmp_imm_s(IntCC::Equal, s, min);
+                emit_cond_fault(builder, state, is_min, FAULT_NEG_OVERFLOW);
+            }
+            let r = builder.ins().ineg(s);
+            Ok(Val {
+                ty,
+                kind: ValKind::Scalar(r),
+            })
+        }
+        _ => Err("unsupported unary op".to_string()),
+    }
+}
+
+fn lower_binary(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    b: &syn::ExprBinary,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    match b.op {
+        syn::BinOp::And(_) => {
+            let l = lower_expr(builder, module, shared, state, &b.left, Some(&Ty::Bool))?;
+            let lv = load_scalar(builder, &l)?;
+            let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+            let rhs_block = new_block(builder, state);
+            let done_block = new_block(builder, state);
+            let zero = builder.ins().iconst(types::I8, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero, res_addr, 0);
+            let l_false = builder.ins().icmp(IntCC::Equal, lv, zero);
+            builder
+                .ins()
+                .brif(l_false, done_block, &[], rhs_block, &[]);
+            switch_block(builder, state, rhs_block);
+            let r = lower_expr(builder, module, shared, state, &b.right, Some(&Ty::Bool))?;
+            let rv = load_scalar(builder, &r)?;
+            builder.ins().store(MemFlagsData::trusted(), rv, res_addr, 0);
+            builder.ins().jump(done_block, &[]);
+            state.terminated = true;
+            switch_block(builder, state, done_block);
+            let out = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), res_addr, 0);
+            Ok(Val {
+                ty: Ty::Bool,
+                kind: ValKind::Scalar(out),
+            })
+        }
+        syn::BinOp::Or(_) => {
+            let l = lower_expr(builder, module, shared, state, &b.left, Some(&Ty::Bool))?;
+            let lv = load_scalar(builder, &l)?;
+            let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+            let rhs_block = new_block(builder, state);
+            let done_block = new_block(builder, state);
+            let zero = builder.ins().iconst(types::I8, 0);
+            let one = builder.ins().iconst(types::I8, 1);
+            builder.ins().store(MemFlagsData::trusted(), one, res_addr, 0);
+            let l_true = builder.ins().icmp(IntCC::NotEqual, lv, zero);
+            builder
+                .ins()
+                .brif(l_true, done_block, &[], rhs_block, &[]);
+            switch_block(builder, state, rhs_block);
+            let r = lower_expr(builder, module, shared, state, &b.right, Some(&Ty::Bool))?;
+            let rv = load_scalar(builder, &r)?;
+            builder.ins().store(MemFlagsData::trusted(), rv, res_addr, 0);
+            builder.ins().jump(done_block, &[]);
+            state.terminated = true;
+            switch_block(builder, state, done_block);
+            let out = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), res_addr, 0);
+            Ok(Val {
+                ty: Ty::Bool,
+                kind: ValKind::Scalar(out),
+            })
+        }
+        syn::BinOp::AddAssign(_)
+        | syn::BinOp::SubAssign(_)
+        | syn::BinOp::MulAssign(_)
+        | syn::BinOp::DivAssign(_)
+        | syn::BinOp::RemAssign(_)
+        | syn::BinOp::BitAndAssign(_)
+        | syn::BinOp::BitOrAssign(_)
+        | syn::BinOp::BitXorAssign(_) => {
+            let (addr, ty) = lower_place(builder, module, shared, state, &b.left)?;
+            if let Ty::Bits(ArrayLen::Const(n)) = &ty {
+                let n = *n;
+                shared.bits_widths.insert(n);
+                let bits_ty = Ty::Bits(ArrayLen::Const(n));
+                let rhs = lower_expr(builder, module, shared, state, &b.right, Some(&bits_ty))?;
+                let rhs_ptr = val_ptr(builder, module, shared, state, &rhs)?;
+                let out_addr = alloc_local(builder, state, &bits_ty, shared.model)?;
+                let op = match b.op {
+                    syn::BinOp::AddAssign(_) => "add",
+                    syn::BinOp::SubAssign(_) => "sub",
+                    syn::BinOp::BitAndAssign(_) => "and",
+                    syn::BinOp::BitOrAssign(_) => "or",
+                    syn::BinOp::BitXorAssign(_) => "xor",
+                    _ => return Err("unsupported Bits assign op".to_string()),
+                };
+                let fname = format!("{}_{op}", bits_prefix(n));
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64, types::I64],
+                    &[],
+                    &[addr, rhs_ptr, out_addr],
+                )?;
+                let len64 = builder.ins().iconst(types::I64, 64);
+                emit_copy(builder, module, shared, addr, out_addr, len64)?;
+                return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+            }
+            let cur = builder
+                .ins()
+                .load(cl_type(&ty)?, MemFlagsData::trusted(), addr, 0);
+            let cur_val = Val {
+                ty: ty.clone(),
+                kind: ValKind::Scalar(cur),
+            };
+            let rhs = lower_expr(builder, module, shared, state, &b.right, Some(&ty))?;
+            let res = match b.op {
+                syn::BinOp::AddAssign(_)
+                | syn::BinOp::SubAssign(_)
+                | syn::BinOp::MulAssign(_)
+                | syn::BinOp::DivAssign(_)
+                | syn::BinOp::RemAssign(_) => {
+                    let op = match b.op {
+                        syn::BinOp::AddAssign(_) => ArithOp::Add,
+                        syn::BinOp::SubAssign(_) => ArithOp::Sub,
+                        syn::BinOp::MulAssign(_) => ArithOp::Mul,
+                        syn::BinOp::DivAssign(_) => ArithOp::Div,
+                        syn::BinOp::RemAssign(_) => ArithOp::Rem,
+                        _ => unreachable!(),
+                    };
+                    emit_arith(builder, module, shared, state, op, &cur_val, &rhs)?
+                }
+                syn::BinOp::BitAndAssign(_)
+                | syn::BinOp::BitOrAssign(_)
+                | syn::BinOp::BitXorAssign(_) => {
+                    let rv = load_scalar(builder, &rhs)?;
+                    let v = match b.op {
+                        syn::BinOp::BitAndAssign(_) => builder.ins().band(cur, rv),
+                        syn::BinOp::BitOrAssign(_) => builder.ins().bor(cur, rv),
+                        syn::BinOp::BitXorAssign(_) => builder.ins().bxor(cur, rv),
+                        _ => unreachable!(),
+                    };
+                    Val { ty: ty.clone(), kind: ValKind::Scalar(v) }
+                }
+                _ => unreachable!(),
+            };
+            store_scalar(builder, &res, addr)?;
+            Ok(Val {
+                ty: Ty::Unit,
+                kind: ValKind::Unit,
+            })
+        }
+        syn::BinOp::Add(_)
+        | syn::BinOp::Sub(_)
+        | syn::BinOp::Mul(_)
+        | syn::BinOp::Div(_)
+        | syn::BinOp::Rem(_) => {
+            let l = lower_expr(builder, module, shared, state, &b.left, expected)?;
+            if let Ty::Bits(ArrayLen::Const(n)) = &l.ty {
+                let n = *n;
+                shared.bits_widths.insert(n);
+                let bits_ty = Ty::Bits(ArrayLen::Const(n));
+                let r = lower_expr(builder, module, shared, state, &b.right, Some(&bits_ty))?;
+                let lp = val_ptr(builder, module, shared, state, &l)?;
+                let rp = val_ptr(builder, module, shared, state, &r)?;
+                let out_addr = alloc_local(builder, state, &bits_ty, shared.model)?;
+                let op = match b.op {
+                    syn::BinOp::Add(_) => "add",
+                    syn::BinOp::Sub(_) => "sub",
+                    syn::BinOp::Mul(_) => "mul",
+                    _ => return Err("Bits division/remainder is not supported".to_string()),
+                };
+                let fname = format!("{}_{op}", bits_prefix(n));
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64, types::I64],
+                    &[],
+                    &[lp, rp, out_addr],
+                )?;
+                return Ok(Val { ty: bits_ty, kind: ValKind::Addr(out_addr) });
+            }
+            if let Ty::Struct(_) = &l.ty {
+                let op = match b.op {
+                    syn::BinOp::Add(_) => "add",
+                    syn::BinOp::Sub(_) => "sub",
+                    syn::BinOp::Mul(_) => "mul",
+                    syn::BinOp::Div(_) => "div",
+                    syn::BinOp::Rem(_) => "rem",
+                    _ => unreachable!(),
+                };
+                let r = lower_expr(builder, module, shared, state, &b.right, Some(&l.ty))?;
+                let lp = val_ptr(builder, module, shared, state, &l)?;
+                let rp = val_ptr(builder, module, shared, state, &r)?;
+                let out_addr = alloc_local(builder, state, &l.ty, shared.model)?;
+                let tykey = l.ty.key();
+                shared.struct_binops.insert((tykey.clone(), op.to_string()));
+                let fname = format!("__cl_op_{op}_{tykey}");
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64, types::I64],
+                    &[],
+                    &[lp, rp, out_addr],
+                )?;
+                return Ok(Val { ty: l.ty.clone(), kind: ValKind::Addr(out_addr) });
+            }
+            let rty = if l.ty.is_int() {
+                l.ty.clone()
+            } else if let Some(Ty::Int(it)) = expected {
+                Ty::Int(*it)
+            } else {
+                return Err("arithmetic on non-integer".to_string());
+            };
+            let r = lower_expr(builder, module, shared, state, &b.right, Some(&rty))?;
+            let op = match b.op {
+                syn::BinOp::Add(_) => ArithOp::Add,
+                syn::BinOp::Sub(_) => ArithOp::Sub,
+                syn::BinOp::Mul(_) => ArithOp::Mul,
+                syn::BinOp::Div(_) => ArithOp::Div,
+                syn::BinOp::Rem(_) => ArithOp::Rem,
+                _ => unreachable!(),
+            };
+            emit_arith(builder, module, shared, state, op, &l, &r)
+        }
+        syn::BinOp::BitAnd(_)
+        | syn::BinOp::BitOr(_)
+        | syn::BinOp::BitXor(_)
+        | syn::BinOp::Shl(_)
+        | syn::BinOp::Shr(_) => {
+            let l = lower_expr(builder, module, shared, state, &b.left, expected)?;
+            if let Ty::Bits(ArrayLen::Const(n)) = &l.ty {
+                let n = *n;
+                shared.bits_widths.insert(n);
+                let bits_ty = Ty::Bits(ArrayLen::Const(n));
+                let lp = val_ptr(builder, module, shared, state, &l)?;
+                let out_addr = alloc_local(builder, state, &bits_ty, shared.model)?;
+                let fname = match b.op {
+                    syn::BinOp::BitAnd(_) => format!("{}_and", bits_prefix(n)),
+                    syn::BinOp::BitOr(_) => format!("{}_or", bits_prefix(n)),
+                    syn::BinOp::BitXor(_) => format!("{}_xor", bits_prefix(n)),
+                    syn::BinOp::Shl(_) | syn::BinOp::Shr(_) => {
+                        let r = lower_expr(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            &b.right,
+                            Some(&Ty::Int(IntTy::usize())),
+                        )?;
+                        let sh = load_scalar(builder, &r)?;
+                        let op = if matches!(b.op, syn::BinOp::Shl(_)) { "shl" } else { "shr" };
+                        let fname = format!("{}_{op}", bits_prefix(n));
+                        let _ = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64, types::I64, types::I64],
+                            &[],
+                            &[lp, sh, out_addr],
+                        )?;
+                        return Ok(Val { ty: bits_ty, kind: ValKind::Addr(out_addr) });
+                    }
+                    _ => unreachable!(),
+                };
+                let r = lower_expr(builder, module, shared, state, &b.right, Some(&bits_ty))?;
+                let rp = val_ptr(builder, module, shared, state, &r)?;
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64, types::I64],
+                    &[],
+                    &[lp, rp, out_addr],
+                )?;
+                return Ok(Val { ty: bits_ty, kind: ValKind::Addr(out_addr) });
+            }
+            if l.ty.is_int() {
+                let lv = load_scalar(builder, &l)?;
+                let r = lower_expr(builder, module, shared, state, &b.right, None)?;
+                let rv_raw = load_scalar(builder, &r)?;
+                let lty = l.ty.int().unwrap();
+                let rty = r.ty.int().ok_or("bitwise shift amount must be integer")?;
+                let rv = if rty.bits < lty.bits {
+                    if rty.signed {
+                        builder.ins().sextend(cl_type(&l.ty)?, rv_raw)
+                    } else {
+                        builder.ins().uextend(cl_type(&l.ty)?, rv_raw)
+                    }
+                } else if rty.bits > lty.bits {
+                    builder.ins().ireduce(cl_type(&l.ty)?, rv_raw)
+                } else {
+                    rv_raw
+                };
+                let v = match b.op {
+                    syn::BinOp::BitAnd(_) => builder.ins().band(lv, rv),
+                    syn::BinOp::BitOr(_) => builder.ins().bor(lv, rv),
+                    syn::BinOp::BitXor(_) => builder.ins().bxor(lv, rv),
+                    syn::BinOp::Shl(_) => builder.ins().ishl(lv, rv),
+                    syn::BinOp::Shr(_) => {
+                        if lty.signed {
+                            builder.ins().sshr(lv, rv)
+                        } else {
+                            builder.ins().ushr(lv, rv)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                return Ok(Val { ty: l.ty.clone(), kind: ValKind::Scalar(v) });
+            }
+            Err(format!("unsupported binary op: {}", quote::quote!(#b.op)))
+        }
+        syn::BinOp::Eq(_)
+        | syn::BinOp::Ne(_)
+        | syn::BinOp::Lt(_)
+        | syn::BinOp::Le(_)
+        | syn::BinOp::Gt(_)
+        | syn::BinOp::Ge(_) => {
+            let l = lower_expr(builder, module, shared, state, &b.left, None)?;
+            if let Ty::Bits(ArrayLen::Const(n)) = &l.ty {
+                let n = *n;
+                shared.bits_widths.insert(n);
+                let bits_ty = Ty::Bits(ArrayLen::Const(n));
+                let r = lower_expr(builder, module, shared, state, &b.right, Some(&bits_ty))?;
+                let lp = val_ptr(builder, module, shared, state, &l)?;
+                let rp = val_ptr(builder, module, shared, state, &r)?;
+                let fname = format!("{}_cmp", bits_prefix(n));
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64],
+                    &[types::I32],
+                    &[lp, rp],
+                )?;
+                let zero = builder.ins().iconst(types::I32, 0);
+                let cc = match b.op {
+                    syn::BinOp::Eq(_) => IntCC::Equal,
+                    syn::BinOp::Ne(_) => IntCC::NotEqual,
+                    syn::BinOp::Lt(_) => IntCC::SignedLessThan,
+                    syn::BinOp::Le(_) => IntCC::SignedLessThanOrEqual,
+                    syn::BinOp::Gt(_) => IntCC::SignedGreaterThan,
+                    syn::BinOp::Ge(_) => IntCC::SignedGreaterThanOrEqual,
+                    _ => unreachable!(),
+                };
+                let v = builder.ins().icmp(cc, res[0], zero);
+                return Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(v) });
+            }
+            let r = lower_expr(builder, module, shared, state, &b.right, Some(&l.ty))?;
+            if l.ty.is_enum() {
+                let ekey = l.ty.key();
+                let lt = enum_tag_with_state(builder, module, shared, state, &ekey, &l)?;
+                let rt = enum_tag_with_state(builder, module, shared, state, &ekey, &r)?;
+                let cc = match b.op {
+                    syn::BinOp::Eq(_) => IntCC::Equal,
+                    syn::BinOp::Ne(_) => IntCC::NotEqual,
+                    _ => return Err("ordering comparison on enum".to_string()),
+                };
+                let v = builder.ins().icmp(cc, lt, rt);
+                return Ok(Val {
+                    ty: Ty::Bool,
+                    kind: ValKind::Scalar(v),
+                });
+            }
+            if l.ty.is_scalar() {
+                let lv = load_scalar(builder, &l)?;
+                let rv = load_scalar(builder, &r)?;
+                let cc = match (&l.ty, &b.op) {
+                    (Ty::Bool, syn::BinOp::Eq(_)) => IntCC::Equal,
+                    (Ty::Bool, syn::BinOp::Ne(_)) => IntCC::NotEqual,
+                    (Ty::Int(_), syn::BinOp::Eq(_)) => IntCC::Equal,
+                    (Ty::Int(_), syn::BinOp::Ne(_)) => IntCC::NotEqual,
+                    (Ty::Int(it), syn::BinOp::Lt(_)) => {
+                        if it.signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan }
+                    }
+                    (Ty::Int(it), syn::BinOp::Le(_)) => {
+                        if it.signed { IntCC::SignedLessThanOrEqual } else { IntCC::UnsignedLessThanOrEqual }
+                    }
+                    (Ty::Int(it), syn::BinOp::Gt(_)) => {
+                        if it.signed { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan }
+                    }
+                    (Ty::Int(it), syn::BinOp::Ge(_)) => {
+                        if it.signed { IntCC::SignedGreaterThanOrEqual } else { IntCC::UnsignedGreaterThanOrEqual }
+                    }
+                    _ => return Err("unsupported comparison".to_string()),
+                };
+                let v = builder.ins().icmp(cc, lv, rv);
+                return Ok(Val {
+                    ty: Ty::Bool,
+                    kind: ValKind::Scalar(v),
+                });
+            }
+            Err(format!("comparison on unsupported type {}", l.ty.key()))
+        }
+        _ => Err(format!("unsupported binary op: {}", quote::quote!(#b.op))),
+    }
+}
+
+fn emit_arith(
+    builder: &mut FunctionBuilder,
+    _module: &mut ObjectModule,
+    _shared: &mut Shared,
+    state: &mut State,
+    op: ArithOp,
+    l: &Val,
+    r: &Val,
+) -> Result<Val, String> {
+    let ty = l.ty.clone();
+    let it = ty.int().ok_or("arithmetic on non-integer")?;
+    let lv = load_scalar(builder, l)?;
+    let rv = load_scalar(builder, r)?;
+    let cty = cl_type(&ty)?;
+    let (res, fault) = match op {
+        ArithOp::Add => {
+            let (res, ov) = if it.signed {
+                builder.ins().sadd_overflow(lv, rv)
+            } else {
+                builder.ins().uadd_overflow(lv, rv)
+            };
+            (res, Some((ov, FAULT_ADD_OVERFLOW)))
+        }
+        ArithOp::Sub => {
+            let (res, ov) = if it.signed {
+                builder.ins().ssub_overflow(lv, rv)
+            } else {
+                builder.ins().usub_overflow(lv, rv)
+            };
+            (res, Some((ov, FAULT_SUB_OVERFLOW)))
+        }
+        ArithOp::Mul => {
+            let (res, ov) = if it.signed {
+                builder.ins().smul_overflow(lv, rv)
+            } else {
+                builder.ins().umul_overflow(lv, rv)
+            };
+            (res, Some((ov, FAULT_MUL_OVERFLOW)))
+        }
+        ArithOp::Div => {
+            let zero = builder.ins().iconst(cty, 0);
+            let is_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+            emit_cond_fault(builder, state, is_zero, FAULT_DIV_ZERO);
+            if it.signed {
+                let min = if it.bits == 64 {
+                    i64::MIN
+                } else {
+                    -(1i64 << (it.bits - 1))
+                };
+                let is_min = builder.ins().icmp_imm_s(IntCC::Equal, lv, min);
+                let neg1 = builder.ins().iconst(cty, -1);
+                let is_neg1 = builder.ins().icmp(IntCC::Equal, rv, neg1);
+                let both = builder.ins().band(is_min, is_neg1);
+                emit_cond_fault(builder, state, both, FAULT_DIV_OVERFLOW);
+                let res = builder.ins().sdiv(lv, rv);
+                (res, None)
+            } else {
+                let res = builder.ins().udiv(lv, rv);
+                (res, None)
+            }
+        }
+        ArithOp::Rem => {
+            let zero = builder.ins().iconst(cty, 0);
+            let is_zero = builder.ins().icmp(IntCC::Equal, rv, zero);
+            emit_cond_fault(builder, state, is_zero, FAULT_REM_ZERO);
+            if it.signed {
+                let min = if it.bits == 64 {
+                    i64::MIN
+                } else {
+                    -(1i64 << (it.bits - 1))
+                };
+                let is_min = builder.ins().icmp_imm_s(IntCC::Equal, lv, min);
+                let neg1 = builder.ins().iconst(cty, -1);
+                let is_neg1 = builder.ins().icmp(IntCC::Equal, rv, neg1);
+                let both = builder.ins().band(is_min, is_neg1);
+                emit_cond_fault(builder, state, both, FAULT_REM_OVERFLOW);
+                let res = builder.ins().srem(lv, rv);
+                (res, None)
+            } else {
+                let res = builder.ins().urem(lv, rv);
+                (res, None)
+            }
+        }
+    };
+    if let Some((ov, code)) = fault {
+        emit_cond_fault(builder, state, ov, code);
+    }
+    Ok(Val {
+        ty,
+        kind: ValKind::Scalar(res),
+    })
+}
+
+fn lower_cast(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    c: &syn::ExprCast,
+) -> Result<Val, String> {
+    let v = lower_expr(builder, module, shared, state, &c.expr, None)?;
+    let target = resolve_state_ty(&c.ty, shared, state)?;
+    let src_ty = v.ty.int().ok_or("cast from non-integer")?;
+    let dst_ty = target.int().ok_or("cast to non-integer")?;
+    let s = load_scalar(builder, &v)?;
+    let r = if dst_ty.bits < src_ty.bits {
+        builder.ins().ireduce(cl_type(&target)?, s)
+    } else if dst_ty.bits > src_ty.bits {
+        if src_ty.signed {
+            builder.ins().sextend(cl_type(&target)?, s)
+        } else {
+            builder.ins().uextend(cl_type(&target)?, s)
+        }
+    } else {
+        s
+    };
+    Ok(Val {
+        ty: target,
+        kind: ValKind::Scalar(r),
+    })
+}
+
+fn lower_struct_lit(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    s: &syn::ExprStruct,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    let mut name = match s.path.segments.last() {
+        Some(seg) => seg.ident.to_string(),
+        None => return Err("empty struct path".to_string()),
+    };
+    if let Some(Ty::Struct(n)) = expected {
+        if let Some(sd) = shared.model.structs.get(n) {
+            if sd.rust_name.starts_with(&format!("{name}<")) {
+                name = n.clone();
+            }
+        }
+    }
+    let ty = Ty::Struct(name.clone());
+    let sd = shared
+        .model
+        .structs
+        .get(&name)
+        .ok_or_else(|| format!("unknown struct {name}"))?
+        .clone();
+    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    for fv in &s.fields {
+        let fname = match &fv.member {
+            syn::Member::Named(id) => id.to_string(),
+            syn::Member::Unnamed(_) => return Err("tuple struct literal not supported".to_string()),
+        };
+        let fd = sd
+            .fields
+            .iter()
+            .find(|f| f.name == fname)
+            .ok_or_else(|| format!("unknown field {name}.{fname}"))?;
+        let val = lower_expr(builder, module, shared, state, &fv.expr, Some(&fd.ty))?;
+        let key = format!("ty.s_{name}.f.{fname}.off");
+        let off = load_layout(builder, shared, state, &key)?;
+        let faddr = builder.ins().iadd(addr, off);
+        store_value_state(builder, module, shared, state, &val, faddr)?;
+    }
+    let _ = expected;
+    Ok(Val {
+        ty,
+        kind: ValKind::Addr(addr),
+    })
+}
+
+fn lower_tuple_lit(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    t: &syn::ExprTuple,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if t.elems.is_empty() {
+        return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+    }
+    let exp_elems = expected.and_then(|e| e.tuple_elems()).map(|s| s.to_vec());
+    let mut vals = Vec::new();
+    let mut tys = Vec::new();
+    for (i, e) in t.elems.iter().enumerate() {
+        let exp = exp_elems.as_ref().and_then(|v| v.get(i));
+        let v = lower_expr(builder, module, shared, state, e, exp)?;
+        tys.push(v.ty.clone());
+        vals.push(v);
+    }
+    let ty = Ty::Tuple(tys.clone());
+    let offsets = tuple_offsets_dynamic(builder, shared, state, &tys)?;
+    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    for (i, v) in vals.iter().enumerate() {
+        let faddr = builder.ins().iadd(addr, offsets[i]);
+        store_value_state(builder, module, shared, state, v, faddr)?;
+    }
+    Ok(Val {
+        ty,
+        kind: ValKind::Addr(addr),
+    })
+}
+
+fn lower_repeat_lit(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    rep: &syn::ExprRepeat,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    let exp_elem = expected.and_then(|e| e.array_elem().map(|(t, _)| t.clone()));
+    let v = lower_expr(builder, module, shared, state, &rep.expr, exp_elem.as_ref())?;
+    let consts = state_const_vals(shared, state);
+    let len = eval_const_int(&rep.len, &consts)? as usize;
+    let ty = Ty::Array(Box::new(v.ty.clone()), ArrayLen::Const(len));
+    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    let esize = size_of_ty(builder, shared, state, &v.ty)?;
+    for i in 0..len {
+        let off = builder.ins().imul_imm_s(esize, i as i64);
+        let eaddr = builder.ins().iadd(addr, off);
+        store_value_state(builder, module, shared, state, &v, eaddr)?;
+    }
+    Ok(Val { ty, kind: ValKind::Addr(addr) })
+}
+
+fn lower_array_lit(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    a: &syn::ExprArray,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    let exp_elem = expected.and_then(|e| e.array_elem().map(|(t, _)| t.clone()));
+    if a.elems.len() == 1 {
+        if let syn::Expr::Repeat(rep) = &a.elems[0] {
+            let v = lower_expr(builder, module, shared, state, &rep.expr, exp_elem.as_ref())?;
+            let consts = state_const_vals(shared, state);
+            let len = eval_const_int(&rep.len, &consts)? as usize;
+            let ty = Ty::Array(Box::new(v.ty.clone()), ArrayLen::Const(len));
+            let addr = alloc_local(builder, state, &ty, shared.model)?;
+            let esize = size_of_ty(builder, shared, state, &v.ty)?;
+            for i in 0..len {
+                let off = builder.ins().imul_imm_s(esize, i as i64);
+                let eaddr = builder.ins().iadd(addr, off);
+                store_value_state(builder, module, shared, state, &v, eaddr)?;
+            }
+            return Ok(Val {
+                ty,
+                kind: ValKind::Addr(addr),
+            });
+        }
+    }
+    let mut vals = Vec::new();
+    let mut elem_ty: Option<Ty> = exp_elem;
+    for e in &a.elems {
+        let v = lower_expr(builder, module, shared, state, e, elem_ty.as_ref())?;
+        if elem_ty.is_none() {
+            elem_ty = Some(v.ty.clone());
+        }
+        vals.push(v);
+    }
+    let elem_ty = elem_ty.ok_or("empty array literal")?;
+    let ty = Ty::Array(Box::new(elem_ty.clone()), ArrayLen::Const(vals.len()));
+    let addr = alloc_local(builder, state, &ty, shared.model)?;
+    let esize = size_of_ty(builder, shared, state, &elem_ty)?;
+    for (i, v) in vals.iter().enumerate() {
+        let off = builder.ins().imul_imm_s(esize, i as i64);
+        let eaddr = builder.ins().iadd(addr, off);
+        store_value_state(builder, module, shared, state, v, eaddr)?;
+    }
+    Ok(Val {
+        ty,
+        kind: ValKind::Addr(addr),
+    })
+}
+
+fn infer_expr_ty(
+    shared: &Shared,
+    state: &State,
+    expr: &syn::Expr,
+) -> Option<Ty> {
+    match expr {
+        syn::Expr::Path(p) => {
+            if p.path.segments.len() == 1 {
+                let name = p.path.segments[0].ident.to_string();
+                if name == "self" {
+                    return Some(Ty::Struct(state.comp_name.clone()));
+                }
+                if let Some(l) = state.lookup(&name) {
+                    return Some(l.ty.clone());
+                }
+                if let Some(v) = state.const_values.get(&name) {
+                    let ty = state
+                        .const_types
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Ty::Int(IntTy::usize()));
+                    let _ = v;
+                    return Some(ty);
+                }
+                if let Some(c) = shared.model.consts.get(&name) {
+                    return Some(c.ty.clone());
+                }
+            }
+            None
+        }
+        syn::Expr::Reference(r) => {
+            let inner = infer_expr_ty(shared, state, &r.expr)?;
+            if r.mutability.is_some() {
+                Some(Ty::RefMut(Box::new(inner)))
+            } else {
+                Some(Ty::Ref(Box::new(inner)))
+            }
+        }
+        syn::Expr::Paren(p) => infer_expr_ty(shared, state, &p.expr),
+        syn::Expr::Cast(c) => resolve_state_ty(&c.ty, shared, state).ok(),
+        syn::Expr::Field(f) => {
+            let base = infer_expr_ty(shared, state, &f.base)?;
+            let base = match base {
+                Ty::Ref(inner) | Ty::RefMut(inner) => *inner,
+                t => t,
+            };
+            let Ty::Struct(sname) = base else { return None };
+            let fname = match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            };
+            shared
+                .model
+                .structs
+                .get(&sname)?
+                .fields
+                .iter()
+                .find(|x| x.name == fname)
+                .map(|x| x.ty.clone())
+        }
+        syn::Expr::Index(ix) => {
+            let base = infer_expr_ty(shared, state, &ix.expr)?;
+            let base = match base {
+                Ty::Ref(inner) | Ty::RefMut(inner) => *inner,
+                t => t,
+            };
+            match base {
+                Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) => Some(*e),
+                _ => None,
+            }
+        }
+        syn::Expr::MethodCall(m) => {
+            let recv = infer_expr_ty(shared, state, &m.receiver)?;
+            let recv = match recv {
+                Ty::Ref(inner) | Ty::RefMut(inner) => *inner,
+                t => t,
+            };
+            let method = m.method.to_string();
+            match recv {
+                Ty::Bits(_) => match method.as_str() {
+                    "slice" | "zext" | "sext" | "sign_extend" => {
+                        let n = method_turbofish_const(m, shared, state).ok()??;
+                        Some(Ty::Bits(ArrayLen::Const(n)))
+                    }
+                    "to_u64" => Some(Ty::Int(IntTy::new(false, 64))),
+                    "to_bool" | "is_zero" | "get" => Some(Ty::Bool),
+                    "width" => Some(Ty::Int(IntTy::usize())),
+                    _ => Some(Ty::Bits(ArrayLen::Const(0))),
+                },
+                Ty::Int(_) => Some(Ty::Int(IntTy::usize())),
+                Ty::Array(_, _) => match method.as_str() {
+                    "len" => Some(Ty::Int(IntTy::usize())),
+                    "is_empty" => Some(Ty::Bool),
+                    _ => None,
+                },
+                Ty::PendingBatch(_, _) => match method.as_str() {
+                    "len" | "capacity" => Some(Ty::Int(IntTy::usize())),
+                    "is_empty" | "is_full" => Some(Ty::Bool),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        syn::Expr::Binary(b) => infer_expr_ty(shared, state, &b.left),
+        syn::Expr::Unary(u) => infer_expr_ty(shared, state, &u.expr),
+        syn::Expr::Struct(s) => {
+            let name = s.path.segments.last()?.ident.to_string();
+            Some(Ty::Struct(name))
+        }
+        syn::Expr::Array(a) => {
+            let first = a.elems.first()?;
+            let et = infer_expr_ty(shared, state, first)?;
+            Some(Ty::Array(Box::new(et), ArrayLen::Const(a.elems.len())))
+        }
+        syn::Expr::Tuple(t) => {
+            let mut ts = Vec::new();
+            for e in &t.elems {
+                ts.push(infer_expr_ty(shared, state, e)?);
+            }
+            Some(Ty::Tuple(ts))
+        }
+        _ => None,
+    }
+}
+
+fn unify_ty_infer(
+    param: &Ty,
+    actual: &Ty,
+    type_map: &mut HashMap<String, Ty>,
+    const_map: &mut HashMap<String, i128>,
+) {
+    match (param, actual) {
+        (Ty::Param(p), a) => {
+            type_map.entry(p.clone()).or_insert_with(|| a.clone());
+        }
+        (Ty::Bits(ArrayLen::Param(p)), Ty::Bits(ArrayLen::Const(n))) => {
+            const_map.entry(p.clone()).or_insert(*n as i128);
+        }
+        (Ty::Array(pe, pl), Ty::Array(ae, al)) => {
+            unify_ty_infer(pe, ae, type_map, const_map);
+            if let (ArrayLen::Param(p), ArrayLen::Const(n)) = (pl, al) {
+                const_map.entry(p.clone()).or_insert(*n as i128);
+            }
+        }
+        (Ty::PendingBatch(pe, pl), Ty::PendingBatch(ae, al)) => {
+            unify_ty_infer(pe, ae, type_map, const_map);
+            if let (ArrayLen::Param(p), ArrayLen::Const(n)) = (pl, al) {
+                const_map.entry(p.clone()).or_insert(*n as i128);
+            }
+        }
+        (Ty::Option(pe), Ty::Option(ae))
+        | (Ty::Pending(pe), Ty::Pending(ae))
+        | (Ty::Next(pe), Ty::Next(ae))
+        | (Ty::Poison(pe), Ty::Poison(ae))
+        | (Ty::Probe(pe), Ty::Probe(ae))
+        | (Ty::Vec(pe), Ty::Vec(ae)) => unify_ty_infer(pe, ae, type_map, const_map),
+        (Ty::Ref(pe), Ty::Ref(ae)) | (Ty::RefMut(pe), Ty::RefMut(ae)) => {
+            unify_ty_infer(pe, ae, type_map, const_map)
+        }
+        (Ty::Tuple(ps), Ty::Tuple(as_)) if ps.len() == as_.len() => {
+            for (p, a) in ps.iter().zip(as_.iter()) {
+                unify_ty_infer(p, a, type_map, const_map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lower_call(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    c: &syn::ExprCall,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if let syn::Expr::Path(p) = &*c.func {
+        if p.path.segments.len() == 2 && p.path.segments[0].ident == "Bits" {
+            let method = p.path.segments[1].ident.to_string();
+            let n = bits_width_from_seg(&p.path.segments[0], shared, state, expected)?;
+            shared.bits_widths.insert(n);
+            let ty = Ty::Bits(ArrayLen::Const(n));
+            let addr = alloc_local(builder, state, &ty, shared.model)?;
+            match method.as_str() {
+                "from_u64" => {
+                    if c.args.len() != 1 {
+                        return Err("Bits::from_u64 expects one arg".to_string());
+                    }
+                    let v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &c.args[0],
+                        Some(&Ty::Int(IntTy::new(false, 64))),
+                    )?;
+                    let sv = load_scalar(builder, &v)?;
+                    let fname = format!("{}_from_u64", bits_prefix(n));
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[],
+                        &[sv, addr],
+                    )?;
+                    return Ok(Val { ty, kind: ValKind::Addr(addr) });
+                }
+                "from_bool" => {
+                    if c.args.len() != 1 {
+                        return Err("Bits::from_bool expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &c.args[0], Some(&Ty::Bool))?;
+                    let sv = load_scalar(builder, &v)?;
+                    let fname = format!("{}_from_bool", bits_prefix(n));
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I32, types::I64],
+                        &[],
+                        &[sv, addr],
+                    )?;
+                    return Ok(Val { ty, kind: ValKind::Addr(addr) });
+                }
+                _ => return Err(format!("unsupported Bits constructor `{method}`")),
+            }
+        }
+    }
+    if let syn::Expr::Path(p) = &*c.func {
+        if p.path.segments.len() == 1 {
+            let name = p.path.segments[0].ident.to_string();
+            if name == "Some" {
+                if c.args.len() != 1 {
+                    return Err("Some expects one argument".to_string());
+                }
+                let exp_elem = expected.and_then(|e| e.option_elem().cloned());
+                let v = lower_expr(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    &c.args[0],
+                    exp_elem.as_ref(),
+                )?;
+                let elem = exp_elem.unwrap_or_else(|| v.ty.clone());
+                let ty = Ty::Option(Box::new(elem.clone()));
+                let addr = alloc_local(builder, state, &ty, shared.model)?;
+                let one = builder.ins().iconst(types::I8, 1);
+                builder.ins().store(MemFlagsData::trusted(), one, addr, 0);
+                let poff_key = format!("ty.{}.payload_off", ty.key());
+                let poff = load_layout(builder, shared, state, &poff_key)?;
+                let paddr = builder.ins().iadd(addr, poff);
+                store_value_state(builder, module, shared, state, &v, paddr)?;
+                return Ok(Val {
+                    ty,
+                    kind: ValKind::Addr(addr),
+                });
+            }
+        }
+    }
+    if let syn::Expr::Path(p) = &*c.func {
+        if let Some((ety, vname, fields)) = resolve_enum_variant(shared, state, p, expected) {
+            if c.args.len() != fields.len() {
+                return Err(format!("enum variant {vname} arity mismatch"));
+            }
+            let mut ptrs = Vec::new();
+            for (i, fty) in fields.iter().enumerate() {
+                let av = lower_expr(builder, module, shared, state, &c.args[i], Some(fty))?;
+                let ap = val_ptr(builder, module, shared, state, &av)?;
+                ptrs.push(ap);
+            }
+            let out_addr = alloc_local(builder, state, &ety, shared.model)?;
+            let tykey = ety.key();
+            let key = format!("{tykey}_{vname}");
+            shared.enum_makes.insert(key, (ety.clone(), vname.clone(), fields.clone()));
+            let fname = format!("__cl_enum_{tykey}_make_{vname}");
+            let params = vec![types::I64; ptrs.len() + 1];
+            ptrs.push(out_addr);
+            let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+            return Ok(Val { ty: ety, kind: ValKind::Addr(out_addr) });
+        }
+        // Tuple struct construction.
+        if let Some(last_seg) = p.path.segments.last() {
+            let sname = last_seg.ident.to_string();
+            if let Some(sd) = shared.model.structs.get(&sname).cloned() {
+                if !sd.is_component
+                    && !sd.fields.is_empty()
+                    && sd.fields.iter().all(|f| f.name.chars().all(|c| c.is_ascii_digit()))
+                    && c.args.len() == sd.fields.len()
+                {
+                    let ty = Ty::Struct(sname.clone());
+                    let addr = alloc_local(builder, state, &ty, shared.model)?;
+                    for (i, fd) in sd.fields.iter().enumerate() {
+                        let av = lower_expr(builder, module, shared, state, &c.args[i], Some(&fd.ty))?;
+                        let key = format!("ty.s_{sname}.f.{}.off", fd.name);
+                        let off = load_layout(builder, shared, state, &key)?;
+                        let faddr = builder.ins().iadd(addr, off);
+                        store_value_state(builder, module, shared, state, &av, faddr)?;
+                    }
+                    return Ok(Val { ty, kind: ValKind::Addr(addr) });
+                }
+            }
+        }
+        let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+        let last = segs.last().cloned().unwrap_or_default();
+        if last == "new" || last == "default" || last == "uninit" {
+            let mut target_ty: Option<Ty> = expected.cloned();
+            for seg in p.path.segments.iter() {
+                if seg.ident == "PendingBatch" {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        let mut ts: Vec<Ty> = Vec::new();
+                        let mut cs: Vec<ArrayLen> = Vec::new();
+                        for a in &ab.args {
+                            match a {
+                                syn::GenericArgument::Type(t) => {
+                                    ts.push(resolve_state_ty(t, shared, state)?);
+                                }
+                                syn::GenericArgument::Const(e) => {
+                                    let consts = state_const_vals(shared, state);
+                                    let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+                                    cs.push(resolve_const_arg(e, &consts, &cp)?);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (Some(t), Some(n)) = (ts.first(), cs.first()) {
+                            target_ty = Some(Ty::PendingBatch(Box::new(t.clone()), n.clone()));
+                        }
+                    }
+                } else if seg.ident == "Poison" {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        for a in &ab.args {
+                            if let syn::GenericArgument::Type(t) = a {
+                                let ty = resolve_state_ty(t, shared, state)?;
+                                target_ty = Some(Ty::Poison(Box::new(ty)));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ty) = target_ty {
+                match &ty {
+                    Ty::PendingBatch(_, _) if last == "new" || last == "default" => {
+                        let addr = alloc_local(builder, state, &ty, shared.model)?;
+                        let key = ty.key();
+                        let fname = format!("__cl_batch_{key}_new");
+                        let _ = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64],
+                            &[],
+                            &[addr],
+                        )?;
+                        return Ok(Val { ty, kind: ValKind::Addr(addr) });
+                    }
+                    Ty::Poison(_) if last == "uninit" => {
+                        let addr = alloc_local(builder, state, &ty, shared.model)?;
+                        let key = ty.key();
+                        let fname = format!("__cl_poison_{key}_uninit");
+                        let _ = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64],
+                            &[],
+                            &[addr],
+                        )?;
+                        return Ok(Val { ty, kind: ValKind::Addr(addr) });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(seg) = p.path.segments.last() {
+            let name = seg.ident.to_string();
+            if let Some(h) = shared.model.helper_fns.get(&name).cloned() {
+                let mut concrete_args = h.args.clone();
+                let mut concrete_ret = h.ret.clone();
+                let mut wrapper_name = format!("__cl_helper_{name}");
+                if h.is_generic {
+                    let mut type_map: HashMap<String, Ty> = HashMap::new();
+                    let mut const_map: HashMap<String, i128> = HashMap::new();
+                    let mut turbofish: Vec<String> = Vec::new();
+                    let mut mangled_parts: Vec<String> = Vec::new();
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        if ab.args.len() != h.generic_order.len() {
+                            return Err(format!(
+                                "helper `{name}` expects {} generic args, got {}",
+                                h.generic_order.len(),
+                                ab.args.len()
+                            ));
+                        }
+                        for ((is_const, pname), garg) in h.generic_order.iter().zip(ab.args.iter()) {
+                            if *is_const {
+                                let consts = state_const_vals(shared, state);
+                                let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+                                let v = match garg {
+                                    syn::GenericArgument::Const(e) => {
+                                        eval_const_int(e, &consts).map_err(|e| {
+                                            format!("helper `{name}` const arg `{pname}`: {e}")
+                                        })?
+                                    }
+                                    syn::GenericArgument::Type(t) => {
+                                        if let syn::Type::Path(tp) = t {
+                                            if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                                                let id = tp.path.segments[0].ident.to_string();
+                                                if let Some(v) = state.const_values.get(&id) {
+                                                    *v
+                                                } else if let Some(c) = shared.model.consts.get(&id) {
+                                                    c.value
+                                                } else {
+                                                    return Err(format!(
+                                                        "unknown const `{id}` for helper `{name}`"
+                                                    ));
+                                                }
+                                            } else {
+                                                return Err(format!(
+                                                    "unsupported const arg for helper `{name}`"
+                                                ));
+                                            }
+                                        } else {
+                                            return Err(format!(
+                                                "unsupported const arg for helper `{name}`"
+                                            ));
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "unsupported const arg for helper `{name}`"
+                                        ))
+                                    }
+                                };
+                                let _ = cp;
+                                const_map.insert(pname.clone(), v);
+                            } else {
+                                let syn::GenericArgument::Type(t) = garg else {
+                                    return Err(format!(
+                                        "helper `{name}` type arg `{pname}` must be a type"
+                                    ));
+                                };
+                                let ty = resolve_state_ty(t, shared, state)?;
+                                type_map.insert(pname.clone(), ty);
+                            }
+                        }
+                    } else {
+                        for (arg_expr, (_, pty)) in c.args.iter().zip(h.args.iter()) {
+                            if let Some(actual) = infer_expr_ty(shared, state, arg_expr) {
+                                unify_ty_infer(pty, &actual, &mut type_map, &mut const_map);
+                            }
+                        }
+                    }
+                    for (is_const, pname) in h.generic_order.iter() {
+                        if *is_const {
+                            let v = *const_map.get(pname).ok_or_else(|| {
+                                format!("cannot infer const generic `{pname}` for helper `{name}`")
+                            })?;
+                            let is_bool = h
+                                .const_param_types
+                                .iter()
+                                .find(|(n, _)| n == pname)
+                                .map(|(_, t)| matches!(t, Ty::Bool))
+                                .unwrap_or(false);
+                            if is_bool {
+                                turbofish.push(if v != 0 { "true".to_string() } else { "false".to_string() });
+                                mangled_parts.push(if v != 0 { "true".to_string() } else { "false".to_string() });
+                            } else {
+                                turbofish.push(v.to_string());
+                                mangled_parts.push(v.to_string());
+                            }
+                        } else {
+                            let ty = type_map.get(pname).cloned().ok_or_else(|| {
+                                format!("cannot infer type generic `{pname}` for helper `{name}`")
+                            })?;
+                            let rt = rust_type(&ty, &shared.model.structs);
+                            turbofish.push(rt);
+                            mangled_parts.push(ty.key());
+                        }
+                    }
+                    concrete_args = h
+                        .args
+                        .iter()
+                        .map(|(n, t)| (n.clone(), subst_ty(t, &type_map, &const_map)))
+                        .collect();
+                    concrete_ret = subst_ty(&h.ret, &type_map, &const_map);
+                    let mangled: String = mangled_parts
+                        .iter()
+                        .map(|p| sanitize_ident(p))
+                        .collect::<Vec<_>>()
+                        .join("__");
+                    wrapper_name = format!("__cl_helper_{name}__{mangled}");
+                    if !shared.helper_instances.iter().any(|i| i.wrapper_name == wrapper_name) {
+                        shared.helper_instances.push(HelperInstance {
+                            wrapper_name: wrapper_name.clone(),
+                            module: h.module.clone(),
+                            name: h.name.clone(),
+                            turbofish,
+                            args: concrete_args.clone(),
+                            ret: concrete_ret.clone(),
+                        });
+                    }
+                }
+                if c.args.len() != concrete_args.len() {
+                    return Err(format!(
+                        "helper `{name}` expects {} args, got {}",
+                        concrete_args.len(),
+                        c.args.len()
+                    ));
+                }
+                let mut arg_ptrs = Vec::new();
+                for (arg_expr, (_, aty)) in c.args.iter().zip(concrete_args.iter()) {
+                    let v = lower_expr(builder, module, shared, state, arg_expr, Some(aty))?;
+                    arg_ptrs.push(val_ptr(builder, module, shared, state, &v)?);
+                }
+                let out_ptr = if concrete_ret.is_unit() {
+                    builder.ins().iconst(types::I64, 0)
+                } else {
+                    alloc_local(builder, state, &concrete_ret, shared.model)?
+                };
+                let params = vec![types::I64; arg_ptrs.len() + 1];
+                let mut call_args = arg_ptrs;
+                call_args.push(out_ptr);
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &wrapper_name,
+                    &params,
+                    &[types::I32],
+                    &call_args,
+                )?;
+                emit_dynamic_fault(builder, state, res[0]);
+                if concrete_ret.is_unit() {
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
+                return load_from_addr(builder, &concrete_ret, out_ptr);
+            }
+        }
+    }
+    Err(format!(
+        "unsupported call: {}",
+        quote::quote!(#c)
+    ))
+}
+
+fn lower_method_call(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    m: &syn::ExprMethodCall,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    let method = m.method.to_string();
+    if method == "fold" || method == "count" {
+        return lower_iter_fold(builder, module, shared, state, m, &method);
+    }
+    let recv = lower_expr(builder, module, shared, state, &m.receiver, None)?;
+    if recv.ty.is_int() {
+        return lower_int_method(builder, module, shared, state, &recv, m, &method);
+    }
+    let recv_addr = match &recv.kind {
+        ValKind::Addr(a) => *a,
+        _ => return Err(format!("method call on non-address value {}", recv.ty.key())),
+    };
+    let recv_ty = match &recv.ty {
+        Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
+        t => t.clone(),
+    };
+    if method == "fold" || method == "count" {
+        return lower_iter_fold(builder, module, shared, state, m, &method);
+    }
+    if let Ty::Struct(cname) = &recv_ty {
+        if let Some(pm) = shared.model.plain_methods.get(&(cname.clone(), method.clone())).cloned() {
+            if m.args.len() != pm.args.len() {
+                return Err(format!("method {cname}::{method} arity mismatch"));
+            }
+            let mut ptrs = vec![recv_addr];
+            for (i, (_, aty)) in pm.args.iter().enumerate() {
+                let av = lower_expr(builder, module, shared, state, &m.args[i], Some(aty))?;
+                let ap = val_ptr(builder, module, shared, state, &av)?;
+                ptrs.push(ap);
+            }
+            let is_unit = matches!(pm.ret, Ty::Unit);
+            let out_addr = if is_unit {
+                None
+            } else {
+                Some(alloc_local(builder, state, &pm.ret, shared.model)?)
+            };
+            if let Some(o) = out_addr {
+                ptrs.push(o);
+            }
+            let fname = format!("__cl_method_{cname}_{method}");
+            let params = vec![types::I64; ptrs.len()];
+            let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+            if is_unit {
+                return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+            }
+            let out = out_addr.unwrap();
+            if pm.ret.is_scalar() {
+                let v = builder
+                    .ins()
+                    .load(cl_type(&pm.ret)?, MemFlagsData::trusted(), out, 0);
+                return Ok(Val { ty: pm.ret, kind: ValKind::Scalar(v) });
+            }
+            return Ok(Val { ty: pm.ret, kind: ValKind::Addr(out) });
+        }
+    }
+    match &recv_ty {
+        Ty::Pending(elem) => {
+            let key = recv.ty.key();
+            match method.as_str() {
+                "set" => {
+                    if m.args.len() != 1 {
+                        return Err("Pending::set expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let fname = format!("__cl_pending_{key}_set");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, arg_ptr],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "valid" => {
+                    let fname = format!("__cl_pending_{key}_valid");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "consume" => {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let fname = format!("__cl_pending_{key}_consume");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, tmp],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(load_from_addr(builder, elem, tmp)?)
+                }
+                "peek" => {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let fname = format!("__cl_pending_{key}_peek");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, tmp],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(load_from_addr(builder, elem, tmp)?)
+                }
+                "consumed" => {
+                    let fname = format!("__cl_pending_{key}_consumed");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "try_consume" => {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let fname = format!("__cl_pending_{key}_try_consume");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, tmp],
+                    )?;
+                    let is_fault = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res[0], 0);
+                    emit_cond_fault(builder, state, is_fault, FAULT_TRY_CONSUME_TWICE);
+                    let opt_ty = Ty::Option(Box::new((**elem).clone()));
+                    let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
+                    let tag = builder.ins().ireduce(types::I8, res[0]);
+                    builder.ins().store(MemFlagsData::trusted(), tag, opt_addr, 0);
+                    let poff_key = format!("ty.{}.payload_off", opt_ty.key());
+                    let poff = load_layout(builder, shared, state, &poff_key)?;
+                    let paddr = builder.ins().iadd(opt_addr, poff);
+                    let len = size_of_ty(builder, shared, state, elem)?;
+                    emit_copy(builder, module, shared, paddr, tmp, len)?;
+                    Ok(Val { ty: opt_ty, kind: ValKind::Addr(opt_addr) })
+                }
+                _ => Err(format!("unsupported Pending method `{method}`")),
+            }
+        }
+        Ty::Next(elem) => {
+            let key = recv.ty.key();
+            match method.as_str() {
+                "set" => {
+                    if m.args.len() != 1 {
+                        return Err("Next::set expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let fname = format!("__cl_next_{key}_set");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, arg_ptr],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "valid" => {
+                    let fname = format!("__cl_next_{key}_valid");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "peek" => {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let fname = format!("__cl_next_{key}_peek");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, tmp],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(load_from_addr(builder, elem, tmp)?)
+                }
+                "take" => {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let fname = format!("__cl_next_{key}_take");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, tmp],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(load_from_addr(builder, elem, tmp)?)
+                }
+                _ => Err(format!("unsupported Next method `{method}`")),
+            }
+        }
+        Ty::Poison(elem) => {
+            let key = recv.ty.key();
+            match method.as_str() {
+                "set" => {
+                    if m.args.len() != 1 {
+                        return Err("Poison::set expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                    let fname = format!("__cl_poison_{key}_set");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, arg_ptr],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "get" => {
+                    let tmp = alloc_local(builder, state, elem, shared.model)?;
+                    let fname = format!("__cl_poison_{key}_get");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, tmp],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(load_from_addr(builder, elem, tmp)?)
+                }
+                "is_init" => {
+                    let fname = format!("__cl_poison_{key}_is_init");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                _ => Err(format!("unsupported Poison method `{method}`")),
+            }
+        }
+        Ty::LatencyCaller(arg_ty, ret_ty) => {
+            let key = recv.ty.key();
+            match method.as_str() {
+                "rdy" => {
+                    let fname = format!("__cl_latcaller_{key}_rdy");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "call" => {
+                    if m.args.len() != 1 {
+                        return Err("LatencyCaller::call expects one arg".to_string());
+                    }
+                    let v = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
+                    let ap = val_ptr(builder, module, shared, state, &v)?;
+                    let fname = format!("__cl_latcaller_{key}_call");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[],
+                        &[recv_addr, ap],
+                    )?;
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "resp_valid" => {
+                    let fname = format!("__cl_latcaller_{key}_resp_valid");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "resp" => {
+                    let out_addr = alloc_local(builder, state, ret_ty, shared.model)?;
+                    let fname = format!("__cl_latcaller_{key}_resp");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[],
+                        &[recv_addr, out_addr],
+                    )?;
+                    if ret_ty.is_scalar() {
+                        let v = builder
+                            .ins()
+                            .load(cl_type(ret_ty)?, MemFlagsData::trusted(), out_addr, 0);
+                        Ok(Val { ty: (**ret_ty).clone(), kind: ValKind::Scalar(v) })
+                    } else {
+                        Ok(Val { ty: (**ret_ty).clone(), kind: ValKind::Addr(out_addr) })
+                    }
+                }
+                _ => Err(format!("unsupported LatencyCaller method `{method}`")),
+            }
+        }
+        Ty::Caller(arg_ty, ret_ty) => {
+            let key = recv.ty.key();
+            match method.as_str() {
+                "try_call" => {
+                    if m.args.len() != 1 {
+                        return Err("Caller::try_call expects one arg".to_string());
+                    }
+                    let arg = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &arg)?;
+                    let ret_tmp = if ret_ty.is_unit() {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        alloc_local(builder, state, ret_ty, shared.model)?
+                    };
+                    let fname = format!("__cl_caller_{key}_try_call");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, arg_ptr, ret_tmp],
+                    )?;
+                    let opt_ty = Ty::Option(ret_ty.clone());
+                    let opt_addr = alloc_local(builder, state, &opt_ty, shared.model)?;
+                    let called = res[0];
+                    let is_unbound = builder.ins().icmp_imm_s(IntCC::SignedLessThan, called, 0);
+                    emit_cond_fault(builder, state, is_unbound, FAULT_CALLER_RDY_UNBOUND);
+                    let tag = builder.ins().ireduce(types::I8, called);
+                    builder.ins().store(MemFlagsData::trusted(), tag, opt_addr, 0);
+                    if !ret_ty.is_unit() {
+                        let poff_key = format!("ty.{}.payload_off", opt_ty.key());
+                        let poff = load_layout(builder, shared, state, &poff_key)?;
+                        let paddr = builder.ins().iadd(opt_addr, poff);
+                        let len = size_of_ty(builder, shared, state, ret_ty)?;
+                        emit_copy(builder, module, shared, paddr, ret_tmp, len)?;
+                    }
+                    Ok(Val { ty: opt_ty, kind: ValKind::Addr(opt_addr) })
+                }
+                "call" => {
+                    if m.args.len() != 1 {
+                        return Err("Caller::call expects one arg".to_string());
+                    }
+                    let arg = lower_expr(builder, module, shared, state, &m.args[0], Some(arg_ty))?;
+                    let arg_ptr = val_ptr(builder, module, shared, state, &arg)?;
+                    let ret_tmp = if ret_ty.is_unit() {
+                        builder.ins().iconst(types::I64, 0)
+                    } else {
+                        alloc_local(builder, state, ret_ty, shared.model)?
+                    };
+                    let fname = format!("__cl_caller_{key}_call");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, arg_ptr, ret_tmp],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    if ret_ty.is_unit() {
+                        Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                    } else {
+                        load_from_addr(builder, ret_ty, ret_tmp)
+                    }
+                }
+                "rdy" => {
+                    let fname = format!("__cl_caller_{key}_rdy");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let is_unbound = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res[0], 0);
+                    emit_cond_fault(builder, state, is_unbound, FAULT_CALLER_RDY_UNBOUND);
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                _ => Err(format!("unsupported Caller method `{method}`")),
+            }
+        }
+        Ty::Array(_, len) => match method.as_str() {
+            "len" => {
+                let v = match len {
+                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                    ArrayLen::Param(_) => {
+                        let key = format!("ty.{}.len", recv.ty.key());
+                        load_layout(builder, shared, state, &key)?
+                    }
+                };
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(v) })
+            }
+            "is_empty" => {
+                let v = match len {
+                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                    ArrayLen::Param(_) => {
+                        let key = format!("ty.{}.len", recv.ty.key());
+                        load_layout(builder, shared, state, &key)?
+                    }
+                };
+                let zero = builder.ins().iconst(types::I64, 0);
+                let b = builder.ins().icmp(IntCC::Equal, v, zero);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            _ => Err(format!("unsupported array method `{method}`")),
+        },
+        Ty::Bits(width) => {
+            let n = match width {
+                ArrayLen::Const(n) => *n,
+                ArrayLen::Param(_) => {
+                    return Err("Bits width must be concrete in specialized component".to_string())
+                }
+            };
+            shared.bits_widths.insert(n);
+            let pfx = bits_prefix(n);
+            match method.as_str() {
+                "to_u64" => {
+                    let fname = format!("{pfx}_to_u64");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I64],
+                        &[recv_addr],
+                    )?;
+                    Ok(Val { ty: Ty::Int(IntTy::new(false, 64)), kind: ValKind::Scalar(res[0]) })
+                }
+                "is_zero" => {
+                    let fname = format!("{pfx}_is_zero");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "width" => {
+                    let v = builder.ins().iconst(types::I64, n as i64);
+                    Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(v) })
+                }
+                "to_bool" => {
+                    let fname = format!("{pfx}_to_bool");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64],
+                        &[types::I32],
+                        &[recv_addr],
+                    )?;
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "get" => {
+                    if m.args.len() != 1 {
+                        return Err("Bits::get expects one arg".to_string());
+                    }
+                    let idx_v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &m.args[0],
+                        Some(&Ty::Int(IntTy::usize())),
+                    )?;
+                    let idx = load_scalar(builder, &idx_v)?;
+                    let fname = format!("{pfx}_get");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, idx],
+                    )?;
+                    let bad = builder.ins().icmp_imm_s(IntCC::SignedLessThan, res[0], 0);
+                    emit_cond_fault(builder, state, bad, 7001);
+                    let zero = builder.ins().iconst(types::I32, 0);
+                    let b = builder.ins().icmp(IntCC::NotEqual, res[0], zero);
+                    Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+                }
+                "set" => {
+                    if m.args.len() != 2 {
+                        return Err("Bits::set expects two args".to_string());
+                    }
+                    let idx_v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &m.args[0],
+                        Some(&Ty::Int(IntTy::usize())),
+                    )?;
+                    let idx = load_scalar(builder, &idx_v)?;
+                    let val_v = lower_expr(builder, module, shared, state, &m.args[1], Some(&Ty::Bool))?;
+                    let val = load_scalar(builder, &val_v)?;
+                    let val_i32 = builder.ins().uextend(types::I32, val);
+                    let fname = format!("{pfx}_set");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I32],
+                        &[types::I32],
+                        &[recv_addr, idx, val_i32],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+                }
+                "slice" => {
+                    if m.args.len() != 1 {
+                        return Err("Bits::slice expects one arg".to_string());
+                    }
+                    let target = method_turbofish_const(m, shared, state)?
+                        .ok_or("Bits::slice requires a target width turbofish")?;
+                    shared.bits_slices.insert((n, target));
+                    shared.bits_widths.insert(target);
+                    let lo_v = lower_expr(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &m.args[0],
+                        Some(&Ty::Int(IntTy::usize())),
+                    )?;
+                    let lo = load_scalar(builder, &lo_v)?;
+                    let out_ty = Ty::Bits(ArrayLen::Const(target));
+                    let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                    let fname = format!("{pfx}_slice_{target}");
+                    let res = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, lo, out_addr],
+                    )?;
+                    emit_dynamic_fault(builder, state, res[0]);
+                    Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                }
+                "zext" | "sext" | "sign_extend" => {
+                    let target = method_turbofish_const(m, shared, state)?
+                        .ok_or("Bits extension requires a target width turbofish")?;
+                    let is_sext = method != "zext";
+                    shared.bits_exts.insert((n, target, is_sext));
+                    shared.bits_widths.insert(target);
+                    let out_ty = Ty::Bits(ArrayLen::Const(target));
+                    let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                    let op = if is_sext { "sext" } else { "zext" };
+                    let fname = format!("{pfx}_{op}_{target}");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[],
+                        &[recv_addr, out_addr],
+                    )?;
+                    Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                }
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                    if m.args.len() != 1 {
+                        return Err(format!("Bits::{method} expects one arg"));
+                    }
+                    let bits_ty = Ty::Bits(ArrayLen::Const(n));
+                    let rhs = lower_expr(builder, module, shared, state, &m.args[0], Some(&bits_ty))?;
+                    let rhs_ptr = val_ptr(builder, module, shared, state, &rhs)?;
+                    let out_addr = alloc_local(builder, state, &bits_ty, shared.model)?;
+                    let op = match method.as_str() {
+                        "wrapping_add" => "add",
+                        "wrapping_sub" => "sub",
+                        _ => "mul",
+                    };
+                    let fname = format!("{pfx}_{op}");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I64],
+                        &[],
+                        &[recv_addr, rhs_ptr, out_addr],
+                    )?;
+                    Ok(Val { ty: bits_ty, kind: ValKind::Addr(out_addr) })
+                }
+                "concat" => {
+                    if m.args.len() != 1 {
+                        return Err("Bits::concat expects one arg".to_string());
+                    }
+                    let rhs = lower_expr(builder, module, shared, state, &m.args[0], None)?;
+                    let mw = match &rhs.ty {
+                        Ty::Bits(ArrayLen::Const(m)) => *m,
+                        _ => return Err("Bits::concat argument must be Bits<M>".to_string()),
+                    };
+                    let rw = match expected {
+                        Some(Ty::Bits(ArrayLen::Const(r))) => *r,
+                        _ => return Err("Bits::concat requires expected result width".to_string()),
+                    };
+                    shared.bits_concat.insert((n, mw, rw));
+                    shared.bits_widths.insert(rw);
+                    let rhs_ptr = val_ptr(builder, module, shared, state, &rhs)?;
+                    let out_ty = Ty::Bits(ArrayLen::Const(rw));
+                    let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                    let fname = format!("{pfx}_concat_{mw}_{rw}");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64, types::I64],
+                        &[],
+                        &[recv_addr, rhs_ptr, out_addr],
+                    )?;
+                    Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+                }
+                "wrapping_neg" => {
+                    let bits_ty = Ty::Bits(ArrayLen::Const(n));
+                    let out_addr = alloc_local(builder, state, &bits_ty, shared.model)?;
+                    let fname = format!("{pfx}_neg");
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        &fname,
+                        &[types::I64, types::I64],
+                        &[],
+                        &[recv_addr, out_addr],
+                    )?;
+                    Ok(Val { ty: bits_ty, kind: ValKind::Addr(out_addr) })
+                }
+                _ => Err(format!("unsupported Bits method `{method}`")),
+            }
+        }
+        Ty::PendingBatch(elem, len) => match method.as_str() {
+            "as_slice" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_batch_{key}_entry");
+                let zero = builder.ins().iconst(types::I64, 0);
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64],
+                    &[types::I64],
+                    &[recv_addr, zero],
+                )?;
+                let n = len.const_val().unwrap_or(0);
+                let arr_ty = Ty::Array(elem.clone(), ArrayLen::Const(n));
+                Ok(Val { ty: arr_ty, kind: ValKind::Addr(res[0]) })
+            }
+            "push" => {
+                if m.args.len() != 1 {
+                    return Err("PendingBatch::push expects one arg".to_string());
+                }
+                let v = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                let arg_ptr = val_ptr(builder, module, shared, state, &v)?;
+                let key = recv.ty.key();
+                let fname = format!("__cl_batch_{key}_push");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64],
+                    &[types::I32],
+                    &[recv_addr, arg_ptr],
+                )?;
+                emit_dynamic_fault(builder, state, res[0]);
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
+            "len" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_batch_{key}_len");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[recv_addr],
+                )?;
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
+            }
+            "is_empty" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_batch_{key}_len");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[recv_addr],
+                )?;
+                let zero = builder.ins().iconst(types::I64, 0);
+                let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            "is_full" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_batch_{key}_len");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[recv_addr],
+                )?;
+                let cap = match len {
+                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                    ArrayLen::Param(_) => {
+                        let lk = format!("ty.{key}.len");
+                        load_layout(builder, shared, state, &lk)?
+                    }
+                };
+                let b = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, res[0], cap);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            "capacity" => {
+                let key = recv.ty.key();
+                let cap = match len {
+                    ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
+                    ArrayLen::Param(_) => {
+                        let lk = format!("ty.{key}.len");
+                        load_layout(builder, shared, state, &lk)?
+                    }
+                };
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(cap) })
+            }
+            "clear" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_batch_{key}_clear");
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[],
+                    &[recv_addr],
+                )?;
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
+            _ => Err(format!("unsupported PendingBatch method `{method}`")),
+        },
+        Ty::Vec(_elem) => match method.as_str() {
+            "len" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_vec_{key}_len");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[recv_addr],
+                )?;
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
+            }
+            "is_empty" => {
+                let key = recv.ty.key();
+                let fname = format!("__cl_vec_{key}_len");
+                let res = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[recv_addr],
+                )?;
+                let zero = builder.ins().iconst(types::I64, 0);
+                let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            _ => Err(format!("unsupported Vec method `{method}`")),
+        },
+        Ty::Option(elem) => match method.as_str() {
+            "is_some" => {
+                let tag = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), recv_addr, 0);
+                let zero = builder.ins().iconst(types::I8, 0);
+                let b = builder.ins().icmp(IntCC::NotEqual, tag, zero);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            "is_none" => {
+                let tag = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), recv_addr, 0);
+                let zero = builder.ins().iconst(types::I8, 0);
+                let b = builder.ins().icmp(IntCC::Equal, tag, zero);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            "unwrap" => {
+                let tag = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), recv_addr, 0);
+                let zero = builder.ins().iconst(types::I8, 0);
+                let is_none = builder.ins().icmp(IntCC::Equal, tag, zero);
+                emit_cond_fault(builder, state, is_none, 5001);
+                let opt_ty = recv.ty.clone();
+                let poff_key = format!("ty.{}.payload_off", opt_ty.key());
+                let poff = load_layout(builder, shared, state, &poff_key)?;
+                let paddr = builder.ins().iadd(recv_addr, poff);
+                load_from_addr(builder, elem, paddr)
+            }
+            "unwrap_or" => {
+                if m.args.len() != 1 {
+                    return Err("Option::unwrap_or expects one arg".to_string());
+                }
+                let default = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                let res_addr = alloc_local(builder, state, elem, shared.model)?;
+                let tag = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), recv_addr, 0);
+                let zero = builder.ins().iconst(types::I8, 0);
+                let is_some = builder.ins().icmp(IntCC::NotEqual, tag, zero);
+                let some_block = new_block(builder, state);
+                let none_block = new_block(builder, state);
+                let done_block = new_block(builder, state);
+                builder.ins().brif(is_some, some_block, &[], none_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, some_block);
+                let opt_ty = recv.ty.clone();
+                let poff_key = format!("ty.{}.payload_off", opt_ty.key());
+                let poff = load_layout(builder, shared, state, &poff_key)?;
+                let paddr = builder.ins().iadd(recv_addr, poff);
+                let pv = load_from_addr(builder, elem, paddr)?;
+                store_value_state(builder, module, shared, state, &pv, res_addr)?;
+                builder.ins().jump(done_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, none_block);
+                store_value_state(builder, module, shared, state, &default, res_addr)?;
+                builder.ins().jump(done_block, &[]);
+                state.terminated = true;
+                switch_block(builder, state, done_block);
+                load_from_addr(builder, elem, res_addr)
+            }
+            _ => Err(format!("unsupported Option method `{method}`")),
+        },
+        _ => Err(format!(
+            "unsupported method `{method}` on {}",
+            recv.ty.key()
+        )),
+    }
+}
+
+fn lower_int_method(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    recv: &Val,
+    m: &syn::ExprMethodCall,
+    method: &str,
+) -> Result<Val, String> {
+    let ty = recv.ty.clone();
+    let it = ty.int().ok_or("integer method on non-integer")?;
+    let lv = load_scalar(builder, recv)?;
+    let cty = cl_type(&ty)?;
+    let lower_rhs = |builder: &mut FunctionBuilder,
+                     module: &mut ObjectModule,
+                     shared: &mut Shared,
+                     state: &mut State|
+     -> Result<Value, String> {
+        if m.args.len() != 1 {
+            return Err(format!("integer method `{method}` expects one arg"));
+        }
+        let r = lower_expr(builder, module, shared, state, &m.args[0], None)?;
+        let rv_raw = load_scalar(builder, &r)?;
+        let rty = r.ty.int().ok_or("integer method arg must be integer")?;
+        let rv = if rty.bits < it.bits {
+            if rty.signed {
+                builder.ins().sextend(cty, rv_raw)
+            } else {
+                builder.ins().uextend(cty, rv_raw)
+            }
+        } else if rty.bits > it.bits {
+            builder.ins().ireduce(cty, rv_raw)
+        } else {
+            rv_raw
+        };
+        Ok(rv)
+    };
+    let v = match method {
+        "wrapping_add" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            builder.ins().iadd(lv, rv)
+        }
+        "wrapping_sub" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            builder.ins().isub(lv, rv)
+        }
+        "wrapping_mul" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            builder.ins().imul(lv, rv)
+        }
+        "wrapping_div" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            if it.signed { builder.ins().sdiv(lv, rv) } else { builder.ins().udiv(lv, rv) }
+        }
+        "wrapping_rem" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            if it.signed { builder.ins().srem(lv, rv) } else { builder.ins().urem(lv, rv) }
+        }
+        "wrapping_neg" => builder.ins().ineg(lv),
+        "wrapping_shl" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            builder.ins().ishl(lv, rv)
+        }
+        "wrapping_shr" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            if it.signed { builder.ins().sshr(lv, rv) } else { builder.ins().ushr(lv, rv) }
+        }
+        "rotate_left" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            builder.ins().rotl(lv, rv)
+        }
+        "rotate_right" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            builder.ins().rotr(lv, rv)
+        }
+        "count_ones" => builder.ins().popcnt(lv),
+        "leading_zeros" => builder.ins().clz(lv),
+        "trailing_zeros" => builder.ins().ctz(lv),
+        _ => return Err(format!("unsupported integer method `{method}` on {}", ty.key())),
+    };
+    Ok(Val { ty, kind: ValKind::Scalar(v) })
+}
+
+fn load_from_addr(
+    builder: &mut FunctionBuilder,
+    ty: &Ty,
+    addr: Value,
+) -> Result<Val, String> {
+    if ty.is_scalar() {
+        let v = builder
+            .ins()
+            .load(cl_type(ty)?, MemFlagsData::trusted(), addr, 0);
+        Ok(Val {
+            ty: ty.clone(),
+            kind: ValKind::Scalar(v),
+        })
+    } else {
+        Ok(Val {
+            ty: ty.clone(),
+            kind: ValKind::Addr(addr),
+        })
+    }
+}
+
+fn val_ptr(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    v: &Val,
+) -> Result<Value, String> {
+    match &v.kind {
+        ValKind::Addr(a) => Ok(*a),
+        ValKind::Scalar(_) => {
+            let tmp = alloc_local(builder, state, &v.ty, shared.model)?;
+            store_scalar(builder, v, tmp)?;
+            Ok(tmp)
+        }
+        ValKind::EnumConst { .. } => {
+            let tmp = alloc_local(builder, state, &v.ty, shared.model)?;
+            store_value_state(builder, module, shared, state, v, tmp)?;
+            Ok(tmp)
+        }
+        ValKind::Unit => {
+            let tmp = alloc_local(builder, state, &Ty::Unit, shared.model)?;
+            Ok(tmp)
+        }
+    }
+}
+
+fn int_ty_from_suffix(suffix: &str) -> Option<Ty> {
+    let t = match suffix {
+        "u8" => IntTy::new(false, 8),
+        "u16" => IntTy::new(false, 16),
+        "u32" => IntTy::new(false, 32),
+        "u64" => IntTy::new(false, 64),
+        "u128" => IntTy::new(false, 128),
+        "usize" => IntTy::usize(),
+        "i8" => IntTy::new(true, 8),
+        "i16" => IntTy::new(true, 16),
+        "i32" => IntTy::new(true, 32),
+        "i64" => IntTy::new(true, 64),
+        "i128" => IntTy::new(true, 128),
+        "isize" => IntTy::isize(),
+        _ => return None,
+    };
+    Some(Ty::Int(t))
+}
+
+fn eval_const_expr(
+    expr: &syn::Expr,
+    consts: &HashMap<String, i128>,
+    const_types: &HashMap<String, Ty>,
+    expected: Option<&Ty>,
+) -> Result<(i128, Ty), String> {
+    match expr {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => {
+                let ty = int_ty_from_suffix(i.suffix())
+                    .or_else(|| expected.cloned().filter(|t| t.is_int()))
+                    .unwrap_or(Ty::Int(IntTy::new(true, 32)));
+                let v = i
+                    .base10_parse::<i128>()
+                    .map_err(|e| format!("bad const int literal: {e}"))?;
+                Ok((v, ty))
+            }
+            syn::Lit::Bool(b) => Ok((if b.value { 1 } else { 0 }, Ty::Bool)),
+            _ => Err("unsupported const_lit literal".to_string()),
+        },
+        syn::Expr::Path(p) => {
+            if p.path.segments.len() == 1 {
+                let name = p.path.segments[0].ident.to_string();
+                if let Some(v) = consts.get(&name) {
+                    let ty = const_types
+                        .get(&name)
+                        .cloned()
+                        .unwrap_or(Ty::Int(IntTy::usize()));
+                    return Ok((*v, ty));
+                }
+                return Err(format!("unknown const `{name}` in const_lit!"));
+            }
+            if p.path.segments.len() == 2 {
+                let tname = p.path.segments[0].ident.to_string();
+                let assoc = p.path.segments[1].ident.to_string();
+                let ty = int_ty_from_suffix(&tname)
+                    .ok_or_else(|| format!("unknown const type `{tname}`"))?;
+                let it = ty.int().unwrap();
+                let v = match assoc.as_str() {
+                    "MAX" => {
+                        if it.signed {
+                            if it.bits >= 128 { i128::MAX } else { (1i128 << (it.bits - 1)) - 1 }
+                        } else if it.bits >= 128 {
+                            u128::MAX as i128
+                        } else {
+                            (1i128 << it.bits) - 1
+                        }
+                    }
+                    "MIN" => {
+                        if it.signed {
+                            if it.bits >= 128 { i128::MIN } else { -(1i128 << (it.bits - 1)) }
+                        } else {
+                            0
+                        }
+                    }
+                    _ => return Err(format!("unsupported const path `{tname}::{assoc}`")),
+                };
+                return Ok((v, ty));
+            }
+            Err("unsupported const_lit path".to_string())
+        }
+        syn::Expr::Unary(u) => {
+            let (v, ty) = eval_const_expr(&u.expr, consts, const_types, expected)?;
+            match u.op {
+                syn::UnOp::Neg(_) => Ok((-v, ty)),
+                syn::UnOp::Not(_) => {
+                    if ty == Ty::Bool {
+                        Ok((if v == 0 { 1 } else { 0 }, Ty::Bool))
+                    } else {
+                        Ok((!v, ty))
+                    }
+                }
+                _ => Err("unsupported unary op in const_lit!".to_string()),
+            }
+        }
+        syn::Expr::Cast(c) => {
+            let (v, _) = eval_const_expr(&c.expr, consts, const_types, None)?;
+            let target = resolve_type(
+                &c.ty,
+                consts,
+                &HashSet::new(),
+                &HashSet::new(),
+                None,
+                &HashSet::new(),
+                &HashSet::new(),
+            )?;
+            let it = target.int().ok_or("const_lit cast target must be integer")?;
+            let mask = if it.bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << it.bits) - 1
+            };
+            let mut r = (v as u128) & mask;
+            if it.signed && it.bits < 128 && (r & (1u128 << (it.bits - 1))) != 0 {
+                r |= !mask;
+            }
+            Ok((r as i128, target))
+        }
+        syn::Expr::Binary(b) => {
+            let (lv, lty) = eval_const_expr(&b.left, consts, const_types, expected)?;
+            let (rv, rty) = eval_const_expr(&b.right, consts, const_types, Some(&lty))?;
+            let ty = if lty.is_int() { lty } else { rty };
+            let v = match b.op {
+                syn::BinOp::Add(_) => lv.wrapping_add(rv),
+                syn::BinOp::Sub(_) => lv.wrapping_sub(rv),
+                syn::BinOp::Mul(_) => lv.wrapping_mul(rv),
+                syn::BinOp::Div(_) => {
+                    if rv == 0 { return Err("const_lit! divide by zero".to_string()); }
+                    lv / rv
+                }
+                syn::BinOp::Rem(_) => {
+                    if rv == 0 { return Err("const_lit! remainder by zero".to_string()); }
+                    lv % rv
+                }
+                syn::BinOp::BitAnd(_) => lv & rv,
+                syn::BinOp::BitOr(_) => lv | rv,
+                syn::BinOp::BitXor(_) => lv ^ rv,
+                syn::BinOp::Shl(_) => lv.wrapping_shl(rv as u32),
+                syn::BinOp::Shr(_) => lv.wrapping_shr(rv as u32),
+                syn::BinOp::Eq(_) => return Ok((if lv == rv { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::Ne(_) => return Ok((if lv != rv { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::Lt(_) => return Ok((if lv < rv { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::Le(_) => return Ok((if lv <= rv { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::Gt(_) => return Ok((if lv > rv { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::Ge(_) => return Ok((if lv >= rv { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::And(_) => return Ok((if lv != 0 && rv != 0 { 1 } else { 0 }, Ty::Bool)),
+                syn::BinOp::Or(_) => return Ok((if lv != 0 || rv != 0 { 1 } else { 0 }, Ty::Bool)),
+                _ => return Err("unsupported binary op in const_lit!".to_string()),
+            };
+            Ok((v, ty))
+        }
+        syn::Expr::Paren(p) => eval_const_expr(&p.expr, consts, const_types, expected),
+        syn::Expr::Group(g) => eval_const_expr(&g.expr, consts, const_types, expected),
+        _ => Err(format!(
+            "unsupported const_lit! expression: {}",
+            quote::quote!(#expr)
+        )),
+    }
+}
+
+fn lower_macro(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    mac: &syn::Macro,
+) -> Result<Val, String> {
+    let name = mac
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    match name.as_str() {
+        "assert" => {
+            let args: syn::punctuated::Punctuated<syn::Expr, syn::Token![,]> =
+                syn::parse::Parser::parse2(
+                    syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                    mac.tokens.clone(),
+                )
+                .map_err(|e| format!("parse assert!: {e}"))?;
+            let mut it = args.into_iter();
+            let cond_expr = it.next().ok_or("assert! needs a condition")?;
+            let msg_expr = it.next();
+            let cond = lower_expr(builder, module, shared, state, &cond_expr, Some(&Ty::Bool))?;
+            let cv = load_scalar(builder, &cond)?;
+            let code = shared.next_assert_code;
+            shared.next_assert_code += 1;
+            let msg = match msg_expr {
+                Some(syn::Expr::Lit(l)) => match &l.lit {
+                    syn::Lit::Str(s) => s.value(),
+                    _ => "assertion failed".to_string(),
+                },
+                Some(_) => "assertion failed".to_string(),
+                None => format!("assertion failed: {}", quote::quote!(#cond_expr)),
+            };
+            shared.faults.push((code, msg));
+            let is_false = builder.ins().icmp_imm_s(IntCC::Equal, cv, 0);
+            emit_cond_fault(builder, state, is_false, code);
+            Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+        }
+        "panic" => {
+            let code = shared.next_assert_code;
+            shared.next_assert_code += 1;
+            let msg = match syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
+                Ok(s) => s.value(),
+                Err(_) => "explicit panic".to_string(),
+            };
+            shared.faults.push((code, msg));
+            let fault_block = new_block(builder, state);
+            let after_block = new_block(builder, state);
+            builder.ins().jump(fault_block, &[]);
+            state.terminated = true;
+            switch_block(builder, state, fault_block);
+            let c = builder.ins().iconst(types::I32, code as i64);
+            builder.ins().return_(&[c]);
+            state.terminated = true;
+            switch_block(builder, state, after_block);
+            Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+        }
+        "const_lit" => {
+            let expr: syn::Expr = syn::parse2(mac.tokens.clone())
+                .map_err(|e| format!("parse const_lit!: {e}"))?;
+            let (v, ty) = eval_const_expr(&expr, &state.const_values, &state.const_types, None)?;
+            let cty = cl_type(&ty)?;
+            let val = builder.ins().iconst(cty, v as i64);
+            Ok(Val { ty, kind: ValKind::Scalar(val) })
+        }
+        "ghost" => {
+            // ghost!(self.hist += 1): compile the inner statement/expression.
+            let expr: syn::Expr = syn::parse2(mac.tokens.clone())
+                .map_err(|e| format!("parse ghost!: {e}"))?;
+            lower_expr(builder, module, shared, state, &expr, None)
+        }
+        _ => Err(format!("unsupported macro `{name}!`")),
+    }
+}
+
+fn collect_iter_chain<'a>(
+    expr: &'a syn::Expr,
+    ops: &mut Vec<&'a syn::ExprMethodCall>,
+) -> Result<&'a syn::Expr, String> {
+    if let syn::Expr::MethodCall(mc) = expr {
+        let name = mc.method.to_string();
+        if matches!(name.as_str(), "iter" | "copied" | "map") {
+            let base = collect_iter_chain(&mc.receiver, ops)?;
+            ops.push(mc);
+            return Ok(base);
+        }
+    }
+    Ok(expr)
+}
+
+fn apply_closure(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    closure: &syn::ExprClosure,
+    args: &[Val],
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if closure.inputs.len() != args.len() {
+        return Err("closure arity mismatch".to_string());
+    }
+    state.push_scope();
+    for (pat, val) in closure.inputs.iter().zip(args.iter()) {
+        let name = match pat {
+            syn::Pat::Ident(pi) => pi.ident.to_string(),
+            _ => return Err("unsupported closure parameter pattern".to_string()),
+        };
+        let addr = alloc_local(builder, state, &val.ty, shared.model)?;
+        store_value_state(builder, module, shared, state, val, addr)?;
+        state.bind(name, Local { ty: val.ty.clone(), addr });
+    }
+    let res = lower_expr(builder, module, shared, state, &closure.body, expected);
+    state.pop_scope();
+    res
+}
+
+fn lower_iter_fold(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    m: &syn::ExprMethodCall,
+    method: &str,
+) -> Result<Val, String> {
+    let mut ops: Vec<&syn::ExprMethodCall> = Vec::new();
+    let base_expr = collect_iter_chain(&m.receiver, &mut ops)?;
+    let base = lower_expr(builder, module, shared, state, base_expr, None)?;
+    let (base_addr, base_ty) = match &base.kind {
+        ValKind::Addr(a) => {
+            let ty = match &base.ty {
+                Ty::Ref(inner) | Ty::RefMut(inner) => (**inner).clone(),
+                t => t.clone(),
+            };
+            (*a, ty)
+        }
+        _ => return Err("iterator base must be an address".to_string()),
+    };
+    let mut map_closure: Option<&syn::ExprClosure> = None;
+    for op in &ops {
+        match op.method.to_string().as_str() {
+            "iter" | "copied" => {}
+            "map" => {
+                if op.args.len() != 1 {
+                    return Err("map expects one closure".to_string());
+                }
+                match &op.args[0] {
+                    syn::Expr::Closure(c) => map_closure = Some(c),
+                    _ => return Err("map expects a closure".to_string()),
+                }
+            }
+            other => return Err(format!("unsupported iterator method `{other}`")),
+        }
+    }
+    let (elem_ty, len_val, batch_key): (Ty, Value, Option<String>) = match &base_ty {
+        Ty::Array(elem, len) => {
+            let n = match len {
+                ArrayLen::Const(n) => *n,
+                ArrayLen::Param(_) => {
+                    let key = format!("ty.{}.len", base_ty.key());
+                    let v = load_layout(builder, shared, state, &key)?;
+                    return lower_iter_fold_loop(
+                        builder, module, shared, state, m, method, base_addr, (**elem).clone(),
+                        v, None, map_closure,
+                    );
+                }
+            };
+            let v = builder.ins().iconst(types::I64, n as i64);
+            ((**elem).clone(), v, None)
+        }
+        Ty::PendingBatch(elem, _) => {
+            let key = base_ty.key();
+            let fname = format!("__cl_batch_{key}_len");
+            let res = call_extern(
+                builder,
+                module,
+                shared,
+                &fname,
+                &[types::I64],
+                &[types::I64],
+                &[base_addr],
+            )?;
+            ((**elem).clone(), res[0], Some(key))
+        }
+        _ => return Err(format!("unsupported iterator base type {}", base_ty.key())),
+    };
+    lower_iter_fold_loop(
+        builder, module, shared, state, m, method, base_addr, elem_ty, len_val, batch_key,
+        map_closure,
+    )
+}
+
+fn lower_iter_fold_loop(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    m: &syn::ExprMethodCall,
+    method: &str,
+    base_addr: Value,
+    elem_ty: Ty,
+    len_val: Value,
+    batch_key: Option<String>,
+    map_closure: Option<&syn::ExprClosure>,
+) -> Result<Val, String> {
+    if method == "count" {
+        return Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(len_val) });
+    }
+    if m.args.len() != 2 {
+        return Err("fold expects init and closure".to_string());
+    }
+    let init = lower_expr(builder, module, shared, state, &m.args[0], None)?;
+    let fold_closure = match &m.args[1] {
+        syn::Expr::Closure(c) => c,
+        _ => return Err("fold expects a closure".to_string()),
+    };
+    let acc_ty = init.ty.clone();
+    let acc_addr = alloc_local(builder, state, &acc_ty, shared.model)?;
+    store_value_state(builder, module, shared, state, &init, acc_addr)?;
+    let idx_ty = Ty::Int(IntTy::usize());
+    let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
+    builder.ins().store(MemFlagsData::trusted(), len_val, end_addr, 0);
+    let header = new_block(builder, state);
+    let body = new_block(builder, state);
+    let step = new_block(builder, state);
+    let exit = new_block(builder, state);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, header);
+    let idx_v = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+    let end_v = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), end_addr, 0);
+    let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx_v, end_v);
+    builder.ins().brif(cond, body, &[], exit, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body);
+    state.loops.push(LoopCtx {
+        break_block: exit,
+        continue_block: step,
+    });
+    let eaddr = if let Some(key) = &batch_key {
+        let entry_fname = format!("__cl_batch_{key}_entry");
+        let res = call_extern(
+            builder,
+            module,
+            shared,
+            &entry_fname,
+            &[types::I64, types::I64],
+            &[types::I64],
+            &[base_addr, idx_v],
+        )?;
+        res[0]
+    } else {
+        let esize = size_of_ty(builder, shared, state, &elem_ty)?;
+        let off = builder.ins().imul(idx_v, esize);
+        builder.ins().iadd(base_addr, off)
+    };
+    let elem_val = if elem_ty.is_scalar() {
+        let v = builder
+            .ins()
+            .load(cl_type(&elem_ty)?, MemFlagsData::trusted(), eaddr, 0);
+        Val { ty: elem_ty.clone(), kind: ValKind::Scalar(v) }
+    } else {
+        Val { ty: elem_ty.clone(), kind: ValKind::Addr(eaddr) }
+    };
+    let elem_val = if let Some(c) = map_closure {
+        apply_closure(builder, module, shared, state, c, &[elem_val], None)?
+    } else {
+        elem_val
+    };
+    let acc_val = if acc_ty.is_scalar() {
+        let v = builder
+            .ins()
+            .load(cl_type(&acc_ty)?, MemFlagsData::trusted(), acc_addr, 0);
+        Val { ty: acc_ty.clone(), kind: ValKind::Scalar(v) }
+    } else {
+        Val { ty: acc_ty.clone(), kind: ValKind::Addr(acc_addr) }
+    };
+    let next_acc = apply_closure(
+        builder,
+        module,
+        shared,
+        state,
+        fold_closure,
+        &[acc_val, elem_val],
+        Some(&acc_ty),
+    )?;
+    store_value_state(builder, module, shared, state, &next_acc, acc_addr)?;
+    state.loops.pop();
+    if !state.terminated {
+        builder.ins().jump(step, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, step);
+    let cur = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+    let next = builder.ins().iadd_imm_s(cur, 1);
+    builder.ins().store(MemFlagsData::trusted(), next, idx_addr, 0);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, exit);
+    let out = if acc_ty.is_scalar() {
+        let v = builder
+            .ins()
+            .load(cl_type(&acc_ty)?, MemFlagsData::trusted(), acc_addr, 0);
+        Val { ty: acc_ty, kind: ValKind::Scalar(v) }
+    } else {
+        Val { ty: acc_ty, kind: ValKind::Addr(acc_addr) }
+    };
+    Ok(out)
+}
+
+fn lower_while(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    w: &syn::ExprWhile,
+) -> Result<Val, String> {
+    let header = new_block(builder, state);
+    let body = new_block(builder, state);
+    let exit = new_block(builder, state);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, header);
+    let cond = lower_expr(builder, module, shared, state, &w.cond, Some(&Ty::Bool))?;
+    let cv = load_scalar(builder, &cond)?;
+    builder.ins().brif(cv, body, &[], exit, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body);
+    state.loops.push(LoopCtx {
+        break_block: exit,
+        continue_block: header,
+    });
+    let _ = lower_block(builder, module, shared, state, &w.body, None)?;
+    state.loops.pop();
+    if !state.terminated {
+        builder.ins().jump(header, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, exit);
+    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+}
+
+fn lower_loop(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    l: &syn::ExprLoop,
+) -> Result<Val, String> {
+    let body = new_block(builder, state);
+    let exit = new_block(builder, state);
+    builder.ins().jump(body, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body);
+    state.loops.push(LoopCtx {
+        break_block: exit,
+        continue_block: body,
+    });
+    let _ = lower_block(builder, module, shared, state, &l.body, None)?;
+    state.loops.pop();
+    if !state.terminated {
+        builder.ins().jump(body, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, exit);
+    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+}
+
+fn lower_for(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    f: &syn::ExprForLoop,
+) -> Result<Val, String> {
+    if let syn::Expr::MethodCall(mc) = &*f.expr {
+        if mc.method == "drain" && mc.args.is_empty() {
+            let recv = lower_expr(builder, module, shared, state, &mc.receiver, None)?;
+            let recv_addr = match &recv.kind {
+                ValKind::Addr(a) => *a,
+                _ => return Err("PendingBatch::drain receiver must be an address".to_string()),
+            };
+            let Ty::PendingBatch(elem, len) = &recv.ty else {
+                return Err("drain() is only supported on PendingBatch".to_string());
+            };
+            let elem = (**elem).clone();
+            let n = len
+                .const_val()
+                .ok_or_else(|| "PendingBatch::drain requires a concrete capacity".to_string())?;
+            let arr_ty = Ty::Array(Box::new(elem.clone()), ArrayLen::Const(n));
+            let arr_addr = alloc_local(builder, state, &arr_ty, shared.model)?;
+            let key = recv.ty.key();
+            let drain_fname = format!("__cl_batch_{key}_drain");
+            let drain_res = call_extern(
+                builder,
+                module,
+                shared,
+                &drain_fname,
+                &[types::I64, types::I64],
+                &[types::I64],
+                &[recv_addr, arr_addr],
+            )?;
+            let idx_ty = Ty::Int(IntTy::usize());
+            let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+            let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
+            builder.ins().store(MemFlagsData::trusted(), drain_res[0], end_addr, 0);
+            let header = new_block(builder, state);
+            let body = new_block(builder, state);
+            let step = new_block(builder, state);
+            let exit = new_block(builder, state);
+            builder.ins().jump(header, &[]);
+            state.terminated = true;
+            switch_block(builder, state, header);
+            let idx_v = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+            let end_v = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), end_addr, 0);
+            let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx_v, end_v);
+            builder.ins().brif(cond, body, &[], exit, &[]);
+            state.terminated = true;
+            switch_block(builder, state, body);
+            state.loops.push(LoopCtx {
+                break_block: exit,
+                continue_block: step,
+            });
+            let esize = size_of_ty(builder, shared, state, &elem)?;
+            let off = builder.ins().imul(idx_v, esize);
+            let eaddr = builder.ins().iadd(arr_addr, off);
+            state.push_scope();
+            match &*f.pat {
+                syn::Pat::Ident(pi) => {
+                    let laddr = alloc_local(builder, state, &elem, shared.model)?;
+                    emit_copy(builder, module, shared, laddr, eaddr, esize)?;
+                    state.bind(
+                        pi.ident.to_string(),
+                        Local { ty: elem.clone(), addr: laddr },
+                    );
+                }
+                syn::Pat::Wild(_) => {}
+                _ => return Err("unsupported for-loop pattern".to_string()),
+            }
+            let _ = lower_block(builder, module, shared, state, &f.body, None)?;
+            state.pop_scope();
+            state.loops.pop();
+            if !state.terminated {
+                builder.ins().jump(step, &[]);
+                state.terminated = true;
+            }
+            switch_block(builder, state, step);
+            let cur = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+            let next = builder.ins().iadd_imm_s(cur, 1);
+            builder.ins().store(MemFlagsData::trusted(), next, idx_addr, 0);
+            builder.ins().jump(header, &[]);
+            state.terminated = true;
+            switch_block(builder, state, exit);
+            return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+        }
+    }
+    let syn::Expr::Range(range) = &*f.expr else {
+        return Err(format!(
+            "unsupported for-loop iterator: {}",
+            quote::quote!(#f.expr)
+        ));
+    };
+    let from_expr = range
+        .start
+        .as_ref()
+        .ok_or_else(|| "for range needs a start".to_string())?;
+    let to_expr = range
+        .end
+        .as_ref()
+        .ok_or_else(|| "for range needs an end".to_string())?;
+    let start_val = lower_expr(builder, module, shared, state, from_expr, None)?;
+    let idx_ty = if start_val.ty.is_int() {
+        start_val.ty.clone()
+    } else {
+        Ty::Int(IntTy::usize())
+    };
+    let end_val = lower_expr(builder, module, shared, state, to_expr, Some(&idx_ty))?;
+    let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    let end_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+    store_value_state(builder, module, shared, state, &start_val, idx_addr)?;
+    store_value_state(builder, module, shared, state, &end_val, end_addr)?;
+    let inclusive = matches!(range.limits, syn::RangeLimits::Closed(_));
+    let header = new_block(builder, state);
+    let body = new_block(builder, state);
+    let step = new_block(builder, state);
+    let exit = new_block(builder, state);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, header);
+    let idx_v = builder
+        .ins()
+        .load(cl_type(&idx_ty)?, MemFlagsData::trusted(), idx_addr, 0);
+    let end_v = builder
+        .ins()
+        .load(cl_type(&idx_ty)?, MemFlagsData::trusted(), end_addr, 0);
+    let it = idx_ty.int().ok_or("for range index must be integer")?;
+    let cc = match (it.signed, inclusive) {
+        (true, false) => IntCC::SignedLessThan,
+        (true, true) => IntCC::SignedLessThanOrEqual,
+        (false, false) => IntCC::UnsignedLessThan,
+        (false, true) => IntCC::UnsignedLessThanOrEqual,
+    };
+    let cond = builder.ins().icmp(cc, idx_v, end_v);
+    builder.ins().brif(cond, body, &[], exit, &[]);
+    state.terminated = true;
+    switch_block(builder, state, body);
+    state.loops.push(LoopCtx {
+        break_block: exit,
+        continue_block: step,
+    });
+    state.push_scope();
+    match &*f.pat {
+        syn::Pat::Ident(pi) => {
+            state.bind(
+                pi.ident.to_string(),
+                Local {
+                    ty: idx_ty.clone(),
+                    addr: idx_addr,
+                },
+            );
+        }
+        syn::Pat::Wild(_) => {}
+        _ => return Err("unsupported for-loop pattern".to_string()),
+    }
+    let _ = lower_block(builder, module, shared, state, &f.body, None)?;
+    state.pop_scope();
+    state.loops.pop();
+    if !state.terminated {
+        builder.ins().jump(step, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, step);
+    let cur = builder
+        .ins()
+        .load(cl_type(&idx_ty)?, MemFlagsData::trusted(), idx_addr, 0);
+    let next = builder.ins().iadd_imm_s(cur, 1);
+    builder.ins().store(MemFlagsData::trusted(), next, idx_addr, 0);
+    builder.ins().jump(header, &[]);
+    state.terminated = true;
+    switch_block(builder, state, exit);
+    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+}
+
+fn lower_break(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    b: &syn::ExprBreak,
+) -> Result<Val, String> {
+    if b.expr.is_some() {
+        return Err("break with value is not supported".to_string());
+    }
+    let ctx = *state
+        .loops
+        .last()
+        .ok_or_else(|| "break outside loop".to_string())?;
+    builder.ins().jump(ctx.break_block, &[]);
+    state.terminated = true;
+    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+}
+
+fn lower_continue(
+    builder: &mut FunctionBuilder,
+    state: &mut State,
+    _c: &syn::ExprContinue,
+) -> Result<Val, String> {
+    let ctx = *state
+        .loops
+        .last()
+        .ok_or_else(|| "continue outside loop".to_string())?;
+    builder.ins().jump(ctx.continue_block, &[]);
+    state.terminated = true;
+    Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+}
+
+fn lower_if(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    i: &syn::ExprIf,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    if let syn::Expr::Let(let_expr) = &*i.cond {
+        let pat = &let_expr.pat;
+        let expr = &let_expr.expr;
+        let then_block = &i.then_branch;
+        let else_expr: syn::Expr = match &i.else_branch {
+            Some((_, e)) => (**e).clone(),
+            None => syn::parse_quote!({}),
+        };
+        let m: syn::ExprMatch = syn::parse_quote! {
+            match #expr {
+                #pat => #then_block,
+                _ => #else_expr,
+            }
+        };
+        return lower_match(builder, module, shared, state, &m, expected);
+    }
+    let cond = lower_expr(builder, module, shared, state, &i.cond, Some(&Ty::Bool))?;
+    let cv = load_scalar(builder, &cond)?;
+    let mut result_ty = expected.cloned().filter(|t| !t.is_unit());
+    let mut result_addr: Option<Value> = None;
+    let then_block = new_block(builder, state);
+    let else_block = new_block(builder, state);
+    let merge_block = new_block(builder, state);
+    builder
+        .ins()
+        .brif(cv, then_block, &[], else_block, &[]);
+    switch_block(builder, state, then_block);
+    let then_val = lower_block(
+        builder,
+        module,
+        shared,
+        state,
+        &i.then_branch,
+        result_ty.as_ref(),
+    )?;
+    if result_ty.is_none() && i.else_branch.is_some() && !then_val.ty.is_unit() {
+        result_ty = Some(then_val.ty.clone());
+    }
+    if let Some(t) = &result_ty {
+        result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+    }
+    if !state.terminated {
+        if let (Some(addr), Some(_)) = (&result_addr, &result_ty) {
+            store_value_state(builder, module, shared, state, &then_val, *addr)?;
+        }
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    switch_block(builder, state, else_block);
+    if let Some((_, else_branch)) = &i.else_branch {
+        let else_val = lower_expr(
+            builder,
+            module,
+            shared,
+            state,
+            else_branch,
+            result_ty.as_ref(),
+        )?;
+        if !state.terminated {
+            if let (Some(addr), Some(_)) = (&result_addr, &result_ty) {
+                store_value_state(builder, module, shared, state, &else_val, *addr)?;
+            }
+            builder.ins().jump(merge_block, &[]);
+            state.terminated = true;
+        }
+    } else {
+        if result_ty.is_some() {
+            return Err("if expression without else must have unit type".to_string());
+        }
+        if !state.terminated {
+            builder.ins().jump(merge_block, &[]);
+            state.terminated = true;
+        }
+    }
+    switch_block(builder, state, merge_block);
+    match (result_ty, result_addr) {
+        (Some(t), Some(addr)) => load_from_addr(builder, &t, addr),
+        _ => Ok(Val { ty: Ty::Unit, kind: ValKind::Unit }),
+    }
+}
+
+fn lower_match(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    m: &syn::ExprMatch,
+    expected: Option<&Ty>,
+) -> Result<Val, String> {
+    let scrut = lower_expr(builder, module, shared, state, &m.expr, None)?;
+    let scrut_ty = scrut.ty.clone();
+    let scrut_addr = match &scrut.kind {
+        ValKind::Addr(a) => *a,
+        ValKind::Scalar(_) => {
+            let tmp = alloc_local(builder, state, &scrut_ty, shared.model)?;
+            store_scalar(builder, &scrut, tmp)?;
+            tmp
+        }
+        ValKind::EnumConst { .. } => {
+            let tmp = alloc_local(builder, state, &scrut_ty, shared.model)?;
+            store_value_state(builder, module, shared, state, &scrut, tmp)?;
+            tmp
+        }
+        ValKind::Unit => alloc_local(builder, state, &scrut_ty, shared.model)?,
+    };
+    let mut result_ty = expected.cloned().filter(|t| !t.is_unit());
+    let mut result_addr: Option<Value> = None;
+    let merge_block = new_block(builder, state);
+    let arms = &m.arms;
+    for (ai, arm) in arms.iter().enumerate() {
+        let is_last = ai + 1 == arms.len();
+        // Determine whether this arm is a wildcard/binding (always matches)
+        // and, if not, the condition under which it matches.
+        let mut bind_ident: Option<String> = None;
+        let mut cond: Option<Value> = None;
+        match &arm.pat {
+            syn::Pat::Wild(_) => {}
+            syn::Pat::Ident(pi) => {
+                let ident = pi.ident.to_string();
+                if scrut_ty.is_option() && ident == "None" {
+                    let tag = builder
+                        .ins()
+                        .load(types::I8, MemFlagsData::trusted(), scrut_addr, 0);
+                    let zero = builder.ins().iconst(types::I8, 0);
+                    cond = Some(builder.ins().icmp(IntCC::Equal, tag, zero));
+                } else if scrut_ty.is_enum() {
+                    let ename = match &scrut_ty {
+                        Ty::Enum(n) | Ty::EnumInst(n, _) => n.clone(),
+                        _ => unreachable!(),
+                    };
+                    if shared
+                        .model
+                        .enums
+                        .get(&ename)
+                        .map(|ed| ed.variants.iter().any(|v| v == &ident))
+                        .unwrap_or(false)
+                    {
+                        let ekey = scrut_ty.key();
+                        let key = format!("ty.{ekey}.v.{ident}.tag");
+                        let tag = load_layout(builder, shared, state, &key)?;
+                        let actual = enum_tag_with_state(
+                            builder,
+                            module,
+                            shared,
+                            state,
+                            &ekey,
+                            &Val {
+                                ty: scrut_ty.clone(),
+                                kind: ValKind::Addr(scrut_addr),
+                            },
+                        )?;
+                        cond = Some(builder.ins().icmp(IntCC::Equal, actual, tag));
+                    } else {
+                        bind_ident = Some(ident);
+                    }
+                } else {
+                    bind_ident = Some(ident);
+                }
+            }
+            syn::Pat::Path(p) => {
+                let vname = p
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if scrut_ty.is_option() && vname == "None" {
+                    let tag = builder
+                        .ins()
+                        .load(types::I8, MemFlagsData::trusted(), scrut_addr, 0);
+                    let zero = builder.ins().iconst(types::I8, 0);
+                    cond = Some(builder.ins().icmp(IntCC::Equal, tag, zero));
+                } else if scrut_ty.is_enum() {
+                    let ekey = scrut_ty.key();
+                    let key = format!("ty.{ekey}.v.{vname}.tag");
+                    let tag = load_layout(builder, shared, state, &key)?;
+                    let actual = enum_tag_with_state(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &ekey,
+                        &Val {
+                            ty: scrut_ty.clone(),
+                            kind: ValKind::Addr(scrut_addr),
+                        },
+                    )?;
+                    cond = Some(builder.ins().icmp(IntCC::Equal, actual, tag));
+                } else {
+                    return Err(format!("unsupported match pattern path `{vname}`"));
+                }
+            }
+            syn::Pat::TupleStruct(ts) => {
+                let vname = ts
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                if scrut_ty.is_option() && vname == "Some" {
+                    let tag = builder
+                        .ins()
+                        .load(types::I8, MemFlagsData::trusted(), scrut_addr, 0);
+                    let zero = builder.ins().iconst(types::I8, 0);
+                    cond = Some(builder.ins().icmp(IntCC::NotEqual, tag, zero));
+                } else if scrut_ty.is_enum() {
+                    let ekey = scrut_ty.key();
+                    let key = format!("ty.{ekey}.v.{vname}.tag");
+                    let tag = load_layout(builder, shared, state, &key)?;
+                    let actual = enum_tag_with_state(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &ekey,
+                        &Val {
+                            ty: scrut_ty.clone(),
+                            kind: ValKind::Addr(scrut_addr),
+                        },
+                    )?;
+                    cond = Some(builder.ins().icmp(IntCC::Equal, actual, tag));
+                } else {
+                    return Err(format!("unsupported tuple-struct pattern `{vname}`"));
+                }
+            }
+            syn::Pat::Lit(pl) => {
+                if !scrut_ty.is_scalar() {
+                    return Err(format!(
+                        "literal match pattern on non-scalar {}",
+                        scrut_ty.key()
+                    ));
+                }
+                let lit_val = lower_lit(builder, pl, Some(&scrut_ty))?;
+                let lv = load_scalar(builder, &lit_val)?;
+                let sv = builder
+                    .ins()
+                    .load(cl_type(&scrut_ty)?, MemFlagsData::trusted(), scrut_addr, 0);
+                cond = Some(builder.ins().icmp(IntCC::Equal, sv, lv));
+            }
+            _ => return Err("unsupported match pattern".to_string()),
+        };
+
+        let body_block = new_block(builder, state);
+        if let Some(c) = cond {
+            let next_block = if is_last {
+                None
+            } else {
+                Some(new_block(builder, state))
+            };
+            if let Some(nb) = next_block {
+                builder.ins().brif(c, body_block, &[], nb, &[]);
+                switch_block(builder, state, body_block);
+                // lower arm body below; then switch to nb
+                lower_match_arm(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    arm,
+                    &scrut_ty,
+                    scrut_addr,
+                    &mut result_ty,
+                    &mut result_addr,
+                    merge_block,
+                )?;
+                switch_block(builder, state, nb);
+            } else {
+                let fail_block = new_block(builder, state);
+                builder.ins().brif(c, body_block, &[], fail_block, &[]);
+                switch_block(builder, state, fail_block);
+                let fc = builder.ins().iconst(types::I32, FAULT_NON_EXHAUSTIVE as i64);
+                builder.ins().return_(&[fc]);
+                state.terminated = true;
+                switch_block(builder, state, body_block);
+                lower_match_arm(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    arm,
+                    &scrut_ty,
+                    scrut_addr,
+                    &mut result_ty,
+                    &mut result_addr,
+                    merge_block,
+                )?;
+                break;
+            }
+        } else {
+            // Wildcard or binding arm: always matches.
+            builder.ins().jump(body_block, &[]);
+            state.terminated = true;
+            switch_block(builder, state, body_block);
+            state.push_scope();
+            if let Some(name) = bind_ident {
+                state.bind(
+                    name,
+                    Local {
+                        ty: scrut_ty.clone(),
+                        addr: scrut_addr,
+                    },
+                );
+            }
+            let body_val = lower_expr(
+                builder,
+                module,
+                shared,
+                state,
+                &arm.body,
+                result_ty.as_ref(),
+            )?;
+            if result_ty.is_none() && !body_val.ty.is_unit() {
+                result_ty = Some(body_val.ty.clone());
+            }
+            if let Some(t) = &result_ty {
+                if result_addr.is_none() {
+                    result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+                }
+                if !state.terminated {
+                    store_value_state(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        &body_val,
+                        result_addr.unwrap(),
+                    )?;
+                }
+            }
+            state.pop_scope();
+            if !state.terminated {
+                builder.ins().jump(merge_block, &[]);
+                state.terminated = true;
+            }
+            break;
+        }
+    }
+    switch_block(builder, state, merge_block);
+    match (result_ty, result_addr) {
+        (Some(t), Some(addr)) => load_from_addr(builder, &t, addr),
+        _ => Ok(Val { ty: Ty::Unit, kind: ValKind::Unit }),
+    }
+}
+
+fn lower_match_arm(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    arm: &syn::Arm,
+    scrut_ty: &Ty,
+    scrut_addr: Value,
+    result_ty: &mut Option<Ty>,
+    result_addr: &mut Option<Value>,
+    merge_block: Block,
+) -> Result<(), String> {
+    state.push_scope();
+    match &arm.pat {
+        syn::Pat::Ident(pi) => {
+            state.bind(
+                pi.ident.to_string(),
+                Local {
+                    ty: scrut_ty.clone(),
+                    addr: scrut_addr,
+                },
+            );
+        }
+        syn::Pat::TupleStruct(ts) => {
+            if scrut_ty.is_option() {
+                if let Some(syn::Pat::Ident(pi)) = ts.elems.first() {
+                    if let Some(elem) = scrut_ty.option_elem() {
+                        let poff_key = format!("ty.{}.payload_off", scrut_ty.key());
+                        let poff = load_layout(builder, shared, state, &poff_key)?;
+                        let paddr = builder.ins().iadd(scrut_addr, poff);
+                        state.bind(
+                            pi.ident.to_string(),
+                            Local {
+                                ty: elem.clone(),
+                                addr: paddr,
+                            },
+                        );
+                    }
+                }
+            } else if scrut_ty.is_enum() {
+                let vname = ts
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                let ekey = scrut_ty.key();
+                let (ename, args) = match scrut_ty {
+                    Ty::Enum(n) => (n.clone(), Vec::new()),
+                    Ty::EnumInst(n, ts) => (n.clone(), ts.clone()),
+                    _ => unreachable!(),
+                };
+                let ed = shared.model.enums.get(&ename).cloned();
+                let raw_fields = ed
+                    .as_ref()
+                    .and_then(|e| e.variant_fields.get(&vname).cloned())
+                    .unwrap_or_default();
+                let mut map = HashMap::new();
+                if let Some(e) = &ed {
+                    for (tp, arg) in e.type_params.iter().zip(args.iter()) {
+                        map.insert(tp.clone(), arg.clone());
+                    }
+                }
+                let fields: Vec<Ty> = raw_fields
+                    .iter()
+                    .map(|t| subst_ty_simple(t, &map))
+                    .collect();
+                let key = format!("{ekey}_{vname}");
+                shared
+                    .enum_fields
+                    .insert(key.clone(), (scrut_ty.clone(), vname.clone(), fields.clone()));
+                for (i, ep) in ts.elems.iter().enumerate() {
+                    if let syn::Pat::Ident(pi) = ep {
+                        let fname = format!("__cl_enum_{ekey}_field_{vname}_{i}");
+                        let res = call_extern(
+                            builder,
+                            module,
+                            shared,
+                            &fname,
+                            &[types::I64],
+                            &[types::I64],
+                            &[scrut_addr],
+                        )?;
+                        let fty = fields.get(i).cloned().unwrap_or(Ty::Unknown);
+                        state.bind(
+                            pi.ident.to_string(),
+                            Local { ty: fty, addr: res[0] },
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let body_val = lower_expr(
+        builder,
+        module,
+        shared,
+        state,
+        &arm.body,
+        result_ty.as_ref(),
+    )?;
+    if result_ty.is_none() && !body_val.ty.is_unit() {
+        *result_ty = Some(body_val.ty.clone());
+    }
+    if let Some(t) = result_ty.as_ref() {
+        if result_addr.is_none() {
+            *result_addr = Some(alloc_local(builder, state, t, shared.model)?);
+        }
+        if !state.terminated {
+            store_value_state(
+                builder,
+                module,
+                shared,
+                state,
+                &body_val,
+                result_addr.unwrap(),
+            )?;
+        }
+    }
+    state.pop_scope();
+    if !state.terminated {
+        builder.ins().jump(merge_block, &[]);
+        state.terminated = true;
+    }
+    Ok(())
+}
+
+pub fn emit_object(
+    model: &Model,
+    layouts: &LayoutPlan,
+    path: &Path,
+) -> Result<CodegenOutput, String> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("opt_level", "none")
+        .map_err(|e| format!("cranelift settings: {e}"))?;
+    flag_builder
+        .enable("is_pic")
+        .map_err(|e| format!("cranelift is_pic: {e}"))?;
+    let isa_builder = cranelift_native::builder().map_err(|e| format!("native isa: {e}"))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("isa finish: {e}"))?;
+    let obj_builder = ObjectBuilder::new(isa, "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: HashMap::new(),
+        faults: Vec::new(),
+        next_assert_code: 4000,
+        oob_codes: HashMap::new(),
+        next_oob_code: 2000,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+    };
+
+    let mut fctx = FunctionBuilderContext::new();
+
+    for comp in model.components.values() {
+        if comp.is_generic {
+            continue;
+        }
+        for action in &comp.actions {
+            compile_action(&mut module, &mut shared, comp, action, &mut fctx)
+                .map_err(|e| format!("{}.{}: {e}", comp.name, action.name))?;
+        }
+    }
+
+    let product = module.finish();
+    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
+    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+    })
+}
+
+fn compile_action(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    comp: &ComponentDef,
+    action: &ActionDef,
+    fctx: &mut FunctionBuilderContext,
+) -> Result<(), String> {
+    let fname = format!("__cl_{}_{}", comp.name, action.name);
+    let mut params: Vec<Type> = Vec::new();
+    params.push(types::I64); // self_ptr
+    for _ in &action.args {
+        params.push(types::I64); // arg pointers
+    }
+    params.push(types::I64); // out_ptr
+    params.push(types::I64); // desc
+    let sig = sysv_sig(&params, &[types::I32]);
+    let fid = module
+        .declare_function(&fname, Linkage::Export, &sig)
+        .map_err(|e| format!("declare {fname}: {e}"))?;
+
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig.clone();
+    ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+    let mut builder = FunctionBuilder::new(&mut ctx.func, fctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let entry_params = builder.block_params(entry).to_vec();
+    let self_ptr = entry_params[0];
+    let mut arg_ptrs = Vec::new();
+    for i in 0..action.args.len() {
+        arg_ptrs.push(entry_params[1 + i]);
+    }
+    let out_ptr = entry_params[1 + action.args.len()];
+    let desc = entry_params[2 + action.args.len()];
+    let stack_slot = builder.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        STACK_SIZE as u32,
+        4,
+    ));
+    let max_locals = STACK_SIZE / LOCAL_STRIDE;
+    let mut local_addrs = Vec::with_capacity(max_locals);
+    for i in 0..max_locals {
+        local_addrs.push(
+            builder
+                .ins()
+                .stack_addr(types::I64, stack_slot, (i * LOCAL_STRIDE) as i32),
+        );
+    }
+    let mut const_values: HashMap<String, i128> = HashMap::new();
+    let mut const_types: HashMap<String, Ty> = HashMap::new();
+    for (name, ty, value) in &comp.const_args {
+        const_values.insert(name.clone(), *value);
+        const_types.insert(name.clone(), ty.clone());
+    }
+    let mut state = State {
+        comp_name: comp.name.clone(),
+        action_name: action.name.clone(),
+        self_ptr,
+        out_ptr,
+        desc,
+        ret_ty: action.ret.clone(),
+        local_addrs,
+        next_local_idx: 0,
+        scopes: vec![HashMap::new()],
+        blocks: vec![entry],
+        terminated: false,
+        const_values,
+        const_types,
+        type_subst: comp.type_args.iter().cloned().collect(),
+        loops: Vec::new(),
+    };
+    state.bind(
+        "self".to_string(),
+        Local {
+            ty: Ty::Struct(comp.name.clone()),
+            addr: self_ptr,
+        },
+    );
+    for ((aname, aty), aptr) in action.args.iter().zip(arg_ptrs.iter()) {
+        state.bind(
+            aname.clone(),
+            Local {
+                ty: aty.clone(),
+                addr: *aptr,
+            },
+        );
+    }
+
+    let body_val = lower_block(
+        &mut builder,
+        module,
+        shared,
+        &mut state,
+        &action.body,
+        Some(&action.ret),
+    )?;
+    if !state.terminated {
+        if !action.ret.is_unit() {
+            store_value_state(
+                &mut builder,
+                module,
+                shared,
+                &mut state,
+                &body_val,
+                out_ptr,
+            )?;
+        }
+        let zero = builder.ins().iconst(types::I32, 0);
+        builder.ins().return_(&[zero]);
+        state.terminated = true;
+    }
+    for b in &state.blocks {
+        builder.seal_block(*b);
+    }
+    builder.finalize(module.target_config());
+    if let Err(e) = module.define_function(fid, &mut ctx) {
+        return Err(format!("define {fname}: {e:?}\n--- IR ---\n{}", ctx.func));
+    }
+    Ok(())
+}
