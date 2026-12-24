@@ -10,6 +10,18 @@ cover-directed generation. Code: `crates/ratchet-formal/src/crg.rs`
 `crates/ratchet-formal/src/coverage.rs` (covergroups); gates in
 `crates/ratchet-formal/tests/crg.rs`.
 
+Two coverage implementations exist by design and are not
+unified: this formal layer (coverpoints over property leaves,
+range/value/split bins, weights, N-point crosses, cover-directed
+targets) and `ratchet-verify` coverage (generic predicate bins,
+two-point crosses, merge across seeds, coverage-driven
+generation). Shared vocabulary has aligned semantics in both
+(2026-12-24): illegal before ignore, overlapping regular bins
+refused by name (formal at registration over ranges; verify at
+sample/classify time, predicate overlap being undecidable at
+construction in general, duplicate labels/values at
+registration).
+
 Out of scope, named boundary: UVM (classes, sequences, phases,
 factory, TLM), an SV front-end, DPI, testbench concurrency
 (mailbox/semaphore/event/process), and SV emission of
@@ -141,7 +153,7 @@ legal, seeded, and measured — not uniform.
 | cover-directed generation (uncovered bins/crosses, window-0 cover properties) | supported (`run_cover_directed`, `step_cover_prop`); UNSAT target = unreachable this cycle, next target tried |
 | covergroup / coverpoint / bins (range, value, split) | supported |
 | `ignore_bins` | supported: precedence over regular bins, excluded from goal |
-| `illegal_bins` | supported: hit is a named failure, negative-controlled |
+| `illegal_bins` | supported: hit is a named failure, negative-controlled; illegal takes precedence over ignore (value in both is illegal, never dropped) |
 | crosses, ignore/illegal combinations | supported; totals = product − ignore − illegal |
 | coverage collection + report (bins hit/total, weighted %) | supported (`CoverReport`) |
 | cover property collection (attempt true/false/undecided) | supported (`cover_prop_counts`) |

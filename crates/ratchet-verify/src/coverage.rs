@@ -1,7 +1,16 @@
 //! Functional coverage (MVP spec §8): coverpoints with named bins,
 //! ignore/illegal bins, and two-coverpoint crosses. Sampling is
-//! explicit. Merge across seeds and a coverage database format are
-//! P1.
+//! explicit. Merge across seeds is implemented (shape-checked);
+//! a coverage database format is P1.
+//!
+//! Semantics are aligned with the formal layer's coverage
+//! (`ratchet-formal`): illegal bins are checked before ignore
+//! bins, so a value in both is a named illegal failure, never
+//! silently dropped; overlapping regular bins are refused by
+//! name instead of first-match attribution. Predicate overlap
+//! is not decidable at construction in general, so overlap is
+//! refused by name when a sampled/classified value matches more
+//! than one bin (duplicate labels/values refuse at registration).
 
 use std::rc::Rc;
 
@@ -13,10 +22,11 @@ struct Bin<T> {
     hits: u64,
 }
 
-/// A coverpoint over values of `T`. Bins are tested in declaration
-/// order; the first matching bin is hit. `ignore` matches are
-/// dropped silently; `illegal` matches are reported by
-/// [`Coverpoint::sample`] returning the illegal label.
+/// A coverpoint over values of `T`. A sampled value matching
+/// more than one regular bin is refused by name (overlap), never
+/// first-match attributed. `illegal` matches are reported by
+/// [`Coverpoint::sample`] returning the illegal label and take
+/// precedence over `ignore`; `ignore` matches are dropped.
 pub struct Coverpoint<T> {
     name: String,
     bins: Vec<Bin<T>>,
@@ -41,6 +51,11 @@ impl<T> Coverpoint<T> {
     }
 
     pub fn bin(mut self, label: &str, pred: impl Fn(&T) -> bool + 'static) -> Self {
+        assert!(
+            !self.bins.iter().any(|b| b.label == label),
+            "coverage overlap refused by name: coverpoint `{}` duplicate bin label `{label}`",
+            self.name
+        );
         self.bins.push(Bin {
             label: label.to_string(),
             pred: Rc::new(pred),
@@ -54,7 +69,12 @@ impl<T> Coverpoint<T> {
     where
         T: Clone + PartialEq + std::fmt::Debug + 'static,
     {
-        for v in values {
+        for (i, v) in values.iter().enumerate() {
+            assert!(
+                !values[..i].contains(v),
+                "coverage overlap refused by name: coverpoint `{}` duplicate bin value {v:?}",
+                self.name
+            );
             let v = v.clone();
             self.bins.push(Bin {
                 label: format!("{v:?}"),
@@ -84,11 +104,18 @@ impl<T> Coverpoint<T> {
     }
 
     /// Label of the bin `v` falls in, without recording a hit.
+    /// Panics naming the bins if `v` matches more than one
+    /// (overlap refused by name, as in [`Coverpoint::sample`]).
     pub fn classify(&self, v: &T) -> Option<String> {
-        self.bins
-            .iter()
-            .find(|b| (b.pred)(v))
-            .map(|b| b.label.clone())
+        let mut hits = self.bins.iter().filter(|b| (b.pred)(v));
+        let first = hits.next()?;
+        if let Some(second) = hits.next() {
+            panic!(
+                "coverage overlap refused by name: coverpoint `{}` bins `{}` and `{}` both match the sampled value",
+                self.name, first.label, second.label
+            );
+        }
+        Some(first.label.clone())
     }
 
     /// Record one sample. Returns `Err(label)` if an illegal bin
@@ -96,24 +123,39 @@ impl<T> Coverpoint<T> {
     /// for a bin hit, `Ok(None)` for ignored/unbinned samples.
     pub fn sample(&mut self, v: &T) -> Result<Option<String>, String> {
         self.samples += 1;
-        if self.ignore.iter().any(|p| p(v)) {
-            self.ignored += 1;
-            return Ok(None);
-        }
+        // Illegal before ignore (aligned with formal coverage):
+        // a value in both is a named illegal failure.
         for b in &mut self.illegal {
             if (b.pred)(v) {
                 b.hits += 1;
                 return Err(b.label.clone());
             }
         }
-        for b in &mut self.bins {
-            if (b.pred)(v) {
-                b.hits += 1;
-                return Ok(Some(b.label.clone()));
-            }
+        if self.ignore.iter().any(|p| p(v)) {
+            self.ignored += 1;
+            return Ok(None);
         }
-        self.unhit_samples += 1;
-        Ok(None)
+        let matched: Vec<usize> = self
+            .bins
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| (b.pred)(v))
+            .map(|(i, _)| i)
+            .collect();
+        match matched.as_slice() {
+            [] => {
+                self.unhit_samples += 1;
+                Ok(None)
+            }
+            [i] => {
+                self.bins[*i].hits += 1;
+                Ok(Some(self.bins[*i].label.clone()))
+            }
+            [i, j, ..] => Err(format!(
+                "coverage overlap refused by name: coverpoint `{}` bins `{}` and `{}` both match the sampled value",
+                self.name, self.bins[*i].label, self.bins[*j].label
+            )),
+        }
     }
 
     pub fn bin_labels(&self) -> Vec<&str> {
@@ -404,4 +446,48 @@ mod tests {
         assert_eq!(cross.total_bins(), 8);
         assert!(op.report_line().contains("unhit: 1, 2"));
     }
+    #[test]
+    fn illegal_takes_precedence_over_ignore() {
+        // Negative control: value in both ignore and illegal must
+        // be a named illegal failure, never silently dropped.
+        let mut cp = Coverpoint::new("op")
+            .bins_for_values(&[0u64, 1])
+            .ignore(|v| *v == 3)
+            .illegal("reserved", |v| *v == 3);
+        assert_eq!(cp.sample(&3).unwrap_err(), "reserved");
+        assert_eq!(cp.ignored, 0);
+    }
+
+    #[test]
+    fn overlapping_bins_refused_by_name() {
+        // Negative control: overlapping predicate bins refuse by
+        // name at sample time, never first-match attribution.
+        let mut cp = Coverpoint::new("occ")
+            .bin("lo", |v: &u64| *v <= 4)
+            .bin("hi", |v: &u64| *v >= 4);
+        let err = cp.sample(&4).unwrap_err();
+        assert!(err.contains("overlap refused by name"), "{err}");
+        assert!(err.contains("`lo`") && err.contains("`hi`"), "{err}");
+        assert_eq!(cp.hit_bins(), 0);
+        // Non-overlapping samples still attribute normally.
+        assert_eq!(cp.sample(&0).unwrap(), Some("lo".to_string()));
+    }
+
+    #[test]
+    #[should_panic(expected = "overlap refused by name")]
+    fn classify_overlap_refused_by_name() {
+        let cp = Coverpoint::new("occ")
+            .bin("lo", |v: &u64| *v <= 4)
+            .bin("hi", |v: &u64| *v >= 4);
+        let _ = cp.classify(&4);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate bin label")]
+    fn duplicate_bin_label_refused_at_registration() {
+        let _ = Coverpoint::new("occ")
+            .bin("lo", |v: &u64| *v == 0)
+            .bin("lo", |v: &u64| *v == 1);
+    }
+
 }

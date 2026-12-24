@@ -31,7 +31,11 @@ Status: **done** / **partial** / **missing** / **never** (deliberate).
   randomize-with, named UNSAT, seed replay).
 - Coverage: coverpoints (value/predicate/ignore/illegal
   bins), crosses, merge with shape check, coverage-driven
-  generation.
+  generation. Two implementations by design (verify generic
+  predicate coverage vs formal leaf coverage with
+  weights/split/N-cross/directed targets), shared semantics
+  aligned 2026-12-24: illegal before ignore, overlapping bins
+  refused by name in both.
 - Temporal: always / eventually-within / implies-within
   observers, heartbeat watchdog, event, barrier.
 - RAL: fields (RW/RO/WO/W1C/RC, no-check), desired/mirrored,

@@ -697,6 +697,25 @@ fn g4_illegal_bin_negative_control() {
     g.sample(&row).expect("ignored sample");
     let report = g.report();
     assert_eq!((report.hit, report.total), (0, 2));
+    // Illegal takes precedence over ignore (aligned semantics
+    // with ratchet-verify coverage): value in both is a named
+    // illegal failure, never silently dropped.
+    let mut g = Covergroup::new("ig_illegal");
+    g.add_point(
+        Coverpoint::new("x_cp", "x")
+            .bin(Bin::range("lo", 0, 3))
+            .ignore_bin(Bin::range("skip", 8, 15))
+            .illegal_bin(Bin::range("reserved", 12, 12)),
+    )
+    .expect("point");
+    let mut row = BTreeMap::new();
+    row.insert("x".to_string(), 12u128);
+    match g.sample(&row) {
+        Err(CrgError::Illegal(msg)) => {
+            assert!(msg.contains("illegal bin"), "named: {msg}")
+        }
+        other => panic!("expected illegal-over-ignore failure, got {other:?}"),
+    }
     // Overlapping bins and unknown cross bins refused by name.
     let mut g = Covergroup::new("bad");
     match g.add_point(
