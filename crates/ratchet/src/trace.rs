@@ -442,6 +442,16 @@ impl<A, R> MethodTraceMeta<A, R> {
     }
 }
 
+/// Trace metadata for a latency unit's response interface
+/// (`resp_valid` / `resp`), attached to the bound caller cell.
+#[derive(Clone)]
+pub struct LatencyTraceMeta {
+    pub resp_valid_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    pub resp_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    pub resp_valid_sample: Rc<dyn Fn() -> bool>,
+    pub resp_sample: Rc<dyn Fn(&mut Vec<TraceLeaf>)>,
+}
+
 /// Last call's captured argument/return leaves for one bound callee
 /// method instance, plus the fired-this-cycle strobe. Argument and
 /// return leaves hold their last-call values between calls (stale,

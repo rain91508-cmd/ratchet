@@ -113,14 +113,17 @@ pub struct CallerFieldSnapshot {
 /// Which part of a bound interface a trace leaf belongs to. The
 /// interface scope is `<callee scope>.<method>` (or
 /// `<method>[<index>]` for a family entry); leaves under it are the
-/// `rdy` / `call` strobes, the argument leaves, and the `ret`
-/// leaves, in that order.
+/// `rdy` / `call` strobes, the argument leaves, the `ret` leaves,
+/// and (for `#[latency(..)]` units) the `resp_valid` / `resp`
+/// response leaves, in that order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InterfacePart {
     Rdy,
     Call,
     Arg,
     Ret,
+    RespValid,
+    Resp,
 }
 
 /// One trace leaf of a bound interface, tagged with its part.
