@@ -76,8 +76,13 @@ test binary.
 - Incremental per-function cache: each action object and its stub metadata are
   cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
   action body; unchanged actions are not recompiled and unchanged object files
-  are not rewritten, so Cargo does not relink. Codegen/stub errors carry the
-  action's source line and column.
+  are not rewritten, so Cargo does not relink. The generated stub is cached by
+  source hash plus codegen metadata, generated files are written only when
+  changed, and the unused `ratchet-stdlib` dependency is omitted unless the
+  stub references it. `RATCHET_FRONTEND_TIMING=1` prints stage timings; a
+  release build (`cargo build --release -p ratchet-frontend`) is much faster
+  for repeated emits. Codegen/stub errors carry the action's source line and
+  column.
 - Driver-level checks: storage/type walk (interior mutability, heap types,
   embedded components, wiring), behavior walk (statics, unmarked foreign
   calls, capitalized non-constructors, local trait/inherent impls, Drop,

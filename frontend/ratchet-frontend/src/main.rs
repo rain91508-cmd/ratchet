@@ -7,6 +7,7 @@ mod types;
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 fn usage() -> ! {
     eprintln!("usage: ratchet-frontend emit <model.rs> <out_dir> [extra.rs]");
@@ -37,9 +38,13 @@ fn main() {
 
     match cmd {
         "emit" => {
+            let t = Instant::now();
             if let Err(e) = check::check_paths(&paths) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
+            }
+            if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
+                eprintln!("timing check: {:.3}s", t.elapsed().as_secs_f64());
             }
             if let Err(e) = stub::emit_crate(&paths, &out_dir) {
                 eprintln!("error: {e}");
@@ -48,9 +53,13 @@ fn main() {
             println!("emitted {}", out_dir.display());
         }
         "emit-tree" => {
+            let t = Instant::now();
             if let Err(e) = check::check_paths(&paths) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
+            }
+            if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
+                eprintln!("timing check: {:.3}s", t.elapsed().as_secs_f64());
             }
             if let Err(e) = stub::emit_crate_tree(&paths, &out_dir) {
                 eprintln!("error: {e}");

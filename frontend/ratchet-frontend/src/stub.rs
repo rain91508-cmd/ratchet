@@ -7,6 +7,7 @@ use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 use syn::parse::Parser;
 
 fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
@@ -14,6 +15,22 @@ fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
         syn::Meta::List(l) => l.tokens.clone(),
         _ => TokenStream::new(),
     }
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).map(|old| old == content).unwrap_or(false) {
+        return Ok(());
+    }
+    std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn strip_derive(attrs: &mut Vec<syn::Attribute>, name: &str) -> bool {
@@ -1505,7 +1522,16 @@ fn emit_source_item(
                 .collect();
             let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
                 .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
-            let patched = patch_component_expansion(expanded, model)?;
+            let has_probe = model
+                .components
+                .get(&s.ident.to_string())
+                .map(|c| c.actions.iter().any(|a| a.kind == ActionKind::Probe))
+                .unwrap_or(false);
+            let patched = if has_probe {
+                patch_component_expansion(expanded, model)?
+            } else {
+                expanded
+            };
             out.push_str(&patched.to_string());
             out.push_str("\n\n");
         }
@@ -1555,7 +1581,27 @@ fn emit_source_item(
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_impl").unwrap_or(false));
             let expanded = ratchet_derive::expand_impl_item(attr, imp2.to_token_stream())
                 .map_err(|e| format!("expand_impl_item: {e}"))?;
-            let patched = patch_cl_impl(expanded, model)?;
+            let needs_patch = match &*imp.self_ty {
+                syn::Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|seg| model.components.get(&seg.ident.to_string()))
+                    .map(|c| {
+                        !c.is_generic
+                            || model
+                                .instantiations
+                                .iter()
+                                .any(|i| i.comp_name == c.name)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let patched = if needs_patch {
+                patch_cl_impl(expanded, model)?
+            } else {
+                expanded
+            };
             out.push_str(&patched.to_string());
             out.push_str("\n\n");
         }
@@ -2092,8 +2138,13 @@ pub fn emit_stub(
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
     out.push_str(&layout_source(layouts));
 
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t = Instant::now();
     emit_module_tree(model, &[], &mut out, cg)?;
-
+    if timing {
+        eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
+    }
+    let t = Instant::now();
     out.push_str(&dispatch_lookup_source(model)?);
     out.push_str(&extern_decls_source(model));
     out.push_str(&helper_extern_decls_source(cg));
@@ -2105,6 +2156,9 @@ pub fn emit_stub(
     out.push_str(&enum_from_tag_source(model));
     out.push_str(&copy_source());
     out.push_str(&fault_message_source(&cg.faults));
+    if timing {
+        eprintln!("timing stub wrappers: {:.3}s", t.elapsed().as_secs_f64());
+    }
     Ok(out)
 }
 
@@ -2276,19 +2330,62 @@ pub fn emit_crate_tree(model_paths: &[&Path], out_dir: &Path) -> Result<(), Stri
 }
 
 fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<(), String> {
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t0 = Instant::now();
     let model = if tree {
         crate::model::parse_model_tree(model_paths)?
     } else {
         parse_model(model_paths)?
     };
+    if timing {
+        eprintln!("timing parse: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    let t1 = Instant::now();
     let layouts = LayoutPlan::build(&model);
+    if timing {
+        eprintln!("timing layouts: {:.3}s", t1.elapsed().as_secs_f64());
+    }
     std::fs::create_dir_all(out_dir.join("src"))
         .map_err(|e| format!("mkdir src: {e}"))?;
     std::fs::create_dir_all(out_dir.join("tests"))
         .map_err(|e| format!("mkdir tests: {e}"))?;
+    let t2 = Instant::now();
     let cg = codegen::emit_object(&model, &layouts, out_dir)?;
-    let stub = emit_stub(&model, &layouts, &cg)?;
-    std::fs::write(out_dir.join("src/lib.rs"), stub).map_err(|e| format!("write lib.rs: {e}"))?;
+    if timing {
+        eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
+    }
+    let t3 = Instant::now();
+    let cache_dir = out_dir.join(".ratchet-cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
+    let cg_json = serde_json::to_string(&cg).map_err(|e| format!("serialize codegen output: {e}"))?;
+    let stub_key = format!(
+        "stub_{:016x}_{:016x}.rs",
+        model.source_hash,
+        fnv1a(&format!("1|{cg_json}"))
+    );
+    let stub_cache = cache_dir.join(&stub_key);
+    let cache_hit = stub_cache.exists();
+    let stub = if cache_hit {
+        std::fs::read_to_string(&stub_cache)
+            .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
+    } else {
+        let stub = emit_stub(&model, &layouts, &cg)?;
+        std::fs::write(&stub_cache, &stub)
+            .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
+        stub
+    };
+    if timing {
+        eprintln!("timing stub: {:.3}s (cache {})", t3.elapsed().as_secs_f64(), cache_hit);
+    }
+    if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("stub_") && name.ends_with(".rs") && name != stub_key {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    write_if_changed(&out_dir.join("src/lib.rs"), &stub)?;
 
     let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/ratchet")
@@ -2298,6 +2395,11 @@ fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<
         .parent()
         .map(|p| p.join("ratchet-stdlib"))
         .unwrap_or_else(|| ratchet_path.clone());
+    let stdlib_dep = if stub.contains("ratchet_stdlib") {
+        format!("ratchet-stdlib = {{ path = \"{}\" }}\n", stdlib_path.display())
+    } else {
+        String::new()
+    };
     let cargo_toml = format!(
         r#"[package]
 name = "retire_m0"
@@ -2310,15 +2412,12 @@ path = "src/lib.rs"
 
 [dependencies]
 ratchet = {{ path = "{}" }}
-ratchet-stdlib = {{ path = "{}" }}
-
-[workspace]
+{}[workspace]
 "#,
         ratchet_path.display(),
-        stdlib_path.display()
+        stdlib_dep
     );
-    std::fs::write(out_dir.join("Cargo.toml"), cargo_toml)
-        .map_err(|e| format!("write Cargo.toml: {e}"))?;
+    write_if_changed(&out_dir.join("Cargo.toml"), &cargo_toml)?;
 
     let build_rs = r#"fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -2334,12 +2433,10 @@ ratchet-stdlib = {{ path = "{}" }}
     }
 }
 "#;
-    std::fs::write(out_dir.join("build.rs"), build_rs)
-        .map_err(|e| format!("write build.rs: {e}"))?;
+    write_if_changed(&out_dir.join("build.rs"), build_rs)?;
 
     let tb = tests_source(&model);
-    std::fs::write(out_dir.join("tests/m0.rs"), tb)
-        .map_err(|e| format!("write tests/m0.rs: {e}"))?;
+    write_if_changed(&out_dir.join("tests/m0.rs"), &tb)?;
     Ok(())
 }
 
