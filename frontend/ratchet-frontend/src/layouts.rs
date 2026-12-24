@@ -48,8 +48,12 @@ impl LayoutPlan {
         let mut order: BTreeSet<String> = BTreeSet::new();
 
         fn add_ty(ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
+            if let Ty::Ref(inner) | Ty::RefMut(inner) = ty {
+                add_ty(inner, types, order);
+                return;
+            }
             let key = ty.key();
-            if matches!(ty, Ty::Unknown | Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::CompHandle(_) | Ty::Param(_)) {
+            if matches!(ty, Ty::Unknown | Ty::Str | Ty::CompHandle(_) | Ty::Param(_)) {
                 return;
             }
             if order.insert(key.clone()) {
