@@ -900,6 +900,25 @@ Stdlib corpus: 14/17 components are marked synth; `SinkCL`,
 `RetireSinkCL` (testbench logs) and `TopPipelineCL` (holds the
 retire sink) are deliberately unmarked.
 
+### Auto-synth (tier-3 -> synth, spec §13)
+
+Non-synth CL that is CL-legal but synth-illegal (`usize`
+domain, `char`, match guards, `?`, let-else, or/`@`/nested/
+range/slice patterns) can be translated mechanically:
+`crates/ratchet-autosynth` (census + transformer + registry
+skeleton + equivalence harness). Census first
+(`cargo run -p ratchet-autosynth --example census --
+label=path`), transform second (`--example transform --
+in.rs out.rs report.md`), then read the obligations/delta
+report — every site is ledgered, bound-exceed faults, and
+unsupported constructs (float datapath, heap/dyn, recursion,
+data-dependent loops) are named errors, not silent skips.
+Cycle-exact combinational except `#[latency]` sites, which
+pass through untouched. Verify with the
+original-vs-transformed differential harness before
+trusting a transform; the transformed source is inspectable
+and regenerable, not hand-edited.
+
 ## 12. Checklist
 
 Before declaring a model done:

@@ -1,0 +1,18 @@
+[package]
+name = "ratchet-autosynth"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Auto-synth Phase 0+1: census of non-synth CL constructs, source-to-source tier-3 desugars to synth CL, substitution registry skeleton, original-vs-transformed equivalence harness"
+
+[dependencies]
+syn = { version = "2", features = ["full", "parsing", "printing", "visit", "visit-mut"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+
+[dev-dependencies]
+ratchet = { path = "../ratchet" }
+syn = { version = "2", features = ["full", "parsing"] }
+
+[lints]
+workspace = true

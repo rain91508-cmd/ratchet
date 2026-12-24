@@ -197,6 +197,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratchet-autosynth"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "ratchet",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "ratchet-derive"
 version = "0.1.0"
 dependencies = [

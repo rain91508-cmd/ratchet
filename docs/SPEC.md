@@ -1,4 +1,19 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.23)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.24)
+
+v0.24 (2026-12-23): auto-synth Phase 0+1 (§13):
+tier-3 non-synth CL -> synth CL source-to-source
+(`crates/ratchet-autosynth`): census tool, local desugars
+(match guard, `?`, let-else, or/`@`/nested/range/slice
+patterns, `usize`/`isize` exact carriers, `char` carrier +
+validity obligation), substitution registry skeleton keyed
+(op, types, latency, throughput) with opt-in comb+delay
+fallback, original-vs-transformed equivalence harness.
+Cycle-exact combinational except `#[latency]` sites;
+bound-exceed faults with a pre-narrow check; contract
+range facts carry over as narrowing obligations. Float
+substitution, bounded unroll, and narrowing are later
+phases; dynamic-size/general Rust is out of scope.
+Additive: existing models compile unchanged.
 
 v0.23 (2026-12-23): latency units (§3 latency): a pure
 compute method annotated `#[latency(N, pipelined|multicycle)]`
@@ -2524,3 +2539,86 @@ both are listed at composition sites, and only the
 assumed part is unproven. Corpus use is none by default:
 the demonstration is a blackbox/FFI-shaped fixture, and
 no corpus verdict gains an axiom dependency.
+
+
+## 13. Auto-synth — tier-3 non-synth CL to synth CL
+
+Auto-translation (`crates/ratchet-autosynth`, Phase 0+1
+landed) takes **tier-3** input — CL-legal, synth-illegal
+code: the `usize`/`isize` domain, `char`, float, match
+guards, `?`, pattern forms, recursion, data-dependent
+bounds — and emits inspectable synth CL source plus an
+obligations/delta report. Dynamic-size structures
+(`Vec`/`HashMap`/`String` storage) and general Rust are
+not tier-3 and are named rejections, never silent skips.
+Translation is combinational and **cycle-exact except at
+`#[latency]`-annotated sites**, which are left untouched:
+the latency contract is the only latency-changing surface.
+Blackbox bodies (the sim model) and `#[cfg(test)]` modules
+are likewise untouched. Output flows through the existing
+pipeline unchanged — derive summaries, driver, elaboration,
+SV emission, formal encoding — and components are marked
+`#[cl_component(synth)]` in the output.
+
+Phase 0 is measurement before mechanism: a census tool
+counts non-synth constructs per class per corpus
+(syntactic; type-position counting, const-generic/cast
+positions excluded, sanctioned frozen `Vec` shapes counted
+separately, recursion by qualified-name call graph), and
+an original-vs-transformed equivalence harness drives both
+models with the same directed + deterministic-random
+stimulus comparing observables and fault class per input
+or per cycle. Transformed-vs-SV equivalence downstream
+plus this harness gives transitivity.
+
+Phase 1 desugars are local and ledgered per site: match
+guards to a decision tree (scrutinee evaluated once into a
+temp, arms tested in order behind a done-flag, guard-false
+falls through, no arm body duplicated; the scrutinee must
+be `Copy`, an obligation in the report), `?` to match +
+early return (error-type conversion is an obligation, not
+assumed), let-else, or-patterns (expanded to arms, capped),
+`@` bindings, nested/range/slice patterns (compiled to
+tag/bound/length conditions plus binding extraction),
+`matches!`, and `debug_assert!` to `assert!` (ledgered
+delta: no profile-dependent semantics, matching the
+overflow pin). `usize`/`isize` map to exact `u64`/`i64`
+carriers by default — width truth and the overflow pin
+preserved, index/`len()`/const-generic value uses cast at
+the boundary, attribute and assert-macro expression
+contents rewritten consistently; a `Bits<64>` carrier is
+available with its wrap-vs-fault delta ledgered. `char`
+maps to a `u32`/`Bits<32>` scalar carrier with a validity
+obligation (valid Unicode scalar, fault on exceed;
+bindings get the assert emitted). Parameterization stays
+const generics + plain config fields (v0.22); there is no
+cfg record for the transformer to retire.
+
+Bound discipline: **bound-exceed faults by default**, with
+the check emitted *before* any narrowing; saturate/drop
+would be an opt-in ledgered delta. Narrowing itself is a
+later phase, but its inputs are carried now: config bound
+facts and `#[requires]`/`#[ensures]` range facts in
+summaries become narrowing obligations in the report
+(contract carry-over), and the pre-narrow fault check is
+generated from the fact. An obligation is discharged by
+construction, formally, or by the emitted assert — never
+assumed.
+
+Substitution of operations by stdlib implementations goes
+through a registry keyed by **(op, types, latency,
+throughput)**: the same op at a different latency or
+throughput is a different design. No-match is a named
+error listing the nearest entries. The combinational+delay
+fallback (combinational entry, result delayed to the
+requested response cycle) is opt-in only and emits a
+warning into the delta report; it never applies in reverse
+(a latency unit cannot serve a combinational request).
+Phase 1 is the registry mechanism and skeleton entries;
+float substitution itself — full float including
+combinational div/sqrt, through Rust-semantics wrappers
+with NaN-payload canonicalization ledgered — is the float
+phase. Recursion and data-dependent loops are the
+bounded-unroll phase. Every transform site, obligation,
+warning, and semantic delta is ledgered in the report; an
+unledgered delta is a bug class.
