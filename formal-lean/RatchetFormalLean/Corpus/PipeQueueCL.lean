@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## PipeQueueCL: state=18 inputs=4 step=28 schedule=["testbench(PipeQueueCL.deq)", "testbench(PipeQueueCL.enq)", "testbench(PipeQueueCL.peek)"] -/
 def PipeQueueCL_leaves : List Leaf := [
@@ -27,11 +28,6 @@ def PipeQueueCL_leaves : List Leaf := [
   ⟨15, "pop_req.consumed", .pendingSlot, none⟩,
   ⟨16, "bypassed.valid", .pendingSlot, none⟩,
   ⟨17, "bypassed.consumed", .pendingSlot, none⟩,
-]
-def PipeQueueCL_summaries : List (String × Summary) := [
-  ("deq", { reads := [(17, .stateRead), (16, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (8, .stateRead), (15, .stateRead), (14, .stateRead), (12, .stateRead), (13, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(17, .setWrite), (16, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (8, .setWrite), (15, .setWrite), (14, .setWrite), (12, .setWrite), (13, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("enq", { reads := [(17, .stateRead), (16, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (8, .stateRead), (15, .stateRead), (14, .stateRead), (12, .stateRead), (13, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(17, .setWrite), (16, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (8, .setWrite), (15, .setWrite), (14, .setWrite), (12, .setWrite), (13, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("peek", { reads := [(17, .stateRead), (16, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (8, .stateRead), (15, .stateRead), (14, .stateRead), (12, .stateRead), (13, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(17, .setWrite), (16, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (8, .setWrite), (15, .setWrite), (14, .setWrite), (12, .setWrite), (13, .setWrite), (11, .setWrite), (9, .setWrite)] }),
 ]
 def PipeQueueCL_actions : List String := ["testbench(PipeQueueCL.enq)", "testbench(PipeQueueCL.deq)", "testbench(PipeQueueCL.peek)"]
 def PipeQueueCL_edges : List Edge := []
@@ -86,6 +82,77 @@ def PipeQueueCL_step (state inputs : List Nat) :
   let cse5 := (if ((env[23]! % 4294967296) == 0) then (env[29]! % 18446744073709551616) else cse3)
   let cse6 := (!cse4)
   ([(env[29]! % 18446744073709551616), (env[32]! % 18446744073709551616), (env[35]! % 18446744073709551616), (env[38]! % 18446744073709551616), (if (env[30]! != 0) then 1 else 0), (if (env[33]! != 0) then 1 else 0), (if (env[36]! != 0) then 1 else 0), (if (env[39]! != 0) then 1 else 0), (env[23]! % 4294967296), (env[40]! % 4294967296), (env[41]! % 4294967296), (if (env[51]! != 0) then 1 else 0), (if (env[52]! != 0) then 1 else 0), (env[53]! % 18446744073709551616), (if (env[48]! != 0) then 1 else 0), (if (env[49]! != 0) then 1 else 0), (if (env[46]! != 0) then 1 else 0), (if (env[47]! != 0) then 1 else 0)], [(if (env[18]! != 0) then cse5 else 0), (if (env[21]! != 0) then cse5 else 0)], [(if (((env[14]! != 0) && (((4 / 1) % 4294967296) == 0)) || ((env[11]! != 0) && (!(env[16]! != 0)) && (((4 / 1) % 4294967296) == 0))) then 1 else 0), (if (((env[14]! != 0) && ((((env[8]! % 4294967296) + 1) % 4294967296) < (env[8]! % 4294967296))) || ((env[14]! != 0) && ((env[10]! % 4294967296) < 1)) || ((env[11]! != 0) && (!(env[16]! != 0)) && ((((env[9]! % 4294967296) + 1) % 4294967296) < (env[9]! % 4294967296))) || ((env[11]! != 0) && (!(env[16]! != 0)) && ((((env[24]! % 4294967296) + 1) % 4294967296) < (env[24]! % 4294967296)))) then 1 else 0), (if (((env[18]! != 0) && cse6) || ((env[21]! != 0) && cse6)) then 1 else 0), (if (((env[14]! != 0) && ((!(env[14]! != 0)) || (env[15]! != 0))) || ((env[11]! != 0) && ((!(env[11]! != 0)) || (env[12]! != 0))) || ((env[11]! != 0) && (env[16]! != 0) && ((!(env[16]! != 0)) || (env[17]! != 0))) || ((env[18]! != 0) && (env[44]! != 0) && (!(env[45]! != 0))) || ((env[19]! != 0) && (env[42]! != 0) && (!(env[43]! != 0)))) then 1 else 0)], (((!(env[18]! != 0)) || (((env[41]! % 4294967296) > 0) && ((!(env[44]! != 0)) || (env[45]! != 0)))) && ((!(env[19]! != 0)) || (((env[41]! % 4294967296) < ((4 / 1) % 4294967296)) && ((!(env[42]! != 0)) || (env[43]! != 0)))) && ((!(env[21]! != 0)) || ((env[41]! % 4294967296) > 0))))
+def PipeQueueCL_commitBody : ActionBody where
+  name := "PipeQueueCL.commit"
+  reads := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  writes := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17]
+  runReads := (fun reads =>
+    let x22 := (if (reads[14]! != 0) then true else (reads[15]! != 0))
+    let x23 := (if (reads[14]! != 0) then (if ((4 / 1) % 4294967296) = 0 then (((reads[8]! % 4294967296) + 1) % 4294967296) else (((reads[8]! % 4294967296) + 1) % 4294967296) % ((4 / 1) % 4294967296)) else (reads[8]! % 4294967296))
+    let x24 := (if (reads[14]! != 0) then (((reads[10]! % 4294967296) + 4294967296 - 1) % 4294967296) else (reads[10]! % 4294967296))
+    let x25 := (if (reads[11]! != 0) then true else (reads[12]! != 0))
+    let x26 := (reads[13]! % 18446744073709551616)
+    let x27 := (if ((reads[11]! != 0) && (reads[16]! != 0)) then true else (reads[17]! != 0))
+    let x28 := ((reads[11]! != 0) && (!(reads[16]! != 0)) && ((reads[9]! % 4294967296) == 0))
+    let x29 := (if x28 then x26 else (reads[0]! % 18446744073709551616))
+    let x30 := (if x28 then true else (reads[4]! != 0))
+    let x31 := ((reads[11]! != 0) && (!(reads[16]! != 0)) && ((reads[9]! % 4294967296) == 1))
+    let x32 := (if x31 then x26 else (reads[1]! % 18446744073709551616))
+    let x33 := (if x31 then true else (reads[5]! != 0))
+    let x34 := ((reads[11]! != 0) && (!(reads[16]! != 0)) && ((reads[9]! % 4294967296) == 2))
+    let x35 := (if x34 then x26 else (reads[2]! % 18446744073709551616))
+    let x36 := (if x34 then true else (reads[6]! != 0))
+    let x37 := ((reads[11]! != 0) && (!(reads[16]! != 0)) && ((reads[9]! % 4294967296) == 3))
+    let x38 := (if x37 then x26 else (reads[3]! % 18446744073709551616))
+    let x39 := (if x37 then true else (reads[7]! != 0))
+    let x40 := (if ((reads[11]! != 0) && (!(reads[16]! != 0))) then (if ((4 / 1) % 4294967296) = 0 then (((reads[9]! % 4294967296) + 1) % 4294967296) else (((reads[9]! % 4294967296) + 1) % 4294967296) % ((4 / 1) % 4294967296)) else (reads[9]! % 4294967296))
+    let x41 := (if ((reads[11]! != 0) && (!(reads[16]! != 0))) then ((x24 + 1) % 4294967296) else x24)
+    let x42 := (if x25 then false else (reads[11]! != 0))
+    let x43 := (if x25 then false else x25)
+    let x44 := (if x22 then false else (reads[14]! != 0))
+    let x45 := (if x22 then false else x22)
+    let x46 := (if x27 then false else (reads[16]! != 0))
+    let x47 := (if x27 then false else x27)
+    [x29, x32, x35, x38, (if x30 then 1 else 0), (if x33 then 1 else 0), (if x36 then 1 else 0), (if x39 then 1 else 0), x23, x40, x41, (if x42 then 1 else 0), (if x43 then 1 else 0), (if x44 then 1 else 0), (if x45 then 1 else 0), (if x46 then 1 else 0), (if x47 then 1 else 0)])
+def PipeQueueCL_actionBodies : List ActionBody := [
+  { name := "testbench(PipeQueueCL.enq)",
+    reads := [11, 12, 13, 19, 20],
+    writes := [11, 12, 13],
+    runReads := (fun reads =>
+    let x50 := (reads[4]! % 18446744073709551616)
+    let x51 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x52 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x53 := (if (reads[3]! != 0) then x50 else (reads[2]! % 18446744073709551616))
+    [(if x51 then 1 else 0), (if x52 then 1 else 0), x53]) },
+  { name := "testbench(PipeQueueCL.deq)",
+    reads := [0, 1, 2, 3, 8, 14, 15, 18],
+    writes := [14, 15, 22],
+    runReads := (fun reads =>
+    let x48 := (if (reads[7]! != 0) then true else (reads[5]! != 0))
+    let x49 := (if (reads[7]! != 0) then false else (reads[6]! != 0))
+    [(if x48 then 1 else 0), (if x49 then 1 else 0), (if (reads[7]! != 0) then (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 18446744073709551616) else (reads[3]! % 18446744073709551616)))) else 0)]) },
+  { name := "testbench(PipeQueueCL.peek)",
+    reads := [0, 1, 2, 3, 8, 21],
+    writes := [23],
+    runReads := (fun reads =>
+    [(if (reads[5]! != 0) then (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 18446744073709551616) else (reads[3]! % 18446744073709551616)))) else 0)]) },
+]
+def PipeQueueCL_summaries : List (String × Summary) :=
+  PipeQueueCL_actionBodies.map fun b => (b.name, b.summary)
+def PipeQueueCL_edgeComplete : Bool :=
+  edgeCompleteBool PipeQueueCL_actionBodies PipeQueueCL_edges
+theorem PipeQueueCL_edgeComplete_true : PipeQueueCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem PipeQueueCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (PipeQueueCL_actionBodies.map ActionBody.toAction) PipeQueueCL_edges o₁)
+    (h₂ : isLinearExtension (PipeQueueCL_actionBodies.map ActionBody.toAction) PipeQueueCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match PipeQueueCL_commitBody.toAction.run s with | .ok s' => execSchedule (PipeQueueCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match PipeQueueCL_commitBody.toAction.run s with | .ok s' => execSchedule (PipeQueueCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant PipeQueueCL_commitBody PipeQueueCL_actionBodies PipeQueueCL_edges PipeQueueCL_edgeComplete_true h₁ h₂ s
 def comp_PipeQueueCL : CorpusComp where
   name := "PipeQueueCL"
   init := PipeQueueCL_init
@@ -99,5 +166,9 @@ def comp_PipeQueueCL : CorpusComp where
   actions := PipeQueueCL_actions
   edges := PipeQueueCL_edges
   order := PipeQueueCL_order
+  commitBody := PipeQueueCL_commitBody
+  actionBodies := PipeQueueCL_actionBodies
+  extSize := 24
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

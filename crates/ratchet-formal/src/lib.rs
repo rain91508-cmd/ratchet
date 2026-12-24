@@ -23,7 +23,7 @@ pub mod vcgen;
 
 pub use contract::Contract;
 pub use encode::{
-    encode, ActionFaults, CallerSite, EncodeConfig, Encoded, MethodSummary,
+    encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, MethodSummary,
     ScheduleAction, ScheduleDag,
 };
 pub use prop::Prop;

@@ -44,6 +44,12 @@ struct Ctx {
     sorts: BTreeMap<String, Sort>,
     locals: BTreeSet<String>,
     global_cse: BTreeMap<String, (usize, Sort)>,
+    /// Per-action body generation: free variable name ->
+    /// position in the body's read-value list.
+    action_reads: BTreeMap<String, usize>,
+    /// Chunked action body: earlier-chunk assign target ->
+    /// position in the chunk env array.
+    action_env: BTreeMap<String, usize>,
 }
 
 impl Ctx {
@@ -60,6 +66,20 @@ impl Ctx {
         }
         if self.locals.contains(name) {
             return format!("x{}", self.index[name]);
+        }
+        if let Some(pos) = self.action_env.get(name) {
+            return match sort {
+                Sort::Bool => format!("(env[{pos}]! != 0)"),
+                Sort::Bv(w) => format!("(env[{pos}]! % {})", pow2(w)),
+                Sort::Int => format!("(toSigned128 env[{pos}]!)"),
+            };
+        }
+        if let Some(pos) = self.action_reads.get(name) {
+            return match sort {
+                Sort::Bool => format!("(reads[{pos}]! != 0)"),
+                Sort::Bv(w) => format!("(reads[{pos}]! % {})", pow2(w)),
+                Sort::Int => format!("(toSigned128 reads[{pos}]!)"),
+            };
         }
         let i = self.index[name];
         match sort {
@@ -616,6 +636,548 @@ fn gen_set_assoc_step(out: &mut String) {
     writeln!(out, "  | _, _ => ([], [], [], false)").unwrap();
 }
 
+
+// ---------- Per-action bodies ----------
+// Backward-slice each action's SSA program from its changed
+// boundary leaves + outputs. The body is a function from
+// derived read-leaf values to write-leaf values over the
+// extended census (state, then inputs, then outputs), so
+// Lean locality/frame hold by construction
+// (`CorpusActions.lean`). A free SSA variable that is not a
+// boundary leaf, input, or pre-action leaf version is a
+// cross-action temp: generation refuses by name rather than
+// abstracting it (measured: none in the 60 corpus).
+
+struct GenBody {
+    display: String,
+    reads: Vec<usize>,
+    writes: Vec<usize>,
+    run: String,
+    prelude: String,
+}
+
+fn expr_vars(e: &Expr) -> BTreeMap<String, Sort> {
+    let mut m = BTreeMap::new();
+    e.free_vars(&mut m);
+    m
+}
+
+fn gen_body(
+    enc: &Encoded,
+    ctx: &mut Ctx,
+    prog: &crate::encode::ActionProgram,
+    body_id: &str,
+) -> Result<GenBody, String> {
+    let ts = &enc.ts;
+    let state_id: BTreeMap<&str, usize> = ts
+        .state
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.name.as_str(), i))
+        .collect();
+    let input_id: BTreeMap<&str, usize> = ts
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v.name.as_str(), ts.state.len() + i))
+        .collect();
+    let output_id: BTreeMap<&str, usize> = ts
+        .outputs
+        .iter()
+        .enumerate()
+        .map(|(i, (n, _))| (n.as_str(), ts.state.len() + ts.inputs.len() + i))
+        .collect();
+    // Write roots: changed boundary leaves, then outputs.
+    let mut write_exprs: Vec<(usize, Expr)> = Vec::new();
+    for (n, e) in &prog.post {
+        let pre = &prog
+            .pre
+            .iter()
+            .find(|(pn, _)| pn == n)
+            .ok_or_else(|| format!("{}: no pre leaf {n}", prog.display))?
+            .1;
+        if e != pre {
+            write_exprs.push((state_id[n.as_str()], e.clone()));
+        }
+    }
+    for (n, e) in &prog.outputs {
+        write_exprs.push((output_id[n.as_str()], e.clone()));
+    }
+    // Backward slice.
+    let mut needed: BTreeMap<String, Sort> = BTreeMap::new();
+    for (_, e) in &write_exprs {
+        needed.extend(expr_vars(e));
+    }
+    let mut included: Vec<usize> = Vec::new();
+    for (i, a) in ts.step[prog.assign_start..prog.assign_end]
+        .iter()
+        .enumerate()
+        .rev()
+    {
+        if needed.contains_key(&a.target) {
+            included.push(prog.assign_start + i);
+            needed.remove(&a.target);
+            needed.extend(expr_vars(&a.expr));
+        }
+    }
+    included.reverse();
+    // Classify free variables to extended leaf ids.
+    let pre_var: BTreeMap<String, usize> = prog
+        .pre
+        .iter()
+        .filter_map(|(n, e)| match e {
+            Expr::Var(v, _) => Some((v.clone(), state_id[n.as_str()])),
+            _ => None,
+        })
+        .collect();
+    let mut read_ids: BTreeSet<usize> = BTreeSet::new();
+    let mut var_leaf: BTreeMap<String, usize> = BTreeMap::new();
+    for v in needed.keys() {
+        let id = if let Some(i) = state_id.get(v.as_str()) {
+            *i
+        } else if let Some(i) = input_id.get(v.as_str()) {
+            *i
+        } else if let Some(i) = pre_var.get(v) {
+            *i
+        } else {
+            return Err(format!(
+                "{}: cross-action SSA temp `{v}` is not a boundary/input/pre-leaf value (named refusal)",
+                prog.display
+            ));
+        };
+        read_ids.insert(id);
+        var_leaf.insert(v.clone(), id);
+    }
+    let reads: Vec<usize> = read_ids.iter().copied().collect();
+    let read_pos: BTreeMap<usize, usize> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i))
+        .collect();
+    ctx.action_reads = var_leaf
+        .iter()
+        .map(|(v, id)| (v.clone(), read_pos[id]))
+        .collect();
+    // Program-level CSE over the slice, mirroring tick-step
+    // augmentation, so repeated helper-unroll subtrees are
+    // shared lets instead of duplicated expression trees.
+    let slice_assigns: Vec<crate::ts::Assign> = augment_step(
+        &included
+            .iter()
+            .map(|&i| ts.step[i].clone())
+            .collect::<Vec<_>>(),
+    );
+    for a in &slice_assigns {
+        if !ctx.index.contains_key(&a.target) {
+            let next = ctx.index.len();
+            ctx.index.insert(a.target.clone(), next);
+        }
+    }
+    ctx.locals.clear();
+    ctx.action_env.clear();
+    let mut prelude = String::new();
+    let run = if slice_assigns.len() > 48 {
+        // Chunked body: private chunk functions over
+        // (reads, env of earlier assign values), mirroring
+        // tick-step chunking so elaboration/codegen stay
+        // bounded on helper-unroll shapes.
+        let mut env_pos = 0usize;
+        let nchunks = (slice_assigns.len() + 47) / 48;
+        for (ci, chunk) in slice_assigns.chunks(48).enumerate() {
+            prelude.push_str(&format!(
+                "private def {body_id}_chunk{ci} (reads : List Nat) (env : Array Nat) : Array Nat :=\n"
+            ));
+            ctx.locals.clear();
+            let mut cse_out = String::new();
+            let owned: Vec<Expr> =
+                chunk.iter().map(|a| a.expr.clone()).collect();
+            let exprs: Vec<&Expr> = owned.iter().collect();
+            let forbidden: BTreeSet<String> =
+                chunk.iter().map(|a| a.target.clone()).collect();
+            let (selected, _) =
+                cse_lets(ctx, &exprs, &forbidden, "cse", 5, 2, &mut cse_out)?;
+            for line in cse_out.lines() {
+                prelude.push_str("  ");
+                prelude.push_str(line.trim_start());
+                prelude.push('\n');
+            }
+            for a in chunk {
+                let idx = ctx.index[&a.target];
+                prelude.push_str(&format!(
+                    "  let x{idx} := {}\n",
+                    ctx.expr(&replace_cse(&a.expr, &selected))?
+                ));
+                ctx.locals.insert(a.target.clone());
+            }
+            prelude.push_str("  env");
+            for a in chunk {
+                let idx = ctx.index[&a.target];
+                let conv = match a.sort {
+                    Sort::Bool => format!("(if x{idx} then 1 else 0)"),
+                    Sort::Bv(_) => format!("x{idx}"),
+                    Sort::Int => {
+                        format!("(Int.emod x{idx} {}).toNat", pow2(128))
+                    }
+                };
+                prelude.push_str(&format!(" |>.push {conv}"));
+            }
+            prelude.push('\n');
+            for a in chunk {
+                ctx.action_env.insert(a.target.clone(), env_pos);
+                env_pos += 1;
+            }
+        }
+        ctx.locals.clear();
+        let mut run = String::from("fun reads =>\n");
+        for ci in 0..nchunks {
+            if ci == 0 {
+                run.push_str(&format!(
+                    "    let env := {body_id}_chunk0 reads #[]\n"
+                ));
+            } else {
+                run.push_str(&format!(
+                    "    let env := {body_id}_chunk{ci} reads env\n"
+                ));
+            }
+        }
+        let values: Result<Vec<_>, _> = write_exprs
+            .iter()
+            .map(|(_, e)| ctx.to_nat(e))
+            .collect();
+        run.push_str(&format!("    [{}]", values?.join(", ")));
+        run
+    } else {
+        // CSE over slice + write expressions (free vars only).
+        let mut cse_out = String::new();
+        let owned: Vec<Expr> = slice_assigns
+            .iter()
+            .map(|a| a.expr.clone())
+            .chain(write_exprs.iter().map(|(_, e)| e.clone()))
+            .collect();
+        let exprs: Vec<&Expr> = owned.iter().collect();
+        let forbidden: BTreeSet<String> = slice_assigns
+            .iter()
+            .map(|a| a.target.clone())
+            .collect();
+        let (selected, _) =
+            cse_lets(ctx, &exprs, &forbidden, "cse", 5, 2, &mut cse_out)?;
+        let mut run = String::new();
+        run.push_str("fun reads =>\n");
+        for line in cse_out.lines() {
+            run.push_str("    ");
+            run.push_str(line.trim_start());
+            run.push('\n');
+        }
+        for a in &slice_assigns {
+            let idx = ctx.index[&a.target];
+            run.push_str(&format!(
+                "    let x{idx} := {}\n",
+                ctx.expr(&replace_cse(&a.expr, &selected))?
+            ));
+            ctx.locals.insert(a.target.clone());
+        }
+        let values: Result<Vec<_>, _> = write_exprs
+            .iter()
+            .map(|(_, e)| ctx.to_nat(&replace_cse(e, &selected)))
+            .collect();
+        run.push_str(&format!("    [{}]", values?.join(", ")));
+        run
+    };
+    ctx.locals.clear();
+    ctx.action_reads.clear();
+    ctx.action_env.clear();
+    Ok(GenBody {
+        display: prog.display.clone(),
+        reads,
+        writes: write_exprs.iter().map(|(id, _)| *id).collect(),
+        run,
+        prelude,
+    })
+}
+
+/// Hand action bodies for the four LRU components, whose
+/// encoder SSA slices are the Lean-compile blowup class the
+/// hand tick steps already cover. Bodies decompose the hand
+/// step into COMMIT + callee/query actions; reads/writes are
+/// the derived touches, differentially gated by composition
+/// replay against the corpus trace like generated bodies.
+fn gen_lru_bodies(name: &str) -> (GenBody, Vec<GenBody>) {
+    let b = |display: &str, reads: &[usize], writes: &[usize], run: &str| GenBody {
+        display: display.to_string(),
+        reads: reads.to_vec(),
+        writes: writes.to_vec(),
+        run: run.to_string(),
+        prelude: String::new(),
+    };
+    match name {
+        "PseudoLruCL" | "TrueLruCL" => {
+            let (way, next) = if name == "PseudoLruCL" {
+                ("plruWay4", "plruNext4")
+            } else {
+                ("lruWay4", "lruNext4")
+            };
+            (
+                b(
+                    &format!("{name}.commit"),
+                    &[0, 1, 2, 3],
+                    &[0, 1, 2],
+                    &format!(
+                        "fun reads => [if reads[1]! != 0 then {next} reads[0]! reads[3]! else reads[0]!, if reads[2]! != 0 then 0 else reads[1]! % 2, 0]"
+                    ),
+                ),
+                vec![
+                    b(
+                        &format!("testbench({name}.access)"),
+                        &[3, 4, 5],
+                        &[1, 2, 3],
+                        "fun reads => [reads[1]! % 2, 0, if reads[1]! != 0 then reads[2]! else reads[0]!]",
+                    ),
+                    b(
+                        &format!("testbench({name}.way)"),
+                        &[0, 7],
+                        &[9],
+                        &format!(
+                            "fun reads => [if reads[1]! != 0 then {way} reads[0]! else 0]"
+                        ),
+                    ),
+                    b(
+                        &format!("testbench({name}.state_read)"),
+                        &[0, 6],
+                        &[8],
+                        "fun reads => [if reads[1]! != 0 then reads[0]! else 0]",
+                    ),
+                ],
+            )
+        }
+        "SeqPlruCL" => (
+            b(
+                "SeqPlruCL.commit",
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+                &[0, 1, 2, 3, 4, 5, 6, 8, 9],
+                "fun reads =>\n    let captured := if reads[5]! != 0 then (if reads[7]! = 0 then reads[0]! else if reads[7]! = 1 then reads[1]! else if reads[7]! = 2 then reads[2]! else if reads[7]! = 3 then reads[3]! else 0) else reads[4]!\n    let touch := if reads[11]! != 0 then reads[13]! else plruWay4 reads[4]!\n    let written := plruNext4 reads[4]! touch\n    [if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 0 then written else reads[0]!, if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 1 then written else reads[1]!, if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 2 then written else reads[2]!, if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 3 then written else reads[3]!, captured, if reads[6]! != 0 then 0 else reads[5]! % 2, 0, if reads[9]! != 0 then 0 else reads[8]! % 2, 0]",
+            ),
+            vec![
+                b(
+                    "testbench(SeqPlruCL.access)",
+                    &[7, 14, 15],
+                    &[5, 6, 7],
+                    "fun reads => [reads[1]! % 2, 0, if reads[1]! != 0 then reads[2]! else reads[0]!]",
+                ),
+                b(
+                    "testbench(SeqPlruCL.update)",
+                    &[10, 11, 12, 13, 17, 18, 19, 20, 21],
+                    &[8, 9, 10, 11, 12, 13],
+                    "fun reads => [reads[4]! % 2, 0, if reads[4]! != 0 then reads[5]! % 2 else reads[0]!, if reads[4]! != 0 then reads[6]! % 2 else reads[1]!, if reads[4]! != 0 then reads[7]! else reads[2]!, if reads[4]! != 0 then reads[8]! else reads[3]!]",
+                ),
+                b(
+                    "testbench(SeqPlruCL.way)",
+                    &[4, 22],
+                    &[24],
+                    "fun reads => [if reads[1]! != 0 then plruWay4 reads[0]! else 0]",
+                ),
+                b(
+                    "testbench(SeqPlruCL.current_state)",
+                    &[4, 16],
+                    &[23],
+                    "fun reads => [if reads[1]! != 0 then reads[0]! else 0]",
+                ),
+            ],
+        ),
+        _ => {
+            // SetAssocLruCL
+            let mut bodies = vec![b(
+                "testbench(SetAssocLruCL.access)",
+                &[4, 5, 21, 22, 23],
+                &[2, 3, 4, 5],
+                "fun reads => [reads[2]! % 2, 0, if reads[2]! != 0 then reads[3]! else reads[0]!, if reads[2]! != 0 then reads[4]! else reads[1]!]",
+            )];
+            for i in 0..3 {
+                let base = 6 + 5 * i;
+                let inp = 24 + 4 * i;
+                bodies.push(b(
+                    &format!("testbench(SetAssocLruCL.access_lane[{i}])"),
+                    &[base + 2, base + 3, base + 4, inp, inp + 1, inp + 2, inp + 3],
+                    &[base, base + 1, base + 2, base + 3, base + 4],
+                    "fun reads => [reads[3]! % 2, 0, if reads[3]! != 0 then reads[4]! % 2 else reads[0]!, if reads[3]! != 0 then reads[5]! else reads[1]!, if reads[3]! != 0 then reads[6]! else reads[2]!]",
+                ));
+            }
+            bodies.push(b(
+                "testbench(SetAssocLruCL.way)",
+                &[0, 1, 38, 39],
+                &[41],
+                "fun reads => [if reads[2]! != 0 then lruWay4 (if reads[3]! = 0 then reads[0]! else reads[1]!) else 0]",
+            ));
+            bodies.push(b(
+                "testbench(SetAssocLruCL.state_read)",
+                &[0, 1, 36, 37],
+                &[40],
+                "fun reads => [if reads[2]! != 0 then (if reads[3]! = 0 then reads[0]! else reads[1]!) else 0]",
+            ));
+            (
+                b(
+                    "SetAssocLruCL.commit",
+                    &[
+                        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+                        18, 19, 20,
+                    ],
+                    &[0, 1, 2, 3, 6, 7, 11, 12, 16, 17],
+                    "fun reads =>\n    let a0 := if reads[2]! != 0 && reads[4]! = 0 then lruNext4 reads[0]! reads[5]! else reads[0]!\n    let b0 := if reads[6]! != 0 && reads[8]! != 0 && reads[9]! = 0 then lruNext4 a0 reads[10]! else a0\n    let c0 := if reads[11]! != 0 && reads[13]! != 0 && reads[14]! = 0 then lruNext4 b0 reads[15]! else b0\n    let w0 := if reads[16]! != 0 && reads[18]! != 0 && reads[19]! = 0 then lruNext4 c0 reads[20]! else c0\n    let a1 := if reads[2]! != 0 && reads[4]! = 1 then lruNext4 reads[1]! reads[5]! else reads[1]!\n    let b1 := if reads[6]! != 0 && reads[8]! != 0 && reads[9]! = 1 then lruNext4 a1 reads[10]! else a1\n    let c1 := if reads[11]! != 0 && reads[13]! != 0 && reads[14]! = 1 then lruNext4 b1 reads[15]! else b1\n    let w1 := if reads[16]! != 0 && reads[18]! != 0 && reads[19]! = 1 then lruNext4 c1 reads[20]! else c1\n    [w0, w1, if reads[3]! != 0 then 0 else reads[2]! % 2, 0, if reads[7]! != 0 then 0 else reads[6]! % 2, 0, if reads[12]! != 0 then 0 else reads[11]! % 2, 0, if reads[17]! != 0 then 0 else reads[16]! % 2, 0]",
+                ),
+                bodies,
+            )
+        }
+    }
+}
+
+/// Emit commit body, ONCE bodies (DAG index order), derived
+/// summaries, edge-completeness check, and the invariance
+/// theorem (or a named tabled reason). Returns the Lean
+/// `scheduleTabled` field value.
+fn gen_bodies(
+    name: &str,
+    enc: &Encoded,
+    ctx: &mut Ctx,
+    out: &mut String,
+) -> Result<String, String> {
+    let (commit, bodies) = if matches!(
+        name,
+        "PseudoLruCL" | "TrueLruCL" | "SeqPlruCL" | "SetAssocLruCL"
+    ) {
+        gen_lru_bodies(name)
+    } else {
+        let commit_prog = enc
+            .action_programs
+            .iter()
+            .find(|p| p.action_index.is_none())
+            .ok_or_else(|| format!("{name}: no COMMIT program"))?;
+        let commit = gen_body(enc, ctx, commit_prog, &format!("{name}_commitBody"))?;
+        let mut once: Vec<&crate::encode::ActionProgram> = enc
+            .action_programs
+            .iter()
+            .filter(|p| p.action_index.is_some())
+            .collect();
+        once.sort_by_key(|p| p.action_index.unwrap());
+        let mut bodies = Vec::new();
+        for (i, prog) in once.iter().enumerate() {
+            bodies.push(gen_body(
+                enc,
+                ctx,
+                prog,
+                &format!("{name}_body{i}"),
+            )?);
+        }
+        (commit, bodies)
+    };
+    let ids = |v: &[usize]| {
+        v.iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    out.push_str(&commit.prelude);
+    for body in &bodies {
+        out.push_str(&body.prelude);
+    }
+    writeln!(out, "def {name}_commitBody : ActionBody where").unwrap();
+    writeln!(out, "  name := \"{}\"", esc(&commit.display)).unwrap();
+    writeln!(out, "  reads := [{}]", ids(&commit.reads)).unwrap();
+    writeln!(out, "  writes := [{}]", ids(&commit.writes)).unwrap();
+    writeln!(out, "  runReads := ({})", commit.run).unwrap();
+    writeln!(out, "def {name}_actionBodies : List ActionBody := [").unwrap();
+    for body in &bodies {
+        writeln!(out, "  {{ name := \"{}\",", esc(&body.display)).unwrap();
+        writeln!(out, "    reads := [{}],", ids(&body.reads)).unwrap();
+        writeln!(out, "    writes := [{}],", ids(&body.writes)).unwrap();
+        writeln!(out, "    runReads := ({}) }},", body.run).unwrap();
+    }
+    writeln!(out, "]").unwrap();
+    writeln!(
+        out,
+        "def {name}_summaries : List (String × Summary) :="
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  {name}_actionBodies.map fun b => (b.name, b.summary)"
+    )
+    .unwrap();
+    // Edge completeness over derived summaries (Rust mirror
+    // of the Lean decidable check; both must agree).
+    let edges: BTreeSet<(usize, usize)> =
+        enc.schedule_dag.edges.iter().copied().collect();
+    let mut bad: Vec<String> = Vec::new();
+    for i in 0..bodies.len() {
+        for j in (i + 1)..bodies.len() {
+            let (a, b) = (&bodies[i], &bodies[j]);
+            let touches_a: BTreeSet<usize> =
+                a.reads.iter().chain(a.writes.iter()).copied().collect();
+            let touches_b: BTreeSet<usize> =
+                b.reads.iter().chain(b.writes.iter()).copied().collect();
+            let indep = a.writes.iter().all(|w| !touches_b.contains(w))
+                && b.writes.iter().all(|w| !touches_a.contains(w));
+            if !indep && !edges.contains(&(i, j)) && !edges.contains(&(j, i)) {
+                bad.push(format!("{} <-> {}", a.display, b.display));
+            }
+        }
+    }
+    writeln!(
+        out,
+        "def {name}_edgeComplete : Bool :="
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "  edgeCompleteBool {name}_actionBodies {name}_edges"
+    )
+    .unwrap();
+    if bad.is_empty() {
+        writeln!(
+            out,
+            "theorem {name}_edgeComplete_true : {name}_edgeComplete = true := by decide"
+        )
+        .unwrap();
+        writeln!(out, "/-- Hypothesis-free schedule invariance: derived").unwrap();
+        writeln!(out, "summaries are sound by construction and edge").unwrap();
+        writeln!(out, "completeness is decidably checked. -/").unwrap();
+        writeln!(out, "theorem {name}_schedule_invariant").unwrap();
+        writeln!(out, "    {{o₁ o₂ : List Nat}}").unwrap();
+        writeln!(
+            out,
+            "    (h₁ : isLinearExtension ({name}_actionBodies.map ActionBody.toAction) {name}_edges o₁)"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    (h₂ : isLinearExtension ({name}_actionBodies.map ActionBody.toAction) {name}_edges o₂)"
+        )
+        .unwrap();
+        writeln!(out, "    (s : Nat → Nat) :").unwrap();
+        writeln!(
+            out,
+            "    SameOutcome (match {name}_commitBody.toAction.run s with | .ok s' => execSchedule ({name}_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "      (match {name}_commitBody.toAction.run s with | .ok s' => execSchedule ({name}_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :="
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  bodies_invariant {name}_commitBody {name}_actionBodies {name}_edges {name}_edgeComplete_true h₁ h₂ s"
+        )
+        .unwrap();
+        Ok("none".to_string())
+    } else {
+        let reason = format!(
+            "edge completeness fails over derived summaries: {}",
+            bad.join("; ")
+        );
+        writeln!(out, "-- schedule invariance tabled: {reason}").unwrap();
+        Ok(format!("some \"{}\"", esc(&reason)))
+    }
+}
+
 fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), String> {
     let ts = &enc.ts;
     let mut ctx = Ctx {
@@ -623,6 +1185,8 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
         sorts: BTreeMap::new(),
         locals: BTreeSet::new(),
         global_cse: BTreeMap::new(),
+        action_reads: BTreeMap::new(),
+        action_env: BTreeMap::new(),
     };
     for v in ts.state.iter().chain(ts.inputs.iter()) {
         ctx.index.insert(v.name.clone(), ctx.index.len());
@@ -640,16 +1204,6 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
     writeln!(out, "def {name}_leaves : List Leaf := [").unwrap();
     for (i, v) in ts.state.iter().enumerate() {
         writeln!(out, "  ⟨{i}, \"{}\", {}, none⟩,", esc(&v.name), leaf_class(&v.name, &enc.ghost_leaves)).unwrap();
-    }
-    writeln!(out, "]").unwrap();
-    // Summaries from method pre/post snapshots.
-    let state_id: BTreeMap<&str, usize> = ts.state.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
-    writeln!(out, "def {name}_summaries : List (String × Summary) := [").unwrap();
-    for m in &enc.methods {
-        let reads: Vec<String> = m.pre.keys().filter_map(|k| state_id.get(k.as_str()).map(|i| format!("({i}, .stateRead)"))).collect();
-        let writes: Vec<String> = m.post.keys().filter_map(|k| state_id.get(k.as_str()).map(|i| format!("({i}, .setWrite)"))).collect();
-        writeln!(out, "  (\"{}\", {{ reads := [{}], writes := [{}] }}),",
-            esc(&m.name), reads.join(", "), writes.join(", ")).unwrap();
     }
     writeln!(out, "]").unwrap();
     writeln!(out, "def {name}_actions : List String := [{}]",
@@ -672,8 +1226,8 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
             "SetAssocLruCL" => gen_set_assoc_step(out),
             _ => gen_lru_step(name, out),
         }
-        // Registry entry (shared tail below via early return
-        // is not possible; fall through with step defined).
+        let tabled = gen_bodies(name, enc, &mut ctx, out)?;
+        // Registry entry.
         let names = |v: &[String]| v.iter().map(|n| format!("\"{}\"", esc(n))).collect::<Vec<_>>().join(", ");
         writeln!(out, "def comp_{name} : CorpusComp where").unwrap();
         writeln!(out, "  name := \"{name}\"").unwrap();
@@ -688,6 +1242,10 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
         writeln!(out, "  actions := {name}_actions").unwrap();
         writeln!(out, "  edges := {name}_edges").unwrap();
         writeln!(out, "  order := {name}_order").unwrap();
+        writeln!(out, "  commitBody := {name}_commitBody").unwrap();
+        writeln!(out, "  actionBodies := {name}_actionBodies").unwrap();
+        writeln!(out, "  extSize := {}", ts.state.len() + ts.inputs.len() + ts.outputs.len()).unwrap();
+        writeln!(out, "  scheduleTabled := {tabled}").unwrap();
         writeln!(out).unwrap();
         return Ok(());
     }
@@ -765,6 +1323,7 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
     };
     writeln!(out, "  ([{}], [{}], [{}], {legal})",
         next?.join(", "), outputs?.join(", "), oblig?.join(", ")).unwrap();
+    let tabled = gen_bodies(name, enc, &mut ctx, out)?;
     // Registry entry.
     let names = |v: &[String]| v.iter().map(|n| format!("\"{}\"", esc(n))).collect::<Vec<_>>().join(", ");
     writeln!(out, "def comp_{name} : CorpusComp where").unwrap();
@@ -780,11 +1339,15 @@ fn gen_component(name: &str, enc: &Encoded, out: &mut String) -> Result<(), Stri
     writeln!(out, "  actions := {name}_actions").unwrap();
     writeln!(out, "  edges := {name}_edges").unwrap();
     writeln!(out, "  order := {name}_order").unwrap();
+    writeln!(out, "  commitBody := {name}_commitBody").unwrap();
+    writeln!(out, "  actionBodies := {name}_actionBodies").unwrap();
+    writeln!(out, "  extSize := {}", ts.state.len() + ts.inputs.len() + ts.outputs.len()).unwrap();
+    writeln!(out, "  scheduleTabled := {tabled}").unwrap();
     writeln!(out).unwrap();
     Ok(())
 }
 
-const COMMON: &str = r#"import RatchetFormalLean.ClSemantics
+const COMMON: &str = r#"import RatchetFormalLean.CorpusActions
 
 /-!
 Tier 3 corpus instantiation (generated; do not edit —
@@ -793,9 +1356,13 @@ tier3_corpus -- --nocapture`, byte-compared in the suite).
 
 Every encoded corpus component instantiated over the
 general CL semantics census/schedule types: boundary leaf
-census (`Cl.Leaf`), method summaries (`Cl.Summary` from
-encoder pre/post snapshots), schedule actions/edges/order
-(derived DAG inputs), and the tick step as chunked SSA
+census (`Cl.Leaf`), derived per-action summaries
+(`Cl.Summary` from backward-sliced action bodies over the
+extended state+input+output census), schedule
+actions/edges/order (derived DAG inputs), per-action
+bodies with hypothesis-free schedule invariance where the
+decidable edge-completeness check passes, and the tick
+step as chunked SSA
 functions mirroring encoder `Expr::eval` semantics
 (Bool/BV-width/Int, SMT div/rem totalization).
 
@@ -853,6 +1420,15 @@ structure CorpusComp where
   actions : List String
   edges : List Edge
   order : List Nat
+  /-- Per-action bodies over the extended census
+  (state, then inputs, then outputs); COMMIT body plus
+  ONCE bodies in DAG index order. -/
+  commitBody : ActionBody
+  actionBodies : List ActionBody
+  extSize : Nat
+  /-- Named reason schedule invariance is tabled for this
+  component, if the derived edge-completeness check fails. -/
+  scheduleTabled : Option String
 
 "#;
 
@@ -871,7 +1447,7 @@ pub fn generate_corpus_files() -> Result<Vec<(String, String)>, String> {
         match encode_corpus_entry(entry) {
             Ok(enc) => {
                 let mut out = String::from(
-                    "import RatchetFormalLean.CorpusCommon\n\nset_option maxHeartbeats 1000000\nset_option maxRecDepth 10000\nset_option linter.unusedVariables false\nnamespace RatchetFormalLean.Corpus\n\nopen RatchetFormalLean.Cl\n\n",
+                    "import RatchetFormalLean.CorpusCommon\n\nset_option maxHeartbeats 1000000\nset_option maxRecDepth 10000\nset_option linter.unusedVariables false\nnamespace RatchetFormalLean.Corpus\n\nopen RatchetFormalLean.Cl\nopen RatchetFormalLean.Schedule\n\n",
                 );
                 gen_component(entry.name, &enc, &mut out)
                     .map_err(|e| format!("{}: {e}", entry.name))?;

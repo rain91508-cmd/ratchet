@@ -11,4 +11,5 @@ import RatchetFormalLean.Schedule
 import RatchetFormalLean.Elaboration
 import RatchetFormalLean.ElaborationArbiter
 import RatchetFormalLean.ElaborationTop
+import RatchetFormalLean.CorpusActions
 import RatchetFormalLean.Corpus

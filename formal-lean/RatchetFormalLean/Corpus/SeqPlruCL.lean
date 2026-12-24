@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## SeqPlruCL: state=14 inputs=9 step=6530 schedule=["testbench(SeqPlruCL.access)", "testbench(SeqPlruCL.current_state)", "testbench(SeqPlruCL.update)", "testbench(SeqPlruCL.way)"] -/
 def SeqPlruCL_leaves : List Leaf := [
@@ -23,12 +24,6 @@ def SeqPlruCL_leaves : List Leaf := [
   ⟨11, "update_req.payload.hit", .state, none⟩,
   ⟨12, "update_req.payload.set", .state, none⟩,
   ⟨13, "update_req.payload.way", .state, none⟩,
-]
-def SeqPlruCL_summaries : List (String × Summary) := [
-  ("access", { reads := [(6, .stateRead), (7, .stateRead), (5, .stateRead), (4, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (11, .stateRead), (12, .stateRead), (10, .stateRead), (13, .stateRead), (8, .stateRead)], writes := [(6, .setWrite), (7, .setWrite), (5, .setWrite), (4, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (11, .setWrite), (12, .setWrite), (10, .setWrite), (13, .setWrite), (8, .setWrite)] }),
-  ("current_state", { reads := [(6, .stateRead), (7, .stateRead), (5, .stateRead), (4, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (11, .stateRead), (12, .stateRead), (10, .stateRead), (13, .stateRead), (8, .stateRead)], writes := [(6, .setWrite), (7, .setWrite), (5, .setWrite), (4, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (11, .setWrite), (12, .setWrite), (10, .setWrite), (13, .setWrite), (8, .setWrite)] }),
-  ("update", { reads := [(6, .stateRead), (7, .stateRead), (5, .stateRead), (4, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (11, .stateRead), (12, .stateRead), (10, .stateRead), (13, .stateRead), (8, .stateRead)], writes := [(6, .setWrite), (7, .setWrite), (5, .setWrite), (4, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (11, .setWrite), (12, .setWrite), (10, .setWrite), (13, .setWrite), (8, .setWrite)] }),
-  ("way", { reads := [(6, .stateRead), (7, .stateRead), (5, .stateRead), (4, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (11, .stateRead), (12, .stateRead), (10, .stateRead), (13, .stateRead), (8, .stateRead)], writes := [(6, .setWrite), (7, .setWrite), (5, .setWrite), (4, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (11, .setWrite), (12, .setWrite), (10, .setWrite), (13, .setWrite), (8, .setWrite)] }),
 ]
 def SeqPlruCL_actions : List String := ["testbench(SeqPlruCL.access)", "testbench(SeqPlruCL.update)", "testbench(SeqPlruCL.way)", "testbench(SeqPlruCL.current_state)"]
 def SeqPlruCL_edges : List Edge := []
@@ -76,6 +71,49 @@ def SeqPlruCL_step (state inputs : List Nat) :
       if wayC != 0 then plruWay4 captured else 0],
      [assertFlag, oobFlag, slotFlag], true)
   | _, _ => ([], [], [], false)
+def SeqPlruCL_commitBody : ActionBody where
+  name := "SeqPlruCL.commit"
+  reads := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+  writes := [0, 1, 2, 3, 4, 5, 6, 8, 9]
+  runReads := (fun reads =>
+    let captured := if reads[5]! != 0 then (if reads[7]! = 0 then reads[0]! else if reads[7]! = 1 then reads[1]! else if reads[7]! = 2 then reads[2]! else if reads[7]! = 3 then reads[3]! else 0) else reads[4]!
+    let touch := if reads[11]! != 0 then reads[13]! else plruWay4 reads[4]!
+    let written := plruNext4 reads[4]! touch
+    [if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 0 then written else reads[0]!, if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 1 then written else reads[1]!, if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 2 then written else reads[2]!, if reads[8]! != 0 && reads[10]! != 0 && reads[12]! = 3 then written else reads[3]!, captured, if reads[6]! != 0 then 0 else reads[5]! % 2, 0, if reads[9]! != 0 then 0 else reads[8]! % 2, 0])
+def SeqPlruCL_actionBodies : List ActionBody := [
+  { name := "testbench(SeqPlruCL.access)",
+    reads := [7, 14, 15],
+    writes := [5, 6, 7],
+    runReads := (fun reads => [reads[1]! % 2, 0, if reads[1]! != 0 then reads[2]! else reads[0]!]) },
+  { name := "testbench(SeqPlruCL.update)",
+    reads := [10, 11, 12, 13, 17, 18, 19, 20, 21],
+    writes := [8, 9, 10, 11, 12, 13],
+    runReads := (fun reads => [reads[4]! % 2, 0, if reads[4]! != 0 then reads[5]! % 2 else reads[0]!, if reads[4]! != 0 then reads[6]! % 2 else reads[1]!, if reads[4]! != 0 then reads[7]! else reads[2]!, if reads[4]! != 0 then reads[8]! else reads[3]!]) },
+  { name := "testbench(SeqPlruCL.way)",
+    reads := [4, 22],
+    writes := [24],
+    runReads := (fun reads => [if reads[1]! != 0 then plruWay4 reads[0]! else 0]) },
+  { name := "testbench(SeqPlruCL.current_state)",
+    reads := [4, 16],
+    writes := [23],
+    runReads := (fun reads => [if reads[1]! != 0 then reads[0]! else 0]) },
+]
+def SeqPlruCL_summaries : List (String × Summary) :=
+  SeqPlruCL_actionBodies.map fun b => (b.name, b.summary)
+def SeqPlruCL_edgeComplete : Bool :=
+  edgeCompleteBool SeqPlruCL_actionBodies SeqPlruCL_edges
+theorem SeqPlruCL_edgeComplete_true : SeqPlruCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem SeqPlruCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (SeqPlruCL_actionBodies.map ActionBody.toAction) SeqPlruCL_edges o₁)
+    (h₂ : isLinearExtension (SeqPlruCL_actionBodies.map ActionBody.toAction) SeqPlruCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match SeqPlruCL_commitBody.toAction.run s with | .ok s' => execSchedule (SeqPlruCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match SeqPlruCL_commitBody.toAction.run s with | .ok s' => execSchedule (SeqPlruCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant SeqPlruCL_commitBody SeqPlruCL_actionBodies SeqPlruCL_edges SeqPlruCL_edgeComplete_true h₁ h₂ s
 def comp_SeqPlruCL : CorpusComp where
   name := "SeqPlruCL"
   init := SeqPlruCL_init
@@ -89,5 +127,9 @@ def comp_SeqPlruCL : CorpusComp where
   actions := SeqPlruCL_actions
   edges := SeqPlruCL_edges
   order := SeqPlruCL_order
+  commitBody := SeqPlruCL_commitBody
+  actionBodies := SeqPlruCL_actionBodies
+  extSize := 25
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus
