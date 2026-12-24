@@ -9,3 +9,7 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.BypassQueue.reachable_init_inv
 #print axioms RatchetFormalLean.BypassQueue.enq_vc
 #print axioms RatchetFormalLean.BypassQueue.deq_vc
+#print axioms RatchetFormalLean.Cl.Slot.set_ok_of_free
+#print axioms RatchetFormalLean.Cl.execActions_append
+#print axioms RatchetFormalLean.Cl.execActions_fault
+#print axioms RatchetFormalLean.Cl.tryCall_not_ready

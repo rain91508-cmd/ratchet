@@ -52,3 +52,6 @@ jobs:
       - name: Differential replay (committed trace)
         working-directory: formal-lean
         run: lake exe differential traces/bypass_queue.txt
+      - name: Semantics differential replay (committed traces)
+        working-directory: formal-lean
+        run: lake exe sem_differential traces
