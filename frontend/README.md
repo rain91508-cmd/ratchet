@@ -21,6 +21,9 @@ RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
   matching module-structured stub crate.
 - `check <model.rs> [extra.rs]` runs the driver-level rejection checks without
   emitting; `emit`/`emit-tree` run the same checks first.
+- `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
+  subcommand wrapper around the same CLI (`test` aliases `run`, `build`
+  aliases `emit`).
 
 The generated crate depends on the `ratchet` runtime (and `ratchet-stdlib`
 for foreign pure helpers); its `build.rs` links all `model_*.o` objects into the
@@ -73,7 +76,8 @@ test binary.
 - Incremental per-function cache: each action object and its stub metadata are
   cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
   action body; unchanged actions are not recompiled and unchanged object files
-  are not rewritten, so Cargo does not relink.
+  are not rewritten, so Cargo does not relink. Codegen/stub errors carry the
+  action's source line and column.
 - Driver-level checks: storage/type walk (interior mutability, heap types,
   embedded components, wiring), behavior walk (statics, unmarked foreign
   calls, capitalized non-constructors, local trait/inherent impls, Drop,
@@ -97,5 +101,4 @@ test binary.
 
 ## Not yet implemented
 
-- Span-carrying diagnostics and the Cargo driver; the M3 testbench tier remains
-  rustc-compiled.
+- The M3 testbench tier remains rustc-compiled.

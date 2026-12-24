@@ -5198,7 +5198,7 @@ fn compile_one_action(
         helper_instances: Vec::new(),
     };
     compile_action(&mut module, &mut shared, comp, action, fctx)
-        .map_err(|e| format!("{}.{}: {e}", comp.name, action.name))?;
+        .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp.name, action.name))?;
     let product = module.finish();
     let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
     let out = CodegenOutput {

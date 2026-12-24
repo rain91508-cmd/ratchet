@@ -2,6 +2,7 @@
 
 use crate::layouts::rust_type;
 use serde::{Deserialize, Serialize};
+use syn::spanned::Spanned;
 use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -83,6 +84,8 @@ pub struct ActionDef {
     pub body: syn::Block,
     pub vis: syn::Visibility,
     pub sig: syn::Signature,
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1285,6 +1288,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                         return Err(format!("component {name} action {}: {e}", f.sig.ident));
                     }
                 };
+                let pos = f.sig.ident.span().start();
                 actions.push(ActionDef {
                     name: f.sig.ident.to_string(),
                     kind,
@@ -1294,6 +1298,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     body: f.block.clone(),
                     vis: f.vis.clone(),
                     sig: f.sig.clone(),
+                    line: pos.line,
+                    col: pos.column + 1,
                 });
             }
         }
@@ -1311,6 +1317,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 let sig: syn::Signature = syn::parse_quote!(fn #ident(&self));
                 if let Some(expr) = &f.probe_expr {
                     let body: syn::Block = syn::parse_quote!({ #expr });
+                    let pos = expr.span().start();
                     actions.push(ActionDef {
                         name: aname,
                         kind: ActionKind::Probe,
@@ -1320,6 +1327,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                         body,
                         vis: syn::Visibility::Inherited,
                         sig,
+                        line: pos.line,
+                        col: pos.column + 1,
                     });
                 } else if let Some(target) = &f.probe_target {
                     let parsed = match target {
@@ -1394,6 +1403,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                                         Ty::Option(Box::new(other.clone())),
                                     ),
                                 };
+                                let pos = target.span().start();
                                 actions.push(ActionDef {
                                     name: aname,
                                     kind: ActionKind::Probe,
@@ -1403,6 +1413,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                                     body,
                                     vis: syn::Visibility::Inherited,
                                     sig,
+                                    line: pos.line,
+                                    col: pos.column + 1,
                                 });
                                 continue;
                             }
@@ -1440,6 +1452,7 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                             Ty::Option(Box::new(other.clone())),
                         ),
                     };
+                    let pos = target.span().start();
                     actions.push(ActionDef {
                         name: aname,
                         kind: ActionKind::Probe,
@@ -1449,6 +1462,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                         body,
                         vis: syn::Visibility::Inherited,
                         sig,
+                        line: pos.line,
+                        col: pos.column + 1,
                     });
                 }
             }
@@ -1621,6 +1636,8 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                 body: a.body.clone(),
                 vis: a.vis.clone(),
                 sig: a.sig.clone(),
+                line: a.line,
+                col: a.col,
             })
             .collect();
         let mut arg_strs: Vec<String> = inst

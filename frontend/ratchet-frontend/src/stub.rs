@@ -169,7 +169,8 @@ fn patch_cl_impl(
                         .iter()
                         .find(|a| a.name == aname && a.kind == ActionKind::Latency)
                     {
-                        f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
+                        f.block = action_wrapper_block(&comp_name, action, &model.structs)
+                            .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp_name, action.name))?;
                         continue;
                     }
                 }
@@ -208,7 +209,8 @@ fn patch_cl_impl(
                 };
                 f.block = syn::parse_quote!({ #call });
             } else {
-                f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
+                f.block = action_wrapper_block(&comp_name, action, &model.structs)
+                    .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp_name, action.name))?;
             }
         }
     }
@@ -250,7 +252,8 @@ fn patch_component_expansion(
                 .iter()
                 .find(|a| a.kind == ActionKind::Probe && a.name == name)
             {
-                f.block = action_wrapper_block(&comp_name, action, &model.structs)?;
+                f.block = action_wrapper_block(&comp_name, action, &model.structs)
+                    .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp_name, action.name))?;
             }
         }
     }
