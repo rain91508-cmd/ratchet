@@ -57,15 +57,9 @@ the SMT discharge path is altered.
   c1/c2 simulator differential) and Lean = encoder on the
   corpus trace. Observable acceptance/returns on the
   simulator leg; full boundary state on Lean/encoder legs.
-- **abstracted-gated**: generated (or hand LRU)
-  instantiation, Lean = encoder on the corpus trace; no
-  simulator leg in this landing. The instantiation is
-  encoder-derived, so this leg gates translation, not
-  encoder-vs-simulator agreement. Named limitation, not
-  hidden: closing it is per-component simulator harness
-  work, separable by shape class.
-- **refused-named**: no instantiation, reason named.
-
+- **abstracted-gated**: (retired 2026-12-24, simleg
+  closure below) generated instantiation, Lean = encoder,
+  no simulator leg. No component remains in this class.
 Shape-class coverage first, per ruling: multi-slot
 pending queues (Pipe/Normal/Bypass), single-slot elastic
 bypass/pipe visibility (Stream/FallThrough/PipeValid/
@@ -79,7 +73,7 @@ Execute/Decode pipeline beats, ReorderQueueCam), counters,
 CRC/LFSR, gearbox/pack/up-converter, multiplier/serial
 divider, replacement policies.
 
-## Ledger (56 = 17 gated + 38 abstracted-gated + 1 refused)
+## Ledger (56 = 53 gated + 3 refused-named)
 
 | Component | Class | Evidence |
 |---|---|---|
@@ -88,12 +82,12 @@ divider, replacement policies.
 | NormalQueueCL | gated | queue variant, simulator representative harness; corpus trace 128 cycles Lean = encoder |
 | IncrStage | gated | caller-env stage, existing c1 simulator differential; corpus trace 128 cycles Lean = encoder |
 | DelayPipeDeqCL | gated | family delay pipe, existing c1 simulator differential; corpus trace 128 cycles Lean = encoder |
-| DelayPipeDeq0CL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| DelayPipeSendCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| DelayPipeSend0CL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
+| DelayPipeDeq0CL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| DelayPipeSendCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| DelayPipeSend0CL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | ArbiterCL | gated | hand instantiation (family), sim = encoder = Lean (fixed-priority; RR sim = Lean); corpus trace 128 cycles Lean = encoder |
-| SinkCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| SourceCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
+| SinkCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| SourceCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | TopCL | gated | hand instantiation (hierarchy), sim = encoder = Lean (base0/limit16; other sim = Lean); corpus trace 128 cycles Lean = encoder |
 | SpillRegisterCL | gated | elastic skid, simulator representative harness; corpus trace 128 cycles Lean = encoder |
 | StreamRegisterCL | gated | elastic pipe-vis slot, simulator representative harness; corpus trace 128 cycles Lean = encoder |
@@ -102,42 +96,42 @@ divider, replacement policies.
 | PipeReadyCL | gated | elastic bypass-vis slot, simulator representative harness; corpus trace 128 cycles Lean = encoder |
 | BufferValidReadyCL | gated | hierarchy composition, existing c2 simulator differential; corpus trace 128 cycles Lean = encoder |
 | DelayCL | gated | slot family chain, simulator representative harness; corpus trace 128 cycles Lean = encoder |
-| DeltaCounterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
+| DeltaCounterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | CounterCL | gated | Bits/struct/helper counter, existing c1 simulator differential; corpus trace 128 cycles Lean = encoder |
-| WrapCounterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| CrcProcessorCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
+| WrapCounterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| CrcProcessorCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | CcFifoCL | gated | hand instantiation (batch), sim = encoder = Lean; corpus trace 128 cycles Lean = encoder |
-| CcFifoFallThroughCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| CcStreamFifoCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| CcStreamFifoFallThroughCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PrimFifoSyncCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PrimFifoPassthroughCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| GearboxCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PackCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| UpConverterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PrimLfsrCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ChiselArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ChiselRrArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ChiselLockingArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ChiselLockingRrArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ChiselLockUntilReleaseRrArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| CcStreamArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PrimArbiterFixedCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PacketArbiterCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PacketDispatcherCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| PacketFifoCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| FetchCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| DecodeCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ExecuteCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| RetireSinkCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
+| CcFifoFallThroughCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| CcStreamFifoCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| CcStreamFifoFallThroughCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PrimFifoSyncCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PrimFifoPassthroughCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| GearboxCL | refused-named | corpus specialization LCM=16 not constructible (construct asserts LCM = gearbox_lcm(8,16) = 32); Lean = encoder only, no simulator leg exists at this parameter point |
+| PackCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| UpConverterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PrimLfsrCL | refused-named | corpus config default_seed/coeffs zero not constructible (construct asserts seed not lockup, coeffs MSB set); Lean = encoder only, no simulator leg exists at this config point |
+| ChiselArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| ChiselRrArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| ChiselLockingArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| ChiselLockingRrArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| ChiselLockUntilReleaseRrArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| CcStreamArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PrimArbiterFixedCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PacketArbiterCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PacketDispatcherCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| PacketFifoCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| FetchCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| DecodeCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| ExecuteCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder (Div stimulus excluded: simulator divides by register that may be zero; latency path exercised via latency field) |
+| RetireSinkCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | TopPipelineCL | gated | deeper hierarchy pipeline, existing c2 simulator differential (demo program); corpus trace 128 cycles Lean = encoder |
-| PseudoLruCL | abstracted-gated | hand WAYS=4 policy step (encoder SSA 4k/8k assigns does not compile in Lean time); corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| TrueLruCL | abstracted-gated | hand WAYS=4 policy step (encoder SSA 4k/8k assigns does not compile in Lean time); corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| ReorderQueueCamCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| SyncFifoCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| SyncFifoBufferedCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| MultiplierCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
-| SerDivCL | abstracted-gated | generated instantiation; corpus trace 128 cycles Lean = encoder; no simulator leg in this landing |
+| PseudoLruCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| TrueLruCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| ReorderQueueCamCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| SyncFifoCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| SyncFifoBufferedCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
+| MultiplierCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder (found encoder slice-offset defect, below) |
+| SerDivCL | gated | simulator harness (tier3_corpus_simleg) 1600 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | FpDivSqrtCL | refused-named | encoder refusal: data-dependent while loop unroll bound (float exclusion) |
 
 ## Exclusions and limits (named)
@@ -154,6 +148,57 @@ divider, replacement policies.
   (`.valid`/`.consumed` pending slot, `.len`/`.entry`
   batch, `_next` next, ghost exact), not re-derived from
   source field attributes.
-- Simulator leg missing for abstracted-gated components
-  (above). Obligation flags are compared, not discharged;
-  verdict tables unchanged.
+- Simulator leg: closed for 36 of the 38 formerly
+  abstracted-gated components (below); GearboxCL and
+  PrimLfsrCL refused-named at their corpus parameter
+  points. Obligation flags are compared, not discharged;
+  verdict tables unchanged except MultiplierCL encoding
+  (below).
+
+## Simulator-leg closure (2026-12-24)
+
+Harnesses in crates/ratchet-formal/tests/tier3_corpus_simleg.rs,
+by shape tranche: enq/deq/peek queues (u64 and Bits, with
+flush/clr and query callees), downstream-send (delay pipes,
+source), sink, step-struct counters/CRC, arbiter family
+(recv[0..3] + downstream sink + chosen/out queries), packet
+arbiter/dispatcher/fifo, pack/up-converter, replacement
+LRU + reorder CAM, M-unit multiplier/serial divider,
+pipeline fetch/decode/execute/retire (upstream source and
+downstream sink components; Execute Div stimulus excluded,
+named in the ledger row). Each harness drives the
+simulator at the corpus specialization with legal random
+stimulus (25 trials x 32 cycles; SerDiv 25 x 64), records
+accepted calls, arguments, returns, and downstream
+acceptance, and asserts encoder legality plus observable
+return agreement every cycle. Mutation control flips a
+recorded output and requires rejection naming component
+and field. Ledger reconciliation is asserted in the suite
+(56 = 53 gated + 3 refused-named, 0 abstracted-gated).
+
+Encoder defect found and fixed: Bits slice offset
+evaluation used literal-only constant extraction with a
+silent default of 0, so slice::<W>(W - 1) in the
+carry-less multiplier helper encoded as slice [W-1:0]
+instead of [2W-2:W-1]; MultiplierCL result diverged from
+the simulator on Clmulh. The encoder now folds
+const-generic arithmetic offsets and refuses by name when
+the offset is not a compile-time constant or out of
+range. Encoding-diff census over all 56 corpus entries +
+StorageManager fixture: only MultiplierCL changes
+(obligations, invariant, contracts, methods, schedule DAG
+unchanged); its Lean corpus module and corpus trace were
+regenerated. Prior MultiplierCL verdicts were over the
+weaker (wrong-slice) encoding; re-discharge is separable
+and not claimed here.
+
+Corpus parameter-point findings (refused-named above):
+GearboxCL corpus LCM=16 and PrimLfsrCL corpus
+seed/coeffs zero are outside the components'
+construct-asserted parameter space, so no simulator leg
+exists at those points; encoder/Lean verdicts there are
+about parameter points the simulator refuses. Closing
+requires corpus re-specialization (Gearbox LCM=32;
+PrimLfsr legal seed/coeffs/perm) plus re-encode, Lean
+regeneration, and verdict re-run, separable from this
+closure.

@@ -1,3 +1,4 @@
+mod check;
 mod codegen;
 mod layouts;
 mod model;
@@ -12,6 +13,7 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend run  <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend emit-tree <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend run-tree  <lib.rs> <out_dir>");
+    eprintln!("       ratchet-frontend check <model.rs> [extra.rs]");
     std::process::exit(2);
 }
 
@@ -35,6 +37,10 @@ fn main() {
 
     match cmd {
         "emit" => {
+            if let Err(e) = check::check_paths(&paths) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             if let Err(e) = stub::emit_crate(&paths, &out_dir) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -42,11 +48,22 @@ fn main() {
             println!("emitted {}", out_dir.display());
         }
         "emit-tree" => {
+            if let Err(e) = check::check_paths(&paths) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             if let Err(e) = stub::emit_crate_tree(&paths, &out_dir) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
             println!("emitted {}", out_dir.display());
+        }
+        "check" => {
+            if let Err(e) = check::check_paths(&paths) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            println!("ok");
         }
         "run-tree" => {
             if let Err(e) = stub::emit_crate_tree(&paths, &out_dir) {

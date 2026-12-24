@@ -40,3 +40,16 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Proofs.top_send_vc_generic
 #print axioms RatchetFormalLean.Proofs.top_send_mutated_ensures_false
 #print axioms RatchetFormalLean.GeneratedVc.Top.send_vc_generated
+#print axioms RatchetFormalLean.Elaboration.Cc.sound_all
+#print axioms RatchetFormalLean.Elaboration.Cc.subSummary_all
+#print axioms RatchetFormalLean.Elaboration.Cc.edgeComplete_derived
+#print axioms RatchetFormalLean.Elaboration.Cc.invariant
+#print axioms RatchetFormalLean.Elaboration.Arb.sound_all
+#print axioms RatchetFormalLean.Elaboration.Arb.recv_subSummary
+#print axioms RatchetFormalLean.Elaboration.Arb.arb_subSummary
+#print axioms RatchetFormalLean.Elaboration.Arb.edgeComplete_four
+#print axioms RatchetFormalLean.Elaboration.Arb.invariant_four
+#print axioms RatchetFormalLean.Elaboration.TopElab.sound
+#print axioms RatchetFormalLean.Elaboration.TopElab.subSummary_derived
+#print axioms RatchetFormalLean.Elaboration.TopElab.edgeComplete_derived
+#print axioms RatchetFormalLean.Elaboration.TopElab.invariant
