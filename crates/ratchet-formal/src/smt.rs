@@ -458,6 +458,148 @@ impl Expr {
             }
         }
     }
+    /// Substitute variables from `map` and constant-fold:
+    /// boolean/BV/Int literals propagate through operators,
+    /// `ite` with a constant condition or equal branches
+    /// collapses, equality/comparison of equal or constant
+    /// sides folds, and add/sub-by-zero identities apply.
+    /// Semantics-preserving by construction (every fold is a
+    /// literal evaluation or a syntactic identity); the
+    /// differential gate is `sliced_step_proof_differential`.
+    /// This is the constant-propagation half of sliced step
+    /// proofs: case constants (e.g. pending-batch occupancies)
+    /// substituted into a cone-of-influence slice collapse
+    /// loop unrolls and mux trees that otherwise dominate
+    /// solver cost on large encodings.
+    pub fn simplify(&self, map: &BTreeMap<String, Expr>) -> Expr {
+        fn const_val(e: &Expr) -> Option<u128> {
+            match e {
+                Expr::Bool(b) => Some(*b as u128),
+                Expr::Bv(v, _) => Some(*v),
+                _ => None,
+            }
+        }
+        fn literal_like(e: &Expr, v: u128) -> Expr {
+            match e.sort() {
+                Sort::Bool => Expr::Bool(v != 0),
+                Sort::Int => Expr::int(v as i128),
+                Sort::Bv(w) => Expr::bv(v, w),
+            }
+        }
+        match self {
+            Expr::Var(n, _) => map.get(n).cloned().unwrap_or_else(|| self.clone()),
+            Expr::Bool(_) | Expr::Bv(..) => self.clone(),
+            Expr::Not(a) => a.simplify(map).not(),
+            Expr::And(v) => Expr::and(v.iter().map(|e| e.simplify(map)).collect()),
+            Expr::Or(v) => Expr::or(v.iter().map(|e| e.simplify(map)).collect()),
+            Expr::Implies(a, b) => Expr::implies(a.simplify(map), b.simplify(map)),
+            Expr::Eq(a, b) => {
+                let (a, b) = (a.simplify(map), b.simplify(map));
+                if a == b {
+                    return Expr::Bool(true);
+                }
+                match (const_val(&a), const_val(&b)) {
+                    (Some(x), Some(y)) => Expr::Bool(x == y),
+                    _ => Expr::eq(a, b),
+                }
+            }
+            Expr::Ite(c, a, b) => {
+                let c = c.simplify(map);
+                match c {
+                    Expr::Bool(true) => a.simplify(map),
+                    Expr::Bool(false) => b.simplify(map),
+                    c => {
+                        let (a, b) = (a.simplify(map), b.simplify(map));
+                        if a == b {
+                            a
+                        } else {
+                            Expr::ite(c, a, b)
+                        }
+                    }
+                }
+            }
+            Expr::BvBin(op, a, b) => {
+                let (a, b) = (a.simplify(map), b.simplify(map));
+                if const_val(&a).is_some() && const_val(&b).is_some() {
+                    let e = Expr::BvBin(op, Box::new(a), Box::new(b));
+                    let v = e.eval(&BTreeMap::new());
+                    return literal_like(&e, v);
+                }
+                match (*op, const_val(&a), const_val(&b)) {
+                    ("bvadd" | "+", Some(0), _) => return b,
+                    ("bvadd" | "+", _, Some(0)) => return a,
+                    ("bvsub" | "-", _, Some(0)) => return a,
+                    _ => {}
+                }
+                Expr::BvBin(op, Box::new(a), Box::new(b))
+            }
+            Expr::BvCmp(op, a, b) => {
+                let (a, b) = (a.simplify(map), b.simplify(map));
+                if a == b {
+                    return Expr::Bool(matches!(
+                        *op,
+                        "bvule" | "bvuge" | "bvsle" | "bvsge" | "<=" | ">="
+                    ));
+                }
+                if const_val(&a).is_some() && const_val(&b).is_some() {
+                    let e = Expr::BvCmp(op, Box::new(a), Box::new(b));
+                    return Expr::Bool(e.eval(&BTreeMap::new()) != 0);
+                }
+                Expr::BvCmp(op, Box::new(a), Box::new(b))
+            }
+            Expr::BvNot(a) => {
+                let a = a.simplify(map);
+                if const_val(&a).is_some() {
+                    let e = Expr::BvNot(Box::new(a));
+                    let v = e.eval(&BTreeMap::new());
+                    return literal_like(&e, v);
+                }
+                Expr::BvNot(Box::new(a))
+            }
+            Expr::BvNeg(a) => {
+                let a = a.simplify(map);
+                if const_val(&a).is_some() {
+                    let e = Expr::BvNeg(Box::new(a));
+                    let v = e.eval(&BTreeMap::new());
+                    return literal_like(&e, v);
+                }
+                Expr::BvNeg(Box::new(a))
+            }
+            Expr::ZExt(a, w) => {
+                let a = a.simplify(map);
+                match const_val(&a) {
+                    Some(v) => Expr::bv(v, *w),
+                    None => a.zext(*w),
+                }
+            }
+            Expr::SExt(a, w) => {
+                let a = a.simplify(map);
+                if const_val(&a).is_some() {
+                    let e = a.sext(*w);
+                    return Expr::bv(e.eval(&BTreeMap::new()), *w);
+                }
+                a.sext(*w)
+            }
+            Expr::Extract(a, hi, lo) => {
+                let a = a.simplify(map);
+                match const_val(&a) {
+                    Some(v) => Expr::bv(
+                        (v >> lo) & ((1u128 << (hi - lo + 1)) - 1),
+                        hi - lo + 1,
+                    ),
+                    None => Expr::Extract(Box::new(a), *hi, *lo),
+                }
+            }
+            Expr::Concat(a, b) => {
+                Expr::Concat(Box::new(a.simplify(map)), Box::new(b.simplify(map)))
+            }
+            Expr::App(name, args, s) => Expr::App(
+                name.clone(),
+                args.iter().map(|e| e.simplify(map)).collect(),
+                *s,
+            ),
+        }
+    }
     /// Spec application names referenced by this expression.
     pub fn app_names(&self, out: &mut Vec<String>) {
         match self {

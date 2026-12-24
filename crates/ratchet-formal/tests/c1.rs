@@ -1106,3 +1106,51 @@ impl WalkCL { pub fn construct() -> Self { Self::cl_new() } }
     assert_eq!(outputs["is_reachable_ret"], 0);
     assert_eq!(next["out"], 1, "classify None arm");
 }
+
+// ---------- sliced step proof differential ----------
+
+/// `prove_step_sliced` (COI slice + constant propagation)
+/// agrees with the full unrolled `prove_invariant` step on
+/// a corpus component, and a planted false goal is SAT
+/// under the sliced query (slicing does not manufacture
+/// UNSAT).
+#[test]
+fn sliced_step_proof_differential() {
+    if !solver_gate("sliced_step_proof_differential") {
+        return;
+    }
+    use ratchet_formal::smt::Expr;
+    let entry = STDLIB_CORPUS
+        .iter()
+        .find(|e| e.name == "FetchCL")
+        .expect("FetchCL corpus entry");
+    let enc = encode_corpus_entry(entry).expect("encode FetchCL");
+    let ts = &enc.ts;
+    // Redir coherence invariant (inductive; also discharged
+    // full-unroll in c2).
+    let inv = Expr::implies(
+        Expr::bool_var("redir.valid"),
+        Expr::bool_var("redir.consumed"),
+    );
+    let mut assume = vec![inv.clone()];
+    if let Some(auto) = &ts.auto_invariant {
+        assume.push(auto.clone());
+    }
+    let proof = ts.prove_step_sliced(&BTreeMap::new(), &assume, &[], &[inv.clone()]);
+    println!("sliced FetchCL redir coherence: {}", proof.summary());
+    assert!(proof.proven(), "sliced step must prove: {}", proof.summary());
+    let (_, step) = ts.prove_invariant(&inv);
+    assert!(
+        step.0.is_unsat() && step.1.is_unsat(),
+        "full step must agree UNSAT"
+    );
+    // Planted false goal: redir never valid is not preserved.
+    let false_goal = Expr::bool_var("redir.valid").not();
+    let proof = ts.prove_step_sliced(&BTreeMap::new(), &assume, &[], &[false_goal]);
+    println!("sliced planted redir invalid: {}", proof.summary());
+    assert!(
+        proof.result.0.is_sat() && proof.result.1.is_sat(),
+        "planted goal must be SAT: {}",
+        proof.summary()
+    );
+}

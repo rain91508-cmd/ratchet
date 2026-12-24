@@ -1046,15 +1046,33 @@ fn c2_g3_sink_log_capacity_seam() {
     }
 }
 
-#[test]
-fn c2_g3_storage_manager_refinement() {
-    if !solver_gate("c2_g3_storage_manager_refinement") {
-        return;
-    }
-    g3_timeout();
-    // Loop-bound tightening (cap-bounded drain counts) took
-    // the full step from ~127k assignments to this size; the
-    // loop-bound obligation class is gone.
+// ---------- G3: StorageManager discharge seam (closed 2026-12-23) ----------
+//
+// The full-encoding invariant step was Unknown on both
+// solvers at 30 s, and the count invariant alone is not
+// inductive over arbitrary boundary state: pending requests
+// with a foreign tid, incoherent clear/reset chains, and
+// over-queued destructive requests are concrete
+// counterexamples. The seam closes by decomposition:
+//   * a strengthened boundary invariant (exact thread/free
+//     chain lengths, partition, tail coherence, reservation
+//     order, pending-request protocol clauses), proven
+//     clause-group by clause-group;
+//   * cone-of-influence slicing + constant propagation
+//     (`prove_step_sliced` / `prove_safety_sliced`), with a
+//     case split on alloc/push pending occupancy where the
+//     symbolic-occupancy query is solver-hard;
+//   * named caller-protocol environment assumptions (single
+//     thread tid arguments, in-range index arguments, and
+//     destructive-request availability at queue time). The
+//     model alone does not enforce these: readiness caps
+//     release/pop/clear/reset per cycle but does not check
+//     tid or entry availability, so every verdict below is
+//     modulo exactly these assumptions.
+// The count projection is retired as the discharge vehicle;
+// its invariant is the count clause group here.
+
+fn sm_enc() -> ratchet_formal::Encoded {
     let src = include_str!("corpus/storage_manager.rs");
     let cfg = EncodeConfig::new("StorageManager")
         .type_param("T", "u64")
@@ -1076,7 +1094,365 @@ fn c2_g3_storage_manager_refinement() {
         .order_before("push_back", "count")
         .order_before("push_back", "is_full")
         .order_before("insert_after", "get_by_index");
-    let enc = encode(&[src], &cfg).expect("full StorageManager encodes");
+    encode(&[src], &cfg).expect("full StorageManager encodes")
+}
+
+fn sm_bv(name: &str) -> Expr {
+    Expr::bv_var(name, 64)
+}
+fn sm_bool(name: &str) -> Expr {
+    Expr::bool_var(name)
+}
+fn sm_bv_eq(name: &str, v: u128) -> Expr {
+    Expr::eq(sm_bv(name), Expr::bv(v, 64))
+}
+fn sm_len_eq(batch: &str, v: i128) -> Expr {
+    Expr::eq(Expr::int_var(format!("{batch}.len")), Expr::int(v))
+}
+fn sm_len_pos(batch: &str) -> Expr {
+    Expr::ugt(Expr::int_var(format!("{batch}.len")), Expr::int(0))
+}
+fn sm_len_bit(batch: &str) -> Expr {
+    Expr::ite(sm_len_pos(batch), Expr::bv(1, 64), Expr::bv(0, 64))
+}
+fn sm_nxt_some(i: usize) -> Expr {
+    sm_bool(&format!("nxt_ptr[{i}].is_some"))
+}
+fn sm_nxt_value(i: usize) -> Expr {
+    sm_bv(&format!("nxt_ptr[{i}].value"))
+}
+fn sm_mux4(idx: &Expr, vals: Vec<Expr>) -> Expr {
+    let mut acc = vals[3].clone();
+    for i in (0..3).rev() {
+        acc = Expr::ite(
+            Expr::eq(idx.clone(), Expr::bv(i as u128, 64)),
+            vals[i].clone(),
+            acc,
+        );
+    }
+    acc
+}
+
+/// Exact finite-chain clauses: the sequence head, nxt[head],
+/// ... has `count_name` existing entries, terminates within
+/// DEPTH steps, and its entries are distinct. This is the
+/// bounded-quantification shape (forall over entry indices)
+/// unrolled at DEPTH=4.
+fn sm_chain_clauses(head_some: Expr, head_val: Expr, count_name: &str) -> Vec<Expr> {
+    let mut hs = vec![head_val];
+    let mut ss = vec![head_some];
+    for k in 0..4 {
+        let h = hs[k].clone();
+        ss.push(Expr::and(vec![
+            ss[k].clone(),
+            Expr::ult(h.clone(), Expr::bv(4, 64)),
+            sm_mux4(&h, (0..4).map(sm_nxt_some).collect()),
+        ]));
+        hs.push(sm_mux4(&h, (0..4).map(sm_nxt_value).collect()));
+    }
+    let sum = ss[0..4].iter().fold(Expr::bv(0, 64), |acc, s| {
+        Expr::add(acc, Expr::ite(s.clone(), Expr::bv(1, 64), Expr::bv(0, 64)))
+    });
+    let mut clauses = vec![Expr::eq(sm_bv(count_name), sum), ss[4].clone().not()];
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            clauses.push(Expr::implies(
+                Expr::and(vec![ss[i].clone(), ss[j].clone()]),
+                Expr::eq(hs[i].clone(), hs[j].clone()).not(),
+            ));
+        }
+    }
+    clauses
+}
+
+fn sm_reach(head_some: Expr, head_val: Expr, target: usize) -> Expr {
+    let mut hs = vec![head_val];
+    let mut ss = vec![head_some];
+    for k in 0..3 {
+        let h = hs[k].clone();
+        ss.push(Expr::and(vec![
+            ss[k].clone(),
+            Expr::ult(h.clone(), Expr::bv(4, 64)),
+            sm_mux4(&h, (0..4).map(sm_nxt_some).collect()),
+        ]));
+        hs.push(sm_mux4(&h, (0..4).map(sm_nxt_value).collect()));
+    }
+    Expr::or(
+        (0..4)
+            .map(|k| {
+                Expr::and(vec![
+                    ss[k].clone(),
+                    Expr::eq(hs[k].clone(), Expr::bv(target as u128, 64)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn sm_count_invariant() -> Expr {
+    Expr::and(vec![
+        Expr::eq(
+            Expr::add(sm_bv("free_count"), sm_bv("count[0]")),
+            Expr::bv(4, 64),
+        ),
+        Expr::ule(sm_bv("free_count"), Expr::bv(4, 64)),
+        Expr::ule(sm_bv("count[0]"), Expr::bv(4, 64)),
+    ])
+}
+
+/// Pending-request protocol clauses at the boundary.
+fn sm_protocol_clauses() -> Vec<Expr> {
+    let mut c = Vec::new();
+    // Insert/squash are never queued in FTQ mode (callee
+    // readiness is false; preservation is discharged).
+    c.push(sm_len_eq("insert_req", 0));
+    c.push(sm_len_eq("squash_req", 0));
+    // Queued requests name the single thread.
+    for b in ["alloc_req", "push_req", "release_req", "pop_req", "clear_req"] {
+        c.push(Expr::implies(
+            sm_len_pos(b),
+            sm_bv_eq(&format!("{b}.entry[0].tid"), 0),
+        ));
+    }
+    c.push(Expr::implies(
+        sm_len_pos("reset_req"),
+        Expr::or(vec![
+            sm_bool("reset_req.entry[0].tid.is_some").not(),
+            sm_bv_eq("reset_req.entry[0].tid.value", 0),
+        ]),
+    ));
+    for b in ["peek_advance_req", "peek_reset_req"] {
+        c.push(Expr::implies(
+            sm_len_pos(b),
+            sm_bv_eq(&format!("{b}.entry[0].tid"), 0),
+        ));
+    }
+    c.push(Expr::implies(
+        sm_len_pos("write_req"),
+        Expr::ult(sm_bv("write_req.entry[0].idx"), Expr::bv(4, 64)),
+    ));
+    // Reservations fit in the free count (readiness-enforced
+    // at queue time; preservation discharged).
+    c.push(Expr::ule(
+        Expr::add(sm_len_bit("alloc_req"), sm_len_bit("push_req")),
+        sm_bv("free_count"),
+    ));
+    // Destructive availability: queued release/pop requests
+    // do not exceed the entries that will exist when they
+    // commit. Caller protocol (named assumption at queue
+    // time); without it the count invariant is genuinely
+    // violated by over-queued release+pop.
+    c.push(Expr::ule(
+        Expr::add(sm_len_bit("release_req"), sm_len_bit("pop_req")),
+        Expr::add(
+            sm_bv("count[0]"),
+            Expr::add(sm_len_bit("alloc_req"), sm_len_bit("push_req")),
+        ),
+    ));
+    c
+}
+
+/// Chain/partition/tail/reservation-order clauses (the
+/// post-boot boundary invariant beyond count + protocol).
+fn sm_chain_goal_clauses() -> Vec<Expr> {
+    let mut c = Vec::new();
+    c.extend(sm_chain_clauses(
+        sm_bool("head[0].is_some"),
+        sm_bv("head[0].value"),
+        "count[0]",
+    ));
+    c.extend(sm_chain_clauses(
+        sm_bool("free_head.is_some"),
+        sm_bv("free_head.value"),
+        "free_count",
+    ));
+    // Partition: every entry is in exactly one chain.
+    for i in 0..4 {
+        let t = sm_reach(sm_bool("head[0].is_some"), sm_bv("head[0].value"), i);
+        let f = sm_reach(sm_bool("free_head.is_some"), sm_bv("free_head.value"), i);
+        c.push(Expr::or(vec![
+            Expr::and(vec![t.clone(), f.clone().not()]),
+            Expr::and(vec![t.not(), f]),
+        ]));
+    }
+    // Tail coherence: tail is the last thread entry iff any.
+    let tail_some = sm_bool("tail[0].is_some");
+    let tail_val = sm_bv("tail[0].value");
+    c.push(Expr::eq(
+        tail_some.clone(),
+        Expr::ugt(sm_bv("count[0]"), Expr::bv(0, 64)),
+    ));
+    let in_thread = Expr::or(
+        (0..4)
+            .map(|i| {
+                Expr::and(vec![
+                    sm_reach(sm_bool("head[0].is_some"), sm_bv("head[0].value"), i),
+                    Expr::eq(tail_val.clone(), Expr::bv(i as u128, 64)),
+                ])
+            })
+            .collect(),
+    );
+    c.push(Expr::implies(tail_some.clone(), in_thread));
+    c.push(Expr::implies(
+        tail_some,
+        Expr::and(vec![
+            Expr::ult(tail_val.clone(), Expr::bv(4, 64)),
+            sm_mux4(&tail_val, (0..4).map(sm_nxt_some).collect()).not(),
+        ]),
+    ));
+    // Reservation order: pending alloc/push indices are the
+    // free-chain head sequence (alloc first, then push).
+    c.push(Expr::implies(
+        sm_len_pos("alloc_req"),
+        Expr::and(vec![
+            sm_bool("free_head.is_some"),
+            Expr::eq(sm_bv("alloc_req.entry[0].idx"), sm_bv("free_head.value")),
+        ]),
+    ));
+    let push_expected = Expr::ite(
+        sm_len_pos("alloc_req"),
+        sm_mux4(&sm_bv("free_head.value"), (0..4).map(sm_nxt_value).collect()),
+        sm_bv("free_head.value"),
+    );
+    let push_expected_some = Expr::ite(
+        sm_len_pos("alloc_req"),
+        sm_mux4(&sm_bv("free_head.value"), (0..4).map(sm_nxt_some).collect()),
+        sm_bool("free_head.is_some"),
+    );
+    c.push(Expr::implies(
+        sm_len_pos("push_req"),
+        Expr::and(vec![
+            push_expected_some,
+            Expr::eq(sm_bv("push_req.entry[0].idx"), push_expected),
+        ]),
+    ));
+    c
+}
+
+fn sm_full_assume(ts: &ratchet_formal::TransitionSystem) -> Vec<Expr> {
+    let mut a = vec![ts.auto_invariant.clone().expect("auto invariant")];
+    a.push(sm_count_invariant());
+    a.extend(sm_protocol_clauses());
+    a.extend(sm_chain_goal_clauses());
+    a
+}
+
+/// Boot boundary invariant: the init boundary (free list not
+/// yet installed, no pending requests).
+fn sm_boot_assume(ts: &ratchet_formal::TransitionSystem) -> Vec<Expr> {
+    let mut a = vec![ts.auto_invariant.clone().expect("auto invariant")];
+    a.push(sm_count_invariant());
+    a.extend(sm_protocol_clauses());
+    a.push(sm_bv_eq("free_count", 4));
+    a.push(sm_bv_eq("count[0]", 0));
+    a.push(sm_bool("head[0].is_some").not());
+    a.push(sm_bool("tail[0].is_some").not());
+    for b in [
+        "alloc_req",
+        "push_req",
+        "release_req",
+        "pop_req",
+        "clear_req",
+        "reset_req",
+        "write_req",
+        "peek_advance_req",
+        "peek_reset_req",
+    ] {
+        a.push(sm_len_eq(b, 0));
+    }
+    a
+}
+
+/// Named caller-protocol environment assumptions: tid
+/// arguments name the single thread, index arguments are in
+/// range, and a newly queued release/pop has an entry
+/// available at its commit point (next-boundary form).
+fn sm_env_assumptions() -> Vec<Expr> {
+    let mut e = Vec::new();
+    for c in [
+        "alloc",
+        "push_back",
+        "release_head",
+        "pop_front",
+        "clear",
+        "get_oldest",
+        "is_empty",
+        "head",
+        "tail",
+        "count",
+        "count_entries",
+        "peek_front",
+        "peek_peek",
+        "peek_advance",
+        "peek_reset",
+    ] {
+        e.push(Expr::implies(
+            sm_bool(&format!("{c}_called")),
+            sm_bv_eq(&format!("{c}_arg0"), 0),
+        ));
+    }
+    e.push(Expr::implies(
+        Expr::and(vec![
+            sm_bool("reset_storage_called"),
+            sm_bool("reset_storage_arg0.is_some"),
+        ]),
+        sm_bv_eq("reset_storage_arg0.value", 0),
+    ));
+    for c in ["get_by_index", "next_ptr", "write_entry"] {
+        e.push(Expr::implies(
+            sm_bool(&format!("{c}_called")),
+            Expr::ult(sm_bv(&format!("{c}_arg0")), Expr::bv(4, 64)),
+        ));
+    }
+    e.push(Expr::implies(
+        sm_bool("is_reachable_called"),
+        Expr::and(vec![
+            sm_bv_eq("is_reachable_arg0", 0),
+            Expr::ult(sm_bv("is_reachable_arg1"), Expr::bv(4, 64)),
+        ]),
+    ));
+    let next_bit = |b: &str| {
+        Expr::ite(
+            Expr::ugt(Expr::int_var(format!("{b}.len@1")), Expr::int(0)),
+            Expr::bv(1, 64),
+            Expr::bv(0, 64),
+        )
+    };
+    e.push(Expr::implies(
+        Expr::or(vec![sm_bool("release_head_called"), sm_bool("pop_front_called")]),
+        Expr::ule(
+            Expr::add(next_bit("release_req"), next_bit("pop_req")),
+            Expr::add(
+                sm_bv("count[0]@1"),
+                Expr::add(next_bit("alloc_req"), next_bit("push_req")),
+            ),
+        ),
+    ));
+    e
+}
+
+fn sm_consts(boot: bool) -> BTreeMap<String, Expr> {
+    let mut consts = BTreeMap::new();
+    consts.insert("boot".to_string(), Expr::Bool(boot));
+    // Derived from the protocol clauses; substituted so the
+    // slice collapses the insert/squash commit steps.
+    consts.insert("insert_req.len".to_string(), Expr::int(0));
+    consts.insert("squash_req.len".to_string(), Expr::int(0));
+    consts
+}
+
+fn sm_assert_proven(what: &str, proof: &ratchet_formal::SlicedProof) {
+    println!("SM {what}: {}", proof.summary());
+    assert!(proof.proven(), "SM {what} not proven: {}", proof.summary());
+}
+
+#[test]
+fn c2_g3_storage_manager_refinement() {
+    if !solver_gate("c2_g3_storage_manager_refinement") {
+        return;
+    }
+    g3_timeout();
+    let enc = sm_enc();
     let ts = &enc.ts;
     println!(
         "StorageManager full: state={} inputs={} step={} obligations={:?}",
@@ -1090,39 +1466,183 @@ fn c2_g3_storage_manager_refinement() {
         !ts.obligations.iter().any(|(c, _)| c == "loop-bound"),
         "loop-bound obligation retired by tightening"
     );
-    // Simulation relation to the count projection:
-    // free = free_count, cnt = count[0], pending batch
-    // occupancies = pa/pp/ppop/prel/pclear/preset. The
-    // projection invariant's full-state counterpart:
-    // free_count + count[0] = DEPTH ∧ both <= DEPTH.
-    let inv = Expr::and(vec![
-        Expr::eq(
-            Expr::add(Expr::bv_var("free_count", 64), Expr::bv_var("count[0]", 64)),
-            Expr::bv(4, 64),
-        ),
-        Expr::ule(Expr::bv_var("free_count", 64), Expr::bv(4, 64)),
-        Expr::ule(Expr::bv_var("count[0]", 64), Expr::bv(4, 64)),
-    ]);
-    let (base, step) = ts.prove_invariant(&inv);
-    println!(
-        "SM count invariant base {} step {}",
-        leg_summary(&base),
-        leg_summary(&step)
+    // Base: the init boundary satisfies the boot invariant
+    // (concrete evaluation of every clause).
+    let init = ts.initial_state();
+    for clause in sm_boot_assume(ts) {
+        assert_eq!(clause.eval(&init), 1, "boot clause at init: {clause:?}");
+    }
+    let env = sm_env_assumptions();
+    // Count clause group: boot tick symbolic, post-boot
+    // split on alloc/push occupancy for solver margin
+    // (symbolic occupancy discharges but cvc5 is near the
+    // 30 s timeout under parallel load).
+    let proof = ts.prove_step_sliced(
+        &sm_consts(true),
+        &sm_boot_assume(ts),
+        &env,
+        &[sm_count_invariant()],
     );
-    assert!(leg_unsat(&base), "SM invariant base");
-    // BMC over all obligations from init: verdict tabled
-    // honestly (UNSAT = clean to depth, Unknown = timeout
-    // under load, SAT would be a genuine reachable violation).
+    sm_assert_proven("count step boot=true", &proof);
+    let assume = sm_full_assume(ts);
+    for case in 0..4 {
+        let mut consts = sm_consts(false);
+        consts.insert("alloc_req.len".to_string(), Expr::int((case & 1) as i128));
+        consts.insert(
+            "push_req.len".to_string(),
+            Expr::int(((case >> 1) & 1) as i128),
+        );
+        let proof = ts.prove_step_sliced(&consts, &assume, &env, &[sm_count_invariant()]);
+        sm_assert_proven(&format!("count step alloc/push case {case:02b}"), &proof);
+    }
+    // Protocol clause group preservation, both boot cases.
+    for boot in [false, true] {
+        let assume = if boot { sm_boot_assume(ts) } else { sm_full_assume(ts) };
+        let proof = ts.prove_step_sliced(
+            &sm_consts(boot),
+            &assume,
+            &env,
+            &sm_protocol_clauses(),
+        );
+        sm_assert_proven(&format!("protocol step boot={boot}"), &proof);
+    }
+}
+
+#[test]
+fn c2_g3_sm_chain_preservation() {
+    if !solver_gate("c2_g3_sm_chain_preservation") {
+        return;
+    }
+    g3_timeout();
+    let enc = sm_enc();
+    let ts = &enc.ts;
+    let env = sm_env_assumptions();
+    let goal = sm_chain_goal_clauses();
+    // Boot tick installs the free list and establishes the
+    // chain invariant.
+    let proof = ts.prove_step_sliced(&sm_consts(true), &sm_boot_assume(ts), &env, &goal);
+    sm_assert_proven("chain step boot=true", &proof);
+    // Post-boot: case split on alloc/push pending occupancy
+    // (the symbolic-occupancy query is solver-hard: z3
+    // UNSAT ~59 s, cvc5 Unknown at 60 s; each occupancy case
+    // discharges in seconds on both).
+    let assume = sm_full_assume(ts);
+    for case in 0..4 {
+        let mut consts = sm_consts(false);
+        consts.insert("alloc_req.len".to_string(), Expr::int((case & 1) as i128));
+        consts.insert(
+            "push_req.len".to_string(),
+            Expr::int(((case >> 1) & 1) as i128),
+        );
+        let proof = ts.prove_step_sliced(&consts, &assume, &env, &goal);
+        sm_assert_proven(&format!("chain step alloc/push case {case:02b}"), &proof);
+    }
+}
+
+#[test]
+fn c2_g3_sm_safety() {
+    if !solver_gate("c2_g3_sm_safety") {
+        return;
+    }
+    g3_timeout();
+    let enc = sm_enc();
+    let ts = &enc.ts;
+    let env = sm_env_assumptions();
+    // Boot tick: no obligation fires.
     let bad = ts.obligations_bad();
-    let (z, c) = ts.bmc(3, &bad);
+    let proof = ts.prove_safety_sliced(&sm_consts(true), &sm_boot_assume(ts), &env, &bad);
+    sm_assert_proven("safety boot=true", &proof);
+    // Post-boot per obligation class; oob/overflow split on
+    // alloc/push occupancy (symbolic occupancy: cvc5
+    // Unknown at 30 s).
+    let assume = sm_full_assume(ts);
+    for (class, bad) in &ts.obligations {
+        if class == "oob" || class == "overflow" {
+            for case in 0..4 {
+                let mut consts = sm_consts(false);
+                consts.insert("alloc_req.len".to_string(), Expr::int((case & 1) as i128));
+                consts.insert(
+                    "push_req.len".to_string(),
+                    Expr::int(((case >> 1) & 1) as i128),
+                );
+                let proof = ts.prove_safety_sliced(&consts, &assume, &env, bad);
+                sm_assert_proven(&format!("safety {class} case {case:02b}"), &proof);
+            }
+        } else {
+            let proof = ts.prove_safety_sliced(&sm_consts(false), &assume, &env, bad);
+            sm_assert_proven(&format!("safety {class}"), &proof);
+        }
+    }
+}
+
+#[test]
+fn c2_g3_sm_controls() {
+    if !solver_gate("c2_g3_sm_controls") {
+        return;
+    }
+    g3_timeout();
+    let enc = sm_enc();
+    let ts = &enc.ts;
+    let env = sm_env_assumptions();
+    let assume = sm_full_assume(ts);
+    // Non-vacuity: a concrete reachable post-boot boundary
+    // (idle boot tick, then an alloc queued and committed)
+    // satisfies every invariant clause, evaluated directly.
+    let idle: BTreeMap<String, u128> =
+        ts.inputs.iter().map(|v| (v.name.clone(), 0)).collect();
+    let (state, _, _) = ts.step_concrete(&ts.initial_state(), &idle);
+    let mut alloc_inputs = idle.clone();
+    alloc_inputs.insert("alloc_called".to_string(), 1);
+    let (state, _, _) = ts.step_concrete(&state, &alloc_inputs);
+    let (state, _, _) = ts.step_concrete(&state, &idle);
+    for clause in &assume {
+        assert_eq!(
+            clause.eval(&state),
+            1,
+            "invariant clause at reachable state: {clause:?}"
+        );
+    }
     println!(
-        "SM BMC-3 obligations z3 {:.3}s cvc5 {:.3}s sat={}/{} unsat={}/{}",
-        z.elapsed.as_secs_f64(),
-        c.elapsed.as_secs_f64(),
-        z.is_sat(),
-        c.is_sat(),
-        z.is_unsat(),
-        c.is_unsat()
+        "SM non-vacuity: reachable state free_count={} count[0]={}",
+        state["free_count"], state["count[0]"]
     );
-    assert!(!z.is_sat() && !c.is_sat(), "SM obligation reachable in BMC-3");
+    // Negative control 1: drop the destructive-availability
+    // environment assumption; queueing release+pop at
+    // count 0 breaks the destructive protocol clause at the
+    // next boundary (SAT + witness on both solvers). The
+    // clause is protocol, not model-enforced.
+    let env_no_destructive = &env[..env.len() - 1];
+    let destructive = sm_protocol_clauses().pop().expect("destructive clause");
+    let mut consts = sm_consts(false);
+    consts.insert("count[0]".to_string(), Expr::bv(0, 64));
+    consts.insert("free_count".to_string(), Expr::bv(4, 64));
+    for b in ["alloc_req", "push_req", "release_req", "pop_req", "clear_req", "reset_req"] {
+        consts.insert(format!("{b}.len"), Expr::int(0));
+    }
+    let proof = ts.prove_step_sliced(&consts, &assume, env_no_destructive, &[destructive]);
+    println!("SM control no-destructive-env: {}", proof.summary());
+    assert!(
+        proof.result.0.is_sat() && proof.result.1.is_sat(),
+        "destructive environment assumption must be load-bearing: {}",
+        proof.summary()
+    );
+    // Negative control 2: drop the chain clauses; an
+    // incoherent clear walk breaks the count invariant.
+    let mut weakened = vec![ts.auto_invariant.clone().expect("auto invariant")];
+    weakened.push(sm_count_invariant());
+    weakened.extend(sm_protocol_clauses());
+    let mut consts = sm_consts(false);
+    consts.insert("clear_req.len".to_string(), Expr::int(1));
+    consts.insert("alloc_req.len".to_string(), Expr::int(0));
+    consts.insert("push_req.len".to_string(), Expr::int(0));
+    consts.insert("release_req.len".to_string(), Expr::int(0));
+    consts.insert("pop_req.len".to_string(), Expr::int(0));
+    consts.insert("reset_req.len".to_string(), Expr::int(0));
+    let proof = ts.prove_step_sliced(&consts, &weakened, &env, &[sm_count_invariant()]);
+    println!("SM control no-chain-clauses: {}", proof.summary());
+    assert!(
+        proof.result.0.is_sat() && proof.result.1.is_sat(),
+        "chain clauses must be load-bearing: {}",
+        proof.summary()
+    );
 }

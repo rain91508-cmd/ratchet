@@ -413,6 +413,294 @@ impl TransitionSystem {
     }
 }
 
+/// Result of a sliced one-tick proof query: how many step
+/// assignments survived cone-of-influence slicing plus
+/// constant propagation, and the two-solver verdict pair.
+/// Proven means UNSAT on both solvers (pair-required).
+pub struct SlicedProof {
+    pub assignments: usize,
+    pub result: (SolverResult, SolverResult),
+}
+
+impl SlicedProof {
+    pub fn proven(&self) -> bool {
+        self.result.0.is_unsat() && self.result.1.is_unsat()
+    }
+    pub fn summary(&self) -> String {
+        let verdict = if self.proven() {
+            "UNSAT"
+        } else if self.result.0.is_sat() || self.result.1.is_sat() {
+            "SAT"
+        } else {
+            "UNKNOWN"
+        };
+        format!(
+            "{verdict} ({} assignments, z3 {:.3}s, cvc5 {:.3}s)",
+            self.assignments,
+            self.result.0.elapsed.as_secs_f64(),
+            self.result.1.elapsed.as_secs_f64()
+        )
+    }
+}
+
+impl TransitionSystem {
+    /// Cone-of-influence slice of the step for `roots`
+    /// (one-tick expressions), with `consts` substituted and
+    /// constant propagation in assignment order: assignments
+    /// that simplify to a literal or a bare variable are
+    /// substituted downstream instead of asserted. Returns the
+    /// surviving assignments and the substitution map (case
+    /// constants plus collapsed assignments), for simplifying
+    /// assume/constraint/goal expressions consistently.
+    fn sliced_assignments(
+        &self,
+        roots: &[Expr],
+        consts: &BTreeMap<String, Expr>,
+    ) -> (Vec<(String, Sort, Expr)>, BTreeMap<String, Expr>) {
+        // Backward slice from roots + legality constraints.
+        let defs: BTreeMap<String, usize> = self
+            .step
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.target.clone(), i))
+            .collect();
+        let mut needed: std::collections::BTreeSet<String> = Default::default();
+        let mut stack: Vec<String> = Vec::new();
+        for r in roots.iter().chain(self.constraints.iter()) {
+            let mut fv = BTreeMap::new();
+            r.free_vars(&mut fv);
+            stack.extend(fv.into_keys());
+        }
+        while let Some(v) = stack.pop() {
+            if needed.insert(v.clone()) {
+                if let Some(&i) = defs.get(&v) {
+                    let mut fv = BTreeMap::new();
+                    self.step[i].expr.free_vars(&mut fv);
+                    stack.extend(fv.into_keys());
+                }
+            }
+        }
+        // Constant propagation over the slice in order.
+        let mut subst = consts.clone();
+        let mut assigns: Vec<(String, Sort, Expr)> = Vec::new();
+        for a in &self.step {
+            if !needed.contains(&a.target) {
+                continue;
+            }
+            let e = a.expr.simplify(&subst);
+            match &e {
+                Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {
+                    subst.insert(a.target.clone(), e);
+                }
+                _ => assigns.push((a.target.clone(), a.sort, e)),
+            }
+        }
+        // Second slice: only assignments the simplified roots
+        // and constraints still reference.
+        let mut need2: std::collections::BTreeSet<String> = Default::default();
+        for r in roots.iter().chain(self.constraints.iter()) {
+            let mut fv = BTreeMap::new();
+            r.simplify(&subst).free_vars(&mut fv);
+            need2.extend(fv.into_keys());
+        }
+        loop {
+            let mut changed = false;
+            for (t, _, e) in &assigns {
+                if need2.contains(t) {
+                    let mut fv = BTreeMap::new();
+                    e.free_vars(&mut fv);
+                    for k in fv.into_keys() {
+                        if need2.insert(k) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assigns.retain(|(t, _, _)| need2.contains(t));
+        (assigns, subst)
+    }
+
+    /// Assert the sliced tick (assignments + legality
+    /// constraints) at cycle 0, the `assume` state clauses at
+    /// cycle 0, and the `env` environment assumptions.
+    /// Environment expressions name call inputs by their plain
+    /// input name and next-boundary state leaves as
+    /// `name@1`; those next leaves are defined from the
+    /// sliced next-state expressions.
+    fn assert_sliced_tick(
+        &self,
+        q: &mut Query,
+        assigns: &[(String, Sort, Expr)],
+        subst: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+    ) {
+        for (t, s, e) in assigns {
+            q.assert(Expr::eq(
+                Expr::var(format!("{t}@0"), *s),
+                e.rename(&|x: &str| format!("{x}@0")),
+            ));
+        }
+        for a in assume {
+            q.assert(self.state_at(&a.simplify(subst), 0));
+        }
+        for c in &self.constraints {
+            q.assert(self.at_cycle(&c.simplify(subst), 0));
+        }
+        let input_names: std::collections::BTreeSet<String> =
+            self.inputs.iter().map(|v| v.name.clone()).collect();
+        let mut env_next: std::collections::BTreeSet<String> = Default::default();
+        for e in env {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            for k in fv.into_keys() {
+                if let Some(name) = k.strip_suffix("@1") {
+                    env_next.insert(name.to_string());
+                }
+            }
+            q.assert(e.rename(&|x: &str| {
+                if input_names.contains(x) {
+                    format!("{x}@0")
+                } else {
+                    x.to_string()
+                }
+            }));
+        }
+        for (name, e) in &self.next_state {
+            if env_next.contains(name) {
+                q.assert(Expr::eq(
+                    Expr::var(
+                        format!("{name}@1"),
+                        self.state_sort(name).expect("next var"),
+                    ),
+                    e.simplify(subst).rename(&|x: &str| format!("{x}@0")),
+                ));
+            }
+        }
+    }
+
+    /// One-tick clause-preservation proof by decomposition:
+    /// `assume` state clauses at the boundary, `env`
+    /// environment assumptions, legality constraints, and no
+    /// obligation violation this tick imply the `goal` state
+    /// clauses at the next boundary. `consts` are case
+    /// constants over boundary state leaves (e.g. a pending
+    /// occupancy case split); the caller is responsible for
+    /// the cases covering the assume clauses. The query is
+    /// cone-of-influence sliced to the goal leaves and
+    /// constant-propagated, which is what makes large
+    /// encodings (thousands of step assignments) discharge
+    /// where the full unrolled step query times out.
+    /// Soundness: slicing keeps every assignment the goal,
+    /// constraints, and environment next-leaves transitively
+    /// reference; simplification folds only literals and
+    /// syntactic identities.
+    pub fn prove_step_sliced(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+    ) -> SlicedProof {
+        let mut goal_vars: std::collections::BTreeSet<String> = Default::default();
+        for g in goal {
+            let mut fv = BTreeMap::new();
+            g.free_vars(&mut fv);
+            goal_vars.extend(fv.into_keys());
+        }
+        let mut roots: Vec<Expr> = Vec::new();
+        for (name, e) in &self.next_state {
+            if goal_vars.contains(name) {
+                roots.push(e.clone());
+            }
+        }
+        // Environment next-leaves are roots too: their
+        // definitions must be in the slice.
+        for e in env {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            for k in fv.into_keys() {
+                if let Some(name) = k.strip_suffix("@1") {
+                    if let Some((_, ne)) =
+                        self.next_state.iter().find(|(n, _)| n == name)
+                    {
+                        roots.push(ne.clone());
+                    }
+                }
+            }
+        }
+        roots.push(self.obligations_bad());
+        let (assigns, subst) = self.sliced_assignments(&roots, consts);
+        let mut q = Query::new();
+        self.assert_sliced_tick(&mut q, &assigns, &subst, assume, env);
+        q.assert(
+            self.at_cycle(&self.obligations_bad().simplify(&subst), 0)
+                .not(),
+        );
+        for (name, e) in &self.next_state {
+            if goal_vars.contains(name) {
+                q.assert(Expr::eq(
+                    Expr::var(
+                        format!("{name}@1"),
+                        self.state_sort(name).expect("next var"),
+                    ),
+                    e.simplify(&subst).rename(&|x: &str| format!("{x}@0")),
+                ));
+            }
+        }
+        let goal_next: Vec<Expr> = goal
+            .iter()
+            .map(|g| g.rename(&|x: &str| format!("{x}@1")))
+            .collect();
+        q.assert(Expr::and(goal_next).not());
+        SlicedProof {
+            assignments: assigns.len(),
+            result: check_both(&q),
+        }
+    }
+
+    /// One-tick safety proof by decomposition: `assume`
+    /// state clauses, `env` environment assumptions, and
+    /// legality constraints imply the obligation expression
+    /// `bad` (one obligation class, or `obligations_bad()`
+    /// for all) does not fire this tick. Sliced and
+    /// constant-propagated like `prove_step_sliced`.
+    pub fn prove_safety_sliced(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        bad: &Expr,
+    ) -> SlicedProof {
+        let mut roots = vec![bad.clone()];
+        for e in env {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            for k in fv.into_keys() {
+                if let Some(name) = k.strip_suffix("@1") {
+                    if let Some((_, ne)) =
+                        self.next_state.iter().find(|(n, _)| n == name)
+                    {
+                        roots.push(ne.clone());
+                    }
+                }
+            }
+        }
+        let (assigns, subst) = self.sliced_assignments(&roots, consts);
+        let mut q = Query::new();
+        self.assert_sliced_tick(&mut q, &assigns, &subst, assume, env);
+        q.assert(self.at_cycle(&bad.simplify(&subst), 0));
+        SlicedProof {
+            assignments: assigns.len(),
+            result: check_both(&q),
+        }
+    }
+}
+
 pub struct SafetyProof {
     pub base: (SolverResult, SolverResult),
     pub step: (SolverResult, SolverResult),

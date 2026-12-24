@@ -37,4 +37,4 @@ pub use schedule::{
     ScheduleInvarianceReport, ScheduleMiterResult, ScheduleReplay,
     ScheduleVerdict,
 };
-pub use ts::TransitionSystem;
+pub use ts::{SlicedProof, TransitionSystem};
