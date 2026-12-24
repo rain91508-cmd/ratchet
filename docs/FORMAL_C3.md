@@ -709,3 +709,20 @@ miter build 5, refused at SV emission 4, encode-refused
 1; total 60. No FAIL verdict and no correspondence
 weakening: slice FAILs above are named
 partial-hypothesis induction failures.
+
+## FpDivSqrt bounded-unroll addendum (2026-12-24)
+
+FpDivSqrtCL encodes (bounded-unroll loop-bound
+obligation; C1 addendum of the same date) and its miter
+builds after one emitter fix: sign-extend of a compound
+operand now spells the sign bit by shift-and-mask
+replication instead of refusing by name (value-exact;
+the miter is the differential gate). Refinement legs at
+the sweep timeouts (prove depth 4 both engines, BMC
+depth 6 z3, 60 s/engine): **Unknown, tabled**, all three
+legs. No FAIL, no correspondence weakening; packed-slice
+representability note on `req_arg0.op.tag < 2` as usual.
+Coverage counts move: Unknown 12 -> 13, encode-refused
+1 -> 0; proven 33 and all other classes unchanged;
+total 60.
+

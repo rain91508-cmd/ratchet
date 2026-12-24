@@ -505,7 +505,7 @@ fn tier2_corpus_encoding_diff_scope() {
     for entry in STDLIB_CORPUS {
         let enc = match encode_corpus_entry(entry) {
             Ok(enc) => enc,
-            Err(_) => continue, // FpDivSqrtCL refusal, census-pinned elsewhere
+            Err(_) => continue, // encode refusal, census-pinned elsewhere
         };
         encoded += 1;
         for c in &enc.contracts {
@@ -525,7 +525,7 @@ fn tier2_corpus_encoding_diff_scope() {
             }
         }
     }
-    assert_eq!(encoded, 59, "census 59/60 encode");
+    assert_eq!(encoded, 60, "census 60/60 encode");
     with_specs.sort();
     assert_eq!(
         with_specs,

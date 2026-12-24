@@ -1477,6 +1477,62 @@ fn simleg_serdiv() {
     println!("simleg SerDivCL: {cycles} cycles agree");
 }
 
+
+#[test]
+fn simleg_fpdivsqrt() {
+    use ratchet_stdlib::fp_divsqrt::{FpDivSqrtCL, FpDivSqrtOp, FpDivSqrtReq};
+    // Corpus: W=8 EXP=4 MAN=3 (tiny format; recurrence
+    // latency MAN+5 = 8 cycles, specials 2).
+    type C = FpDivSqrtCL<8, 4, 3>;
+    let enc = enc_ts("FpDivSqrtCL");
+    let ts = &enc.ts;
+    let mut rng = Lcg(0xf9d1);
+    let mut cycles = 0usize;
+    for _ in 0..TRIALS {
+        let mut sim = Sim::new();
+        let dut = sim.add(C::construct());
+        let (req, req_id) = ext!(sim, &dut, C, req_ref);
+        let (deq, deq_id) = ext!(sim, &dut, C, deq_ref);
+        let (busy, busy_id) = ext!(sim, &dut, C, busy_ref);
+        let (resp_ready, resp_ready_id) = ext!(sim, &dut, C, resp_ready_ref);
+        sim.elaborate().expect("elaborate");
+        let mut state = ts.initial_state();
+        for _ in 0..CYCLES {
+            let rec = new_rec();
+            let mut parts: Vec<(ExternalId, Box<dyn FnMut()>)> = Vec::new();
+            let op_idx = rng.below(2);
+            let rq = FpDivSqrtReq::<8> {
+                op: if op_idx == 0 { FpDivSqrtOp::Div } else { FpDivSqrtOp::Sqrt },
+                rm: Bits::<3>::from_u64(rng.below(8)),
+                a: Bits::<8>::from_u64(rng.below(256)),
+                b: Bits::<8>::from_u64(rng.below(256)),
+            };
+            call_part!(parts, req_id, rec, req, rng.coin(), rq, "req",
+                move |r: &Rec| {
+                    rec_in(r, "req_arg0.op.tag", op_idx as u128);
+                    rec_in(r, "req_arg0.rm", rq.rm.to_u64() as u128);
+                    rec_in(r, "req_arg0.a", rq.a.to_u64() as u128);
+                    rec_in(r, "req_arg0.b", rq.b.to_u64() as u128);
+                },
+                |_: &Rec, _: ()| {});
+            call_part!(parts, deq_id, rec, deq, rng.coin(), (), "deq",
+                |_: &Rec| {},
+                |r: &Rec, v: ratchet_stdlib::fp_divsqrt::FpDivSqrtResp<8>| {
+                    rec_out(r, "deq_ret.result", v.result.to_u64() as u128);
+                    rec_out(r, "deq_ret.fflags", v.fflags.to_u64() as u128);
+                });
+            query_part!(parts, busy_id, rec, busy, "busy",
+                |r: &Rec, v: bool| rec_out(r, "busy_ret", v as u128));
+            query_part!(parts, resp_ready_id, rec, resp_ready, "resp_ready",
+                |r: &Rec, v: bool| rec_out(r, "resp_ready_ret", v as u128));
+            run_parts(&mut sim, &mut parts);
+            state = check("FpDivSqrtCL", ts, &state, &rec);
+            cycles += 1;
+        }
+    }
+    println!("simleg FpDivSqrtCL: {cycles} cycles agree");
+}
+
 // ---------- tranche: pipeline stages ----------
 
 macro_rules! sink_type {
@@ -1825,12 +1881,13 @@ fn simleg_mutation_control() {
     println!("simleg mutation control: rejected naming SyncFifoCL level_ret");
 }
 
-/// Components closed by this file: 38 gated (36 prior +
-/// GearboxCL/PrimLfsrCL after 2026-12-24 re-specialization).
-/// Ledger in docs/FORMAL_TIER3_CORPUS.md must reconcile
-/// 60 = 59 gated (17 prior + 38 here + 4 corpus-admission-4
-/// simulator representative harnesses) + 1 refused-named
-/// (FpDivSqrtCL).
+/// Components closed by this file: 39 gated (36 prior +
+/// GearboxCL/PrimLfsrCL after 2026-12-24 re-specialization
+/// + FpDivSqrtCL after the 2026-12-24 bounded-unroll
+/// loop-bound obligation). Ledger in
+/// docs/FORMAL_TIER3_CORPUS.md must reconcile
+/// 60 = 60 gated (17 prior + 39 here + 4 corpus-admission-4
+/// simulator representative harnesses) + 0 refused-named.
 const SIMLEG_GATED: &[&str] = &[
     "DelayPipeDeq0CL", "DelayPipeSendCL", "DelayPipeSend0CL",
     "SinkCL", "SourceCL", "DeltaCounterCL", "WrapCounterCL",
@@ -1845,14 +1902,14 @@ const SIMLEG_GATED: &[&str] = &[
     "DecodeCL", "ExecuteCL", "RetireSinkCL", "PseudoLruCL",
     "TrueLruCL", "ReorderQueueCamCL", "SyncFifoCL",
     "SyncFifoBufferedCL", "MultiplierCL", "SerDivCL",
-    "GearboxCL", "PrimLfsrCL",
+    "GearboxCL", "PrimLfsrCL", "FpDivSqrtCL",
 ];
 const SIMLEG_REFUSED: &[&str] = &[];
 
 #[test]
 fn simleg_ledger_reconciles() {
     assert_eq!(STDLIB_CORPUS.len(), 60);
-    assert_eq!(SIMLEG_GATED.len(), 38);
+    assert_eq!(SIMLEG_GATED.len(), 39);
     assert_eq!(SIMLEG_REFUSED.len(), 0);
     let mut seen = std::collections::BTreeSet::new();
     for name in SIMLEG_GATED.iter().chain(SIMLEG_REFUSED) {
@@ -1892,5 +1949,6 @@ fn simleg_ledger_reconciles() {
         .filter(|l| l.starts_with("| ") && l.contains("| abstracted-gated |"))
         .count();
     assert_eq!(abstracted, 0, "abstracted-gated rows remain");
-    println!("simleg ledger: 60 = 59 gated + 1 refused-named, 0 abstracted-gated");
+    println!("simleg ledger: 60 = 60 gated + 0 refused-named, 0 abstracted-gated");
 }
+

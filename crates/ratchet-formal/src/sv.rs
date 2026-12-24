@@ -1332,8 +1332,18 @@ pub fn expr_to_sv(
                         *w,
                     ))
                 } else {
-                    Err(format!(
-                        "sign-extend of non-simple expression `{s}` (refused by name; materialize first)"
+                    // Compound operand: sign bit by
+                    // shift-and-mask (part-select on a
+                    // compound form is illegal), replicated
+                    // over the operand. Value-exact: the
+                    // replicated bit is bit wa-1 of s.
+                    Ok((
+                        format!(
+                            "{{{{{} {{(({s} >> {}) & 1'b1)}}}}, {s}}}",
+                            w - wa,
+                            lit((wa - 1) as u128, 32)
+                        ),
+                        *w,
                     ))
                 }
             }

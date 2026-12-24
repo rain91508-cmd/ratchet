@@ -370,8 +370,9 @@ impl Lcg {
 
 #[test]
 fn c2_g2_hierarchy_census() {
-    // The three C1 hierarchy refusals now encode; only
-    // FpDivSqrtCL refuses (data-dependent loop).
+    // The three C1 hierarchy refusals now encode;
+    // FpDivSqrtCL encodes since the bounded-unroll
+    // loop-bound obligation (2026-12-24).
     for name in ["TopCL", "BufferValidReadyCL", "TopPipelineCL"] {
         let enc = corpus_enc(name);
         println!(
@@ -392,8 +393,23 @@ fn c2_g2_hierarchy_census() {
         .iter()
         .find(|e| e.name == "FpDivSqrtCL")
         .unwrap();
-    let e = encode_corpus_entry(entry).err().expect("FpDivSqrtCL refuses");
-    println!("FpDivSqrtCL refused: {e}");
+    let enc = encode_corpus_entry(entry).expect("FpDivSqrtCL encodes");
+    assert!(
+        enc.ts.shapes.iter().any(|s| s == "data-loop-bound-obligation"),
+        "FpDivSqrtCL shapes {:?}",
+        enc.ts.shapes
+    );
+    assert!(
+        enc.ts.obligation_classes().iter().any(|c| c == "loop-bound"),
+        "FpDivSqrtCL obligations {:?}",
+        enc.ts.obligation_classes()
+    );
+    println!(
+        "FpDivSqrtCL encodes: state={} step={} oblig={:?}",
+        enc.ts.state.len(),
+        enc.ts.step.len(),
+        enc.ts.obligation_classes()
+    );
 }
 
 #[test]

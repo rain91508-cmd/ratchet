@@ -475,7 +475,7 @@ fn c4_g2_corpus_sweep() {
     );
     if only.is_empty() {
         assert_eq!(proven + unknown + refused, STDLIB_CORPUS.len());
-        assert_eq!(refused_names, vec!["FpDivSqrtCL"]);
+        assert_eq!(refused_names, Vec::<String>::new());
     }
 }
 

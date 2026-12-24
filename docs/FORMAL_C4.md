@@ -325,3 +325,15 @@ actions, 0 edges, 6 incomparable pairs, preservation
 and reverse-order legs proven. Old->new: proven ->
 proven, same pair count. No C4 verdict changed; the
 asterisk is retired.
+
+## FpDivSqrt bounded-unroll addendum (2026-12-24)
+
+FpDivSqrtCL encodes (bounded-unroll loop-bound
+obligation; C1 addendum of the same date). Schedule
+invariance **proven** pair-required at the original
+30 s/query/engine timeout: 5 actions, 6 edges, 4
+incomparable pairs, preservation legs ~0.02-0.04 s,
+reversed-extension cross-check proven. Corpus verdict
+moves: **60 proven, 0 Unknown, 0 refused**; total
+incomparable pairs 456 -> 460.
+

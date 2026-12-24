@@ -154,15 +154,16 @@ multiplier/serial divider, replacement policies
 | SyncFifoBufferedCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
 | MultiplierCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder (found encoder slice-offset defect, below) |
 | SerDivCL | gated | simulator harness (tier3_corpus_simleg) 1600 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder |
-| FpDivSqrtCL | refused-named | encoder refusal: data-dependent while loop unroll bound (float exclusion) |
+| FpDivSqrtCL | gated | simulator harness (tier3_corpus_simleg) 800 cycles simulator = encoder; corpus trace 128 cycles Lean = encoder (bounded-unroll loop-bound obligation, below) |
 
 ## Exclusions and limits (named)
 
 - Payload arithmetic/widths are exact BV/Int in generated
   steps (not the Nat abstraction of hand instantiations);
-  float and blackbox remain excluded: FpDivSqrtCL refuses
-  at encode (data-dependent normalization loop) and is
-  refused-named above.
+  blackbox remains excluded. Float datapath at the corpus
+  point is Bits-typed integer recurrence and encodes
+  since the bounded-unroll loop-bound obligation
+  (FpDivSqrtCL gated above; addendum below).
 - Reset tick, probe force/release, latency units,
   elaboration re-derivation: as step 2, not modeled;
   summaries/DAG are inputs.
@@ -273,3 +274,19 @@ timeouts with no verdict change (C2/CRG carry no
 MultiplierCL verdict). See the 2026-12-24 addenda in
 docs/FORMAL_C1.md, FORMAL_C2.md, FORMAL_C3.md,
 FORMAL_C4.md, and FORMAL_CRG.md.
+
+## FpDivSqrt bounded-unroll addendum (2026-12-24)
+
+FpDivSqrtCL encodes via bounded unroll of the
+data-dependent normalization loop with a named
+loop-bound fault-on-exceed obligation (proven inductive
+pair-required; C1 addendum of the same date). Lean
+module generated (62 corpus files), corpus trace
+7,680 cycles over 60 components, simulator harness
+800 cycles at W=8/EXP=4/MAN=3: simulator = encoder =
+Lean. Ledger: **60 = 60 gated + 0 refused-named**,
+0 abstracted-gated. FetchCL/TopPipelineCL Lean modules
+regenerated under the struct-literal width coercion
+(value-identical). The refused-named rows and counts in
+the sections above are superseded by this addendum.
+

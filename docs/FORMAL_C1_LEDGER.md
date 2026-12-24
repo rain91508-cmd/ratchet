@@ -628,3 +628,22 @@ changed (C1 Unknown at 20 s cap both encodings,
 BMC-clean in substance; C3 miter-refused; C4 proven
 6 pairs). Addenda in FORMAL_C1/C2/C3/C4/CRG of the
 same date; original tables unrewritten.
+
+## FpDivSqrt bounded-unroll — 2026-12-24
+
+Data-dependent `while`/`loop` bounded-unroll with named
+`loop-bound` fault-on-exceed obligation (shape
+`data-loop-bound-obligation`); `#[total]` refusal
+unchanged. Census **60/60 encode**, no refusals.
+FpDivSqrtCL state/inputs/step 37/8/898 at W=8/EXP=4/
+MAN=3. Verdicts: C1 loop-bound + div-zero proven
+inductive, slot-lifecycle Unknown tabled; C2 no
+contracts; C3 Unknown tabled (miter builds after
+compound sign-extend emitter fix); C4 proven (4 pairs,
+corpus 60 proven, 460 pairs); simulator differential
+800 cycles; Lean instantiation gated. Encoding-diff
+scope: FpDivSqrtCL new, FetchCL/TopPipelineCL
+struct-literal width coercion (value-identical).
+Addenda in FORMAL_C1/C2/C3/C4 and FORMAL_TIER3_CORPUS
+of the same date; original tables unrewritten.
+

@@ -49,10 +49,12 @@ fn g1_corpus_census() {
         }
     }
     println!("census: {ok}/{} encoded, refused {refused:?}", STDLIB_CORPUS.len());
-    // Only refusal: FpDivSqrtCL's data-dependent
-    // normalization loop. Hierarchy tops encode since C2 G2
-    // (bind-graph flattening).
-    assert_eq!(refused, vec!["FpDivSqrtCL"]);
+    // No refusals: FpDivSqrtCL encodes since the
+    // bounded-unroll loop-bound obligation (2026-12-24);
+    // hierarchy tops encode since C2 G2 (bind-graph
+    // flattening). Census 60/60.
+    assert_eq!(refused, Vec::<String>::new());
+    assert_eq!(ok, STDLIB_CORPUS.len());
 }
 
 // ---------- G1: generic legal-input stepping ----------
@@ -670,7 +672,7 @@ fn g2_safety_corpus() {
         proven.len(),
         bmc_clean.len()
     );
-    assert_eq!(refused, vec!["FpDivSqrtCL"]);
+    assert_eq!(refused, Vec::<&str>::new());
     // IncrStage req+1 overflows at u64::MAX: genuine, reachable.
     assert_eq!(bmc_sat, vec!["IncrStage"]);
     // Core proven set is exact; BufferValidReadyCL (hierarchy
@@ -724,6 +726,11 @@ fn g2_safety_corpus() {
                 // Unknown class (step 6,530 / 16,850).
                 "SeqPlruCL",
                 "SetAssocLruCL",
+                // FpDivSqrtCL: loop-bound + div-zero proven
+                // inductive pair-required; slot-lifecycle
+                // safety leg Unknown at 20 s both engines,
+                // BMC-6 z3 UNSAT / cvc5 Unknown (tabled).
+                "FpDivSqrtCL",
                 "SerDivCL",
                 "MultiplierCL",
                 // BMC timeouts are load-sensitive; these

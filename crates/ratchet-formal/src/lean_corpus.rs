@@ -802,8 +802,9 @@ functions mirroring encoder `Expr::eval` semantics
 Encoder-derived breadth mechanism: the gate proves
 Lean = encoder per component; simulator leg only where
 the ledger in `docs/FORMAL_TIER3_CORPUS.md` says gated.
-FpDivSqrtCL refuses at encode (data-dependent loop) and
-is refused-named in the ledger, not instantiated here.
+FpDivSqrtCL encodes since the bounded-unroll loop-bound
+obligation (2026-12-24) and is instantiated like every
+other corpus component.
 -/
 
 namespace RatchetFormalLean.Corpus
