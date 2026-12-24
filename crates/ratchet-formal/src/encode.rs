@@ -6407,10 +6407,42 @@ impl<'a> Lower<'a> {
                 if p.subpat.is_some() {
                     return err("binding @ pattern outside formal subset");
                 }
-                Ok((
-                    Expr::Bool(true),
-                    vec![(p.ident.to_string(), val.clone())],
-                ))
+                // syn parses a bare None (and bare unit-variant
+                // names) as an identifier pattern, but Rust
+                // resolves them as variant patterns when they
+                // name a variant of the scrutinee type. Treating
+                // None as a binding made the arm unconditional
+                // and every later arm dead (StorageManager
+                // reachable/count_entries walks encoded as
+                // no-ops). A binding genuinely named None on a
+                // non-Option scrutinee still binds.
+                let name = p.ident.to_string();
+                if name == "None" {
+                    if let Ty::Option(_) = &val.ty {
+                        let is_some = val
+                            .leaves
+                            .get(".is_some")
+                            .cloned()
+                            .unwrap_or(Expr::Bool(false));
+                        return Ok((is_some.not(), Vec::new()));
+                    }
+                }
+                if let Ty::Enum(_, variants) = &val.ty {
+                    if let Some((vi, _)) =
+                        variants.iter().enumerate().find(|(_, (n, _))| n == &name)
+                    {
+                        let tag = val
+                            .leaves
+                            .get(".tag")
+                            .cloned()
+                            .unwrap_or(Expr::bv(0, 8));
+                        return Ok((
+                            Expr::eq(tag, Expr::bv(vi as u128, 8)),
+                            Vec::new(),
+                        ));
+                    }
+                }
+                Ok((Expr::Bool(true), vec![(name, val.clone())]))
             }
             syn::Pat::Tuple(t) => {
                 let tys = match &val.ty {
@@ -6669,8 +6701,10 @@ impl<'a> Lower<'a> {
             for (name, v) in binds {
                 self.define_local(&name, v, &arm_cond);
             }
+            let mut effective = pc.clone();
             if let Some((_, guard)) = &arm.guard {
                 let g = self.expr(guard, &arm_cond)?;
+                effective = Expr::and(vec![pc.clone(), g.expr()]);
                 arm_cond = Expr::and(vec![arm_cond, g.expr()]);
             }
             let v = self.expr(&arm.body, &arm_cond)?;
@@ -6681,7 +6715,12 @@ impl<'a> Lower<'a> {
                 }
                 Some(prev) => self.merge_val(&arm_cond, v, prev),
             });
-            remaining = Expr::and(vec![remaining, pc.not()]);
+            // A guard that fails falls through to later arms:
+            // remaining excludes only pattern-and-guard, not
+            // the pattern alone (reachable(): the
+            // guarded Some arm must not kill the
+            // unguarded Some advance arm).
+            remaining = Expr::and(vec![remaining, effective.not()]);
         }
         Ok(result.unwrap_or_else(Val::unit))
     }

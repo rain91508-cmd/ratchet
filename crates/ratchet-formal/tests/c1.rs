@@ -1012,3 +1012,97 @@ fn g3_storage_manager_full_encode() {
         state["free_count"], state["boot"]
     );
 }
+
+// ---------- encoder regression: bare None pattern + guard fallthrough ----------
+
+/// syn parses a bare `None` pattern as an identifier binding;
+/// the encoder must resolve it as the Option variant pattern
+/// (and a failed match guard must fall through to later arms).
+/// Before the fix, `None => ..` arms were unconditional, every
+/// later arm was dead, and linked-list walks of the
+/// StorageManager shape (reachable/count_entries) encoded as
+/// no-ops returning zero/false.
+#[test]
+fn encoder_bare_none_pattern_and_guard_fallthrough() {
+    const WALK: &str = "
+use ratchet::{cl_component, cl_impl};
+#[cl_component]
+pub struct WalkCL {
+    #[state(default = [None; 4])] pub nxt: [Option<usize>; 4],
+    #[state(default = None)] pub head: Option<usize>,
+    #[state(default = 0)] pub out: usize,
+}
+impl WalkCL { pub fn construct() -> Self { Self::cl_new() } }
+#[cl_impl] impl WalkCL {
+    fn reachable(&self, idx: usize) -> bool {
+        let mut curr = self.head;
+        let mut steps = 0;
+        while steps < 4 {
+            match curr {
+                None => return false,
+                Some(c) if c == idx => return true,
+                Some(c) => curr = self.nxt[c],
+            }
+            steps += 1;
+        }
+        false
+    }
+    fn count_entries(&self) -> usize {
+        let mut cnt = 0;
+        let mut curr = self.head;
+        let mut steps = 0;
+        while steps < 4 {
+            match curr {
+                None => break,
+                Some(c) => { cnt += 1; curr = self.nxt[c]; }
+            }
+            steps += 1;
+        }
+        cnt
+    }
+    #[callee] pub fn is_reachable(&self, idx: usize) -> bool { self.reachable(idx) }
+    #[callee] pub fn count(&self) -> usize { self.count_entries() }
+    #[callee] pub fn classify(&mut self) {
+        match self.head {
+            None => self.out = 1,
+            Some(c) => self.out = c + 10,
+        }
+    }
+}
+";
+    let enc = encode(&[WALK], &EncodeConfig::new("WalkCL")).expect("encode WalkCL");
+    let ts = &enc.ts;
+    let run = |mods: &[(&str, u128)], arg: u128| {
+        let mut inputs: BTreeMap<String, u128> =
+            ts.inputs.iter().map(|v| (v.name.clone(), 0)).collect();
+        inputs.insert("count_called".into(), 1);
+        inputs.insert("is_reachable_called".into(), 1);
+        inputs.insert("is_reachable_arg0".into(), arg);
+        inputs.insert("classify_called".into(), 1);
+        let mut st = ts.initial_state();
+        for (k, v) in mods {
+            st.insert(k.to_string(), *v);
+        }
+        ts.step_concrete(&st, &inputs)
+    };
+    // Chain 0 -> 1 -> 2: count 3, reachable(2), classify Some(0).
+    let chain = [
+        ("head.is_some", 1),
+        ("head.value", 0),
+        ("nxt[0].is_some", 1),
+        ("nxt[0].value", 1),
+        ("nxt[1].is_some", 1),
+        ("nxt[1].value", 2),
+    ];
+    let (next, outputs, _) = run(&chain, 2);
+    assert_eq!(outputs["count_ret"], 3, "count_entries walk");
+    assert_eq!(outputs["is_reachable_ret"], 1, "reachable(2) via guard fallthrough");
+    assert_eq!(next["out"], 10, "classify Some arm");
+    let (_, outputs, _) = run(&chain, 3);
+    assert_eq!(outputs["is_reachable_ret"], 0, "reachable(3) absent");
+    // Empty list: count 0, not reachable, classify None arm.
+    let (next, outputs, _) = run(&[], 0);
+    assert_eq!(outputs["count_ret"], 0);
+    assert_eq!(outputs["is_reachable_ret"], 0);
+    assert_eq!(next["out"], 1, "classify None arm");
+}
