@@ -332,7 +332,7 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     for (k, v) in [
         ("N", 4), ("DEPTH", 4), ("D", 2), ("W", 8), ("COUNT", 2),
         ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16),
-        ("LCM", 16), ("FROM", 8), ("TO", 16), ("RATIO", 2),
+        ("LCM", 32), ("FROM", 8), ("TO", 16), ("RATIO", 2),
         ("PAYLOAD_DEPTH", 4), ("PARAM_DEPTH", 2), ("WAYS", 4),
         ("POLY", 0x07), ("INIT", 0), ("XOROUT", 0), ("XOR_OUT", 0),
         ("RESIDUE", 0), ("XLEN", xlen), ("WIDTH", width), ("IDW", 2),
@@ -355,13 +355,18 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
         .config_value("limit", "16")
         .config_value("param", "0")
         .config_value("mode", "CcArbMode::RoundRobin")
+        // GearboxCL LCM=32 = gearbox_lcm(8, 16) and
+        // PrimLfsrCL seed=1 / coeffs=table_coeffs::<8>()=0xb8 /
+        // identity perm: constructible corpus points
+        // (re-specialized 2026-12-24; prior LCM=16 and zero
+        // seed/coeffs were refused by construct asserts).
         // PrimLfsrCL SBox output config: corpus width W=8,
         // nonlinear_out requires W>=16 power-of-two, so
         // false is the only legal specialization here.
         .config_value("nonlinear_out", "false")
-        .config_value("default_seed", "Bits::<8>::ZERO")
-        .config_value("coeffs", "Bits::<8>::ZERO")
-        .config_value("perm", "[0u16; 4]")
+        .config_value("default_seed", "Bits::<8>::from_u64(1)")
+        .config_value("coeffs", "Bits::<8>::from_u64(0xb8)")
+        .config_value("perm", "[0u16, 1, 2, 3]")
         .config_value(
             "imem",
             "[Instr { op: Op::Halt, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; 16]",

@@ -307,3 +307,10 @@ Corpus verdict moves: **59 proven, 0 Unknown, 1 refused**
 incomparable pairs 433 -> 456. Original table and dated
 addenda above stand unrewritten; their 56-entry counts
 are as of their dates.
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+At the constructible corpus points, schedule invariance
+re-proven pair-required: GearboxCL 6 pairs, PrimLfsrCL
+3 pairs, preservation and reverse proven. Counts
+unchanged (55/56 proven, FpDivSqrtCL refused).

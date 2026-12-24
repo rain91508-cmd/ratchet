@@ -626,3 +626,11 @@ proven 32 -> 33, Unknown 10 -> 12, refused at miter build
 at SV emission 4, encode-refused 1 unchanged; total 60.
 Original tables and dated addenda above stand
 unrewritten; their 56-entry counts are as of their dates.
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+At the constructible corpus points (GearboxCL LCM=32;
+PrimLfsrCL seed=1, coeffs=0xb8): PrimLfsrCL prove PASS
+both engines (1.1/1.5 s) + BMC-6 PASS, as before;
+GearboxCL prove/BMC Unknown at 60 s/engine under
+parallel load, as before. No FAIL; counts unchanged.

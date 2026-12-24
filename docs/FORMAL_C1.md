@@ -370,3 +370,14 @@ Corpus safety counts move: proven inductive 11, BMC-6
 clean 33 -> 35, BMC SAT genuine 1 (`IncrStage`), Unknown
 10 -> 12 (adding SeqPlruCL, SetAssocLruCL), refused 1;
 total 60.
+
+## Addendum 2026-12-24: Gearbox/PrimLfsr re-specialization
+
+Corpus points moved to constructible specializations
+(GearboxCL LCM=32; PrimLfsrCL seed=1, coeffs=0xb8,
+identity perm). C1 re-run pair-required at 20 s:
+both base/step UNSAT, safety SAT under auto-invariant;
+BMC-6 PrimLfsrCL UNSAT both engines (bmc-clean),
+GearboxCL z3 UNSAT / cvc5 Unknown under parallel load
+(tabled Unknown, load-sensitive allowlist unchanged).
+Counts unchanged.

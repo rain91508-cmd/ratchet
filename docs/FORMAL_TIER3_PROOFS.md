@@ -41,14 +41,13 @@ ArbiterCL.recv      lean-proven (step 7)
       frame conjuncts 0..3 from the generic frame)
   axioms: [propext, Quot.sound]
   smt: also proven (pair-required, non-vacuous)
-TopCL (hierarchy)   tabled by name: semantics instantiated
-  and differential-gated (step 2), but no contract binding
-  table yet; hierarchy VC needs snapshot bindings across
-  flattened actions (forwarded deq / bypass enq schedule
-  points). Obstacle is binding-table design, not proof.
-Remaining corpus    tabled by name: no semantics
-  instantiation yet (corpus instantiation stream); no VC
-  can be stated over real tick behavior until then.
+TopCL.send          lean-proven (addendum below)
+  generic: Proofs.top_send_vc_generic, any base/limit
+  vc: GeneratedVc.Top.send_vc_generated
+  smt: callee contract also proven (pair-required)
+Remaining corpus    tabled by name: semantics
+  instantiations landed (corpus stream); per-component
+  contract binding tables + proofs pending.
 ```
 
 ## Negative controls
@@ -66,8 +65,39 @@ Remaining corpus    tabled by name: no semantics
 
 ## Remaining
 
-TopCL binding table + VC; per-component binding tables as
-corpus instantiation lands; generic-parameter proofs where
-SMT discharge is per-instance (the two generic theorems
-here already cover depth/N variation the SMT side checks
+Per-component binding tables + proofs over the landed
+corpus instantiations; generic-parameter proofs where
+SMT discharge is per-instance (the generic theorems here
+cover depth/N/base/limit variation the SMT side checks
 at the corpus specialization only).
+
+## Addendum 2026-12-24: TopCL hierarchy binding + proof
+
+Hierarchy snapshot binding design: the forwarded `send`
+interface's callee is BypassQueueCL.deq, but its schedule
+point is inside the flattened tick. `Top.preSend s` is
+the snapshot after COMMIT + source.send_once +
+stage.up_process + stage.up_send (bypass enq), before the
+external deq pseudo-action; `pre` binds that snapshot,
+`post` the tick boundary, and `attempt` binds the
+external input through `Top.step s attempt` (not a free
+Bool — the CcFifo binding-defect shape).
+`Top.step_deq_decomp` proves the tick is exactly
+snapshot-then-deq; `Top.preSend_preserves` carries
+attempt/base/limit through the snapshot (generic in
+base/limit); `Top.preSend_queueInvariant` transports the
+boundary queue invariant to the snapshot with
+pop/bypassed clear (COMMIT clears, source/stage do not
+touch the queue, up_send is the enq phase), so the VC
+invariant is reachable, not vacuous.
+
+Verdict: `GeneratedVc.Top.send_vc_generated` lean-proven
+from `Proofs.top_send_vc_generic` (any base/limit),
+axiom gate extended (allowlist unchanged). SMT
+differential: same callee Contract object discharges
+pair-required proven + non-vacuous in
+`vcgen_differential_smt_vs_generated` (Top case); counts
+never conflated. Negative controls:
+`Proofs.top_send_mutated_ensures_false` (hist - 2) and
+the generated-goal mutation assertion in
+`vcgen_mutation_negative_control`.

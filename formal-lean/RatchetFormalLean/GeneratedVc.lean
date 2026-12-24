@@ -1,6 +1,7 @@
 import RatchetFormalLean.BypassQueue
 import RatchetFormalLean.CcFifo
 import RatchetFormalLean.Arbiter
+import RatchetFormalLean.Top
 import RatchetFormalLean.Proofs
 
 /-!
@@ -81,5 +82,13 @@ theorem Arbiter.recv_vc_generated (pre post : Arbiter.State) (idx v : Nat) (atte
     · exact Or.inr (h.2.2 j hi)
   exact ⟨h.1, h.2.1, hf 0, hf 1, hf 2, hf 3⟩
 
+
+theorem Top.send_vc_generated (base limit : Nat) (s pre post : Top.State) (attempt : Bool) :
+    ((s.base = base ∧ s.limit = limit ∧ Top.preSend s = .ok pre ∧ BypassQueue.QueueInvariant 4 pre.queue ∧ pre.queue.pop = false ∧ pre.queue.bypassed = false)) → (BypassQueue.queueNonempty (pre.queue.count)) → (attempt = true) → (Top.step s attempt = .ok post) → ((((BypassQueue.deqReady pre.queue) = true) ∧ ((post.queue.pop) = true) ∧ ((post.queue.hist) = ((pre.queue.hist) - (1 : Int)))) ∧ ((BypassQueue.QueueInvariant 4 post.queue ∧ post.base = base ∧ post.limit = limit))) := by
+  intro hI hR hcalled hstep
+  obtain ⟨hbase, hlimit, hsnap, hIq, hpop, hbyp⟩ := hI
+  rw [hcalled, Top.step_deq_decomp, hsnap] at hstep
+  have h := Proofs.top_send_vc_generic base limit s pre post hbase hlimit hsnap hIq hpop hbyp hR hstep
+  exact ⟨⟨h.1, h.2.1, h.2.2.1⟩, h.2.2.2.1, h.2.2.2.2.1, h.2.2.2.2.2⟩
 
 end RatchetFormalLean.GeneratedVc
