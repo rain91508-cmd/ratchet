@@ -194,6 +194,18 @@ impl Protocol for AddressMapProtocol {
                 up.extent, down.window
             ));
         }
+        if let Some(base) = down.base {
+            // A granted window wrapping the address space is
+            // not a window: the settled region would alias
+            // low addresses (found by the composition formal
+            // gate; region end == 2^64 stays legal).
+            if base as u128 + down.window as u128 > (1u128 << 64) {
+                return Err(format!(
+                    "address base {base:#x} + window {:#x} wraps the address space",
+                    down.window
+                ));
+            }
+        }
         match down.base {
             None => check.pending("address base not yet assigned"),
             Some(base) => {
@@ -233,24 +245,40 @@ impl Protocol for AddressMapProtocol {
 /// same allocation, not a conflict; pass each allocation once if
 /// that distinction matters.
 pub fn check_address_map(regions: &[(&str, &AddressEdge)]) -> ComposeResult<()> {
+    // Ends in u128: a region ending exactly at 2^64 is
+    // legal, a region wrapping past it is a named error,
+    // and overlap arithmetic never wraps (composition
+    // formal gate).
+    let end = |e: &AddressEdge| e.base.map(|b| b as u128 + e.size as u128);
     for (name, e) in regions {
-        if e.base.is_none() {
-            return Err(format!("address map: device '{name}' has no assigned base"));
+        match end(e) {
+            None => {
+                return Err(format!(
+                    "address map: device '{name}' has no assigned base"
+                ));
+            }
+            Some(end) if end > (1u128 << 64) => {
+                return Err(format!(
+                    "address map: device '{name}' region [{:#x}, {end:#x}) wraps the address space",
+                    e.base.unwrap()
+                ));
+            }
+            _ => {}
         }
     }
     for i in 0..regions.len() {
         for j in i + 1..regions.len() {
             let (an, a) = regions[i];
             let (bn, b) = regions[j];
-            if a == b {
+            if a == b || a.size == 0 || b.size == 0 {
                 continue;
             }
-            let (ab, bb) = (a.base.unwrap(), b.base.unwrap());
-            if ab < bb + b.size && bb < ab + a.size {
+            let (ab, bb) = (a.base.unwrap() as u128, b.base.unwrap() as u128);
+            if ab < end(b).unwrap() && bb < end(a).unwrap() {
                 return Err(format!(
                     "address map conflict: '{an}' [{ab:#x}, {:#x}) overlaps '{bn}' [{bb:#x}, {:#x})",
-                    ab + a.size,
-                    bb + b.size
+                    end(a).unwrap(),
+                    end(b).unwrap()
                 ));
             }
         }

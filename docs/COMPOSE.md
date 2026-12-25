@@ -111,9 +111,13 @@ FST/KDB path-match invariant is untouched.
 
 ## Impact
 
-SV/formal/driver/macro: none directly — elaborated design is
+SV/driver/macro: none directly — elaborated design is
 today's design; negotiated parameters appear as the
-specializations/config they already are.
+specializations/config they already are. Formal: the stdlib
+protocols, frozen completion, address allocation, and the
+contract-name link are gated in docs/FORMAL_COMPOSE.md
+(spec classifiers differentially tied to negotiate, SMT
+guarantees pair-required, mutation controls).
 Topology-is-config preserved: negotiation output is elaboration
 constants. Domains deferred (single clock); address-map allocation
 is an ordinary protocol parameter (above).

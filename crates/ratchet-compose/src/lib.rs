@@ -76,6 +76,17 @@ impl Check {
     pub fn pending(&mut self, msg: impl Into<String>) {
         self.pending.push(msg.into());
     }
+    /// Recorded settle-check failures (the bind rejects at
+    /// settle time when this is non-empty). Exposed for the
+    /// composition formal gate differential, which classifies
+    /// a direct negotiate call exactly as settle does.
+    pub fn failures(&self) -> &[String] {
+        &self.failures
+    }
+    /// Recorded pending checks (legal only at boundaries).
+    pub fn pending_checks(&self) -> &[String] {
+        &self.pending
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

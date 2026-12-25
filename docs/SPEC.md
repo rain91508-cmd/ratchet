@@ -2890,4 +2890,6 @@ Settled edges record into the design snapshot and KDB listing
 (listing records, not signals). Negotiation lowers
 to ordinary construct/bind elaboration unchanged: negotiated
 values are elaboration constants, topology-is-config preserved,
-no SV/formal/driver impact. Detail: docs/COMPOSE.md.
+no SV/driver impact. The stdlib protocols' settled-edge
+guarantees and contract link are formal-gated
+(docs/FORMAL_COMPOSE.md). Detail: docs/COMPOSE.md.
