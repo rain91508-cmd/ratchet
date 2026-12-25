@@ -8,8 +8,9 @@
 //! caller-attempt wires) instantiated beside the DUT, with
 //! correspondence assertions and legality assumptions.
 //! Discharge is SymbiYosys `prove` (k-induction, smtbmc
-//! engines; z3 and cvc5 runs must agree) plus a BMC base
-//! check from reset.
+//! engines; pair-required -- any two independent engines
+//! agreeing, engine-pair ruling 2026-12-25, default
+//! z3+cvc5) plus a BMC base check from reset.
 //!
 //! Correspondence proved, exactly:
 //! - State: at each cycle start, DUT registers (`q` phase)
