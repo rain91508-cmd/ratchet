@@ -1,7 +1,8 @@
 //! CL-vs-SV equivalence for hierarchy emission (SV P2).
 //!
 //! Designs: stdlib `TopCL` (forwarded deq), stdlib
-//! `TopPipelineCL` with the unmarked retire sink externalized
+//! `TopPipelineCL` with the retire sink externalized (and, since
+//! the D1 decision, also instantiated)
 //! (retire becomes a top Caller port group, status a feedthrough
 //! pair), and fixture designs for caller-array/family fan-in, a
 //! blackbox child (lint only — the shell body is external), and a
@@ -923,17 +924,27 @@ fn hier_pipeline_reset_mid_run() {
 }
 
 #[test]
-fn hier_pipeline_unmarked_sink_is_named_error() {
-    // Without externalize, the unmarked TB sink must be rejected
-    // by name — never silently marked synth or dropped.
+fn hier_pipeline_sink_instantiated_without_externalize() {
+    // D1 decision (2026-12-25): RetireSinkCL / TopPipelineCL
+    // are synth-marked, so without externalize the sink is
+    // instantiated as a child module, never dropped.
     let cfg = DesignConfig::new("TopPipelineCL").instance(
         "fetch",
         EmitConfig::new("FetchCL").config_value("imem", &imem_literal()),
     );
-    let e = emit_design(&stdlib_sources(), &cfg).unwrap_err();
-    assert!(e.0.contains("sink"), "error names sink: {e}");
-    assert!(e.0.contains("RetireSinkCL"), "error names component: {e}");
-    assert!(e.0.contains("externalize"), "error names remedy: {e}");
+    let design = emit_design(&stdlib_sources(), &cfg)
+        .expect("TopPipelineCL design with synth sink");
+    let sink = design
+        .instances
+        .iter()
+        .find(|i| i.path == "sink")
+        .expect("sink instance present");
+    assert_eq!(sink.component, "RetireSinkCL");
+    assert!(!sink.external, "sink instantiated, not externalized");
+    assert!(
+        design.sv.contains("module RetireSinkCL"),
+        "retire sink module emitted"
+    );
 }
 
 // ------------------------- fixtures -------------------------

@@ -725,8 +725,12 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 
 /// Sink recording received values in order. `ready` is a state field the
 /// testbench may poke to model downstream backpressure.
-/// Testbench-shaped: deliberately unmarked (not synth, D1).
-#[cl_component]
+/// Synth-marked (D1 decision 2026-12-25): the capture log is a
+/// fixed 64-entry register file and capacity is readiness-enforced
+/// (`count < 64`), so overflow is backpressure, never an
+/// out-of-bounds log write. In SV `ready` is a reset-true register
+/// (the CL poke is a testbench affordance, as with SourceCL config).
+#[cl_component(synth)]
 pub struct SinkCL {
     #[pending]
     pub req: Pending<u64>,
@@ -753,7 +757,7 @@ impl SinkCL {
 
 #[cl_impl]
 impl SinkCL {
-    #[callee(rdy = self.ready)]
+    #[callee(rdy = self.ready && self.count < 64)]
     #[requires(self.count < 64)]
     #[ensures(ok)]
     pub fn recv(&mut self, msg: u64) {
