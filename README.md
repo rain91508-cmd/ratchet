@@ -275,9 +275,11 @@ CL-vs-SV equivalence harness.
   (`assert!`/`debug_assert!`/`assert_eq!`/`assert_ne!` and debug forms,
   `panic!`/`unreachable!`/`todo!`/`unimplemented!` — no `format!`/
   `vec!`, which materialize heap temporaries) with arguments checked
-  as expressions; static/global access (method,
-  field, index, or reference rooted at a SCREAMING path; value paths
-  longer than `Type::Variant`) is rejected; `#[cl_pure]` modules reject
+  as expressions; static/global access is rejected (method rooted
+  at a SCREAMING path; value paths ending in a lowercase segment),
+  while const-like paths (`crate::foo::BAR`, `Self::MAX`,
+  `Foo::<N>::MASK`, `Type::Variant`) are value reads resolved by
+  the driver; `#[cl_pure]` modules reject
   function re-exports and glob imports (type re-exports only), macro
   definitions, trait/union/extern items, and unchecked const
   initializers; component fields reject `dyn`/fn-pointer/`impl Trait`/
