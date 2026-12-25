@@ -828,3 +828,47 @@ with `expose_versions`, three properties appended via
 attempt/deciding cycle 3, enq-next-valid holds,
 deq-count cover hits. No corpus verdict changes; C3
 coverage counts unchanged.
+## C3 cvc5 flattened-opt addendum (2026-12-24)
+
+The sby script now flattens the miter hierarchy and
+runs `opt -full` across module boundaries before
+`prep` (`refine::sby_config`, used by both C3
+harnesses). Plain `prep` optimizes DUT and reference
+separately; the correspondence cone stays duplicated
+and cvc5 cannot close it. Flatten/opt are
+semantics-preserving yosys passes over identical
+assertions/assumptions; differential control: the
+CrcProcessorCL miter with `corr_io` negated FAILs
+both engines under the same script
+(`unknowns_c3_crc_opt_proven`).
+
+Measured at the original 60 s/engine cap, prove
+depth 4, BMC depth 6:
+
+- **CrcProcessorCL: z3-only -> proven pair-required.**
+  Baseline reproduced at low load: `corr_r` prove
+  z3 PASS 4.1 s, cvc5 Unknown at cap (plain `prep`).
+  Flattened+optimized: `corr_r` cvc5 PASS ~4 s,
+  `corr_rnext`/`corr_io`/`auto_inv` slices PASS both
+  engines, full miter prove z3 PASS ~4 s / cvc5
+  PASS ~6 s, BMC base z3 PASS ~4 s.
+- **FpDivSqrtCL: Unknown, tabled, unchanged.**
+  Flattened+optimized script, strengthened boundary
+  invariant now supplied to the miter (phase<=2,
+  resp/taken coherence, not-consumed; proved
+  base+step in `unknowns_fpdivsqrt_strengthened_
+  invariant`), initial-phase case split 0/1/2,
+  per-clause `corr_rnext[i]` slices, depth 2/3, and
+  synth/abc variants: every prove leg Unknown at
+  cap, both engines. The cone is the bounded-unroll
+  loop body against the one-step recurrence;
+  decomposition does not shrink it. No FAIL, no
+  correspondence weakening.
+- GearboxCL / ExecuteCL full miters under the same
+  script: Unknown both engines at cap, unchanged.
+
+Coverage counts move: proven 33 -> 34, z3-only
+2 -> 1; Unknown 13, prove-only 2, harness-only 1,
+refused at miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Original tables
+unrewritten.

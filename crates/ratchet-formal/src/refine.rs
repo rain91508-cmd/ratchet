@@ -73,6 +73,32 @@ use crate::sv::{expr_to_sv, pack_leaves, sanitize, slice_compare_clauses, Packed
 use ratchet_sv::{LeafClass, PortGroup, PortKind, VersionSignal};
 use std::collections::BTreeMap;
 
+/// SymbiYosys config for a refinement miter run.
+///
+/// The script flattens the miter hierarchy and runs
+/// `opt -full` across module boundaries before `prep`:
+/// without it, `prep` optimizes DUT and reference
+/// separately and the correspondence cone stays
+/// duplicated (measured 2026-12-24: CrcProcessorCL
+/// `corr_r` prove cvc5 Unknown at the 60 s cap with
+/// plain `prep`, PASS ~4 s flattened+optimized, z3
+/// PASS both ways; FpDivSqrtCL remains Unknown both
+/// ways). Flattening/opt are semantics-preserving
+/// yosys passes over the same assertions/assumptions;
+/// the differential control is a mutated miter that
+/// must still FAIL under this script (unknowns_sliced
+/// `unknowns_c3_crc_opt_proven`).
+pub fn sby_config(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nhierarchy -top {top}\nflatten\nproc\nopt -full\nmemory -nomap\nopt -full\nprep -top {top}\n\n[files]\ndesign.sv\n"
+    )
+}
+
 pub struct Miter {
     pub sv: String,
     pub top: String,

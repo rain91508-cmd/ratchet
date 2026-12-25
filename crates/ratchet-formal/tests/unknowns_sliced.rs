@@ -331,6 +331,50 @@ fn invariant_for(name: &str) -> Option<Expr> {
                 .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(64, 32)))
                 .collect(),
         )),
+        // Strengthened boundary invariant proved in
+        // `unknowns_fpdivsqrt_strengthened_invariant`
+        // (base + per-clause step, pair-required); the
+        // miter assumes it at $initstate and asserts it
+        // thereafter. Measured: FpDivSqrtCL C3 legs stay
+        // Unknown at cap with it (addendum), so this is
+        // strengthening without a verdict claim.
+        "FpDivSqrtCL" => {
+            let phase = Expr::bv_var("eng.phase", 32);
+            let resp = Expr::bool_var("resp_slot.valid");
+            Some(Expr::and(vec![
+                Expr::ule(phase.clone(), Expr::bv(2, 32)),
+                Expr::implies(
+                    resp.clone(),
+                    Expr::or(vec![
+                        Expr::and(vec![
+                            Expr::eq(phase.clone(), Expr::bv(0, 32)),
+                            Expr::bool_var("eng_next.valid").not(),
+                        ]),
+                        Expr::and(vec![
+                            Expr::bool_var("eng_next.valid"),
+                            Expr::eq(
+                                Expr::bv_var("eng_next.value.phase", 32),
+                                Expr::bv(0, 32),
+                            ),
+                        ]),
+                    ]),
+                ),
+                Expr::implies(Expr::bool_var("taken.valid"), resp),
+                Expr::implies(
+                    Expr::bool_var("req_slot.valid"),
+                    Expr::bool_var("req_slot.consumed"),
+                ),
+                Expr::bool_var("resp_slot.consumed").not(),
+                Expr::bool_var("taken.consumed").not(),
+                Expr::implies(
+                    Expr::bool_var("eng_next.valid"),
+                    Expr::ule(
+                        Expr::bv_var("eng_next.value.phase", 32),
+                        Expr::bv(2, 32),
+                    ),
+                ),
+            ]))
+        }
         _ => None,
     }
 }
@@ -354,14 +398,7 @@ fn sby_run(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("design.sv"), sv).unwrap();
-    let defines = if mode == "prove" {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
-    } else {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT"
-    };
-    let cfg = format!(
-        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
-    );
+    let cfg = ratchet_formal::refine::sby_config(top, mode, depth, engine);
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let path = format!(
         "{}:{}",
@@ -883,6 +920,165 @@ fn unknowns_lru_oob_chunked() {
     }
 }
 
+
+/// SeqPlruCL oob cluster (disjuncts 995, 996, 1003,
+/// 1004, 1007, 1008, 1009, 1011 of 2,005): chunked
+/// adaptive left these single disjuncts cvc5-Unknown at
+/// the 20 s cap (z3 UNSAT; cones 2,157-2,654
+/// assignments, the plru_next helper unroll). Case split
+/// on boundary leaves the cone actually branches on:
+/// pending payload valid/hit, and in the hard
+/// valid-and-miss case cur_state (exhaustive under the
+/// bounds invariant cur_state < 8). Payload-invalid
+/// collapses the cone to single digits, valid-hit to
+/// ~509 assignments; valid-miss per cur_state value is
+/// UNSAT both engines with cvc5 margin under the cap
+/// (measured worst 10.8 s at load ~6-9, vs Unknown
+/// unsplit). Conjunction over the exhaustive cases is
+/// the disjunct UNSAT; with the chunked ranges in
+/// `unknowns_lru_oob_chunked` this closes SeqPlruCL oob
+/// inductive under bounds + caller precondition.
+/// Heavy: env-gated like the other Unknown sweeps.
+#[test]
+fn unknowns_seqplru_cluster_split() {
+    if std::env::var("RATCHET_FORMAL_UNKNOWNS_SWEEP").is_err() {
+        println!("SKIP unknowns_seqplru_cluster_split (set RATCHET_FORMAL_UNKNOWNS_SWEEP=1)");
+        return;
+    }
+    if !solver_gate("unknowns_seqplru_cluster_split") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("SeqPlruCL");
+    let (bounds, env) = lru_bounds("SeqPlruCL");
+    let inv = Expr::and(vec![inv_of(&enc), bounds]);
+    assert_init_holds("SeqPlruCL", &enc, &inv);
+    let bad = class_expr(&enc, "oob").clone();
+    let Expr::Or(ds) = &bad else {
+        panic!("SeqPlruCL oob is not a disjunction");
+    };
+    assert_eq!(ds.len(), 2005, "SeqPlruCL oob disjunct count");
+    // Exhaustive cases: payload invalid (hit free),
+    // payload valid+hit, payload valid+miss per cur_state
+    // value 0..8 (bounds invariant: cur_state < 8).
+    let mut cases: Vec<BTreeMap<String, Expr>> = Vec::new();
+    let mut c = BTreeMap::new();
+    c.insert("update_req.payload.valid".to_string(), Expr::Bool(false));
+    cases.push(c);
+    let mut c = BTreeMap::new();
+    c.insert("update_req.payload.valid".to_string(), Expr::Bool(true));
+    c.insert("update_req.payload.hit".to_string(), Expr::Bool(true));
+    cases.push(c);
+    for cur in 0..8u128 {
+        let mut c = BTreeMap::new();
+        c.insert("update_req.payload.valid".to_string(), Expr::Bool(true));
+        c.insert("update_req.payload.hit".to_string(), Expr::Bool(false));
+        c.insert("cur_state".to_string(), Expr::bv(cur, 32));
+        cases.push(c);
+    }
+    assert_eq!(cases.len(), 10);
+    let cluster = [995usize, 996, 1003, 1004, 1007, 1008, 1009, 1011];
+    // Four workers, cases sequential inside each
+    // disjunct, adaptive refinement on Unknown (below):
+    // measured worst cvc5 18.7 s with 8 workers,
+    // Unknowns at 2-4 workers under parallel load
+    // ~17-34, ~10.8 s sequential hard case. Refinement
+    // splits only Unknown cases, cap unchanged.
+    for chunk in cluster.chunks(4) {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|&i| {
+                let ts = enc.ts.clone();
+                let inv = inv.clone();
+                let env = env.clone();
+                let cases = cases.clone();
+                let d = ds[i].clone();
+                scope.spawn(move || {
+                    // Adaptive refinement: a case Unknown at
+                    // cap under load splits further on
+                    // access payload (exhaustive < 4 under
+                    // bounds), then update consumed, then
+                    // access valid. Cap unchanged per query;
+                    // conjunction of subcases is the case.
+                    let mut stack: Vec<(usize, BTreeMap<String, Expr>, usize)> =
+                        cases.into_iter().enumerate().map(|(ci, c)| (ci, c, 0)).collect();
+                    while let Some((ci, consts, depth)) = stack.pop() {
+                        let p = ts.prove_safety_sliced(
+                            &consts,
+                            &[inv.clone()],
+                            &env,
+                            &d,
+                        );
+                        println!(
+                            "SeqPlruCL disjunct {i} case {ci} depth {depth}: {}",
+                            p.summary()
+                        );
+                        if p.proven() {
+                            continue;
+                        }
+                        assert!(
+                            !p.result.0.is_sat() && !p.result.1.is_sat(),
+                            "SeqPlruCL disjunct {i} case {ci} SAT: {}",
+                            p.summary()
+                        );
+                        match depth {
+                            0 => {
+                                for v in 0..4u128 {
+                                    let mut c = consts.clone();
+                                    c.insert(
+                                        "access_req.payload".to_string(),
+                                        Expr::bv(v, 32),
+                                    );
+                                    stack.push((ci, c, 1));
+                                }
+                            }
+                            1 => {
+                                for v in [false, true] {
+                                    let mut c = consts.clone();
+                                    c.insert(
+                                        "update_req.consumed".to_string(),
+                                        Expr::Bool(v),
+                                    );
+                                    stack.push((ci, c, 2));
+                                }
+                            }
+                            2 => {
+                                for v in [false, true] {
+                                    let mut c = consts.clone();
+                                    c.insert(
+                                        "access_req.valid".to_string(),
+                                        Expr::Bool(v),
+                                    );
+                                    stack.push((ci, c, 3));
+                                }
+                            }
+                            _ => panic!(
+                                "SeqPlruCL disjunct {i} case {ci} Unknown after refinement: {}",
+                                p.summary()
+                            ),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+    });
+    }
+    // Negative control: planted true bad is SAT under the
+    // hard-case constants, so the split does not vacuously
+    // discharge.
+    let p = enc.ts.prove_safety_sliced(
+        &cases[9],
+        &[inv],
+        &env,
+        &Expr::Bool(true),
+    );
+    assert_sat("SeqPlruCL cluster planted true bad", &p);
+}
+
 /// C3 per-clause sweep: corr_rnext[i] / corr_io[i] slices
 /// retain the full corr_r past assertion (induction
 /// hypothesis), so conjunction of clause PASS verdicts is
@@ -943,5 +1139,76 @@ fn unknowns_c3_clause_sweep() {
                 i += 1;
             }
         }
+    }
+}
+
+/// CrcProcessorCL C3 proven pair-required under the
+/// flattened+optimized sby script (`refine::sby_config`):
+/// full miter prove PASS z3+cvc5 and BMC base PASS z3 at
+/// the original 60 s/engine cap. Differential control:
+/// the same miter with `corr_io` negated must FAIL both
+/// engines under the same script, so flatten/opt does
+/// not mask assertions. FpDivSqrtCL legs under the same
+/// script + strengthened invariant stay Unknown at cap
+/// (env-gated sweep; measured in the FORMAL_C3
+/// addendum, no PASS claimed).
+#[test]
+fn unknowns_c3_crc_opt_proven() {
+    if tool_gate("unknowns_c3_crc_opt_proven", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    let (enc, _) = corpus_enc("CrcProcessorCL");
+    let dut = emit_dut("CrcProcessorCL");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .unwrap();
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run(
+            "CrcProcessorCL-opt",
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!("CrcProcessorCL full prove {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "CrcProcessorCL prove {engine}\n{out}");
+    }
+    let (v, t, out) = sby_run(
+        "CrcProcessorCL-opt",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "z3",
+        60,
+    );
+    println!("CrcProcessorCL bmc z3 {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "PASS", "CrcProcessorCL bmc\n{out}");
+    // Negative control: negated corr_io assertion.
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "mutation must apply");
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run(
+            "CrcProcessorCL-opt-mut",
+            &mutated,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!(
+            "CrcProcessorCL mutated prove {engine} {v} {:.1}s",
+            t.as_secs_f64()
+        );
+        assert_eq!(v, "FAIL", "mutated CrcProcessorCL prove {engine}\n{out}");
     }
 }

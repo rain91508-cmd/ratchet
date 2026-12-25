@@ -167,3 +167,55 @@ corpus bodies: encoder slice/summary derivation is
 differential-gated (composition replay = encoder trace,
 simulator leg per the corpus ledger); locality/frame and
 edge completeness are proved/checked in Lean.
+
+## Rust-scanner re-derivation addendum (2026-12-24)
+
+The Rust-syntax scanner re-derivation above is now built
+as a verified mirror. `Encoded::scanner` exposes the
+actual derivation: census fields (kind/vis/family/cap),
+method/helper abstract ASTs (exactly the distinctions
+`Scanner::scan_expr`/`place` make; unhandled syn kinds as
+`other`, match pattern class recorded including
+`bare-ident:None`), binds, actions, order witnesses, and
+the actual outputs (per-action summaries, resolved slot
+vis, DAG edges, order).
+
+`formal-lean/RatchetFormalLean/Scanner.lean` mirrors the
+scan (caller/plain/helper expansion at depth < 8, macro
+token expression lists with `ghost!` carrying no touches,
+every match arm scanned regardless of pattern), slot-vis
+resolution with conflict refusal, next-RAW + vis +
+witness edge derivation, cycle/ambiguity refusal checks,
+and display-tie-break topological order. The AST is
+binary-encoded as a single inductive and sorting is
+stable insertion sort, both so the derivation
+kernel-reduces (`List.mergeSort` and mutual/nested
+inductives compile through well-founded recursion and do
+not).
+
+Generated modules `RatchetFormalLean/ScannerCorpus/*`
+(61 files, 477,526 bytes, byte-compared against
+regeneration in `tests/tier3_scanner.rs`) carry the
+serialized inputs and actual outputs per corpus
+component; each proves by `decide` that `deriveAll`
+recomputes exactly those outputs. Measured: **60/60
+components exact, 275 actions, 216 edges, 462 summary
+touches, 0 divergences, 0 tabled.** All 60 theorems plus
+the macro/bare-`None` fixture theorems are in the CI
+axiom gate. Mutation controls: Rust-side synthetic
+components assert a touch inside `assert!(...)` reaches
+summary + vis edge and a later match arm after bare
+`None` reaches the summary; Lean-side fixture theorems
+assert the same shapes in the mirror.
+
+Trust boundary, updated and named: census field
+classification (`parse_field` from Rust field
+declarations + config specialization) and AST
+serialization (`expr_ast`, syn -> abstract AST) remain
+inputs. Everything downstream — summaries, slot vis, DAG
+edges, ambiguity/cycle refusal, order — is recomputed in
+Lean and differentially exact on the corpus. A scanner
+change altering a summary/edge now fails either the
+byte-compare (stale generated modules) or a `decide`
+theorem (mirror divergence), instead of surfacing as a
+later asterisk.
