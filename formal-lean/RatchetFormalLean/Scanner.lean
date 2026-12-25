@@ -49,13 +49,24 @@ bind resolution (instance discovery/substitution, the
 construct variable mapping, bind extraction and per-bind
 resolution into internal/forwarded maps) is recomputed
 from the raw top declarations and construct statements.
-Remaining boundary, named: subcomponent body token
-renaming/reparse and body-local type resolution in
-lowering are inputs. Everything downstream of the raw
-shapes — classification, abstraction, metadata, closure,
-payload/signature resolution, bind resolution, summaries,
-slot vis, DAG edges, ambiguity/cycle refusal, order — is
-recomputed here.
+Body-renaming trust closure (2026-12-25): subcomponent
+body/guard/contract token renaming is recomputed from
+the pre-rename token trees (`renameTokens`, map tied to
+the flattened census), and every body-local
+type-resolution decision recorded during lowering —
+casts, struct-literal generic inference, enum-variant
+selection, associated consts, let ascriptions, helper
+alias/inference/return/coercion resolution — is
+recomputed from the raw type shapes, ambient
+substitutions, and inference inputs (`bodySiteOk` /
+`helperSiteOk`). Remaining boundary, named: reparse
+success after renaming, helper signature shape
+transcription, and lowered value types feeding inference
+are inputs. Everything downstream of the raw shapes —
+classification, abstraction, metadata, closure,
+payload/signature resolution, bind resolution, renaming,
+body-local resolution, summaries, slot vis, DAG edges,
+ambiguity/cycle refusal, order — is recomputed here.
 -/
 
 namespace RatchetFormalLean.Scanner
@@ -2286,15 +2297,387 @@ def hierarchyOk (env : ConstEnv) (tenv : TypeEnv)
     deriveBinds hier fields payloads methods rawBodies ==
       some (binds, forwarded)
 
+
+/-! ## Body-renaming / body-local resolution trust
+
+Subcomponent token renaming (`rename_self_tokens`) and
+body-local type resolution during lowering were the last
+named inputs. The derivation now exposes, per flattened
+method, the rename map and pre/post token trees of body,
+guard, and contracts, and every deduplicated body-local
+resolution site (cast, struct literal, enum variant,
+associated const, let ascription) plus helper-inlining
+site (alias resolution, generic inference in argument
+order, return and coercion resolution). The mirror
+recomputes the post token trees and every resolution
+outcome from the raw shapes. Reparse success, helper
+signature shape transcription, and lowered value types
+feeding inference remain inputs, named in the ELAB
+addendum. -/
+
+structure RawRename where
+  method : String
+  rename : List (String × String)
+  blockPre : List RawToken
+  blockPost : List RawToken
+  guardPre : Option (List RawToken)
+  guardPost : Option (List RawToken)
+  requiresPre : Option (List RawToken)
+  requiresPost : Option (List RawToken)
+  ensuresPre : Option (List RawToken)
+  ensuresPost : Option (List RawToken)
+
+/-- `rename_self_tokens`: `self.<name>` for names in the
+map, recursing into groups; string literals are single
+tokens and untouched. The `none` arm rescans from the
+dot, exactly as the Rust loop advances one token. Fuel
+bounds the recursion path (nested-list structural
+recursion compiles through well-founded recursion and
+blocks kernel `decide`). -/
+def renameTokens : Nat → List (String × String) →
+    List RawToken → List RawToken
+  | 0, _, _ => []
+  | fuel + 1, rename,
+      .ident "self" :: .punct '.' :: .ident n :: rest =>
+      match rename.lookup n with
+      | some new =>
+          .ident "self" :: .punct '.' :: .ident new ::
+            renameTokens fuel rename rest
+      | none =>
+          .ident "self" ::
+            renameTokens fuel rename
+              (.punct '.' :: .ident n :: rest)
+  | fuel + 1, rename, .group d toks :: rest =>
+      .group d (renameTokens fuel rename toks) ::
+        renameTokens fuel rename rest
+  | fuel + 1, rename, t :: rest =>
+      t :: renameTokens fuel rename rest
+  | _ + 1, _, [] => []
+
+def renameTokensTop (rename : List (String × String))
+    (toks : List RawToken) : List RawToken :=
+  renameTokens 100000 rename toks
+
+/-- Token-tree equality with fuel (nested-list
+`DecidableEq` does not derive). -/
+def tokensEq : Nat → List RawToken → List RawToken → Bool
+  | 0, _, _ => false
+  | _ + 1, [], [] => true
+  | fuel + 1, .ident a :: xs, .ident b :: ys =>
+      a == b && tokensEq fuel xs ys
+  | fuel + 1, .punct a :: xs, .punct b :: ys =>
+      a == b && tokensEq fuel xs ys
+  | fuel + 1, .literal a :: xs, .literal b :: ys =>
+      a == b && tokensEq fuel xs ys
+  | fuel + 1, .group d ts :: xs, .group d' ts' :: ys =>
+      d == d' && tokensEq fuel ts ts' && tokensEq fuel xs ys
+  | _, _, _ => false
+
+def tokensEqTop (a b : List RawToken) : Bool :=
+  tokensEq 100000 a b
+
+def optTokensEq (rename : List (String × String)) :
+    Option (List RawToken) → Option (List RawToken) → Bool
+  | none, none => true
+  | some pre, some post =>
+      tokensEqTop (renameTokensTop rename pre) post
+  | _, _ => false
+
+def renameOk (r : RawRename) : Bool :=
+  tokensEqTop (renameTokensTop r.rename r.blockPre) r.blockPost &&
+  optTokensEq r.rename r.guardPre r.guardPost &&
+  optTokensEq r.rename r.requiresPre r.requiresPost &&
+  optTokensEq r.rename r.ensuresPre r.ensuresPost
+
+/-- Rename-map derivation: for the instance owning the
+method, map keys are exactly its flattened census fields
+plus flattened methods (prefix stripped), and every
+value is `instance__key`. -/
+def stripPrefix (pre s : String) : Option String :=
+  if isPrefixChars pre.toList s.toList then
+    some (String.ofList (s.toList.drop pre.length))
+  else none
+
+def renamesOk (hier : Option RawHierarchy)
+    (fields : List CensusField) (methods : List Method)
+    (renames : List RawRename) : Bool :=
+  match hier with
+  | none => renames.isEmpty
+  | some h =>
+      renames.all fun r =>
+        r.rename.all (fun (k, v) =>
+          h.instances.any fun (inst, _) =>
+            v == inst ++ "__" ++ k &&
+            (stripPrefix (inst ++ "__") r.method).isSome) &&
+        h.instances.any fun (inst, _) =>
+          (stripPrefix (inst ++ "__") r.method).isSome &&
+          (sortBy (fun a b => a <= b) (r.rename.map Prod.fst) ==
+            sortBy (fun a b => a <= b)
+              ((fields.filterMap fun f =>
+                  stripPrefix (inst ++ "__") f.name) ++
+               (methods.filterMap fun m =>
+                  stripPrefix (inst ++ "__") m.name))) &&
+        renameOk r
+
+inductive BodyInfer where
+  | struct (name : String)
+      (fields : List (String × TyRes)) (rest : Option TyRes)
+  | enum (variant : String) (qualified : Option String)
+      (unit : Bool)
+
+structure BodyTySite where
+  kind : String
+  ty : RawTy
+  substTypes : List (String × TyRes)
+  substConsts : List (String × Int)
+  resolved : Option TyRes
+  infer : Option BodyInfer
+
+inductive HelperArg where
+  | fieldAlias (resolved : Option TyRes)
+  | localAlias
+  | val (ty : TyRes)
+
+structure HelperTySite where
+  name : String
+  params : List RawTy
+  ret : Option RawTy
+  args : List HelperArg
+  turboConsts : List (String × Int)
+  substTypes : List (String × TyRes)
+  substConsts : List (String × Int)
+  retResolved : Option TyRes
+  coerceResolved : List (Option (Option TyRes))
+
+/-- Cons-encoded struct fields as an association list. -/
+def tyFields : TyRes → List (String × TyRes)
+  | .cons (.field n t) rest => (n, t) :: tyFields rest
+  | _ => []
+
+def tyElems : TyRes → List TyRes
+  | .cons h rest => h :: tyElems rest
+  | _ => []
+
+def entryType (st : List (String × TyRes)) (name : String)
+    (ty : TyRes) : List (String × TyRes) :=
+  if (st.lookup name).isSome then st else (name, ty) :: st
+
+def entryConst (sc : List (String × Int)) (name : String)
+    (v : Int) : List (String × Int) :=
+  if (sc.lookup name).isSome then sc else (name, v) :: sc
+
+/-- `infer_subst`: generic substitution inference from an
+argument value type against a parameter type pattern
+(`Bits<W>`, `Option<T>`, bare parameter, struct pattern,
+array, reference). First binding wins (`entry`). -/
+def inferSubst (tenv : TypeEnv) :
+    Nat → RawTy → TyRes →
+      List (String × TyRes) → List (String × Int) →
+        List (String × TyRes) × List (String × Int)
+  | 0, _, _, st, sc => (st, sc)
+  | fuel + 1, .path segments args, arg, st, sc =>
+      match segments.getLast? with
+      | none => (st, sc)
+      | some name =>
+          if name == "Bits" then
+            match arg with
+            | .int w _ _ =>
+                match args.head? with
+                | some (.constArg (.path segs _)) =>
+                    (st, entryConst sc (lastSeg segs) (w : Int))
+                | some (.typeArg (.path [id] _)) =>
+                    (st, entryConst sc id (w : Int))
+                | _ => (st, sc)
+            | _ => (st, sc)
+          else if name == "Option" then
+            match (args.filterMap (fun a => match a with
+                | .typeArg t => some t
+                | _ => none)).head?, arg with
+            | some inner, .option elem =>
+                if elem == .unit then (st, sc)
+                else inferSubst tenv fuel inner elem st sc
+            | _, _ => (st, sc)
+          else if args.isEmpty && segments.length == 1 then
+            (entryType st name arg, sc)
+          else
+            match tenv.structs.find? (fun d => d.name == name) with
+            | none => (st, sc)
+            | some defn =>
+                let (st, sc) := match arg with
+                  | .struct _ fs =>
+                      defn.fields.foldl (fun (state : List (String × TyRes) × List (String × Int)) (fname, fty) =>
+                        match (tyFields fs).lookup fname with
+                        | some aty =>
+                            inferSubst tenv fuel fty aty
+                              state.1 state.2
+                        | none => state) (st, sc)
+                  | _ => (st, sc)
+                match defn.tupleFields, arg with
+                | some tfs, .tuple elems =>
+                    (tfs.zip (tyElems elems)).foldl
+                      (fun state (fty, aty) =>
+                        inferSubst tenv fuel fty aty
+                          state.1 state.2) (st, sc)
+                | _, _ => (st, sc)
+  | fuel + 1, .array elem len, .array inner n, st, sc =>
+      let sc := match len with
+        | .path segs _ => entryConst sc (lastSeg segs) (n : Int)
+        | _ => sc
+      inferSubst tenv fuel elem inner st sc
+  | fuel + 1, .reference elem, arg, st, sc =>
+      inferSubst tenv fuel elem arg st sc
+  | _, _, _, st, sc => (st, sc)
+
+def inferSubstTop (tenv : TypeEnv) (pat : RawTy) (arg : TyRes)
+    (st : List (String × TyRes)) (sc : List (String × Int)) :
+    List (String × TyRes) × List (String × Int) :=
+  inferSubst tenv 100 pat arg st sc
+
+/-- Struct-literal substitution: inference from field and
+rest value types against the definition, inferred
+bindings for the struct's own parameters overriding the
+ambient substitution. -/
+def structSiteSubst (tenv : TypeEnv) (site : BodyTySite)
+    (name : String) (fields : List (String × TyRes))
+    (rest : Option TyRes) :
+    List (String × TyRes) × List (String × Int) :=
+  match tenv.structs.find? (fun d => d.name == name) with
+  | none => (site.substTypes, site.substConsts)
+  | some defn =>
+      let inferred : List (String × TyRes) × List (String × Int) := fields.foldl (fun (state : List (String × TyRes) × List (String × Int)) (fname, v) =>
+        match defn.fields.lookup fname with
+        | some fty => inferSubstTop tenv fty v state.1 state.2
+        | none => state) ([], [])
+      let inferred := match rest with
+        | some (.struct _ fs) =>
+            defn.fields.foldl (fun (state : List (String × TyRes) × List (String × Int)) (fname, fty) =>
+              match (tyFields fs).lookup fname with
+              | some aty =>
+                  inferSubstTop tenv fty aty state.1 state.2
+              | none => state) inferred
+        | _ => inferred
+      let st := (paramsOf "type" defn.params).filterMap
+          (fun tp => (inferred.1.lookup tp).map (fun t => (tp, t)))
+        ++ site.substTypes
+      let sc := (paramsOf "const" defn.params).filterMap
+          (fun cp => (inferred.2.lookup cp).map (fun v => (cp, v)))
+        ++ site.substConsts
+      (st, sc)
+
+/-- Enum selection: BTreeMap (name-sorted) iteration,
+first definition wins; unqualified unit search requires
+an empty payload, unqualified value search any variant,
+qualified names the definition directly. -/
+def selectedEnums (tenv : TypeEnv) : List RawEnumDef :=
+  sortBy (fun a b => a.name <= b.name)
+    (tenv.enums.foldl
+      (fun acc d =>
+        if acc.any (fun e => e.name == d.name) then acc
+        else acc ++ [d]) [])
+
+def enumSiteName (tenv : TypeEnv) (variant : String)
+    (qualified : Option String) (unit : Bool) :
+    Option String :=
+  match qualified with
+  | some ename =>
+      match (selectedEnums tenv).find?
+          (fun d => d.name == ename) with
+      | some defn =>
+          if defn.variants.any (fun (n, _) => n == variant)
+          then some ename else none
+      | none => none
+  | none =>
+      ((selectedEnums tenv).find? fun d =>
+        d.variants.any fun (n, ts) =>
+          n == variant && (!unit || ts.isEmpty)).map
+        (fun d => d.name)
+
+def bodySiteOk (env : ConstEnv) (tenv : TypeEnv)
+    (site : BodyTySite) : Bool :=
+  match site.infer with
+  | some (.struct name fields rest) =>
+      site.kind == "struct-literal" &&
+      (let (st, sc) := structSiteSubst tenv site name fields rest
+       site.resolved == resolveTyTop env tenv st sc site.ty)
+  | some (.enum variant qualified unit) =>
+      (site.kind == "enum-unit" || site.kind == "enum-value") &&
+      match enumSiteName tenv variant qualified unit with
+      | some ename =>
+          rawTyEq 100 site.ty (.path [ename] []) &&
+          site.resolved ==
+            resolveTyTop env tenv site.substTypes
+              site.substConsts site.ty
+      | none => false
+  | none =>
+      (site.kind == "cast" || site.kind == "assoc-const" ||
+        site.kind == "let-ascription") &&
+      site.resolved ==
+        resolveTyTop env tenv site.substTypes site.substConsts
+          site.ty
+
+/-- Helper argument replay: field-alias parameter
+resolution against the substitution so far, value
+inference in argument order. Returns the final
+substitution and whether every alias outcome matched. -/
+def helperArgsGo (env : ConstEnv) (tenv : TypeEnv) :
+    List HelperArg → List RawTy →
+      List (String × TyRes) → List (String × Int) →
+        Bool × List (String × TyRes) × List (String × Int)
+  | [], _, st, sc => (true, st, sc)
+  | .fieldAlias resolved :: args, params, st, sc =>
+      let expected := match params.head? with
+        | some pt => resolveTyTop env tenv st sc pt
+        | none => none
+      let (ok, st, sc) :=
+        helperArgsGo env tenv args (params.drop 1) st sc
+      (resolved == expected && ok, st, sc)
+  | .localAlias :: args, params, st, sc =>
+      helperArgsGo env tenv args (params.drop 1) st sc
+  | .val ty :: args, params, st, sc =>
+      let (st, sc) := match params.head? with
+        | some pt => inferSubstTop tenv pt ty st sc
+        | none => (st, sc)
+      helperArgsGo env tenv args (params.drop 1) st sc
+
+def helperCoerceOk (env : ConstEnv) (tenv : TypeEnv)
+    (st : List (String × TyRes)) (sc : List (String × Int)) :
+    List HelperArg → List RawTy →
+      List (Option (Option TyRes)) → Bool
+  | [], _, [] => true
+  | .val _ :: args, pt :: params, some expected :: rest =>
+      expected == resolveTyTop env tenv st sc pt &&
+        helperCoerceOk env tenv st sc args params rest
+  | _ :: args, _ :: params, none :: rest =>
+      helperCoerceOk env tenv st sc args params rest
+  | _ :: args, [], none :: rest =>
+      helperCoerceOk env tenv st sc args [] rest
+  | _, _, _ => false
+
+def helperSiteOk (env : ConstEnv) (tenv : TypeEnv)
+    (site : HelperTySite) : Bool :=
+  let sc0 := site.turboConsts ++ site.substConsts
+  let (aliasOk, st, sc) := helperArgsGo env tenv site.args
+    site.params site.substTypes sc0
+  aliasOk &&
+  (match site.ret with
+   | none => site.retResolved == some .unit
+   | some ty =>
+       site.retResolved == resolveTyTop env tenv st sc ty) &&
+  helperCoerceOk env tenv st sc site.args site.params
+    site.coerceResolved
+
+
 /-- Whole raw check: classification reproduces the census,
 abstraction reproduces every method guard/block and helper
 block abstract AST, rendering predicates agree, method
 metadata re-derives, helper closure selection re-derives
 against the world-fn inventory, field payloads and method
 signature resolution re-derive from the type environment,
-and hierarchy bind resolution re-derives from the raw
+hierarchy bind resolution re-derives from the raw
 construct (a plain component has no binds and empty
-substitutions). -/
+substitutions), token renaming re-derives from the
+pre-rename token trees, and every body-local / helper
+type-resolution site re-derives. -/
 def checkRaw (env : ConstEnv) (tenv : TypeEnv)
     (rawFields : List RawFieldDecl)
     (fields : List CensusField)
@@ -2303,7 +2686,10 @@ def checkRaw (env : ConstEnv) (tenv : TypeEnv)
     (rawHelpers : List Raw) (helpers : List Helper)
     (allHelpers : List (String × List String))
     (hierarchy : Option RawHierarchy)
-    (binds forwarded : List (String × String)) : Bool :=
+    (binds forwarded : List (String × String))
+    (renames : List RawRename)
+    (bodySites : List BodyTySite)
+    (helperSites : List HelperTySite) : Bool :=
   (rawFields.mapM (classifyField env) == some fields) &&
   rawFields.all renderFieldOk &&
   rawFields.all (fun f => f.attrs.all renderAttrOk) &&
@@ -2318,6 +2704,9 @@ def checkRaw (env : ConstEnv) (tenv : TypeEnv)
   (rawHelpers.zip helpers).all (fun (b, h) =>
     abstractRaw b == h.block) &&
   helperClosureOk methods helpers allHelpers &&
+  renamesOk hierarchy fields methods renames &&
+  bodySites.all (bodySiteOk env tenv) &&
+  helperSites.all (helperSiteOk env tenv) &&
   (match hierarchy with
    | none =>
        binds.isEmpty && forwarded.isEmpty &&
@@ -2589,6 +2978,116 @@ theorem hierarchy_bind_derivation :
     deriveBinds hier fields
         [[.int 32 false false, .unit], [.int 64 false false]]
         methods rawBodies = none := by decide
+
+
+/-! Body-renaming mutation-control fixtures: token
+renaming inside macro groups, literal/other-field
+non-renaming, struct-literal inference overriding the
+ambient substitution, enum-variant selection, and
+helper inference order. -/
+
+theorem rename_tokens_decisions :
+    renameOk
+      ⟨"leaf__recv", [("req", "leaf__req"), ("recv", "leaf__recv")],
+        [.group "Brace"
+          [.ident "assert", .punct '!',
+           .group "Parenthesis"
+             [.ident "self", .punct '.', .ident "req",
+              .punct '.', .ident "valid",
+              .group "Parenthesis" []],
+           .punct ';',
+           .ident "self", .punct '.', .ident "other",
+           .punct ';', .literal "\"self.req\""]],
+        [.group "Brace"
+          [.ident "assert", .punct '!',
+           .group "Parenthesis"
+             [.ident "self", .punct '.', .ident "leaf__req",
+              .punct '.', .ident "valid",
+              .group "Parenthesis" []],
+           .punct ';',
+           .ident "self", .punct '.', .ident "other",
+           .punct ';', .literal "\"self.req\""]],
+        some [.ident "self", .punct '.', .ident "req"],
+        some [.ident "self", .punct '.', .ident "leaf__req"],
+        none, none, none, none⟩ &&
+    !renameOk
+      ⟨"leaf__recv", [("req", "leaf__req")],
+        [.ident "self", .punct '.', .ident "req"],
+        [.ident "self", .punct '.', .ident "req"],
+        none, none, none, none, none, none⟩ &&
+    renamesOk none [] [] [] &&
+    !renamesOk none [] []
+      [⟨"leaf__recv", [], [], [], none, none, none, none,
+        none, none⟩] := by decide
+
+theorem body_site_decisions :
+    bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"struct-literal", .path ["Wrap"] [], [], [],
+        some (.struct "Wrap"
+          (.cons (.field "v" (.int 8 false true))
+            (.cons (.field "x" (.int 16 false false)) .nil))),
+        some (.struct "Wrap"
+          [("v", .int 8 false true), ("x", .int 16 false false)]
+          none)⟩ &&
+    !bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"struct-literal", .path ["Wrap"] [], [], [],
+        some (.struct "Wrap"
+          (.cons (.field "v" (.int 8 false true))
+            (.cons (.field "x" (.int 64 false false)) .nil))),
+        some (.struct "Wrap"
+          [("v", .int 8 false true), ("x", .int 16 false false)]
+          none)⟩ &&
+    bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"cast",
+        .path ["Bits"] [.typeArg (.path ["MAX"] [])], [], [],
+        some (.int 4 false true), none⟩ &&
+    bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"enum-unit", .path ["State"] [], [], [],
+        some (.enum "State"
+          (.cons (.variant "Idle" .nil)
+            (.cons (.variant "Run"
+              (.cons (.int 8 false false) .nil)) .nil))),
+        some (.enum "Idle" none true)⟩ &&
+    !bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"enum-unit", .path ["State"] [], [], [],
+        some (.enum "State"
+          (.cons (.variant "Idle" .nil)
+            (.cons (.variant "Run"
+              (.cons (.int 8 false false) .nil)) .nil))),
+        some (.enum "Run" none true)⟩ &&
+    bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"assoc-const", .path ["T"] [], [], [],
+        some (.int 64 false false), none⟩ &&
+    bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"let-ascription", .path ["Mystery"] [], [], [],
+        none, none⟩ &&
+    !bodySiteOk fixtureEnv fixtureTypeEnv
+      ⟨"let-ascription", .path ["Mystery"] [], [], [],
+        some .bool, none⟩ := by decide
+
+theorem helper_site_decisions :
+    helperSiteOk fixtureEnv fixtureTypeEnv
+      ⟨"h",
+        [.path ["Bits"] [.typeArg (.path ["W"] [])],
+         .path ["T"] [],
+         .reference (.path ["u8"] [])],
+        some (.path ["T"] []),
+        [.val (.int 8 false true), .val (.int 16 false false),
+         .fieldAlias (some (.int 8 false false))],
+        [], [], [],
+        some (.int 16 false false),
+        [some (some (.int 8 false true)),
+         some (some (.int 16 false false)), none]⟩ &&
+    !helperSiteOk fixtureEnv fixtureTypeEnv
+      ⟨"h",
+        [.path ["Bits"] [.typeArg (.path ["W"] [])],
+         .path ["T"] []],
+        some (.path ["T"] []),
+        [.val (.int 8 false true), .val (.int 16 false false)],
+        [], [], [],
+        some (.int 64 false false),
+        [some (some (.int 8 false true)),
+         some (some (.int 16 false false))]⟩ := by decide
 
 /-- Batch capacity through the uppercase const shape and a
 world const: `PendingBatch<u8, CAP2>` caps at 5. -/

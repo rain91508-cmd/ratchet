@@ -390,3 +390,63 @@ ambiguity/cycle refusal, order — is recomputed in Lean
 and differentially exact on the corpus, and the raw
 shapes themselves are differentially exact against rustc
 parse.
+
+## Body-renaming trust addendum (2026-12-25)
+
+The two remaining named inputs above are now recomputed
+in Lean. Token renaming: the derivation exposes, per
+flattened subcomponent method, the rename map and the
+pre/post token trees of body, guard, and contracts;
+`Scanner.lean::renameTokens` mirrors
+`rename_self_tokens` (`self.<name>` for map names,
+recursing into groups, literals untouched, rescan from
+the dot on a non-map name), and `renamesOk` ties the map
+to the flattened census (keys exactly the instance's
+fields plus methods, values `instance__key`) and
+requires every post tree to recompute exactly. A plain
+component must record no renames. Body-local type
+resolution: lowering records every deduplicated
+resolution site — casts, struct literals (with field/rest
+value types as inference inputs), enum-variant selection
+(qualified or searched, unit or value), associated
+consts, let ascriptions — and every helper-inlining site
+(parameter/return shapes, argument classification,
+turbofish const binds, ambient substitution, alias /
+return / coercion outcomes). `inferSubst` mirrors generic
+inference (`Bits<W>`, `Option<T>`, bare parameter, struct
+pattern, array, reference; first binding wins);
+`bodySiteOk` recomputes struct-literal inference
+(inferred bindings for the struct's own parameters
+overriding the ambient substitution), enum selection
+(name-sorted, first definition wins), and `resolveTy` for
+every site; `helperSiteOk` replays field-alias resolution
+against the substitution so far, value inference in
+argument order, then return and coercion resolution.
+Corpus: 41 rename records (3 hierarchy components), 176
+body sites, 76 helper sites. Generated modules (61
+files, 2,206,940 bytes, byte-compared) prove the extended
+`checkRaw` by `decide`: **60/60 components exact, 0
+divergences, 0 tabled**, with rename/body/helper fixture
+theorems in the axiom gate. Mutation controls: Rust
+synthetic components (macro-body rename pre/post trees,
+plain component records none; struct-literal inference
+binding `T`/`W` from field values, helper return
+inference) and Lean fixture theorems for the same shapes
+(including inference overriding the ambient substitution
+and unit-variant search refusing a payload variant).
+
+Trust boundary, updated and named: reparse success after
+renaming (token identity is checked; that the renamed
+tokens parse as the same block/expression shape is syn
+parsing, differential-gated against rustc), helper
+signature shape transcription, and lowered value types
+feeding inference remain inputs. Everything downstream
+of the raw shapes — classification, abstraction,
+rendering predicates, metadata, closure, field payload
+and signature type resolution, hierarchy bind
+resolution, token renaming, body-local and helper type
+resolution, summaries, slot vis, DAG edges,
+ambiguity/cycle refusal, order — is recomputed in Lean
+and differentially exact on the corpus, and the raw
+shapes themselves are differentially exact against rustc
+parse.

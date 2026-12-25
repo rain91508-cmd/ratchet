@@ -30,6 +30,7 @@ pub use encode::{
     ScanMethod, ScanStmtAst, ScanSummary, ScanTouch, ScannerDerivation, RawAttr, RawExpr, RawFieldDecl,
     RawGenericArg, RawHelperBody, RawMethodBody, RawToken, RawType, TyRes,
     RawStructDef, RawEnumDef, RawInterfaceDef, RawHierarchy, RawConstructStmt,
+    RawRename, BodyInfer, BodyTySite, HelperArg, HelperTySite,
 };
 pub use prop::Prop;
 pub use smt::{

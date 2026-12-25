@@ -481,3 +481,144 @@ fn tier3_scanner_hierarchy_bind_mutation_control() {
         .expect("duplicate bind must refuse");
     assert!(e.contains("bound twice"), "{e}");
 }
+
+/// Body-renaming mutation control: a subcomponent method
+/// touching `self.req` inside a macro and a guard must
+/// record pre/post token trees differing exactly by the
+/// rename (the Lean `renameTokens` fixture asserts the
+/// same decision in the mirror).
+#[test]
+fn tier3_scanner_rename_mutation_control() {
+    let src = "use ratchet::{bind, cl_component, cl_impl, Caller, \
+        CompHandle, Pending, Sim};\n\
+        #[cl_component(synth)]\n\
+        pub struct LeafCL { #[pending] pub req: Pending<u64> }\n\
+        #[cl_impl] impl LeafCL {\n\
+            #[callee] pub fn recv(&mut self, msg: u64) {\n\
+                assert!(!self.req.valid());\n\
+                self.req.set(msg);\n\
+            }\n\
+        }\n\
+        impl LeafCL { pub fn construct() -> Self { Self::cl_new() } }\n\
+        #[cl_component(synth)]\n\
+        pub struct TopCL {\n\
+            #[caller] pub send: Caller<u64, ()>,\n\
+            pub leaf: CompHandle<LeafCL>,\n\
+        }\n\
+        impl TopCL {\n\
+            pub fn construct(sim: &mut Sim) -> CompHandle<TopCL> {\n\
+                let leaf = sim.add(LeafCL::construct());\n\
+                let top = sim.add(TopCL::cl_new(leaf.clone()));\n\
+                bind(&mut top.borrow_mut().send, &leaf,\n\
+                     LeafCL::recv_ref());\n\
+                top\n\
+            }\n\
+        }\n\
+        #[cl_impl] impl TopCL {}";
+    let enc = encode(&[src], &EncodeConfig::new("TopCL"))
+        .expect("encode synthetic hierarchy rename");
+    let d = &enc.scanner;
+    let r = d
+        .renames
+        .iter()
+        .find(|r| r.method == "leaf__recv")
+        .expect("leaf__recv rename record");
+    assert!(r
+        .rename
+        .contains(&("req".to_string(), "leaf__req".to_string())));
+    fn idents(toks: &[ratchet_formal::RawToken], out: &mut Vec<String>) {
+        for t in toks {
+            match t {
+                ratchet_formal::RawToken::Ident(n) => out.push(n.clone()),
+                ratchet_formal::RawToken::Group(_, inner) => {
+                    idents(inner, out)
+                }
+                _ => {}
+            }
+        }
+    }
+    let (mut pre, mut post) = (Vec::new(), Vec::new());
+    idents(&r.block_pre, &mut pre);
+    idents(&r.block_post, &mut post);
+    assert!(pre.iter().any(|n| n == "req"), "{pre:?}");
+    assert!(!post.iter().any(|n| n == "req"), "{post:?}");
+    assert!(post.iter().any(|n| n == "leaf__req"), "{post:?}");
+    // Plain components record no renames.
+    let plain = synthetic(
+        "pub struct PlantCL { #[state] pub o: u8 }\n\
+         #[cl_impl] impl PlantCL {\n\
+             #[once] pub fn go(&mut self) { self.o = 1; }\n\
+         }",
+    );
+    assert!(plain.scanner.renames.is_empty());
+}
+
+/// Body-local resolution mutation control: cast, struct
+/// literal inference, and helper inference sites must be
+/// recorded with their resolved types (the Lean
+/// `bodySiteOk`/`helperSiteOk` fixtures assert the same
+/// decisions in the mirror).
+#[test]
+fn tier3_scanner_body_site_mutation_control() {
+    let src = "use ratchet::{cl_component, cl_impl, Bits};\n\
+        pub struct Wrap<T, const W: usize> { pub v: Bits<W>, pub x: T }\n\
+        fn widen<const W: usize>(b: Bits<W>) -> Bits<W> { b }\n\
+        #[cl_component(synth)]\n\
+        pub struct PlantCL { #[state] pub o: u64 }\n\
+        #[cl_impl] impl PlantCL {\n\
+            #[once] pub fn go(&mut self) {\n\
+                let w = Wrap { v: Bits::<8>::from_u64(3), x: 5u16 };\n\
+                let b = widen(w.v);\n\
+                self.o = (b.to_u64() as u64) + (w.x as u64);\n\
+            }\n\
+        }";
+    let enc = encode(&[src], &EncodeConfig::new("PlantCL"))
+        .expect("encode synthetic body sites");
+    let d = &enc.scanner;
+    let kinds: Vec<&str> =
+        d.body_sites.iter().map(|s| s.kind.as_str()).collect();
+    assert!(kinds.contains(&"cast"), "{kinds:?}");
+    assert!(kinds.contains(&"struct-literal"), "{kinds:?}");
+    let lit = d
+        .body_sites
+        .iter()
+        .find(|s| s.kind == "struct-literal")
+        .unwrap();
+    // Inference binds T=u16, W=8 from the field values.
+    assert_eq!(
+        lit.resolved,
+        Some(TyRes::Struct(
+            "Wrap".to_string(),
+            Box::new(TyRes::Cons(
+                Box::new(TyRes::Field(
+                    "v".to_string(),
+                    Box::new(TyRes::Int {
+                        width: 8,
+                        signed: false,
+                        bits: true
+                    })
+                )),
+                Box::new(TyRes::Cons(
+                    Box::new(TyRes::Field(
+                        "x".to_string(),
+                        Box::new(TyRes::Int {
+                            width: 16,
+                            signed: false,
+                            bits: false
+                        })
+                    )),
+                    Box::new(TyRes::Nil)
+                ))
+            ))
+        ))
+    );
+    let helper = d
+        .helper_sites
+        .iter()
+        .find(|s| s.name == "widen")
+        .expect("widen helper site");
+    assert_eq!(
+        helper.ret_resolved,
+        Some(TyRes::Int { width: 8, signed: false, bits: true })
+    );
+}

@@ -9,17 +9,19 @@
 //! `checkRaw` theorem recomputing the census classification,
 //! abstract ASTs, rendering predicates, method metadata,
 //! helper closure selection, field payload / signature type
-//! resolution, and hierarchy bind resolution from the raw
-//! shapes.
+//! resolution, hierarchy bind resolution, subcomponent
+//! token renaming, and body-local / helper type-resolution
+//! sites from the raw shapes.
 //! Byte-compared against regeneration in the suite
 //! (`tests/tier3_scanner.rs`); refused entries are named in
 //! the registry, never omitted silently.
 
 use crate::corpus::{encode_corpus_entry, STDLIB_CORPUS};
 use crate::encode::{
-    CensusField, RawAttr, RawConstructStmt, RawEnumDef, RawExpr,
-    RawFieldDecl, RawGenericArg, RawHierarchy, RawInterfaceDef,
-    RawMethodBody, RawStructDef, RawToken, RawType, ScanAction,
+    BodyInfer, BodyTySite, CensusField, HelperArg, HelperTySite,
+    RawAttr, RawConstructStmt, RawEnumDef, RawExpr, RawFieldDecl,
+    RawGenericArg, RawHierarchy, RawInterfaceDef, RawMethodBody,
+    RawRename, RawStructDef, RawToken, RawType, ScanAction,
     ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst, ScanSummary,
     ScannerDerivation, TyRes,
 };
@@ -746,6 +748,115 @@ fn raw_hierarchy(h: &Option<RawHierarchy>) -> String {
     }
 }
 
+
+fn pairs_str2(pairs: &[(String, String)]) -> String {
+    pairs_str(pairs)
+}
+
+fn opt_tokens(v: &Option<Vec<RawToken>>) -> String {
+    match v {
+        Some(toks) => format!(
+            "(some {})",
+            list(toks.iter().map(raw_token).collect())
+        ),
+        None => "none".into(),
+    }
+}
+
+fn raw_rename(r: &RawRename) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
+        q(&r.method),
+        pairs_str2(&r.rename),
+        list(r.block_pre.iter().map(raw_token).collect()),
+        list(r.block_post.iter().map(raw_token).collect()),
+        opt_tokens(&r.guard_pre),
+        opt_tokens(&r.guard_post),
+        opt_tokens(&r.requires_pre),
+        opt_tokens(&r.requires_post),
+        opt_tokens(&r.ensures_pre),
+        opt_tokens(&r.ensures_post)
+    )
+}
+
+fn opt_ty_res(v: &Option<TyRes>) -> String {
+    match v {
+        Some(t) => format!("(some {})", ty_res(t)),
+        None => "none".into(),
+    }
+}
+
+fn body_infer(v: &Option<BodyInfer>) -> String {
+    match v {
+        None => "none".into(),
+        Some(BodyInfer::Struct { name, fields, rest }) => format!(
+            "(some (.struct {} {} {}))",
+            q(name),
+            list(
+                fields
+                    .iter()
+                    .map(|(n, t)| format!("({}, {})", q(n), ty_res(t)))
+                    .collect()
+            ),
+            opt_ty_res(rest)
+        ),
+        Some(BodyInfer::Enum { variant, qualified, unit }) => {
+            format!(
+                "(some (.enum {} {} {unit}))",
+                q(variant),
+                opt_str(qualified)
+            )
+        }
+    }
+}
+
+fn body_site(site: &BodyTySite) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}⟩",
+        q(&site.kind),
+        raw_type(&site.ty),
+        subst_types(&site.subst_types),
+        int_pairs(&site.subst_consts),
+        opt_ty_res(&site.resolved),
+        body_infer(&site.infer)
+    )
+}
+
+fn helper_arg(a: &HelperArg) -> String {
+    match a {
+        HelperArg::FieldAlias(r) => {
+            format!("(.fieldAlias {})", opt_ty_res(r))
+        }
+        HelperArg::LocalAlias => ".localAlias".into(),
+        HelperArg::Val(t) => format!("(.val {})", ty_res(t)),
+    }
+}
+
+fn helper_site(site: &HelperTySite) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
+        q(&site.name),
+        list(site.params.iter().map(raw_type).collect()),
+        opt_raw_type(&site.ret),
+        list(site.args.iter().map(helper_arg).collect()),
+        int_pairs(&site.turbo_consts),
+        subst_types(&site.subst_types),
+        int_pairs(&site.subst_consts),
+        opt_ty_res(&site.ret_resolved),
+        list(
+            site.coerce_resolved
+                .iter()
+                .map(|v| match v {
+                    Some(inner) => {
+                        format!("(some {})", opt_ty_res(inner))
+                    }
+                    None => "none".into(),
+                })
+                .collect()
+        )
+    )
+}
+
 fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     let _ = writeln!(
         out,
@@ -901,11 +1012,27 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "def {name}_renames : List RawRename := {}",
+        list(d.renames.iter().map(raw_rename).collect())
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_bodySites : List BodyTySite := {}",
+        list(d.body_sites.iter().map(body_site).collect())
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_helperSites : List HelperTySite := {}",
+        list(d.helper_sites.iter().map(helper_site).collect())
+    );
+    let _ = writeln!(
+        out,
         "theorem {name}_census : checkRaw {name}_constEnv \
          {name}_typeEnv {name}_rawFields {name}_fields \
          {name}_payloads {name}_rawBodies {name}_methods \
          {name}_rawHelpers {name}_helpers {name}_allHelpers \
          {name}_hierarchy {name}_binds {name}_forwarded \
+         {name}_renames {name}_bodySites {name}_helperSites \
          = true := by decide"
     );
 }

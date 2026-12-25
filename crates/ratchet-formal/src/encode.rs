@@ -390,6 +390,14 @@ pub struct ScannerDerivation {
     /// instances, construct statements) when the component
     /// flattened a bind graph; `None` for a plain component.
     pub hierarchy: Option<RawHierarchy>,
+    /// Subcomponent body token renamings (hierarchy only;
+    /// empty for a plain component).
+    pub renames: Vec<RawRename>,
+    /// Body-local type-resolution sites recorded during
+    /// lowering, deduplicated.
+    pub body_sites: Vec<BodyTySite>,
+    /// Helper-inlining type-resolution sites, deduplicated.
+    pub helper_sites: Vec<HelperTySite>,
 }
 
 /// Resolved value type, transcribed from the encoder `Ty`
@@ -695,6 +703,93 @@ pub struct RawMethodBody {
 pub struct RawHelperBody {
     pub name: String,
     pub block: Vec<RawExpr>,
+}
+
+/// One subcomponent method body/guard/contract token
+/// renaming (hierarchy flattening): the rename map and the
+/// pre/post token trees. The Lean mirror recomputes the
+/// post trees from the pre trees (`renameTokens`); reparse
+/// success is the encoder's, token identity is checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRename {
+    pub method: String,
+    pub rename: Vec<(String, String)>,
+    pub block_pre: Vec<RawToken>,
+    pub block_post: Vec<RawToken>,
+    pub guard_pre: Option<Vec<RawToken>>,
+    pub guard_post: Option<Vec<RawToken>>,
+    pub requires_pre: Option<Vec<RawToken>>,
+    pub requires_post: Option<Vec<RawToken>>,
+    pub ensures_pre: Option<Vec<RawToken>>,
+    pub ensures_post: Option<Vec<RawToken>>,
+}
+
+/// Inference inputs a body-local resolution depended on:
+/// struct-literal generic inference from field/rest value
+/// types, or enum-variant selection (qualified name if
+/// spelled, else search; `unit` = unit-variant search).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyInfer {
+    Struct {
+        name: String,
+        fields: Vec<(String, TyRes)>,
+        rest: Option<TyRes>,
+    },
+    Enum {
+        variant: String,
+        qualified: Option<String>,
+        unit: bool,
+    },
+}
+
+/// One body-local type-resolution decision during lowering
+/// (cast, struct literal, enum variant, associated const,
+/// let ascription): raw type shape, ambient substitution,
+/// inference inputs, and the resolved type (`None` = the
+/// resolution refused and lowering took the fallback).
+/// Deduplicated by equality; the Lean mirror recomputes
+/// inference + `resolveTy` for every site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyTySite {
+    pub kind: String,
+    pub ty: RawType,
+    pub subst_types: Vec<(String, TyRes)>,
+    pub subst_consts: Vec<(String, i64)>,
+    pub resolved: Option<TyRes>,
+    pub infer: Option<BodyInfer>,
+}
+
+/// One helper-call argument as lowering classified it:
+/// field alias (parameter type resolution outcome, `None`
+/// = refused/no parameter, unit recorded), local alias
+/// (no parameter resolution), or value (its type drives
+/// generic inference).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperArg {
+    FieldAlias(Option<TyRes>),
+    LocalAlias,
+    Val(TyRes),
+}
+
+/// One helper inlining's type-resolution decisions:
+/// parameter/return shapes, argument classification,
+/// turbofish const binds, ambient substitution, and the
+/// return + per-argument coercion resolution outcomes
+/// (`coerce_resolved` aligned with `args`; outer `None` =
+/// no coercion resolution for that argument). The Lean
+/// mirror replays alias resolution, generic inference in
+/// argument order, then return/coercion resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperTySite {
+    pub name: String,
+    pub params: Vec<RawType>,
+    pub ret: Option<RawType>,
+    pub args: Vec<HelperArg>,
+    pub turbo_consts: Vec<(String, i64)>,
+    pub subst_types: Vec<(String, TyRes)>,
+    pub subst_consts: Vec<(String, i64)>,
+    pub ret_resolved: Option<TyRes>,
+    pub coerce_resolved: Vec<Option<Option<TyRes>>>,
 }
 
 pub type EncResult<T> = Result<T, String>;
@@ -2000,6 +2095,8 @@ struct Component {
     /// Raw hierarchy inputs for bind-resolution
     /// re-derivation; `None` for a plain component.
     hierarchy: Option<RawHierarchy>,
+    /// Subcomponent token renamings for re-derivation.
+    renames: Vec<RawRename>,
 }
 
 pub struct Encoded {
@@ -2298,6 +2395,7 @@ fn parse_component(
             instance_substs: BTreeMap::new(),
             specs,
             hierarchy: None,
+            renames: Vec::new(),
         },
         world,
     ))
@@ -2665,6 +2763,7 @@ fn parse_hierarchy(
         methods.push(parse_method(m, cfg, &Subst::default(), world)?);
     }
     // Subcomponents.
+    let mut renames: Vec<RawRename> = Vec::new();
     let mut instance_substs: BTreeMap<String, Subst> = BTreeMap::new();
     for (inst, inner) in &instances {
         let (type_name, subst) = instance_subst(inner, files, cfg, world)?;
@@ -2707,6 +2806,17 @@ fn parse_hierarchy(
         for m in raw_methods {
             let mut method = parse_method(m, cfg, &subst, world)?;
             method.name = format!("{inst}__{}", method.name);
+            let toks = |b: &syn::Block| {
+                raw_tokens(quote::ToTokens::to_token_stream(b))
+            };
+            let etoks = |e: &Option<syn::Expr>| {
+                e.as_ref()
+                    .map(|e| raw_tokens(quote::ToTokens::to_token_stream(e)))
+            };
+            let block_pre = toks(&method.block);
+            let guard_pre = etoks(&method.guard);
+            let requires_pre = etoks(&method.requires);
+            let ensures_pre = etoks(&method.ensures);
             method.block = rename_block(&method.block, &rename)?;
             if let Some(g) = &method.guard {
                 method.guard = Some(rename_expr(g, &rename)?);
@@ -2717,6 +2827,21 @@ fn parse_hierarchy(
             if let Some(e) = &method.ensures {
                 method.ensures = Some(rename_expr(e, &rename)?);
             }
+            renames.push(RawRename {
+                method: method.name.clone(),
+                rename: rename
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                block_pre,
+                block_post: toks(&method.block),
+                guard_pre,
+                guard_post: etoks(&method.guard),
+                requires_pre,
+                requires_post: etoks(&method.requires),
+                ensures_pre,
+                ensures_post: etoks(&method.ensures),
+            });
             methods.push(method);
         }
         fields.extend(sub_fields);
@@ -2933,6 +3058,7 @@ fn parse_hierarchy(
                 .map(raw_construct_stmt)
                 .collect(),
         }),
+        renames,
     })
 }
 
@@ -5381,11 +5507,60 @@ struct Lower<'a> {
     /// inlined into it): an unbounded loop inside refuses
     /// by name against the innermost total context.
     total_context: Vec<String>,
+    /// Body-local / helper type-resolution sites for the
+    /// Lean re-derivation (deduplicated on record).
+    body_sites: Vec<BodyTySite>,
+    helper_sites: Vec<HelperTySite>,
 }
 
 impl<'a> Lower<'a> {
     fn shape(&mut self, s: &str) {
         self.shapes.insert(s.to_string());
+    }
+
+    fn subst_snapshot(
+        subst: &Subst,
+    ) -> (Vec<(String, TyRes)>, Vec<(String, i64)>) {
+        (
+            subst
+                .types
+                .iter()
+                .map(|(k, v)| (k.clone(), ty_res(v)))
+                .collect(),
+            subst
+                .consts
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+        )
+    }
+
+    fn record_body_site(
+        &mut self,
+        kind: &str,
+        ty: &syn::Type,
+        subst: &Subst,
+        resolved: Option<&Ty>,
+        infer: Option<BodyInfer>,
+    ) {
+        let (subst_types, subst_consts) = Self::subst_snapshot(subst);
+        let site = BodyTySite {
+            kind: kind.into(),
+            ty: raw_type(ty),
+            subst_types,
+            subst_consts,
+            resolved: resolved.map(ty_res),
+            infer,
+        };
+        if !self.body_sites.contains(&site) {
+            self.body_sites.push(site);
+        }
+    }
+
+    fn record_helper_site(&mut self, site: HelperTySite) {
+        if !self.helper_sites.contains(&site) {
+            self.helper_sites.push(site);
+        }
     }
 
     fn oblig(&mut self, class: &str, cond: &Expr, violation: Expr) {
@@ -7013,7 +7188,16 @@ impl<'a> Lower<'a> {
                 self.shape("cast");
                 // Enum discriminant cast.
                 let v = self.expr(&c.expr, cond)?;
-                let target = resolve_ty(&c.ty, self.cfg, &self.subst, self.world)?;
+                let target_res =
+                    resolve_ty(&c.ty, self.cfg, &self.subst, self.world);
+                self.record_body_site(
+                    "cast",
+                    &c.ty,
+                    &self.subst.clone(),
+                    target_res.as_ref().ok(),
+                    None,
+                );
+                let target = target_res?;
                 match (&v.ty, &target) {
                     (Ty::Enum(_, _), Ty::Int { width, .. }) => Ok(Val::scalar(
                         target.clone(),
@@ -7344,12 +7528,21 @@ impl<'a> Lower<'a> {
                     .enumerate()
                     .find(|(_, (n, ts))| n == &last && ts.is_empty())
                 {
-                    let ty = resolve_ty(
-                        &syn::parse_str::<syn::Type>(ename).unwrap(),
-                        self.cfg,
-                        &self.subst,
-                        self.world,
-                    )?;
+                    let ety = syn::parse_str::<syn::Type>(ename).unwrap();
+                    let ty_res =
+                        resolve_ty(&ety, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "enum-unit",
+                        &ety,
+                        &self.subst.clone(),
+                        ty_res.as_ref().ok(),
+                        Some(BodyInfer::Enum {
+                            variant: last.clone(),
+                            qualified: None,
+                            unit: true,
+                        }),
+                    );
+                    let ty = ty_res?;
                     return Ok(self.enum_val(ty, vi, Vec::new()));
                 }
             }
@@ -7382,6 +7575,15 @@ impl<'a> Lower<'a> {
                 });
             if let Some(ty) = tp_ty {
                 self.shape("associated-const");
+                let pty =
+                    syn::parse_str::<syn::Type>(&tp_name).unwrap();
+                self.record_body_site(
+                    "assoc-const",
+                    &pty,
+                    &self.subst.clone(),
+                    Some(&ty),
+                    None,
+                );
                 return Ok(Val::zero(ty));
             }
         }
@@ -7395,12 +7597,22 @@ impl<'a> Lower<'a> {
                     .enumerate()
                     .find(|(_, (n, _))| n == &last)
                 {
-                    let ty = resolve_ty(
-                        &syn::parse_str::<syn::Type>(ename).unwrap(),
-                        self.cfg,
-                        &self.subst,
-                        self.world,
-                    )?;
+                    let ety =
+                        syn::parse_str::<syn::Type>(ename).unwrap();
+                    let ty_res =
+                        resolve_ty(&ety, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "enum-unit",
+                        &ety,
+                        &self.subst.clone(),
+                        ty_res.as_ref().ok(),
+                        Some(BodyInfer::Enum {
+                            variant: last.clone(),
+                            qualified: Some(ename.clone()),
+                            unit: true,
+                        }),
+                    );
+                    let ty = ty_res?;
                     return Ok(self.enum_val(ty, vi, Vec::new()));
                 }
             }
@@ -7814,15 +8026,26 @@ impl<'a> Lower<'a> {
         }
         // Resolve struct type (generic args from path, else
         // inferred from field values above).
-        let ty = resolve_ty(
-            &syn::Type::Path(syn::TypePath {
-                qself: None,
-                path: s.path.clone(),
+        let sty = syn::Type::Path(syn::TypePath {
+            qself: None,
+            path: s.path.clone(),
+        });
+        let sty_res = resolve_ty(&sty, self.cfg, &subst, self.world);
+        self.record_body_site(
+            "struct-literal",
+            &sty,
+            &self.subst.clone(),
+            sty_res.as_ref().ok(),
+            Some(BodyInfer::Struct {
+                name: name.clone(),
+                fields: field_vals
+                    .iter()
+                    .map(|(n, v)| (n.clone(), ty_res(&v.ty)))
+                    .collect(),
+                rest: rest_base.as_ref().map(|b| ty_res(&b.ty)),
             }),
-            self.cfg,
-            &subst,
-            self.world,
-        )?;
+        );
+        let ty = sty_res?;
         let fields = match &ty {
             Ty::Struct(_, fs) => fs.clone(),
             _ => return err(format!("struct literal {name} is not a struct type")),
@@ -9277,6 +9500,8 @@ impl<'a> Lower<'a> {
                     action_call_constraints: BTreeMap::new(),
                     action_loops: BTreeMap::new(),
                     total_context: Vec::new(),
+                    body_sites: Vec::new(),
+                    helper_sites: Vec::new(),
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -9594,12 +9819,26 @@ impl<'a> Lower<'a> {
                     def.variants.iter().enumerate().find(|(_, (n, _))| n == &last)
                 {
                     self.shape("enum-value");
-                    let ty = resolve_ty(
-                        &syn::parse_str::<syn::Type>(&ename).unwrap(),
-                        self.cfg,
-                        &self.subst,
-                        self.world,
-                    )?;
+                    let ety =
+                        syn::parse_str::<syn::Type>(&ename).unwrap();
+                    let ty_res =
+                        resolve_ty(&ety, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "enum-value",
+                        &ety,
+                        &self.subst.clone(),
+                        ty_res.as_ref().ok(),
+                        Some(BodyInfer::Enum {
+                            variant: last.clone(),
+                            qualified: if segs.len() >= 2 {
+                                Some(ename.clone())
+                            } else {
+                                None
+                            },
+                            unit: false,
+                        }),
+                    );
+                    let ty = ty_res?;
                     let mut payload = Vec::new();
                     for a in &arg_exprs {
                         payload.push(self.expr(a, cond)?);
@@ -9708,11 +9947,15 @@ impl<'a> Lower<'a> {
             Alias(String, Ty),
         }
         let mut binds: Vec<ArgBind> = Vec::new();
+        let mut arg_kinds: Vec<HelperArg> = Vec::new();
+        let ambient = self.subst.clone();
+        let mut turbo_consts: Vec<(String, i64)> = Vec::new();
         let mut subst = self.subst.clone();
         if let Some(turbo) = &turbo {
             for (i, cp) in fdef.const_params.iter().enumerate() {
                 if let Some(v) = turbo.get(i) {
                     subst.consts.insert(cp.clone(), *v);
+                    turbo_consts.push((cp.clone(), *v));
                 }
             }
         }
@@ -9729,12 +9972,13 @@ impl<'a> Lower<'a> {
                 {
                     self.shape("helper-mut-field");
                     let prefix = self.slot_prefix(&field, elem);
-                    let ty = param_ty
-                        .as_ref()
-                        .and_then(|t| {
-                            resolve_ty(t, self.cfg, &subst, self.world).ok()
-                        })
-                        .unwrap_or(Ty::Unit);
+                    let resolved = param_ty.as_ref().and_then(|t| {
+                        resolve_ty(t, self.cfg, &subst, self.world).ok()
+                    });
+                    arg_kinds.push(HelperArg::FieldAlias(
+                        resolved.as_ref().map(ty_res),
+                    ));
+                    let ty = resolved.unwrap_or(Ty::Unit);
                     binds.push(ArgBind::Alias(prefix, ty));
                     continue;
                 }
@@ -9746,6 +9990,7 @@ impl<'a> Lower<'a> {
                             .get(&self.mangle(&id))
                             .cloned()
                             .unwrap_or(Ty::Unit);
+                        arg_kinds.push(HelperArg::LocalAlias);
                         binds.push(ArgBind::Alias(self.mangle(&id), ty));
                         continue;
                     }
@@ -9755,6 +10000,7 @@ impl<'a> Lower<'a> {
             if let Some(pt) = &param_ty {
                 infer_subst(pt, &v.ty, self.cfg, &mut subst, self.world);
             }
+            arg_kinds.push(HelperArg::Val(ty_res(&v.ty)));
             binds.push(ArgBind::Val(v));
         }
         if let Some(sv) = &self_val {
@@ -9763,10 +10009,38 @@ impl<'a> Lower<'a> {
             // collected from impls have no self arg entry.
             let _ = sv;
         }
-        let ret_ty = match &fdef.ret {
-            Some(t) => resolve_ty(t, self.cfg, &subst, self.world)?,
-            None => Ty::Unit,
+        let ret_res = match &fdef.ret {
+            Some(t) => resolve_ty(t, self.cfg, &subst, self.world),
+            None => Ok(Ty::Unit),
         };
+        // Coercion resolutions the bind loop below performs
+        // (same inputs: parameter shape + final substitution).
+        let coerce_resolved: Vec<Option<Option<TyRes>>> = binds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| match (b, fdef.args.get(i)) {
+                (ArgBind::Val(_), Some((_, pt))) => Some(
+                    resolve_ty(pt, self.cfg, &subst, self.world)
+                        .ok()
+                        .map(|t| ty_res(&t)),
+                ),
+                _ => None,
+            })
+            .collect();
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&ambient);
+        self.record_helper_site(HelperTySite {
+            name: fdef.name.clone(),
+            params: fdef.args.iter().map(|(_, t)| raw_type(t)).collect(),
+            ret: fdef.ret.as_ref().map(raw_type),
+            args: arg_kinds,
+            turbo_consts,
+            subst_types,
+            subst_consts,
+            ret_resolved: ret_res.as_ref().ok().map(ty_res),
+            coerce_resolved,
+        });
+        let ret_ty = ret_res?;
         self.call_counter += 1;
         let saved_prefix = self.prefix.clone();
         let saved_returned = self.returned.clone();
@@ -9918,9 +10192,16 @@ impl<'a> Lower<'a> {
                 let mut v = self.expr(&init.expr, cond)?;
                 // Type ascription coercion.
                 if let syn::Pat::Type(t) = &local.pat {
-                    if let Ok(pty) =
-                        resolve_ty(&t.ty, self.cfg, &self.subst, self.world)
-                    {
+                    let pty_res =
+                        resolve_ty(&t.ty, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "let-ascription",
+                        &t.ty,
+                        &self.subst.clone(),
+                        pty_res.as_ref().ok(),
+                        None,
+                    );
+                    if let Ok(pty) = pty_res {
                         if let Some(sort) = pty.scalar_sort() {
                             if v.ty.scalar_sort().is_some() {
                                 v = Val::scalar(
@@ -11858,6 +12139,8 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         action_call_constraints: BTreeMap::new(),
         action_loops: BTreeMap::new(),
         total_context: Vec::new(),
+        body_sites: Vec::new(),
+        helper_sites: Vec::new(),
     };
 
     // Plain config fields: specialized from config values;
@@ -12355,7 +12638,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     };
     // Scanner derivation exposure for the Lean mirror:
     // census + abstract ASTs + actual summaries/DAG.
-    let scanner_derivation = {
+    let mut scanner_derivation = {
         let fields: Vec<CensusField> = comp
             .fields
             .iter()
@@ -12556,6 +12839,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             hierarchy: comp.hierarchy.clone(),
+            renames: comp.renames.clone(),
+            // Filled after lowering below.
+            body_sites: Vec::new(),
+            helper_sites: Vec::new(),
         }
     };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
@@ -13019,6 +13306,8 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     }
 
     let mut caller_sites = lower.caller_site_records.clone();
+    scanner_derivation.body_sites = lower.body_sites.clone();
+    scanner_derivation.helper_sites = lower.helper_sites.clone();
     drop(lower);
     let mut contracts = contracts;
     let mut schedule_dag = schedule_dag;
