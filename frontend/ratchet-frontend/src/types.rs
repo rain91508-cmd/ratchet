@@ -53,6 +53,7 @@ impl ArrayLen {
 pub struct GenericStructInfo {
     pub params: Vec<(bool, String)>,
     pub defaults: Vec<Option<syn::Expr>>,
+    pub type_defaults: Vec<Option<syn::Type>>,
     pub is_enum: bool,
 }
 
@@ -577,6 +578,22 @@ pub fn resolve_type_with_generics(
                 .ok_or_else(|| "empty type path".to_string())?;
             let name = seg.ident.to_string();
             let key_name = map_name(&name);
+            if name == "CompHandle" {
+                // A handle is opaque (Rc<RefCell<T>>); the
+                // component may be foreign/generic and not in
+                // this model (e.g. CompHandle<BypassQueueCL<P,2>>
+                // in a single-file emit). Keep only its name.
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    for a in &ab.args {
+                        if let syn::GenericArgument::Type(syn::Type::Path(tp)) = a {
+                            if let Some(inner) = tp.path.segments.last() {
+                                return Ok(Ty::CompHandle(map_name(&inner.ident.to_string())));
+                            }
+                        }
+                    }
+                }
+                return Err("CompHandle needs a component type argument".to_string());
+            }
             let mut args: Vec<Ty> = Vec::new();
             let mut const_args: Vec<ArrayLen> = Vec::new();
             let mut ordered_args: Vec<(bool, Ty, ArrayLen)> = Vec::new();
@@ -781,6 +798,15 @@ pub fn resolve_type_with_generics(
                                         continue;
                                     }
                                 }
+                            } else if let Some(Some(dty)) = info.type_defaults.get(i) {
+                                // e.g. PacketBeat<T, P = ()> used
+                                // as PacketBeat<Bits<FROM>>.
+                                let ty = resolve_type_with_generics(
+                                    dty, consts, structs, enums, self_ty,
+                                    type_params, const_params, generic_structs,
+                                )?;
+                                ordered_args.push((false, ty, ArrayLen::Const(0)));
+                                continue;
                             }
                             return Err(format!(
                                 "generic struct `{name}` expects {} args, got {}",

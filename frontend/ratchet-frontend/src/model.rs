@@ -1410,6 +1410,67 @@ fn specialize_generic_structs(
 }
 
 
+/// Rewrite `Ty::Struct(original)` (a `Self` return/arg) to the
+/// specialized instantiation name, recursively. Without this,
+/// fallback wrappers write `*mut BypassQueueCL` (missing
+/// generics) instead of `*mut BypassQueueCL<FetchPkt, 2>`.
+fn rewrite_self_ty(ty: &Ty, original: &str, mangled: &str) -> Ty {
+    match ty {
+        Ty::Struct(n) if n == original => Ty::Struct(mangled.to_string()),
+        Ty::CompHandle(n) if n == original => Ty::CompHandle(mangled.to_string()),
+        Ty::Array(e, l) => Ty::Array(Box::new(rewrite_self_ty(e, original, mangled)), l.clone()),
+        Ty::Slice(e) => Ty::Slice(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Vec(e) => Ty::Vec(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::VecDeque(e) => Ty::VecDeque(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Box(e) => Ty::Box(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Option(e) => Ty::Option(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Pending(e) => Ty::Pending(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Next(e) => Ty::Next(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Poison(e) => Ty::Poison(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Probe(e) => Ty::Probe(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::Ref(e) => Ty::Ref(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::RefMut(e) => Ty::RefMut(Box::new(rewrite_self_ty(e, original, mangled))),
+        Ty::PendingBatch(e, l) => {
+            Ty::PendingBatch(Box::new(rewrite_self_ty(e, original, mangled)), l.clone())
+        }
+        Ty::Caller(a, r) => Ty::Caller(
+            Box::new(rewrite_self_ty(a, original, mangled)),
+            Box::new(rewrite_self_ty(r, original, mangled)),
+        ),
+        Ty::LatencyCaller(a, r) => Ty::LatencyCaller(
+            Box::new(rewrite_self_ty(a, original, mangled)),
+            Box::new(rewrite_self_ty(r, original, mangled)),
+        ),
+        Ty::Tuple(es) => Ty::Tuple(
+            es.iter()
+                .map(|e| rewrite_self_ty(e, original, mangled))
+                .collect(),
+        ),
+        Ty::StructInst(n, ts, cs) => Ty::StructInst(
+            n.clone(),
+            ts.iter()
+                .map(|t| rewrite_self_ty(t, original, mangled))
+                .collect(),
+            cs.clone(),
+        ),
+        Ty::EnumInst(n, ts) => Ty::EnumInst(
+            n.clone(),
+            ts.iter()
+                .map(|t| rewrite_self_ty(t, original, mangled))
+                .collect(),
+        ),
+        Ty::Result(a, b) => Ty::Result(
+            Box::new(rewrite_self_ty(a, original, mangled)),
+            Box::new(rewrite_self_ty(b, original, mangled)),
+        ),
+        Ty::HashMap(k, v) => Ty::HashMap(
+            Box::new(rewrite_self_ty(k, original, mangled)),
+            Box::new(rewrite_self_ty(v, original, mangled)),
+        ),
+        _ => ty.clone(),
+    }
+}
+
 fn specialize_plain_methods(
     structs: &BTreeMap<String, StructDef>,
     components: &BTreeMap<String, ComponentDef>,
@@ -1448,11 +1509,22 @@ fn specialize_plain_methods(
                 .map(|(n, t)| {
                     (
                         n.clone(),
-                        rewrite_ty_struct_insts(&subst_ty(t, &type_map, &const_map), structs),
+                        rewrite_self_ty(
+                            &rewrite_ty_struct_insts(
+                                &subst_ty(t, &type_map, &const_map),
+                                structs,
+                            ),
+                            &inst.comp_name,
+                            &inst.mangled,
+                        ),
                     )
                 })
                 .collect();
-            let ret = rewrite_ty_struct_insts(&subst_ty(&pm.ret, &type_map, &const_map), structs);
+            let ret = rewrite_self_ty(
+                &rewrite_ty_struct_insts(&subst_ty(&pm.ret, &type_map, &const_map), structs),
+                &inst.comp_name,
+                &inst.mangled,
+            );
             additions.push((
                 (inst.mangled.clone(), mname.clone()),
                 PlainMethodDef {
@@ -1763,15 +1835,18 @@ fn parse_model_inner(
         }
         let mut params = Vec::new();
         let mut defaults = Vec::new();
+        let mut type_defaults = Vec::new();
         for p in &s.generics.params {
             match p {
                 syn::GenericParam::Type(t) => {
                     params.push((false, t.ident.to_string()));
                     defaults.push(None);
+                    type_defaults.push(t.default.clone());
                 }
                 syn::GenericParam::Const(c) => {
                     params.push((true, c.ident.to_string()));
                     defaults.push(c.default.clone());
+                    type_defaults.push(None);
                 }
                 _ => {}
             }
@@ -1782,7 +1857,7 @@ fn parse_model_inner(
             .unwrap_or_else(|| s.ident.to_string());
         generic_structs.insert(
             key,
-            GenericStructInfo { params, defaults, is_enum: false },
+            GenericStructInfo { params, defaults, type_defaults, is_enum: false },
         );
     }
 
@@ -1976,22 +2051,25 @@ fn parse_model_inner(
             if is_generic {
                 let mut params = Vec::new();
                 let mut defaults = Vec::new();
+                let mut type_defaults = Vec::new();
                 for p in &e.generics.params {
                     match p {
                         syn::GenericParam::Type(t) => {
                             params.push((false, t.ident.to_string()));
                             defaults.push(None);
+                            type_defaults.push(t.default.clone());
                         }
                         syn::GenericParam::Const(c) => {
                             params.push((true, c.ident.to_string()));
                             defaults.push(c.default.clone());
+                            type_defaults.push(None);
                         }
                         _ => {}
                     }
                 }
                 generic_structs.insert(
                     name,
-                    GenericStructInfo { params, defaults, is_enum: true },
+                    GenericStructInfo { params, defaults, type_defaults, is_enum: true },
                 );
             }
         }

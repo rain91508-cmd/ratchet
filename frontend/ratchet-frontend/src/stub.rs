@@ -977,7 +977,11 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
                 }
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
@@ -1049,7 +1053,11 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
                 }
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
@@ -1893,7 +1901,9 @@ fn ty_has_missing(model: &Model, ty: &Ty) -> bool {
     match ty {
         Ty::Struct(n) => !model.structs.contains_key(n),
         Ty::Enum(n) => !model.enums.contains_key(n),
-        Ty::CompHandle(n) => !model.components.contains_key(n),
+        // Foreign component handle (single-file emit): the
+        // stub imports it from ratchet_stdlib; not missing.
+        Ty::CompHandle(_) => false,
         Ty::StructInst(n, ts, _) => {
             !model.structs.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
         }
@@ -2798,7 +2808,22 @@ fn emit_module_tree(
                         if first == "crate" {
                             let mut leaves = Vec::new();
                             use_tree_leaves(&u.tree, &mut leaves);
-                            if leaves.iter().any(|n| n != "*" && !model_has_name(model, n)) {
+                            let foreign: Vec<&String> = leaves
+                                .iter()
+                                .filter(|n| *n != "*" && !model_has_name(model, n))
+                                .collect();
+                            if !foreign.is_empty() {
+                                // Single-file emit of a stdlib
+                                // module: crate-root names not in
+                                // the model are foreign components
+                                // (e.g. BypassQueueCL); import
+                                // them from ratchet_stdlib.
+                                let names: Vec<&str> =
+                                    foreign.iter().map(|n| n.as_str()).collect();
+                                own.push_str(&format!(
+                                    "use ratchet_stdlib::{{{}}};\n\n",
+                                    names.join(", ")
+                                ));
                                 continue;
                             }
                         }
@@ -3009,7 +3034,11 @@ fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
