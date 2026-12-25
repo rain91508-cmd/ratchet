@@ -40,13 +40,22 @@ from the method call graph against the full world-fn
 inventory. Syn parsing itself (source text to raw shapes,
 macro token re-parse outcome) is differential-gated
 against rustc's own AST in the Rust suite
-(`tests/tier3_syn_parse.rs`). Remaining boundary, named:
-type-resolution success (payload types, the resolve-ok
-flags) and hierarchy bind resolution are inputs.
-Everything downstream of the raw shapes — classification,
-abstraction, metadata, closure, summaries, slot vis, DAG
-edges, ambiguity/cycle refusal, order — is recomputed
-here.
+(`tests/tier3_syn_parse.rs`). Type-resolution/hierarchy
+trust closure (2026-12-25): field payload types and
+method signature resolve-ok/resolved types are recomputed
+by `resolveTy` from the raw type shapes and the
+collection-order world definition inventory, and hierarchy
+bind resolution (instance discovery/substitution, the
+construct variable mapping, bind extraction and per-bind
+resolution into internal/forwarded maps) is recomputed
+from the raw top declarations and construct statements.
+Remaining boundary, named: subcomponent body token
+renaming/reparse and body-local type resolution in
+lowering are inputs. Everything downstream of the raw
+shapes — classification, abstraction, metadata, closure,
+payload/signature resolution, bind resolution, summaries,
+slot vis, DAG edges, ambiguity/cycle refusal, order — is
+recomputed here.
 -/
 
 namespace RatchetFormalLean.Scanner
@@ -897,6 +906,50 @@ inductive RawArg where
 
 end
 
+/-- Resolved value type (`Ty` in the encoder), binary
+cons-encoded so `decide` kernel-reduces. -/
+inductive TyRes where
+  | bool
+  | int (width : Nat) (signed bits : Bool)
+  | unit
+  | struct (name : String) (fields : TyRes)
+  | field (name : String) (ty : TyRes)
+  | tuple (elems : TyRes)
+  | array (elem : TyRes) (len : Nat)
+  | option (elem : TyRes)
+  | enum (name : String) (variants : TyRes)
+  | variant (name : String) (elems : TyRes)
+  | cons (head tail : TyRes)
+  | nil
+deriving DecidableEq, Repr
+
+/-- `Ty::describe`: the shape string bind resolution
+compares. Cons lists describe comma-joined. -/
+def describeTy : Nat → TyRes → String
+  | 0, _ => ""
+  | _ + 1, .bool => "bool"
+  | _ + 1, .int w signed bits =>
+      if bits then "Bits<" ++ toString w ++ ">"
+      else if signed then "i" ++ toString w
+      else "u" ++ toString w
+  | _ + 1, .unit => "()"
+  | _ + 1, .struct n _ => n
+  | fuel + 1, .field _ t => describeTy fuel t
+  | fuel + 1, .tuple elems => "(" ++ describeTy fuel elems ++ ")"
+  | fuel + 1, .array t n =>
+      "[" ++ describeTy fuel t ++ "; " ++ toString n ++ "]"
+  | fuel + 1, .option t => "Option<" ++ describeTy fuel t ++ ">"
+  | _ + 1, .enum n _ => n
+  | fuel + 1, .variant _ elems => "(" ++ describeTy fuel elems ++ ")"
+  | fuel + 1, .cons h t =>
+      describeTy fuel h ++
+        (match t with
+         | .cons _ _ => ", " ++ describeTy fuel t
+         | _ => "")
+  | _ + 1, .nil => ""
+
+def describe (t : TyRes) : String := describeTy 100 t
+
 structure RawFieldDecl where
   name : String
   attrs : List RawAttr
@@ -905,6 +958,7 @@ structure RawFieldDecl where
   configValue : Bool
   fieldLen : Option Nat
   substConsts : List (String × Int)
+  substTypes : List (String × TyRes)
 
 structure ConstEnv where
   cfgConsts : List (String × Int)
@@ -1297,6 +1351,12 @@ structure RawMethodDecl where
   retResolveOk : Bool
   guard : Raw
   block : Raw
+  sigArgTys : List RawTy
+  sigRetTy : Option RawTy
+  resolvedArgs : List TyRes
+  resolvedRet : TyRes
+  substTypes : List (String × TyRes)
+  substConsts : List (String × Int)
 
 /-- Top-level `rdy =` token pair (the guard scan in
 `parse_method` reads top-level tokens only). -/
@@ -1416,28 +1476,858 @@ def helperClosureOk (methods : List Method) (helpers : List Helper)
       (allHelpers.find? fun (n, _) => n == h.name).map Prod.snd
         == some h.args
 
+/-! ## Type-resolution trust: `resolve_ty` mirror
+
+Field payload types and method signature resolve-ok flags
+were the named payload boundary. `resolveTy` mirrors
+`resolve_ty` over the raw type shapes: substitution then
+config type parameters (single-segment paths), builtin
+scalars, `Bits<W>` width bounds, `Option`/`Poison`/`Const`
+transparency, and world struct/enum expansion with
+generic substitution (first definition of a name wins,
+from the collection-order inventory). `none` is a named
+refusal in the Rust encoder. -/
+
+structure RawStructDef where
+  name : String
+  params : List (String × String)
+  fields : List (String × RawTy)
+  tupleFields : Option (List RawTy)
+  typeDefaults : List (Option RawTy)
+  constDefaults : List (Option Raw)
+
+structure RawEnumDef where
+  name : String
+  params : List (String × String)
+  variants : List (String × List RawTy)
+  typeDefaults : List (Option RawTy)
+  constDefaults : List (Option Raw)
+
+structure RawInterfaceDef where
+  name : String
+  typeParams : List String
+  methods : List (String × List RawTy × RawTy)
+
+structure TypeEnv where
+  cfgTypes : List (String × Option RawTy)
+  structs : List RawStructDef
+  enums : List RawEnumDef
+  interfaces : List RawInterfaceDef
+
+def paramsOf (kind : String) (params : List (String × String)) :
+    List String :=
+  params.filterMap fun (k, n) => if k == kind then some n else none
+
+def consTyRes (items : List TyRes) : TyRes :=
+  items.foldr .cons .nil
+
+/-- Const generic argument values as `resolve_ty` collects
+them: const expressions const-evaluate; a single-segment
+type path names a substitution/config const (world consts
+and bool config do not count here). -/
+def constArgsOf (env : ConstEnv) (sc : List (String × Int)) :
+    List RawArg → List Int
+  | [] => []
+  | .constArg e :: rest =>
+      (match constEval env sc 64 e with
+       | some v => [v]
+       | none => []) ++ constArgsOf env sc rest
+  | .typeArg (.path [id] _) :: rest =>
+      (match sc.lookup id with
+       | some v => [v]
+       | none =>
+           match env.cfgConsts.lookup id with
+           | some v => [v]
+           | none => []) ++ constArgsOf env sc rest
+  | _ :: rest => constArgsOf env sc rest
+
+/-- Const parameter binds as `resolve_ty` collects them:
+provided values in order; an omitted trailing argument
+with a declared default (angle-bracketed instantiation
+only) const-evaluates against the binds so far, and a
+failed evaluation binds nothing. -/
+def constBinds (env : ConstEnv) (sc : List (String × Int))
+    (hasAngle : Bool) :
+    List String → List Int → List (Option Raw) →
+      List (String × Int) → List (String × Int)
+  | [], _, _, acc => acc
+  | p :: ps, v :: vs, _ :: ds, acc =>
+      constBinds env sc hasAngle ps vs ds ((p, v) :: acc)
+  | p :: ps, [], (some d) :: ds, acc =>
+      if hasAngle then
+        match constEval env (acc ++ sc) 64 d with
+        | some v => constBinds env sc hasAngle ps [] ds ((p, v) :: acc)
+        | none => constBinds env sc hasAngle ps [] ds acc
+      else constBinds env sc hasAngle ps [] ds acc
+  | _ :: ps, vs, _ :: ds, acc =>
+      constBinds env sc hasAngle ps vs ds acc
+  | _ :: ps, v :: vs, [], acc =>
+      constBinds env sc hasAngle ps vs [] acc
+  | _ :: ps, [], [], acc =>
+      constBinds env sc hasAngle ps [] [] acc
+
+def intTyOf : String → Option TyRes
+  | "bool" => some .bool
+  | "u8" => some (.int 8 false false)
+  | "i8" => some (.int 8 true false)
+  | "u16" => some (.int 16 false false)
+  | "i16" => some (.int 16 true false)
+  | "u32" => some (.int 32 false false)
+  | "i32" => some (.int 32 true false)
+  | "u64" => some (.int 64 false false)
+  | "usize" => some (.int 64 false false)
+  | "i64" => some (.int 64 true false)
+  | "isize" => some (.int 64 true false)
+  | "u128" => some (.int 128 false false)
+  | "i128" => some (.int 128 true false)
+  | _ => none
+
+/-- `resolve_ty`. Fuel bounds struct/enum/config-param
+expansion depth; corpus payloads nest far below it, and
+exhaustion refuses (`none`) rather than diverging. List
+resolution folds inside the single fuel function so
+kernel `decide` reduces (mutual/where auxiliaries compile
+through well-founded recursion and block it). -/
+def resolveTy (env : ConstEnv) (tenv : TypeEnv) :
+    Nat → List (String × TyRes) → List (String × Int) →
+      RawTy → Option TyRes
+  | 0, _, _, _ => none
+  | fuel + 1, st, sc, .reference e => resolveTy env tenv fuel st sc e
+  | fuel + 1, st, sc, .paren e => resolveTy env tenv fuel st sc e
+  | fuel + 1, st, sc, .group e => resolveTy env tenv fuel st sc e
+  | fuel + 1, st, sc, .tuple elems =>
+      if elems.isEmpty then some .unit
+      else (elems.foldl (fun acc t => acc.bind fun rs =>
+          (resolveTy env tenv fuel st sc t).map (rs ++ [.]))
+        (some [])).map fun ts => .tuple (consTyRes ts)
+  | fuel + 1, st, sc, .array elem len =>
+      (constEval env sc 64 len).bind fun n =>
+        if n < 0 then none
+        else (resolveTy env tenv fuel st sc elem).map fun t =>
+          .array t n.toNat
+  | fuel + 1, st, sc, .path segments args =>
+      match segments.getLast? with
+      | none => none
+      | some name =>
+          if segments.length == 1 &&
+              (st.lookup name).isSome then
+            st.lookup name
+          else if segments.length == 1 &&
+              (tenv.cfgTypes.lookup name).isSome then
+            match tenv.cfgTypes.lookup name with
+            | some (some raw) => resolveTy env tenv fuel st sc raw
+            | _ => none
+          else
+            let typeArgs := args.filterMap fun a => match a with
+              | .typeArg t => some t
+              | _ => none
+            let constArgs := constArgsOf env sc args
+            let hasAngle := !args.isEmpty
+            match intTyOf name with
+            | some t => some t
+            | none =>
+                if name == "Bits" then
+                  constArgs.head?.bind fun w =>
+                    if 1 <= w && w <= 128 then
+                      some (.int w.toNat false true)
+                    else none
+                else if name == "Option" then
+                  typeArgs.head?.bind fun t =>
+                    (resolveTy env tenv fuel st sc t).map .option
+                else if name == "Poison" || name == "Const" then
+                  typeArgs.head?.bind fun t =>
+                    resolveTy env tenv fuel st sc t
+                else
+                  match tenv.structs.find?
+                      (fun d => d.name == name) with
+                  | some defn =>
+                      (((paramsOf "type" defn.params).foldl
+                          (fun state p => match state with
+                            | (t :: ts, _ :: ds, some acc) =>
+                                (ts, ds, (resolveTy env tenv fuel
+                                    st sc t).map (fun r => (p, r) :: acc))
+                            | ([], (some d) :: ds, some acc) =>
+                                if hasAngle then
+                                  ([], ds, (resolveTy env tenv fuel
+                                      (acc ++ st) sc d).map
+                                    (fun r => (p, r) :: acc))
+                                else ([], ds, some acc)
+                            | (ts, _ :: ds, some acc) => (ts, ds, some acc)
+                            | (t :: ts, [], some acc) =>
+                                (ts, [], (resolveTy env tenv fuel
+                                    st sc t).map (fun r => (p, r) :: acc))
+                            | ([], [], some acc) => ([], [], some acc)
+                            | (ts, ds, none) => (ts, ds, none))
+                          (typeArgs, defn.typeDefaults, some [])).2.2).bind fun newSt =>
+                        let st' := newSt ++ st
+                        let sc' := constBinds env sc hasAngle
+                          (paramsOf "const" defn.params)
+                            constArgs defn.constDefaults [] ++ sc
+                        match defn.tupleFields with
+                        | some tfs =>
+                            (tfs.foldl (fun acc t =>
+                                acc.bind fun rs =>
+                                  (resolveTy env tenv fuel
+                                      st' sc' t).map (rs ++ [.]))
+                              (some [])).map fun ts =>
+                                .tuple (consTyRes ts)
+                        | none =>
+                            (defn.fields.foldl (fun acc (n, t) =>
+                                acc.bind fun rs =>
+                                  (resolveTy env tenv fuel
+                                      st' sc' t).map
+                                    (fun r => rs ++
+                                      [TyRes.field n r]))
+                              (some [])).map fun fs =>
+                                .struct name (consTyRes fs)
+                  | none =>
+                      match tenv.enums.find?
+                          (fun d => d.name == name) with
+                      | some defn =>
+                          (((paramsOf "type" defn.params).foldl
+                              (fun state p => match state with
+                                | (t :: ts, _ :: ds, some acc) =>
+                                    (ts, ds, (resolveTy env tenv fuel
+                                        st sc t).map (fun r => (p, r) :: acc))
+                                | ([], (some d) :: ds, some acc) =>
+                                    if hasAngle then
+                                      ([], ds, (resolveTy env tenv fuel
+                                          (acc ++ st) sc d).map
+                                        (fun r => (p, r) :: acc))
+                                    else ([], ds, some acc)
+                                | (ts, _ :: ds, some acc) => (ts, ds, some acc)
+                                | (t :: ts, [], some acc) =>
+                                    (ts, [], (resolveTy env tenv fuel
+                                        st sc t).map (fun r => (p, r) :: acc))
+                                | ([], [], some acc) => ([], [], some acc)
+                                | (ts, ds, none) => (ts, ds, none))
+                              (typeArgs, defn.typeDefaults, some [])).2.2).bind
+                            fun newSt =>
+                              let st' := newSt ++ st
+                              let sc' := constBinds env sc hasAngle
+                                (paramsOf "const" defn.params)
+                                  constArgs defn.constDefaults [] ++ sc
+                              (defn.variants.foldl
+                                  (fun acc (n, ts) =>
+                                    acc.bind fun vs =>
+                                      (ts.foldl (fun acc2 t =>
+                                          acc2.bind fun rs =>
+                                            (resolveTy env tenv
+                                                fuel st' sc' t).map
+                                              (rs ++ [.]))
+                                        (some [])).map fun rs =>
+                                          vs ++ [TyRes.variant n
+                                            (consTyRes rs)])
+                                (some [])).map fun vs =>
+                                  .enum name (consTyRes vs)
+                      | none => none
+  | _ + 1, _, _, .other _ => none
+
+def resolveTyTop (env : ConstEnv) (tenv : TypeEnv)
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (ty : RawTy) : Option TyRes :=
+  resolveTy env tenv 100 st sc ty
+
+/-- CamelCase of a snake_case method name
+(`contract_arg_ret` marker matching). -/
+def camelGo : List Char → Bool → String
+  | [], _ => ""
+  | '_' :: cs, _ => camelGo cs true
+  | c :: cs, cap =>
+      String.singleton (if cap then c.toUpper else c) ++
+        camelGo cs false
+
+def camelName (m : String) : String := camelGo m.toList true
+
+/-- Interface selection: first definition wins, then
+BTreeMap (name-sorted) iteration order. -/
+def selectedInterfaces (tenv : TypeEnv) : List RawInterfaceDef :=
+  sortBy (fun a b => a.name <= b.name)
+    (tenv.interfaces.foldl
+      (fun acc d =>
+        if acc.any (fun e => e.name == d.name) then acc
+        else acc ++ [d]) [])
+
+/-- `contract_arg_ret`: first matching interface method
+decides; a resolve failure there refuses, it does not
+fall through to a later match. Outer `none` = no match
+yet, `some none` = matched but refused. -/
+def contractSearchMethods (env : ConstEnv) (tenv : TypeEnv)
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (segs : List String) (markerArgs : List RawTy)
+    (iname : String) (tparams : List String) :
+    List (String × List RawTy × RawTy) →
+      Option (Option (TyRes × TyRes))
+  | [] => none
+  | (mname, margs, mret) :: rest =>
+      let last := segs.getLast?.getD ""
+      if last == iname ++ camelName mname ||
+          (segs.length >= 2 && last == camelName mname) then
+        some (((tparams.foldl
+            (fun state p => match state with
+              | (t :: ts, some acc) =>
+                  (ts, (resolveTyTop env tenv st sc t).map
+                    (fun r => (p, r) :: acc))
+              | ([], acc) => ([], acc)
+              | (ts, none) => (ts, none))
+            (markerArgs, some [])).2).bind fun newSt =>
+          let st' := newSt ++ st
+          let arg : Option TyRes := match margs with
+            | [] => some .unit
+            | [a] => resolveTyTop env tenv st' sc a
+            | _ =>
+                (margs.foldl (fun acc t => acc.bind fun rs =>
+                    (resolveTyTop env tenv st' sc t).map
+                      (rs ++ [.]))
+                  (some [])).map fun ts => .tuple (consTyRes ts)
+          arg.bind fun a =>
+            (resolveTyTop env tenv st' sc mret).map fun r => (a, r))
+      else
+        contractSearchMethods env tenv st sc segs markerArgs
+          iname tparams rest
+
+def contractSearch (env : ConstEnv) (tenv : TypeEnv)
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (segs : List String) (markerArgs : List RawTy) :
+    List RawInterfaceDef → Option (TyRes × TyRes)
+  | [] => none
+  | d :: rest =>
+      match contractSearchMethods env tenv st sc segs markerArgs
+          d.name d.typeParams d.methods with
+      | some r => r
+      | none => contractSearch env tenv st sc segs markerArgs rest
+
+def contractArgRet (env : ConstEnv) (tenv : TypeEnv)
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (marker : RawTy) : Option (TyRes × TyRes) :=
+  match marker with
+  | .path segs _ =>
+      let markerArgs := match genericParts marker with
+        | some (_, tys, _) => tys
+        | none => []
+      contractSearch env tenv st sc segs markerArgs
+        (selectedInterfaces tenv)
+  | _ => none
+
+/-- Field payload derivation (`parse_field` branches):
+state/ghost/plain resolve the declared type; pending/
+batch resolve the payload argument (unit when absent);
+next/probe resolve the inner argument; caller resolves
+arg/ret (unit when absent, interface-derived for
+`ContractCaller`). Refusal shapes are `none`, as in
+`classifyField`. -/
+def deriveFieldPayloads (env : ConstEnv) (tenv : TypeEnv)
+    (raw : RawFieldDecl) : Option (List TyRes) :=
+  let (klass, _, _) :=
+    raw.attrs.foldl classStep ("plain", none, false)
+  let st := raw.substTypes
+  let sc := raw.substConsts
+  match klass with
+  | "state" =>
+      (resolveTyTop env tenv st sc raw.ty).map fun t => [t]
+  | "pending" =>
+      (familyOf env raw).bind fun (inner, _) =>
+        (genericParts inner).bind fun (outer, tys, _) =>
+          if outer == "Pending" || outer == "PendingBatch" then
+            match tys.head? with
+            | some t =>
+                (resolveTyTop env tenv st sc t).map fun r => [r]
+            | none => some [.unit]
+          else none
+  | "next" =>
+      (genericParts raw.ty).bind fun (outer, tys, _) =>
+        if outer == "Next" then
+          tys.head?.bind fun t =>
+            (resolveTyTop env tenv st sc t).map fun r => [r]
+        else none
+  | "caller" =>
+      (familyOf env raw).bind fun (inner, _) =>
+        (genericParts inner).bind fun (outer, tys, _) =>
+          if outer == "ContractCaller" then
+            tys.head?.bind fun marker =>
+              (contractArgRet env tenv st sc marker).map
+                fun (a, r) => [a, r]
+          else if outer == "Caller" then
+            let arg : Option TyRes := match tys.head? with
+              | some t => resolveTyTop env tenv st sc t
+              | none => some .unit
+            let ret : Option TyRes := match tys[1]? with
+              | some t => resolveTyTop env tenv st sc t
+              | none => some .unit
+            arg.bind fun a => ret.map fun r => [a, r]
+          else none
+  | "ghost" =>
+      (resolveTyTop env tenv st sc raw.ty).map fun t => [t]
+  | "probe" =>
+      (genericParts raw.ty).bind fun (outer, tys, _) =>
+        if outer == "Probe" then
+          tys.head?.bind fun t =>
+            (resolveTyTop env tenv st sc t).map fun r => [r]
+        else none
+  | _ =>
+      if raw.configValue then
+        (resolveTyTop env tenv st sc raw.ty).map fun t => [t]
+      else none
+
+def fieldPayloadsOk (env : ConstEnv) (tenv : TypeEnv)
+    (rawFields : List RawFieldDecl)
+    (payloads : List (List TyRes)) : Bool :=
+  rawFields.length == payloads.length &&
+    (rawFields.zip payloads).all fun (raw, ps) =>
+      deriveFieldPayloads env tenv raw == some ps
+
+/-- Signature resolve re-derivation: family parameter
+skipped, every other arg/return resolves to the recorded
+type with resolve-ok set, or refuses with resolve-ok
+clear, unit recorded, plain kind only. -/
+def sigArgsOk (env : ConstEnv) (tenv : TypeEnv)
+    (raw : RawMethodDecl) (kind : MethodKind) :
+    Bool → List (String × Option Bool) → List RawTy →
+      List TyRes → Bool
+  | _, [], [], [] => true
+  | true, (_, ok) :: rest, _ :: tys, actual =>
+      ok == none &&
+        sigArgsOk env tenv raw kind false rest tys actual
+  | false, (_, ok) :: rest, ty :: tys, a :: actual =>
+      (match resolveTyTop env tenv raw.substTypes
+          raw.substConsts ty with
+       | some r => ok == some true && r == a
+       | none => ok == some false && a == .unit && kind == .plain) &&
+        sigArgsOk env tenv raw kind false rest tys actual
+  | _, _, _, _ => false
+
+def methodSigOk (env : ConstEnv) (tenv : TypeEnv)
+    (raw : RawMethodDecl) (_m : Method) : Bool :=
+  let (kind, family, _, _) :=
+    raw.attrs.foldl methodMetaStep (.plain, false, none, false)
+  sigArgsOk env tenv raw kind family raw.sigArgs raw.sigArgTys
+      raw.resolvedArgs &&
+    (match raw.sigRetTy with
+     | none => raw.retResolveOk && raw.resolvedRet == .unit
+     | some ty =>
+         match resolveTyTop env tenv raw.substTypes
+             raw.substConsts ty with
+         | some r => raw.retResolveOk && r == raw.resolvedRet
+         | none =>
+             !raw.retResolveOk && raw.resolvedRet == .unit &&
+               kind == .plain)
+
+/-! ## Hierarchy bind-resolution trust
+
+Bind resolution was the remaining hierarchy input:
+instance discovery from the top declarations, instance
+generic substitution, the `construct()` variable mapping
+(`cl_new` positional args, top variable), bind-call
+extraction, and per-bind resolution (target instance,
+callee existence/kind, caller field, arg/return shape by
+`describe`, family agreement, internal-vs-forwarded
+classification, duplicate refusal) are recomputed here
+from the raw shapes. Subcomponent body token renaming
+remains an input, named in the ELAB addendum. -/
+
+inductive RawConstructStmt where
+  | local (pat : Option String) (init : Option Raw)
+      (hasClNew : Bool)
+  | expr (e : Raw)
+  | other (kind : String)
+
+structure RawHierarchy where
+  component : String
+  topFields : List RawFieldDecl
+  instances : List (String × RawTy)
+  construct : List RawConstructStmt
+
+/-- Structural equality on raw type shapes (nested-list
+`DecidableEq` deriving does not apply to the mutual
+`RawTy`/`RawArg`). -/
+def rawTyEq : Nat → RawTy → RawTy → Bool
+  | 0, _, _ => false
+  | fuel + 1, .path segs args, .path segs' args' =>
+      segs == segs' && rawArgsEq fuel args args'
+  | fuel + 1, .array e len, .array e' len' =>
+      rawTyEq fuel e e' && len == len'
+  | fuel + 1, .tuple es, .tuple es' => rawTysEq fuel es es'
+  | fuel + 1, .reference e, .reference e' => rawTyEq fuel e e'
+  | fuel + 1, .paren e, .paren e' => rawTyEq fuel e e'
+  | fuel + 1, .group e, .group e' => rawTyEq fuel e e'
+  | _ + 1, .other k, .other k' => k == k'
+  | _ + 1, _, _ => false
+where
+  rawTysEq : Nat → List RawTy → List RawTy → Bool
+    | _, [], [] => true
+    | fuel, t :: ts, t' :: ts' =>
+        rawTyEq fuel t t' && rawTysEq fuel ts ts'
+    | _, _, _ => false
+  rawArgsEq : Nat → List RawArg → List RawArg → Bool
+    | _, [], [] => true
+    | fuel, .typeArg t :: rest, .typeArg t' :: rest' =>
+        rawTyEq fuel t t' && rawArgsEq fuel rest rest'
+    | fuel, .constArg e :: rest, .constArg e' :: rest' =>
+        e == e' && rawArgsEq fuel rest rest'
+    | fuel, .otherArg k :: rest, .otherArg k' :: rest' =>
+        k == k' && rawArgsEq fuel rest rest'
+    | _, _, _ => false
+
+def instancesEq (a b : List (String × RawTy)) : Bool :=
+  a.length == b.length &&
+    (a.zip b).all fun ((n, t), (n', t')) =>
+      n == n' && rawTyEq 100 t t'
+
+/-- Instance discovery: a top field whose type text
+contains `CompHandle` must be `CompHandle<Inner>`. -/
+def deriveInstances :
+    List RawFieldDecl → Option (List (String × RawTy))
+  | [] => some []
+  | f :: rest =>
+      if containsSub f.tyText "CompHandle" then
+        (genericParts f.ty).bind fun (outer, tys, _) =>
+          if outer == "CompHandle" then
+            tys.head?.bind fun inner =>
+              (deriveInstances rest).map ((f.name, inner) :: .)
+          else none
+      else deriveInstances rest
+
+/-- Instance generic substitution (`instance_subst`):
+positional over the struct generic parameters; type
+arguments resolve under the empty substitution (config
+type parameters still apply), const arguments
+const-evaluate or name a config const. -/
+def instanceSubstFold (env : ConstEnv) (tenv : TypeEnv) :
+    List (String × String) → List RawArg →
+      List (String × TyRes) × List (String × Int) →
+        Option (List (String × TyRes) × List (String × Int))
+  | [], _, acc => some acc
+  | _ :: _, [], acc => some acc
+  | (kind, p) :: ps, a :: args, acc =>
+      match kind, a with
+      | "type", .typeArg t =>
+          (resolveTyTop env tenv [] [] t).bind fun r =>
+            instanceSubstFold env tenv ps args ((p, r) :: acc.1, acc.2)
+      | "type", _ => instanceSubstFold env tenv ps args acc
+      | "const", .constArg e =>
+          (constEval env [] 64 e).bind fun v =>
+            instanceSubstFold env tenv ps args (acc.1, (p, v) :: acc.2)
+      | "const", .typeArg t =>
+          (env.cfgConsts.lookup (renderTy t)).bind fun v =>
+            instanceSubstFold env tenv ps args (acc.1, (p, v) :: acc.2)
+      | "const", _ => none
+      | _, _ => instanceSubstFold env tenv ps args acc
+
+def instanceSubst (env : ConstEnv) (tenv : TypeEnv)
+    (inner : RawTy) :
+    Option (List (String × TyRes) × List (String × Int)) :=
+  (genericParts inner).bind fun (typeName, _, _) =>
+    (tenv.structs.find? (fun d => d.name == typeName)).bind
+      fun defn =>
+        let args := match inner with
+          | .path _ args => args
+          | _ => []
+        instanceSubstFold env tenv defn.params args ([], [])
+
+def sortSubstTypes (st : List (String × TyRes)) :
+    List (String × TyRes) :=
+  sortBy (fun a b => a.1 <= b.1) st
+
+def sortSubstConsts (sc : List (String × Int)) :
+    List (String × Int) :=
+  sortBy (fun a b => a.1 <= b.1) sc
+
+/-- Expected substitution for a flattened field/method
+name: the instance substitution under its `inst__`
+prefix, empty otherwise. -/
+def expectedSubst (env : ConstEnv) (tenv : TypeEnv)
+    (hier : RawHierarchy) (name : String) :
+    Option (List (String × TyRes) × List (String × Int)) :=
+  match hier.instances.find? (fun (inst, _) =>
+      isPrefixChars (inst ++ "__").toList name.toList) with
+  | some (_, inner) => instanceSubst env tenv inner
+  | none => some ([], [])
+
+def substConsistencyOk (env : ConstEnv) (tenv : TypeEnv)
+    (hier : RawHierarchy) (rawFields : List RawFieldDecl)
+    (rawBodies : List RawMethodDecl) : Bool :=
+  rawFields.all (fun f =>
+    match expectedSubst env tenv hier f.name with
+    | some (st, sc) =>
+        sortSubstTypes f.substTypes == sortSubstTypes st &&
+          sortSubstConsts f.substConsts == sortSubstConsts sc
+    | none => false) &&
+  rawBodies.all (fun m =>
+    match expectedSubst env tenv hier m.name with
+    | some (st, sc) =>
+        sortSubstTypes m.substTypes == sortSubstTypes st &&
+          sortSubstConsts m.substConsts == sortSubstConsts sc
+    | none => false)
+
+/-- One extracted bind call: caller var/field, target var,
+callee method (`_ref` suffix stripped). -/
+def stripRefSuffix (s : String) : String :=
+  if isPrefixChars "_ref".toList (s.toList.drop (s.length - 4)) &&
+      s.length >= 4 then
+    String.ofList (s.toList.take (s.length - 4))
+  else s
+
+def callerPlace : Raw → Option (String × String)
+  | .reference e => callerPlace e
+  | .paren e => callerPlace e
+  | .field base member named =>
+      if !named then none
+      else
+        match base with
+        | .methodCall _ receiver _ =>
+            match receiver with
+            | .path segs _ => some (lastSeg segs, member)
+            | _ => none
+        | .path segs _ => some (lastSeg segs, member)
+        | _ => none
+  | _ => none
+
+def bindTargetVar : Raw → Option String
+  | .reference (.path segs _) => some (lastSeg segs)
+  | .path segs _ => some (lastSeg segs)
+  | _ => none
+
+def bindMethod : Raw → Option String
+  | .call (.path segs _) _ => some (stripRefSuffix (lastSeg segs))
+  | .path segs _ => some (stripRefSuffix (lastSeg segs))
+  | _ => none
+
+def parseBindArgs : Raw → List (String × String × String × String)
+  | .cons a (.cons b (.cons c .nil)) =>
+      match callerPlace a, bindTargetVar b, bindMethod c with
+      | some (cv, cf), some tv, some m => [(cv, cf, tv, m)]
+      | _, _, _ => []
+  | _ => []
+
+/-- `collect_binds` walk: call/method-call/block/if/
+reference/paren/group recursion only; a `bind` call with
+three arguments that parses records a bind, and its
+arguments are still walked. -/
+def collectBinds : Raw → List (String × String × String × String)
+  | .call func args =>
+      (match func with
+       | .path segs _ =>
+           if lastSeg segs == "bind" then parseBindArgs args
+           else []
+       | _ => []) ++ collectBinds args
+  | .methodCall _ receiver args =>
+      collectBinds receiver ++ collectBinds args
+  | .block body => collectBinds body
+  | .ifE cond thenBlock elseBranch =>
+      collectBinds cond ++ collectBinds thenBlock ++
+        collectBinds elseBranch
+  | .reference e => collectBinds e
+  | .paren e => collectBinds e
+  | .group e => collectBinds e
+  | .cons h t => collectBinds h ++ collectBinds t
+  | .stmtLocal init _ => collectBinds init
+  | .stmtExpr e => collectBinds e
+  | .someR e => collectBinds e
+  | _ => []
+
+def constructBindCalls (hier : RawHierarchy) :
+    List (String × String × String × String) :=
+  hier.construct.flatMap fun stmt => match stmt with
+    | .local _ (some init) _ => collectBinds init
+    | .expr e => collectBinds e
+    | _ => []
+
+/-- `cl_new` variable mapping: positional arguments map
+to handle fields in declaration order; a variable named
+as the instance field maps to itself. -/
+def exprVar : Raw → Option String
+  | .path segs _ => some (lastSeg segs)
+  | .methodCall _ receiver _ => exprVar receiver
+  | .reference e => exprVar e
+  | _ => none
+
+def applyClNewArgs (varMap : List (String × String)) :
+    List (String × RawTy) → Raw → List (String × String)
+  | (inst, _) :: rest, .cons a args =>
+      let varMap' := match exprVar a with
+        | some var => (var, inst) :: varMap
+        | none => varMap
+      applyClNewArgs varMap' rest args
+  | _, _ => varMap
+
+def collectClNewWalk (hier : RawHierarchy)
+    (varMap : List (String × String)) : Raw → List (String × String)
+  | .call func args =>
+      let varMap' := match func with
+        | .path segs _ =>
+            if lastSeg segs == "cl_new" then
+              applyClNewArgs varMap hier.instances args
+            else varMap
+        | _ => varMap
+      collectClNewWalk hier varMap' args
+  | .methodCall _ receiver args =>
+      collectClNewWalk hier
+        (collectClNewWalk hier varMap receiver) args
+  | .cons h t =>
+      collectClNewWalk hier (collectClNewWalk hier varMap h) t
+  | _ => varMap
+
+def deriveVarInstance (hier : RawHierarchy) :
+    List (String × String) :=
+  hier.construct.foldl
+    (fun varMap stmt => match stmt with
+      | .local _ (some init) _ =>
+          collectClNewWalk hier varMap init
+      | .expr e => collectClNewWalk hier varMap e
+      | _ => varMap)
+    (hier.instances.map fun (inst, _) => (inst, inst))
+
+def deriveTopVar (hier : RawHierarchy) : Option String :=
+  hier.construct.foldl
+    (fun topVar stmt => match stmt with
+      | .local (some pat) (some _) true => some pat
+      | _ => topVar)
+    none
+
+/-- The `cl_new` token-text predicate agrees with the
+rendered raw initializer shape. -/
+def constructClNewOk (hier : RawHierarchy) : Bool :=
+  hier.construct.all fun stmt => match stmt with
+    | .local _ (some init) has =>
+        containsSub (renderRaw init) "cl_new" == has
+    | .local _ none has => !has
+    | _ => true
+
+/-- Per-bind resolution fold. `none` is a broken-bind
+named refusal in the Rust encoder. -/
+def deriveBinds (hier : RawHierarchy)
+    (fields : List CensusField)
+    (payloads : List (List TyRes))
+    (methods : List Method)
+    (rawBodies : List RawMethodDecl) :
+    Option (List (String × String) × List (String × String)) :=
+  let varMap := deriveVarInstance hier
+  let topVar := deriveTopVar hier
+  let topRaw := (rawBodies.zip methods).filter
+    (fun (_, m) => !containsSub m.name "__")
+  let internalTop : String → Bool := fun field =>
+    topRaw.any fun (raw, _) =>
+      -- Rendered path segments carry a `::,` suffix in
+      -- `renderRaw`, so `self.field` renders `self::,.field`.
+      containsSub (renderRaw raw.guard ++ renderRaw raw.block)
+        ("self::,." ++ field)
+  let step : Option (List (String × String) ×
+        List (String × String)) →
+      (String × String × String × String) →
+        Option (List (String × String) × List (String × String))
+    | none, _ => none
+    | some (binds, forwarded),
+        (callerVar, callerField0, targetVar, method) =>
+        (varMap.lookup targetVar).bind fun targetInst =>
+          let calleeName := targetInst ++ "__" ++ method
+          ((rawBodies.zip methods).find? (fun (_, m) =>
+              m.name == calleeName && m.kind == .callee)).bind
+            fun (calleeRaw, callee) =>
+                let isTop := topVar == some callerVar ||
+                  (varMap.lookup callerVar).isNone
+                let callerField := if isTop then callerField0
+                  else (varMap.lookup callerVar).getD "" ++
+                    "__" ++ callerField0
+                ((fields.zip payloads).find? (fun (f, _) =>
+                    f.name == callerField)).bind fun (field, ps) =>
+                  if field.kind != .caller then none
+                  else
+                    match ps with
+                    | [arg, ret] =>
+                        let argOk := match
+                            calleeRaw.resolvedArgs.head?, arg with
+                          | none, .unit => true
+                          | some t, a => describe t == describe a
+                          | _, _ => false
+                        if !argOk ||
+                            describe calleeRaw.resolvedRet !=
+                              describe ret then
+                          none
+                        else if field.family.isSome !=
+                            callee.family then
+                          none
+                        else if isTop && !internalTop callerField then
+                          if forwarded.any
+                              (fun (f, _) => f == callerField) then
+                            none
+                          else
+                            some (binds,
+                              (callerField, calleeName) :: forwarded)
+                        else
+                          if binds.any
+                              (fun (f, _) => f == callerField) then
+                            none
+                          else
+                            some ((callerField, calleeName) :: binds,
+                              forwarded)
+                    | _ => none
+  (constructBindCalls hier).foldl step (some ([], [])) |>.map
+    fun (binds, forwarded) =>
+      (sortBy (fun a b => a.1 <= b.1) binds,
+       sortBy (fun a b => a.1 <= b.1) forwarded)
+
+def hierarchyOk (env : ConstEnv) (tenv : TypeEnv)
+    (hier : RawHierarchy) (fields : List CensusField)
+    (payloads : List (List TyRes)) (methods : List Method)
+    (rawFields : List RawFieldDecl)
+    (rawBodies : List RawMethodDecl)
+    (binds forwarded : List (String × String)) : Bool :=
+  (match deriveInstances hier.topFields with
+     | some insts => instancesEq insts hier.instances
+     | none => false) &&
+    hier.topFields.all renderFieldOk &&
+    constructClNewOk hier &&
+    (let topNonHandle := hier.topFields.filter
+        (fun f => !containsSub f.tyText "CompHandle")
+     (rawFields.take topNonHandle.length).map
+         (fun f => (f.name, f.tyText)) ==
+       topNonHandle.map (fun f => (f.name, f.tyText))) &&
+    substConsistencyOk env tenv hier rawFields rawBodies &&
+    deriveBinds hier fields payloads methods rawBodies ==
+      some (binds, forwarded)
+
 /-- Whole raw check: classification reproduces the census,
 abstraction reproduces every method guard/block and helper
 block abstract AST, rendering predicates agree, method
-metadata re-derives, and helper closure selection
-re-derives against the world-fn inventory. -/
-def checkRaw (env : ConstEnv) (rawFields : List RawFieldDecl)
+metadata re-derives, helper closure selection re-derives
+against the world-fn inventory, field payloads and method
+signature resolution re-derive from the type environment,
+and hierarchy bind resolution re-derives from the raw
+construct (a plain component has no binds and empty
+substitutions). -/
+def checkRaw (env : ConstEnv) (tenv : TypeEnv)
+    (rawFields : List RawFieldDecl)
     (fields : List CensusField)
+    (payloads : List (List TyRes))
     (rawBodies : List RawMethodDecl) (methods : List Method)
     (rawHelpers : List Raw) (helpers : List Helper)
-    (allHelpers : List (String × List String)) : Bool :=
+    (allHelpers : List (String × List String))
+    (hierarchy : Option RawHierarchy)
+    (binds forwarded : List (String × String)) : Bool :=
   (rawFields.mapM (classifyField env) == some fields) &&
   rawFields.all renderFieldOk &&
   rawFields.all (fun f => f.attrs.all renderAttrOk) &&
+  fieldPayloadsOk env tenv rawFields payloads &&
   rawBodies.length == methods.length &&
   (rawBodies.zip methods).all (fun (b, m) =>
     abstractRaw b.guard == m.guard &&
     abstractRaw b.block == m.block &&
-    methodMetaOk b m) &&
+    methodMetaOk b m &&
+    methodSigOk env tenv b m) &&
   rawHelpers.length == helpers.length &&
   (rawHelpers.zip helpers).all (fun (b, h) =>
     abstractRaw b == h.block) &&
-  helperClosureOk methods helpers allHelpers
+  helperClosureOk methods helpers allHelpers &&
+  (match hierarchy with
+   | none =>
+       binds.isEmpty && forwarded.isEmpty &&
+         rawFields.all (fun f =>
+           f.substTypes.isEmpty && f.substConsts.isEmpty) &&
+         rawBodies.all (fun m =>
+           m.substTypes.isEmpty && m.substConsts.isEmpty)
+   | some hier =>
+       hierarchyOk env tenv hier fields payloads methods
+         rawFields rawBodies binds forwarded)
 
 
 /-! Syn-parsing mutation-control fixtures: rendering
@@ -1452,12 +2342,12 @@ theorem render_ty_predicates :
     renderFieldOk ⟨"n", [],
       .path ["Next"] [.typeArg (.path ["Pending"]
         [.typeArg (.path ["u8"] [])])],
-      "Next<Pending<u8>>", false, none, []⟩ &&
+      "Next<Pending<u8>>", false, none, [], []⟩ &&
     renderFieldOk ⟨"h", [],
       .path ["CompHandle"] [.typeArg (.path ["Queue"] [])],
-      "CompHandle<Queue>", false, none, []⟩ &&
+      "CompHandle<Queue>", false, none, [], []⟩ &&
     !renderFieldOk ⟨"h", [], .path ["Queue"] [],
-      "CompHandle<Queue>", false, none, []⟩ := by decide
+      "CompHandle<Queue>", false, none, [], []⟩ := by decide
 
 /-- Metadata: family callee with vis and guard derives
 kind/vis/family/family-param; plain method with a failed
@@ -1471,14 +2361,16 @@ theorem method_meta_derivation :
            .ident "rdy", .punct '=', .ident "self"],
           "family , vis = bypass , rdy = self"⟩],
        [("idx", none), ("v", some true)], true,
-       .someR (.path (.cons (.seg "self") .nil) false), .nil⟩
+       .someR (.path (.cons (.seg "self") .nil) false), .nil,
+       [.path ["usize"] [], .path ["u64"] []], none,
+       [.int 64 false false], .unit, [], []⟩
       ⟨"enq", .callee, some .bypass, true, some "idx", true,
        .someE (.path "self" true), .nil⟩ &&
     methodMetaOk
-      ⟨"make", [], [("cfg", some false)], false, .noneR, .nil⟩
+      ⟨"make", [], [("cfg", some false)], false, .noneR, .nil, [.path ["Mystery"] []], none, [.unit], .unit, [], []⟩
       ⟨"make", .plain, none, false, none, false, .noneE, .nil⟩ &&
     !methodMetaOk
-      ⟨"make", [], [("cfg", some false)], false, .noneR, .nil⟩
+      ⟨"make", [], [("cfg", some false)], false, .noneR, .nil, [.path ["Mystery"] []], none, [.unit], .unit, [], []⟩
       ⟨"make", .plain, none, false, none, true, .noneE, .nil⟩ := by
     decide
 
@@ -1515,6 +2407,189 @@ def fixtureAttr (name metaKind text : String)
     (tokens : List RawToken) : RawAttr :=
   ⟨[name], metaKind, tokens, text⟩
 
+
+/-! Type-resolution/hierarchy mutation-control fixtures:
+generic struct expansion with first-definition selection,
+config/substitution precedence, width refusal, contract
+caller marker resolution, instance substitution, and
+bind resolution into forwarded vs internal maps with
+broken-bind refusals. -/
+
+def fixtureTypeEnv : TypeEnv where
+  cfgTypes := [("T", some (.path ["u64"] []))]
+  structs := [
+    ⟨"Wrap", [("type", "T"), ("const", "W")],
+      [("v", .path ["Bits"] [.typeArg (.path ["W"] [])]),
+       ("x", .path ["T"] [])], none, [none], [none]⟩,
+    ⟨"Wrap", [], [("y", .path ["bool"] [])], none, [], []⟩,
+    ⟨"Pair", [], [], some [.path ["u8"] [], .path ["bool"] []],
+      [], []⟩,
+    ⟨"PipeValidCL", [("type", "T")], [], none, [none], []⟩,
+    ⟨"LeafCL", [], [], none, [], []⟩,
+    ⟨"Deflt", [("type", "T"), ("type", "P")],
+      [("v", .path ["T"] []), ("p", .path ["P"] [])], none,
+      [none, some (.tuple [])], []⟩]
+  enums := [
+    ⟨"State", [], [("Idle", []), ("Run", [.path ["u8"] []]) ],
+      [], []⟩]
+  interfaces := [
+    ⟨"QueueIfc", ["T"],
+      [("enq", [.path ["T"] []], .tuple []),
+       ("deq", [], .path ["T"] [])]⟩]
+
+theorem resolve_ty_decisions :
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Wrap"]
+          [.typeArg (.path ["u16"] []),
+           .constArg (.lit "int" "8")]) =
+      some (.struct "Wrap"
+        (.cons (.field "v" (.int 8 false true))
+          (.cons (.field "x" (.int 16 false false)) .nil))) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["T"] []) = some (.int 64 false false) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [("T", .bool)] []
+        (.path ["T"] []) = some .bool &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Bits"] [.constArg (.lit "int" "0")]) = none &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Bits"] [.constArg (.lit "int" "129")]) = none &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Mystery"] []) = none &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Option"]
+          [.typeArg (.path ["Poison"]
+            [.typeArg (.path ["u8"] [])])]) =
+      some (.option (.int 8 false false)) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.array (.path ["u8"] [])
+          (.path (.cons (.seg "CAP2") .nil) false)) =
+      some (.array (.int 8 false false) 5) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Pair"] []) =
+      some (.tuple
+        (.cons (.int 8 false false) (.cons .bool .nil))) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["State"] []) =
+      some (.enum "State"
+        (.cons (.variant "Idle" .nil)
+          (.cons (.variant "Run"
+            (.cons (.int 8 false false) .nil)) .nil))) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Deflt"] [.typeArg (.path ["u16"] [])]) =
+      some (.struct "Deflt"
+        (.cons (.field "v" (.int 16 false false))
+          (.cons (.field "p" .unit) .nil))) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Deflt"] []) = none &&
+    contractArgRet fixtureEnv fixtureTypeEnv [] []
+        (.path ["QueueIfcEnq"] [.typeArg (.path ["u32"] [])]) =
+      some (.int 32 false false, .unit) &&
+    contractArgRet fixtureEnv fixtureTypeEnv [] []
+        (.path ["QueueIfc", "Deq"]
+          [.typeArg (.path ["u32"] [])]) =
+      some (.unit, .int 32 false false) &&
+    deriveFieldPayloads fixtureEnv fixtureTypeEnv
+        ⟨"send", [fixtureAttr "caller" "path" "" []],
+          .path ["ContractCaller"]
+            [.typeArg (.path ["QueueIfcEnq"]
+              [.typeArg (.path ["u32"] [])])],
+          "ContractCaller<QueueIfcEnq<u32>>",
+          false, none, [], []⟩ =
+      some [.int 32 false false, .unit] := by decide
+
+/-- Signature refusal: plain method records unit with
+resolve-ok clear; the same shape on a callee refuses. -/
+theorem method_sig_resolution :
+    methodSigOk fixtureEnv fixtureTypeEnv
+      ⟨"make", [], [("cfg", some false)], true, .noneR, .nil,
+       [.path ["Mystery"] []], none, [.unit], .unit, [], []⟩
+      ⟨"make", .plain, none, false, none, false, .noneE, .nil⟩ &&
+    !methodSigOk fixtureEnv fixtureTypeEnv
+      ⟨"recv", [fixtureAttr "callee" "path" "" []],
+       [("cfg", some false)], true, .noneR, .nil,
+       [.path ["Mystery"] []], none, [.unit], .unit, [], []⟩
+      ⟨"recv", .callee, none, false, none, true, .noneE, .nil⟩ := by
+    decide
+
+def fixtureRawMethod (name : String) (block : Raw) :
+    RawMethodDecl :=
+  ⟨name, [], [("msg", some true)], true, .noneR, block,
+   [.path ["u64"] []], none, [.int 64 false false], .unit,
+   [], []⟩
+
+theorem hierarchy_bind_derivation :
+    let sendField : RawFieldDecl :=
+      ⟨"send", [fixtureAttr "caller" "path" "" []],
+        .path ["Caller"]
+          [.typeArg (.path ["u64"] []), .typeArg (.tuple [])],
+        "Caller<u64,()>", false, none, [], []⟩
+    let leafField : RawFieldDecl :=
+      ⟨"leaf", [], .path ["CompHandle"]
+          [.typeArg (.path ["LeafCL"] [])],
+        "CompHandle<LeafCL>", false, none, [], []⟩
+    let bindExpr : Raw :=
+      .call (.path (.cons (.seg "bind") .nil) false)
+        (.cons
+          (.reference
+            (.field
+              (.methodCall "borrow_mut"
+                (.path (.cons (.seg "top") .nil) false) .nil)
+              "send" true))
+          (.cons
+            (.reference (.path (.cons (.seg "leaf") .nil) false))
+            (.cons
+              (.call
+                (.path
+                  (.cons (.seg "LeafCL")
+                    (.cons (.seg "recv_ref") .nil)) false)
+                .nil)
+              .nil)))
+    let hier : RawHierarchy :=
+      ⟨"TopCL", [sendField, leafField],
+        [("leaf", .path ["LeafCL"] [])],
+        [.local (some "leaf")
+            (some (.call
+              (.path (.cons (.seg "add") .nil) false) .nil))
+            false,
+         .local (some "top")
+            (some (.call
+              (.path (.cons (.seg "cl_new") .nil) false)
+              (.cons (.path (.cons (.seg "leaf") .nil) false)
+                .nil)))
+            true,
+         .expr bindExpr]⟩
+    let fields : List CensusField :=
+      [⟨"send", .caller, none, none, none⟩,
+       ⟨"leaf__req", .pending, none, none, none⟩]
+    let payloads : List (List TyRes) :=
+      [[.int 64 false false, .unit], [.int 64 false false]]
+    let methods : List Method :=
+      [⟨"leaf__recv", .callee, none, false, none, true,
+        .noneE, .nil⟩]
+    let rawBodies : List RawMethodDecl :=
+      [fixtureRawMethod "leaf__recv" .nil]
+    (match deriveInstances hier.topFields with
+     | some insts => instancesEq insts hier.instances
+     | none => false) &&
+    instanceSubst fixtureEnv fixtureTypeEnv
+        (.path ["PipeValidCL"] [.typeArg (.path ["T"] [])]) =
+      some ([("T", .int 64 false false)], []) &&
+    deriveBinds hier fields payloads methods rawBodies =
+      some ([], [("send", "leaf__recv")]) &&
+    deriveBinds hier fields payloads
+        (⟨"forward", .once, none, false, none, true, .noneE,
+          .nil⟩ :: methods)
+        (fixtureRawMethod "forward"
+            (.cons
+              (.stmtExpr
+                (.field (.path (.cons (.seg "self") .nil) false)
+                  "send" true))
+              .nil) :: rawBodies) =
+      some ([("send", "leaf__recv")], []) &&
+    deriveBinds hier fields
+        [[.int 32 false false, .unit], [.int 64 false false]]
+        methods rawBodies = none := by decide
+
 /-- Batch capacity through the uppercase const shape and a
 world const: `PendingBatch<u8, CAP2>` caps at 5. -/
 theorem classify_batch_world_const :
@@ -1523,7 +2598,7 @@ theorem classify_batch_world_const :
         .path ["PendingBatch"]
           [.typeArg (.path ["u8"] []),
            .typeArg (.path ["CAP2"] [])],
-        "PendingBatch<u8,CAP2>", false, none, []⟩
+        "PendingBatch<u8,CAP2>", false, none, [], []⟩
       = some ⟨"b", .batch, some .pipe, none, some 5⟩ := by decide
 
 /-- Frozen `Vec` family length comes from config, and
@@ -1534,7 +2609,7 @@ theorem classify_vec_family_vis :
         [fixtureAttr "pending" "list" "vis = pipe bypass" []],
         .path ["Vec"]
           [.typeArg (.path ["Pending"] [.typeArg (.path ["u8"] [])])],
-        "Vec<Pending<u8>>", false, some 3, []⟩
+        "Vec<Pending<u8>>", false, some 3, [], []⟩
       = some ⟨"slots", .pending, some .bypass, some 3, none⟩ := by
     decide
 
@@ -1546,7 +2621,7 @@ theorem classify_last_attr_wins :
         [fixtureAttr "state" "list" "default = 0"
            [.ident "default", .punct '=', .literal "0"],
          fixtureAttr "ghost" "path" "" []],
-        .path ["u64"] [], "u64", false, none, []⟩
+        .path ["u64"] [], "u64", false, none, [], []⟩
       = some ⟨"g", .ghost, none, none, none⟩ := by decide
 
 /-- Ghost without a default and plain without a config
@@ -1554,13 +2629,13 @@ value refuse. -/
 theorem classify_refusals :
     classifyField fixtureEnv
       ⟨"g", [fixtureAttr "ghost" "path" "" []],
-        .path ["u64"] [], "u64", false, none, []⟩ = none &&
+        .path ["u64"] [], "u64", false, none, [], []⟩ = none &&
     classifyField fixtureEnv
-      ⟨"p", [], .path ["u64"] [], "u64", false, none, []⟩ = none &&
+      ⟨"p", [], .path ["u64"] [], "u64", false, none, [], []⟩ = none &&
     classifyField fixtureEnv
       ⟨"n", [fixtureAttr "next" "path" "" []],
         .path ["Pending"] [.typeArg (.path ["u8"] [])],
-        "Pending<u8>", false, none, []⟩ = none := by decide
+        "Pending<u8>", false, none, [], []⟩ = none := by decide
 
 /-- Abstraction decisions: compound assign, multi-segment
 path, float literal, struct field name dropped, macro

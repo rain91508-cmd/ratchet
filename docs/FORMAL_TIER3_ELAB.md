@@ -330,3 +330,63 @@ summaries, slot vis, DAG edges, ambiguity/cycle refusal,
 order — is recomputed in Lean and differentially exact
 on the corpus, and the raw shapes themselves are
 differentially exact against rustc parse.
+
+## Type-resolution/hierarchy trust addendum (2026-12-25)
+
+The two remaining named inputs above are now recomputed
+in Lean. Type resolution: the scanner derivation exposes
+the resolved field payload types, per-method signature
+type shapes with resolved arg/return types, the config
+type parameters (parsed shapes), and the world
+struct/enum/interface definition inventories in collection
+order (duplicates kept). `Scanner.lean::resolveTy`
+mirrors `resolve_ty` — substitution then config type
+parameters on single-segment paths, builtin scalars,
+`Bits<W>` width bounds, `Option`/`Poison`/`Const`
+transparency, struct/enum expansion with generic
+substitution and first-definition selection, array
+lengths through the mirrored const evaluator — and
+`checkRaw` requires every field payload
+(`deriveFieldPayloads`, including `ContractCaller`
+marker resolution against the interface inventory) and
+every method signature resolve-ok/resolved type
+(`methodSigOk`; family parameter skipped, plain-method
+failure records unit) to re-derive exactly. Hierarchy
+bind resolution: the derivation exposes the raw top
+field declarations (handle fields included), instances,
+forwarded map, and construct statements; `deriveBinds`
+recomputes instance discovery, instance generic
+substitution (checked against every flattened field/method
+substitution), the `cl_new` variable mapping and top
+variable, bind-call extraction, and per-bind resolution
+(target instance, callee existence/kind, caller field,
+arg/return shape by `describe`, family agreement,
+internal-vs-forwarded classification from top-method
+self-field use, duplicate refusal) into exactly the
+actual internal/forwarded maps. A plain component must
+have empty binds/forwarded and empty substitutions.
+Generated modules (61 files, 1,992,996 bytes,
+byte-compared) prove the extended `checkRaw` by
+`decide`: **60/60 components exact, 0 divergences,
+0 tabled** (3 hierarchy components carry binds; the rest
+prove the plain shape), with resolve/signature/hierarchy
+fixture theorems in the axiom gate. Mutation controls:
+Rust synthetic components (duplicate struct definition
+first-wins, config-parameter payload, unresolvable plain
+signature; forwarded vs internal bind classification,
+shape-mismatch and duplicate-bind refusals) and Lean
+fixture theorems for the same shapes.
+
+Trust boundary, updated and named: subcomponent body
+token renaming/reparse (`self.x` to `self.inst__x` in
+flattened bodies/guards/contracts) and body-local type
+resolution during lowering (casts, struct literals,
+helper signatures) remain inputs. Everything downstream
+of the raw shapes — classification, abstraction,
+rendering predicates, metadata, closure, field payload
+and signature type resolution, hierarchy bind
+resolution, summaries, slot vis, DAG edges,
+ambiguity/cycle refusal, order — is recomputed in Lean
+and differentially exact on the corpus, and the raw
+shapes themselves are differentially exact against rustc
+parse.

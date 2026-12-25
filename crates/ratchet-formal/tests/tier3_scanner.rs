@@ -12,7 +12,9 @@
 
 use ratchet_formal::corpus::*;
 use ratchet_formal::lean_scanner::generate_scanner_files;
-use ratchet_formal::{encode, EncodeConfig, RawExpr, RawType, ScanExprAst};
+use ratchet_formal::{
+    encode, EncodeConfig, RawExpr, RawType, ScanExprAst, TyRes,
+};
 
 #[test]
 fn tier3_scanner_generate_lean() {
@@ -302,4 +304,180 @@ fn tier3_scanner_raw_ast_mutation_control() {
         ratchet_formal::ScanStmtAst::Expr(e) => has_abstract(e),
         _ => false,
     }));
+}
+
+/// Type-resolution mutation control: generic struct payload
+/// expansion (first definition wins over a duplicate),
+/// config type parameter payload, and a plain method whose
+/// signature does not resolve must reach the derivation
+/// exactly as the Lean `resolveTy` fixtures assert them.
+#[test]
+fn tier3_scanner_tyres_mutation_control() {
+    let src = "use ratchet::{cl_component, cl_impl, Bits, Pending};\n\
+        pub struct Wrap<T, const W: usize> {\n\
+            pub v: Bits<W>,\n\
+            pub x: T,\n\
+        }\n\
+        pub struct Wrap { pub y: bool }\n\
+        #[cl_component(synth)]\n\
+        pub struct PlantCL {\n\
+            #[pending] pub slot: Pending<T>,\n\
+            #[state] pub w: Wrap<u16, 8>,\n\
+        }\n\
+        #[cl_impl] impl PlantCL {\n\
+            #[callee] pub fn set_slot(&mut self, v: T) {\n\
+                self.slot.set(v);\n\
+            }\n\
+            pub fn make(&mut self, x: Mystery) -> Mystery { x }\n\
+        }";
+    let enc = encode(
+        &[src],
+        &EncodeConfig::new("PlantCL").type_param("T", "u64"),
+    )
+    .expect("encode synthetic tyres");
+    let d = &enc.scanner;
+    let payload = |n: &str| {
+        let i = d.fields.iter().position(|f| f.name == n).unwrap();
+        &d.field_payloads[i]
+    };
+    assert_eq!(
+        payload("slot"),
+        &vec![TyRes::Int { width: 64, signed: false, bits: false }]
+    );
+    assert_eq!(
+        payload("w"),
+        &vec![TyRes::Struct(
+            "Wrap".into(),
+            Box::new(TyRes::Cons(
+                Box::new(TyRes::Field(
+                    "v".into(),
+                    Box::new(TyRes::Int {
+                        width: 8,
+                        signed: false,
+                        bits: true,
+                    }),
+                )),
+                Box::new(TyRes::Cons(
+                    Box::new(TyRes::Field(
+                        "x".into(),
+                        Box::new(TyRes::Int {
+                            width: 16,
+                            signed: false,
+                            bits: false,
+                        }),
+                    )),
+                    Box::new(TyRes::Nil),
+                )),
+            )),
+        )]
+    );
+    // Duplicate definition kept in inventory; first wins.
+    let wraps: Vec<_> =
+        d.world_structs.iter().filter(|w| w.name == "Wrap").collect();
+    assert_eq!(wraps.len(), 2);
+    assert_eq!(wraps[0].params.len(), 2);
+    assert!(d
+        .cfg_type_params
+        .iter()
+        .any(|(n, t)| n == "T" && t.is_some()));
+    let make = d.raw_methods.iter().find(|m| m.name == "make").unwrap();
+    assert_eq!(make.sig_args, vec![("x".to_string(), Some(false))]);
+    assert!(!make.ret_resolve_ok);
+    assert_eq!(make.resolved_args, vec![TyRes::Unit]);
+    assert_eq!(make.resolved_ret, TyRes::Unit);
+    let set = d
+        .raw_methods
+        .iter()
+        .find(|m| m.name == "set_slot")
+        .unwrap();
+    assert_eq!(set.sig_args, vec![("v".to_string(), Some(true))]);
+    assert_eq!(
+        set.resolved_args,
+        vec![TyRes::Int { width: 64, signed: false, bits: false }]
+    );
+}
+
+/// Hierarchy bind mutation control: a top caller field no
+/// top method touches forwards; one a top method touches
+/// binds internally; shape-mismatched and duplicate binds
+/// refuse by name. The Lean `deriveBinds` fixture asserts
+/// the same classification shapes in the mirror.
+#[test]
+fn tier3_scanner_hierarchy_bind_mutation_control() {
+    let src = "use ratchet::{\n\
+            bind, cl_component, cl_impl, Caller, CompHandle,\n\
+            Pending, Sim,\n\
+        };\n\
+        #[cl_component(synth)]\n\
+        pub struct LeafCL {\n\
+            #[pending] pub req: Pending<u64>,\n\
+            #[pending] pub req2: Pending<u64>,\n\
+        }\n\
+        #[cl_impl] impl LeafCL {\n\
+            #[callee] pub fn recv(&mut self, msg: u64) {\n\
+                self.req.set(msg);\n\
+            }\n\
+            #[callee] pub fn recv2(&mut self, msg: u64) {\n\
+                self.req2.set(msg);\n\
+            }\n\
+        }\n\
+        impl LeafCL {\n\
+            pub fn construct() -> Self { Self::cl_new() }\n\
+        }\n\
+        #[cl_component(synth)]\n\
+        pub struct TopCL {\n\
+            #[caller] pub send: Caller<u64, ()>,\n\
+            #[caller] pub int_send: Caller<u64, ()>,\n\
+            pub leaf: CompHandle<LeafCL>,\n\
+        }\n\
+        impl TopCL {\n\
+            pub fn construct(sim: &mut Sim) -> CompHandle<TopCL> {\n\
+                let leaf = sim.add(LeafCL::construct());\n\
+                let top = sim.add(TopCL::cl_new(leaf.clone()));\n\
+                bind(&mut top.borrow_mut().send, &leaf,\n\
+                     LeafCL::recv_ref());\n\
+                bind(&mut top.borrow_mut().int_send, &leaf,\n\
+                     LeafCL::recv2_ref());\n\
+                top\n\
+            }\n\
+        }\n\
+        #[cl_impl] impl TopCL {\n\
+            #[once] pub fn forward(&mut self) {\n\
+                assert!(self.int_send.rdy());\n\
+            }\n\
+        }";
+    let enc = encode(&[src], &EncodeConfig::new("TopCL"))
+        .expect("encode synthetic hierarchy");
+    let d = &enc.scanner;
+    assert_eq!(
+        d.binds,
+        vec![("int_send".to_string(), "leaf__recv2".to_string())]
+    );
+    assert_eq!(
+        d.forwarded,
+        vec![("send".to_string(), "leaf__recv".to_string())]
+    );
+    let hier = d.hierarchy.as_ref().expect("hierarchy raw inputs");
+    assert_eq!(hier.instances.len(), 1);
+    assert_eq!(hier.instances[0].0, "leaf");
+    assert_eq!(hier.top_fields.len(), 3);
+    assert_eq!(hier.construct.len(), 5);
+    // Shape-mismatched bind refuses by name.
+    let bad = src.replace(
+        "#[caller] pub send: Caller<u64, ()>",
+        "#[caller] pub send: Caller<u32, ()>",
+    );
+    let e = encode(&[&bad], &EncodeConfig::new("TopCL"))
+        .err()
+        .expect("shape-mismatched bind must refuse");
+    assert!(e.contains("shape mismatch"), "{e}");
+    // Duplicate bind of one caller field refuses by name.
+    let dup = src.replace(
+        "bind(&mut top.borrow_mut().int_send, &leaf,",
+        "bind(&mut top.borrow_mut().send, &leaf,",
+    );
+    let e = encode(&[&dup], &EncodeConfig::new("TopCL"))
+        .err()
+        .expect("duplicate bind must refuse");
+    assert!(e.contains("bound twice"), "{e}");
 }

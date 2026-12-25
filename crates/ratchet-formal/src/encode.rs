@@ -367,6 +367,105 @@ pub struct ScannerDerivation {
     pub cfg_consts: Vec<(String, i64)>,
     pub cfg_bools: Vec<(String, bool)>,
     pub world_consts: Vec<(String, RawExpr)>,
+    /// Resolved field payload types aligned with `fields`
+    /// (caller: [arg, ret]; other classes: [payload];
+    /// plain config field: [type]). The Lean mirror
+    /// recomputes these from the raw declarations and the
+    /// type environment below (`resolveTy`).
+    pub field_payloads: Vec<Vec<TyRes>>,
+    /// Config type parameters: name -> parsed type shape
+    /// (`None` when the config text does not parse as a
+    /// type; referencing it then refuses resolution).
+    pub cfg_type_params: Vec<(String, Option<RawType>)>,
+    /// World struct/enum/interface definitions in collection
+    /// order, duplicates kept: resolution selects the first
+    /// definition of a name, re-derived in the mirror.
+    pub world_structs: Vec<RawStructDef>,
+    pub world_enums: Vec<RawEnumDef>,
+    pub world_interfaces: Vec<RawInterfaceDef>,
+    /// Forwarded top caller field -> callee method
+    /// (hierarchy external interface), sorted by field.
+    pub forwarded: Vec<(String, String)>,
+    /// Raw hierarchy inputs (top field declarations,
+    /// instances, construct statements) when the component
+    /// flattened a bind graph; `None` for a plain component.
+    pub hierarchy: Option<RawHierarchy>,
+}
+
+/// Resolved value type, transcribed from the encoder `Ty`
+/// for the Lean type-resolution mirror. Binary-encoded
+/// cons lists mirror the Lean `TyRes` inductive exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TyRes {
+    Bool,
+    Int { width: u32, signed: bool, bits: bool },
+    Unit,
+    Struct(String, Box<TyRes>),
+    Field(String, Box<TyRes>),
+    Tuple(Box<TyRes>),
+    Array(Box<TyRes>, usize),
+    Option(Box<TyRes>),
+    Enum(String, Box<TyRes>),
+    Variant(String, Box<TyRes>),
+    Cons(Box<TyRes>, Box<TyRes>),
+    Nil,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawStructDef {
+    pub name: String,
+    /// Generic parameters in declaration order:
+    /// ("type"|"const"|"lifetime", name).
+    pub params: Vec<(String, String)>,
+    pub fields: Vec<(String, RawType)>,
+    pub tuple_fields: Option<Vec<RawType>>,
+    /// Declared generic defaults, aligned with the type /
+    /// const parameters in declaration order.
+    pub type_defaults: Vec<Option<RawType>>,
+    pub const_defaults: Vec<Option<RawExpr>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawEnumDef {
+    pub name: String,
+    pub params: Vec<(String, String)>,
+    pub variants: Vec<(String, Vec<RawType>)>,
+    pub type_defaults: Vec<Option<RawType>>,
+    pub const_defaults: Vec<Option<RawExpr>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawInterfaceDef {
+    pub name: String,
+    pub type_params: Vec<String>,
+    /// (method, arg types, return type) in declaration order.
+    pub methods: Vec<(String, Vec<RawType>, RawType)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHierarchy {
+    pub component: String,
+    /// Every top field declaration, handle fields included,
+    /// in declaration order: instance discovery re-derives
+    /// from these.
+    pub top_fields: Vec<RawFieldDecl>,
+    /// (instance, CompHandle inner type) in declaration order.
+    pub instances: Vec<(String, RawType)>,
+    pub construct: Vec<RawConstructStmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawConstructStmt {
+    Local {
+        pat: Option<String>,
+        init: Option<RawExpr>,
+        /// Token text of the initializer contains `cl_new`
+        /// (the top-variable scan); the mirror checks the
+        /// rendered-shape predicate agrees.
+        init_has_cl_new: bool,
+    },
+    Expr(RawExpr),
+    Other(String),
 }
 
 /// Raw field declaration as transcribed from syn, before
@@ -388,6 +487,10 @@ pub struct RawFieldDecl {
     pub config_value: bool,
     pub field_len: Option<usize>,
     pub subst_consts: Vec<(String, i64)>,
+    /// Instance generic type substitution the field was
+    /// parsed under (empty for a plain/top field); the
+    /// mirror re-derives it from the handle type.
+    pub subst_types: Vec<(String, TyRes)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -568,11 +671,24 @@ pub struct RawMethodBody {
     pub attrs: Vec<RawAttr>,
     /// Typed signature args in order: (name, resolve-ok);
     /// None marks the family parameter, skipped before
-    /// type resolution. Resolve-ok is the named
-    /// type-resolution (payload) boundary input from which
-    /// usable is re-derived.
+    /// type resolution. Resolve-ok is recomputed by the
+    /// Lean mirror from `sig_arg_tys` and the type
+    /// environment; usable re-derives from it.
     pub sig_args: Vec<(String, Option<bool>)>,
     pub ret_resolve_ok: bool,
+    /// Signature arg type shapes aligned with `sig_args`,
+    /// and the return type shape (`None` = default unit).
+    pub sig_arg_tys: Vec<RawType>,
+    pub sig_ret_ty: Option<RawType>,
+    /// Resolved arg types (family parameter excluded; a
+    /// plain method's failed resolve records unit) and the
+    /// resolved return type.
+    pub resolved_args: Vec<TyRes>,
+    pub resolved_ret: TyRes,
+    /// Instance generic substitution the method was parsed
+    /// under (empty for a plain/top method).
+    pub subst_types: Vec<(String, TyRes)>,
+    pub subst_consts: Vec<(String, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -984,6 +1100,12 @@ struct World {
     /// the assume/guarantee boundary checked at elaboration, not
     /// re-proved here.
     interfaces: BTreeMap<String, (Vec<String>, Vec<(String, Vec<syn::Type>, syn::Type)>)>,
+    /// Definition inventories in collection order (duplicates
+    /// kept) for the Lean type-resolution mirror, which
+    /// re-derives first-definition selection.
+    raw_structs: Vec<RawStructDef>,
+    raw_enums: Vec<RawEnumDef>,
+    raw_interfaces: Vec<RawInterfaceDef>,
 }
 
 fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
@@ -1014,6 +1136,19 @@ fn generic_defaults(
     (tys, consts)
 }
 
+fn raw_generic_params(g: &syn::Generics) -> Vec<(String, String)> {
+    g.params
+        .iter()
+        .map(|p| match p {
+            syn::GenericParam::Type(t) => ("type".into(), t.ident.to_string()),
+            syn::GenericParam::Const(c) => ("const".into(), c.ident.to_string()),
+            syn::GenericParam::Lifetime(l) => {
+                ("lifetime".into(), l.lifetime.ident.to_string())
+            }
+        })
+        .collect()
+}
+
 fn collect_world(items: &[syn::Item], world: &mut World) {
     for item in items {
         match item {
@@ -1037,6 +1172,37 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     syn::Fields::Unit => (Vec::new(), None),
                 };
                 let (td, cd) = generic_defaults(&s.generics);
+                world.raw_structs.push(RawStructDef {
+                    name: s.ident.to_string(),
+                    params: raw_generic_params(&s.generics),
+                    fields: match &s.fields {
+                        syn::Fields::Named(named) => named
+                            .named
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.ident.as_ref().unwrap().to_string(),
+                                    raw_type(&f.ty),
+                                )
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    tuple_fields: match &s.fields {
+                        syn::Fields::Unnamed(u) => Some(
+                            u.unnamed.iter().map(|f| raw_type(&f.ty)).collect(),
+                        ),
+                        _ => None,
+                    },
+                    type_defaults: td
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_type))
+                        .collect(),
+                    const_defaults: cd
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_expr))
+                        .collect(),
+                });
                 world.structs.entry(s.ident.to_string()).or_insert(StructDef {
                     type_params: tp,
                     type_defaults: td,
@@ -1080,6 +1246,38 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     })
                     .collect();
                 let (td, cd) = generic_defaults(&e.generics);
+                world.raw_enums.push(RawEnumDef {
+                    name: e.ident.to_string(),
+                    params: raw_generic_params(&e.generics),
+                    variants: e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let ts = match &v.fields {
+                                syn::Fields::Unnamed(u) => u
+                                    .unnamed
+                                    .iter()
+                                    .map(|f| raw_type(&f.ty))
+                                    .collect(),
+                                syn::Fields::Named(named) => named
+                                    .named
+                                    .iter()
+                                    .map(|f| raw_type(&f.ty))
+                                    .collect(),
+                                syn::Fields::Unit => Vec::new(),
+                            };
+                            (v.ident.to_string(), ts)
+                        })
+                        .collect(),
+                    type_defaults: td
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_type))
+                        .collect(),
+                    const_defaults: cd
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_expr))
+                        .collect(),
+                });
                 world.enums.entry(e.ident.to_string()).or_insert(EnumDef {
                     type_params: tp,
                     type_defaults: td,
@@ -1112,6 +1310,20 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         methods.push((m.sig.ident.to_string(), args, ret));
                     }
                 }
+                world.raw_interfaces.push(RawInterfaceDef {
+                    name: t.ident.to_string(),
+                    type_params: tp.clone(),
+                    methods: methods
+                        .iter()
+                        .map(|(n, args, ret)| {
+                            (
+                                n.clone(),
+                                args.iter().map(raw_type).collect(),
+                                raw_type(ret),
+                            )
+                        })
+                        .collect(),
+                });
                 world
                     .interfaces
                     .entry(t.ident.to_string())
@@ -1757,6 +1969,10 @@ struct Method {
     raw_attrs: Vec<RawAttr>,
     sig_args: Vec<(String, Option<bool>)>,
     ret_resolve_ok: bool,
+    sig_arg_tys: Vec<RawType>,
+    sig_ret_ty: Option<RawType>,
+    subst_types: Vec<(String, TyRes)>,
+    subst_consts: Vec<(String, i64)>,
 }
 
 struct Component {
@@ -1781,6 +1997,9 @@ struct Component {
     instance_substs: BTreeMap<String, Subst>,
     /// Tier 1 `#[spec]` predicate helpers from the source set.
     specs: crate::spec::SpecRegistry,
+    /// Raw hierarchy inputs for bind-resolution
+    /// re-derivation; `None` for a plain component.
+    hierarchy: Option<RawHierarchy>,
 }
 
 pub struct Encoded {
@@ -2078,6 +2297,7 @@ fn parse_component(
             instances: Vec::new(),
             instance_substs: BTreeMap::new(),
             specs,
+            hierarchy: None,
         },
         world,
     ))
@@ -2418,7 +2638,9 @@ fn parse_hierarchy(
     };
     let mut fields: Vec<Field> = Vec::new();
     let mut instances: Vec<(String, syn::Type)> = Vec::new();
+    let mut top_raw_fields: Vec<RawFieldDecl> = Vec::new();
     for f in &named.named {
+        top_raw_fields.push(raw_field_decl(f, cfg, &Subst::default()));
         let name = f.ident.as_ref().unwrap().to_string();
         if ty_text(&f.ty).contains("CompHandle") {
             let (outer, tys, _) = generic_parts(&f.ty)
@@ -2697,6 +2919,20 @@ fn parse_hierarchy(
         instances: instances.iter().map(|(n, _)| n.clone()).collect(),
         instance_substs,
         specs,
+        hierarchy: Some(RawHierarchy {
+            component: cfg.component.clone(),
+            top_fields: top_raw_fields,
+            instances: instances
+                .iter()
+                .map(|(n, t)| (n.clone(), raw_type(t)))
+                .collect(),
+            construct: construct
+                .block
+                .stmts
+                .iter()
+                .map(raw_construct_stmt)
+                .collect(),
+        }),
     })
 }
 
@@ -3224,8 +3460,10 @@ fn parse_method(
     let mut family_param = None;
     let mut usable = true;
     let mut sig_args: Vec<(String, Option<bool>)> = Vec::new();
+    let mut sig_arg_tys: Vec<RawType> = Vec::new();
     for input in &m.sig.inputs {
         if let syn::FnArg::Typed(t) = input {
+            sig_arg_tys.push(raw_type(&t.ty));
             let name = match &*t.pat {
                 syn::Pat::Ident(p) => p.ident.to_string(),
                 _ => return err(format!("method {}: arg pattern", m.sig.ident)),
@@ -3313,6 +3551,21 @@ fn parse_method(
         raw_attrs: m.attrs.iter().map(raw_attr).collect(),
         sig_args,
         ret_resolve_ok,
+        sig_arg_tys,
+        sig_ret_ty: match &m.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, ty) => Some(raw_type(ty)),
+        },
+        subst_types: subst
+            .types
+            .iter()
+            .map(|(k, v)| (k.clone(), ty_res(v)))
+            .collect(),
+        subst_consts: subst
+            .consts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect(),
     })
 }
 
@@ -4108,6 +4361,99 @@ fn expr_ast(e: &syn::Expr) -> ScanExprAst {
 // (source text, macro token re-parse) and token-stream
 // rendering (`ty_text`, attr token text) are the boundary.
 
+fn ty_res_list(items: Vec<TyRes>) -> TyRes {
+    let mut out = TyRes::Nil;
+    for item in items.into_iter().rev() {
+        out = TyRes::Cons(Box::new(item), Box::new(out));
+    }
+    out
+}
+
+fn ty_res(ty: &Ty) -> TyRes {
+    match ty {
+        Ty::Bool => TyRes::Bool,
+        Ty::Int { width, signed, bits } => TyRes::Int {
+            width: *width,
+            signed: *signed,
+            bits: *bits,
+        },
+        Ty::Unit => TyRes::Unit,
+        Ty::Struct(name, fields) => TyRes::Struct(
+            name.clone(),
+            Box::new(ty_res_list(
+                fields
+                    .iter()
+                    .map(|(n, t)| {
+                        TyRes::Field(n.clone(), Box::new(ty_res(t)))
+                    })
+                    .collect(),
+            )),
+        ),
+        Ty::Tuple(ts) => TyRes::Tuple(Box::new(ty_res_list(
+            ts.iter().map(ty_res).collect(),
+        ))),
+        Ty::Array(t, n) => TyRes::Array(Box::new(ty_res(t)), *n),
+        Ty::Option(t) => TyRes::Option(Box::new(ty_res(t))),
+        Ty::Enum(name, variants) => TyRes::Enum(
+            name.clone(),
+            Box::new(ty_res_list(
+                variants
+                    .iter()
+                    .map(|(n, ts)| {
+                        TyRes::Variant(
+                            n.clone(),
+                            Box::new(ty_res_list(
+                                ts.iter().map(ty_res).collect(),
+                            )),
+                        )
+                    })
+                    .collect(),
+            )),
+        ),
+    }
+}
+
+fn field_payloads(kind: &FieldKind) -> Vec<TyRes> {
+    match kind {
+        FieldKind::State { ty, .. } => vec![ty_res(ty)],
+        FieldKind::Pending { payload, .. } => vec![ty_res(payload)],
+        FieldKind::Batch { payload, .. } => vec![ty_res(payload)],
+        FieldKind::Next { ty } => vec![ty_res(ty)],
+        FieldKind::Caller { arg, ret, .. } => {
+            vec![ty_res(arg), ty_res(ret)]
+        }
+        FieldKind::Plain { ty } => {
+            ty.as_ref().map(|t| vec![ty_res(t)]).unwrap_or_default()
+        }
+        FieldKind::Probe { ty, .. } => vec![ty_res(ty)],
+        FieldKind::Ghost { ty } => vec![ty_res(ty)],
+    }
+}
+
+fn raw_construct_stmt(stmt: &syn::Stmt) -> RawConstructStmt {
+    match stmt {
+        syn::Stmt::Local(l) => RawConstructStmt::Local {
+            pat: match &l.pat {
+                syn::Pat::Ident(p) => Some(p.ident.to_string()),
+                _ => None,
+            },
+            init: l.init.as_ref().map(|init| raw_expr(&init.expr)),
+            init_has_cl_new: l
+                .init
+                .as_ref()
+                .map(|init| {
+                    quote::ToTokens::to_token_stream(&init.expr)
+                        .to_string()
+                        .contains("cl_new")
+                })
+                .unwrap_or(false),
+        },
+        syn::Stmt::Expr(e, _) => RawConstructStmt::Expr(raw_expr(e)),
+        syn::Stmt::Item(_) => RawConstructStmt::Other("item".into()),
+        syn::Stmt::Macro(_) => RawConstructStmt::Other("macro".into()),
+    }
+}
+
 fn raw_tokens(toks: proc_macro2::TokenStream) -> Vec<RawToken> {
     toks.into_iter()
         .map(|t| match t {
@@ -4239,6 +4585,11 @@ fn raw_field_decl(
             .consts
             .iter()
             .map(|(k, v)| (k.clone(), *v))
+            .collect(),
+        subst_types: subst
+            .types
+            .iter()
+            .map(|(k, v)| (k.clone(), ty_res(v)))
             .collect(),
         name,
         attrs: f.attrs.iter().map(raw_attr).collect(),
@@ -12141,6 +12492,16 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     attrs: m.raw_attrs.clone(),
                     sig_args: m.sig_args.clone(),
                     ret_resolve_ok: m.ret_resolve_ok,
+                    sig_arg_tys: m.sig_arg_tys.clone(),
+                    sig_ret_ty: m.sig_ret_ty.clone(),
+                    resolved_args: m
+                        .args
+                        .iter()
+                        .map(|(_, t)| ty_res(t))
+                        .collect(),
+                    resolved_ret: ty_res(&m.ret),
+                    subst_types: m.subst_types.clone(),
+                    subst_consts: m.subst_consts.clone(),
                 })
                 .collect(),
             all_helpers: world
@@ -12169,6 +12530,32 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 .iter()
                 .map(|(k, e)| (k.clone(), raw_expr(e)))
                 .collect(),
+            field_payloads: comp
+                .fields
+                .iter()
+                .map(|f| field_payloads(&f.kind))
+                .collect(),
+            cfg_type_params: cfg
+                .type_params
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        syn::parse_str::<syn::Type>(v)
+                            .ok()
+                            .map(|t| raw_type(&t)),
+                    )
+                })
+                .collect(),
+            world_structs: world.raw_structs.clone(),
+            world_enums: world.raw_enums.clone(),
+            world_interfaces: world.raw_interfaces.clone(),
+            forwarded: comp
+                .forwarded
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            hierarchy: comp.hierarchy.clone(),
         }
     };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
