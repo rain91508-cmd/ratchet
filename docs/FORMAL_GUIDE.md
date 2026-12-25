@@ -1,0 +1,196 @@
+# Formal Guide
+
+User-facing consolidation of the formal surface. Verdicts,
+ledgers, and design records live in the sibling `FORMAL_*.md`
+files; this guide is syntax and workflow. Rust snippets below
+are compile-verified in
+`crates/ratchet-formal/tests/guide_examples.rs` or cited from
+corpus contracts, so drift fails tests.
+
+## Discharge classes and engines
+
+Never conflate classes in counts:
+
+- `smt` — SMT-LIB subprocess discharge. Pair-required means
+  **any two independent engines** agreeing on a definite
+  verdict (ruling 2026-12-25); default pair z3 + cvc5.
+  Single-engine PASS never counts proven; definite
+  disagreement is a hard failure; an Unknown leg neither
+  counts nor vetoes; duplicate engine kind refuses by name.
+- `lean` — Lean kernel proof / `decide`, axiom gate
+  {propext, Classical.choice, Quot.sound} only.
+- `lean+smt` — DIY translator statement discharged by SMT
+  (trusted, no reconstruction), or lean-smt reconstruction
+  for the leaf-abstracted Int fragment.
+- `axiom` — `#[axiom]`, assumed, listed, never proven.
+
+Engines: z3, cvc5 (Int + BV), bitwuzla (BV; Int refused by
+name at capability probe), yices, boolector (sby legs).
+Selection is configuration, not code:
+
+```rust
+let cfg = SolverConfig::from_env_map(&|k| map.get(k).cloned())?;
+// RATCHET_FORMAL_SOLVERS=bitwuzla,z3
+// RATCHET_FORMAL_SOLVER_TIMEOUT_SECS=60
+// RATCHET_FORMAL_Z3 / _CVC5 / _BITWUZLA / _YICES = paths
+```
+
+One engine without explicit single policy refuses by name;
+policy is never silently weakened. Tool absence is
+skip-with-lines; `RATCHET_FORMAL_REQUIRE_SOLVERS=1` (or
+`_REQUIRE_TOOLS=1`) makes absence a failure.
+
+## SVA properties (`sva!`)
+
+Primary surface is near-verbatim SVA. Leaves are census
+names, validated against the encoded component; unknown or
+out-of-fragment leaves refuse by name.
+
+```rust
+let props = ratchet::sva! {
+    census(count, pop_accepted, reset, req, grant, busy, done);
+    p1: assert property (@(posedge clk) pop_accepted |-> count > 0);
+    p2: assert property (@(posedge clk) reset |=> count == 0);
+    resp: assert property (@(posedge clk) req |-> s_eventually grant);
+    fair: assume property (@(posedge clk) always s_eventually grant);
+    hold: assert property (@(posedge clk) busy s_until done);
+    weak: assert property (@(posedge clk) busy until done);
+};
+```
+
+Bounded fragment: `|->` overlapping, `|=>` non-overlapping,
+`##n`, `##[lo:hi]`, sequences, `[*n]`, `$rose/$fell/$past`,
+`disable iff`, bounded until/eventually, in-block
+`spec name(params) = <prop>;` declarations, bounded
+`forall(i, lo..hi, pred)` unrolled. Assert = bad stays 0,
+cover = SAT hit, assume = per-cycle legality.
+
+Emission routes: monitor RTL (portable, yosys/SymbiYosys
+form, differentially gated) and native SVA checker modules
++ `bind` (preferred external-tool form, opt-in, DUT text
+byte-identical prefix; Verilator-differential). Exact attempt
+semantics are spelled where SVA differs (e.g. `disable_if`
+as implication, since SVA `disable iff` aborts at any attempt
+cycle).
+
+## Full LTL (liveness)
+
+`s_eventually p` (F), `always p` (G, nestable; SVA
+`s_always` is bounded-range only and refuses by name),
+`a s_until b` (strong U), `a until b` (weak W), unrestricted
+nesting — `always s_eventually grant` is fairness.
+
+Finite evaluator is three-valued: an undischarged strong
+obligation is undecided, never pass; `G F p` never passes
+finitely. Monitor RTL and SMT compilation refuse liveness
+by name, naming discharge routes: ranking proof
+(`prove_eventually_ranked`, `prove_strong_until_ranked`,
+`prove_weak_until`; one-tick obligations pair-required,
+fairness assumptions named in the verdict) or external
+formal tool via native SVA. No Büchi product / general LTL
+model checking.
+
+## Contracts
+
+On `#[callee]` methods (corpus form, stdlib):
+
+```rust
+#[total]
+#[requires(queue_has_room(self.count, N as u32))]
+#[ensures(ok && post(self.push_req.valid())
+    && post(self.hist) == self.hist + 1)]
+```
+
+Fragment: literals, arg/`ret`/`ok`, `self.` leaves incl.
+pending `valid()`/`consumed()`, batch `len()`, family
+per-index, casts, `!`/`-`, `&&`/`||`, comparisons,
+`+`/`-`/`*`, guarded division (named nonzero obligation,
+never assumed), spec calls. `old`/`post` are schedule-point
+snapshots; `ok` is derived readiness. Composition: callee
+`I ∧ auto-invariant ∧ called ∧ R ⇒ E`; caller discharges
+arg-only `R`, assumes arg/ret/ok projection of `E`, state
+conjuncts are named residue. Non-vacuity: cover +
+ensures-non-trivial + requires-violable legs.
+
+Specs: `#[spec]` predicate/value helpers (closed specs emit
+SMT `define-fun`, captured-leaf specs expand);
+`#[spec(recursive)]` emits `define-fun-rec` (mutual
+recursion and captured-leaf recursive specs refuse);
+bounded `forall(i, 0..N, pred)` unrolls (cap 1024);
+unbounded `forall(i, u32, pred)` / `exists(i, u32, pred)`
+lower to real SMT quantifiers (`ALL` logic,
+capability-probed) and Lean ∀/∃ in VC generation.
+
+Ghost state: `#[ghost(default = 0)]` field, updates only via
+`ghost!(self.hist = ...)`; excluded from SV/FST/KDB
+(byte-identical asserted); model read/write outside
+`ghost!` errors by name.
+
+Totality: `#[never_panics]` fault-freedom under
+requires+invariant; `#[total]` adds bounded-loop census
+(data-dependent loops refuse); `#[total(variant = expr)]`
+adds decrease + bounded-below obligation pair-required —
+loop-bound must still discharge, a variant never licenses
+silent truncation. `#[axiom]` is opt-in, listed
+unconditionally, never counts proven; corpus use is none,
+scan-asserted.
+
+## Lean route
+
+`lean_spec("RatchetFormalLean.BypassQueue.QueueInvariant", 4, post_state)`
+in requires/ensures references a named Lean spec
+(`pre_state`/`post_state` snapshot leaves, predicate position
+only; `sva!` refuses it by name). Identity is
+`<qualified>@<body-hash>`; hash mutation invalidates by name.
+VC form: `I(pre) ∧ R ∧ called ∧ step = post ⇒ E`. SMT form
+is generated from the same Lean definition where in
+fragment, else SMT refuses by name while Lean discharges.
+Corpus: 60/60 gated, hypothesis-free schedule invariance,
+scanner/census/type-resolution/body-renaming re-derived in
+Lean exact by `decide` (remaining inputs named in
+FORMAL_TIER3_ELAB.md).
+
+## Constrained random + coverage
+
+```rust
+let mut r = Randomizer::new(99);
+r.add_var(RandVar::bv_range("x", 8, 0, 7).randc());
+let v = r.randomize().expect("randc");
+```
+
+rand/randc (permutation cycling, oversized domain refused),
+soft constraints, solve-before, dist; transaction mode for
+temporal assumes (per-cycle temporal assume refuses by
+name). Coverage:
+
+```rust
+let mut g = Covergroup::new("bypass_cg");
+g.add_point(Coverpoint::new("count_cp", "count")
+    .bins_split("cnt", 0, 4, 5)
+    .illegal_bin(Bin::range("overflow", 5, 255)))?;
+g.add_cross(Cross::new("enq_x_count", &["enq_cp", "count_cp"]))?;
+```
+
+Illegal bins are checked before ignore bins; overlapping
+regular bins and duplicate labels/values refuse by name.
+Cover-directed campaigns close bins by construction.
+
+## Refusals
+
+Out-of-fragment is refused **by name**, never silently
+approximated: unbound leaf, division obligation escaping a
+binder, shadowing, mutual recursion, nested-temporal forms
+outside the monitor fragment, liveness to monitor/SMT,
+quantifier to SV emission, duplicate engine, incapable
+engine for the query fragment, oversized randc domain,
+declared-but-unconsumed variant. A refusal names the
+construct and, where one exists, the discharge route that
+does support it.
+
+## Where verdicts live
+
+FORMAL_C1/C2/C3/C4 (safety, contracts, refinement, schedule
+invariance), FORMAL_CRG, FORMAL_COMPOSE, FORMAL_TIER3_*
+(workflow, semantics, VCgen, translator, spec surface,
+corpus, proofs, schedule, elaboration). Original tables are
+never rewritten; updates are dated addenda.
