@@ -27,3 +27,4 @@ fi
 (cd .. && cargo test -p ratchet-formal --test tier3_corpus -- --nocapture)
 "$LAKE" exe corpus_differential traces/corpus.txt
 "$LAKE" exe corpus_differential --mutation-control traces/corpus.txt
+(cd .. && cargo test -p ratchet-formal --test tier3_scanner -- --nocapture)

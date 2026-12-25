@@ -1,0 +1,19 @@
+import RatchetFormalLean.Scanner
+
+set_option maxHeartbeats 1000000
+set_option maxRecDepth 10000
+namespace RatchetFormalLean.ScannerCorpus
+
+open RatchetFormalLean.Scanner
+
+/-! WrapCounterCL: fields=2 methods=4 helpers=1 actions=2 edges=0 -/
+def WrapCounterCL_fields : List CensusField := [⟨"value", .state, none, none, none⟩, ⟨"req", .pending, none, none, none⟩]
+def WrapCounterCL_methods : List Method := [⟨"construct", .plain, none, false, none, false, .noneE, (.cons (.stmtExpr (.call (some "cl_new") .nil)) .nil)⟩, ⟨"step", .callee, none, false, none, true, .noneE, (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "req") (.cons (.path "inp" true) .nil))) (.cons (.stmtLocal (.someE (.ifE (.binary false (.path "N" true) (.litInt 1)) (.cons (.stmtExpr (.litInt 0)) .nil) (.someE (.block (.cons (.stmtExpr (.cast (.paren (.binary false (.path "N" true) (.litInt 1))))) .nil))))) .noneE) (.cons (.stmtLocal (.someE (.call (some "range_counter_next") (.cons (.field (.path "self" true) "value") (.cons (.litInt 0) (.cons (.path "last" true) (.cons (.litInt 1) (.cons .other (.cons (.field (.path "inp" true) "enable") (.cons (.field (.path "inp" true) "reset") .nil))))))))) .noneE) (.cons (.stmtExpr (.path "wrap" true)) .nil))))⟩, ⟨"value", .callee, none, false, none, true, .noneE, (.cons (.stmtExpr (.field (.path "self" true) "value")) .nil)⟩, ⟨"up_state", .commit, none, false, none, true, .noneE, (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "req") .nil) (.cons (.stmtLocal (.someE (.methodCall "consume" (.field (.path "self" true) "req") .nil)) .noneE) (.cons (.stmtLocal (.someE (.ifE (.binary false (.path "N" true) (.litInt 1)) (.cons (.stmtExpr (.litInt 0)) .nil) (.someE (.block (.cons (.stmtExpr (.cast (.paren (.binary false (.path "N" true) (.litInt 1))))) .nil))))) .noneE) (.cons (.stmtLocal (.someE (.call (some "range_counter_next") (.cons (.field (.path "self" true) "value") (.cons (.litInt 0) (.cons (.path "last" true) (.cons (.litInt 1) (.cons .other (.cons (.field (.path "inp" true) "enable") (.cons (.field (.path "inp" true) "reset") .nil))))))))) .noneE) (.cons (.stmtExpr (.assign (.field (.path "self" true) "value") (.path "next" true))) .nil)))) .noneE)) .nil)⟩]
+def WrapCounterCL_helpers : List Helper := [⟨"range_counter_next", ["value", "head", "last", "step", "down", "enable", "reset"], (.cons (.stmtExpr (.ifE (.path "reset" true) (.cons (.stmtExpr (.returnE (.someE (.tuple (.cons (.path "head" true) (.cons .other .nil)))))) .nil) .noneE)) (.cons (.stmtExpr (.ifE (.unary false (.path "enable" true)) (.cons (.stmtExpr (.returnE (.someE (.tuple (.cons (.path "value" true) (.cons .other .nil)))))) .nil) .noneE)) (.cons (.stmtExpr (.ifE (.binary false (.path "value" true) (.path "last" true)) (.cons (.stmtExpr (.tuple (.cons (.path "head" true) (.cons .other .nil)))) .nil) (.someE (.ifE (.path "down" true) (.cons (.stmtExpr (.tuple (.cons (.binary false (.path "value" true) (.path "step" true)) (.cons .other .nil)))) .nil) (.someE (.block (.cons (.stmtExpr (.tuple (.cons (.binary false (.path "value" true) (.path "step" true)) (.cons .other .nil)))) .nil))))))) .nil)))⟩]
+def WrapCounterCL_binds : List (String × String) := []
+def WrapCounterCL_actions : List ActionInput := [⟨"step", "testbench(WrapCounterCL.step)", .callee, none, 0⟩, ⟨"value", "testbench(WrapCounterCL.value)", .callee, none, 0⟩]
+def WrapCounterCL_orderBefore : List (String × String) := []
+def WrapCounterCL_expected : Derivation := ⟨[⟨[⟨"req", .whole, .set⟩], ["value"], []⟩, ⟨[], ["value"], []⟩], [], [], [0, 1]⟩
+theorem WrapCounterCL_derive : deriveAll WrapCounterCL_fields WrapCounterCL_methods WrapCounterCL_helpers WrapCounterCL_binds WrapCounterCL_actions WrapCounterCL_orderBefore = some WrapCounterCL_expected := by decide
+
+end RatchetFormalLean.ScannerCorpus
