@@ -1,0 +1,19 @@
+import RatchetFormalLean.Scanner
+
+set_option maxHeartbeats 1000000
+set_option maxRecDepth 10000
+namespace RatchetFormalLean.ScannerCorpus
+
+open RatchetFormalLean.Scanner
+
+/-! PipeQueueCL: fields=7 methods=5 helpers=0 actions=3 edges=0 -/
+def PipeQueueCL_fields : List CensusField := [⟨"data", .state, none, none, none⟩, ⟨"head", .state, none, none, none⟩, ⟨"tail", .state, none, none, none⟩, ⟨"count", .state, none, none, none⟩, ⟨"push_req", .pending, none, none, none⟩, ⟨"pop_req", .pending, (some .bypass), none, none⟩, ⟨"bypassed", .pending, (some .bypass), none, none⟩]
+def PipeQueueCL_methods : List Method := [⟨"construct", .plain, none, false, none, false, .noneE, (.cons (.stmtExpr (.call (some "cl_new") .nil)) .nil)⟩, ⟨"enq", .callee, (some .pipe), false, none, true, (.someE (.binary false (.field (.path "self" true) "count") (.cast (.path "N" true)))), (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "push_req") (.cons (.path "msg" true) .nil))) .nil)⟩, ⟨"deq", .callee, none, false, none, true, (.someE (.binary false (.field (.path "self" true) "count") (.litInt 0))), (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "pop_req") (.cons (.tuple .nil) .nil))) (.cons (.stmtExpr (.methodCall "get" (.index (.field (.path "self" true) "data") (.cast (.field (.path "self" true) "head"))) .nil)) .nil))⟩, ⟨"peek", .callee, none, false, none, true, (.someE (.binary false (.field (.path "self" true) "count") (.litInt 0))), (.cons (.stmtExpr (.methodCall "get" (.index (.field (.path "self" true) "data") (.cast (.field (.path "self" true) "head"))) .nil)) .nil)⟩, ⟨"up_state", .commit, none, false, none, true, .noneE, (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "pop_req") .nil) (.cons (.stmtExpr (.methodCall "consume" (.field (.path "self" true) "pop_req") .nil)) (.cons (.stmtExpr (.assign (.field (.path "self" true) "head") (.binary false (.paren (.binary false (.field (.path "self" true) "head") (.litInt 1))) (.cast (.path "N" true))))) (.cons (.stmtExpr (.binary true (.field (.path "self" true) "count") (.litInt 1))) .nil))) .noneE)) (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "push_req") .nil) (.cons (.stmtLocal (.someE (.methodCall "consume" (.field (.path "self" true) "push_req") .nil)) .noneE) (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "bypassed") .nil) (.cons (.stmtExpr (.methodCall "consume" (.field (.path "self" true) "bypassed") .nil)) .nil) (.someE (.block (.cons (.stmtExpr (.methodCall "set" (.index (.field (.path "self" true) "data") (.cast (.field (.path "self" true) "tail"))) (.cons (.path "v" true) .nil))) (.cons (.stmtExpr (.assign (.field (.path "self" true) "tail") (.binary false (.paren (.binary false (.field (.path "self" true) "tail") (.litInt 1))) (.cast (.path "N" true))))) (.cons (.stmtExpr (.binary true (.field (.path "self" true) "count") (.litInt 1))) .nil))))))) .nil)) .noneE)) .nil))⟩]
+def PipeQueueCL_helpers : List Helper := []
+def PipeQueueCL_binds : List (String × String) := []
+def PipeQueueCL_actions : List ActionInput := [⟨"enq", "testbench(PipeQueueCL.enq)", .callee, none, 0⟩, ⟨"deq", "testbench(PipeQueueCL.deq)", .callee, none, 0⟩, ⟨"peek", "testbench(PipeQueueCL.peek)", .callee, none, 0⟩]
+def PipeQueueCL_orderBefore : List (String × String) := []
+def PipeQueueCL_expected : Derivation := ⟨[⟨[⟨"push_req", .whole, .set⟩], ["count"], []⟩, ⟨[⟨"pop_req", .whole, .set⟩], ["count", "data", "head"], []⟩, ⟨[], ["count", "data", "head"], []⟩], [("bypassed", .bypass), ("pop_req", .bypass), ("push_req", .pipe)], [], [1, 0, 2]⟩
+theorem PipeQueueCL_derive : deriveAll PipeQueueCL_fields PipeQueueCL_methods PipeQueueCL_helpers PipeQueueCL_binds PipeQueueCL_actions PipeQueueCL_orderBefore = some PipeQueueCL_expected := by decide
+
+end RatchetFormalLean.ScannerCorpus

@@ -15,3 +15,5 @@ import RatchetFormalLean.ElaborationArbiter
 import RatchetFormalLean.ElaborationTop
 import RatchetFormalLean.CorpusActions
 import RatchetFormalLean.Corpus
+import RatchetFormalLean.Scanner
+import RatchetFormalLean.ScannerCorpus
