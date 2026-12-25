@@ -16,6 +16,7 @@ use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use syn::visit::Visit;
 
 const LOCAL_STRIDE: usize = 256;
 const STACK_SIZE: usize = 65536;
@@ -3659,7 +3660,7 @@ fn lower_method_call(
                 let syn::Expr::Closure(closure) = &m.args[0] else {
                     return Err("or_insert_with expects a closure".to_string());
                 };
-                let fid = compile_closure_fn(builder, module, shared, state, closure, &[], &v)?;
+                let (fid, ctx_addr) = compile_closure_with_captures(builder, module, shared, state, closure, &[], &v)?;
                 let local = module.declare_func_in_func(fid, builder.func);
                 let faddr = builder.ins().func_addr(types::I64, local);
                 let out_ty = Ty::RefMut(Box::new((*v).clone()));
@@ -3671,11 +3672,99 @@ fn lower_method_call(
                     module,
                     shared,
                     &fname,
-                    &[types::I64, types::I64, types::I64, types::I64],
+                    &[types::I64, types::I64, types::I64, types::I64, types::I64],
                     &[],
-                    &[map_addr, key_ptr, faddr, out_addr],
+                    &[map_addr, key_ptr, faddr, ctx_addr, out_addr],
                 )?;
                 return Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) });
+            }
+        }
+    }
+    if method == "any" && m.args.len() == 1 {
+        if let syn::Expr::MethodCall(iter_call) = &*m.receiver {
+            if iter_call.method == "iter" && iter_call.args.is_empty() {
+                let vec_val = lower_expr(builder, module, shared, state, &iter_call.receiver, None)?;
+                let vec_addr = match vec_val.kind {
+                    ValKind::Addr(a) => a,
+                    _ => return Err("Vec::iter receiver must be an address".to_string()),
+                };
+                let Ty::Vec(elem) = vec_val.ty.clone() else {
+                    return Err("iter() on non-Vec".to_string());
+                };
+                let key = vec_val.ty.key();
+                let len = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &format!("__cl_vec_{key}_len"),
+                    &[types::I64],
+                    &[types::I64],
+                    &[vec_addr],
+                )?[0];
+                let data = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &format!("__cl_vec_{key}_data"),
+                    &[types::I64],
+                    &[types::I64],
+                    &[vec_addr],
+                )?[0];
+                let syn::Expr::Closure(closure) = &m.args[0] else {
+                    return Err("any expects a closure".to_string());
+                };
+                let (fid, ctx_addr) = compile_closure_with_captures(
+                    builder,
+                    module,
+                    shared,
+                    state,
+                    closure,
+                    &[(*elem).clone()],
+                    &Ty::Bool,
+                )?;
+                let local = module.declare_func_in_func(fid, builder.func);
+                let faddr = builder.ins().func_addr(types::I64, local);
+                let idx_ty = Ty::Int(IntTy::usize());
+                let idx_addr = alloc_local(builder, state, &idx_ty, shared.model)?;
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().store(MemFlagsData::trusted(), zero, idx_addr, 0);
+                let res_addr = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+                let f8 = builder.ins().iconst(types::I8, 0);
+                builder.ins().store(MemFlagsData::trusted(), f8, res_addr, 0);
+                let loop_b = new_block(builder, state);
+                let body_b = new_block(builder, state);
+                let set_b = new_block(builder, state);
+                let next_b = new_block(builder, state);
+                let done_b = new_block(builder, state);
+                builder.ins().jump(loop_b, &[]);
+                switch_block(builder, state, loop_b);
+                let idx = builder.ins().load(types::I64, MemFlagsData::trusted(), idx_addr, 0);
+                let cond = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+                builder.ins().brif(cond, body_b, &[], done_b, &[]);
+                switch_block(builder, state, body_b);
+                let esize = size_of_ty(builder, shared, state, &elem)?;
+                let off = builder.ins().imul(idx, esize);
+                let elem_ptr = builder.ins().iadd(data, off);
+                let out_b = alloc_local(builder, state, &Ty::Bool, shared.model)?;
+                let sig = sysv_sig(&[types::I64, types::I64, types::I64], &[types::I32]);
+                let sig_ref = builder.import_signature(sig);
+                let call = builder.ins().call_indirect(sig_ref, faddr, &[ctx_addr, elem_ptr, out_b]);
+                let _ = builder.inst_results(call);
+                let bval = builder.ins().load(types::I8, MemFlagsData::trusted(), out_b, 0);
+                let is_true = builder.ins().icmp_imm_s(IntCC::NotEqual, bval, 0);
+                builder.ins().brif(is_true, set_b, &[], next_b, &[]);
+                switch_block(builder, state, set_b);
+                let one8 = builder.ins().iconst(types::I8, 1);
+                builder.ins().store(MemFlagsData::trusted(), one8, res_addr, 0);
+                builder.ins().jump(done_b, &[]);
+                switch_block(builder, state, next_b);
+                let one = builder.ins().iconst(types::I64, 1);
+                let next_idx = builder.ins().iadd(idx, one);
+                builder.ins().store(MemFlagsData::trusted(), next_idx, idx_addr, 0);
+                builder.ins().jump(loop_b, &[]);
+                switch_block(builder, state, done_b);
+                let res = builder.ins().load(types::I8, MemFlagsData::trusted(), res_addr, 0);
+                return Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(res) });
             }
         }
     }
@@ -5267,6 +5356,73 @@ fn collect_iter_chain<'a>(
     Ok(expr)
 }
 
+fn collect_pat_names(pat: &syn::Pat, out: &mut HashSet<String>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            out.insert(pi.ident.to_string());
+        }
+        syn::Pat::Reference(pr) => collect_pat_names(&pr.pat, out),
+        syn::Pat::Tuple(tp) => {
+            for e in &tp.elems {
+                collect_pat_names(e, out);
+            }
+        }
+        syn::Pat::Type(pt) => collect_pat_names(&pt.pat, out),
+        _ => {}
+    }
+}
+
+struct FreeVarCollector {
+    names: Vec<String>,
+    bound: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for FreeVarCollector {
+    fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+        if p.qself.is_none() && p.path.segments.len() == 1 {
+            let n = p.path.segments[0].ident.to_string();
+            if !self.bound.contains(&n) && !self.names.contains(&n) {
+                self.names.push(n);
+            }
+        }
+        syn::visit::visit_expr_path(self, p);
+    }
+}
+
+fn bind_closure_pattern(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    pat: &syn::Pat,
+    ty: &Ty,
+    addr: Value,
+) -> Result<(), String> {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            state.bind(pi.ident.to_string(), Local { ty: ty.clone(), addr });
+            Ok(())
+        }
+        syn::Pat::Wild(_) => Ok(()),
+        syn::Pat::Reference(pr) => bind_closure_pattern(builder, module, shared, state, &pr.pat, ty, addr),
+        syn::Pat::Tuple(tp) => {
+            let elems = ty
+                .tuple_elems()
+                .ok_or_else(|| "tuple pattern on non-tuple".to_string())?
+                .to_vec();
+            let offsets = tuple_offsets_dynamic(builder, shared, state, &elems)?;
+            for (i, ep) in tp.elems.iter().enumerate() {
+                let ety = elems[i].clone();
+                let eaddr = builder.ins().iadd(addr, offsets[i]);
+                bind_closure_pattern(builder, module, shared, state, ep, &ety, eaddr)?;
+            }
+            Ok(())
+        }
+        syn::Pat::Type(pt) => bind_closure_pattern(builder, module, shared, state, &pt.pat, ty, addr),
+        _ => Err("unsupported closure parameter pattern".to_string()),
+    }
+}
+
 fn compile_closure_fn(
     builder: &mut FunctionBuilder,
     module: &mut ObjectModule,
@@ -5275,10 +5431,12 @@ fn compile_closure_fn(
     closure: &syn::ExprClosure,
     arg_tys: &[Ty],
     ret_ty: &Ty,
+    captures: &[(String, Ty, usize)],
 ) -> Result<FuncId, String> {
     let name = format!("__cl_closure_{}", shared.closure_counter);
     shared.closure_counter += 1;
-    let mut params: Vec<Type> = vec![types::I64; arg_tys.len()];
+    let mut params: Vec<Type> = vec![types::I64]; // ctx
+    params.extend(vec![types::I64; arg_tys.len()]);
     params.push(types::I64); // out_ptr
     let sig = sysv_sig(&params, &[types::I32]);
     let fid = module
@@ -5293,8 +5451,9 @@ fn compile_closure_fn(
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let entry_params = b.block_params(entry).to_vec();
-    let arg_ptrs = entry_params[..arg_tys.len()].to_vec();
-    let out_ptr = entry_params[arg_tys.len()];
+    let ctx_ptr = entry_params[0];
+    let arg_ptrs = entry_params[1..1 + arg_tys.len()].to_vec();
+    let out_ptr = entry_params[1 + arg_tys.len()];
     let stack_slot = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
         STACK_SIZE as u32,
@@ -5331,14 +5490,14 @@ fn compile_closure_fn(
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
     };
+    for (name, ty, off) in captures {
+        let ptr = b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), ctx_ptr, *off as i32);
+        cstate.bind(name.clone(), Local { ty: ty.clone(), addr: ptr });
+    }
     for (i, pat) in closure.inputs.iter().enumerate() {
-        let syn::Pat::Ident(pi) = pat else {
-            return Err("unsupported closure parameter pattern".to_string());
-        };
-        cstate.bind(
-            pi.ident.to_string(),
-            Local { ty: arg_tys[i].clone(), addr: arg_ptrs[i] },
-        );
+        bind_closure_pattern(&mut b, module, shared, &mut cstate, pat, &arg_tys[i], arg_ptrs[i])?;
     }
     let body_val = lower_expr(&mut b, module, shared, &mut cstate, &closure.body, Some(ret_ty))?;
     if !cstate.terminated {
@@ -5358,6 +5517,62 @@ fn compile_closure_fn(
     }
     let _ = builder;
     Ok(fid)
+}
+
+fn compile_closure_with_captures(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+    closure: &syn::ExprClosure,
+    arg_tys: &[Ty],
+    ret_ty: &Ty,
+) -> Result<(FuncId, Value), String> {
+    let mut bound = HashSet::new();
+    for p in &closure.inputs {
+        collect_pat_names(p, &mut bound);
+    }
+    let mut collector = FreeVarCollector { names: Vec::new(), bound };
+    collector.visit_expr(&closure.body);
+    let mut captures: Vec<(String, Ty, Value)> = Vec::new();
+    for name in collector.names {
+        if name == "self" {
+            captures.push((name, Ty::Struct(state.comp_name.clone()), state.self_ptr));
+        } else if let Some(local) = state.lookup(&name) {
+            captures.push((name, local.ty, local.addr));
+        }
+    }
+    let ctx_addr = if captures.is_empty() {
+        builder.ins().iconst(types::I64, 0)
+    } else {
+        let ctx_ty = Ty::Array(
+            Box::new(Ty::Int(IntTy::new(false, 64))),
+            ArrayLen::Const(captures.len()),
+        );
+        let ctx_addr = alloc_local(builder, state, &ctx_ty, shared.model)?;
+        for (i, (_, _, addr)) in captures.iter().enumerate() {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), *addr, ctx_addr, (i * 8) as i32);
+        }
+        ctx_addr
+    };
+    let cap_meta: Vec<(String, Ty, usize)> = captures
+        .iter()
+        .enumerate()
+        .map(|(i, (n, t, _))| (n.clone(), t.clone(), i * 8))
+        .collect();
+    let fid = compile_closure_fn(
+        builder,
+        module,
+        shared,
+        state,
+        closure,
+        arg_tys,
+        ret_ty,
+        &cap_meta,
+    )?;
+    Ok((fid, ctx_addr))
 }
 
 fn apply_closure(

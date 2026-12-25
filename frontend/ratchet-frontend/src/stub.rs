@@ -2795,7 +2795,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let krty = rust_type(k, &model.structs);
                 let vrty = rust_type(v, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_entry_or_insert_with_{key}(map: *mut u8, key: *const u8, init: extern \"C\" fn(*mut u8), out: *mut u8) {{\n    unsafe {{\n        let m = &mut *(map as *mut {rty});\n        let k = ::std::ptr::read(key as *const {krty});\n        let v = m.entry(k).or_insert_with(|| {{\n            let mut tmp = ::std::mem::MaybeUninit::<{vrty}>::uninit();\n            init(tmp.as_mut_ptr());\n            tmp.assume_init()\n        }});\n        *(out as *mut *mut {vrty}) = v as *mut {vrty};\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_entry_or_insert_with_{key}(map: *mut u8, key: *const u8, init: extern \"C\" fn(*mut u8, *mut u8), ctx: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let m = &mut *(map as *mut {rty});\n        let k = ::std::ptr::read(key as *const {krty});\n        let v = m.entry(k).or_insert_with(|| {{\n            let mut tmp = ::std::mem::MaybeUninit::<{vrty}>::uninit();\n            init(ctx, tmp.as_mut_ptr());\n            tmp.assume_init()\n        }});\n        *(out as *mut *mut {vrty}) = v as *mut {vrty};\n    }}\n}}\n\n"
                 ));
             }
             _ => {}
