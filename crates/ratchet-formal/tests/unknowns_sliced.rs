@@ -1752,6 +1752,9 @@ fn unknowns_c3_signdiv_census() {
                     count(x, under_ite, out);
                 }
             }
+            Expr::Forall(_, body) | Expr::Exists(_, body) => {
+                count(body, under_ite, out)
+            }
         }
     }
     let mut exposed: Vec<(&str, Vec<(&'static str, bool)>)> = Vec::new();

@@ -228,6 +228,7 @@ fn tier3_translator_gates() {
             ("cap".into(), Sort::Int),
         ],
         body: Expr::BvCmp("<", Box::new(count()), Box::new(cap())),
+        recursive: false,
     };
     let room = FunDef {
         name: "enc_queue_room".into(),
@@ -240,6 +241,7 @@ fn tier3_translator_gates() {
             Expr::BvBin("-", Box::new(cap()), Box::new(count())),
             Expr::int(0),
         ),
+        recursive: false,
     };
     let enc_goal = |bound: i128| {
         Expr::implies(

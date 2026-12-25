@@ -852,3 +852,45 @@ worst leg to 10.6 s, so the legs stay sequential. Under
 synthetic load (12 CPU hogs on 16 cores plus external
 load, load average ~26) all 20 legs discharged pair-
 required under the cap, worst leg 19.2 s.
+
+## Unbounded quantification + recursive spec addendum (2026-12-25)
+
+Contract surface gains unbounded quantification
+`forall(i, u32, pred)` / `exists(i, u32, pred)` (typed
+binder, no range) alongside the Tier 2 bounded form.
+It lowers to a real SMT quantifier: query logic upgrades
+from the QF family to `ALL`, and the solver capability
+probe gains a quantified leg (an engine that cannot
+discharge quantified queries refuses by name before
+discharge, never as a mid-proof Unknown). Binder
+discipline: shadowing refuses by name, substitution is
+capture-avoiding (alpha-renaming), free-variable and
+rename traversals are binder-aware, a division obligation
+mentioning the bound variable refuses (guard inside the
+predicate), and concrete evaluation / SV emission /
+monitor property surface refuse unbounded quantifiers by
+name (no finite form). VC generation emits Lean
+`\u{2200}`/`\u{2203}` with typed binders.
+
+`#[spec(recursive)]` closed specs lower to
+`define-fun-rec` formal objects: the self-call is a named
+application, definition identity hashes the
+self-placeholder body and rewrites it to the mangled
+name. Conditional bodies (`if cond { a } else { b }`)
+lower in the contract fragment generally. Mutual
+recursion, captured-leaf recursive specs, unknown
+`#[spec(..)]` arguments, and expansion of a recursive
+spec refuse by name. Generated Lean definitions refuse
+recursive specs by name (hand-written Lean definition via
+`lean_spec(..)` is the Lean route; SMT discharges via
+define-fun-rec).
+
+Gates (`tests/recspec.rs`): quantified vs bounded
+differential xor-UNSAT pair-required, exists witness,
+mutated quantifier body SAT, surface recursive
+`sum_to(4) == 10` pair-required, quantified recursive
+closed-form differential `forall n<=8, 2*sum_to(n) ==
+n*(n+1)`, mutated recursive value caught, capture-
+avoiding substitution, and the named refusals above.
+No corpus contract uses the new forms; corpus verdicts
+unchanged.

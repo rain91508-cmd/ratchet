@@ -94,6 +94,7 @@ fn walk(e: &Expr, ctx: &mut Vec<String>, out: &mut Vec<(String, String)>) {
             }
             ctx.pop();
         }
+        Expr::Forall(_, body) | Expr::Exists(_, body) => walk(body, ctx, out),
     }
 }
 

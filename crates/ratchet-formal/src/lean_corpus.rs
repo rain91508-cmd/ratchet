@@ -233,6 +233,12 @@ impl Ctx {
                     "spec application `{name}` in tick step outside Lean corpus fragment (expand first)"
                 ))
             }
+            Expr::Forall(..) | Expr::Exists(..) => {
+                return Err(
+                    "unbounded quantifier in tick step outside Lean corpus fragment (named refusal; quantifiers live in contracts/specs, not the transition encoding)"
+                        .to_string(),
+                )
+            }
         })
     }
 
@@ -281,6 +287,18 @@ fn expr_hash(e: &Expr) -> (u64, usize) {
         Expr::Extract(a, hi, lo) => (mix(mix(18, *hi as u64), *lo as u64), vec![a]),
         Expr::Concat(a, b) => (19, vec![a, b]),
         Expr::App(n, args, _) => (mix(20, n.len() as u64), args.iter().collect()),
+        Expr::Forall(binders, body) => (
+            binders.iter().fold(21u64, |h, (n, _)| {
+                n.bytes().fold(h, |h, b| mix(h, b as u64))
+            }),
+            vec![&**body],
+        ),
+        Expr::Exists(binders, body) => (
+            binders.iter().fold(22u64, |h, (n, _)| {
+                n.bytes().fold(h, |h, b| mix(h, b as u64))
+            }),
+            vec![&**body],
+        ),
     };
     let mut h = tag;
     let mut size = 1usize;

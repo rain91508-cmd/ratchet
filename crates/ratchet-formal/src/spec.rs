@@ -61,7 +61,7 @@ impl SpecParamTy {
             SpecParamTy::Int { signed, .. } => *signed,
         }
     }
-    fn parse(ty: &syn::Type, ctx: &str) -> Result<SpecParamTy, String> {
+    pub(crate) fn parse(ty: &syn::Type, ctx: &str) -> Result<SpecParamTy, String> {
         let name = match ty {
             syn::Type::Path(p) if p.qself.is_none() && p.path.segments.len() == 1 => {
                 p.path.segments[0].ident.to_string()
@@ -96,6 +96,10 @@ impl SpecParamTy {
 #[derive(Clone)]
 pub struct SpecDef {
     pub name: String,
+    /// `#[spec(recursive)]`: self-recursive spec, lowered
+    /// as a `define-fun-rec` formal object. Closed specs
+    /// only; mutual recursion refuses by name.
+    pub recursive: bool,
     pub params: Vec<(String, SpecParamTy)>,
     /// Return type: Bool for predicate specs, Int for value
     /// specs (Tier 2).
@@ -138,6 +142,29 @@ fn has_spec_attr(attrs: &[syn::Attribute]) -> bool {
 
 fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
     let name = f.sig.ident.to_string();
+    let mut recursive = false;
+    for a in &f.attrs {
+        if a.path().segments.last().is_some_and(|sg| sg.ident == "spec") {
+            match &a.meta {
+                syn::Meta::Path(_) => {}
+                syn::Meta::List(l) => {
+                    let toks = l.tokens.to_string();
+                    if toks.trim() == "recursive" {
+                        recursive = true;
+                    } else {
+                        return Err(format!(
+                            "spec `{name}`: unknown #[spec({toks})] argument (only `recursive`; named refusal)"
+                        ));
+                    }
+                }
+                syn::Meta::NameValue(_) => {
+                    return Err(format!(
+                        "spec `{name}`: #[spec = ..] form outside fragment (named refusal)"
+                    ))
+                }
+            }
+        }
+    }
     let ctx = format!("spec `{name}`");
     if !f.sig.generics.params.is_empty() {
         return Err(format!(
@@ -198,7 +225,7 @@ fn parse_spec_fn(f: &syn::ItemFn) -> Result<SpecDef, String> {
             ))
         }
     };
-    Ok(SpecDef { name, params, ret, body })
+    Ok(SpecDef { name, recursive, params, ret, body })
 }
 
 fn collect_specs(items: &[syn::Item], reg: &mut SpecRegistry) -> Result<(), String> {
@@ -291,6 +318,17 @@ pub fn expr_roots(e: &syn::Expr, out: &mut Vec<String>) {
         syn::Expr::Paren(p) => expr_roots(&p.expr, out),
         syn::Expr::Group(g) => expr_roots(&g.expr, out),
         syn::Expr::Cast(c) => expr_roots(&c.expr, out),
+        syn::Expr::If(i) => {
+            expr_roots(&i.cond, out);
+            for stmt in &i.then_branch.stmts {
+                if let syn::Stmt::Expr(e, _) = stmt {
+                    expr_roots(e, out);
+                }
+            }
+            if let Some((_, e)) = &i.else_branch {
+                expr_roots(e, out);
+            }
+        }
         _ => {}
     }
 }
@@ -374,6 +412,7 @@ pub fn substitute_params(
 #[derive(Clone, Debug)]
 pub struct SpecPredicate {
     pub name: String,
+    pub recursive: bool,
     /// (parameter name, sort, signed)
     pub params: Vec<(String, Sort, bool)>,
     /// Body over `Expr::var(param_name, sort)` leaves.
@@ -390,11 +429,40 @@ impl SpecPredicate {
         // spec (Tier 2). Both are named formal objects.
         Ok(SpecPredicate {
             name: name.into(),
+            recursive: false,
             params,
             body,
         })
     }
 
+    /// Recursive combinator spec: body may apply itself via
+    /// `self_call(..)`; emitted `define-fun-rec`.
+    pub fn new_recursive(
+        name: &str,
+        params: Vec<(String, Sort, bool)>,
+        body: Expr,
+    ) -> Result<SpecPredicate, String> {
+        Ok(SpecPredicate { name: name.into(), recursive: true, params, body })
+    }
+    /// Self-application node for a recursive spec body.
+    /// The name is the placeholder the definition lowering
+    /// rewrites to the mangled definition name; combinator
+    /// bodies spell it through `fun_def()` identity: the
+    /// placeholder is `spec__<name>__self`.
+    pub fn self_call(&self, args: Vec<Expr>) -> Result<Expr, String> {
+        if !self.recursive {
+            return Err(format!(
+                "spec `{}` is not recursive: self_call outside fragment (named refusal)",
+                self.name
+            ));
+        }
+        self.check_args(&args)?;
+        Ok(Expr::App(
+            format!("spec__{}__self", self.name),
+            args,
+            self.body.sort(),
+        ))
+    }
     fn check_args(&self, args: &[Expr]) -> Result<(), String> {
         if args.len() != self.params.len() {
             return Err(format!(
@@ -424,11 +492,22 @@ impl SpecPredicate {
             .iter()
             .map(|(n, sort, _)| (n.clone(), *sort))
             .collect();
-        FunDef {
-            name: FunDef::mangled_name(&self.name, &params, &self.body),
-            params,
-            body: self.body.clone(),
-        }
+        // Recursive identity: hash the body with the
+        // self-placeholder, then rewrite the placeholder to
+        // the mangled name (a hash fixed point is impossible;
+        // placeholder hashing is deterministic and
+        // collision-safe in the same sense as define-fun).
+        let name = FunDef::mangled_name(&self.name, &params, &self.body);
+        let body = if self.recursive {
+            rewrite_app_name(
+                &self.body,
+                &format!("spec__{}__self", self.name),
+                &name,
+            )
+        } else {
+            self.body.clone()
+        };
+        FunDef { name, params, body, recursive: self.recursive }
     }
 
     /// Spec-reference node: named application of this spec
@@ -442,6 +521,12 @@ impl SpecPredicate {
     /// Tier 1 expansion form: substitute argument
     /// expressions for parameter leaves.
     pub fn expand(&self, args: Vec<Expr>) -> Result<Expr, String> {
+        if self.recursive {
+            return Err(format!(
+                "spec `{}` is recursive: no finite expansion form (named refusal; define-fun-rec discharge only)",
+                self.name
+            ));
+        }
         self.check_args(&args)?;
         let subst: BTreeMap<String, Expr> = self
             .params
@@ -458,3 +543,56 @@ impl SpecPredicate {
 /// body. The alias keeps call sites readable; `call(..)`
 /// carries the return sort on the application node.
 pub type SpecValue = SpecPredicate;
+
+/// Rewrite every application of `from` to `to` (recursive
+/// spec self-placeholder -> mangled definition name).
+pub(crate) fn rewrite_app_name(e: &Expr, from: &str, to: &str) -> Expr {
+    match e {
+        Expr::App(name, args, sort) => Expr::App(
+            if name == from { to.to_string() } else { name.clone() },
+            args.iter().map(|a| rewrite_app_name(a, from, to)).collect(),
+            *sort,
+        ),
+        Expr::Not(a) => rewrite_app_name(a, from, to).not(),
+        Expr::And(v) => Expr::and(v.iter().map(|x| rewrite_app_name(x, from, to)).collect()),
+        Expr::Or(v) => Expr::or(v.iter().map(|x| rewrite_app_name(x, from, to)).collect()),
+        Expr::Implies(a, b) => Expr::implies(
+            rewrite_app_name(a, from, to),
+            rewrite_app_name(b, from, to),
+        ),
+        Expr::Eq(a, b) => Expr::eq(rewrite_app_name(a, from, to), rewrite_app_name(b, from, to)),
+        Expr::Ite(c, a, b) => Expr::ite(
+            rewrite_app_name(c, from, to),
+            rewrite_app_name(a, from, to),
+            rewrite_app_name(b, from, to),
+        ),
+        Expr::BvBin(op, a, b) => Expr::BvBin(
+            op,
+            Box::new(rewrite_app_name(a, from, to)),
+            Box::new(rewrite_app_name(b, from, to)),
+        ),
+        Expr::BvCmp(op, a, b) => Expr::BvCmp(
+            op,
+            Box::new(rewrite_app_name(a, from, to)),
+            Box::new(rewrite_app_name(b, from, to)),
+        ),
+        Expr::BvNot(a) => Expr::BvNot(Box::new(rewrite_app_name(a, from, to))),
+        Expr::BvNeg(a) => Expr::BvNeg(Box::new(rewrite_app_name(a, from, to))),
+        Expr::ZExt(a, w) => rewrite_app_name(a, from, to).zext(*w),
+        Expr::SExt(a, w) => rewrite_app_name(a, from, to).sext(*w),
+        Expr::Extract(a, hi, lo) => {
+            Expr::Extract(Box::new(rewrite_app_name(a, from, to)), *hi, *lo)
+        }
+        Expr::Concat(a, b) => Expr::Concat(
+            Box::new(rewrite_app_name(a, from, to)),
+            Box::new(rewrite_app_name(b, from, to)),
+        ),
+        Expr::Forall(binders, body) => {
+            Expr::Forall(binders.clone(), Box::new(rewrite_app_name(body, from, to)))
+        }
+        Expr::Exists(binders, body) => {
+            Expr::Exists(binders.clone(), Box::new(rewrite_app_name(body, from, to)))
+        }
+        Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => e.clone(),
+    }
+}
