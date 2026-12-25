@@ -63,6 +63,10 @@ pub struct CodegenOutput {
     pub enum_fields: BTreeMap<String, (Ty, String, Vec<Ty>)>,
     pub helper_instances: Vec<HelperInstance>,
     pub compiled_helpers: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub std_shims: BTreeSet<String>,
+    #[serde(default)]
+    pub fallback_plain_methods: BTreeSet<String>,
 }
 
 struct Shared<'a> {
@@ -81,6 +85,8 @@ struct Shared<'a> {
     enum_makes: BTreeMap<String, (Ty, String, Vec<Ty>)>,
     enum_fields: BTreeMap<String, (Ty, String, Vec<Ty>)>,
     helper_instances: Vec<HelperInstance>,
+    std_shims: BTreeSet<String>,
+    closure_counter: usize,
 }
 
 #[derive(Clone)]
@@ -399,6 +405,11 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => 8 + approx_size(e, model),
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 16,
         Ty::CompHandle(_) => 8,
+        Ty::String => 24,
+        Ty::Box(_) => 8,
+        Ty::HashMap(_, _) => 48,
+        Ty::VecDeque(_) => 32,
+        Ty::Result(_, _) => 64,
         Ty::Str | Ty::Opaque(_) | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
     }
 }
@@ -432,6 +443,7 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
         Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => approx_align(e, model).max(8),
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 8,
         Ty::CompHandle(_) => 8,
+        Ty::String | Ty::Box(_) | Ty::HashMap(_, _) | Ty::VecDeque(_) | Ty::Result(_, _) => 8,
         Ty::Str | Ty::Opaque(_) | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
     }
 }
@@ -1086,8 +1098,14 @@ fn lower_place(
                     }
                 }
             }
-            let (base_addr, mut base_ty) = lower_place(builder, module, shared, state, &ix.expr)?;
+            let (mut base_addr, mut base_ty) = lower_place(builder, module, shared, state, &ix.expr)?;
             if let Ty::Ref(inner) | Ty::RefMut(inner) = &base_ty {
+                base_ty = (**inner).clone();
+            }
+            if let Ty::Box(inner) = &base_ty {
+                base_addr = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), base_addr, 0);
                 base_ty = (**inner).clone();
             }
             let idx_val = lower_expr(
@@ -3003,8 +3021,69 @@ fn lower_call(
     }
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 2 {
-            let tname = p.path.segments[0].ident.to_string();
+            let mut tname = p.path.segments[0].ident.to_string();
             let mname = p.path.segments[1].ident.to_string();
+            if tname == "Self" {
+                tname = state
+                    .impl_type
+                    .clone()
+                    .unwrap_or_else(|| state.comp_name.clone());
+            }
+            if mname == "new" {
+                match tname.as_str() {
+                    "Box" => {
+                        let inner = match expected {
+                            Some(Ty::Box(inner)) => (**inner).clone(),
+                            _ => {
+                                let av = lower_expr(builder, module, shared, state, &c.args[0], None)?;
+                                av.ty.clone()
+                            }
+                        };
+                        let box_ty = Ty::Box(Box::new(inner.clone()));
+                        let av = lower_expr(builder, module, shared, state, &c.args[0], Some(&inner))?;
+                        let ap = val_ptr(builder, module, shared, state, &av)?;
+                        let out_addr = alloc_local(builder, state, &box_ty, shared.model)?;
+                        request_std_shim(shared, "box_new", &box_ty);
+                        let fname = format!("__cl_box_new_{}", box_ty.key());
+                        let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[out_addr, ap])?;
+                        return Ok(Val { ty: box_ty, kind: ValKind::Addr(out_addr) });
+                    }
+                    "HashMap" => {
+                        let Some(Ty::HashMap(_, _)) = expected else {
+                            return Err("HashMap::new needs an expected HashMap type".to_string());
+                        };
+                        let ty = expected.unwrap().clone();
+                        let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                        request_std_shim(shared, "hashmap_new", &ty);
+                        let fname = format!("__cl_hashmap_new_{}", ty.key());
+                        let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                        return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                    }
+                    "Vec" => {
+                        let Some(Ty::Vec(_)) = expected else {
+                            return Err("Vec::new needs an expected Vec type".to_string());
+                        };
+                        let ty = expected.unwrap().clone();
+                        let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                        request_std_shim(shared, "vec_new", &ty);
+                        let fname = format!("__cl_vec_new_{}", ty.key());
+                        let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                        return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                    }
+                    "VecDeque" => {
+                        let Some(Ty::VecDeque(_)) = expected else {
+                            return Err("VecDeque::new needs an expected VecDeque type".to_string());
+                        };
+                        let ty = expected.unwrap().clone();
+                        let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                        request_std_shim(shared, "vecdeque_new", &ty);
+                        let fname = format!("__cl_vecdeque_new_{}", ty.key());
+                        let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
+                        return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                    }
+                    _ => {}
+                }
+            }
             if let Some(pm) = shared
                 .model
                 .plain_methods
@@ -3567,6 +3646,42 @@ fn lower_method_call(
     expected: Option<&Ty>,
 ) -> Result<Val, String> {
     let method = m.method.to_string();
+    if method == "or_insert_with" && m.args.len() == 1 {
+        if let syn::Expr::MethodCall(entry_call) = &*m.receiver {
+            if entry_call.method == "entry" && entry_call.args.len() == 1 {
+                let map_val = lower_expr(builder, module, shared, state, &entry_call.receiver, None)?;
+                let map_addr = match map_val.kind {
+                    ValKind::Addr(a) => a,
+                    _ => return Err("HashMap::entry receiver must be an address".to_string()),
+                };
+                let Ty::HashMap(k, v) = map_val.ty.clone() else {
+                    return Err("entry() on non-HashMap".to_string());
+                };
+                let key_val = lower_expr(builder, module, shared, state, &entry_call.args[0], Some(&k))?;
+                let key_ptr = val_ptr(builder, module, shared, state, &key_val)?;
+                let syn::Expr::Closure(closure) = &m.args[0] else {
+                    return Err("or_insert_with expects a closure".to_string());
+                };
+                let fid = compile_closure_fn(builder, module, shared, state, closure, &[], &v)?;
+                let local = module.declare_func_in_func(fid, builder.func);
+                let faddr = builder.ins().func_addr(types::I64, local);
+                let out_ty = Ty::RefMut(Box::new((*v).clone()));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                request_std_shim(shared, "hashmap_entry_or_insert_with", &map_val.ty);
+                let fname = format!("__cl_hashmap_entry_or_insert_with_{}", map_val.ty.key());
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64, types::I64, types::I64, types::I64],
+                    &[],
+                    &[map_addr, key_ptr, faddr, out_addr],
+                )?;
+                return Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) });
+            }
+        }
+    }
     if let syn::Expr::Path(p) = &*m.receiver {
         if p.path.segments.len() == 1 {
             let rname = p.path.segments[0].ident.to_string();
@@ -4482,7 +4597,19 @@ fn lower_method_call(
             }
             _ => Err(format!("unsupported PendingBatch method `{method}`")),
         },
-        Ty::Vec(_elem) => match method.as_str() {
+        Ty::Vec(elem) => match method.as_str() {
+            "push" => {
+                if m.args.len() != 1 {
+                    return Err("Vec::push expects one arg".to_string());
+                }
+                let av = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                let ap = val_ptr(builder, module, shared, state, &av)?;
+                let key = recv_ty.key();
+                request_std_shim(shared, "vec_push", &recv_ty);
+                let fname = format!("__cl_vec_push_{key}");
+                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, ap])?;
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
             "len" => {
                 let key = recv_ty.key();
                 let fname = format!("__cl_vec_{key}_len");
@@ -5130,6 +5257,99 @@ fn collect_iter_chain<'a>(
         }
     }
     Ok(expr)
+}
+
+fn compile_closure_fn(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    outer: &State,
+    closure: &syn::ExprClosure,
+    arg_tys: &[Ty],
+    ret_ty: &Ty,
+) -> Result<FuncId, String> {
+    let name = format!("__cl_closure_{}", shared.closure_counter);
+    shared.closure_counter += 1;
+    let mut params: Vec<Type> = vec![types::I64; arg_tys.len()];
+    params.push(types::I64); // out_ptr
+    let sig = sysv_sig(&params, &[types::I32]);
+    let fid = module
+        .declare_function(&name, Linkage::Local, &sig)
+        .map_err(|e| format!("declare {name}: {e}"))?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig.clone();
+    ctx.func.name = cranelift_codegen::ir::UserFuncName::user(0, fid.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let entry_params = b.block_params(entry).to_vec();
+    let arg_ptrs = entry_params[..arg_tys.len()].to_vec();
+    let out_ptr = entry_params[arg_tys.len()];
+    let stack_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        STACK_SIZE as u32,
+        4,
+    ));
+    let max_locals = STACK_SIZE / LOCAL_STRIDE;
+    let mut local_addrs = Vec::with_capacity(max_locals);
+    for i in 0..max_locals {
+        local_addrs.push(
+            b.ins()
+                .stack_addr(types::I64, stack_slot, (i * LOCAL_STRIDE) as i32),
+        );
+    }
+    let zero_self = b.ins().iconst(types::I64, 0);
+    let mut cstate = State {
+        comp_name: outer.comp_name.clone(),
+        module_path: outer.module_path.clone(),
+        action_name: name.clone(),
+        self_ptr: zero_self,
+        out_ptr,
+        desc: outer.desc,
+        ret_ty: ret_ty.clone(),
+        local_addrs,
+        next_local_idx: 0,
+        scopes: vec![HashMap::new()],
+        blocks: vec![entry],
+        terminated: false,
+        const_values: outer.const_values.clone(),
+        const_types: outer.const_types.clone(),
+        type_subst: outer.type_subst.clone(),
+        impl_type: outer.impl_type.clone(),
+        drain_iters: vec![HashMap::new()],
+        loops: Vec::new(),
+        temp_guards: Vec::new(),
+        scope_guards: vec![Vec::new()],
+    };
+    for (i, pat) in closure.inputs.iter().enumerate() {
+        let syn::Pat::Ident(pi) = pat else {
+            return Err("unsupported closure parameter pattern".to_string());
+        };
+        cstate.bind(
+            pi.ident.to_string(),
+            Local { ty: arg_tys[i].clone(), addr: arg_ptrs[i] },
+        );
+    }
+    let body_val = lower_expr(&mut b, module, shared, &mut cstate, &closure.body, Some(ret_ty))?;
+    if !cstate.terminated {
+        if !ret_ty.is_unit() {
+            store_value_state(&mut b, module, shared, &mut cstate, &body_val, out_ptr)?;
+        }
+        let zero = b.ins().iconst(types::I32, 0);
+        b.ins().return_(&[zero]);
+        cstate.terminated = true;
+    }
+    for blk in &cstate.blocks {
+        b.seal_block(*blk);
+    }
+    b.finalize(module.target_config());
+    if let Err(e) = module.define_function(fid, &mut ctx) {
+        return Err(format!("define {name}: {e:?}"));
+    }
+    let _ = builder;
+    Ok(fid)
 }
 
 fn apply_closure(
@@ -6437,6 +6657,12 @@ fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
         }
     }
     global.compiled_helpers.extend(part.compiled_helpers);
+    global.std_shims.extend(part.std_shims);
+    global.fallback_plain_methods.extend(part.fallback_plain_methods);
+}
+
+fn request_std_shim(shared: &mut Shared, kind: &str, ty: &Ty) {
+    shared.std_shims.insert(format!("{kind}:{}", ty.key()));
 }
 
 fn compile_one_action(
@@ -6468,6 +6694,8 @@ fn compile_one_action(
         enum_makes: BTreeMap::new(),
         enum_fields: BTreeMap::new(),
         helper_instances: Vec::new(),
+        std_shims: BTreeSet::new(),
+        closure_counter: 0,
     };
     compile_action(&mut module, &mut shared, comp, action, fctx)
         .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp.name, action.name))?;
@@ -6484,6 +6712,8 @@ fn compile_one_action(
         enum_fields: shared.enum_fields,
         helper_instances: shared.helper_instances,
         compiled_helpers: BTreeMap::new(),
+        std_shims: BTreeSet::new(),
+        fallback_plain_methods: BTreeSet::new(),
     };
     Ok((bytes, out))
 }
@@ -6700,6 +6930,8 @@ fn compile_one_helper(
         enum_makes: BTreeMap::new(),
         enum_fields: BTreeMap::new(),
         helper_instances: Vec::new(),
+        std_shims: BTreeSet::new(),
+        closure_counter: 0,
     };
     compile_helper_fn(
         &mut module,
@@ -6727,6 +6959,8 @@ fn compile_one_helper(
         enum_fields: shared.enum_fields,
         helper_instances: shared.helper_instances,
         compiled_helpers: BTreeMap::new(),
+        std_shims: BTreeSet::new(),
+        fallback_plain_methods: BTreeSet::new(),
     };
     Ok((bytes, out))
 }
@@ -6801,9 +7035,13 @@ fn compile_one_plain_method(
         enum_makes: BTreeMap::new(),
         enum_fields: BTreeMap::new(),
         helper_instances: Vec::new(),
+        std_shims: BTreeSet::new(),
+        closure_counter: 0,
     };
     let fname = format!("__cl_method_{}_{}", pm.comp, pm.name);
-    compile_action_named(&mut module, &mut shared, &comp, &action, fctx, &fname)
+    let mut local_fctx = FunctionBuilderContext::new();
+    let _ = fctx;
+    compile_action_named(&mut module, &mut shared, &comp, &action, &mut local_fctx, &fname)
         .map_err(|e| format!("{}:{}: {}::{}: {e}", pm.line, pm.col, pm.comp, pm.name))?;
     let product = module.finish();
     let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
@@ -6818,6 +7056,8 @@ fn compile_one_plain_method(
         enum_fields: shared.enum_fields,
         helper_instances: shared.helper_instances,
         compiled_helpers: BTreeMap::new(),
+        std_shims: BTreeSet::new(),
+        fallback_plain_methods: BTreeSet::new(),
     };
     Ok((bytes, out))
 }
@@ -6853,6 +7093,8 @@ pub fn emit_object(
         enum_fields: BTreeMap::new(),
         helper_instances: Vec::new(),
         compiled_helpers: BTreeMap::new(),
+        std_shims: BTreeSet::new(),
+        fallback_plain_methods: BTreeSet::new(),
     };
     let mut next_assert = 4000;
     let mut next_oob = 2000;
@@ -6910,7 +7152,10 @@ pub fn emit_object(
         if model.components.contains_key(cname) {
             continue;
         }
-        let (bytes, part) = compile_one_plain_method(
+        if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
+            eprintln!("tb compile: {cname}::{mname}");
+        }
+        let compiled = compile_one_plain_method(
             &isa,
             model,
             layouts,
@@ -6918,7 +7163,17 @@ pub fn emit_object(
             &mut fctx,
             next_assert,
             next_oob,
-        )?;
+        );
+        let (bytes, part) = match compiled {
+            Ok(v) => v,
+            Err(e) => {
+                if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
+                    eprintln!("tb fallback: {cname}::{mname}: {e}");
+                }
+                global.fallback_plain_methods.insert(format!("{cname}::{mname}"));
+                continue;
+            }
+        };
         bump_counters(&mut next_assert, &mut next_oob, &part.faults);
         merge_output(&mut global, part);
         let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));

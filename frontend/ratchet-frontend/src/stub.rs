@@ -1020,6 +1020,28 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
     s
 }
 
+fn len_has_param(l: &crate::types::ArrayLen) -> bool {
+    matches!(l, crate::types::ArrayLen::Param(_))
+}
+
+fn ty_has_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(e, l) | Ty::PendingBatch(e, l) => ty_has_param(e) || len_has_param(l),
+        Ty::Bits(l) => len_has_param(l),
+        Ty::Slice(e) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e)
+        | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
+        Ty::Tuple(es) => es.iter().any(ty_has_param),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            ty_has_param(a) || ty_has_param(r)
+        }
+        Ty::StructInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
+        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        _ => false,
+    }
+}
+
 fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     let mut emitted_consts: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1072,6 +1094,14 @@ pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out:
     );
     let mut widths: std::collections::BTreeSet<usize> = cg.bits_widths.clone();
     for ty in layouts.types.values() {
+        if ty_has_param(ty) {
+            continue;
+        }
+        if let Ty::Struct(name) = ty {
+            if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
+                continue;
+            }
+        }
         if let Ty::Bits(crate::types::ArrayLen::Const(n)) = ty {
             widths.insert(*n);
         }
@@ -2549,7 +2579,8 @@ pub fn emit_stub(
     out.push_str(&helper_extern_decls_source(cg));
     out.push_str(&wrappers_source(layouts, model, cg));
     out.push_str(&helper_wrappers_source(model, cg));
-    out.push_str(&plain_method_wrappers_source(model));
+    out.push_str(&plain_method_wrappers_source(model, cg));
+    out.push_str(&std_shims_source(layouts, model, cg));
     out.push_str(&struct_binop_wrappers_source(model, cg));
     out.push_str(&enum_make_wrappers_source(model, cg));
     out.push_str(&enum_from_tag_source(model));
@@ -2620,16 +2651,27 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     s
 }
 
-fn plain_method_wrappers_source(model: &Model) -> String {
+fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
     for ((cname, mname), m) in &model.plain_methods {
-        let Some(comp) = model.components.get(cname) else {
-            continue;
-        };
-        if comp.is_generic {
+        let is_component = model.components.contains_key(cname);
+        let is_fallback = cg.fallback_plain_methods.contains(&format!("{cname}::{mname}"));
+        if !is_component && !is_fallback {
             continue;
         }
-        let cty = &comp.rust_path;
+        let cty = if let Some(comp) = model.components.get(cname) {
+            if comp.is_generic {
+                continue;
+            }
+            comp.rust_path.clone()
+        } else if let Some(sd) = model.structs.get(cname) {
+            if sd.is_generic {
+                continue;
+            }
+            sd.rust_path.clone()
+        } else {
+            continue;
+        };
         let mut params = vec!["self_ptr: *mut u8".to_string()];
         let mut lets = Vec::new();
         let mut call_args = Vec::new();
@@ -2676,6 +2718,9 @@ fn plain_method_wrappers_source(model: &Model) -> String {
         if !is_unit {
             params.push("out: *mut u8".to_string());
         }
+        if !is_component {
+            params.push("_desc: *const u8".to_string());
+        }
         let call = format!("{cty}::{}({})", mname, call_args.join(", "));
         let body = if is_unit {
             format!("    {call};")
@@ -2689,6 +2734,72 @@ fn plain_method_wrappers_source(model: &Model) -> String {
             lets.join("\n    "),
             body
         ));
+    }
+    s
+}
+
+fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> String {
+    let mut s = String::new();
+    for req in &cg.std_shims {
+        let Some((kind, key)) = req.split_once(':') else { continue };
+        let Some(ty) = layouts.types.get(key) else { continue };
+        if ty_has_param(ty) {
+            continue;
+        }
+        let rty = rust_type(ty, &model.structs);
+        match kind {
+            "box_new" => {
+                let Ty::Box(inner) = ty else { continue };
+                let irty = rust_type(inner, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_box_new_{key}(out: *mut u8, value: *const u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::boxed::Box::new(*(value as *const {irty})); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_new" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::collections::HashMap::new(); }}\n}}\n\n"
+                ));
+            }
+            "vec_new" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::vec::Vec::new(); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_new" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::collections::VecDeque::new(); }}\n}}\n\n"
+                ));
+            }
+            "vec_push" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_push_{key}(vec: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vec as *mut {rty})).push(*(elem as *const {erty})); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_push_back" | "vecdeque_push_front" => {
+                let Ty::VecDeque(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                let method = if kind.ends_with("back") { "push_back" } else { "push_front" };
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_{kind}_{key}(vd: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vd as *mut {rty})).{method}(*(elem as *const {erty})); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_len" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_len_{key}(vd: *const u8) -> i64 {{\n    unsafe {{ (*(vd as *const {rty})).len() as i64 }}\n}}\n\n"
+                ));
+            }
+            "hashmap_entry_or_insert_with" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_entry_or_insert_with_{key}(map: *mut u8, key: *const u8, init: extern \"C\" fn(*mut u8), out: *mut u8) {{\n    unsafe {{\n        let m = &mut *(map as *mut {rty});\n        let k = ::std::ptr::read(key as *const {krty});\n        let v = m.entry(k).or_insert_with(|| {{\n            let mut tmp = ::std::mem::MaybeUninit::<{vrty}>::uninit();\n            init(tmp.as_mut_ptr());\n            tmp.assume_init()\n        }});\n        *(out as *mut *mut {vrty}) = v as *mut {vrty};\n    }}\n}}\n\n"
+                ));
+            }
+            _ => {}
+        }
     }
     s
 }

@@ -94,6 +94,11 @@ pub enum Ty {
     LatencyCaller(Box<Ty>, Box<Ty>),
     CompHandle(String),
     Str,
+    String,
+    Box(Box<Ty>),
+    HashMap(Box<Ty>, Box<Ty>),
+    VecDeque(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
     Opaque(String),
     Ref(Box<Ty>),
     RefMut(Box<Ty>),
@@ -143,6 +148,11 @@ impl Ty {
             Ty::LatencyCaller(a, r) => format!("lc_{}_{}", a.key(), r.key()),
             Ty::CompHandle(n) => format!("h_{n}"),
             Ty::Str => "str".to_string(),
+            Ty::String => "string".to_string(),
+            Ty::Box(e) => format!("box_{}", e.key()),
+            Ty::HashMap(k, v) => format!("hm_{}_{}", k.key(), v.key()),
+            Ty::VecDeque(e) => format!("vd_{}", e.key()),
+            Ty::Result(o, e) => format!("res_{}_{}", o.key(), e.key()),
             Ty::Opaque(n) => format!("op_{n}"),
             Ty::Ref(e) => format!("r_{}", e.key()),
             Ty::RefMut(e) => format!("rm_{}", e.key()),
@@ -639,7 +649,7 @@ pub fn resolve_type_with_generics(
                 "char" => Err("char not supported in CL codegen".to_string()),
                 "String" => {
                     if allow_opaque() {
-                        Ok(Ty::Opaque("String".to_string()))
+                        Ok(Ty::String)
                     } else {
                         Ok(Ty::Str)
                     }
@@ -717,6 +727,26 @@ pub fn resolve_type_with_generics(
                         .cloned()
                         .ok_or("Bits needs a width argument")?;
                     Ok(Ty::Bits(n))
+                }
+                "Box" => {
+                    let e = args.first().ok_or("Box needs a type argument")?.clone();
+                    Ok(Ty::Box(Box::new(e)))
+                }
+                "HashMap" => {
+                    if args.len() != 2 {
+                        return Err("HashMap needs two type arguments".to_string());
+                    }
+                    Ok(Ty::HashMap(Box::new(args[0].clone()), Box::new(args[1].clone())))
+                }
+                "VecDeque" => {
+                    let e = args.first().ok_or("VecDeque needs a type argument")?.clone();
+                    Ok(Ty::VecDeque(Box::new(e)))
+                }
+                "Result" => {
+                    if args.len() != 2 {
+                        return Err("Result needs two type arguments".to_string());
+                    }
+                    Ok(Ty::Result(Box::new(args[0].clone()), Box::new(args[1].clone())))
                 }
                 "Vec" => {
                     let e = args.first().ok_or("Vec needs a type argument")?.clone();

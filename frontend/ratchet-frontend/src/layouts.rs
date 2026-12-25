@@ -16,6 +16,28 @@ fn enum_rust_path(name: &str) -> String {
     ENUM_PATHS.with(|p| p.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
 }
 
+fn len_has_param(l: &crate::types::ArrayLen) -> bool {
+    matches!(l, crate::types::ArrayLen::Param(_))
+}
+
+fn ty_has_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(e, l) | Ty::PendingBatch(e, l) => ty_has_param(e) || len_has_param(l),
+        Ty::Bits(l) => len_has_param(l),
+        Ty::Slice(e) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e)
+        | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
+        Ty::Tuple(es) => es.iter().any(ty_has_param),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            ty_has_param(a) || ty_has_param(r)
+        }
+        Ty::StructInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
+        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        _ => false,
+    }
+}
+
 fn all_generic_params_have_defaults(g: &syn::Generics) -> bool {
     g.params.iter().all(|p| match p {
         syn::GenericParam::Const(c) => c.default.is_some(),
@@ -56,6 +78,9 @@ impl LayoutPlan {
         let mut order: BTreeSet<String> = BTreeSet::new();
 
         fn add_ty(ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
+            if ty_has_param(ty) {
+                return;
+            }
             if let Ty::Ref(inner) | Ty::RefMut(inner) | Ty::Slice(inner) = ty {
                 add_ty(inner, types, order);
                 return;
@@ -68,7 +93,15 @@ impl LayoutPlan {
                 types.insert(key.clone(), ty.clone());
             }
             match ty {
-                Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::HashMap(k, v) => {
+                    add_ty(k, types, order);
+                    add_ty(v, types, order);
+                }
+                Ty::Result(o, e) => {
+                    add_ty(o, types, order);
+                    add_ty(e, types, order);
+                }
                 Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
                     for t in ts {
                         add_ty(t, types, order);
@@ -476,7 +509,7 @@ impl LayoutPlan {
                         &mut index,
                     );
                 }
-                Ty::Opaque(_) => {
+                Ty::Opaque(_) | Ty::String | Ty::Box(_) | Ty::HashMap(_, _) | Ty::VecDeque(_) | Ty::Result(_, _) => {
                     push(
                         format!("{prefix}.size"),
                         format!("std::mem::size_of::<{rty}>()"),
@@ -542,7 +575,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
             format!("[{}; {}]", rust_type(e, structs), l)
         }
         Ty::Slice(e) => format!("[{}]", rust_type(e, structs)),
-        Ty::Vec(e) => format!("Vec<{}>", rust_type(e, structs)),
+        Ty::Vec(e) => format!("::std::vec::Vec<{}>", rust_type(e, structs)),
         Ty::PendingBatch(e, n) => {
             let l = match n {
                 crate::types::ArrayLen::Const(v) => v.to_string(),
@@ -568,8 +601,16 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::Probe(e) => format!("Probe<{}>", rust_type(e, structs)),
         Ty::Caller(a, r) => format!("Caller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
         Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
-        Ty::CompHandle(n) => format!("CompHandle<{n}>"),
+        Ty::CompHandle(n) => {
+            let rn = structs.get(n).map(|sd| sd.rust_path.clone()).unwrap_or_else(|| n.clone());
+            format!("CompHandle<{rn}>")
+        }
         Ty::Str => "&'static str".to_string(),
+        Ty::String => "::std::string::String".to_string(),
+        Ty::Box(e) => format!("::std::boxed::Box<{}>", rust_type(e, structs)),
+        Ty::HashMap(k, v) => format!("::std::collections::HashMap<{}, {}>", rust_type(k, structs), rust_type(v, structs)),
+        Ty::VecDeque(e) => format!("::std::collections::VecDeque<{}>", rust_type(e, structs)),
+        Ty::Result(o, e) => format!("::std::result::Result<{}, {}>", rust_type(o, structs), rust_type(e, structs)),
         Ty::Opaque(n) => n.clone(),
         Ty::Ref(e) => format!("&{}", rust_type(e, structs)),
         Ty::RefMut(e) => format!("&mut {}", rust_type(e, structs)),
