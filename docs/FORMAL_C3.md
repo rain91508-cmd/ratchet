@@ -761,3 +761,70 @@ SetAssocLruCL Unknown tabled. Coverage counts
 unchanged: proven 33, Unknown 13, prove-only 2,
 z3-only 2, harness-only 1, refused at miter build 5,
 refused at SV emission 4, encode-refused 0; total 60.
+
+## Native SVA emission addendum (2026-12-24)
+
+Native SVA is the preferred form for external
+formal/simulation tools (user ruling 2026-12-24),
+superseding the G1 deferral above; the monitor RTL
+remains the portable form for yosys/SymbiYosys (checked:
+Icarus and yosys do not parse concurrent SVA, Verilator
+does). `ratchet_formal::sv::emit_native_sva` emits one
+checker module per named property: the same census-leaf
+presentation as the monitor (registered boundary-state
+leaves presenting the encoder init at cycle 0,
+combinational called/arg/ret leaves direct, leaves bound
+through `bind_prop` over an `expose_versions` emission)
+feeding a concurrent
+`assert`/`assume`/`cover property (@(posedge clk)
+disable iff (rst ...) ...)` statement. Report action
+blocks under `RATCHET_NATIVE_SVA_REPORT` display the
+deciding cycle. `append_native_sva` is opt-in
+(`NativeSvaConfig`, default disabled): disabled returns
+the generated SV byte-identical; enabled appends the
+checker modules plus a `bind` into the DUT module
+connecting each leaf input to its bound DUT expression,
+so the DUT text is a byte-identical prefix (asserted in
+tests both ways).
+
+Translation preserves the concrete evaluator / monitor
+attempt semantics exactly, which is not always the
+idiomatic SVA spelling: `disable_if(c, p)` aborts only
+on c at the attempt cycle in the evaluator, while SVA
+`disable iff` aborts on c at any cycle of the attempt,
+so assert/assume spell `(!c) |-> p` and cover spells
+`(c or p)`; the only `disable iff` emitted is reset
+plus the $past-history guard (attempts before cycle
+`past` are undecided in the evaluator, and the guard
+only rises). Overlap/non-overlap with a sequence
+antecedent spell `|->` / `|=>`; a non-sequence
+antecedent spells `(not a) or b` form. Bounded `until`
+with boolean sides spells its deciding-cycle $past
+formula so failure/hit fires exactly at t+n (a bare
+sequence/property `or` is weak in Verilator and does
+not fail at the deciding cycle; checked). Top-level
+`always` unwraps (a concurrent assertion already
+attempts every cycle). Refused by name: nested
+`always`, temporal `$past` (only boolean
+`$past(expr, depth)`), division/remainder in
+arithmetic predicates (SV division by zero is x; the
+guarded-division evaluator form has no exact SVA
+spelling), until/delay-range expansions past the named
+caps (32/64), unbound leaves, duplicate checker
+modules, missing DUT module.
+
+Differential gate (`tests/native_sva.rs`, Verilator
+`--assert --coverage`, report define on; tool absence
+is skip-with-lines): monitor RTL vs native SVA on 10
+directed cases — overlap, delay-range, cover, assume,
+$past, disable-if attempt-only (c rising mid-attempt
+does not save the attempt), bounded until, planted
+arithmetic invariant, eventually, non-overlap — monitor
+bad/hit deciding-cycle sets equal SVA FAIL/HIT cycles
+exactly, planted overlap/arithmetic failures at cycle
+1. Generated-SV integration: BypassQueueCL emission
+with `expose_versions`, three properties appended via
+`bind`; planted `count<=1` fails first at
+attempt/deciding cycle 3, enq-next-valid holds,
+deq-count cover hits. No corpus verdict changes; C3
+coverage counts unchanged.

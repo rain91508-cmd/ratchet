@@ -50,10 +50,15 @@
 //! combinational attempt evaluation mirroring the concrete
 //! evaluator (`prop::Prop::eval`) exactly, and
 //! assert/assume/cover statements under
-//! `RATCHET_FORMAL_ASSERT` for yosys/SymbiYosys. Native SVA
-//! sequences are deliberately not the primary form (the
+//! `RATCHET_FORMAL_ASSERT` for yosys/SymbiYosys (the
 //! yosys SVA subset is weak); `bad`/`hit`/`attempt_valid`
 //! outputs carry the verdict for simulation testbenches.
+//! Native SVA emission (`emit_native_sva` /
+//! `append_native_sva`, opt-in) is the preferred form for
+//! external formal/simulation tools: the same leaf
+//! presentation feeding concurrent
+//! assert/assume/cover property statements, appended to
+//! generated SV via `bind` so the DUT text is unchanged.
 //! Attempt t is decided at cycle t+window; `bad` is high
 //! during that cycle iff attempt t violates the property.
 //! Attempts needing `$past` history before cycle 0 are
@@ -783,6 +788,94 @@ pub fn bind_prop(
         .collect()
 }
 
+/// Leaf comparison SV expression, unsigned, mirroring the
+/// SMT monitor compiler (the concrete evaluator casts to
+/// i128; they agree below 2^127).
+fn leaf_cmp_expr(
+    op: &str,
+    value: i128,
+    v: &str,
+    width: u32,
+) -> Result<String, String> {
+    if value < 0 {
+        match op {
+            "==" | "<" | "<=" => Ok("1'b0".to_string()),
+            "!=" | ">" | ">=" => Ok("1'b1".to_string()),
+            _ => Err(format!("leaf op {op}")),
+        }
+    } else if width < 128 && (value as u128) >= (1u128 << width) {
+        match op {
+            "==" | ">" | ">=" => Ok("1'b0".to_string()),
+            "!=" | "<" | "<=" => Ok("1'b1".to_string()),
+            _ => Err(format!("leaf op {op}")),
+        }
+    } else {
+        Ok(format!("({v} {op} {})", lit(value as u128, width)))
+    }
+}
+
+/// Arithmetic comparison SV expression (Tier 2): SV
+/// arithmetic truncates like Rust; signed context
+/// (value-spec return type / cast) spells $signed so
+/// division/remainder and comparisons take the signed
+/// reading. `leaf_expr` resolves a census leaf to its SV
+/// expression at the relevant cycle.
+fn arith_cmp_expr(
+    lhs: &crate::prop::PropExpr,
+    op: &str,
+    rhs: &crate::prop::PropExpr,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    leaf_expr: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    fn arith(
+        e: &crate::prop::PropExpr,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+        leaf_expr: &dyn Fn(&str) -> Result<String, String>,
+        ctx: Option<(bool, u32)>,
+    ) -> Result<(String, u32, bool), String> {
+        use crate::prop::PropExpr;
+        match e {
+            PropExpr::Leaf(name) => {
+                let b = by_leaf.get(name.as_str()).ok_or_else(|| {
+                    format!("leaf `{name}` has no binding (refused by name)")
+                })?;
+                Ok((leaf_expr(name)?, b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
+            }
+            PropExpr::Const(v) => {
+                let w = ctx.map(|(_, w)| w).unwrap_or(64);
+                Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
+            }
+            PropExpr::Neg(inner) => {
+                let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx)?;
+                Ok((format!("(-{x})"), w, signed))
+            }
+            PropExpr::Typed(inner, signed, w) => {
+                let (x, _, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)))?;
+                Ok((x, *w, *signed))
+            }
+            PropExpr::Bin(bop, a, b) => {
+                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx)?;
+                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx)?;
+                let signed = sx || sy;
+                let (x, y) = if signed {
+                    (format!("$signed({x})"), format!("$signed({y})"))
+                } else {
+                    (x, y)
+                };
+                Ok((format!("({x} {bop} {y})"), wx.max(wy), signed))
+            }
+        }
+    }
+    let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None)?;
+    let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None)?;
+    let (x, y) = if sx || sy {
+        (format!("$signed({x})"), format!("$signed({y})"))
+    } else {
+        (x, y)
+    };
+    Ok(format!("({x} {op} {y})"))
+}
+
 // ===================== monitor emission =====================
 
 pub struct Monitor {
@@ -886,85 +979,15 @@ pub fn emit_monitor(
         Ok(match prop {
             Prop::Leaf { name, op, value } => {
                 let b = by_leaf[name.as_str()];
-                let v = leaf_at(name, d);
-                // Unsigned comparison, mirroring the SMT monitor
-                // compiler (the concrete evaluator casts to
-                // i128; they agree below 2^127).
-                if *value < 0 {
-                    match *op {
-                        "==" | "<" | "<=" => "1'b0".to_string(),
-                        "!=" | ">" | ">=" => "1'b1".to_string(),
-                        _ => return Err(format!("leaf op {op}")),
-                    }
-                } else if b.width < 128 && (*value as u128) >= (1u128 << b.width) {
-                    match *op {
-                        "==" | ">" | ">=" => "1'b0".to_string(),
-                        "!=" | "<" | "<=" => "1'b1".to_string(),
-                        _ => return Err(format!("leaf op {op}")),
-                    }
-                } else {
-                    format!("({v} {op} {})", lit(*value as u128, b.width))
-                }
+                leaf_cmp_expr(op, *value, &leaf_at(name, d), b.width)?
             }
-            Prop::ArithCmp { lhs, op, rhs } => {
-                // Arithmetic comparison monitor (Tier 2):
-                // SV arithmetic truncates like Rust; signed
-                // context (value-spec return type / cast)
-                // spells $signed so division/remainder and
-                // comparisons take the signed reading. A
-                // ghost leaf never reaches here: it has no
-                // SV binding and bind_prop refuses it by
-                // name (ghost state is not in the SV path).
-                fn arith(
-                    e: &crate::prop::PropExpr,
-                    d: i64,
-                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
-                    leaf_at: &dyn Fn(&str, i64) -> String,
-                    ctx: Option<(bool, u32)>,
-                ) -> Result<(String, u32, bool), String> {
-                    use crate::prop::PropExpr;
-                    match e {
-                        PropExpr::Leaf(name) => {
-                            let b = by_leaf.get(name.as_str()).ok_or_else(|| {
-                                format!("monitor leaf `{name}` has no binding (refused by name)")
-                            })?;
-                            Ok((leaf_at(name, d), b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
-                        }
-                        PropExpr::Const(v) => {
-                            let w = ctx.map(|(_, w)| w).unwrap_or(64);
-                            Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
-                        }
-                        PropExpr::Neg(inner) => {
-                            let (x, w, signed) = arith(inner, d, by_leaf, leaf_at, ctx)?;
-                            Ok((format!("(-{x})"), w, signed))
-                        }
-                        PropExpr::Typed(inner, signed, w) => {
-                            let (x, _, _) =
-                                arith(inner, d, by_leaf, leaf_at, Some((*signed, *w)))?;
-                            Ok((x, *w, *signed))
-                        }
-                        PropExpr::Bin(bop, a, b) => {
-                            let (x, wx, sx) = arith(a, d, by_leaf, leaf_at, ctx)?;
-                            let (y, wy, sy) = arith(b, d, by_leaf, leaf_at, ctx)?;
-                            let signed = sx || sy;
-                            let (x, y) = if signed {
-                                (format!("$signed({x})"), format!("$signed({y})"))
-                            } else {
-                                (x, y)
-                            };
-                            Ok((format!("({x} {bop} {y})"), wx.max(wy), signed))
-                        }
-                    }
-                }
-                let (x, _, sx) = arith(lhs, d, by_leaf, leaf_at, None)?;
-                let (y, _, sy) = arith(rhs, d, by_leaf, leaf_at, None)?;
-                let (x, y) = if sx || sy {
-                    (format!("$signed({x})"), format!("$signed({y})"))
-                } else {
-                    (x, y)
-                };
-                format!("({x} {op} {y})")
-            }
+            Prop::ArithCmp { lhs, op, rhs } => arith_cmp_expr(
+                lhs,
+                op,
+                rhs,
+                by_leaf,
+                &|name| Ok(leaf_at(name, d)),
+            )?,
             Prop::Not(p) => format!("(!{})", prop_expr(p, d, by_leaf, leaf_at)?),
             Prop::And(v) => {
                 if v.is_empty() {
@@ -1146,6 +1169,584 @@ pub fn emit_monitor(
         past,
         bindings: bindings.to_vec(),
     })
+}
+
+// ===================== native SVA emission =====================
+//
+// Preferred form for external formal/simulation tools
+// (user ruling 2026-12-24): concurrent SVA
+// assert/assume/cover property statements over the same
+// census-leaf presentation the monitor uses (registered
+// boundary-state leaves presenting the encoder init at
+// cycle 0, combinational called/arg/ret leaves direct).
+// Opt-in: `append_native_sva` with a disabled config (the
+// default) returns the generated SV byte-identical; when
+// enabled it appends one checker module per property plus
+// a `bind` into the DUT module, so the DUT text is a
+// byte-identical prefix.
+//
+// Translation preserves the concrete evaluator / monitor
+// attempt semantics exactly, which is not always the
+// idiomatic SVA spelling:
+// - `disable_if(c, p)` in the property AST aborts only on
+//   c at the attempt cycle; SVA `disable iff` aborts on c
+//   at any cycle of the attempt. It is therefore spelled
+//   `(c or p)`, never `disable iff`. The only
+//   `disable iff` emitted is reset / $past-history guard:
+//   attempts before cycle `past` are undecided in the
+//   evaluator, and the guard only rises, so it cannot
+//   abort a started attempt.
+// - Overlap/non-overlap with a non-sequence antecedent
+//   spell `(not a) or b` / `(not a) or ##1 b` (SVA
+//   implication would start b at the antecedent match
+//   end, a different attempt semantics).
+// - Bounded `until` spells its deciding-cycle $past formula.
+// Refused by name: nested `always` (top-level unwraps:
+//   a concurrent assertion already attempts every cycle),
+//   temporal `$past` (only boolean $past(expr, depth)),
+//   division/remainder in arithmetic predicates (SV
+//   division by zero is x, the evaluator's guarded form
+//   has no exact SVA spelling), until/delay-range
+//   expansions past the named caps, unbound leaves.
+
+/// Opt-in configuration for native SVA emission.
+/// Default is disabled: generated SV is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeSvaConfig {
+    pub enabled: bool,
+}
+
+impl NativeSvaConfig {
+    pub fn enabled() -> Self {
+        NativeSvaConfig { enabled: true }
+    }
+}
+
+pub struct NativeSva {
+    pub sv: String,
+    pub module: String,
+    /// Decision window: attempt t is decided at cycle
+    /// t+window (the SVA failure/hit action fires at the
+    /// edge ending that cycle).
+    pub window: u32,
+    /// `$past` depth: attempts before cycle `past` are
+    /// disabled, matching the evaluator's undecided.
+    pub past: u32,
+    pub bindings: Vec<BoundLeaf>,
+    /// The translated SVA property text.
+    pub property: String,
+}
+
+enum SvaForm {
+    Bool(String),
+    Seq(String),
+    Prop(String),
+}
+
+impl SvaForm {
+    fn text(&self) -> &str {
+        match self {
+            SvaForm::Bool(s) | SvaForm::Seq(s) | SvaForm::Prop(s) => s,
+        }
+    }
+    fn is_seq(&self) -> bool {
+        matches!(self, SvaForm::Bool(_) | SvaForm::Seq(_))
+    }
+}
+
+fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
+    use crate::prop::PropExpr;
+    match e {
+        PropExpr::Bin(op, a, b) => {
+            if *op == "/" || *op == "%" {
+                return Err(format!(
+                    "native SVA: arithmetic `{op}` in property predicate refused by name (SV division by zero is x; the guarded-division evaluator form has no exact SVA spelling)"
+                ));
+            }
+            sva_check_no_division(a)?;
+            sva_check_no_division(b)
+        }
+        PropExpr::Neg(inner) | PropExpr::Typed(inner, ..) => {
+            sva_check_no_division(inner)
+        }
+        PropExpr::Leaf(_) | PropExpr::Const(_) => Ok(()),
+    }
+}
+
+/// Boolean SVA expression for the boolean fragment of a
+/// property, or None when the property is temporal.
+/// `$past` of a boolean expression is boolean.
+fn sva_bool_expr(
+    prop: &Prop,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+) -> Result<Option<String>, String> {
+    Ok(match prop {
+        Prop::Leaf { name, op, value } => {
+            let b = by_leaf.get(name.as_str()).ok_or_else(|| {
+                format!("native SVA: leaf `{name}` has no binding (refused by name)")
+            })?;
+            Some(leaf_cmp_expr(
+                op,
+                *value,
+                &format!("leaf_{}", sanitize(name)),
+                b.width,
+            )?)
+        }
+        Prop::ArithCmp { lhs, op, rhs } => {
+            sva_check_no_division(lhs)?;
+            sva_check_no_division(rhs)?;
+            Some(arith_cmp_expr(lhs, op, rhs, by_leaf, &|name| {
+                Ok(format!("leaf_{}", sanitize(name)))
+            })?)
+        }
+        Prop::Not(p) => sva_bool_expr(p, by_leaf)?.map(|x| format!("(!{x})")),
+        Prop::And(v) => {
+            let mut parts = Vec::new();
+            for p in v {
+                match sva_bool_expr(p, by_leaf)? {
+                    Some(x) => parts.push(x),
+                    None => return Ok(None),
+                }
+            }
+            Some(if parts.is_empty() {
+                "1'b1".to_string()
+            } else {
+                format!("({})", parts.join(" && "))
+            })
+        }
+        Prop::Or(v) => {
+            let mut parts = Vec::new();
+            for p in v {
+                match sva_bool_expr(p, by_leaf)? {
+                    Some(x) => parts.push(x),
+                    None => return Ok(None),
+                }
+            }
+            Some(if parts.is_empty() {
+                "1'b0".to_string()
+            } else {
+                format!("({})", parts.join(" || "))
+            })
+        }
+        Prop::Past(_) => {
+            // Flatten $past($past(..)) to $past(expr, depth).
+            let mut depth = 0u32;
+            let mut inner = prop;
+            while let Prop::Past(p) = inner {
+                depth += 1;
+                inner = p;
+            }
+            match sva_bool_expr(inner, by_leaf)? {
+                Some(x) => Some(format!("$past({x}, {depth})")),
+                None => {
+                    return Err(
+                        "native SVA: temporal $past refused by name (only $past of a boolean expression)"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        _ => None,
+    })
+}
+
+fn sva_delay_range(
+    m: u32,
+    n: u32,
+    sub: &Prop,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    kind: PropKind,
+) -> Result<SvaForm, String> {
+    if m > n {
+        return Err(format!(
+            "native SVA: delay range ##[{m}:{n}] with m > n refused by name"
+        ));
+    }
+    let f = sva_translate(sub, by_leaf, kind)?;
+    if f.is_seq() {
+        Ok(SvaForm::Seq(format!("(##[{m}:{n}] {})", f.text())))
+    } else {
+        if n - m > 64 {
+            return Err(format!(
+                "native SVA: delay range ##[{m}:{n}] over a temporal property exceeds the named expansion cap 64 (refused by name)"
+            ));
+        }
+        let mut parts = Vec::new();
+        for k in m..=n {
+            parts.push(sva_translate(&Prop::Delay(k, Box::new(sub.clone())), by_leaf, kind)?.text().to_string());
+        }
+        Ok(SvaForm::Prop(format!("({})", parts.join(" or "))))
+    }
+}
+
+fn sva_translate(
+    prop: &Prop,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    kind: PropKind,
+) -> Result<SvaForm, String> {
+    if let Some(x) = sva_bool_expr(prop, by_leaf)? {
+        return Ok(SvaForm::Bool(x));
+    }
+    Ok(match prop {
+        Prop::Not(p) => {
+            let f = sva_translate(p, by_leaf, kind)?;
+            SvaForm::Prop(format!("(not {})", f.text()))
+        }
+        Prop::And(v) => {
+            let mut parts = Vec::new();
+            for p in v {
+                parts.push(sva_translate(p, by_leaf, kind)?.text().to_string());
+            }
+            SvaForm::Prop(format!("({})", parts.join(" and ")))
+        }
+        Prop::Or(v) => {
+            let mut parts = Vec::new();
+            for p in v {
+                parts.push(sva_translate(p, by_leaf, kind)?.text().to_string());
+            }
+            SvaForm::Prop(format!("({})", parts.join(" or ")))
+        }
+        Prop::Next(p) => sva_translate(&Prop::Delay(1, p.clone()), by_leaf, kind)?,
+        Prop::Delay(n, p) => {
+            let f = sva_translate(p, by_leaf, kind)?;
+            if *n == 0 {
+                f
+            } else if f.is_seq() {
+                SvaForm::Seq(format!("(##{n} {})", f.text()))
+            } else {
+                SvaForm::Prop(format!("(##{n} {})", f.text()))
+            }
+        }
+        Prop::DelayRange(m, n, p) => sva_delay_range(*m, *n, p, by_leaf, kind)?,
+        Prop::Eventually(n, p) => sva_delay_range(0, *n, p, by_leaf, kind)?,
+        Prop::Until(a, b, n) => {
+            // Bounded until, evaluator definition: b at
+            // some k<=n and a on [0, k). Boolean sides
+            // spell the deciding-cycle $past formula
+            // `##n (b-at-0 or (a-at-0 and b-at-1) or ..)`
+            // so failure/hit fires exactly at t+n, the
+            // monitor deciding cycle (a bare sequence or
+            // property `or` is weak in some simulators
+            // and does not fail there; checked under
+            // Verilator). Temporal sides expand the
+            // definition as a property (named cap).
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            if matches!(fa, SvaForm::Bool(_)) && matches!(fb, SvaForm::Bool(_)) {
+                if *n > 32 {
+                    return Err(format!(
+                        "native SVA: bounded until width {n} exceeds the named expansion cap 32 (refused by name)"
+                    ));
+                }
+                let at = |expr: &str, offset: u32| -> String {
+                    let back = n - offset;
+                    if back == 0 {
+                        expr.to_string()
+                    } else {
+                        format!("$past({expr}, {back})")
+                    }
+                };
+                let mut terms = Vec::new();
+                for k in 0..=*n {
+                    let mut conj = vec![at(fb.text(), k)];
+                    for j in 0..k {
+                        conj.push(at(fa.text(), j));
+                    }
+                    terms.push(format!("({})", conj.join(" && ")));
+                }
+                let formula = format!("({})", terms.join(" || "));
+                if *n == 0 {
+                    SvaForm::Bool(formula)
+                } else {
+                    SvaForm::Seq(format!("(##{n} {formula})"))
+                }
+            } else {
+                if *n > 32 {
+                    return Err(format!(
+                        "native SVA: bounded until width {n} over a temporal property exceeds the named expansion cap 32 (refused by name)"
+                    ));
+                }
+                let mut terms = Vec::new();
+                for k in 0..=*n {
+                    let mut conj = vec![Prop::Delay(k, b.clone())];
+                    for j in 0..k {
+                        conj.push(Prop::Delay(j, a.clone()));
+                    }
+                    terms.push(Prop::And(conj));
+                }
+                sva_translate(&Prop::Or(terms), by_leaf, kind)?
+            }
+        }
+        Prop::Overlap(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            if fa.is_seq() {
+                SvaForm::Prop(format!("({} |-> {})", fa.text(), fb.text()))
+            } else {
+                SvaForm::Prop(format!("((not {}) or {})", fa.text(), fb.text()))
+            }
+        }
+        Prop::NonOverlap(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            if fa.is_seq() {
+                SvaForm::Prop(format!("({} |=> {})", fa.text(), fb.text()))
+            } else {
+                let delayed =
+                    sva_translate(&Prop::Delay(1, b.clone()), by_leaf, kind)?;
+                SvaForm::Prop(format!(
+                    "((not {}) or {})",
+                    fa.text(),
+                    delayed.text()
+                ))
+            }
+        }
+        Prop::DisableIf(c, p) => {
+            // Attempt-cycle abort only, never
+            // `disable iff` (see module note above).
+            // Assert/assume spell `(!c) |-> p` (vacuous
+            // pass when c at the attempt cycle); cover
+            // spells `(c or p)` so the hit fires on c.
+            let fc = sva_translate(c, by_leaf, kind)?;
+            let fp = sva_translate(p, by_leaf, kind)?;
+            match kind {
+                PropKind::Cover => {
+                    SvaForm::Prop(format!("({} or {})", fc.text(), fp.text()))
+                }
+                _ if fc.is_seq() => SvaForm::Prop(format!(
+                    "((not {}) |-> {})",
+                    fc.text(),
+                    fp.text()
+                )),
+                _ => SvaForm::Prop(format!(
+                    "((not {}) or {})",
+                    fc.text(),
+                    fp.text()
+                )),
+            }
+        }
+        Prop::Always(_) => {
+            return Err(
+                "native SVA: nested always refused by name (only a top-level always unwraps)"
+                    .to_string(),
+            )
+        }
+        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::Past(_) => {
+            unreachable!("boolean fragment handled above")
+        }
+    })
+}
+
+/// Emit a native-SVA checker module for one named
+/// property. Leaf inputs are `in_<leaf>`, connected by
+/// the instantiating wrapper / `bind` to the bound DUT
+/// expressions, exactly as the monitor module. Report
+/// action blocks are under `RATCHET_NATIVE_SVA_REPORT`
+/// and display the deciding cycle.
+pub fn emit_native_sva(
+    module: &str,
+    named: &NamedProp,
+    bindings: &[BoundLeaf],
+) -> Result<NativeSva, String> {
+    let effective = match &named.prop {
+        Prop::Always(inner) => inner.as_ref(),
+        p => p,
+    };
+    fn contains_always(prop: &Prop) -> bool {
+        match prop {
+            Prop::Always(_) => true,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Past(p) => contains_always(p),
+            Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
+            Prop::Until(a, b, _)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b) => contains_always(a) || contains_always(b),
+        }
+    }
+    if contains_always(effective) {
+        return Err(
+            "native SVA: nested always refused by name (only a top-level always unwraps)"
+                .to_string(),
+        );
+    }
+    let window = monitor_window(&named.prop)?;
+    let past = past_depth(&named.prop);
+    let by_leaf: BTreeMap<&str, &BoundLeaf> =
+        bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
+    let mut leaves = std::collections::BTreeSet::new();
+    named.prop.leaves(&mut leaves);
+    for leaf in &leaves {
+        if !by_leaf.contains_key(leaf.as_str()) {
+            return Err(format!(
+                "native SVA {module}: leaf `{leaf}` has no binding (refused by name)"
+            ));
+        }
+    }
+    let property = sva_translate(effective, &by_leaf, named.kind)?.text().to_string();
+    let kind_name = match named.kind {
+        PropKind::Assert => "assert",
+        PropKind::Assume => "assume",
+        PropKind::Cover => "cover",
+    };
+    let label = {
+        let raw = named.name.as_deref().unwrap_or(module);
+        let s = sanitize(raw);
+        if s.is_empty() || s.chars().next().unwrap().is_ascii_digit() {
+            format!("ratchet_sva_{s}")
+        } else {
+            s
+        }
+    };
+    let mut sv = String::new();
+    sv.push_str(&format!(
+        "// ratchet-formal native SVA (C3): {kind_name} property{}. Concurrent SVA;\n\
+         // attempt t is decided at cycle t+{window}; report action blocks under\n\
+         // RATCHET_NATIVE_SVA_REPORT display the deciding cycle.\n",
+        named
+            .name
+            .as_ref()
+            .map(|n| format!(" `{n}`"))
+            .unwrap_or_default()
+    ));
+    sv.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
+    sv.push_str(&format!(
+        "module {module} (\n    input logic clk,\n    input logic rst"
+    ));
+    for leaf in &leaves {
+        let b = by_leaf[leaf.as_str()];
+        sv.push_str(&format!(
+            ",\n    input {} in_{}",
+            logic_decl(b.width),
+            sanitize(leaf)
+        ));
+    }
+    sv.push_str("\n);\n");
+    for leaf in &leaves {
+        let b = by_leaf[leaf.as_str()];
+        let name = sanitize(leaf);
+        match b.timing {
+            Timing::Comb => {
+                sv.push_str(&format!(
+                    "    {} leaf_{name};\n    assign leaf_{name} = in_{name};\n",
+                    logic_decl(b.width)
+                ));
+            }
+            Timing::Registered => {
+                sv.push_str(&format!("    {} leaf_{name};\n", logic_decl(b.width)));
+            }
+        }
+    }
+    sv.push_str("    logic [31:0] cycle_count;\n");
+    sv.push_str(
+        "    always_ff @(posedge clk or posedge rst) begin\n        if (rst) begin\n            cycle_count <= 32'd0;\n",
+    );
+    for leaf in &leaves {
+        let b = by_leaf[leaf.as_str()];
+        if b.timing == Timing::Registered {
+            sv.push_str(&format!(
+                "            leaf_{} <= {}; // encoder init\n",
+                sanitize(leaf),
+                lit(b.init, b.width)
+            ));
+        }
+    }
+    sv.push_str("        end else begin\n            cycle_count <= cycle_count + 32'd1;\n");
+    for leaf in &leaves {
+        let b = by_leaf[leaf.as_str()];
+        if b.timing == Timing::Registered {
+            let name = sanitize(leaf);
+            sv.push_str(&format!("            leaf_{name} <= in_{name};\n"));
+        }
+    }
+    sv.push_str("        end\n    end\n");
+    let disable = if past > 0 {
+        format!("rst || (cycle_count < 32'd{past})")
+    } else {
+        "rst".to_string()
+    };
+    sv.push_str(&format!(
+        "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n"
+    ));
+    match named.kind {
+        PropKind::Cover => {
+            sv.push_str(&format!(
+                "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_HIT {label} cyc=%0d\", cycle_count);\n`endif\n        end;\n"
+            ));
+        }
+        PropKind::Assert | PropKind::Assume => {
+            sv.push_str(&format!(
+                "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_PASS {label} cyc=%0d\", cycle_count);\n`endif\n        end else begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_FAIL {label} cyc=%0d\", cycle_count);\n`endif\n        end;\n"
+            ));
+        }
+    }
+    sv.push_str("endmodule\n`default_nettype wire\n");
+    Ok(NativeSva {
+        sv,
+        module: module.to_string(),
+        window,
+        past,
+        bindings: bindings.to_vec(),
+        property,
+    })
+}
+
+/// Append native SVA checkers to generated SV (opt-in).
+/// Disabled config (default) or no properties returns
+/// `dut_sv` byte-identical. Enabled appends one checker
+/// module per property and a `bind` into `dut_module`
+/// connecting each leaf input to its bound DUT expression
+/// (observation port / port-group expression from
+/// `bind_prop` over an `expose_versions` emission), so
+/// the DUT text is a byte-identical prefix of the result.
+pub fn append_native_sva(
+    dut_sv: &str,
+    dut_module: &str,
+    props: &[(NamedProp, Vec<BoundLeaf>)],
+    cfg: &NativeSvaConfig,
+) -> Result<String, String> {
+    if !cfg.enabled || props.is_empty() {
+        return Ok(dut_sv.to_string());
+    }
+    if !dut_sv.contains(&format!("module {dut_module}")) {
+        return Err(format!(
+            "native SVA: DUT module `{dut_module}` not found in generated SV (refused by name)"
+        ));
+    }
+    let mut out = dut_sv.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (named, bindings) in props {
+        let label = sanitize(named.name.as_deref().unwrap_or("prop"));
+        let module = format!("{}_sva_{label}", sanitize(dut_module));
+        if !seen.insert(module.clone()) {
+            return Err(format!(
+                "native SVA: duplicate checker module `{module}` (refused by name)"
+            ));
+        }
+        let checker = emit_native_sva(&module, named, bindings)?;
+        out.push_str(&checker.sv);
+        out.push_str(&format!(
+            "bind {dut_module} {module} u_ratchet_sva_{label} (.clk(clk), .rst(rst)"
+        ));
+        let mut leaves = std::collections::BTreeSet::new();
+        named.prop.leaves(&mut leaves);
+        let by_leaf: BTreeMap<&str, &BoundLeaf> =
+            bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
+        for leaf in &leaves {
+            let b = by_leaf[leaf.as_str()];
+            out.push_str(&format!(", .in_{}({})", sanitize(leaf), b.expr));
+        }
+        out.push_str(");\n");
+    }
+    Ok(out)
 }
 
 // ===================== Expr -> SV =====================
