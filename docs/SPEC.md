@@ -1,4 +1,4 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.28)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.29)
 
 v0.28 (2026-12-25): const-path purity resolution (multi-segment /
 associated const paths in checked bodies, driver-checked initializers)
@@ -2857,3 +2857,29 @@ no-matches by default and comb+delay substitutions only
 on opt-in. Every transform site, obligation,
 warning, and semantic delta is ledgered in the report; an
 unledgered delta is a bug class.
+
+
+## 14. Composition — parameter negotiation (ratchet-compose)
+
+SoC assembly negotiates parameters between generator instances
+instead of the parent passing them top-down. A protocol carries
+Down (outward to inward), Up (inward to outward), and Edge
+(settled) parameter types plus a required interface contract name:
+every negotiated node carries a `#[cl_interface]` contract, the
+single boundary definition; bare caller/callee groups cannot be
+negotiated. Nodes are fixed, derived from opposite-direction
+parameters of the same generator (direction runtime-checked by
+the builder; same-direction reads are named errors), or boundary
+nodes forwarded out of a wrapper. Negotiation is structure check,
+acyclic parameter dependency graph (cycle is a named error, no
+fixpoint), propagate, per-bind settle, parameter assembly.
+Rejection names bind and values. Pending checks are legal only at
+boundaries. Const-generic parameters dispatch via `specialize!`
+over a per-generator declared specialization set; a negotiated
+value outside the set is a named negotiation error, never silent
+widening. A negotiated wrapper may be frozen as an IP block:
+placement re-settles boundary edges and a changed frozen edge is
+a named error; interiors never re-negotiate. Negotiation lowers
+to ordinary construct/bind elaboration unchanged: negotiated
+values are elaboration constants, topology-is-config preserved,
+no SV/formal/driver impact. Detail: docs/COMPOSE.md.

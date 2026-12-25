@@ -209,6 +209,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratchet-compose"
+version = "0.1.0"
+dependencies = [
+ "ratchet",
+ "ratchet-stdlib",
+]
+
+[[package]]
 name = "ratchet-derive"
 version = "0.1.0"
 dependencies = [
