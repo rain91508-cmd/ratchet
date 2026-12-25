@@ -8,7 +8,7 @@ namespace RatchetFormalLean.Corpus
 open RatchetFormalLean.Cl
 open RatchetFormalLean.Schedule
 
-/-! ## PseudoLruCL: state=4 inputs=4 step=3999 schedule=["testbench(PseudoLruCL.access)", "testbench(PseudoLruCL.state_read)", "testbench(PseudoLruCL.way)"] -/
+/-! ## PseudoLruCL: state=4 inputs=4 step=2757 schedule=["testbench(PseudoLruCL.access)", "testbench(PseudoLruCL.state_read)", "testbench(PseudoLruCL.way)"] -/
 def PseudoLruCL_leaves : List Leaf := [
   ⟨0, "state", .state, none⟩,
   ⟨1, "req.valid", .pendingSlot, none⟩,

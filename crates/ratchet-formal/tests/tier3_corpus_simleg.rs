@@ -967,6 +967,13 @@ fn beat_arg(rec: &Rec, prefix: &str, first: bool, last: bool, payload: u128, par
     rec_in(rec, &format!("{prefix}.payload"), payload);
     rec_in(rec, &format!("{prefix}.param"), param);
 }
+/// Beat with unit param (`PacketBeat<T>` default `P = ()`):
+/// no param leaf exists encoder-side.
+fn beat_arg_unit(rec: &Rec, prefix: &str, first: bool, last: bool, payload: u128) {
+    rec_in(rec, &format!("{prefix}.first"), first as u128);
+    rec_in(rec, &format!("{prefix}.last"), last as u128);
+    rec_in(rec, &format!("{prefix}.payload"), payload);
+}
 fn beat_out(rec: &Rec, prefix: &str, first: bool, last: bool, payload: u128, param: u128) {
     rec_out(rec, &format!("{prefix}.first"), first as u128);
     rec_out(rec, &format!("{prefix}.last"), last as u128);
@@ -1246,8 +1253,8 @@ fn simleg_up_converter() {
                 param: (),
             };
             call_part!(parts, enq_id, rec, enq, rng.coin(), beat, "enq",
-                move |r: &Rec| beat_arg(r, "enq_arg0", beat.first, beat.last,
-                    beat.payload.to_u64() as u128, 0),
+                move |r: &Rec| beat_arg_unit(r, "enq_arg0", beat.first, beat.last,
+                    beat.payload.to_u64() as u128),
                 |_: &Rec, _: ()| {});
             call_part!(parts, deq_id, rec, deq, rng.coin(), (), "deq",
                 |_: &Rec| {},

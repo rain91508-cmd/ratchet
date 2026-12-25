@@ -1878,6 +1878,106 @@ fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
                 ),
             ]))
         }
+        "UpConverterCL" => {
+            use ratchet_formal::Expr;
+            Some(Expr::and(vec![
+                Expr::ule(Expr::bv_var("demux", 32), Expr::bv(1, 32)),
+                Expr::implies(
+                    Expr::bool_var("taken.valid"),
+                    Expr::bool_var("strobe"),
+                ),
+            ]))
+        }
+        "PacketFifoCL" => {
+            // Corpus point PAYLOAD_DEPTH=4, PARAM_DEPTH=2,
+            // BUFFERED=false: both FIFOs' head/tail/level
+            // relations, occupied-entry Poison init, and the
+            // unbuffered output registers never loading.
+            // Without it state correspondence is not
+            // inductive (prove FAIL both engines, basecase
+            // PASS; 2026-12-25 refused-class attack).
+            use ratchet_formal::Expr;
+            let bv = |n: &str| Expr::bv_var(n, 32);
+            let lit = |v: u128| Expr::bv(v, 32);
+            let mut parts = vec![
+                Expr::ult(bv("pay_head"), lit(4)),
+                Expr::ult(bv("pay_tail"), lit(4)),
+                Expr::ule(bv("pay_level"), lit(4)),
+                Expr::eq(
+                    bv("pay_tail"),
+                    Expr::urem(Expr::add(bv("pay_head"), bv("pay_level")), lit(4)),
+                ),
+                Expr::ult(bv("param_head"), lit(3)),
+                Expr::ult(bv("param_tail"), lit(3)),
+                Expr::ule(bv("param_level"), lit(3)),
+                Expr::eq(
+                    bv("param_tail"),
+                    Expr::urem(
+                        Expr::add(bv("param_head"), bv("param_level")),
+                        lit(3),
+                    ),
+                ),
+                Expr::bool_var("pay_out_valid").not(),
+                Expr::bool_var("param_out_valid").not(),
+                Expr::bool_var("pay_out_data.init").not(),
+                Expr::bool_var("param_out_data.init").not(),
+                Expr::implies(
+                    Expr::bool_var("taken.valid"),
+                    Expr::ugt(bv("pay_level"), lit(0)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("taken_last.valid"),
+                    Expr::bool_var("taken.valid"),
+                ),
+                // A pending accepted beat rides a non-full
+                // FIFO (enq ready was checked post-COMMIT).
+                Expr::implies(
+                    Expr::bool_var("in_req.valid"),
+                    Expr::ult(bv("pay_level"), lit(4)),
+                ),
+                Expr::implies(
+                    Expr::and(vec![
+                        Expr::bool_var("in_req.valid"),
+                        Expr::bool_var("in_req.payload.last"),
+                    ]),
+                    Expr::ult(bv("param_level"), lit(3)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("taken_last.valid"),
+                    Expr::ugt(bv("param_level"), lit(0)),
+                ),
+            ];
+            for i in 0..4u128 {
+                // Offset as (i + depth - head) % depth: the
+                // BV subtraction (i - head) wraps at 2^32,
+                // whose residue mod 3 is not 0, so the
+                // depth-3 param offsets would be wrong.
+                let off = Expr::urem(
+                    Expr::sub(Expr::add(lit(i), lit(4)), bv("pay_head")),
+                    lit(4),
+                );
+                parts.push(Expr::implies(
+                    Expr::ult(off, bv("pay_level")),
+                    Expr::bool_var(format!("pay_data.init[{i}]")),
+                ));
+            }
+            for i in 0..3u128 {
+                let off = Expr::urem(
+                    Expr::sub(Expr::add(lit(i), lit(3)), bv("param_head")),
+                    lit(3),
+                );
+                let init = if i < 2 {
+                    format!("param_data.init[{i}]")
+                } else {
+                    "param_extra.init".to_string()
+                };
+                parts.push(Expr::implies(
+                    Expr::ult(off, bv("param_level")),
+                    Expr::bool_var(init),
+                ));
+            }
+            Some(Expr::and(parts))
+        }
         _ => None,
     }
 }
@@ -2104,21 +2204,72 @@ fn c3_packcl_deq_peek_encoder_replay() {
 
 #[test]
 fn c3_g2_refinement_refusals() {
-    // ArbiterCL: caller site-count correspondence gap.
-    let (enc, _) = corpus_enc("ArbiterCL");
-    let dut = emit_dut("ArbiterCL");
-    let err = ratchet_formal::refine::emit_miter(
-        &enc,
-        &dut.sv,
-        &dut.module,
-        &dut.ports,
-        &dut.signals,
-        None,
-    )
-    .err()
-    .expect("ArbiterCL refinement must refuse by name");
-    println!("ArbiterCL refused: {err}");
-    assert!(err.contains("refused by name"), "{err}");
+    // Refused-class attack (2026-12-25): the five
+    // miter-refused and one SV-emission-refused corpus
+    // components whose refusals were formal-layer gaps now
+    // build miters. ArbiterCL caller sites match the SV
+    // site count exactly (exact counter-loop trip bound;
+    // the slack bound encoded 7 sites for a 4-trip loop).
+    // Up/DownConverterCL carry no spurious param leaf
+    // (declared generic default `P = ()` applied instead
+    // of the same-named config parameter). PacketFifoCL
+    // Poison sub-leaves guard on the field init leaf.
+    // PacketDispatcherCL family-callee lengths are in the
+    // corpus specialization. MultiplierCL already built
+    // after the signed-division spelling fix.
+    for name in [
+        "ArbiterCL",
+        "UpConverterCL",
+        "DownConverterCL",
+        "PacketFifoCL",
+        "MultiplierCL",
+        "PacketDispatcherCL",
+    ] {
+        let (enc, _) = corpus_enc(name);
+        if name == "ArbiterCL" {
+            assert_eq!(
+                enc.caller_sites.len(),
+                4,
+                "ArbiterCL caller sites must equal the SV site count"
+            );
+        }
+        if matches!(name, "UpConverterCL" | "DownConverterCL") {
+            assert!(
+                !enc.ts
+                    .state
+                    .iter()
+                    .any(|v| v.name == "in_req.payload.param"),
+                "{name} unit param must not encode a state leaf"
+            );
+        }
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("miter {name} must build: {e}"));
+        println!("{name} miter builds (refused-class attack)");
+    }
+    // Remaining SV-emission refusals are deliberate D1:
+    // SinkCL / RetireSinkCL are testbench-shaped and
+    // unmarked (not synth), TopPipelineCL holds the sink.
+    // Refusal by name stands; marking them synth is a
+    // stdlib design decision, not a formal-layer gap.
+    for name in ["SinkCL", "RetireSinkCL"] {
+        let (_, entry) = corpus_enc(name);
+        let sources = source_files(entry.file);
+        let cfg = corpus_config(name);
+        let err = emit(&sources, &emit_config_for(&cfg).expose_versions())
+            .err()
+            .unwrap_or_else(|| panic!("{name} emission must refuse by name"));
+        println!("{name} emission refused: {err}");
+        assert!(err.0.contains("synth"), "{err}");
+    }
     // Regression (2026-12-24 re-verification): the signed
     // overflow lower bound is MIN sign-extended; unfolded,
     // SExt of a literal has no SV form and ExecuteCL /

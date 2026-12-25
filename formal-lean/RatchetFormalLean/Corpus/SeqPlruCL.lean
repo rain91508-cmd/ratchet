@@ -8,7 +8,7 @@ namespace RatchetFormalLean.Corpus
 open RatchetFormalLean.Cl
 open RatchetFormalLean.Schedule
 
-/-! ## SeqPlruCL: state=14 inputs=9 step=6530 schedule=["testbench(SeqPlruCL.access)", "testbench(SeqPlruCL.current_state)", "testbench(SeqPlruCL.update)", "testbench(SeqPlruCL.way)"] -/
+/-! ## SeqPlruCL: state=14 inputs=9 step=4442 schedule=["testbench(SeqPlruCL.access)", "testbench(SeqPlruCL.current_state)", "testbench(SeqPlruCL.update)", "testbench(SeqPlruCL.way)"] -/
 def SeqPlruCL_leaves : List Leaf := [
   ⟨0, "state[0]", .state, none⟩,
   ⟨1, "state[1]", .state, none⟩,

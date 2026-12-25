@@ -693,11 +693,33 @@ fn emit_miter_inner(
             }
             LeafClass::State if sig.uninit => {
                 // Poison payload: guard on the init leaf.
-                let init_leaf = if let Some((base, idx)) = sig.leaf.rsplit_once('[') {
-                    format!("{base}.init[{idx}")
-                } else {
-                    format!("{}.init", sig.leaf)
-                };
+                // The init leaf names the Poison field, not
+                // the payload sub-leaf: `pay_data[0].first`
+                // guards on `pay_data.init[0]`,
+                // `pay_out_data.first` on `pay_out_data.init`,
+                // scalar `param_data[0]` on
+                // `param_data.init[0]`. Candidates are
+                // structural prefixes of the leaf; the first
+                // that exists as a version signal is the
+                // field's init tracking.
+                let mut candidates: Vec<String> = Vec::new();
+                if let Some((base, rest)) = sig.leaf.split_once('[') {
+                    if let Some((idx, _)) = rest.split_once(']') {
+                        candidates.push(format!("{base}.init[{idx}]"));
+                    }
+                }
+                let mut prefix = sig.leaf.as_str();
+                loop {
+                    candidates.push(format!("{prefix}.init"));
+                    match prefix.rsplit_once('.') {
+                        Some((head, _)) => prefix = head,
+                        None => break,
+                    }
+                }
+                let init_leaf = candidates
+                    .into_iter()
+                    .find(|c| sig_of(c).is_some())
+                    .unwrap_or_default();
                 if sig_of(&init_leaf).is_some() {
                     let (obs, _) = obs_of(&init_leaf, phase)?;
                     Ok(Some(format!("({obs} == 1'b0)")))
