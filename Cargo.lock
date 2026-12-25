@@ -232,6 +232,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "ratchet",
+ "ratchet-compose",
  "ratchet-derive",
  "ratchet-stdlib",
  "ratchet-sv",

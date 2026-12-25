@@ -4,6 +4,7 @@
 //! SVA-style assertion surface with concrete evaluator and
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
+pub mod compose_gate;
 pub mod contract;
 pub mod corpus;
 pub mod coverage;
