@@ -1292,3 +1292,48 @@ system; liveness proof is ranking-shaped (the shape
 hardware response/fairness properties take), or native
 SVA handed to an external formal tool. Corpus verdict
 counts unchanged by this stream.
+## Engine-pair ruling addendum (2026-12-25)
+
+Ruling (a): pair-required means **any two independent
+engines** agreeing on a definite verdict, not
+specifically z3+cvc5. The default pair is unchanged
+(z3+cvc5); a single engine's PASS still never counts
+proven; definite disagreement between any two engines
+is still a hard failure; an Unknown leg neither counts
+nor vetoes two agreeing definite legs. Landed in
+`SolverConfig` (`agreed_verdict`, duplicate-kind
+refusal -- the same engine twice is not independent)
+with yices added as a supported engine kind
+(SMT-LIB via `yices-smt2`, `RATCHET_FORMAL_YICES`);
+boolector legs below are sby-engine legs.
+
+Counted legs re-verified at the original 60 s/engine
+cap (`unknowns_c3_engine_pair_ruling` +
+`unknowns_c3_engine_pair_second_probe`, env-gated
+`RATCHET_FORMAL_ENGPAIR=1`, load ~14-20; mutant =
+negated `corr_io` BMC-6 under bitwuzla):
+
+| component | prove legs PASS | BMC-6 | mutant |
+|---|---|---|---|
+| ChiselRrArbiterCL | bitwuzla 5.6 s, yices 6.1 s (depth 4) | bitwuzla PASS 6.6 s | FAIL 5.3 s |
+| ChiselLockingArbiterCL | bitwuzla 4.3 s, yices 4.6 s (depth 4) | bitwuzla PASS 4.1 s | FAIL 3.2 s |
+| ChiselLockingRrArbiterCL | bitwuzla 8.7 s, yices 9.7 s (depth 4) | bitwuzla PASS 8.6 s | FAIL 7.4 s |
+| ChiselLockUntilReleaseRrArbiterCL | bitwuzla 6.8 s, yices 8.4 s (depth 4) | bitwuzla PASS 7.6 s | FAIL 6.2 s |
+| CcStreamArbiterCL | bitwuzla 7.9 s, yices 9.1 s (depth 4) | bitwuzla PASS 8.6 s | FAIL 7.9 s |
+| PacketArbiterCL | bitwuzla 4.4 s, yices 14.7 s (depth 4; cvc5 47.1 s and boolector 4.1 s also PASS) | bitwuzla PASS 5.4 s | FAIL 2.7 s |
+| FpDivSqrtCL | bitwuzla 56.2 s, yices 51.0 s (slang, depth 2, bounds invariant) | bitwuzla PASS 54.3 s | FAIL 46.8 s |
+| GearboxCL | bitwuzla 5.0 s, boolector 12.9 s (slang, depth 2; yices Unknown at cap) | bitwuzla PASS 5.0 s | FAIL 4.2 s |
+
+All eight reclassify Unknown -> **proven**. No FAIL
+divergence on any unmutated leg; no correspondence
+weakening; no timeout inflation (FpDivSqrtCL legs are
+near cap under load -- a timeout there is Unknown,
+tabled, never green, and does not un-prove the
+recorded legs).
+
+Coverage counts move: proven 35 -> 43, Unknown
+14 -> 6 (ExecuteCL, MultiplierCL, and the four LRU
+shapes), prove-only 3, z3-only 4, harness-only 1,
+miter-refused 0, SV-emission-refused 3,
+encode-refused 0; total 60. Original tables
+unrewritten.
