@@ -75,3 +75,15 @@ putting lean-smt in the default build; keep probe package
 separate, opt-in.
 
 No corpus verdict changes. Spike proofs untouched.
+
+## Addendum 2026-12-24 — adoption landed
+
+The adopt-for-Int-class verdict is implemented in
+`formal-lean-adopt/` (opt-in package, same pinned
+lean-smt rev `0f95973`, toolchain v4.37.1): fragment
+checker `#adopt_check` refusing BV/VC-shaped/modulo
+goals by name, 10 generated-VC leaf conjuncts discharged
+with reconstruction and clean axioms, differential
+pair-required discharge of the same statements through
+the DIY translator. Trusted-oracle mode remains
+unadopted. See workflow/translator addenda.

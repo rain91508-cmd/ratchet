@@ -1,0 +1,10 @@
+(set-logic QF_LIA)
+(declare-const pre Int)
+(declare-const post Int)
+(define-fun spec__batchHasRoom__681482e9c0058218 ((specparam_batchHasRoom_0 Int)) Bool (< specparam_batchHasRoom_0 1))
+(define-fun spec__batchGrew__32e2a4f04823b0a5 ((specparam_batchGrew_0 Int) (specparam_batchGrew_1 Int)) Bool (= specparam_batchGrew_1 (+ specparam_batchGrew_0 1)))
+; lean+smt query for ccfifo_batch: assert negation, UNSAT = goal holds
+(define-fun lean_goal () Bool (=> (and (spec__batchHasRoom__681482e9c0058218 pre) (spec__batchGrew__32e2a4f04823b0a5 pre post)) (<= post 1)))
+(assert (not lean_goal))
+(check-sat)
+(get-model)

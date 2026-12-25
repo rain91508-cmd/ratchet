@@ -218,3 +218,30 @@ bound, `toNat` width cap, symbolic-`Nat`-shift width cap
 each refuse naming the construct, gated in `check.sh`.
 No corpus verdict changes; new discharges are `lean+smt`
 entries only.
+
+## Addendum 2026-12-24 — lean-smt adoption differential
+
+Adoption landed in `formal-lean-adopt/` (opt-in; see
+workflow addendum): 10 generated-VC leaf-abstracted
+conjuncts discharged by lean-smt reconstruction,
+axiom-clean `[propext, Classical.choice, Quot.sound]`
+(BypassQueue room/nonempty/hist, CcFifo fifo-room/batch,
+Arbiter index/slot-free, breadth queue-deq/normal-enq
+readiness, sink room). `#adopt_check` refuses BV,
+VC-shaped (State/Option/function), and modulo goals by
+name before any `smt` attempt (5 refusal gates).
+
+Differential: the same conjunct statements discharge
+pair-required through this translator (`enq_room`,
+`deq_hist`, `deq_nonempty` pre-existing; `ccfifo_fifo_room`,
+`ccfifo_batch`, `arbiter_index`, `arbiter_slot_free`,
+`breadth_queue_deq_ready`, `breadth_normal_enq_ready`,
+`breadth_sink_room` added), all UNSAT both solvers in
+`tier3_translator`. Two latent translator gaps found by
+the differential and fixed: `decide (count < 4)` in the
+breadth enq readiness conjunct elaborates through
+`Decidable.decide` / `Nat.decLt`, which fell through to
+spec-definition handling and refused; both forms now
+translate as the Bool comparison. No corpus verdict
+changes; adopted conjuncts are `lean`-class additions,
+translator discharges remain `lean+smt`.
