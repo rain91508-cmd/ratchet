@@ -883,6 +883,114 @@ fn unknowns_lru_oob_chunked() {
     }
 }
 
+
+/// SeqPlruCL oob cluster (disjuncts 995, 996, 1003,
+/// 1004, 1007, 1008, 1009, 1011 of 2,005): chunked
+/// adaptive left these single disjuncts cvc5-Unknown at
+/// the 20 s cap (z3 UNSAT; cones 2,157-2,654
+/// assignments, the plru_next helper unroll). Case split
+/// on boundary leaves the cone actually branches on:
+/// pending payload valid/hit, and in the hard
+/// valid-and-miss case cur_state (exhaustive under the
+/// bounds invariant cur_state < 8). Payload-invalid
+/// collapses the cone to single digits, valid-hit to
+/// ~509 assignments; valid-miss per cur_state value is
+/// UNSAT both engines with cvc5 margin under the cap
+/// (measured worst 10.8 s at load ~6-9, vs Unknown
+/// unsplit). Conjunction over the exhaustive cases is
+/// the disjunct UNSAT; with the chunked ranges in
+/// `unknowns_lru_oob_chunked` this closes SeqPlruCL oob
+/// inductive under bounds + caller precondition.
+/// Heavy: env-gated like the other Unknown sweeps.
+#[test]
+fn unknowns_seqplru_cluster_split() {
+    if std::env::var("RATCHET_FORMAL_UNKNOWNS_SWEEP").is_err() {
+        println!("SKIP unknowns_seqplru_cluster_split (set RATCHET_FORMAL_UNKNOWNS_SWEEP=1)");
+        return;
+    }
+    if !solver_gate("unknowns_seqplru_cluster_split") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("SeqPlruCL");
+    let (bounds, env) = lru_bounds("SeqPlruCL");
+    let inv = Expr::and(vec![inv_of(&enc), bounds]);
+    assert_init_holds("SeqPlruCL", &enc, &inv);
+    let bad = class_expr(&enc, "oob").clone();
+    let Expr::Or(ds) = &bad else {
+        panic!("SeqPlruCL oob is not a disjunction");
+    };
+    assert_eq!(ds.len(), 2005, "SeqPlruCL oob disjunct count");
+    // Exhaustive cases: payload invalid (hit free),
+    // payload valid+hit, payload valid+miss per cur_state
+    // value 0..8 (bounds invariant: cur_state < 8).
+    let mut cases: Vec<BTreeMap<String, Expr>> = Vec::new();
+    let mut c = BTreeMap::new();
+    c.insert("update_req.payload.valid".to_string(), Expr::Bool(false));
+    cases.push(c);
+    let mut c = BTreeMap::new();
+    c.insert("update_req.payload.valid".to_string(), Expr::Bool(true));
+    c.insert("update_req.payload.hit".to_string(), Expr::Bool(true));
+    cases.push(c);
+    for cur in 0..8u128 {
+        let mut c = BTreeMap::new();
+        c.insert("update_req.payload.valid".to_string(), Expr::Bool(true));
+        c.insert("update_req.payload.hit".to_string(), Expr::Bool(false));
+        c.insert("cur_state".to_string(), Expr::bv(cur, 32));
+        cases.push(c);
+    }
+    assert_eq!(cases.len(), 10);
+    let cluster = [995usize, 996, 1003, 1004, 1007, 1008, 1009, 1011];
+    // Four workers, cases sequential inside each
+    // disjunct: measured worst cvc5 18.7 s with 8
+    // workers (contention), ~10.8 s sequential; 4
+    // workers keeps margin under the original cap
+    // without timeout inflation.
+    for chunk in cluster.chunks(4) {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|&i| {
+                let ts = enc.ts.clone();
+                let inv = inv.clone();
+                let env = env.clone();
+                let cases = cases.clone();
+                let d = ds[i].clone();
+                scope.spawn(move || {
+                    for (ci, consts) in cases.iter().enumerate() {
+                        let p = ts.prove_safety_sliced(
+                            consts,
+                            &[inv.clone()],
+                            &env,
+                            &d,
+                        );
+                        println!("SeqPlruCL disjunct {i} case {ci}: {}", p.summary());
+                        assert!(
+                            p.proven(),
+                            "SeqPlruCL disjunct {i} case {ci} must be UNSAT both: {}",
+                            p.summary()
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        }
+    });
+    }
+    // Negative control: planted true bad is SAT under the
+    // hard-case constants, so the split does not vacuously
+    // discharge.
+    let p = enc.ts.prove_safety_sliced(
+        &cases[9],
+        &[inv],
+        &env,
+        &Expr::Bool(true),
+    );
+    assert_sat("SeqPlruCL cluster planted true bad", &p);
+}
+
 /// C3 per-clause sweep: corr_rnext[i] / corr_io[i] slices
 /// retain the full corr_r past assertion (induction
 /// hypothesis), so conjunction of clause PASS verdicts is

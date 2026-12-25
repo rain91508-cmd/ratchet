@@ -610,3 +610,33 @@ SetAssocLruCL per-class legs resolve as above without
 moving their headline classes (other legs tabled);
 SeqPlruCL remains Unknown on the named cluster.
 Total 60.
+
+## SeqPlruCL cluster addendum (2026-12-24)
+
+The 8-disjunct SeqPlruCL oob cluster (995, 996, 1003,
+1004, 1007, 1008, 1009, 1011; the remaining-Unknowns
+sweep measured 5 of them Unknown at cap under load,
+the other 3 load-sensitive) is closed by case split,
+pair-required at the original 20 s/query cap, no
+timeout inflation. Split on boundary leaves the
+plru_next cone branches on: pending payload valid/hit,
+and in the hard valid-and-miss case cur_state
+(exhaustive under bounds cur_state < 8; 10 cases per
+disjunct). Payload-invalid collapses the cone to 6
+assignments, valid-hit to 225-722; valid-miss per
+cur_state value UNSAT both engines, measured worst
+cvc5 18.7 s with 8 workers / 10.8 s sequential hard
+case, test uses 4 workers. Set/way and state-value
+splits were measured not to shrink the cone; a
+tree-bound helper lemma query is equally hard unsplit.
+Planted-true negative control SAT under hard-case
+constants.
+
+With the chunked ranges, SeqPlruCL oob is **proven
+inductive under bounds invariant + caller
+precondition** (base/preservation legs in the chunked
+sweep). Headline counts: SeqPlruCL Unknown -> proven
+inductive (12 -> 13 proven, 12 -> 11 Unknown);
+BMC-6 clean 35, BMC SAT genuine 1, refused 0;
+total 60. Assert-class SAT remains the named caller
+precondition violation outside bounds.
