@@ -941,12 +941,13 @@ fn unknowns_seqplru_cluster_split() {
     }
     assert_eq!(cases.len(), 10);
     let cluster = [995usize, 996, 1003, 1004, 1007, 1008, 1009, 1011];
-    // Four workers, cases sequential inside each
+    // Two workers, cases sequential inside each
     // disjunct: measured worst cvc5 18.7 s with 8
-    // workers (contention), ~10.8 s sequential; 4
-    // workers keeps margin under the original cap
-    // without timeout inflation.
-    for chunk in cluster.chunks(4) {
+    // workers and Unknown at 4 under parallel load
+    // ~34, ~10.8 s sequential hard case; 2 workers
+    // keeps margin under the original cap without
+    // timeout inflation.
+    for chunk in cluster.chunks(2) {
     std::thread::scope(|scope| {
         let handles: Vec<_> = chunk
             .iter()
