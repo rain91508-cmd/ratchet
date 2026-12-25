@@ -1232,3 +1232,63 @@ before (PacketArbiterCL FAIL both, LRU Unknown).
 Verdict classes unchanged by this stream; coverage
 counts are the refused-class addendum's. Original
 tables unrewritten.
+
+## Addendum 2026-12-25: full LTL (strong eventually/always/until)
+
+User-identified gap vs SVA/Zaozi LTL, investigated and
+landed. The property surface now carries unbounded LTL
+with unrestricted nesting:
+
+- AST (`prop::Prop`): `StrongEventually` (F),
+  `StrongAlways` (G, nestable; distinct from the
+  trace-bounded `Always` that unwraps at top level),
+  `StrongUntil` (U), `WeakUntil` (W).
+- Surfaces: combinators `s_eventually(p)`, `s_always(p)`,
+  `s_until(a, b)`, `weak_until(a, b)`; `sva!` SVA
+  spellings `req |-> s_eventually grant`,
+  `always s_eventually grant` (fairness),
+  `busy s_until done`, `busy until done`. SVA
+  `s_always` stays refused by name in `sva!`: IEEE 1800
+  16.12.11 makes it bounded-range only (checked under
+  Verilator 5.055: "s_always range must be bounded");
+  unbounded G spells `always`.
+- Concrete evaluator: three-valued finite semantics.
+  A strong obligation undischarged at trace end is
+  undecided (`None`), never a pass; `G F p` never passes
+  on a finite trace; decided-false (busy drops before
+  done, G safety body violated) fails exactly.
+- Native SVA emission (preferred external form):
+  `s_eventually`, `always`, `s_until`, `until` spell
+  natively, nested included. `NativeSva::liveness`
+  flags the property and `window == u32::MAX` marks
+  unbounded. Verilator differential in
+  `tests/ltl.rs`: response attempt discharged at cycle
+  2 (`RATCHET_SVA_PASS resp cyc=2`), pending fairness
+  attempts fail at `$finish` (strong-attempt
+  semantics), matching the evaluator's undecided.
+- Monitor RTL and SMT monitor compilation refuse
+  liveness by name (no finite window); the refusal
+  names the two discharge routes below. Bounded forms
+  (`eventually(n, p)`, `until(a, b, n)`, `##[m:n]`)
+  are unchanged.
+- Discharge (`crate::ltl`, ranking function):
+  `prove_eventually_ranked` (invariant base/step,
+  rank bounded below, rank strictly decreases or goal
+  next tick), `prove_strong_until_ranked` (plus
+  `inv /\ !goal => hold`), `prove_weak_until` (safety
+  only, phase-aware invariant). Every obligation is a
+  one-tick SMT query, pair-required both engines UNSAT;
+  fairness/environment assumptions are named inputs
+  recorded in the verdict, never proved here.
+  Differential/mutation controls in `tests/ltl.rs`:
+  counter eventually/s_until/weak-until proven;
+  constant-rank mutation SAT on `rank-decreases`;
+  fairness-gated counter proves only modulo the named
+  fairness assumption and fails without it.
+
+Boundary: no Buchi/automata product construction and
+no general LTL model checking over the transition
+system; liveness proof is ranking-shaped (the shape
+hardware response/fairness properties take), or native
+SVA handed to an external formal tool. Corpus verdict
+counts unchanged by this stream.

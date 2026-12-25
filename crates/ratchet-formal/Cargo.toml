@@ -13,6 +13,7 @@ proc-macro2 = "1"
 quote = "1"
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "parsing", "printing"] }
 ratchet = { path = "../ratchet" }
 ratchet-stdlib = { path = "../ratchet-stdlib" }
 ratchet-derive = { path = "../ratchet-derive" }

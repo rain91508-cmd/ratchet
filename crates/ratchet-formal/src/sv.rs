@@ -897,9 +897,15 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Delay(_, p)
         | Prop::DelayRange(_, _, p)
         | Prop::Eventually(_, p)
-        | Prop::Always(p) => past_depth(p),
+        | Prop::Always(p)
+        | Prop::StrongEventually(p)
+        | Prop::StrongAlways(p) => past_depth(p),
         Prop::And(v) | Prop::Or(v) => v.iter().map(past_depth).max().unwrap_or(0),
-        Prop::Until(a, b, _) | Prop::Overlap(a, b) | Prop::NonOverlap(a, b)
+        Prop::Until(a, b, _)
+        | Prop::StrongUntil(a, b)
+        | Prop::WeakUntil(a, b)
+        | Prop::Overlap(a, b)
+        | Prop::NonOverlap(a, b)
         | Prop::DisableIf(a, b) => past_depth(a).max(past_depth(b)),
     }
 }
@@ -912,6 +918,10 @@ fn past_depth(prop: &Prop) -> u32 {
 fn monitor_window(prop: &Prop) -> Result<u32, String> {
     match prop {
         Prop::Always(p) => monitor_window(p),
+        _ if prop.is_liveness() => Err(
+            "liveness property (s_eventually/s_always/s_until/weak_until) has no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                .to_string(),
+        ),
         _ => prop
             .window()
             .ok_or_else(|| "unbounded property window (refused by name)".to_string()),
@@ -1051,6 +1061,15 @@ pub fn emit_monitor(
             ),
             Prop::Past(p) => prop_expr(p, d - 1, by_leaf, leaf_at)?,
             Prop::Always(p) => prop_expr(p, d, by_leaf, leaf_at)?,
+            Prop::StrongEventually(_)
+            | Prop::StrongAlways(_)
+            | Prop::StrongUntil(..)
+            | Prop::WeakUntil(..) => {
+                return Err(
+                    "monitor: liveness property has no finite window (refused by name)"
+                        .to_string(),
+                )
+            }
         })
     }
     let holds = prop_expr(prop, 0, &by_leaf, &leaf_at)?;
@@ -1201,8 +1220,15 @@ pub fn emit_monitor(
 //   implication would start b at the antecedent match
 //   end, a different attempt semantics).
 // - Bounded `until` spells its deciding-cycle $past formula.
-// Refused by name: nested `always` (top-level unwraps:
-//   a concurrent assertion already attempts every cycle),
+// Full LTL (2026-12-25): `s_eventually`, `s_until`,
+//   weak `until`, and unbounded G spell natively
+//   (`always`, since SVA `s_always` is bounded-range
+//   only; checked under Verilator, pending strong
+//   attempts fail at $finish). Window is unbounded:
+//   `NativeSva::window == u32::MAX`, `liveness == true`.
+// Refused by name: nested trace-bounded `always`
+//   (top-level unwraps: a concurrent assertion already
+//   attempts every cycle),
 //   temporal `$past` (only boolean $past(expr, depth)),
 //   division/remainder in arithmetic predicates (SV
 //   division by zero is x, the evaluator's guarded form
@@ -1232,6 +1258,9 @@ pub struct NativeSva {
     /// `$past` depth: attempts before cycle `past` are
     /// disabled, matching the evaluator's undecided.
     pub past: u32,
+    /// True for full-LTL properties: `window` is
+    /// `u32::MAX` (unbounded; no deciding cycle).
+    pub liveness: bool,
     pub bindings: Vec<BoundLeaf>,
     /// The translated SVA property text.
     pub property: String,
@@ -1525,6 +1554,28 @@ fn sva_translate(
                 )),
             }
         }
+        Prop::StrongEventually(p) => {
+            let f = sva_translate(p, by_leaf, kind)?;
+            SvaForm::Prop(format!("(s_eventually {})", f.text()))
+        }
+        Prop::StrongAlways(p) => {
+            // Unbounded G spells SVA weak `always`; SVA
+            // `s_always` requires a bounded range
+            // (IEEE 1800 16.12.11, checked under
+            // Verilator).
+            let f = sva_translate(p, by_leaf, kind)?;
+            SvaForm::Prop(format!("(always {})", f.text()))
+        }
+        Prop::StrongUntil(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            SvaForm::Prop(format!("({} s_until {})", fa.text(), fb.text()))
+        }
+        Prop::WeakUntil(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            SvaForm::Prop(format!("({} until {})", fa.text(), fb.text()))
+        }
         Prop::Always(_) => {
             return Err(
                 "native SVA: nested always refused by name (only a top-level always unwraps)"
@@ -1561,9 +1612,13 @@ pub fn emit_native_sva(
             | Prop::Delay(_, p)
             | Prop::DelayRange(_, _, p)
             | Prop::Eventually(_, p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
             | Prop::Past(p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
             Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b) => contains_always(a) || contains_always(b),
@@ -1575,7 +1630,12 @@ pub fn emit_native_sva(
                 .to_string(),
         );
     }
-    let window = monitor_window(&named.prop)?;
+    let liveness = named.prop.is_liveness();
+    let window = if liveness {
+        u32::MAX
+    } else {
+        monitor_window(&named.prop)?
+    };
     let past = past_depth(&named.prop);
     let by_leaf: BTreeMap<&str, &BoundLeaf> =
         bindings.iter().map(|b| (b.leaf.as_str(), b)).collect();
@@ -1606,8 +1666,13 @@ pub fn emit_native_sva(
     let mut sv = String::new();
     sv.push_str(&format!(
         "// ratchet-formal native SVA (C3): {kind_name} property{}. Concurrent SVA;\n\
-         // attempt t is decided at cycle t+{window}; report action blocks under\n\
+         // {}; report action blocks under\n\
          // RATCHET_NATIVE_SVA_REPORT display the deciding cycle.\n",
+        if liveness {
+            "liveness property, unbounded window (no deciding cycle)".to_string()
+        } else {
+            format!("attempt t is decided at cycle t+{window}")
+        },
         named
             .name
             .as_ref()
@@ -1691,6 +1756,7 @@ pub fn emit_native_sva(
         module: module.to_string(),
         window,
         past,
+        liveness,
         bindings: bindings.to_vec(),
         property,
     })
