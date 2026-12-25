@@ -365,7 +365,7 @@ internal-vs-forwarded classification from top-method
 self-field use, duplicate refusal) into exactly the
 actual internal/forwarded maps. A plain component must
 have empty binds/forwarded and empty substitutions.
-Generated modules (61 files, 1,985,652 bytes,
+Generated modules (61 files, 1,992,996 bytes,
 byte-compared) prove the extended `checkRaw` by
 `decide`: **60/60 components exact, 0 divergences,
 0 tabled** (3 hierarchy components carry binds; the rest
