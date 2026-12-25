@@ -1598,6 +1598,12 @@ pub extern "C" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{
     v.as_ptr() as i64
 }}
 
+#[no_mangle]
+pub extern "C" fn __cl_vec_{key}_clear(ptr: *mut u8) {{
+    let v = unsafe {{ &mut *(ptr as *mut Vec<{et}>) }};
+    v.clear();
+}}
+
 "#
                 ));
             }
@@ -2788,6 +2794,25 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
             "vecdeque_len" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_len_{key}(vd: *const u8) -> i64 {{\n    unsafe {{ (*(vd as *const {rty})).len() as i64 }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_clear" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_clear_{key}(vd: *mut u8) {{\n    unsafe {{ (*(vd as *mut {rty})).clear(); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_pop_front" => {
+                let Ty::VecDeque(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_pop_front_{key}(vd: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let v = (*(vd as *mut {rty})).pop_front();\n        match v {{\n            Some(v) => {{\n                *(out as *mut u8) = 1;\n                let off = ::std::mem::align_of::<{erty}>().max(8);\n                ::std::ptr::write(out.add(off) as *mut {erty}, v);\n            }}\n            None => {{ *(out as *mut u8) = 0; }}\n        }}\n    }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_front" => {
+                let Ty::VecDeque(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_front_{key}(vd: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v = (*(vd as *const {rty})).front();\n        match v {{\n            Some(v) => {{\n                *(out as *mut u8) = 1;\n                *(out.add(8) as *mut *const {erty}) = v;\n            }}\n            None => {{ *(out as *mut u8) = 0; }}\n        }}\n    }}\n}}\n\n"
                 ));
             }
             "hashmap_entry_or_insert_with" => {

@@ -520,6 +520,13 @@ pub unsafe extern "C" fn ratchet_sim_new() -> *mut Sim {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ratchet_sim_new_into(out: *mut u8) {
+    if !out.is_null() {
+        ptr::write(out as *mut Sim, Sim::new());
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ratchet_sim_free(sim: *mut Sim) {
     if !sim.is_null() {
         drop(Box::from_raw(sim));
@@ -611,6 +618,26 @@ pub unsafe extern "C" fn ratchet_sim_tick_with(
         sim.tick_with(|| {
             if let Some(cb) = cb {
                 cb(ctx);
+            }
+        });
+    })) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ratchet_sim_tick_with_ctx(
+    sim: *mut Sim,
+    ctx: *mut u8,
+    cb: Option<extern "C" fn(*mut u8, *mut u8) -> i32>,
+) -> i32 {
+    let Some(sim) = sim.as_mut() else { return -1 };
+    match catch_unwind(AssertUnwindSafe(|| {
+        sim.tick_with(|| {
+            if let Some(cb) = cb {
+                let mut dummy = 0u8;
+                let _ = cb(ctx, &mut dummy);
             }
         });
     })) {

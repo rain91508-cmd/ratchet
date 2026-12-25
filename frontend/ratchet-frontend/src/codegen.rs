@@ -411,7 +411,8 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::HashMap(_, _) => 48,
         Ty::VecDeque(_) => 32,
         Ty::Result(_, _) => 64,
-        Ty::Str | Ty::Opaque(_) | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
+        Ty::Opaque(_) => 1024,
+        Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
     }
 }
 
@@ -3079,6 +3080,12 @@ fn lower_call(
                         let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[out_addr])?;
                         return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
                     }
+                    "Sim" => {
+                        let ty = expected.cloned().unwrap_or_else(|| Ty::Opaque("Sim".to_string()));
+                        let out_addr = alloc_local(builder, state, &ty, shared.model)?;
+                        let _ = call_extern(builder, module, shared, "ratchet_sim_new_into", &[types::I64], &[], &[out_addr])?;
+                        return Ok(Val { ty, kind: ValKind::Addr(out_addr) });
+                    }
                     _ => {}
                 }
             }
@@ -3842,6 +3849,55 @@ fn lower_method_call(
                 return Ok(Val { ty, kind: ValKind::Addr(data) });
             }
             _ => return Err(format!("unsupported CompHandle method `{method}`")),
+        }
+    }
+    if let Ty::Opaque(name) = &recv_ty {
+        if name == "Sim" {
+            match method.as_str() {
+                "set_sched_seed" => {
+                    if m.args.len() != 1 {
+                        return Err("Sim::set_sched_seed expects one arg".to_string());
+                    }
+                    let av = lower_expr(builder, module, shared, state, &m.args[0], Some(&Ty::Int(IntTy::new(false, 64))))?;
+                    let sv = load_scalar(builder, &av)?;
+                    let _ = call_extern(builder, module, shared, "ratchet_sim_set_sched_seed", &[types::I64, types::I64], &[], &[recv_addr, sv])?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
+                "tick_reset" => {
+                    let _ = call_extern(builder, module, shared, "ratchet_sim_tick_reset", &[types::I64], &[], &[recv_addr])?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
+                "tick_with" => {
+                    if m.args.len() != 1 {
+                        return Err("Sim::tick_with expects one closure".to_string());
+                    }
+                    let syn::Expr::Closure(closure) = &m.args[0] else {
+                        return Err("Sim::tick_with expects a closure".to_string());
+                    };
+                    let (fid, ctx_addr) = compile_closure_with_captures(
+                        builder,
+                        module,
+                        shared,
+                        state,
+                        closure,
+                        &[],
+                        &Ty::Unit,
+                    )?;
+                    let local = module.declare_func_in_func(fid, builder.func);
+                    let faddr = builder.ins().func_addr(types::I64, local);
+                    let _ = call_extern(
+                        builder,
+                        module,
+                        shared,
+                        "ratchet_sim_tick_with_ctx",
+                        &[types::I64, types::I64, types::I64],
+                        &[types::I32],
+                        &[recv_addr, ctx_addr, faddr],
+                    )?;
+                    return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                }
+                _ => {}
+            }
         }
     }
     if let Ty::Struct(cname) = &recv_ty {
@@ -4726,9 +4782,104 @@ fn lower_method_call(
                 let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
                 Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
             }
+            "clear" => {
+                let key = recv_ty.key();
+                let fname = format!("__cl_vec_{key}_clear");
+                let _ = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    &fname,
+                    &[types::I64],
+                    &[],
+                    &[recv_addr],
+                )?;
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
             _ => Err(format!("unsupported Vec method `{method}`")),
         },
+        Ty::VecDeque(elem) => match method.as_str() {
+            "clear" => {
+                let key = recv_ty.key();
+                request_std_shim(shared, "vecdeque_clear", &recv_ty);
+                let fname = format!("__cl_vecdeque_clear_{key}");
+                let _ = call_extern(builder, module, shared, &fname, &[types::I64], &[], &[recv_addr])?;
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
+            "len" => {
+                let key = recv_ty.key();
+                request_std_shim(shared, "vecdeque_len", &recv_ty);
+                let fname = format!("__cl_vecdeque_len_{key}");
+                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I64], &[recv_addr])?;
+                Ok(Val { ty: Ty::Int(IntTy::usize()), kind: ValKind::Scalar(res[0]) })
+            }
+            "is_empty" => {
+                let key = recv_ty.key();
+                request_std_shim(shared, "vecdeque_len", &recv_ty);
+                let fname = format!("__cl_vecdeque_len_{key}");
+                let res = call_extern(builder, module, shared, &fname, &[types::I64], &[types::I64], &[recv_addr])?;
+                let zero = builder.ins().iconst(types::I64, 0);
+                let b = builder.ins().icmp(IntCC::Equal, res[0], zero);
+                Ok(Val { ty: Ty::Bool, kind: ValKind::Scalar(b) })
+            }
+            "push_back" | "push_front" => {
+                if m.args.len() != 1 {
+                    return Err(format!("VecDeque::{method} expects one arg"));
+                }
+                let av = lower_expr(builder, module, shared, state, &m.args[0], Some(elem))?;
+                let ap = val_ptr(builder, module, shared, state, &av)?;
+                let key = recv_ty.key();
+                let kind = if method == "push_back" { "vecdeque_push_back" } else { "vecdeque_push_front" };
+                request_std_shim(shared, kind, &recv_ty);
+                let fname = format!("__cl_{kind}_{key}");
+                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, ap])?;
+                Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
+            }
+            "pop_front" => {
+                let out_ty = Ty::Option(elem.clone());
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let key = recv_ty.key();
+                request_std_shim(shared, "vecdeque_pop_front", &recv_ty);
+                let fname = format!("__cl_vecdeque_pop_front_{key}");
+                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+            }
+            "front" => {
+                let out_ty = Ty::Option(Box::new(Ty::Ref(elem.clone())));
+                let out_addr = alloc_local(builder, state, &out_ty, shared.model)?;
+                let key = recv_ty.key();
+                request_std_shim(shared, "vecdeque_front", &recv_ty);
+                let fname = format!("__cl_vecdeque_front_{key}");
+                let _ = call_extern(builder, module, shared, &fname, &[types::I64, types::I64], &[], &[recv_addr, out_addr])?;
+                Ok(Val { ty: out_ty, kind: ValKind::Addr(out_addr) })
+            }
+            _ => Err(format!("unsupported VecDeque method `{method}`")),
+        },
         Ty::Option(elem) => match method.as_str() {
+            "or" => {
+                if m.args.len() != 1 {
+                    return Err("Option::or expects one arg".to_string());
+                }
+                let arg = lower_expr(builder, module, shared, state, &m.args[0], Some(&recv_ty))?;
+                let arg_addr = val_ptr(builder, module, shared, state, &arg)?;
+                let res_addr = alloc_local(builder, state, &recv_ty, shared.model)?;
+                let tag = builder.ins().load(types::I8, MemFlagsData::trusted(), recv_addr, 0);
+                let zero = builder.ins().iconst(types::I8, 0);
+                let is_some = builder.ins().icmp(IntCC::NotEqual, tag, zero);
+                let some_b = new_block(builder, state);
+                let none_b = new_block(builder, state);
+                let merge_b = new_block(builder, state);
+                builder.ins().brif(is_some, some_b, &[], none_b, &[]);
+                switch_block(builder, state, some_b);
+                let len = size_of_ty(builder, shared, state, &recv_ty)?;
+                emit_copy(builder, module, shared, res_addr, recv_addr, len)?;
+                builder.ins().jump(merge_b, &[]);
+                switch_block(builder, state, none_b);
+                emit_copy(builder, module, shared, res_addr, arg_addr, len)?;
+                builder.ins().jump(merge_b, &[]);
+                switch_block(builder, state, merge_b);
+                Ok(Val { ty: recv_ty.clone(), kind: ValKind::Addr(res_addr) })
+            }
             "is_some" => {
                 let tag = builder
                     .ins()
