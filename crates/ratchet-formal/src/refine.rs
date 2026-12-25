@@ -99,6 +99,49 @@ pub fn sby_config(top: &str, mode: &str, depth: u32, engine: &str) -> String {
     )
 }
 
+/// Slang-frontend variant of `sby_config`: `read_slang`
+/// elaborates the miter directly to word-level netlist,
+/// avoiding the yosys AST frontend `proc_mux` decision-tree
+/// explosion on large inlined-helper processes (measured
+/// 2026-12-25: FpDivSqrtCL miter yosys script 113 s plain
+/// `prep` / 146 s flattened+opt, of which `proc_mux` 92 s,
+/// vs ~19 s slang+flatten+`opt -fast` (~28 s with the full-opt pipeline the landed script uses, which cvc5 needs on CrcProcessorCL); the 60 s/engine cap
+/// was consumed before the solver started, so the recorded
+/// Unknown was a frontend timeout, not a solver verdict).
+/// The script is otherwise the same assertions/assumptions;
+/// differential control is a component proven under both
+/// frontends plus a mutated miter that must FAIL under slang
+/// (unknowns_sliced `unknowns_c3_slang_differential`).
+/// Requires the yosys slang plugin (`read_slang`); tool
+/// absence is skip-with-lines at the harness gate.
+pub fn sby_config_slang(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nproc\nopt -full\nmemory -nomap\nopt -full\nprep -top {top}\n\n[files]\ndesign.sv\n"
+    )
+}
+
+/// Miter SV spelled for the slang frontend, which does not
+/// know the yosys `$initstate` system name: the initial-state
+/// assumption gate becomes an init-1 flop cleared after the
+/// first clock (same `past_valid` pattern the miter already
+/// uses). Basecase semantics are identical (gate true only
+/// at step 0); in induction the gate flop is anyinit like
+/// `past_valid`, and the induction hypothesis is carried by
+/// the asserted correspondence/invariant, exactly as with
+/// `$initstate` (which is also false at induction start).
+pub fn slang_compatible_sv(sv: &str) -> String {
+    sv.replace(
+        "reg past_valid = 0;",
+        "reg past_valid = 0; reg initstate_r = 1; always @(posedge clk) initstate_r <= 0;",
+    )
+    .replace("$initstate", "initstate_r")
+}
+
 pub struct Miter {
     pub sv: String,
     pub top: String,

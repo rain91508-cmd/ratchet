@@ -317,6 +317,100 @@ fn emit_dut(name: &str) -> Dut {
     }
 }
 
+/// FpDivSqrtCL strengthened boundary invariant, bounds form
+/// (2026-12-25): slot-lifecycle clauses from
+/// `unknowns_fpdivsqrt_strengthened_invariant` plus reachable
+/// engine bounds at the corpus specialization (W=8, EXP=4,
+/// MAN=3): count/rm/exp/rem/quo/divisor/result/fflags bounds,
+/// dvd low-bit alignment, phase shapes for `eng` and (when
+/// valid) `eng_next.value`, quotient bits produced so far
+/// (`quo < 2^(7-count)`), sqrt remainder `rem <= 2*quo`, div
+/// remainder below divisor (below twice divisor at the
+/// leading digit). Depth-2 k-induction under the slang
+/// frontend is the preservation gate
+/// (`unknowns_c3_fpdivsqrt_slang`); earlier weaker bounds
+/// failed depth-2 induction on exactly the count/quo and
+/// leading-digit remainder relations.
+fn fpdivsqrt_invariant() -> Expr {
+    let phase = Expr::bv_var("eng.phase", 32);
+    let resp = Expr::bool_var("resp_slot.valid");
+    let bounds = |pfx: &str| -> Vec<Expr> {
+        let v = |n: &str, w: u32| Expr::bv_var(format!("{pfx}{n}"), w);
+        vec![
+            Expr::ule(v("count",32), Expr::bv(7,32)),
+            Expr::ule(v("rm",3), Expr::bv(4,3)),
+            Expr::sge(v("exp",32), Expr::bv((-20i64) as u64 as u128,32)),
+            Expr::sle(v("exp",32), Expr::bv(20,32)),
+            Expr::ult(v("rem",64), Expr::bv(1024,64)),
+            Expr::ult(v("quo",64), Expr::bv(128,64)),
+            Expr::ult(v("divisor",64), Expr::bv(16,64)),
+            Expr::ult(v("result",64), Expr::bv(256,64)),
+            Expr::ult(v("fflags",32), Expr::bv(32,32)),
+            Expr::eq(Expr::Extract(Box::new(v("dvd",128)),101,0), Expr::bv(0,102)),
+        ]
+    };
+    let mut clauses = bounds("eng.");
+    clauses.extend(bounds("eng_next.value.").into_iter().map(|c| Expr::implies(Expr::bool_var("eng_next.valid"), c)));
+    // phase shapes, for eng and (when valid) eng_next.value
+    for (pfx, valid) in [("eng.", None), ("eng_next.value.", Some(Expr::bool_var("eng_next.valid")))] {
+        let v = |n: &str, w: u32| Expr::bv_var(format!("{pfx}{n}"), w);
+        let b = |n: &str| Expr::bool_var(format!("{pfx}{n}"));
+        let zero = Expr::and(vec![
+            Expr::eq(v("count",32), Expr::bv(0,32)),
+            Expr::eq(v("rem",64), Expr::bv(0,64)),
+            Expr::eq(v("quo",64), Expr::bv(0,64)),
+            Expr::eq(v("divisor",64), Expr::bv(0,64)),
+            Expr::eq(v("dvd",128), Expr::bv(0,128)),
+            Expr::eq(v("exp",32), Expr::bv(0,32)),
+            Expr::eq(v("rm",3), Expr::bv(0,3)),
+            b("is_sqrt").not(),
+            b("sign").not(),
+        ]);
+        let shape = Expr::and(vec![
+            Expr::implies(Expr::eq(v("phase",32), Expr::bv(0,32)),
+                Expr::and(vec![zero.clone(), Expr::eq(v("result",64), Expr::bv(0,64)), Expr::eq(v("fflags",32), Expr::bv(0,32))])),
+            Expr::implies(Expr::eq(v("phase",32), Expr::bv(2,32)), Expr::eq(v("count",32), Expr::bv(0,32))),
+            Expr::implies(Expr::eq(v("phase",32), Expr::bv(1,32)), Expr::and(vec![
+                Expr::ule(Expr::bv(1,32), v("count",32)),
+                Expr::eq(v("result",64), Expr::bv(0,64)),
+                Expr::eq(v("fflags",32), Expr::bv(0,32)),
+                // quo has 7-count bits produced so far
+                Expr::and((1..=7u128).map(|k| Expr::implies(
+                    Expr::eq(v("count",32), Expr::bv(k,32)),
+                    Expr::ult(v("quo",64), Expr::bv(1u128 << (7-k),64)))).collect()),
+                Expr::implies(b("is_sqrt"), Expr::and(vec![
+                    Expr::eq(v("divisor",64), Expr::bv(0,64)),
+                    Expr::ule(v("rem",64), Expr::mul(Expr::bv(2,64), v("quo",64))),
+                ])),
+                Expr::implies(b("is_sqrt").not(), Expr::and(vec![
+                    Expr::eq(v("dvd",128), Expr::bv(0,128)),
+                    Expr::ule(Expr::bv(8,64), v("divisor",64)),
+                    Expr::implies(Expr::ult(v("count",32), Expr::bv(7,32)),
+                        Expr::ult(v("rem",64), v("divisor",64))),
+                    Expr::implies(Expr::eq(v("count",32), Expr::bv(7,32)),
+                        Expr::and(vec![Expr::ule(v("divisor",64), v("rem",64)),
+                                       Expr::ult(v("rem",64), Expr::mul(Expr::bv(2,64), v("divisor",64)))])),
+                ])),
+            ])),
+        ]);
+        clauses.push(match valid { Some(g) => Expr::implies(g, shape), None => shape });
+    }
+    clauses.push(Expr::implies(Expr::bool_var("req_slot.valid"),
+        Expr::ult(Expr::bv_var("req_slot.payload.op.tag",8), Expr::bv(2,8))));
+    Expr::and(clauses.into_iter().chain(vec![
+        Expr::ule(phase.clone(), Expr::bv(2,32)),
+        Expr::implies(resp.clone(), Expr::or(vec![
+            Expr::and(vec![Expr::eq(phase.clone(), Expr::bv(0,32)), Expr::bool_var("eng_next.valid").not()]),
+            Expr::and(vec![Expr::bool_var("eng_next.valid"), Expr::eq(Expr::bv_var("eng_next.value.phase",32), Expr::bv(0,32))]),
+        ])),
+        Expr::implies(Expr::bool_var("taken.valid"), resp),
+        Expr::implies(Expr::bool_var("req_slot.valid"), Expr::bool_var("req_slot.consumed")),
+        Expr::bool_var("resp_slot.consumed").not(),
+        Expr::bool_var("taken.consumed").not(),
+        Expr::implies(Expr::bool_var("eng_next.valid"), Expr::ule(Expr::bv_var("eng_next.value.phase",32), Expr::bv(2,32))),
+    ]).collect())
+}
+
 fn invariant_for(name: &str) -> Option<Expr> {
     match name {
         "SeqPlruCL" => {
@@ -331,50 +425,10 @@ fn invariant_for(name: &str) -> Option<Expr> {
                 .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(64, 32)))
                 .collect(),
         )),
-        // Strengthened boundary invariant proved in
-        // `unknowns_fpdivsqrt_strengthened_invariant`
-        // (base + per-clause step, pair-required); the
-        // miter assumes it at $initstate and asserts it
-        // thereafter. Measured: FpDivSqrtCL C3 legs stay
-        // Unknown at cap with it (addendum), so this is
-        // strengthening without a verdict claim.
-        "FpDivSqrtCL" => {
-            let phase = Expr::bv_var("eng.phase", 32);
-            let resp = Expr::bool_var("resp_slot.valid");
-            Some(Expr::and(vec![
-                Expr::ule(phase.clone(), Expr::bv(2, 32)),
-                Expr::implies(
-                    resp.clone(),
-                    Expr::or(vec![
-                        Expr::and(vec![
-                            Expr::eq(phase.clone(), Expr::bv(0, 32)),
-                            Expr::bool_var("eng_next.valid").not(),
-                        ]),
-                        Expr::and(vec![
-                            Expr::bool_var("eng_next.valid"),
-                            Expr::eq(
-                                Expr::bv_var("eng_next.value.phase", 32),
-                                Expr::bv(0, 32),
-                            ),
-                        ]),
-                    ]),
-                ),
-                Expr::implies(Expr::bool_var("taken.valid"), resp),
-                Expr::implies(
-                    Expr::bool_var("req_slot.valid"),
-                    Expr::bool_var("req_slot.consumed"),
-                ),
-                Expr::bool_var("resp_slot.consumed").not(),
-                Expr::bool_var("taken.consumed").not(),
-                Expr::implies(
-                    Expr::bool_var("eng_next.valid"),
-                    Expr::ule(
-                        Expr::bv_var("eng_next.value.phase", 32),
-                        Expr::bv(2, 32),
-                    ),
-                ),
-            ]))
-        }
+        // Strengthened bounds invariant (see
+        // `fpdivsqrt_invariant`); the miter assumes it at
+        // $initstate and asserts it thereafter.
+        "FpDivSqrtCL" => Some(fpdivsqrt_invariant()),
         _ => None,
     }
 }
@@ -1211,4 +1265,201 @@ fn unknowns_c3_crc_opt_proven() {
         );
         assert_eq!(v, "FAIL", "mutated CrcProcessorCL prove {engine}\n{out}");
     }
+}
+
+/// Slang-frontend sby run: same cap/verdict shape as
+/// `sby_run`, script from `refine::sby_config_slang` over
+/// `refine::slang_compatible_sv` text.
+fn sby_run_slang(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slang-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+/// Slang frontend differential: CrcProcessorCL full miter
+/// proves under slang with the pair engines at the original
+/// 60 s/engine cap (same verdict as the yosys frontend in
+/// `unknowns_c3_crc_opt_proven`), and the negated-`corr_io`
+/// mutant FAILs both engines under slang, so the frontend
+/// change does not mask assertions.
+#[test]
+fn unknowns_c3_slang_differential() {
+    if tool_gate("unknowns_c3_slang_differential", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    let (enc, _) = corpus_enc("CrcProcessorCL");
+    let dut = emit_dut("CrcProcessorCL");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .unwrap();
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run_slang(
+            "CrcProcessorCL-slang",
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!(
+            "CrcProcessorCL slang prove {engine} {v} {:.1}s",
+            t.as_secs_f64()
+        );
+        assert_eq!(v, "PASS", "CrcProcessorCL slang prove {engine}\n{out}");
+    }
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "mutation must apply");
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run_slang(
+            "CrcProcessorCL-slang-mut",
+            &mutated,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!(
+            "CrcProcessorCL slang mutated prove {engine} {v} {:.1}s",
+            t.as_secs_f64()
+        );
+        assert_eq!(v, "FAIL", "mutated CrcProcessorCL slang {engine}\n{out}");
+    }
+}
+
+/// FpDivSqrtCL C3 under the slang frontend with the bounds
+/// invariant: depth-2 k-induction (basecase + one-transition
+/// induction; the bounds invariant is the preservation
+/// content) and BMC-6 base, at the original 60 s/engine cap.
+/// Engines bitwuzla+yices PASS measured 2026-12-25; the
+/// z3/cvc5 pair legs remain Unknown at cap (induction cone),
+/// so the corpus verdict class is unchanged (Unknown,
+/// tabled) until the pair legs close or the engine pair is
+/// re-ruled. This test pins the bitwuzla/yices proof and the
+/// signed-division reference spelling it exposed: with the
+/// pre-fix `expr_to_sv` bvsdiv form the basecase FAILed at
+/// step 2 (`eng.exp` -1 vs 0x7fffffff).
+#[test]
+fn unknowns_c3_fpdivsqrt_slang() {
+    if tool_gate("unknowns_c3_fpdivsqrt_slang", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    // Heavy legs (four ~40 s solver runs): env-gated like
+    // the other Unknown sweeps so the default suite stays
+    // load-robust; measured PASS 2026-12-25 debug profile.
+    if std::env::var_os("RATCHET_FORMAL_FPDIV_SLANG").is_none() {
+        println!("unknowns_c3_fpdivsqrt_slang: skip (set RATCHET_FORMAL_FPDIV_SLANG=1)");
+        return;
+    }
+    let (enc, _) = corpus_enc("FpDivSqrtCL");
+    let dut = emit_dut("FpDivSqrtCL");
+    let inv = invariant_for("FpDivSqrtCL");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap();
+    for engine in ["bitwuzla", "yices"] {
+        let (v, t, out) = sby_run_slang(
+            "FpDivSqrtCL-slang",
+            &miter.sv,
+            &miter.top,
+            "prove",
+            2,
+            engine,
+            60,
+        );
+        println!(
+            "FpDivSqrtCL slang prove2 {engine} {v} {:.1}s",
+            t.as_secs_f64()
+        );
+        assert_eq!(v, "PASS", "FpDivSqrtCL slang prove2 {engine}\n{out}");
+    }
+    let (v, t, out) = sby_run_slang(
+        "FpDivSqrtCL-slang",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("FpDivSqrtCL slang bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "PASS", "FpDivSqrtCL slang bmc6 bitwuzla\n{out}");
+    // Negative control: negated corr_io must FAIL under
+    // slang (frontend/invariant do not mask assertions).
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "mutation must apply");
+    let (v, t, out) = sby_run_slang(
+        "FpDivSqrtCL-slang-mut",
+        &mutated,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!(
+        "FpDivSqrtCL slang mutated bmc6 bitwuzla {v} {:.1}s",
+        t.as_secs_f64()
+    );
+    assert_eq!(v, "FAIL", "mutated FpDivSqrtCL slang\n{out}");
 }

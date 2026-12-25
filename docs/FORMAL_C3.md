@@ -872,3 +872,79 @@ Coverage counts move: proven 33 -> 34, z3-only
 refused at miter build 5, refused at SV emission 4,
 encode-refused 0; total 60. Original tables
 unrewritten.
+
+### Addendum 2026-12-25: FpDivSqrtCL root causes, slang frontend, bounds invariant
+
+The FpDivSqrtCL Unknown above was two stacked defects,
+not one solver-hard cone:
+
+1. **Frontend timeout.** Under the yosys AST frontend
+   the miter script alone exceeds the 60 s/engine cap:
+   plain `prep` 113.6 s, flattened+opt 146 s, of which
+   `proc_mux` 92 s on the DUT `once_phase` decision
+   tree (~2,000 lines from inlined helpers). The solver
+   never started; every recorded leg was a frontend
+   timeout. `refine::sby_config_slang` reads the miter
+   with the yosys slang plugin (`read_slang`, then the
+   same flatten/opt pipeline, ~28 s total) and
+   `refine::slang_compatible_sv` spells `$initstate` as
+   an init-1 flop. Differential gate
+   `unknowns_c3_slang_differential`: CrcProcessorCL
+   full miter prove PASS z3+cvc5 at cap under slang
+   (same verdict as yosys frontend), negated-`corr_io`
+   mutant FAILs both engines under slang.
+2. **Reference signed-division spelling.** With the
+   frontend fixed, the basecase FAILed at step 2:
+   sqrt setup `exp = -2`, `exp.wrapping_div(2)` gave
+   DUT `eng.exp = -1`, reference `0x7fffffff`. SV
+   signedness is context-determined through ternary
+   branches, so `($signed(a) / $signed(b))` inlined
+   under an unsigned ternary evaluated unsigned.
+   `expr_to_sv` now hugs the operation:
+   `$unsigned($signed(a) / $signed(b))`, same for
+   `bvsrem` and `bvashr` (minimal iverilog controls:
+   bare form `0x7fffffff`, hugged form `0xffffffff`;
+   wrapping the whole ternary does not fix it, the
+   context propagates through branches). Signed
+   comparisons are context-safe and unchanged. This
+   was a formal-reference defect, not a DUT defect;
+   any component whose reference inlines signed
+   div/rem/ashr under a ternary was exposed (ExecuteCL
+   class), masked wherever the frontend timed out.
+
+With both fixed and the bounds invariant
+(`fpdivsqrt_invariant` in unknowns_sliced: slot
+lifecycle plus reachable engine bounds at the corpus
+specialization W=8/EXP=4/MAN=3, phase shapes for
+`eng` and valid `eng_next.value`, `quo < 2^(7-count)`,
+sqrt `rem <= 2*quo`, div remainder below divisor /
+below twice divisor at the leading digit):
+
+- **FpDivSqrtCL depth-2 k-induction PASS bitwuzla
+  (~41 s incl. frontend) and yices (~21 s), BMC-6
+  PASS bitwuzla, negated-`corr_io` BMC-6 FAIL**
+  (`unknowns_c3_fpdivsqrt_slang`), all at the original
+  60 s/engine cap. Depth 2 is basecase plus the
+  one-transition induction the bounds invariant
+  carries; weaker bounds failed depth-2 induction on
+  exactly the `quo`/count and leading-digit remainder
+  relations, so the invariant is load-bearing, not
+  decorative.
+- **z3/cvc5 pair legs remain Unknown at cap** under
+  slang+bounds (basecase PASS both; induction cone
+  Unknown, including phase/count case splits via
+  initial-state constraints). The corpus verdict class
+  is therefore unchanged: FpDivSqrtCL Unknown,
+  tabled, until the pair legs close or the engine
+  pair is re-ruled; bitwuzla/yices evidence is
+  recorded separately and not counted as pair-required
+  proven.
+- GearboxCL under slang: basecase PASS, induction
+  Unknown z3+cvc5 at cap, unchanged. ExecuteCL not
+  re-measured this stream.
+
+Coverage counts unchanged: proven 34, Unknown 13,
+prove-only 2, z3-only 1, harness-only 1, refused at
+miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Original tables
+unrewritten.
