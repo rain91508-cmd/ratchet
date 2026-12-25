@@ -1465,3 +1465,60 @@ SetAssocLruCL, TopPipelineCL), prove-only 3, z3-only
 4, harness-only 1, miter-refused 0,
 SV-emission-refused 0, encode-refused 0; total 60.
 Original tables unrewritten.
+
+## Addendum 2026-12-25 (SV-emitter size)
+
+The separable follow-up named above landed in the SV
+emitter (`crates/ratchet-sv/src/lower.rs`), no formal
+encoder or harness change:
+
+- Sound-constant propagation: branch-local constants fold
+  inside their branch and merge out soundly (a constant
+  assigned under a guard never leaks past it); helper
+  parameters bound to sound-constant arguments, loop
+  counters in plain (no break/continue/return) unrolled
+  loops, and constant helper return values propagate as
+  literals. Done/brk/cont guards are omitted when no
+  return/break/continue has actually been lowered yet
+  (e.g. a constant-pruned early return), so constants flow
+  through the common guard shape.
+- Both-operands-constant binary/wrapping arithmetic folds
+  to a literal; a fold that would fault in CL (plain
+  overflow, div/rem by zero or MIN/-1, shift amount out
+  of range) is refused and the fault assertion is emitted
+  as before. Constant-index bounds assertions fold as
+  before, now reached via substituted literals.
+- Pure-helper CSE: identical calls at guard depth 0
+  within one inline invocation reuse the first call's
+  result var (both execute whenever the invocation does,
+  so its fault-assert temps execute under the same
+  conditions); constant-argument calls with a literal
+  result and no added assert temps or cost sites cache
+  per phase across invocations. Argument values are
+  pinned by local assignment epochs in the key.
+- Dead-temp elimination at assembly: emitter
+  temps/locals/flags no emitted line reads lose decl,
+  phase defaults, and simple assign lines, iterated to a
+  fixpoint. Assert temps are kept (sampling block reads
+  them); partial bit-select assigns count as reads.
+
+DUT SV size at corpus specializations, before -> after:
+
+| component | bytes before | bytes after | lines after |
+|---|---|---|---|
+| SeqPlruCL | 2,972,607 | 1,044,341 | 26,519 |
+| SetAssocLruCL | 5,417,359 | 1,315,103 | 34,451 |
+| PseudoLruCL | 1,314,502 | 382,734 | 10,301 |
+| TrueLruCL | 1,304,387 | 165,925 | 4,641 |
+| MultiplierCL | 426,030 | 254,926 | 4,985 |
+
+DUT-only elaboration (`read_slang`, hierarchy, flatten,
+`proc -noopt`, `memory -nomap`, `opt_clean`): SeqPlruCL
+39 s (was >60 s for the DUT text alone), SetAssocLruCL
+12 s. No verdict or count change in this addendum:
+SeqPlruCL and SetAssocLruCL stay Unknown until a counted
+miter leg runs at the original cap; that attack is the
+separate Unknown-5 stream. Counts unchanged: proven 47,
+Unknown 5, prove-only 3, z3-only 4, harness-only 1,
+miter-refused 0, SV-emission-refused 0; total 60.
+Original tables unrewritten.
