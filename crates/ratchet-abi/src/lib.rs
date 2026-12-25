@@ -751,6 +751,7 @@ pub unsafe extern "C" fn ratchet_comp_handle_sim(handle: *const CompHandle<DynCo
 enum Guard {
     Shared(Ref<'static, DynComponent>),
     Mut(RefMut<'static, DynComponent>),
+    Raw(*mut u8),
 }
 
 pub struct RatchetGuard {
@@ -782,6 +783,24 @@ pub unsafe extern "C" fn ratchet_comp_borrow_mut(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ratchet_comp_borrow_typed(handle: *const u8) -> *mut RatchetGuard {
+    if handle.is_null() {
+        return ptr::null_mut();
+    }
+    let rc_ptr = *(handle.add(16) as *const *const u8);
+    if rc_ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let data = rc_ptr.add(24) as *mut u8;
+    Box::into_raw(Box::new(RatchetGuard { inner: Guard::Raw(data) }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ratchet_comp_borrow_mut_typed(handle: *const u8) -> *mut RatchetGuard {
+    ratchet_comp_borrow_typed(handle)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ratchet_guard_ptr(guard: *const RatchetGuard) -> *mut u8 {
     if guard.is_null() {
         return ptr::null_mut();
@@ -789,6 +808,7 @@ pub unsafe extern "C" fn ratchet_guard_ptr(guard: *const RatchetGuard) -> *mut u
     match &(*guard).inner {
         Guard::Shared(r) => r.instance_ptr(),
         Guard::Mut(r) => r.instance_ptr(),
+        Guard::Raw(p) => *p,
     }
 }
 

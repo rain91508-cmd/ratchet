@@ -123,6 +123,13 @@ impl LayoutPlan {
             }
         }
 
+        if std::env::var_os("RATCHET_FRONTEND_DEBUG_LAYOUTS").is_some() {
+            for (k, sd) in &model.structs {
+                if k.contains("RenameScoreboardSetReq") {
+                    eprintln!("layout struct {k}: generic={} fields={} rust={}", sd.is_generic, sd.fields.len(), sd.rust_path);
+                }
+            }
+        }
         for sd in model.structs.values() {
             if sd.is_generic && !all_generic_params_have_defaults(&sd.generics) {
                 continue;
@@ -164,7 +171,8 @@ impl LayoutPlan {
         // variables; include it for every type in the model plus ().
         let snapshot: Vec<Ty> = types.values().cloned().collect();
         for ty in snapshot {
-            add_ty(&Ty::Option(Box::new(ty)), &mut types, &mut order);
+            add_ty(&Ty::Option(Box::new(ty.clone())), &mut types, &mut order);
+            add_ty(&Ty::Option(Box::new(Ty::Ref(Box::new(ty)))), &mut types, &mut order);
         }
         add_ty(&Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
 
@@ -180,7 +188,13 @@ impl LayoutPlan {
             index.insert(key, idx);
         };
 
+        if std::env::var_os("RATCHET_FRONTEND_DEBUG_LAYOUTS").is_some() {
+            eprintln!("types has RenameScoreboardSetReq__16: {}", types.contains_key("s_RenameScoreboardSetReq__16"));
+        }
         for (key, ty) in &types {
+            if std::env::var_os("RATCHET_FRONTEND_DEBUG_LAYOUTS").is_some() && key.contains("RenameScoreboardSetReq__16") {
+                eprintln!("layout type key {key} ty {:?}", ty);
+            }
             let prefix = format!("ty.{key}");
             let rty = rust_type(ty, &model.structs);
             match ty {
@@ -202,7 +216,32 @@ impl LayoutPlan {
                     push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
                     push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
                 }
-                Ty::StructInst(_, _, _) => {}
+                Ty::StructInst(_, _, _) => {
+                    let mangled = key.strip_prefix("s_").unwrap_or(key);
+                    if let Some(sd) = model.structs.get(mangled) {
+                        let rname = sd.rust_path.clone();
+                        push(
+                            format!("{prefix}.size"),
+                            format!("std::mem::size_of::<{rname}>()"),
+                            &mut fields,
+                            &mut index,
+                        );
+                        push(
+                            format!("{prefix}.align"),
+                            format!("std::mem::align_of::<{rname}>()"),
+                            &mut fields,
+                            &mut index,
+                        );
+                        for f in &sd.fields {
+                            push(
+                                format!("{prefix}.f.{}.off", f.name),
+                                format!("std::mem::offset_of!({rname}, {})", f.name),
+                                &mut fields,
+                                &mut index,
+                            );
+                        }
+                    }
+                }
                 Ty::Struct(name) => {
                     let rname = model
                         .structs
@@ -402,27 +441,16 @@ impl LayoutPlan {
                 }
                 Ty::Option(elem) => {
                     let ety = rust_type(elem, &model.structs);
-                    let align_expr = format!("__cl_max(std::mem::align_of::<{ety}>(), 8)");
-                    let size_expr = format!(
-                        "__cl_align_up({align_expr} + std::mem::size_of::<{ety}>(), {align_expr})"
-                    );
-                    push(format!("{prefix}.size"), size_expr, &mut fields, &mut index);
-                    push(format!("{prefix}.align"), align_expr.clone(), &mut fields, &mut index);
+                    let opt_ty = format!("Option<{ety}>");
                     push(
-                        format!("{prefix}.payload_off"),
-                        align_expr.clone(),
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{opt_ty}>()"),
                         &mut fields,
                         &mut index,
                     );
                     push(
-                        format!("{prefix}.payload_size"),
-                        format!("std::mem::size_of::<{ety}>()"),
-                        &mut fields,
-                        &mut index,
-                    );
-                    push(
-                        format!("{prefix}.payload_align"),
-                        format!("std::mem::align_of::<{ety}>()"),
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{opt_ty}>()"),
                         &mut fields,
                         &mut index,
                     );

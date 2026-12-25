@@ -113,6 +113,7 @@ impl<T, A, R> MethodRef<T, A, R> {
 /// of the `Sim` that registered it: binding a caller to a handle
 /// from another `Sim` is an elaboration error, not a silent
 /// absence from tick.
+#[repr(C)]
 pub struct CompHandle<T> {
     sim: u64,
     id: usize,
@@ -132,6 +133,10 @@ impl<T> CompHandle<T> {
     #[doc(hidden)]
     pub fn __cl_sim_token(&self) -> u64 {
         self.sim
+    }
+    #[doc(hidden)]
+    pub fn __cl_raw_ptr(&self) -> *mut u8 {
+        unsafe { (*std::rc::Rc::as_ptr(&self.rc)).as_ptr() as *mut u8 }
     }
     pub fn borrow(&self) -> Ref<'_, T> {
         self.rc.borrow()

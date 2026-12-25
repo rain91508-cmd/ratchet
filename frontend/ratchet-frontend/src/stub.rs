@@ -441,6 +441,9 @@ fn patch_cl_impl(
         let Some(comp) = model.components.get(&comp_name) else {
             continue;
         };
+        if std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some() {
+            continue;
+        }
         if comp.is_generic
             && !model
                 .instantiations
@@ -577,6 +580,46 @@ fn layout_source(layouts: &LayoutPlan) -> String {
     s
 }
 
+fn trait_sig(sig: &syn::Signature) -> syn::Signature {
+    let mut sig = sig.clone();
+    for input in &mut sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            let name = match &*pt.pat {
+                syn::Pat::Ident(pi) => pi.ident.clone(),
+                _ => syn::Ident::new("_arg", proc_macro2::Span::call_site()),
+            };
+            pt.pat = Box::new(syn::Pat::Ident(syn::PatIdent {
+                attrs: Vec::new(),
+                by_ref: None,
+                mutability: None,
+                ident: name,
+                subpat: None,
+            }));
+        }
+    }
+    sig
+}
+
+fn expr_type_path(cty: &str) -> String {
+    if let Some(pos) = cty.find('<') {
+        format!("{}::{}", &cty[..pos], &cty[pos..])
+    } else {
+        cty.to_string()
+    }
+}
+
+fn generics_no_defaults(g: &syn::Generics) -> syn::Generics {
+    let mut g = g.clone();
+    for p in &mut g.params {
+        match p {
+            syn::GenericParam::Type(t) => t.default = None,
+            syn::GenericParam::Const(c) => c.default = None,
+            _ => {}
+        }
+    }
+    g
+}
+
 fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<String, String> {
     let mut out = String::new();
     for comp in model.components.values() {
@@ -595,11 +638,11 @@ fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<Strin
             &format!("__ClDispatch_{}", comp.name),
             proc_macro2::Span::call_site(),
         );
-        let generics = &comp.generics;
+        let generics = generics_no_defaults(&comp.generics);
         let where_clause = &generics.where_clause;
         let mut methods: Vec<TokenStream> = Vec::new();
         for action in &comp.actions {
-            let mut sig = action.sig.clone();
+            let mut sig = trait_sig(&action.sig);
             sig.ident = syn::Ident::new(
                 &format!("__cl_dispatch_{}", action.name),
                 proc_macro2::Span::call_site(),
@@ -619,7 +662,7 @@ fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<Strin
     Ok(out)
 }
 
-fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
+fn dispatch_lookup_source(model: &Model, cg: &codegen::CodegenOutput) -> Result<String, String> {
     let mut out = String::new();
     for comp in model.components.values() {
         if !comp.is_generic {
@@ -633,7 +676,7 @@ fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
         if insts.is_empty() {
             continue;
         }
-        let generics = &comp.generics;
+        let generics = generics_no_defaults(&comp.generics);
         let where_clause = &generics.where_clause;
         for action in &comp.actions {
             let lookup_ident = syn::Ident::new(
@@ -679,6 +722,12 @@ fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
                 } else {
                     quote!(#(#conds)&&*)
                 };
+                if cg
+                    .fallback_actions
+                    .contains(&format!("{}::{}", inst.mangled, action.name))
+                {
+                    continue;
+                }
                 let fname = syn::Ident::new(
                     &format!("__cl_{}_{}", inst.mangled, action.name),
                     proc_macro2::Span::call_site(),
@@ -729,7 +778,7 @@ fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Resul
             proc_macro2::Span::call_site(),
         );
         let comp_ident = syn::Ident::new(&comp.name, proc_macro2::Span::call_site());
-        let generics = &comp.generics;
+        let generics = generics_no_defaults(&comp.generics);
         let where_clause = &generics.where_clause;
         let mut generic_args: Vec<syn::Ident> = Vec::new();
         for p in &generics.params {
@@ -840,6 +889,44 @@ fn extern_decls_source(model: &Model) -> String {
     s
 }
 
+fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    let mut any = false;
+    for ((cname, mname), pm) in &model.plain_methods {
+        if let Some(comp) = model.components.get(cname) {
+            if comp.is_generic {
+                continue;
+            }
+        }
+        if cg
+            .fallback_plain_methods
+            .contains(&format!("{cname}::{mname}"))
+        {
+            continue;
+        }
+        if !any {
+            s.push_str("extern \"C\" {\n");
+            any = true;
+        }
+        let mut params = vec!["self_ptr: *mut u8".to_string()];
+        for i in 0..pm.args.len() {
+            params.push(format!("arg{i}: *mut u8"));
+        }
+        if !pm.ret.is_unit() {
+            params.push("out: *mut u8".to_string());
+        }
+        params.push("desc: *const Layouts".to_string());
+        s.push_str(&format!(
+            "    fn __cl_method_{cname}_{mname}({}) -> i32;\n",
+            params.join(", ")
+        ));
+    }
+    if any {
+        s.push_str("}\n\n");
+    }
+    s
+}
+
 fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     if cg.compiled_helpers.is_empty() {
@@ -922,8 +1009,13 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 .collect();
             call_args.push("out".to_string());
             call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
+            let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+                format!("    eprintln!(\"helper {wname}\");\n")
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
+                "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n{trace}    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
                 params = params.join(", "),
                 args = call_args.join(", "),
             ));
@@ -939,7 +1031,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("{call};")
         } else {
             let rt = rust_type(&h.ret, &model.structs);
-            format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
+            format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
@@ -984,8 +1076,13 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 .collect();
             call_args.push("out".to_string());
             call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
+            let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+                format!("    eprintln!(\"helper {}\", \"{}\");\n", inst.wrapper_name, inst.wrapper_name)
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
+                "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n{trace}    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
                 name = inst.wrapper_name,
                 params = params.join(", "),
                 args = call_args.join(", "),
@@ -1007,7 +1104,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("{call};")
         } else {
             let rt = rust_type(&inst.ret, &model.structs);
-            format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
+            format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
@@ -1058,7 +1155,7 @@ fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOut
         let path = model.const_paths.get(&name).cloned().unwrap_or_else(|| name.clone());
         let sym = crate::layouts::sanitize(&name);
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rt}) = {path}; }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rt}, {path}); }}\n}}\n\n"
         ));
     }
     s.push_str(
@@ -1066,28 +1163,28 @@ fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOut
 pub extern "C" fn __cl_u128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
     let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
-    unsafe { *(out as *mut u128) = a.wrapping_div(b); }
+    unsafe { std::ptr::write(out as *mut u128, a.wrapping_div(b)); }
 }
 
 #[no_mangle]
 pub extern "C" fn __cl_u128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
     let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
-    unsafe { *(out as *mut u128) = a.wrapping_rem(b); }
+    unsafe { std::ptr::write(out as *mut u128, a.wrapping_rem(b)); }
 }
 
 #[no_mangle]
 pub extern "C" fn __cl_i128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
     let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
-    unsafe { *(out as *mut i128) = a.wrapping_div(b); }
+    unsafe { std::ptr::write(out as *mut i128, a.wrapping_div(b)); }
 }
 
 #[no_mangle]
 pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
     let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
-    unsafe { *(out as *mut i128) = a.wrapping_rem(b); }
+    unsafe { std::ptr::write(out as *mut i128, a.wrapping_rem(b)); }
 }
 
 "#,
@@ -1110,28 +1207,28 @@ pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out:
         s.push_str(&format!(
             r#"#[no_mangle]
 pub extern "C" fn __cl_bits_{n}_zero(out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::ZERO; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::ZERO); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_ones(out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::ONES; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::ONES); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_u64(v: i64, out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64(v as u64); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u64(v as u64)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_u128(lo: i64, hi: i64, out: *mut u8) {{
     let v = ((hi as u64 as u128) << 64) | (lo as u64 as u128);
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u128(v); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u128(v)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_bool(v: i32, out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64((v != 0) as u64); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u64((v != 0) as u64)); }}
 }}
 
 #[no_mangle]
@@ -1171,66 +1268,66 @@ pub extern "C" fn __cl_bits_{n}_set(ptr: *mut u8, idx: i64, val: i32) -> i32 {{
 pub extern "C" fn __cl_bits_{n}_add(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_add(y); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_add(y)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_sub(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_sub(y); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_sub(y)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_mul(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_mul(y); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_mul(y)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_neg(a: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_neg(); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_neg()); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_and(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x & y; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x & y); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_or(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x | y; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x | y); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_xor(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x ^ y; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x ^ y); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_not(a: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = !x; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, !x); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_shl(a: *const u8, sh: i64, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x << (sh as usize); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x << (sh as usize)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_shr(a: *const u8, sh: i64, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x >> (sh as usize); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x >> (sh as usize)); }}
 }}
 
 #[no_mangle]
@@ -1253,7 +1350,7 @@ pub extern "C" fn __cl_bits_{n}_cmp(a: *const u8, b: *const u8) -> i32 {{
 pub extern "C" fn __cl_bits_{src}_slice_{dst}(ptr: *const u8, lo: i64, out: *mut u8) -> i32 {{
     if lo < 0 || lo + {dst} as i64 > {src} as i64 {{ return 1; }}
     let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
-    unsafe {{ *(out as *mut Bits<{dst}>) = v.slice::<{dst}>(lo as usize); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v.slice::<{dst}>(lo as usize)); }}
     0
 }}
 
@@ -1267,7 +1364,7 @@ pub extern "C" fn __cl_bits_{src}_concat_{m}_{dst}(a: *const u8, b: *const u8, o
     let a = unsafe {{ &*(a as *const Bits<{src}>) }};
     let b = unsafe {{ &*(b as *const Bits<{m}>) }};
     let v: Bits<{dst}> = a.concat::<{m}, {dst}>(*b);
-    unsafe {{ *(out as *mut Bits<{dst}>) = v; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v); }}
 }}
 "#));
     }
@@ -1277,7 +1374,7 @@ pub extern "C" fn __cl_bits_{src}_concat_{m}_{dst}(a: *const u8, b: *const u8, o
             r#"#[no_mangle]
 pub extern "C" fn __cl_bits_{src}_{op}_{dst}(ptr: *const u8, out: *mut u8) {{
     let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
-    unsafe {{ *(out as *mut Bits<{dst}>) = v.{op}::<{dst}>(); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v.{op}::<{dst}>()); }}
 }}
 
 "#
@@ -1316,7 +1413,7 @@ pub extern "C" fn __cl_pending_{key}_consume(ptr: *mut u8, out: *mut u8) -> i32 
         return 3;
     }}
     let v = slot.consume();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1327,7 +1424,7 @@ pub extern "C" fn __cl_pending_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {
         return 7;
     }}
     let v = slot.peek();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1347,7 +1444,7 @@ pub extern "C" fn __cl_pending_{key}_try_consume(ptr: *mut u8, out: *mut u8) -> 
         return -1;
     }}
     let v = slot.consume();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     1
 }}
 
@@ -1379,7 +1476,7 @@ pub extern "C" fn __cl_next_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {{
         return 8;
     }}
     let v = slot.peek();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1390,7 +1487,7 @@ pub extern "C" fn __cl_next_{key}_take(ptr: *mut u8, out: *mut u8) -> i32 {{
         return 9;
     }}
     let v = slot.take();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1421,7 +1518,7 @@ pub extern "C" fn __cl_poison_{key}_get(ptr: *const u8, out: *mut u8) -> i32 {{
         return 6;
     }}
     let v = slot.get();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1462,7 +1559,7 @@ pub extern "C" fn __cl_latcaller_{key}_resp_valid(ptr: *const u8) -> i32 {{
 pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
     let v = unsafe {{ &*(ptr as *const LatencyCaller<{at}, {rt}>) }};
     let r = v.resp();
-    unsafe {{ *(out as *mut {rt}) = r; }}
+    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}
 }}
 
 "#
@@ -1480,7 +1577,7 @@ pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
                 let write_ret = if r.is_unit() {
                     String::new()
                 } else {
-                    format!("unsafe {{ *(out as *mut {rt}) = r; }}")
+                    format!("unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
                 };
                 s.push_str(&format!(
                     r#"#[no_mangle]
@@ -1573,7 +1670,7 @@ pub extern "C" fn __cl_batch_{key}_drain(ptr: *mut u8, out: *mut u8) -> i64 {{
     let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
     let mut i = 0usize;
     for v in slot.drain() {{
-        unsafe {{ *(out as *mut {et}).add(i) = v; }}
+        unsafe {{ std::ptr::write((out as *mut {et}).add(i), v); }}
         i += 1;
     }}
     i as i64
@@ -1675,7 +1772,7 @@ fn enum_from_tag_source(model: &Model) -> String {
             r#"#[no_mangle]
 pub extern "C" fn __cl_enum_{key}_from_tag(tag: usize, out: *mut u8) -> i32 {{
     let v = {body};
-    unsafe {{ *(out as *mut {rty}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {rty}, v); }}
     0
 }}
 
@@ -1973,6 +2070,7 @@ fn emit_source_item(
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) => {
+            let mut patched = imp.clone();
             if imp.trait_.is_none() {
                 if let syn::Type::Path(tp) = &*imp.self_ty {
                     if let Some(seg) = tp.path.segments.last() {
@@ -1986,10 +2084,13 @@ fn emit_source_item(
                         if model.components.contains_key(&n) && component_has_missing(model, &n) {
                             return Ok(());
                         }
+                        if !model.components.contains_key(&n) {
+                            patch_plain_impl(&mut patched, &n, model, cg);
+                        }
                     }
                 }
             }
-            out.push_str(&imp.to_token_stream().to_string());
+            out.push_str(&patched.to_token_stream().to_string());
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) if item_has_attr(item, "spec") => {
@@ -2037,11 +2138,161 @@ fn emit_source_item(
     Ok(())
 }
 
+fn is_slice_ref_ty(ty: &syn::Type) -> bool {
+    let syn::Type::Reference(r) = ty else {
+        return false;
+    };
+    let mut inner = &*r.elem;
+    loop {
+        match inner {
+            syn::Type::Group(g) => inner = &g.elem,
+            syn::Type::Paren(p) => inner = &p.elem,
+            syn::Type::Slice(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn ref_arg_expr(name: &str, mutable: bool) -> String {
+    if mutable {
+        format!("({{ let mut __cl_ref = {name}; &mut __cl_ref as *mut _ as *mut u8 }})")
+    } else {
+        format!("({{ let __cl_ref = {name}; &__cl_ref as *const _ as *mut u8 }})")
+    }
+}
+
+fn slice_ref_arg_expr(name: &str, mutable: bool) -> String {
+    if mutable {
+        format!("({{ let mut __cl_slice = {name}; &mut __cl_slice as *mut _ as *mut u8 }})")
+    } else {
+        format!("({{ let __cl_slice = {name}; &__cl_slice as *const _ as *const u8 }})")
+    }
+}
+
+fn patch_plain_impl(
+    imp: &mut syn::ItemImpl,
+    tname: &str,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+) {
+    if model
+        .components
+        .get(tname)
+        .map(|c| c.is_generic)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    for item in imp.items.iter_mut() {
+        let syn::ImplItem::Fn(f) = item else {
+            continue;
+        };
+        if f.sig.constness.is_some()
+            || f.sig.asyncness.is_some()
+            || f.sig.unsafety.is_some()
+            || !f.sig.generics.params.is_empty()
+        {
+            continue;
+        }
+        let mname = f.sig.ident.to_string();
+        if !model.plain_methods.contains_key(&(tname.to_string(), mname.clone())) {
+            continue;
+        }
+        if cg
+            .fallback_plain_methods
+            .contains(&format!("{tname}::{mname}"))
+        {
+            continue;
+        }
+        let Some(pm) = model.plain_methods.get(&(tname.to_string(), mname.clone())) else {
+            continue;
+        };
+        let mut arg_exprs: Vec<String> = Vec::new();
+        let mut ok = true;
+        for input in &f.sig.inputs {
+            match input {
+                syn::FnArg::Receiver(r) => {
+                    if r.reference.is_some() {
+                        if r.mutability.is_some() {
+                            arg_exprs.push("(self as *mut _) as *mut u8".to_string());
+                        } else {
+                            arg_exprs.push("(self as *const _) as *mut u8".to_string());
+                        }
+                    } else {
+                        arg_exprs.push("(&self as *const _) as *mut u8".to_string());
+                    }
+                }
+                syn::FnArg::Typed(pt) => {
+                    let syn::Pat::Ident(pi) = &*pt.pat else {
+                        ok = false;
+                        break;
+                    };
+                    let name = pi.ident.to_string();
+                    match &*pt.ty {
+                        syn::Type::Reference(r) if r.mutability.is_some() => {
+                            arg_exprs.push(ref_arg_expr(&name, true));
+                        }
+                        syn::Type::Reference(_) => {
+                            arg_exprs.push(ref_arg_expr(&name, false));
+                        }
+                        _ => {
+                            arg_exprs.push(format!("(&{name} as *const _) as *mut u8"));
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if !f
+            .sig
+            .inputs
+            .iter()
+            .any(|i| matches!(i, syn::FnArg::Receiver(_)))
+        {
+            arg_exprs.insert(0, "std::ptr::null_mut()".to_string());
+        }
+        let sym = syn::Ident::new(
+            &format!("__cl_method_{tname}_{mname}"),
+            proc_macro2::Span::call_site(),
+        );
+        let desc = "&crate::__CL_LAYOUTS as *const crate::Layouts";
+        let body: syn::Block = if pm.ret.is_unit() {
+            arg_exprs.push(desc.to_string());
+            let args_ts: proc_macro2::TokenStream = arg_exprs.join(", ").parse().unwrap();
+            syn::parse_quote!({
+                unsafe {
+                    crate::#sym(#args_ts);
+                }
+            })
+        } else {
+            let syn::ReturnType::Type(_, rty) = &f.sig.output else {
+                continue;
+            };
+            arg_exprs.push("out.as_mut_ptr() as *mut u8".to_string());
+            arg_exprs.push(desc.to_string());
+            let args_ts: proc_macro2::TokenStream = arg_exprs.join(", ").parse().unwrap();
+            syn::parse_quote!({
+                let mut out = std::mem::MaybeUninit::<#rty>::uninit();
+                unsafe {
+                    crate::#sym(#args_ts);
+                }
+                unsafe { out.assume_init() }
+            })
+        };
+        f.block = body;
+    }
+}
+
 fn patch_pure_impl(
     imp: &mut syn::ItemImpl,
     tname: &str,
     cg: &codegen::CodegenOutput,
 ) {
+    if std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some() {
+        return;
+    }
     let module_prefix = format!("impl_{tname}_");
     for item in imp.items.iter_mut() {
         let syn::ImplItem::Fn(f) = item else {
@@ -2079,10 +2330,18 @@ fn patch_pure_impl(
             let name = pi.ident.to_string();
             match &*pt.ty {
                 syn::Type::Reference(r) if r.mutability.is_some() => {
-                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, true));
+                    } else {
+                        arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    }
                 }
                 syn::Type::Reference(_) => {
-                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, false));
+                    } else {
+                        arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    }
                 }
                 _ => {
                     arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
@@ -2098,13 +2357,21 @@ fn patch_pure_impl(
             format!("{}, ", arg_exprs.join(", "))
         };
         let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+        let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+            let msg = format!("pure {wname}");
+            quote!(eprintln!(#msg);)
+        } else {
+            quote!()
+        };
         let body: syn::Block = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!({
+                #trace
                 unsafe {
                     crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                 }
             }),
             syn::ReturnType::Type(_, ty) => syn::parse_quote!({
+                #trace
                 let mut out = std::mem::MaybeUninit::<#ty>::uninit();
                 unsafe {
                     crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
@@ -2148,10 +2415,18 @@ fn patch_generic_pure_fn(
         let aname = pi.ident.to_string();
         match &*pt.ty {
             syn::Type::Reference(r) if r.mutability.is_some() => {
-                arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
+                if is_slice_ref_ty(&pt.ty) {
+                    arg_exprs.push(slice_ref_arg_expr(&aname, true));
+                } else {
+                    arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
+                }
             }
             syn::Type::Reference(_) => {
-                arg_exprs.push(format!("({aname} as *const _) as *const u8"));
+                if is_slice_ref_ty(&pt.ty) {
+                    arg_exprs.push(slice_ref_arg_expr(&aname, false));
+                } else {
+                    arg_exprs.push(format!("({aname} as *const _) as *const u8"));
+                }
             }
             _ => {
                 arg_exprs.push(format!("(&{aname} as *const _) as *const u8"));
@@ -2272,10 +2547,18 @@ fn patch_pure_module(
             let name = pi.ident.to_string();
             match &*pt.ty {
                 syn::Type::Reference(r) if r.mutability.is_some() => {
-                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, true));
+                    } else {
+                        arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    }
                 }
                 syn::Type::Reference(_) => {
-                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, false));
+                    } else {
+                        arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    }
                 }
                 _ => {
                     arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
@@ -2291,13 +2574,21 @@ fn patch_pure_module(
             format!("{}, ", arg_exprs.join(", "))
         };
         let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+        let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+            let msg = format!("pure {wname}");
+            quote!(eprintln!(#msg);)
+        } else {
+            quote!()
+        };
         let body: syn::Block = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!({
+                #trace
                 unsafe {
                     crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                 }
             }),
             syn::ReturnType::Type(_, ty) => syn::parse_quote!({
+                #trace
                 let mut out = std::mem::MaybeUninit::<#ty>::uninit();
                 unsafe {
                     crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
@@ -2566,6 +2857,13 @@ pub fn emit_stub(
 ) -> Result<String, String> {
     let mut out = String::new();
     out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
+    let has_plain_methods = model
+        .plain_methods
+        .keys()
+        .any(|(c, _)| !model.components.contains_key(c));
+    if has_plain_methods {
+        out.push_str("extern crate ratchet_abi;\n\n");
+    }
     out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
     out.push_str("const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
@@ -2580,13 +2878,15 @@ pub fn emit_stub(
         eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
     }
     let t = Instant::now();
-    out.push_str(&dispatch_lookup_source(model)?);
+    out.push_str(&dispatch_lookup_source(model, cg)?);
     out.push_str(&extern_decls_source(model));
+    out.push_str(&plain_method_extern_decls_source(model, cg));
     out.push_str(&helper_extern_decls_source(cg));
     out.push_str(&wrappers_source(layouts, model, cg));
     out.push_str(&helper_wrappers_source(model, cg));
     out.push_str(&plain_method_wrappers_source(model, cg));
     out.push_str(&std_shims_source(layouts, model, cg));
+    out.push_str(&option_helpers_source(cg, model));
     out.push_str(&struct_binop_wrappers_source(model, cg));
     out.push_str(&enum_make_wrappers_source(model, cg));
     out.push_str(&enum_from_tag_source(model));
@@ -2632,7 +2932,7 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
             format!("{eexpr}::{variant}({})", args.join(", "))
         };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_make_{variant}({}) {{\n    {}\n    let v = {ctor};\n    unsafe {{ *(out as *mut {rty}) = v; }}\n}}\n\n",
+            "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_make_{variant}({}) {{\n    {}\n    let v = {ctor};\n    unsafe {{ std::ptr::write(out as *mut {rty}, v); }}\n}}\n\n",
             params.join(", "),
             lets.join("\n    ")
         ));
@@ -2660,9 +2960,8 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
     for ((cname, mname), m) in &model.plain_methods {
-        let is_component = model.components.contains_key(cname);
         let is_fallback = cg.fallback_plain_methods.contains(&format!("{cname}::{mname}"));
-        if !is_component && !is_fallback {
+        if !is_fallback {
             continue;
         }
         let cty = if let Some(comp) = model.components.get(cname) {
@@ -2724,15 +3023,13 @@ fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
         if !is_unit {
             params.push("out: *mut u8".to_string());
         }
-        if !is_component {
-            params.push("_desc: *const u8".to_string());
-        }
-        let call = format!("{cty}::{}({})", mname, call_args.join(", "));
+        params.push("_desc: *const u8".to_string());
+        let call = format!("{}::{}({})", expr_type_path(&cty), mname, call_args.join(", "));
         let body = if is_unit {
             format!("    {call};")
         } else {
             let rt = rust_type(&m.ret, &model.structs);
-            format!("    let r = {call};\n    unsafe {{ *(out as *mut {rt}) = r; }}")
+            format!("    let r = {call};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_method_{cname}_{mname}({}) {{\n{}\n{}\n}}\n\n",
@@ -2758,22 +3055,22 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let Ty::Box(inner) = ty else { continue };
                 let irty = rust_type(inner, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_box_new_{key}(out: *mut u8, value: *const u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::boxed::Box::new(*(value as *const {irty})); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_box_new_{key}(out: *mut u8, value: *const u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::boxed::Box::new(*(value as *const {irty}))); }}\n}}\n\n"
                 ));
             }
             "hashmap_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::collections::HashMap::new(); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::new()); }}\n}}\n\n"
                 ));
             }
             "vec_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::vec::Vec::new(); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::vec::Vec::new()); }}\n}}\n\n"
                 ));
             }
             "vecdeque_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ *(out as *mut {rty}) = ::std::collections::VecDeque::new(); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::VecDeque::new()); }}\n}}\n\n"
                 ));
             }
             "vec_push" => {
@@ -2805,14 +3102,14 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let Ty::VecDeque(elem) = ty else { continue };
                 let erty = rust_type(elem, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_pop_front_{key}(vd: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let v = (*(vd as *mut {rty})).pop_front();\n        match v {{\n            Some(v) => {{\n                *(out as *mut u8) = 1;\n                let off = ::std::mem::align_of::<{erty}>().max(8);\n                ::std::ptr::write(out.add(off) as *mut {erty}, v);\n            }}\n            None => {{ *(out as *mut u8) = 0; }}\n        }}\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_pop_front_{key}(vd: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<{erty}> = (*(vd as *mut {rty})).pop_front();\n        std::ptr::write(out as *mut Option<{erty}>, v);\n    }}\n}}\n\n"
                 ));
             }
             "vecdeque_front" => {
                 let Ty::VecDeque(elem) = ty else { continue };
                 let erty = rust_type(elem, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_front_{key}(vd: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v = (*(vd as *const {rty})).front();\n        match v {{\n            Some(v) => {{\n                *(out as *mut u8) = 1;\n                *(out.add(8) as *mut *const {erty}) = v;\n            }}\n            None => {{ *(out as *mut u8) = 0; }}\n        }}\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_front_{key}(vd: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{erty}> = (*(vd as *const {rty})).front();\n        std::ptr::write(out as *mut Option<&{erty}>, v);\n    }}\n}}\n\n"
                 ));
             }
             "hashmap_entry_or_insert_with" => {
@@ -2820,10 +3117,51 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let krty = rust_type(k, &model.structs);
                 let vrty = rust_type(v, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_entry_or_insert_with_{key}(map: *mut u8, key: *const u8, init: extern \"C\" fn(*mut u8, *mut u8), ctx: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let m = &mut *(map as *mut {rty});\n        let k = ::std::ptr::read(key as *const {krty});\n        let v = m.entry(k).or_insert_with(|| {{\n            let mut tmp = ::std::mem::MaybeUninit::<{vrty}>::uninit();\n            init(ctx, tmp.as_mut_ptr());\n            tmp.assume_init()\n        }});\n        *(out as *mut *mut {vrty}) = v as *mut {vrty};\n    }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_entry_or_insert_with_{key}(map: *mut u8, key: *const u8, init: extern \"C\" fn(*mut u8, *mut u8), ctx: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let m = &mut *(map as *mut {rty});\n        let k = ::std::ptr::read(key as *const {krty});\n        let v = m.entry(k).or_insert_with(|| {{\n            let mut tmp = ::std::mem::MaybeUninit::<{vrty}>::uninit();\n            init(ctx, tmp.as_mut_ptr() as *mut u8);\n            tmp.assume_init()\n        }});\n        std::ptr::write(out as *mut *mut {vrty}, v as *mut {vrty});\n    }}\n}}\n\n"
                 ));
             }
             _ => {}
+        }
+    }
+    s
+}
+
+fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
+    let mut s = String::new();
+    for (key, elem) in &cg.option_helpers {
+        let erty = rust_type(elem, &model.structs);
+        let opt_ty = format!("Option<{erty}>");
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_none_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, None); }}\n}}\n\n"
+        ));
+        if matches!(elem, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(_payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, Some(())); }}\n}}\n\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ let v = std::ptr::read(payload as *const {erty}); std::ptr::write(out as *mut {opt_ty}, Some(v)); }}\n}}\n\n"
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_is_some_{key}(opt: *const u8) -> i32 {{\n    unsafe {{ if (*(opt as *const {opt_ty})).is_some() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+        ));
+        if !matches!(elem, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_payload_{key}(opt: *const u8, out: *mut u8) {{\n    unsafe {{ let o = std::ptr::read(opt as *const {opt_ty}); if let Some(v) = o {{ std::ptr::write(out as *mut {erty}, v); }} }}\n}}\n\n"
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_or_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.or(y)); }}\n}}\n\n"
+        ));
+        if matches!(elem, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, _default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); std::ptr::write(out as *mut (), x.unwrap_or(())); }}\n}}\n\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); let d = std::ptr::read(default as *const {erty}); std::ptr::write(out as *mut {erty}, x.unwrap_or(d)); }}\n}}\n\n"
+            ));
         }
     }
     s
@@ -2854,7 +3192,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
             _ => continue,
         };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ std::ptr::read(a as *const {rt}) }};\n    let b = unsafe {{ std::ptr::read(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ *(out as *mut {rt}) = v; }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ std::ptr::read(a as *const {rt}) }};\n    let b = unsafe {{ std::ptr::read(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ std::ptr::write(out as *mut {rt}, v); }}\n}}\n\n"
         ));
     }
     s
@@ -2959,6 +3297,19 @@ fn emit_crate_with(
     } else {
         String::new()
     };
+    let abi_path = ratchet_path
+        .parent()
+        .map(|p| p.join("ratchet-abi"))
+        .unwrap_or_else(|| ratchet_path.clone());
+    let has_plain_methods = model
+        .plain_methods
+        .keys()
+        .any(|(c, _)| !model.components.contains_key(c));
+    let abi_dep = if has_plain_methods {
+        format!("ratchet-abi = {{ path = \"{}\" }}\n", abi_path.display())
+    } else {
+        String::new()
+    };
     let cargo_toml = format!(
         r#"[package]
 name = "retire_m0"
@@ -2971,10 +3322,11 @@ path = "src/lib.rs"
 
 [dependencies]
 ratchet = {{ path = "{}" }}
-{}[workspace]
+{}{}[workspace]
 "#,
         ratchet_path.display(),
-        stdlib_dep
+        stdlib_dep,
+        abi_dep
     );
     write_if_changed(&out_dir.join("Cargo.toml"), &cargo_toml)?;
 

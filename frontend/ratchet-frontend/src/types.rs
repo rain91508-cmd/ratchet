@@ -647,13 +647,7 @@ pub fn resolve_type_with_generics(
                 "f32" => Ok(Ty::Float(32)),
                 "f64" => Ok(Ty::Float(64)),
                 "char" => Err("char not supported in CL codegen".to_string()),
-                "String" => {
-                    if allow_opaque() {
-                        Ok(Ty::String)
-                    } else {
-                        Ok(Ty::Str)
-                    }
-                }
+                "String" => Ok(Ty::String),
                 "str" => Ok(Ty::Str),
                 "Self" => {
                     if let Some(s) = self_ty {

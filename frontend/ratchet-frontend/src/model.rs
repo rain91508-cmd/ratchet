@@ -395,6 +395,434 @@ fn parse_ret(
     }
 }
 
+fn ty_has_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(e, len) => ty_has_param(e) || matches!(len, ArrayLen::Param(_)),
+        Ty::Slice(e) | Ty::Vec(e) | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::Box(e) | Ty::VecDeque(e) | Ty::Ref(e)
+        | Ty::RefMut(e) => ty_has_param(e),
+        Ty::PendingBatch(e, len) => ty_has_param(e) || matches!(len, ArrayLen::Param(_)),
+        Ty::Bits(len) => matches!(len, ArrayLen::Param(_)),
+        Ty::Tuple(ts) => ts.iter().any(ty_has_param),
+        Ty::StructInst(_, ts, cs) => {
+            ts.iter().any(ty_has_param) || cs.iter().any(|c| matches!(c, ArrayLen::Param(_)))
+        }
+        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => ty_has_param(a) || ty_has_param(r),
+        Ty::HashMap(k, v) => ty_has_param(k) || ty_has_param(v),
+        Ty::Result(a, b) => ty_has_param(a) || ty_has_param(b),
+        _ => false,
+    }
+}
+
+struct InstCollector<'a> {
+    structs: HashMap<String, (&'a Vec<String>, &'a syn::ItemStruct)>,
+    components: &'a BTreeMap<String, ComponentDef>,
+    module_maps: &'a HashMap<Vec<String>, HashMap<String, String>>,
+    const_vals: &'a HashMap<String, i128>,
+    struct_names: &'a HashSet<String>,
+    enum_names: &'a HashSet<String>,
+    generic_structs: &'a BTreeMap<String, GenericStructInfo>,
+    instantiations: Vec<Instantiation>,
+    seen: HashSet<String>,
+    visited: HashSet<String>,
+}
+
+impl<'a> InstCollector<'a> {
+    fn resolve_key(&self, path: &[String], name: &str) -> Option<String> {
+        if let Some(m) = self.module_maps.get(path) {
+            if let Some(k) = m.get(name) {
+                if self.structs.contains_key(k) {
+                    return Some(k.clone());
+                }
+            }
+        }
+        if self.structs.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let mut found = None;
+        for k in self.structs.keys() {
+            if k.ends_with(&format!("::{name}")) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(k.clone());
+            }
+        }
+        found
+    }
+
+    fn merged_consts(&self, const_env: &HashMap<String, i128>) -> HashMap<String, i128> {
+        let mut m = self.const_vals.clone();
+        for (k, v) in const_env {
+            m.insert(k.clone(), *v);
+        }
+        m
+    }
+
+    fn resolve_type_arg(
+        &self,
+        t: &syn::Type,
+        type_env: &HashMap<String, Ty>,
+        const_env: &HashMap<String, i128>,
+        current_type_params: &HashSet<String>,
+    ) -> Option<Ty> {
+        let consts = self.merged_consts(const_env);
+        let ty = resolve_type_with_generics(
+            t,
+            &consts,
+            self.struct_names,
+            self.enum_names,
+            None,
+            current_type_params,
+            &HashSet::new(),
+            self.generic_structs,
+        )
+        .ok()?;
+        let ty = subst_ty(&ty, type_env, const_env);
+        if ty_has_param(&ty) {
+            return None;
+        }
+        Some(ty)
+    }
+
+    fn resolve_const_arg(
+        &self,
+        e: &syn::Expr,
+        const_env: &HashMap<String, i128>,
+    ) -> Option<i128> {
+        let consts = self.merged_consts(const_env);
+        eval_const_int(e, &consts).ok()
+    }
+
+    fn resolve_args(
+        &self,
+        seg: &syn::PathSegment,
+        generics: &syn::Generics,
+        type_env: &HashMap<String, Ty>,
+        const_env: &HashMap<String, i128>,
+        current_type_params: &HashSet<String>,
+    ) -> Option<(Vec<Ty>, Vec<i128>)> {
+        let provided: Vec<&syn::GenericArgument> = match &seg.arguments {
+            syn::PathArguments::None => Vec::new(),
+            syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+            _ => return None,
+        };
+        let params: Vec<&syn::GenericParam> = generics.params.iter().collect();
+        if provided.len() > params.len() {
+            return None;
+        }
+        let mut type_args = Vec::new();
+        let mut const_args = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            match p {
+                syn::GenericParam::Type(tp) => {
+                    let ty = if let Some(arg) = provided.get(i) {
+                        match arg {
+                            syn::GenericArgument::Type(t) => self.resolve_type_arg(
+                                t,
+                                type_env,
+                                const_env,
+                                current_type_params,
+                            )?,
+                            _ => return None,
+                        }
+                    } else if let Some(def) = &tp.default {
+                        self.resolve_type_arg(def, type_env, const_env, current_type_params)?
+                    } else {
+                        return None;
+                    };
+                    type_args.push(ty);
+                }
+                syn::GenericParam::Const(cp) => {
+                    let v = if let Some(arg) = provided.get(i) {
+                        match arg {
+                            syn::GenericArgument::Const(e) => self.resolve_const_arg(e, const_env)?,
+                            syn::GenericArgument::Type(syn::Type::Path(tp))
+                                if tp.qself.is_none() && tp.path.segments.len() == 1 =>
+                            {
+                                let name = tp.path.segments[0].ident.to_string();
+                                let consts = self.merged_consts(const_env);
+                                *consts.get(&name)?
+                            }
+                            _ => return None,
+                        }
+                    } else if let Some(def) = &cp.default {
+                        self.resolve_const_arg(def, const_env)?
+                    } else {
+                        return None;
+                    };
+                    const_args.push(v);
+                }
+                _ => return None,
+            }
+        }
+        Some((type_args, const_args))
+    }
+
+    fn visit_struct(
+        &mut self,
+        key: &str,
+        type_env: HashMap<String, Ty>,
+        const_env: HashMap<String, i128>,
+    ) {
+        let Some((path, item)) = self.structs.get(key).copied() else {
+            return;
+        };
+        let path = path.clone();
+        let mut tkeys: Vec<String> = type_env
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.key()))
+            .collect();
+        tkeys.sort();
+        let mut ckeys: Vec<String> = const_env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        ckeys.sort();
+        let visit_key = format!("{key}|{}|{}", tkeys.join(","), ckeys.join(","));
+        if !self.visited.insert(visit_key) {
+            return;
+        }
+        let current_type_params: HashSet<String> = item
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+                _ => None,
+            })
+            .collect();
+        for f in &item.fields {
+            self.visit_type(&f.ty, &path, &type_env, &const_env, &current_type_params);
+        }
+    }
+
+    fn visit_comp_handle(
+        &mut self,
+        inner: &syn::Type,
+        path: &[String],
+        type_env: &HashMap<String, Ty>,
+        const_env: &HashMap<String, i128>,
+        current_type_params: &HashSet<String>,
+    ) {
+        let syn::Type::Path(tp) = inner else {
+            return;
+        };
+        let Some(seg) = tp.path.segments.last() else {
+            return;
+        };
+        let name = seg.ident.to_string();
+        let Some(comp_key) = self.resolve_key(path, &name) else {
+            return;
+        };
+        let Some(comp) = self.components.get(&comp_key) else {
+            return;
+        };
+        let comp_generics = comp.generics.clone();
+        let is_generic = comp.is_generic;
+        let comp_name = comp.name.clone();
+        let const_params = comp.const_params.clone();
+        let const_param_types = comp.const_param_types.clone();
+        if is_generic {
+            let Some((type_args, const_vals)) = self.resolve_args(
+                seg,
+                &comp_generics,
+                type_env,
+                const_env,
+                current_type_params,
+            ) else {
+                return;
+            };
+            let mut const_args: Vec<(String, Ty, i128)> = Vec::new();
+            for (i, cname) in const_params.iter().enumerate() {
+                let cty = const_param_types
+                    .iter()
+                    .find(|(n, _)| n == cname)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or(Ty::Int(crate::types::IntTy::usize()));
+                const_args.push((cname.clone(), cty, const_vals[i]));
+            }
+            let mut parts: Vec<String> = type_args.iter().map(|t| t.key()).collect();
+            for (_, _, v) in &const_args {
+                parts.push(v.to_string());
+            }
+            let mangled = format!("{}__{}", comp_name, parts.join("__"));
+            if self.seen.insert(mangled.clone()) {
+                self.instantiations.push(Instantiation {
+                    comp_name: comp_name.clone(),
+                    type_args: type_args.clone(),
+                    const_args: const_args.clone(),
+                    mangled: mangled.clone(),
+                });
+            }
+            let mut new_type_env = HashMap::new();
+            let mut new_const_env = HashMap::new();
+            let mut ti = 0;
+            let mut ci = 0;
+            for p in &comp_generics.params {
+                match p {
+                    syn::GenericParam::Type(t) => {
+                        if let Some(v) = type_args.get(ti) {
+                            new_type_env.insert(t.ident.to_string(), v.clone());
+                        }
+                        ti += 1;
+                    }
+                    syn::GenericParam::Const(c) => {
+                        if let Some(v) = const_vals.get(ci) {
+                            new_const_env.insert(c.ident.to_string(), *v);
+                        }
+                        ci += 1;
+                    }
+                    _ => {}
+                }
+            }
+            self.visit_struct(&comp_key, new_type_env, new_const_env);
+        } else {
+            self.visit_struct(&comp_key, HashMap::new(), HashMap::new());
+        }
+    }
+
+    fn visit_type(
+        &mut self,
+        ty: &syn::Type,
+        path: &[String],
+        type_env: &HashMap<String, Ty>,
+        const_env: &HashMap<String, i128>,
+        current_type_params: &HashSet<String>,
+    ) {
+        match ty {
+            syn::Type::Path(tp) => {
+                let Some(seg) = tp.path.segments.last() else {
+                    return;
+                };
+                let name = seg.ident.to_string();
+                if name == "CompHandle" {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        for a in &ab.args {
+                            if let syn::GenericArgument::Type(inner) = a {
+                                self.visit_comp_handle(
+                                    inner,
+                                    path,
+                                    type_env,
+                                    const_env,
+                                    current_type_params,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(key) = self.resolve_key(path, &name) {
+                    if let Some((_, item)) = self.structs.get(&key).copied() {
+                        if item.generics.params.is_empty() {
+                            self.visit_struct(&key, HashMap::new(), HashMap::new());
+                        } else if let Some((type_args, const_args)) = self.resolve_args(
+                            seg,
+                            &item.generics,
+                            type_env,
+                            const_env,
+                            current_type_params,
+                        ) {
+                            let mut new_type_env = HashMap::new();
+                            let mut new_const_env = HashMap::new();
+                            let mut ti = 0;
+                            let mut ci = 0;
+                            for p in &item.generics.params {
+                                match p {
+                                    syn::GenericParam::Type(t) => {
+                                        if let Some(v) = type_args.get(ti) {
+                                            new_type_env.insert(t.ident.to_string(), v.clone());
+                                        }
+                                        ti += 1;
+                                    }
+                                    syn::GenericParam::Const(c) => {
+                                        if let Some(v) = const_args.get(ci) {
+                                            new_const_env.insert(c.ident.to_string(), *v);
+                                        }
+                                        ci += 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.visit_struct(&key, new_type_env, new_const_env);
+                        }
+                    }
+                }
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    for a in &ab.args {
+                        if let syn::GenericArgument::Type(t) = a {
+                            self.visit_type(t, path, type_env, const_env, current_type_params);
+                        }
+                    }
+                }
+            }
+            syn::Type::Array(a) => {
+                self.visit_type(&a.elem, path, type_env, const_env, current_type_params)
+            }
+            syn::Type::Tuple(t) => {
+                for e in &t.elems {
+                    self.visit_type(e, path, type_env, const_env, current_type_params);
+                }
+            }
+            syn::Type::Reference(r) => {
+                self.visit_type(&r.elem, path, type_env, const_env, current_type_params)
+            }
+            syn::Type::Paren(p) => {
+                self.visit_type(&p.elem, path, type_env, const_env, current_type_params)
+            }
+            syn::Type::Group(g) => {
+                self.visit_type(&g.elem, path, type_env, const_env, current_type_params)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_generic_instantiations(
+    struct_items: &[(Vec<String>, syn::ItemStruct)],
+    def_keys: &HashMap<(Vec<String>, String), String>,
+    module_maps: &HashMap<Vec<String>, HashMap<String, String>>,
+    const_vals: &HashMap<String, i128>,
+    struct_names: &HashSet<String>,
+    enum_names: &HashSet<String>,
+    generic_structs: &BTreeMap<String, GenericStructInfo>,
+    components: &BTreeMap<String, ComponentDef>,
+) -> Vec<Instantiation> {
+    let mut structs: HashMap<String, (&Vec<String>, &syn::ItemStruct)> = HashMap::new();
+    for (path, s) in struct_items {
+        let key = def_keys
+            .get(&(path.clone(), s.ident.to_string()))
+            .cloned()
+            .unwrap_or_else(|| s.ident.to_string());
+        structs.insert(key, (path, s));
+    }
+    let mut collector = InstCollector {
+        structs,
+        components,
+        module_maps,
+        const_vals,
+        struct_names,
+        enum_names,
+        generic_structs,
+        instantiations: Vec::new(),
+        seen: HashSet::new(),
+        visited: HashSet::new(),
+    };
+    for (path, s) in struct_items {
+        if !s.generics.params.is_empty() {
+            continue;
+        }
+        let key = def_keys
+            .get(&(path.clone(), s.ident.to_string()))
+            .cloned()
+            .unwrap_or_else(|| s.ident.to_string());
+        collector.visit_struct(&key, HashMap::new(), HashMap::new());
+    }
+    collector.instantiations
+}
+
 fn find_comp_handles(ty: &syn::Type, out: &mut Vec<syn::Type>) {
     match ty {
         syn::Type::Path(tp) => {
@@ -981,6 +1409,71 @@ fn specialize_generic_structs(
     }
 }
 
+
+fn specialize_plain_methods(
+    structs: &BTreeMap<String, StructDef>,
+    components: &BTreeMap<String, ComponentDef>,
+    instantiations: &[Instantiation],
+    plain_methods: &mut BTreeMap<(String, String), PlainMethodDef>,
+) {
+    let mut additions: Vec<((String, String), PlainMethodDef)> = Vec::new();
+    for inst in instantiations {
+        let Some(gcomp) = components.get(&inst.comp_name) else {
+            continue;
+        };
+        if !gcomp.is_generic {
+            continue;
+        }
+        let type_map: HashMap<String, Ty> = gcomp
+            .type_params
+            .iter()
+            .cloned()
+            .zip(inst.type_args.iter().cloned())
+            .collect();
+        let const_map: HashMap<String, i128> = gcomp
+            .const_params
+            .iter()
+            .cloned()
+            .zip(inst.const_args.iter().map(|(_, _, v)| *v))
+            .collect();
+        let existing: Vec<((String, String), PlainMethodDef)> = plain_methods
+            .iter()
+            .filter(|((c, _), _)| c == &inst.comp_name)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((_, mname), pm) in existing {
+            let args = pm
+                .args
+                .iter()
+                .map(|(n, t)| {
+                    (
+                        n.clone(),
+                        rewrite_ty_struct_insts(&subst_ty(t, &type_map, &const_map), structs),
+                    )
+                })
+                .collect();
+            let ret = rewrite_ty_struct_insts(&subst_ty(&pm.ret, &type_map, &const_map), structs);
+            additions.push((
+                (inst.mangled.clone(), mname.clone()),
+                PlainMethodDef {
+                    comp: inst.mangled.clone(),
+                    name: mname,
+                    self_kind: pm.self_kind,
+                    args,
+                    ret,
+                    body: pm.body.clone(),
+                    vis: pm.vis.clone(),
+                    sig: pm.sig.clone(),
+                    line: pm.line,
+                    col: pm.col,
+                },
+            ));
+        }
+    }
+    for (k, v) in additions {
+        plain_methods.entry(k).or_insert(v);
+    }
+}
 
 fn resolve_use_module(path: &[String], current: &[String]) -> Option<(Vec<String>, String)> {
     if path.is_empty() {
@@ -1985,106 +2478,18 @@ fn parse_model_inner(
         );
     }
 
-    // Collect generic component instantiations from CompHandle fields.
-    let mut instantiations: Vec<Instantiation> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut handles: Vec<syn::Type> = Vec::new();
-    for (path, s) in &struct_items {
-        set_module_map(&module_maps, path);
-        let name = s.ident.to_string();
-        let key = def_keys
-            .get(&(path.clone(), name))
-            .cloned()
-            .unwrap_or_else(|| s.ident.to_string());
-        if !components.contains_key(&key) {
-            continue;
-        }
-        for f in &s.fields {
-            find_comp_handles(&f.ty, &mut handles);
-        }
-    }
-    for inner in &handles {
-        let syn::Type::Path(tp) = inner else {
-            continue;
-        };
-        let Some(seg) = tp.path.segments.last() else {
-            continue;
-        };
-        let gname = seg.ident.to_string();
-        let Some(gcomp) = components.get(&gname) else {
-            continue;
-        };
-        if !gcomp.is_generic {
-            continue;
-        }
-        let mut type_args: Vec<Ty> = Vec::new();
-        let mut const_vals_inst: Vec<i128> = Vec::new();
-        let mut unresolved = false;
-        if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-            for a in &ab.args {
-                match a {
-                    syn::GenericArgument::Type(t) => {
-                        match resolve_type_with_generics(
-                            t,
-                            &const_vals,
-                            &supported_struct_names,
-                            &enum_names,
-                            None,
-                            &HashSet::new(),
-                            &HashSet::new(),
-                            &generic_structs,
-                        ) {
-                            Ok(ty) => type_args.push(ty),
-                            Err(_) => {
-                                unresolved = true;
-                                break;
-                            }
-                        }
-                    }
-                    syn::GenericArgument::Const(e) => {
-                        match eval_const_int(e, &const_vals) {
-                            Ok(v) => const_vals_inst.push(v),
-                            Err(_) => {
-                                unresolved = true;
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if unresolved
-            || type_args.len() != gcomp.type_params.len()
-            || const_vals_inst.len() != gcomp.const_params.len()
-        {
-            continue;
-        }
-        let mut const_args: Vec<(String, Ty, i128)> = Vec::new();
-        for (i, cname) in gcomp.const_params.iter().enumerate() {
-            let cty = gcomp
-                .const_param_types
-                .iter()
-                .find(|(n, _)| n == cname)
-                .map(|(_, t)| t.clone())
-                .unwrap_or(Ty::Int(crate::types::IntTy::usize()));
-            const_args.push((cname.clone(), cty, const_vals_inst[i]));
-        }
-        let mut parts: Vec<String> = type_args.iter().map(|t| t.key()).collect();
-        for (_, _, v) in &const_args {
-            parts.push(v.to_string());
-        }
-        let mangled = format!("{}__{}", gname, parts.join("__"));
-        if !seen.insert(mangled.clone()) {
-            continue;
-        }
-        instantiations.push(Instantiation {
-            comp_name: gname,
-            type_args,
-            const_args,
-            mangled,
-        });
-    }
+    // Collect generic component instantiations from concrete struct fields,
+    // including nested composite structs and generic components.
+    let mut instantiations: Vec<Instantiation> = collect_generic_instantiations(
+        &struct_items,
+        &def_keys,
+        &module_maps,
+        &const_vals,
+        &struct_names,
+        &enum_names,
+        &generic_structs,
+        &components,
+    );
 
     // Create specialized component definitions for each instantiation.
     for inst in &instantiations {
@@ -2216,6 +2621,7 @@ fn parse_model_inner(
         let Some(comp) = components.get(&cname) else {
             continue;
         };
+        set_module_map(&module_maps, &comp.module_path);
         let tp_set: HashSet<String> = comp.type_params.iter().cloned().collect();
         let cp_set: HashSet<String> = comp.const_params.iter().cloned().collect();
         for ii in &imp.items {
@@ -2287,6 +2693,9 @@ fn parse_model_inner(
         };
         if sd.is_generic {
             continue;
+        }
+        if let Some(p) = item_paths.get(&cname) {
+            set_module_map(&module_maps, p);
         }
         let tp_set: HashSet<String> = sd.type_params.iter().cloned().collect();
         let cp_set: HashSet<String> = sd.const_params.iter().cloned().collect();
@@ -2684,6 +3093,7 @@ fn parse_model_inner(
         &mut instantiations,
         &const_vals,
     );
+    specialize_plain_methods(&structs, &components, &instantiations, &mut plain_methods);
 
     Ok(Model {
         structs,
