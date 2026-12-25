@@ -1464,6 +1464,91 @@ fn unknowns_c3_fpdivsqrt_slang() {
     assert_eq!(v, "FAIL", "mutated FpDivSqrtCL slang\n{out}");
 }
 
+/// ExecuteCL/GearboxCL C3 re-measure under the slang
+/// frontend (2026-12-25), after the signed-division
+/// reference spelling fix: full miter prove depth 4 and
+/// BMC depth 6, pair-required z3+cvc5 at the original
+/// 60 s/engine cap. A timeout is Unknown, tabled, never
+/// green; a FAIL on the unmutated miter is a real
+/// divergence and fails this test. Differential control:
+/// negated `corr_io` must FAIL BMC both engines under
+/// slang, so the frontend does not mask assertions.
+/// Heavy legs env-gated like the other Unknown sweeps.
+#[test]
+fn unknowns_c3_execute_gearbox_slang() {
+    if tool_gate("unknowns_c3_execute_gearbox_slang", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_SLANG_REMEASURE").is_none() {
+        println!("unknowns_c3_execute_gearbox_slang: skip (set RATCHET_FORMAL_SLANG_REMEASURE=1)");
+        return;
+    }
+    for name in ["ExecuteCL", "GearboxCL"] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap();
+        for (mode, depth) in [("prove", 4), ("bmc", 6)] {
+            for engine in ["z3", "cvc5"] {
+                let (v, t, out) = sby_run_slang(
+                    &format!("{name}-slang"),
+                    &miter.sv,
+                    &miter.top,
+                    mode,
+                    depth,
+                    engine,
+                    60,
+                );
+                println!("{name} slang {mode}{depth} {engine} {v} {:.1}s", t.as_secs_f64());
+                assert_ne!(v, "FAIL", "{name} slang {mode} {engine} divergence\n{out}");
+            }
+        }
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "mutation must apply");
+        for engine in ["z3", "cvc5"] {
+            let (v, t, out) = sby_run_slang(
+                &format!("{name}-slang-mut"),
+                &mutated,
+                &miter.top,
+                "bmc",
+                6,
+                engine,
+                60,
+            );
+            println!("{name} slang mutated bmc6 {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_eq!(v, "FAIL", "mutated {name} slang {engine}\n{out}");
+        }
+        // Diagnostic non-pair engine: GearboxCL proves
+        // depth-2 and BMC-6 under bitwuzla (~5 s each,
+        // measured 2026-12-25); recorded separately, not
+        // counted pair-required proven. ExecuteCL
+        // bitwuzla/yices legs stay Unknown at cap.
+        if name == "GearboxCL" {
+            for (mode, depth) in [("prove", 2), ("bmc", 6)] {
+                let (v, t, out) = sby_run_slang(
+                    &format!("{name}-slang"),
+                    &miter.sv,
+                    &miter.top,
+                    mode,
+                    depth,
+                    "bitwuzla",
+                    60,
+                );
+                println!("{name} slang {mode}{depth} bitwuzla {v} {:.1}s", t.as_secs_f64());
+                assert_eq!(v, "PASS", "{name} slang {mode} bitwuzla\n{out}");
+            }
+        }
+    }
+}
+
 /// Signed-div census re-verification (2026-12-25): the
 /// `expr_to_sv` bvsdiv/bvsrem/bvashr spelling fix (cast
 /// hugs the operation; SV signedness propagates through

@@ -527,3 +527,45 @@ fn rw_probe_named_in_listing_not_a_signal() {
         "{sig_names:?}"
     );
 }
+
+#[test]
+fn compose_edges_named_in_listing_not_signals() {
+    // Settled composition edges (§14): KDB listing records like
+    // probes, not signals -- FST path-match invariant untouched.
+    let mut sim = Sim::new();
+    sim.record_compose_edge(ratchet::design::ComposeEdgeSnapshot {
+        wrapper: "soc".into(),
+        bind: "alloc.uart_map -> uart.map".into(),
+        protocol: "ratchet_compose::protocols::AddressMapProtocol".into(),
+        contract: "AddressMapIfc".into(),
+        edge: "AddressEdge { base: Some(268435456), size: 4096 }".into(),
+    });
+    sim.elaborate().expect("elaborate");
+    let snap = sim.design_snapshot();
+    assert_eq!(snap.compose_edges.len(), 1);
+    assert_eq!(snap.compose_edges[0].contract, "AddressMapIfc");
+    let kdb = ratchet_kdb::emit_kdb(&sim, "soc");
+    let payload = zstd_raw_decode(&kdb[8..]);
+    let kb = parse_msg(&payload);
+    let contents = get_msgs(&kb, 3);
+    let listing = match get(&contents[0], 1).first() {
+        Some(Val::Bytes(b)) => String::from_utf8(b.clone()).unwrap(),
+        _ => panic!("file content present"),
+    };
+    assert!(
+        listing.contains(
+            "compose soc: alloc.uart_map -> uart.map [AddressMapIfc] \
+             AddressEdge { base: Some(268435456), size: 4096 }"
+        ),
+        "{listing}"
+    );
+    // No compose signal enters the hierarchy.
+    let modules = get_msgs(&kb, 4);
+    let mut sig_names: Vec<String> = Vec::new();
+    for m in &modules {
+        for sd in get_msgs(m, 4) {
+            sig_names.push(get_str(&sd, 2));
+        }
+    }
+    assert!(sig_names.iter().all(|n| !n.contains("compose")), "{sig_names:?}");
+}

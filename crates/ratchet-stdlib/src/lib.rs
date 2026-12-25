@@ -95,6 +95,48 @@ pub trait QueueIfc<T> {
     fn peek(&self) -> T;
 }
 
+// ============================ bus + address-map interfaces (§14) ============================
+//
+// Contracts for the ratchet-compose stdlib protocols (P3): the
+// protocol (Down/Up/Edge negotiation) lives in ratchet-compose,
+// the boundary definition lives here with the components, as
+// QueueIfc does. Bounds: access stages exactly one claim and
+// makes no calls (callee rule, §2); resp/resp_valid are pure. AddressMapIfc is the decode side of address-map
+// allocation: pure queries over the assigned region (a device that
+// does not decode its own base simply does not implement it; the
+// interconnect decodes).
+
+/// One bus access claim: byte address, write data, direction.
+/// Callee bodies make no interface calls (§2), so a bus responder
+/// (leaf or forwarding interconnect) stages the claim in a pending
+/// slot and completes it in `#[commit]` / `#[once]`; the response
+/// is polled via `resp_valid` / `resp` (SyncRam shape). A write
+/// access also raises `resp_valid` as an ack (resp data unused).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ClTrace)]
+pub struct BusAccess<T> {
+    pub addr: u64,
+    pub data: T,
+    pub write: bool,
+}
+
+#[cl_interface]
+pub trait BusIfc<T> {
+    #[callee(sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn access(&mut self, req: BusAccess<T>);
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn resp(&self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn resp_valid(&self) -> bool;
+}
+
+#[cl_interface]
+pub trait AddressMapIfc {
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn base(&self) -> u64;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn contains(&self, addr: u64) -> bool;
+}
+
 /// Backend selection is elaboration-time cfg (ruled Q1): construct
 /// picks the impl component; the elaborated design contains exactly
 /// the chosen one. No post-elaboration selection exists.

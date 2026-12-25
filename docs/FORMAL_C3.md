@@ -949,6 +949,40 @@ miter build 5, refused at SV emission 4,
 encode-refused 0; total 60. Original tables
 unrewritten.
 
+### Addendum 2026-12-25: ExecuteCL/GearboxCL slang re-measure
+
+Re-measured under the slang frontend after the
+signed-division reference spelling fix
+(`unknowns_c3_execute_gearbox_slang`, env-gated
+`RATCHET_FORMAL_SLANG_REMEASURE=1`), full miter,
+pair-required z3+cvc5 at the original 60 s/engine cap,
+prove depth 4 and BMC depth 6:
+
+- **ExecuteCL: Unknown both engines, both modes, at
+  cap.** No FAIL: the signed-division-exposed class
+  shows no basecase divergence under the fixed
+  spelling. Diagnostic bitwuzla/yices prove-2 and
+  BMC-6 also Unknown at cap.
+- **GearboxCL: Unknown both pair engines, both modes,
+  at cap**, unchanged. Diagnostic bitwuzla prove-2
+  PASS (~5 s) and BMC-6 PASS (~5 s), pinned in the
+  test and recorded separately, not counted
+  pair-required proven; yices legs Unknown at cap.
+- Differential control: negated `corr_io` FAILs BMC-6
+  both pair engines for both components (ExecuteCL
+  3.2 s/6.9 s, GearboxCL 3.0 s/6.7 s), so the slang
+  frontend does not mask assertions and is not the
+  bottleneck for these two (contrast FpDivSqrtCL):
+  the solver cone is.
+- Measured under parallel load ~16-22; a timeout is
+  Unknown, tabled, never green.
+
+Coverage counts unchanged: proven 34, Unknown 13,
+prove-only 2, z3-only 1, harness-only 1, refused at
+miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
 ## Signed-div census addendum (2026-12-25)
 
 Re-verification of the `expr_to_sv` signed-division
