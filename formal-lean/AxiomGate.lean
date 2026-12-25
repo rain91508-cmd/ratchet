@@ -147,6 +147,9 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Scanner.render_ty_predicates
 #print axioms RatchetFormalLean.Scanner.method_meta_derivation
 #print axioms RatchetFormalLean.Scanner.helper_closure_selection
+#print axioms RatchetFormalLean.Scanner.resolve_ty_decisions
+#print axioms RatchetFormalLean.Scanner.method_sig_resolution
+#print axioms RatchetFormalLean.Scanner.hierarchy_bind_derivation
 #print axioms RatchetFormalLean.Scanner.checkDag_no_observable_unordered
 #print axioms RatchetFormalLean.ScannerCorpus.BypassQueueCL_derive
 #print axioms RatchetFormalLean.ScannerCorpus.BypassQueueCL_census

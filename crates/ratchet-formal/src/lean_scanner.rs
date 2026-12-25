@@ -8,17 +8,20 @@
 //! raw field declarations and raw syn bodies with a
 //! `checkRaw` theorem recomputing the census classification,
 //! abstract ASTs, rendering predicates, method metadata,
-//! and helper closure selection from the raw shapes.
+//! helper closure selection, field payload / signature type
+//! resolution, and hierarchy bind resolution from the raw
+//! shapes.
 //! Byte-compared against regeneration in the suite
 //! (`tests/tier3_scanner.rs`); refused entries are named in
 //! the registry, never omitted silently.
 
 use crate::corpus::{encode_corpus_entry, STDLIB_CORPUS};
 use crate::encode::{
-    CensusField, RawAttr, RawExpr, RawFieldDecl, RawGenericArg,
-    RawMethodBody, RawToken, RawType, ScanAction, ScanExprAst,
-    ScanHelper, ScanMethod, ScanStmtAst, ScanSummary,
-    ScannerDerivation,
+    CensusField, RawAttr, RawConstructStmt, RawEnumDef, RawExpr,
+    RawFieldDecl, RawGenericArg, RawHierarchy, RawInterfaceDef,
+    RawMethodBody, RawStructDef, RawToken, RawType, ScanAction,
+    ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst, ScanSummary,
+    ScannerDerivation, TyRes,
 };
 use std::fmt::Write as _;
 
@@ -531,22 +534,70 @@ fn int_pairs(pairs: &[(String, i64)]) -> String {
     )
 }
 
+fn ty_res(t: &TyRes) -> String {
+    match t {
+        TyRes::Bool => ".bool".into(),
+        TyRes::Int { width, signed, bits } => {
+            format!("(.int {width} {signed} {bits})")
+        }
+        TyRes::Unit => ".unit".into(),
+        TyRes::Struct(n, fields) => {
+            format!("(.struct {} {})", q(n), ty_res(fields))
+        }
+        TyRes::Field(n, ty) => {
+            format!("(.field {} {})", q(n), ty_res(ty))
+        }
+        TyRes::Tuple(elems) => format!("(.tuple {})", ty_res(elems)),
+        TyRes::Array(elem, n) => {
+            format!("(.array {} {n})", ty_res(elem))
+        }
+        TyRes::Option(elem) => format!("(.option {})", ty_res(elem)),
+        TyRes::Enum(n, variants) => {
+            format!("(.enum {} {})", q(n), ty_res(variants))
+        }
+        TyRes::Variant(n, elems) => {
+            format!("(.variant {} {})", q(n), ty_res(elems))
+        }
+        TyRes::Cons(h, t) => {
+            format!("(.cons {} {})", ty_res(h), ty_res(t))
+        }
+        TyRes::Nil => ".nil".into(),
+    }
+}
+
+fn subst_types(pairs: &[(String, TyRes)]) -> String {
+    list(
+        pairs
+            .iter()
+            .map(|(k, v)| format!("({}, {})", q(k), ty_res(v)))
+            .collect(),
+    )
+}
+
+fn opt_raw_type(v: &Option<RawType>) -> String {
+    match v {
+        Some(t) => format!("(some {})", raw_type(t)),
+        None => "none".into(),
+    }
+}
+
 fn raw_field(f: &RawFieldDecl) -> String {
     format!(
-        "⟨{}, {}, {}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}⟩",
         q(&f.name),
         list(f.attrs.iter().map(raw_attr).collect()),
         raw_type(&f.ty),
         q(&f.ty_text),
         f.config_value,
         opt_nat(f.field_len),
-        int_pairs(&f.subst_consts)
+        int_pairs(&f.subst_consts),
+        subst_types(&f.subst_types)
     )
 }
 
 fn raw_method(m: &RawMethodBody) -> String {
     format!(
-        "⟨{}, {}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
         q(&m.name),
         list(m.attrs.iter().map(raw_attr).collect()),
         list(
@@ -567,8 +618,109 @@ fn raw_method(m: &RawMethodBody) -> String {
             Some(g) => format!("(.someR {})", raw_expr(g)),
             None => ".noneR".into(),
         },
-        raw_block(&m.block)
+        raw_block(&m.block),
+        list(m.sig_arg_tys.iter().map(raw_type).collect()),
+        opt_raw_type(&m.sig_ret_ty),
+        list(m.resolved_args.iter().map(ty_res).collect()),
+        ty_res(&m.resolved_ret),
+        subst_types(&m.subst_types),
+        int_pairs(&m.subst_consts)
     )
+}
+
+fn raw_struct_def(d: &RawStructDef) -> String {
+    format!(
+        "⟨{}, {}, {}, {}⟩",
+        q(&d.name),
+        pairs_str(&d.params),
+        list(
+            d.fields
+                .iter()
+                .map(|(n, t)| format!("({}, {})", q(n), raw_type(t)))
+                .collect()
+        ),
+        match &d.tuple_fields {
+            Some(ts) => format!(
+                "(some {})",
+                list(ts.iter().map(raw_type).collect())
+            ),
+            None => "none".into(),
+        }
+    )
+}
+
+fn raw_enum_def(d: &RawEnumDef) -> String {
+    format!(
+        "⟨{}, {}, {}⟩",
+        q(&d.name),
+        pairs_str(&d.params),
+        list(
+            d.variants
+                .iter()
+                .map(|(n, ts)| format!(
+                    "({}, {})",
+                    q(n),
+                    list(ts.iter().map(raw_type).collect())
+                ))
+                .collect()
+        )
+    )
+}
+
+fn raw_interface_def(d: &RawInterfaceDef) -> String {
+    format!(
+        "⟨{}, {}, {}⟩",
+        q(&d.name),
+        list(d.type_params.iter().map(|n| q(n)).collect()),
+        list(
+            d.methods
+                .iter()
+                .map(|(n, args, ret)| format!(
+                    "({}, {}, {})",
+                    q(n),
+                    list(args.iter().map(raw_type).collect()),
+                    raw_type(ret)
+                ))
+                .collect()
+        )
+    )
+}
+
+fn raw_construct_stmt(stmt: &RawConstructStmt) -> String {
+    match stmt {
+        RawConstructStmt::Local { pat, init, init_has_cl_new } => {
+            format!(
+                "(.local {} {} {init_has_cl_new})",
+                opt_str(pat),
+                match init {
+                    Some(e) => format!("(some {})", raw_expr(e)),
+                    None => "none".into(),
+                }
+            )
+        }
+        RawConstructStmt::Expr(e) => {
+            format!("(.expr {})", raw_expr(e))
+        }
+        RawConstructStmt::Other(k) => format!("(.other {})", q(k)),
+    }
+}
+
+fn raw_hierarchy(h: &Option<RawHierarchy>) -> String {
+    match h {
+        None => "none".into(),
+        Some(h) => format!(
+            "(some ⟨{}, {}, {}, {}⟩)",
+            q(&h.component),
+            list(h.top_fields.iter().map(raw_field).collect()),
+            list(
+                h.instances
+                    .iter()
+                    .map(|(n, t)| format!("({}, {})", q(n), raw_type(t)))
+                    .collect()
+            ),
+            list(h.construct.iter().map(raw_construct_stmt).collect())
+        ),
+    }
 }
 
 fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
@@ -688,10 +840,50 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "def {name}_payloads : List (List TyRes) := {}",
+        list(
+            d.field_payloads
+                .iter()
+                .map(|ps| list(ps.iter().map(ty_res).collect()))
+                .collect()
+        )
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_typeEnv : TypeEnv := ⟨{}, {}, {}, {}⟩",
+        list(
+            d.cfg_type_params
+                .iter()
+                .map(|(n, t)| format!("({}, {})", q(n), opt_raw_type(t)))
+                .collect()
+        ),
+        list(d.world_structs.iter().map(raw_struct_def).collect()),
+        list(d.world_enums.iter().map(raw_enum_def).collect()),
+        list(
+            d.world_interfaces
+                .iter()
+                .map(raw_interface_def)
+                .collect()
+        )
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_forwarded : List (String × String) := {}",
+        pairs_str(&d.forwarded)
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_hierarchy : Option RawHierarchy := {}",
+        raw_hierarchy(&d.hierarchy)
+    );
+    let _ = writeln!(
+        out,
         "theorem {name}_census : checkRaw {name}_constEnv \
-         {name}_rawFields {name}_fields {name}_rawBodies \
-         {name}_methods {name}_rawHelpers {name}_helpers \
-         {name}_allHelpers = true := by decide"
+         {name}_typeEnv {name}_rawFields {name}_fields \
+         {name}_payloads {name}_rawBodies {name}_methods \
+         {name}_rawHelpers {name}_helpers {name}_allHelpers \
+         {name}_hierarchy {name}_binds {name}_forwarded \
+         = true := by decide"
     );
 }
 

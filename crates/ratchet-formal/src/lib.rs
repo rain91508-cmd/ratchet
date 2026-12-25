@@ -28,7 +28,8 @@ pub use encode::{
     encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, MethodSummary,
     ScheduleAction, ScheduleDag, CensusField, ScanAction, ScanExprAst, ScanHelper,
     ScanMethod, ScanStmtAst, ScanSummary, ScanTouch, ScannerDerivation, RawAttr, RawExpr, RawFieldDecl,
-    RawGenericArg, RawHelperBody, RawMethodBody, RawToken, RawType,
+    RawGenericArg, RawHelperBody, RawMethodBody, RawToken, RawType, TyRes,
+    RawStructDef, RawEnumDef, RawInterfaceDef, RawHierarchy, RawConstructStmt,
 };
 pub use prop::Prop;
 pub use smt::{
