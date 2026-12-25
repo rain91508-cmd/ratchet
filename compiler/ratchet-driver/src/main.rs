@@ -25,7 +25,13 @@
 //!    recursing through the local call graph with trait impls
 //!    resolved to concrete instances. Static/thread-local references,
 //!    interior-mutability operations, indirect calls, and calls to
-//!    unmarked foreign functions reject. `core`/`std`/`alloc` calls
+//!    unmarked foreign functions reject. Const-like paths the macro
+//!    layer accepts (`crate::foo::BAR`, `Self::MAX`,
+//!    `Foo::<N>::MASK`) are resolved here: a static rejects naming
+//!    it, and a const whose initializer references a static or
+//!    thread-local rejects as an impure const initializer (concrete
+//!    consts by allocation-provenance scan of the evaluated value,
+//!    generic-dependent local consts by initializer-MIR walk). `core`/`std`/`alloc` calls
 //!    are whitelisted except a banned list (cell/atomic/sync/fs/io/
 //!    thread/env/process/net/transmute/raw-pointer writes). Ratchet
 //!    runtime operations are whitelisted by crate. Value
@@ -252,6 +258,9 @@ struct Checker<'tcx> {
     /// checked once in generic form — statics and banned calls are
     /// visible without monomorphization).
     visited_fns: FxHashSet<(DefId, bool)>,
+    /// Const/associated-const initializers already purity-checked
+    /// (by def + generic args), across all checked bodies.
+    visited_consts: FxHashSet<(DefId, String)>,
     /// Call stack for synth recursion detection.
     fn_stack: Vec<DefId>,
     /// Whether the fn currently being checked is reachable from a
@@ -2064,32 +2073,268 @@ impl<'tcx> Checker<'tcx> {
         }
     }
 
+    /// Static reachable from a constant allocation, directly or
+    /// through provenance pointers inside it (a const holding
+    /// `&STATIC`, a const table of references to a static, ...).
+    /// Plain constant data (literals, const tables, string data)
+    /// has only memory allocations in its provenance and passes.
+    fn alloc_static(
+        &self,
+        alloc_id: rustc_middle::mir::interpret::AllocId,
+        visited: &mut FxHashSet<rustc_middle::mir::interpret::AllocId>,
+    ) -> Option<DefId> {
+        use rustc_middle::mir::interpret::GlobalAlloc;
+        match self.tcx.global_alloc(alloc_id) {
+            GlobalAlloc::Static(def) => Some(def),
+            GlobalAlloc::Memory(alloc) => {
+                if !visited.insert(alloc_id) {
+                    return None;
+                }
+                for (_, prov) in alloc.0.provenance().ptrs().iter() {
+                    if let Some(def) = self.alloc_static(prov.alloc_id(), visited) {
+                        return Some(def);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn const_value_static(&self, val: rustc_middle::mir::ConstValue) -> Option<DefId> {
+        let alloc_id = match val {
+            rustc_middle::mir::ConstValue::Indirect { alloc_id, .. } => Some(alloc_id),
+            rustc_middle::mir::ConstValue::Scalar(
+                rustc_middle::mir::interpret::Scalar::Ptr(ptr, _),
+            ) => Some(ptr.provenance.alloc_id()),
+            _ => None,
+        }?;
+        self.alloc_static(alloc_id, &mut FxHashSet::default())
+    }
+
+    /// Const/associated-const initializer purity (§2): a const path
+    /// (`crate::foo::BAR`, `Self::MAX`, `Foo::<N>::MASK`) is a pure
+    /// value read only if its initializer does not reference a
+    /// static/thread-local. Concrete consts are evaluated and
+    /// their allocation provenance scanned; generic-dependent
+    /// consts (evaluation impossible in generic form) have their
+    /// initializer MIR walked at the declaration, recursing into
+    /// nested consts and const-fn calls. Const evaluation itself
+    /// cannot read mutable state, so a static reference in the
+    /// initializer is the only laundering channel.
+    fn check_const_initializer(
+        &mut self,
+        uneval: rustc_middle::mir::UnevaluatedConst<'tcx>,
+        span: Span,
+        visited: &mut FxHashSet<(DefId, String)>,
+    ) {
+        let def = uneval.def;
+        if uneval.promoted.is_none()
+            && !matches!(
+                self.tcx.def_kind(def),
+                DefKind::Const | DefKind::AssocConst | DefKind::AnonConst
+            )
+        {
+            return; // const generic parameter etc.: a plain value
+        }
+        if !visited.insert((def, format!("{:?}", uneval.args))) {
+            return;
+        }
+        // Concrete form: evaluate and scan the value's provenance.
+        // Generic/bound arguments cannot evaluate (and bound const
+        // vars panic the evaluator); those take the MIR walk below.
+        use rustc_middle::ty::TypeVisitableExt as _;
+        if !uneval.args.has_non_region_param()
+            && !uneval.args.has_non_region_bound_vars()
+            && !uneval.args.has_non_region_infer()
+        {
+            if let Ok(val) = self.tcx.const_eval_resolve(
+                ty::TypingEnv::fully_monomorphized(),
+                uneval,
+                span,
+            ) {
+                if let Some(static_def) = self.const_value_static(val) {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: impure const initializer: const `{}` \
+                             initializer references static `{}`; a const path in \
+                             checked code must be a pure compile-time value, not a \
+                             laundered global (spec §2)",
+                            self.root,
+                            self.tcx.def_path_str(def),
+                            self.tcx.def_path_str(static_def)
+                        ),
+                    );
+                }
+                return;
+            }
+        }
+        // Promoted constant: walk its promoted body.
+        if let Some(index) = uneval.promoted {
+            if def.is_local() {
+                let body = &self.tcx.promoted_mir(def)[index];
+                self.check_initializer_body(def, body, span, visited);
+            }
+            return;
+        }
+        // Generic-dependent form: walk the initializer MIR.
+        // Foreign generic consts have no walkable initializer
+        // here; concrete instantiations are evaluated and
+        // scanned above (recorded ceiling, spec §2). A trait
+        // associated-const declaration without a default has no
+        // initializer body — the impl const it resolves to is
+        // the def at concrete use sites, and generic trait-const
+        // use is a recorded ceiling, spec §2).
+        if matches!(self.tcx.def_kind(self.tcx.parent(def)), DefKind::Trait)
+            && !self.tcx.defaultness(def).has_value()
+        {
+            return;
+        }
+        if !def.is_local() {
+            return;
+        }
+        let body = self.tcx.mir_for_ctfe(def);
+        self.check_initializer_body(def, body, span, visited);
+    }
+
+    fn check_initializer_body(
+        &mut self,
+        owner: DefId,
+        body: &Body<'tcx>,
+        span: Span,
+        visited: &mut FxHashSet<(DefId, String)>,
+    ) {
+        for block in body.basic_blocks.iter() {
+            for stmt in &block.statements {
+                if let StatementKind::Assign(boxed) = &stmt.kind {
+                    self.check_initializer_rvalue(owner, &boxed.1, span, visited);
+                }
+            }
+            match &block.terminator.kind {
+                TerminatorKind::Call { func, args, .. } => {
+                    self.check_initializer_operand(owner, func, span, visited);
+                    for arg in args {
+                        self.check_initializer_operand(owner, &arg.node, span, visited);
+                    }
+                    // Const-fn call in the initializer: walk its
+                    // body too (it can return a static reference).
+                    if let Operand::Constant(c) = func {
+                        if let ty::FnDef(callee, _) = c.const_.ty().kind() {
+                            if callee.is_local() && visited.insert((callee, String::new())) {
+                                let body = self.tcx.mir_for_ctfe(callee);
+                                self.check_initializer_body(owner, body, span, visited);
+                            }
+                        }
+                    }
+                }
+                TerminatorKind::SwitchInt { discr, .. } => {
+                    self.check_initializer_operand(owner, discr, span, visited);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_initializer_rvalue(
+        &mut self,
+        owner: DefId,
+        rvalue: &Rvalue<'tcx>,
+        span: Span,
+        visited: &mut FxHashSet<(DefId, String)>,
+    ) {
+        if let Rvalue::ThreadLocalRef(def) = rvalue {
+            self.err(
+                span,
+                format!(
+                    "ratchet driver: {}: impure const initializer: const `{}` \
+                     initializer references thread-local `{}`; a const path in \
+                     checked code must be a pure compile-time value (spec §2)",
+                    self.root,
+                    self.tcx.def_path_str(owner),
+                    self.tcx.def_path_str(*def)
+                ),
+            );
+            return;
+        }
+        let mut operands: Vec<&Operand<'tcx>> = Vec::new();
+        match rvalue {
+            Rvalue::Use(op, _) | Rvalue::Repeat(op, _) | Rvalue::Cast(_, op, _) => {
+                operands.push(op)
+            }
+            Rvalue::BinaryOp(_, pair) => {
+                operands.push(&pair.0);
+                operands.push(&pair.1);
+            }
+            Rvalue::UnaryOp(_, op) => operands.push(op),
+            Rvalue::Aggregate(_, ops) => operands.extend(ops.iter()),
+            _ => {}
+        }
+        for op in operands {
+            self.check_initializer_operand(owner, op, span, visited);
+        }
+    }
+
+    fn check_initializer_operand(
+        &mut self,
+        owner: DefId,
+        op: &Operand<'tcx>,
+        span: Span,
+        visited: &mut FxHashSet<(DefId, String)>,
+    ) {
+        let Operand::Constant(c) = op else { return };
+        match c.const_ {
+            rustc_middle::mir::Const::Val(val, _) => {
+                if let Some(static_def) = self.const_value_static(val) {
+                    self.err(
+                        span,
+                        format!(
+                            "ratchet driver: {}: impure const initializer: const `{}` \
+                             initializer references static `{}`; a const path in \
+                             checked code must be a pure compile-time value, not a \
+                             laundered global (spec §2)",
+                            self.root,
+                            self.tcx.def_path_str(owner),
+                            self.tcx.def_path_str(static_def)
+                        ),
+                    );
+                }
+            }
+            rustc_middle::mir::Const::Unevaluated(uneval, _) => {
+                self.check_const_initializer(uneval, span, visited);
+            }
+            _ => {}
+        }
+    }
+
     fn check_operand(&mut self, op: &Operand<'tcx>, span: Span, code_defs: &mut Vec<DefId>) {
         if let Operand::Constant(c) = op {
             collect_code_defs(c.const_.ty(), code_defs);
-            if let rustc_middle::mir::Const::Val(val, _) = c.const_ {
-                let alloc_id = match val {
-                    rustc_middle::mir::ConstValue::Indirect { alloc_id, .. } => Some(alloc_id),
-                    rustc_middle::mir::ConstValue::Scalar(
-                        rustc_middle::mir::interpret::Scalar::Ptr(ptr, _),
-                    ) => Some(ptr.provenance.alloc_id()),
-                    _ => None,
-                };
-                if let Some(alloc_id) = alloc_id {
-                    if let rustc_middle::mir::interpret::GlobalAlloc::Static(def) =
-                        self.tcx.global_alloc(alloc_id)
-                    {
+            match c.const_ {
+                rustc_middle::mir::Const::Val(val, _) => {
+                    // Direct static reference, or a constant value
+                    // whose allocation provenance reaches a static
+                    // (const initializer laundering `&STATIC`).
+                    if let Some(def) = self.const_value_static(val) {
                         self.err(
                             span,
                             format!(
-                                "ratchet driver: {}: static `{}` accessed in checked code; \
-                                 actions and pure helpers have no hidden state (spec §2)",
+                                "ratchet driver: {}: static `{}` accessed in checked code \
+                                 (directly, or through a const initializer referencing \
+                                 it); actions and pure helpers have no hidden state \
+                                 (spec §2)",
                                 self.root,
                                 self.tcx.def_path_str(def)
                             ),
                         );
                     }
                 }
+                rustc_middle::mir::Const::Unevaluated(uneval, _) => {
+                    let mut visited = std::mem::take(&mut self.visited_consts);
+                    self.check_const_initializer(uneval, span, &mut visited);
+                    self.visited_consts = visited;
+                }
+                _ => {}
             }
         }
     }
@@ -2630,6 +2875,7 @@ fn check_crate(tcx: TyCtxt<'_>) {
         tcx,
         errors: 0,
         visited_fns: FxHashSet::default(),
+        visited_consts: FxHashSet::default(),
         visited_tys: FxHashSet::default(),
         visited_local_tys: FxHashSet::default(),
         local_err_seen: FxHashSet::default(),
