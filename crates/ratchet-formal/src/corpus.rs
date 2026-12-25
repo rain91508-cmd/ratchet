@@ -385,6 +385,14 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     // specializations. Overrides are per-name so no existing
     // corpus encoding gains parameters it does not declare.
     match name {
+        // Family callees deq/peek present per output
+        // (N = 4): the SV emitter cannot derive a family
+        // callee length from the const parameter, so the
+        // elaboration lengths are part of the corpus
+        // specialization (encoder family length comes from
+        // the pending fields, already sized; encoding
+        // unchanged).
+        "PacketDispatcherCL" => c.field_len("deq", 4).field_len("peek", 4),
         "DownConverterCL" => c.const_param("FROM", 16).const_param("TO", 8),
         "SeqPlruCL" => c.const_param("SETS", 4),
         "SetAssocLruCL" => c

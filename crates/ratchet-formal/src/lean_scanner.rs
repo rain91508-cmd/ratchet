@@ -628,9 +628,27 @@ fn raw_method(m: &RawMethodBody) -> String {
     )
 }
 
+fn raw_defaults(
+    td: &[Option<RawType>],
+    cd: &[Option<RawExpr>],
+) -> (String, String) {
+    (
+        list(td.iter().map(opt_raw_type).collect()),
+        list(
+            cd.iter()
+                .map(|d| match d {
+                    Some(e) => format!("(some {})", raw_expr(e)),
+                    None => "none".into(),
+                })
+                .collect(),
+        ),
+    )
+}
+
 fn raw_struct_def(d: &RawStructDef) -> String {
+    let (td, cd) = raw_defaults(&d.type_defaults, &d.const_defaults);
     format!(
-        "⟨{}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}⟩",
         q(&d.name),
         pairs_str(&d.params),
         list(
@@ -645,13 +663,16 @@ fn raw_struct_def(d: &RawStructDef) -> String {
                 list(ts.iter().map(raw_type).collect())
             ),
             None => "none".into(),
-        }
+        },
+        td,
+        cd
     )
 }
 
 fn raw_enum_def(d: &RawEnumDef) -> String {
+    let (td, cd) = raw_defaults(&d.type_defaults, &d.const_defaults);
     format!(
-        "⟨{}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}⟩",
         q(&d.name),
         pairs_str(&d.params),
         list(
@@ -663,7 +684,9 @@ fn raw_enum_def(d: &RawEnumDef) -> String {
                     list(ts.iter().map(raw_type).collect())
                 ))
                 .collect()
-        )
+        ),
+        td,
+        cd
     )
 }
 

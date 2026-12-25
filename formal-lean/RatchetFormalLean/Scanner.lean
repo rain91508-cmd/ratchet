@@ -1493,11 +1493,15 @@ structure RawStructDef where
   params : List (String × String)
   fields : List (String × RawTy)
   tupleFields : Option (List RawTy)
+  typeDefaults : List (Option RawTy)
+  constDefaults : List (Option Raw)
 
 structure RawEnumDef where
   name : String
   params : List (String × String)
   variants : List (String × List RawTy)
+  typeDefaults : List (Option RawTy)
+  constDefaults : List (Option Raw)
 
 structure RawInterfaceDef where
   name : String
@@ -1537,9 +1541,30 @@ def constArgsOf (env : ConstEnv) (sc : List (String × Int)) :
            | none => []) ++ constArgsOf env sc rest
   | _ :: rest => constArgsOf env sc rest
 
-def zipConstBinds : List String → List Int → List (String × Int)
-  | p :: ps, v :: vs => (p, v) :: zipConstBinds ps vs
-  | _, _ => []
+/-- Const parameter binds as `resolve_ty` collects them:
+provided values in order; an omitted trailing argument
+with a declared default (angle-bracketed instantiation
+only) const-evaluates against the binds so far, and a
+failed evaluation binds nothing. -/
+def constBinds (env : ConstEnv) (sc : List (String × Int))
+    (hasAngle : Bool) :
+    List String → List Int → List (Option Raw) →
+      List (String × Int) → List (String × Int)
+  | [], _, _, acc => acc
+  | p :: ps, v :: vs, _ :: ds, acc =>
+      constBinds env sc hasAngle ps vs ds ((p, v) :: acc)
+  | p :: ps, [], (some d) :: ds, acc =>
+      if hasAngle then
+        match constEval env (acc ++ sc) 64 d with
+        | some v => constBinds env sc hasAngle ps [] ds ((p, v) :: acc)
+        | none => constBinds env sc hasAngle ps [] ds acc
+      else constBinds env sc hasAngle ps [] ds acc
+  | _ :: ps, vs, _ :: ds, acc =>
+      constBinds env sc hasAngle ps vs ds acc
+  | _ :: ps, v :: vs, [], acc =>
+      constBinds env sc hasAngle ps vs [] acc
+  | _ :: ps, [], [], acc =>
+      constBinds env sc hasAngle ps [] [] acc
 
 def intTyOf : String → Option TyRes
   | "bool" => some .bool
@@ -1597,6 +1622,7 @@ def resolveTy (env : ConstEnv) (tenv : TypeEnv) :
               | .typeArg t => some t
               | _ => none
             let constArgs := constArgsOf env sc args
+            let hasAngle := !args.isEmpty
             match intTyOf name with
             | some t => some t
             | none =>
@@ -1617,16 +1643,26 @@ def resolveTy (env : ConstEnv) (tenv : TypeEnv) :
                   | some defn =>
                       (((paramsOf "type" defn.params).foldl
                           (fun state p => match state with
-                            | (t :: ts, some acc) =>
-                                (ts, (resolveTy env tenv fuel
+                            | (t :: ts, _ :: ds, some acc) =>
+                                (ts, ds, (resolveTy env tenv fuel
                                     st sc t).map (fun r => (p, r) :: acc))
-                            | ([], acc) => ([], acc)
-                            | (ts, none) => (ts, none))
-                          (typeArgs, some [])).2).bind fun newSt =>
+                            | ([], (some d) :: ds, some acc) =>
+                                if hasAngle then
+                                  ([], ds, (resolveTy env tenv fuel
+                                      (acc ++ st) sc d).map
+                                    (fun r => (p, r) :: acc))
+                                else ([], ds, some acc)
+                            | (ts, _ :: ds, some acc) => (ts, ds, some acc)
+                            | (t :: ts, [], some acc) =>
+                                (ts, [], (resolveTy env tenv fuel
+                                    st sc t).map (fun r => (p, r) :: acc))
+                            | ([], [], some acc) => ([], [], some acc)
+                            | (ts, ds, none) => (ts, ds, none))
+                          (typeArgs, defn.typeDefaults, some [])).2.2).bind fun newSt =>
                         let st' := newSt ++ st
-                        let sc' := zipConstBinds
+                        let sc' := constBinds env sc hasAngle
                           (paramsOf "const" defn.params)
-                            constArgs ++ sc
+                            constArgs defn.constDefaults [] ++ sc
                         match defn.tupleFields with
                         | some tfs =>
                             (tfs.foldl (fun acc t =>
@@ -1650,18 +1686,27 @@ def resolveTy (env : ConstEnv) (tenv : TypeEnv) :
                       | some defn =>
                           (((paramsOf "type" defn.params).foldl
                               (fun state p => match state with
-                                | (t :: ts, some acc) =>
-                                    (ts, (resolveTy env tenv fuel
-                                        st sc t).map
-                                      (fun r => (p, r) :: acc))
-                                | ([], acc) => ([], acc)
-                                | (ts, none) => (ts, none))
-                              (typeArgs, some [])).2).bind
+                                | (t :: ts, _ :: ds, some acc) =>
+                                    (ts, ds, (resolveTy env tenv fuel
+                                        st sc t).map (fun r => (p, r) :: acc))
+                                | ([], (some d) :: ds, some acc) =>
+                                    if hasAngle then
+                                      ([], ds, (resolveTy env tenv fuel
+                                          (acc ++ st) sc d).map
+                                        (fun r => (p, r) :: acc))
+                                    else ([], ds, some acc)
+                                | (ts, _ :: ds, some acc) => (ts, ds, some acc)
+                                | (t :: ts, [], some acc) =>
+                                    (ts, [], (resolveTy env tenv fuel
+                                        st sc t).map (fun r => (p, r) :: acc))
+                                | ([], [], some acc) => ([], [], some acc)
+                                | (ts, ds, none) => (ts, ds, none))
+                              (typeArgs, defn.typeDefaults, some [])).2.2).bind
                             fun newSt =>
                               let st' := newSt ++ st
-                              let sc' := zipConstBinds
+                              let sc' := constBinds env sc hasAngle
                                 (paramsOf "const" defn.params)
-                                  constArgs ++ sc
+                                  constArgs defn.constDefaults [] ++ sc
                               (defn.variants.foldl
                                   (fun acc (n, ts) =>
                                     acc.bind fun vs =>
@@ -2375,13 +2420,18 @@ def fixtureTypeEnv : TypeEnv where
   structs := [
     ⟨"Wrap", [("type", "T"), ("const", "W")],
       [("v", .path ["Bits"] [.typeArg (.path ["W"] [])]),
-       ("x", .path ["T"] [])], none⟩,
-    ⟨"Wrap", [], [("y", .path ["bool"] [])], none⟩,
-    ⟨"Pair", [], [], some [.path ["u8"] [], .path ["bool"] []]⟩,
-    ⟨"PipeValidCL", [("type", "T")], [], none⟩,
-    ⟨"LeafCL", [], [], none⟩]
+       ("x", .path ["T"] [])], none, [none], [none]⟩,
+    ⟨"Wrap", [], [("y", .path ["bool"] [])], none, [], []⟩,
+    ⟨"Pair", [], [], some [.path ["u8"] [], .path ["bool"] []],
+      [], []⟩,
+    ⟨"PipeValidCL", [("type", "T")], [], none, [none], []⟩,
+    ⟨"LeafCL", [], [], none, [], []⟩,
+    ⟨"Deflt", [("type", "T"), ("type", "P")],
+      [("v", .path ["T"] []), ("p", .path ["P"] [])], none,
+      [none, some (.tuple [])], []⟩]
   enums := [
-    ⟨"State", [], [("Idle", []), ("Run", [.path ["u8"] []]) ]⟩]
+    ⟨"State", [], [("Idle", []), ("Run", [.path ["u8"] []]) ],
+      [], []⟩]
   interfaces := [
     ⟨"QueueIfc", ["T"],
       [("enq", [.path ["T"] []], .tuple []),
@@ -2424,6 +2474,13 @@ theorem resolve_ty_decisions :
         (.cons (.variant "Idle" .nil)
           (.cons (.variant "Run"
             (.cons (.int 8 false false) .nil)) .nil))) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Deflt"] [.typeArg (.path ["u16"] [])]) =
+      some (.struct "Deflt"
+        (.cons (.field "v" (.int 16 false false))
+          (.cons (.field "p" .unit) .nil))) &&
+    resolveTyTop fixtureEnv fixtureTypeEnv [] []
+        (.path ["Deflt"] []) = none &&
     contractArgRet fixtureEnv fixtureTypeEnv [] []
         (.path ["QueueIfcEnq"] [.typeArg (.path ["u32"] [])]) =
       some (.int 32 false false, .unit) &&

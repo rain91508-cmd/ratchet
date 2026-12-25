@@ -8,7 +8,7 @@ namespace RatchetFormalLean.Corpus
 open RatchetFormalLean.Cl
 open RatchetFormalLean.Schedule
 
-/-! ## SetAssocLruCL: state=21 inputs=19 step=16850 schedule=["testbench(SetAssocLruCL.access)", "testbench(SetAssocLruCL.access_lane[0])", "testbench(SetAssocLruCL.access_lane[1])", "testbench(SetAssocLruCL.access_lane[2])", "testbench(SetAssocLruCL.state_read)", "testbench(SetAssocLruCL.way)"] -/
+/-! ## SetAssocLruCL: state=21 inputs=19 step=8801 schedule=["testbench(SetAssocLruCL.access)", "testbench(SetAssocLruCL.access_lane[0])", "testbench(SetAssocLruCL.access_lane[1])", "testbench(SetAssocLruCL.access_lane[2])", "testbench(SetAssocLruCL.state_read)", "testbench(SetAssocLruCL.way)"] -/
 def SetAssocLruCL_leaves : List Leaf := [
   ⟨0, "state[0]", .state, none⟩,
   ⟨1, "state[1]", .state, none⟩,

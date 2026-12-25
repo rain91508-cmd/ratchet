@@ -419,6 +419,10 @@ pub struct RawStructDef {
     pub params: Vec<(String, String)>,
     pub fields: Vec<(String, RawType)>,
     pub tuple_fields: Option<Vec<RawType>>,
+    /// Declared generic defaults, aligned with the type /
+    /// const parameters in declaration order.
+    pub type_defaults: Vec<Option<RawType>>,
+    pub const_defaults: Vec<Option<RawExpr>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -426,6 +430,8 @@ pub struct RawEnumDef {
     pub name: String,
     pub params: Vec<(String, String)>,
     pub variants: Vec<(String, Vec<RawType>)>,
+    pub type_defaults: Vec<Option<RawType>>,
+    pub const_defaults: Vec<Option<RawExpr>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1049,7 +1055,14 @@ fn ty_text(ty: &syn::Type) -> String {
 #[derive(Clone)]
 struct StructDef {
     type_params: Vec<String>,
+    /// Default type per type parameter (`P = ()`), parallel
+    /// to `type_params`; applied when an instantiation omits
+    /// the argument. Without it the parameter fell through
+    /// to the component config substitution of the same name
+    /// (PacketBeat<Bits<FROM>> param encoded as config P).
+    type_defaults: Vec<Option<syn::Type>>,
     const_params: Vec<String>,
+    const_defaults: Vec<Option<syn::Expr>>,
     fields: Vec<(String, syn::Type)>,
     tuple_fields: Option<Vec<syn::Type>>,
 }
@@ -1057,7 +1070,9 @@ struct StructDef {
 #[derive(Clone)]
 struct EnumDef {
     type_params: Vec<String>,
+    type_defaults: Vec<Option<syn::Type>>,
     const_params: Vec<String>,
+    const_defaults: Vec<Option<syn::Expr>>,
     variants: Vec<(String, Vec<syn::Type>)>,
     /// Struct-variant field names, parallel to variants.
     variant_fields: Vec<Vec<Option<String>>>,
@@ -1106,6 +1121,21 @@ fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
     (tys, consts)
 }
 
+fn generic_defaults(
+    g: &syn::Generics,
+) -> (Vec<Option<syn::Type>>, Vec<Option<syn::Expr>>) {
+    let mut tys = Vec::new();
+    let mut consts = Vec::new();
+    for p in &g.params {
+        match p {
+            syn::GenericParam::Type(t) => tys.push(t.default.clone()),
+            syn::GenericParam::Const(c) => consts.push(c.default.clone()),
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
+    (tys, consts)
+}
+
 fn raw_generic_params(g: &syn::Generics) -> Vec<(String, String)> {
     g.params
         .iter()
@@ -1141,6 +1171,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     ),
                     syn::Fields::Unit => (Vec::new(), None),
                 };
+                let (td, cd) = generic_defaults(&s.generics);
                 world.raw_structs.push(RawStructDef {
                     name: s.ident.to_string(),
                     params: raw_generic_params(&s.generics),
@@ -1163,10 +1194,20 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         ),
                         _ => None,
                     },
+                    type_defaults: td
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_type))
+                        .collect(),
+                    const_defaults: cd
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_expr))
+                        .collect(),
                 });
                 world.structs.entry(s.ident.to_string()).or_insert(StructDef {
                     type_params: tp,
+                    type_defaults: td,
                     const_params: cp,
+                    const_defaults: cd,
                     fields,
                     tuple_fields,
                 });
@@ -1204,6 +1245,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         syn::Fields::Unit => Vec::new(),
                     })
                     .collect();
+                let (td, cd) = generic_defaults(&e.generics);
                 world.raw_enums.push(RawEnumDef {
                     name: e.ident.to_string(),
                     params: raw_generic_params(&e.generics),
@@ -1227,10 +1269,20 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                             (v.ident.to_string(), ts)
                         })
                         .collect(),
+                    type_defaults: td
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_type))
+                        .collect(),
+                    const_defaults: cd
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_expr))
+                        .collect(),
                 });
                 world.enums.entry(e.ident.to_string()).or_insert(EnumDef {
                     type_params: tp,
+                    type_defaults: td,
                     const_params: cp,
+                    const_defaults: cd,
                     variants,
                     variant_fields,
                 });
@@ -1552,6 +1604,15 @@ fn resolve_ty(
                     _ => None,
                 })
                 .collect();
+            // A bare path (struct literal) infers its
+            // parameters from field values via the ambient
+            // substitution; declared defaults apply only to
+            // an angle-bracketed instantiation that omits
+            // trailing arguments.
+            let has_angle = matches!(
+                seg.arguments,
+                syn::PathArguments::AngleBracketed(_)
+            );
             let int_ty = |width: u32, signed: bool| Ty::Int {
                 width,
                 signed,
@@ -1608,11 +1669,33 @@ fn resolve_ty(
                             if let Some(t) = type_args.get(i) {
                                 sub.types
                                     .insert(tp.clone(), resolve_ty(t, cfg, subst, world)?);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.type_defaults.get(i) {
+                                // Omitted argument with a
+                                // declared default: the default
+                                // wins over any same-named
+                                // component config parameter.
+                                // Resolved against `sub` so a
+                                // default may name earlier
+                                // parameters.
+                                let d = d.clone();
+                                let v = resolve_ty(&d, cfg, &sub, world)?;
+                                sub.types.insert(tp.clone(), v);
+                                }
                             }
                         }
                         for (i, cp) in def.const_params.iter().enumerate() {
                             if let Some(v) = const_args.get(i) {
                                 sub.consts.insert(cp.clone(), *v);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.const_defaults.get(i) {
+                                let d = d.clone();
+                                if let Ok(v) =
+                                    const_eval_int(&d, cfg, &sub, world)
+                                {
+                                    sub.consts.insert(cp.clone(), v);
+                                }
+                                }
                             }
                         }
                         if let Some(tfs) = &def.tuple_fields {
@@ -1637,11 +1720,33 @@ fn resolve_ty(
                             if let Some(t) = type_args.get(i) {
                                 sub.types
                                     .insert(tp.clone(), resolve_ty(t, cfg, subst, world)?);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.type_defaults.get(i) {
+                                // Omitted argument with a
+                                // declared default: the default
+                                // wins over any same-named
+                                // component config parameter.
+                                // Resolved against `sub` so a
+                                // default may name earlier
+                                // parameters.
+                                let d = d.clone();
+                                let v = resolve_ty(&d, cfg, &sub, world)?;
+                                sub.types.insert(tp.clone(), v);
+                                }
                             }
                         }
                         for (i, cp) in def.const_params.iter().enumerate() {
                             if let Some(v) = const_args.get(i) {
                                 sub.consts.insert(cp.clone(), *v);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.const_defaults.get(i) {
+                                let d = d.clone();
+                                if let Ok(v) =
+                                    const_eval_int(&d, cfg, &sub, world)
+                                {
+                                    sub.consts.insert(cp.clone(), v);
+                                }
+                                }
                             }
                         }
                         let variants = def
@@ -10494,21 +10599,22 @@ impl<'a> Lower<'a> {
         let syn::Expr::Binary(b) = strip(&w.cond) else {
             return None;
         };
-        let (kname, limit_e, increasing) = match (&b.op, strip(&b.left), strip(&b.right)) {
-            (syn::BinOp::Lt(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, true)
-            }
-            (syn::BinOp::Le(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, true)
-            }
-            (syn::BinOp::Gt(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, false)
-            }
-            (syn::BinOp::Ge(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, false)
-            }
-            _ => return None,
-        };
+        let (kname, limit_e, increasing, inclusive) =
+            match (&b.op, strip(&b.left), strip(&b.right)) {
+                (syn::BinOp::Lt(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, true, false)
+                }
+                (syn::BinOp::Le(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, true, true)
+                }
+                (syn::BinOp::Gt(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, false, false)
+                }
+                (syn::BinOp::Ge(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, false, true)
+                }
+                _ => return None,
+            };
         let limit_name = match strip(limit_e) {
             syn::Expr::Path(p) => {
                 Some(p.path.segments.last()?.ident.to_string())
@@ -10717,11 +10823,28 @@ impl<'a> Lower<'a> {
         };
         match (limit_bounds, init_bounds) {
             (Some((ll, lu)), Some((il, iu))) if !limit_mutated => {
+                // Exact worst-case trip count: k starts in
+                // [il, iu] (increasing) against a limit in
+                // [ll, lu]; every non-final iteration runs
+                // the direct increment (a break/return ends
+                // the loop, continue is refused by the scan),
+                // so iteration-start values are spaced by
+                // `step` from the entry value. Exclusive
+                // limit: ceil(span/step) starts below it;
+                // inclusive: floor(span/step)+1. The former
+                // span/step+2 slack encoded provably dead
+                // extra iterations (ArbiterCL: 7 caller sites
+                // for a 4-trip loop, against 4 SV sites).
                 let span = if increasing { lu - il } else { iu - ll };
-                if span < 0 {
-                    return Some((1, true));
+                if span < 0 || (span == 0 && !inclusive) {
+                    return Some((0, true));
                 }
-                Some(((span / step) as usize + 2, true))
+                let trips = if inclusive {
+                    span / step + 1
+                } else {
+                    (span + step - 1) / step
+                };
+                Some((trips as usize, true))
             }
             _ => Some((64, false)),
         }
@@ -10735,6 +10858,7 @@ impl<'a> Lower<'a> {
         }
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         let mut symbolic_iters = 0usize;
+        let mut total_iters = 0usize;
         // Data-dependent loop completed via the bounded-unroll
         // loop-bound obligation below (fault-on-exceed form,
         // mirroring the auto-synth bounded-unroll rung): the
@@ -10742,6 +10866,14 @@ impl<'a> Lower<'a> {
         // refuses by name.
         let mut data_bound_obligation = false;
         for _ in 0..256 {
+            // Proven counter bound is a total trip count:
+            // iterations past it are dead by the bound
+            // derivation, concrete and symbolic alike.
+            if let Some((bound, true)) = counter_bound {
+                if total_iters >= bound {
+                    break;
+                }
+            }
             let eff = Expr::and(vec![
                 cond.clone(),
                 self.loop_flags.last().unwrap().0.clone().not(),
@@ -10761,6 +10893,7 @@ impl<'a> Lower<'a> {
             match self.const_eval_cond(&loop_cond, cond) {
                 Some(false) => break,
                 Some(true) => {
+                    total_iters += 1;
                     for (name, v) in binds {
                         self.define_local(&name, v, &eff);
                     }
@@ -10822,6 +10955,7 @@ impl<'a> Lower<'a> {
                         data_bound_obligation = true;
                         break;
                     }
+                    total_iters += 1;
                     let iter_cond = Expr::and(vec![eff, loop_cond]);
                     for (name, v) in binds {
                         self.define_local(&name, v, &iter_cond);

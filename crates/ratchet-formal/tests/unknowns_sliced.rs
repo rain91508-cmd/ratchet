@@ -411,6 +411,88 @@ fn fpdivsqrt_invariant() -> Expr {
     ]).collect())
 }
 
+/// PacketFifoCL corpus-point invariant (PAYLOAD_DEPTH=4,
+/// PARAM_DEPTH=2, BUFFERED=false): FIFO head/tail/level
+/// relations, occupied-entry Poison init (offset as
+/// (i + depth - head) % depth; BV subtraction wrap residue
+/// mod 3 is nonzero), unbuffered output registers never
+/// loading, pending accepted beat riding a non-full FIFO.
+/// Per-clause step preservation pair-required in
+/// `unknowns_c3_refused_class_invariant`.
+fn packet_fifo_invariant() -> Expr {
+    let bv = |n: &str| Expr::bv_var(n, 32);
+    let lit = |v: u128| Expr::bv(v, 32);
+    let mut parts = vec![
+        Expr::ult(bv("pay_head"), lit(4)),
+        Expr::ult(bv("pay_tail"), lit(4)),
+        Expr::ule(bv("pay_level"), lit(4)),
+        Expr::eq(
+            bv("pay_tail"),
+            Expr::urem(Expr::add(bv("pay_head"), bv("pay_level")), lit(4)),
+        ),
+        Expr::ult(bv("param_head"), lit(3)),
+        Expr::ult(bv("param_tail"), lit(3)),
+        Expr::ule(bv("param_level"), lit(3)),
+        Expr::eq(
+            bv("param_tail"),
+            Expr::urem(Expr::add(bv("param_head"), bv("param_level")), lit(3)),
+        ),
+        Expr::bool_var("pay_out_valid").not(),
+        Expr::bool_var("param_out_valid").not(),
+        Expr::bool_var("pay_out_data.init").not(),
+        Expr::bool_var("param_out_data.init").not(),
+        Expr::implies(
+            Expr::bool_var("taken.valid"),
+            Expr::ugt(bv("pay_level"), lit(0)),
+        ),
+        Expr::implies(
+            Expr::bool_var("taken_last.valid"),
+            Expr::bool_var("taken.valid"),
+        ),
+        Expr::implies(
+            Expr::bool_var("in_req.valid"),
+            Expr::ult(bv("pay_level"), lit(4)),
+        ),
+        Expr::implies(
+            Expr::and(vec![
+                Expr::bool_var("in_req.valid"),
+                Expr::bool_var("in_req.payload.last"),
+            ]),
+            Expr::ult(bv("param_level"), lit(3)),
+        ),
+        Expr::implies(
+            Expr::bool_var("taken_last.valid"),
+            Expr::ugt(bv("param_level"), lit(0)),
+        ),
+    ];
+    for i in 0..4u128 {
+        let off = Expr::urem(
+            Expr::sub(Expr::add(lit(i), lit(4)), bv("pay_head")),
+            lit(4),
+        );
+        parts.push(Expr::implies(
+            Expr::ult(off, bv("pay_level")),
+            Expr::bool_var(format!("pay_data.init[{i}]")),
+        ));
+    }
+    for i in 0..3u128 {
+        let off = Expr::urem(
+            Expr::sub(Expr::add(lit(i), lit(3)), bv("param_head")),
+            lit(3),
+        );
+        let init = if i < 2 {
+            format!("param_data.init[{i}]")
+        } else {
+            "param_extra.init".to_string()
+        };
+        parts.push(Expr::implies(
+            Expr::ult(off, bv("param_level")),
+            Expr::bool_var(init),
+        ));
+    }
+    Expr::and(parts)
+}
+
 fn invariant_for(name: &str) -> Option<Expr> {
     match name {
         "SeqPlruCL" => {
@@ -474,6 +556,23 @@ fn invariant_for(name: &str) -> Option<Expr> {
         // `fpdivsqrt_invariant`); the miter assumes it at
         // $initstate and asserts it thereafter.
         "FpDivSqrtCL" => Some(fpdivsqrt_invariant()),
+        // Refused-class attack (2026-12-25) invariants,
+        // mirroring tests/c3.rs `invariant_for`.
+        "DownConverterCL" => Some(Expr::and(vec![
+            Expr::ule(Expr::bv_var("mux", 32), Expr::bv(1, 32)),
+            Expr::implies(
+                Expr::bool_var("taken.valid"),
+                Expr::bool_var("in_req.valid"),
+            ),
+        ])),
+        "UpConverterCL" => Some(Expr::and(vec![
+            Expr::ule(Expr::bv_var("demux", 32), Expr::bv(1, 32)),
+            Expr::implies(
+                Expr::bool_var("taken.valid"),
+                Expr::bool_var("strobe"),
+            ),
+        ])),
+        "PacketFifoCL" => Some(packet_fifo_invariant()),
         _ => None,
     }
 }
@@ -1752,6 +1851,124 @@ fn unknowns_c3_signdiv_census() {
     );
     println!("ExecuteCL signdiv bmc z3 {v} {:.1}s", t.as_secs_f64());
     assert_ne!(v, "FAIL", "ExecuteCL signdiv bmc FAIL\n{out}");
+}
+
+/// PacketFifoCL invariant per-clause step preservation,
+/// pair-required (the invariant the C3 miter assumes;
+/// without it correspondence prove FAILs both engines
+/// with basecase PASS).
+#[test]
+fn unknowns_c3_refused_class_invariant() {
+    if !solver_gate("unknowns_c3_refused_class_invariant") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("PacketFifoCL");
+    let inv = packet_fifo_invariant();
+    let full = Expr::and(vec![inv_of(&enc), inv.clone()]);
+    assert_init_holds("PacketFifoCL", &enc, &full);
+    let clauses = match &inv {
+        Expr::And(v) => v.clone(),
+        _ => vec![inv.clone()],
+    };
+    for (i, clause) in clauses.iter().enumerate() {
+        let p = enc.ts.prove_step_sliced(
+            &BTreeMap::new(),
+            &[full.clone()],
+            &[],
+            &[clause.clone()],
+        );
+        assert_unsat(&format!("PacketFifoCL step[clause {i}]"), &p);
+    }
+    // Negative control: dropping the pending-acceptance
+    // clauses makes the level bound non-inductive (SAT).
+    let weak = Expr::and(
+        clauses
+            .iter()
+            .filter(|c| {
+                !format!("{c:?}").contains("in_req.valid")
+            })
+            .cloned()
+            .collect(),
+    );
+    let weak_full = Expr::and(vec![inv_of(&enc), weak]);
+    let level = Expr::ule(Expr::bv_var("pay_level", 32), Expr::bv(4, 32));
+    let p = enc.ts.prove_step_sliced(
+        &BTreeMap::new(),
+        &[weak_full],
+        &[],
+        &[level],
+    );
+    assert_sat("PacketFifoCL weak-invariant level control", &p);
+}
+
+/// Refused-class C3 legs (2026-12-25), env-gated heavy:
+/// full miters for the six formerly refused components at
+/// the original 60 s/engine cap, prove depth 4 both
+/// engines + BMC depth 6 z3. Asserts no FAIL and
+/// DownConverterCL proven; PASS/UNKNOWN printed for the
+/// FORMAL_C3 addendum (load-sensitive Unknowns tabled,
+/// never green).
+#[test]
+fn unknowns_c3_refused_class() {
+    if std::env::var("RATCHET_FORMAL_C3REF").is_err() {
+        println!("SKIP unknowns_c3_refused_class (set RATCHET_FORMAL_C3REF=1)");
+        return;
+    }
+    for name in [
+        "ArbiterCL",
+        "UpConverterCL",
+        "DownConverterCL",
+        "PacketFifoCL",
+        "MultiplierCL",
+        "PacketDispatcherCL",
+    ] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        let mut verdicts = Vec::new();
+        for engine in ["z3", "cvc5"] {
+            let (v, t, out) = sby_run(
+                &format!("{name}-refused"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                engine,
+                60,
+            );
+            println!("{name} prove {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_ne!(v, "FAIL", "{name} prove {engine} FAIL\n{out}");
+            verdicts.push(v);
+        }
+        let (v, t, out) = sby_run(
+            &format!("{name}-refused"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            6,
+            "z3",
+            60,
+        );
+        println!("{name} bmc z3 {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{name} bmc FAIL\n{out}");
+        verdicts.push(v);
+        if name == "DownConverterCL" {
+            assert!(
+                verdicts.iter().all(|v| v == "PASS"),
+                "DownConverterCL must prove pair-required + BMC: {verdicts:?}"
+            );
+        }
+    }
 }
 
 /// Frontend selection for the Unknown-13 decomposition:

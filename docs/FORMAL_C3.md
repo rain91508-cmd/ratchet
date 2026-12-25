@@ -1032,6 +1032,115 @@ prove-only 2, z3-only 1, harness-only 1, miter-refused
 5, SV-emission-refused 4, encode-refused 0; total 60.
 Original tables unrewritten.
 
+## Refused-class attack addendum (2026-12-25)
+
+The miter-refused 5 and SV-emission-refused 4 were
+attacked component by component. Six refusals were
+formal-layer gaps and are closed; three are deliberate
+D1 testbench shapes and stand.
+
+Diagnoses and fixes:
+
+- **ArbiterCL (site-count)**: encoder defect. The
+  counter-loop trip bound carried +2 slack and capped
+  symbolic iterations only, encoding 7 caller sites for
+  the 4-trip arbitration loop against 4 SV sites. The
+  bound is now the exact worst-case trip count
+  (exclusive limit ceil(span/step), inclusive
+  floor(span/step)+1) and caps total iterations. Sites
+  7 -> 4, step 94 -> 67.
+- **UpConverterCL / DownConverterCL (param leaf)**:
+  encoder defect. `PacketBeat<Bits<FROM>>` omits `P`,
+  whose declared default is `()`; the encoder dropped
+  defaults and substituted the same-named component
+  config parameter `P = u64`, encoding a spurious
+  64-bit param state leaf with no SV version signal.
+  Declared type/const generic defaults are now recorded
+  and applied to angle-bracketed instantiations that
+  omit trailing arguments (bare struct literals still
+  infer from field values). State leaves 14 -> 13 /
+  9 -> 8, step 70 -> 67 / 68 -> 64.
+- **PacketFifoCL (plain uninit)**: refinement guard
+  defect. Poison sub-leaves (`pay_data[0].first`) looked
+  up a non-existent init leaf (`pay_data.init[0].first`)
+  and refused as plain uninit. The guard now derives
+  the Poison field's init leaf structurally
+  (`pay_data.init[0]`, `pay_out_data.init`). With the
+  corpus-point invariant (FIFO head/tail/level
+  relations, occupied-entry init, unbuffered output
+  registers never loading, pending accepted beat riding
+  a non-full FIFO; per-clause step preservation
+  pair-required in `unknowns_c3_refused_class_invariant`,
+  weak-invariant negative control SAT) correspondence
+  is inductive. Without the invariant prove FAILs both
+  engines with basecase PASS (invariant gap, not a
+  divergence). Note the occupied-offset form
+  `(i + depth - head) % depth`: BV subtraction wrap
+  residue mod 3 is nonzero, so `(i - head) % 3` is the
+  wrong offset at depth 3.
+- **MultiplierCL (sign-extend)**: already closed by the
+  signed-division spelling fix; miter builds, legs
+  Unknown at cap under parallel load.
+- **PacketDispatcherCL (SV emission)**: corpus
+  specialization gap. Family callees `deq`/`peek`
+  present per output (N = 4); the emitter cannot derive
+  a family-callee length from the const parameter, so
+  `field_len("deq", 4)` / `field_len("peek", 4)` are now
+  part of the corpus specialization. Encoding unchanged
+  (transition-system hash identical).
+- **SinkCL / RetireSinkCL / TopPipelineCL (SV
+  emission)**: deliberate D1. Sink and retire sink are
+  testbench-shaped and unmarked (not synth); the top
+  holds the sink as a child. Refusal by name stands;
+  marking them synth is a stdlib design decision, not
+  a formal-layer gap.
+
+Encoding census diff (reverify census, before/after):
+transition systems change for exactly ArbiterCL,
+UpConverterCL, DownConverterCL, PacketArbiterCL
+(step 120 -> 108), PseudoLruCL (3999 -> 2757),
+TrueLruCL (8237 -> 3149), SeqPlruCL (6530 -> 4442),
+SetAssocLruCL (16850 -> 8801), SerDivCL (235 -> 223)
+and the StorageManager fixture (2580 -> 1108) -- dead
+counter-loop iterations removed, plus the two param
+leaves. Fifteen further components change only in the
+recorded loop-bound census text (transition system
+identical); 36 of 61 census lines are byte-identical.
+Lean corpus regenerated (9 modules + traces).
+
+Refinement legs at the original 60 s/engine cap, prove
+depth 4, BMC depth 6, under heavy parallel load
+(load 40-180; Unknowns are load-sensitive and tabled,
+never green; env-gated `RATCHET_FORMAL_C3REF=1` in
+`unknowns_c3_refused_class`, miter-build gate always-on
+in `c3_g2_refinement_refusals`):
+
+| component | prove z3 | prove cvc5 | BMC z3 | class |
+|---|---|---|---|---|
+| DownConverterCL | PASS 21 s | PASS 53 s | PASS 28 s | **proven** |
+| ArbiterCL | PASS 37 s | PASS 23 s | Unknown | prove-only |
+| UpConverterCL | PASS 6 s | Unknown | PASS 21 s | z3-only |
+| PacketDispatcherCL | PASS 10 s | Unknown | PASS 30 s | z3-only |
+| PacketFifoCL | PASS 58 s | Unknown | PASS 37 s | z3-only |
+| MultiplierCL | Unknown | Unknown | Unknown | Unknown |
+
+Coverage counts move: proven 34 -> 35, prove-only
+2 -> 3, z3-only 1 -> 4, Unknown 13 -> 14,
+miter-refused 5 -> 0, SV-emission-refused 4 -> 3,
+harness-only 1, encode-refused 0; total 60. Original
+tables unrewritten.
+
+Merge note (same day): the Lean scanner type-resolution
+mirror now carries declared generic defaults in the raw
+inventory and applies them exactly as the encoder does
+(angle-bracketed instantiations only; defaults resolved
+against earlier parameters; const defaults
+const-evaluated, failure binds nothing), with a
+defaults fixture in `resolve_ty_decisions` and the
+scanner corpus regenerated. Without this the mirror
+refused Up/DownConverterCL payloads the encoder now
+resolves.
+
 ## Unknown-13 decomposition addendum (2026-12-25)
 
 Decomposition of the 13 Unknowns by axis, harness
