@@ -57,6 +57,13 @@ pub enum Expr {
     /// as arguments, so substitution/renaming/projection
     /// classification see them through the argument list.
     App(String, Vec<Expr>, Sort),
+    /// Unbounded quantification: `(forall ((x Sort) ..) body)`.
+    /// Body is Bool; bound variables shadow free variables of
+    /// the same name inside the body (rename/subst/free_vars
+    /// are binder-aware, subst is capture-avoiding).
+    Forall(Vec<(String, Sort)>, Box<Expr>),
+    /// Unbounded existential, same binder discipline.
+    Exists(Vec<(String, Sort)>, Box<Expr>),
 }
 
 /// One named spec definition (Tier 2 formal object): a
@@ -70,6 +77,10 @@ pub struct FunDef {
     pub name: String,
     pub params: Vec<(String, Sort)>,
     pub body: Expr,
+    /// Self-recursive definition: emitted `define-fun-rec`,
+    /// the body may apply `name` to itself. Mutual recursion
+    /// is refused by name at query emission.
+    pub recursive: bool,
 }
 
 impl FunDef {
@@ -88,6 +99,53 @@ impl FunDef {
     }
 }
 
+/// Capture-avoiding substitution under a quantifier binder:
+/// bound names are removed from the map, and a binder whose
+/// name occurs free in a substituted value is alpha-renamed
+/// to a fresh `name__q<N>` first.
+fn subst_binder(
+    binders: &[(String, Sort)],
+    body: &Expr,
+    map: &BTreeMap<String, Expr>,
+) -> (Vec<(String, Sort)>, Expr) {
+    let mut inner: BTreeMap<String, Expr> = map
+        .iter()
+        .filter(|(k, _)| !binders.iter().any(|(n, _)| n == *k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut value_free: BTreeMap<String, Sort> = BTreeMap::new();
+    for v in inner.values() {
+        v.free_vars(&mut value_free);
+    }
+    let mut body = body.clone();
+    let mut out_binders = Vec::new();
+    for (name, sort) in binders {
+        if value_free.contains_key(name) {
+            let mut k = 0usize;
+            let fresh = loop {
+                let cand = format!("{name}__q{k}");
+                let mut bf = BTreeMap::new();
+                body.free_vars(&mut bf);
+                if !bf.contains_key(&cand)
+                    && !value_free.contains_key(&cand)
+                    && !binders.iter().any(|(n, _)| n == &cand)
+                {
+                    break cand;
+                }
+                k += 1;
+            };
+            let rename_map: BTreeMap<String, Expr> =
+                [(name.clone(), Expr::var(fresh.clone(), *sort))].into();
+            body = body.subst(&rename_map);
+            out_binders.push((fresh, *sort));
+        } else {
+            out_binders.push((name.clone(), *sort));
+        }
+    }
+    let _ = &mut inner;
+    (out_binders, body.subst(&inner))
+}
+
 impl Expr {
     pub fn sort(&self) -> Sort {
         match self {
@@ -102,6 +160,7 @@ impl Expr {
             | Expr::Eq(..)
             | Expr::BvCmp(..) => Sort::Bool,
             Expr::App(_, _, s) => *s,
+            Expr::Forall(..) | Expr::Exists(..) => Sort::Bool,
             Expr::Ite(_, a, _) => a.sort(),
             Expr::BvBin(_, a, _) => a.sort(),
             Expr::BvNot(a) | Expr::BvNeg(a) => a.sort(),
@@ -131,6 +190,36 @@ impl Expr {
     }
     pub fn int_var(name: impl Into<String>) -> Expr {
         Expr::var(name, Sort::Int)
+    }
+    pub fn forall(binders: Vec<(String, Sort)>, body: Expr) -> Expr {
+        assert_eq!(body.sort(), Sort::Bool, "forall body must be bool");
+        assert!(!binders.is_empty(), "forall needs a binder");
+        Expr::Forall(binders, Box::new(body))
+    }
+    pub fn exists(binders: Vec<(String, Sort)>, body: Expr) -> Expr {
+        assert_eq!(body.sort(), Sort::Bool, "exists body must be bool");
+        assert!(!binders.is_empty(), "exists needs a binder");
+        Expr::Exists(binders, Box::new(body))
+    }
+    /// Does this expression contain an unbounded quantifier?
+    pub fn has_quantifier(&self) -> bool {
+        match self {
+            Expr::Forall(..) | Expr::Exists(..) => true,
+            Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a)
+            | Expr::ZExt(a, _) | Expr::SExt(a, _) | Expr::Extract(a, ..) => {
+                a.has_quantifier()
+            }
+            Expr::And(v) | Expr::Or(v) => v.iter().any(|e| e.has_quantifier()),
+            Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b) | Expr::Concat(a, b) => {
+                a.has_quantifier() || b.has_quantifier()
+            }
+            Expr::Ite(c, a, b) => {
+                c.has_quantifier() || a.has_quantifier() || b.has_quantifier()
+            }
+            Expr::App(_, args, _) => args.iter().any(|e| e.has_quantifier()),
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => false,
+        }
     }
     pub fn not(self) -> Expr {
         assert_eq!(self.sort(), Sort::Bool);
@@ -416,37 +505,56 @@ impl Expr {
     }
     /// Rename variables through `f` (used for cycle unrolling).
     pub fn rename(&self, f: &dyn Fn(&str) -> String) -> Expr {
+        self.rename_bound(f, &[])
+    }
+    fn rename_bound(&self, f: &dyn Fn(&str) -> String, bound: &[String]) -> Expr {
         match self {
-            Expr::Var(n, s) => Expr::Var(f(n), *s),
-            Expr::Bool(_) | Expr::Bv(..) => self.clone(),
-            Expr::Not(a) => Expr::Not(Box::new(a.rename(f))),
-            Expr::And(v) => Expr::And(v.iter().map(|e| e.rename(f)).collect()),
-            Expr::Or(v) => Expr::Or(v.iter().map(|e| e.rename(f)).collect()),
-            Expr::Implies(a, b) => {
-                Expr::Implies(Box::new(a.rename(f)), Box::new(b.rename(f)))
+            Expr::Var(n, s) => {
+                if bound.iter().any(|b| b == n) {
+                    self.clone()
+                } else {
+                    Expr::Var(f(n), *s)
+                }
             }
-            Expr::Eq(a, b) => Expr::Eq(Box::new(a.rename(f)), Box::new(b.rename(f))),
+            Expr::Bool(_) | Expr::Bv(..) => self.clone(),
+            Expr::Not(a) => Expr::Not(Box::new(a.rename_bound(f, bound))),
+            Expr::And(v) => Expr::And(v.iter().map(|e| e.rename_bound(f, bound)).collect()),
+            Expr::Or(v) => Expr::Or(v.iter().map(|e| e.rename_bound(f, bound)).collect()),
+            Expr::Implies(a, b) => {
+                Expr::Implies(Box::new(a.rename_bound(f, bound)), Box::new(b.rename_bound(f, bound)))
+            }
+            Expr::Eq(a, b) => Expr::Eq(Box::new(a.rename_bound(f, bound)), Box::new(b.rename_bound(f, bound))),
             Expr::Ite(c, a, b) => Expr::Ite(
-                Box::new(c.rename(f)),
-                Box::new(a.rename(f)),
-                Box::new(b.rename(f)),
+                Box::new(c.rename_bound(f, bound)),
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
             ),
             Expr::BvBin(op, a, b) => {
-                Expr::BvBin(op, Box::new(a.rename(f)), Box::new(b.rename(f)))
+                Expr::BvBin(op, Box::new(a.rename_bound(f, bound)), Box::new(b.rename_bound(f, bound)))
             }
             Expr::BvCmp(op, a, b) => {
-                Expr::BvCmp(op, Box::new(a.rename(f)), Box::new(b.rename(f)))
+                Expr::BvCmp(op, Box::new(a.rename_bound(f, bound)), Box::new(b.rename_bound(f, bound)))
             }
-            Expr::BvNot(a) => Expr::BvNot(Box::new(a.rename(f))),
-            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.rename(f))),
-            Expr::ZExt(a, w) => Expr::ZExt(Box::new(a.rename(f)), *w),
-            Expr::SExt(a, w) => Expr::SExt(Box::new(a.rename(f)), *w),
-            Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.rename(f)), *hi, *lo),
+            Expr::BvNot(a) => Expr::BvNot(Box::new(a.rename_bound(f, bound))),
+            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.rename_bound(f, bound))),
+            Expr::ZExt(a, w) => Expr::ZExt(Box::new(a.rename_bound(f, bound)), *w),
+            Expr::SExt(a, w) => Expr::SExt(Box::new(a.rename_bound(f, bound)), *w),
+            Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.rename_bound(f, bound)), *hi, *lo),
             Expr::Concat(a, b) => {
-                Expr::Concat(Box::new(a.rename(f)), Box::new(b.rename(f)))
+                Expr::Concat(Box::new(a.rename_bound(f, bound)), Box::new(b.rename_bound(f, bound)))
             }
             Expr::App(name, args, s) => {
-                Expr::App(name.clone(), args.iter().map(|a| a.rename(f)).collect(), *s)
+                Expr::App(name.clone(), args.iter().map(|a| a.rename_bound(f, bound)).collect(), *s)
+            }
+            Expr::Forall(binders, body) => {
+                let mut inner: Vec<String> = bound.to_vec();
+                inner.extend(binders.iter().map(|(n, _)| n.clone()));
+                Expr::Forall(binders.clone(), Box::new(body.rename_bound(f, &inner)))
+            }
+            Expr::Exists(binders, body) => {
+                let mut inner: Vec<String> = bound.to_vec();
+                inner.extend(binders.iter().map(|(n, _)| n.clone()));
+                Expr::Exists(binders.clone(), Box::new(body.rename_bound(f, &inner)))
             }
         }
     }
@@ -479,6 +587,14 @@ impl Expr {
             }
             Expr::App(name, args, s) => {
                 Expr::App(name.clone(), args.iter().map(|a| a.subst(map)).collect(), *s)
+            }
+            Expr::Forall(binders, body) => {
+                let (binders, body) = subst_binder(binders, body, map);
+                Expr::Forall(binders, Box::new(body))
+            }
+            Expr::Exists(binders, body) => {
+                let (binders, body) = subst_binder(binders, body, map);
+                Expr::Exists(binders, Box::new(body))
             }
         }
     }
@@ -622,6 +738,22 @@ impl Expr {
                 args.iter().map(|e| e.simplify(map)).collect(),
                 *s,
             ),
+            Expr::Forall(binders, body) => {
+                let inner: BTreeMap<String, Expr> = map
+                    .iter()
+                    .filter(|(k, _)| !binders.iter().any(|(n, _)| n == *k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                Expr::Forall(binders.clone(), Box::new(body.simplify(&inner)))
+            }
+            Expr::Exists(binders, body) => {
+                let inner: BTreeMap<String, Expr> = map
+                    .iter()
+                    .filter(|(k, _)| !binders.iter().any(|(n, _)| n == *k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                Expr::Exists(binders.clone(), Box::new(body.simplify(&inner)))
+            }
         }
     }
     /// Spec application names referenced by this expression.
@@ -655,6 +787,7 @@ impl Expr {
                 a.app_names(out);
                 b.app_names(out);
             }
+            Expr::Forall(_, body) | Expr::Exists(_, body) => body.app_names(out),
             Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
         }
     }
@@ -669,6 +802,10 @@ impl Expr {
                 let def = defs
                     .get(name)
                     .unwrap_or_else(|| panic!("expand_apps: no definition for `{name}`"));
+                assert!(
+                    !def.recursive,
+                    "expand_apps: recursive spec `{name}` has no finite expansion (named refusal; discharge via define-fun-rec)"
+                );
                 assert_eq!(
                     def.params.len(),
                     args.len(),
@@ -715,6 +852,12 @@ impl Expr {
                 Box::new(a.expand_apps(defs)),
                 Box::new(b.expand_apps(defs)),
             ),
+            Expr::Forall(binders, body) => {
+                Expr::Forall(binders.clone(), Box::new(body.expand_apps(defs)))
+            }
+            Expr::Exists(binders, body) => {
+                Expr::Exists(binders.clone(), Box::new(body.expand_apps(defs)))
+            }
             Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => self.clone(),
         }
     }
@@ -746,6 +889,14 @@ impl Expr {
                 for a in args {
                     a.free_vars(out);
                 }
+            }
+            Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                let mut inner = BTreeMap::new();
+                body.free_vars(&mut inner);
+                for (n, _) in binders {
+                    inner.remove(n);
+                }
+                out.extend(inner);
             }
         }
     }
@@ -959,6 +1110,9 @@ impl Expr {
             Expr::App(name, _, _) => {
                 panic!("eval: spec application `{name}` has no definition in concrete evaluation (expand_apps first)")
             }
+            Expr::Forall(..) | Expr::Exists(..) => {
+                panic!("eval: unbounded quantifier is not concretely evaluable (named refusal; SMT/Lean discharge only)")
+            }
             Expr::Concat(a, b) => {
                 let bw = match b.sort() {
                     Sort::Bv(w) => w,
@@ -1084,6 +1238,27 @@ impl Expr {
                     }
                     out.push(')');
                 }
+            }
+            Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                out.push_str(if matches!(self, Expr::Forall(..)) {
+                    "(forall ("
+                } else {
+                    "(exists ("
+                });
+                for (i, (name, sort)) in binders.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let sort_s = match sort {
+                        Sort::Bool => "Bool".to_string(),
+                        Sort::Bv(w) => format!("(_ BitVec {w})"),
+                        Sort::Int => "Int".to_string(),
+                    };
+                    out.push_str(&format!("({} {sort_s})", smt_name(name)));
+                }
+                out.push_str(") ");
+                body.write_smt(out);
+                out.push(')');
             }
             Expr::Concat(a, b) => {
                 out.push_str("(concat ");
@@ -1247,6 +1422,16 @@ impl Query {
                         scan(a, has_int, has_bv, nonlin);
                     }
                 }
+                Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                    for (_, sort) in binders {
+                        match sort {
+                            Sort::Int => *has_int = true,
+                            Sort::Bv(_) => *has_bv = true,
+                            Sort::Bool => {}
+                        }
+                    }
+                    scan(body, has_int, has_bv, nonlin);
+                }
                 Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
             }
         }
@@ -1267,12 +1452,25 @@ impl Query {
         // Batch occupancy is Int-sorted (count-like state) while
         // payload/width state stays BV; mixed queries need the
         // combined logic (both solvers accept it).
-        let logic = match (has_int, has_bv, nonlin) {
+        let quantified = self.asserts.iter().any(|a| a.has_quantifier())
+            || self
+                .defs
+                .iter()
+                .any(|d| d.recursive || d.body.has_quantifier());
+        // Unbounded quantification / recursive definitions
+        // leave the QF logics; ALL is the honest name (both
+        // pair engines accept it; capability probe gates
+        // engines that do not).
+        let logic = if quantified {
+            "ALL"
+        } else {
+            match (has_int, has_bv, nonlin) {
             (true, true, true) => "QF_AUFBVNIA",
             (true, true, false) => "QF_AUFBVLIA",
             (true, false, true) => "QF_NIA",
             (true, false, false) => "QF_LIA",
-            _ => "QF_BV",
+                _ => "QF_BV",
+            }
         };
         let mut s = format!("(set-logic {logic})\n");
         for (name, sort) in &vars {
@@ -1303,9 +1501,10 @@ impl Query {
             pending.retain(|d| {
                 let mut deps = Vec::new();
                 d.body.app_names(&mut deps);
-                if deps
-                    .iter()
-                    .all(|n| ordered.iter().any(|o| &o.name == n))
+                if deps.iter().all(|n| {
+                    ordered.iter().any(|o| &o.name == n)
+                        || (d.recursive && n == &d.name)
+                })
                 {
                     ordered.push(d);
                     false
@@ -1315,7 +1514,7 @@ impl Query {
             });
             assert!(
                 pending.len() < before,
-                "query: cyclic spec definitions {:?} (encoder bug)",
+                "query: cyclic/mutually-recursive spec definitions {:?} (mutual recursion refused by name; only self-recursive define-fun-rec is in fragment)",
                 pending.iter().map(|d| &d.name).collect::<Vec<_>>()
             );
         }
@@ -1340,7 +1539,8 @@ impl Query {
                 Sort::Int => "Int".to_string(),
             };
             s.push_str(&format!(
-                "(define-fun {} ({}) {ret_s} {})\n",
+                "({} {} ({}) {ret_s} {})\n",
+                if d.recursive { "define-fun-rec" } else { "define-fun" },
                 smt_name(&d.name),
                 params.join(" "),
                 d.body.to_smt()
@@ -1413,6 +1613,11 @@ impl Solver {
     }
     pub fn bitwuzla() -> Solver {
         crate::solver::EngineConfig::new(crate::solver::EngineKind::Bitwuzla)
+            .solver(Duration::from_secs(120))
+            .with_env_timeout()
+    }
+    pub fn yices() -> Solver {
+        crate::solver::EngineConfig::new(crate::solver::EngineKind::Yices)
             .solver(Duration::from_secs(120))
             .with_env_timeout()
     }

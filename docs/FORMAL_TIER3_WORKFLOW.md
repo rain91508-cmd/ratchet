@@ -13,7 +13,7 @@ Every formal verdict names exactly one discharge class:
 
 | Class | Meaning | Trusted base |
 |---|---|---|
-| `smt` | SMT-LIB query, solver pair agreement | encoder, solver pair |
+| `smt` | SMT-LIB query, pair-required agreement (any two independent engines, ruling 2026-12-25; default z3+cvc5) | encoder, agreeing engines |
 | `lean` | Lean proof term, kernel-checked | Lean kernel, semantics encoding, listed axioms |
 | `axiom` | assumed, not discharged (`#[axiom]`) | the axiom itself, listed |
 | `lean+smt` | same contract discharged both ways, agreement recorded | union of both |

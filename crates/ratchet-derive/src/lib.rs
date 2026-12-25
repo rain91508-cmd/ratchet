@@ -10196,15 +10196,36 @@ impl SvaParser {
         }
     }
 
-    // prop := implication
+    // prop := seq (s_until|until prop)? | seq (|->||=>) prop
+    // Full LTL (2026-12-25): `busy s_until done`,
+    // `busy until done` (weak), prefix `s_eventually p`
+    // and `always p` (unbounded G) in unary().
     fn prop(&mut self) -> syn::Result<TokenStream2> {
         let lhs = self.seq_expr()?;
+        if self.peek_ident("s_until") || self.peek_ident("until") {
+            let strong = self.eat_ident("s_until");
+            if !strong {
+                self.expect_ident("until")?;
+            }
+            let rhs = self.prop()?;
+            return Ok(if strong {
+                quote!(::ratchet_formal::prop::Prop::StrongUntil(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                ))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::WeakUntil(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                ))
+            });
+        }
         // |-> / |=> : '|' '-' '>' or '|' '=' '>'
         if self.peek_punct('|') {
             let save = self.pos;
             self.pos += 1;
             if self.eat_punct('-') && self.eat_punct('>') {
-                let rhs = self.seq_expr()?;
+                let rhs = self.prop()?;
                 return Ok(quote!(::ratchet_formal::prop::Prop::Overlap(
                     Box::new(#lhs),
                     Box::new(#rhs)
@@ -10212,7 +10233,7 @@ impl SvaParser {
             }
             self.pos = save + 1;
             if self.eat_punct('=') && self.eat_punct('>') {
-                let rhs = self.seq_expr()?;
+                let rhs = self.prop()?;
                 return Ok(quote!(::ratchet_formal::prop::Prop::NonOverlap(
                     Box::new(#lhs),
                     Box::new(#rhs)
@@ -10345,6 +10366,21 @@ impl SvaParser {
             let inner = self.unary()?;
             return Ok(quote!(::ratchet_formal::prop::Prop::Not(Box::new(#inner))));
         }
+        // Full-LTL prefixes: `s_eventually p`, `always p`
+        // (unbounded G; SVA `s_always` is bounded-range
+        // only and stays refused in this surface).
+        if self.eat_ident("s_eventually") {
+            let inner = self.unary()?;
+            return Ok(quote!(
+                ::ratchet_formal::prop::Prop::StrongEventually(Box::new(#inner))
+            ));
+        }
+        if self.eat_ident("always") {
+            let inner = self.unary()?;
+            return Ok(quote!(
+                ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
+            ));
+        }
         self.primary()
     }
     fn primary(&mut self) -> syn::Result<TokenStream2> {
@@ -10360,7 +10396,7 @@ impl SvaParser {
             };
             let skip = matches!(
                 first_ident.as_deref(),
-                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually")
+                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually" | "always")
             );
             if !skip {
                 if let Some(end) = self.scan_arith() {
@@ -10481,7 +10517,7 @@ impl SvaParser {
                 )))
             }
         };
-        if ["strong", "weak", "s_until", "until", "s_eventually"].contains(&name.as_str()) {
+        if ["strong", "weak", "s_always"].contains(&name.as_str()) {
             return Err(self.refused(&name));
         }
         if name == "true" || name == "false" {

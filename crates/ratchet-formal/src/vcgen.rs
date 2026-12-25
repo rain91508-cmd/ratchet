@@ -493,6 +493,32 @@ impl<'a> Emitter<'a> {
                     )),
                 }
             }
+            Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                let mut locals = self.locals.clone();
+                let mut binder_text = Vec::new();
+                for (name, sort) in binders {
+                    let ty = match sort {
+                        Sort::Bool => LeanTy::Bool,
+                        Sort::Int => LeanTy::Int,
+                        Sort::Bv(w) => LeanTy::BitVec(*w),
+                    };
+                    binder_text.push(format!("({name} : {})", ty.lean_name()));
+                    locals.insert(
+                        name.clone(),
+                        LeafBinding { term: name.clone(), ty },
+                    );
+                }
+                let inner = Emitter { cfg: self.cfg, locals };
+                let symbol = if matches!(e, Expr::Forall(..)) { "\u{2200}" } else { "\u{2203}" };
+                Ok((
+                    format!(
+                        "({symbol} {}, {})",
+                        binder_text.join(" "),
+                        inner.prop(body)?
+                    ),
+                    LeanTy::Prop,
+                ))
+            }
             Expr::App(name, args, _sort) => {
                 if let Some(qualified) = crate::leanspec::lean_spec_qualified(name) {
                     let binding = self.cfg.lean_specs.get(&qualified).ok_or_else(|| {
@@ -735,6 +761,12 @@ pub fn spec_def_to_lean(
     return_ty: LeanTy,
     cfg: &VcConfig,
 ) -> Result<String, String> {
+    if def.recursive {
+        return Err(format!(
+            "vcgen: recursive spec `{}` has no generated Lean definition (named refusal; reference a hand-written Lean definition via lean_spec(..), SMT side discharges via define-fun-rec)",
+            def.name
+        ));
+    }
     if param_tys.len() != def.params.len() {
         return Err(format!(
             "vcgen: spec `{}` arity {} vs param types {} (named refusal)",
@@ -822,6 +854,9 @@ fn collect_lean_specs(
             collect_lean_specs(c, cfg, out)?;
             collect_lean_specs(a, cfg, out)?;
             collect_lean_specs(b, cfg, out)
+        }
+        Expr::Forall(_, body) | Expr::Exists(_, body) => {
+            collect_lean_specs(body, cfg, out)
         }
         Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => Ok(()),
     }

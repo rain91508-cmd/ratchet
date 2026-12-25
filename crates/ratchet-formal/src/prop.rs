@@ -11,9 +11,21 @@
 //!   implication: `overlap(a, b)` (|->), `nonoverlap(a, b)` (|=>)
 //!   `disable_if(c, p)`, `always(p)` (bounded by the trace /
 //!     unroll depth)
-//! Refused loudly: unbounded ranges, goto/non-consecutive
-//! repetition, true liveness — there is no spelling for them,
-//! and unknown combinators are parse errors, never dropped.
+//!   full LTL (2026-12-25): `s_eventually(p)`, `s_always(p)`
+//!     (unbounded G; SVA spelling `always`, since SVA
+//!     `s_always` is bounded-range only), `s_until(a, b)`,
+//!     `weak_until(a, b)` (SVA `a until b`). Nesting is
+//!     unrestricted (`s_always(s_eventually(grant))` is
+//!     fairness). Finite-trace evaluation is three-valued:
+//!     a strong obligation not yet discharged at trace end
+//!     is undecided (None), never a pass. Monitor/SMT
+//!     compilation refuses liveness by name (no finite
+//!     window); discharge is by ranking function
+//!     (`crate::ltl`) or native SVA emission to an external
+//!     formal tool.
+//! Refused loudly: unbounded delay ranges, goto/non-
+//! consecutive repetition, and unknown combinators are
+//! parse errors, never dropped.
 //!
 //! Leaves are census-validated when a property is bound to a
 //! transition system (and at macro time by the attribute
@@ -145,6 +157,20 @@ pub enum Prop {
     NonOverlap(Box<Prop>, Box<Prop>),
     DisableIf(Box<Prop>, Box<Prop>),
     Always(Box<Prop>),
+    /// Full LTL: F p, strong (p must occur). SVA
+    /// `s_eventually p`.
+    StrongEventually(Box<Prop>),
+    /// Full LTL: G p, unbounded, nestable (unlike the
+    /// trace-bounded `Always`, which unwraps at top level
+    /// in monitor/SVA emission). SVA spelling `always p`
+    /// (SVA `s_always` requires a bounded range).
+    StrongAlways(Box<Prop>),
+    /// Full LTL: a U b, strong (b must occur, a until
+    /// then). SVA `a s_until b`.
+    StrongUntil(Box<Prop>, Box<Prop>),
+    /// Full LTL: a W b, weak until (a forever if b never
+    /// occurs). SVA `a until b`.
+    WeakUntil(Box<Prop>, Box<Prop>),
     /// $past(p): p at the previous cycle. Attempt cycles in
     /// BMC/monitor compilation must start at >= 1 when present.
     Past(Box<Prop>),
@@ -180,9 +206,13 @@ impl Prop {
             | Prop::DelayRange(_, _, p)
             | Prop::Eventually(_, p)
             | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
             | Prop::Past(p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
             Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b) => {
@@ -212,8 +242,39 @@ impl Prop {
             Prop::Overlap(a, b) => Some(a.window()?.max(b.window()?)),
             Prop::NonOverlap(a, b) => Some(a.window()?.max(b.window()? + 1)),
             Prop::DisableIf(c, p) => Some(c.window()?.max(p.window()?)),
-            Prop::Always(_) => None,
+            Prop::Always(_)
+            | Prop::StrongEventually(_)
+            | Prop::StrongAlways(_)
+            | Prop::StrongUntil(..)
+            | Prop::WeakUntil(..) => None,
             Prop::Past(p) => p.window(),
+        }
+    }
+
+    /// True when the property contains an unbounded LTL
+    /// operator (strong eventually/always/until, weak
+    /// until): no finite decision window, monitor/SMT
+    /// compilation refuses by name, discharge is ranking
+    /// (`crate::ltl`) or native SVA to an external tool.
+    pub fn is_liveness(&self) -> bool {
+        match self {
+            Prop::StrongEventually(_)
+            | Prop::StrongAlways(_)
+            | Prop::StrongUntil(..)
+            | Prop::WeakUntil(..) => true,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::Past(p) => p.is_liveness(),
+            Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
+            Prop::Until(a, b, _)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b) => a.is_liveness() || b.is_liveness(),
         }
     }
 
@@ -335,6 +396,61 @@ impl Prop {
                 } else {
                     p.eval(rows, t - 1)
                 }
+            }
+            Prop::StrongEventually(p) => {
+                // F p on a finite trace: true once p holds,
+                // false only if p is decided false at every
+                // remaining cycle AND the trace is known
+                // complete -- it never is here, so an
+                // undischarged obligation is undecided.
+                for tt in t..rows.len() {
+                    if p.eval(rows, tt) == Some(true) {
+                        return Some(true);
+                    }
+                }
+                None
+            }
+            Prop::StrongAlways(p) => {
+                // G p: false at the first decided-false
+                // cycle; otherwise undecided (the trace
+                // cannot confirm forever). Nested fairness
+                // G F p therefore never passes on a finite
+                // trace and fails only through an inner
+                // decided-false (e.g. G of a safety body).
+                for tt in t..rows.len() {
+                    if p.eval(rows, tt) == Some(false) {
+                        return Some(false);
+                    }
+                }
+                None
+            }
+            Prop::StrongUntil(a, b) => {
+                for tt in t..rows.len() {
+                    match b.eval(rows, tt) {
+                        Some(true) => return Some(true),
+                        None => return None,
+                        Some(false) => match a.eval(rows, tt) {
+                            Some(true) => {}
+                            Some(false) => return Some(false),
+                            None => return None,
+                        },
+                    }
+                }
+                None // b never occurred: strong obligation open
+            }
+            Prop::WeakUntil(a, b) => {
+                for tt in t..rows.len() {
+                    match b.eval(rows, tt) {
+                        Some(true) => return Some(true),
+                        None => return None,
+                        Some(false) => match a.eval(rows, tt) {
+                            Some(true) => {}
+                            Some(false) => return Some(false),
+                            None => return None,
+                        },
+                    }
+                }
+                None // a held to trace end; forever unconfirmed
             }
             Prop::Always(p) => {
                 let mut undecided = false;
@@ -624,6 +740,15 @@ impl Prop {
                 }
                 p.compile_inner(ts, t - 1, depth)?
             }
+            Prop::StrongEventually(_)
+            | Prop::StrongAlways(_)
+            | Prop::StrongUntil(..)
+            | Prop::WeakUntil(..) => {
+                return Err(
+                    "liveness property (s_eventually/s_always/s_until/weak_until) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        .to_string(),
+                )
+            }
             Prop::Always(p) => {
                 let w = p.window().unwrap_or(0) as usize;
                 if depth <= w {
@@ -811,6 +936,10 @@ fn parse_prop_inner(
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
                 "always" => Ok(Prop::Always(prop_arg(0)?)),
+                "s_eventually" => Ok(Prop::StrongEventually(prop_arg(0)?)),
+                "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
+                "s_until" => Ok(Prop::StrongUntil(prop_arg(0)?, prop_arg(1)?)),
+                "weak_until" => Ok(Prop::WeakUntil(prop_arg(0)?, prop_arg(1)?)),
                 "forall" | "exists" => {
                     expand_prop_quantifier(fname.as_str(), &args, specs, spec_stack, guards)
                 }
@@ -994,10 +1123,20 @@ fn expand_prop_quantifier(
     spec_stack: &mut Vec<String>,
     guards: &[PropExpr],
 ) -> Result<Prop, String> {
+    if args.len() == 2 {
+        return Err(format!(
+            "unbounded {kind}(var, type, pred) in property surface: monitor/SVA form has no unbounded quantifier (named refusal; use #[requires]/#[ensures] or a bounded range)"
+        ));
+    }
     if args.len() != 3 {
         return Err(format!(
             "{kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
             args.len()
+        ));
+    }
+    if matches!(args[1], syn::Expr::Path(_)) {
+        return Err(format!(
+            "unbounded {kind}(var, type, pred) in property surface: monitor/SVA form has no unbounded quantifier (named refusal; use #[requires]/#[ensures] or a bounded range)"
         ));
     }
     let var = match args[0] {

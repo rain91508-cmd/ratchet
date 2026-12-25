@@ -1586,6 +1586,10 @@ struct LowerState {
     /// (denominator-nonzero / INT_MIN/-1 predicates over
     /// abstract leaves), in first-use order, deduplicated.
     obligations: Vec<Expr>,
+    /// Recursive-spec self-call context stack:
+    /// (spec name, self placeholder, return sort) for each
+    /// `#[spec(recursive)]` body currently lowering.
+    rec_self: Vec<(String, String, Sort)>,
 }
 
 impl LowerState {
@@ -1900,6 +1904,14 @@ fn lower_expr(
     match e {
         syn::Expr::Paren(p) => lower_expr(&p.expr, census, allow_ok, ctx, phase, env, state),
         syn::Expr::Group(g) => lower_expr(&g.expr, census, allow_ok, ctx, phase, env, state),
+        syn::Expr::Block(b) => match b.block.stmts.as_slice() {
+            [syn::Stmt::Expr(e, None)] => {
+                lower_expr(e, census, allow_ok, ctx, phase, env, state)
+            }
+            _ => Err(format!(
+                "{ctx}: block must be a single expression (named refusal)"
+            )),
+        },
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => {
                 let v: i128 = i
@@ -2277,6 +2289,60 @@ fn lower_expr(
                 )),
             }
         }
+        syn::Expr::If(i) => {
+            // Conditional expression (recursive-spec base
+            // case): `if cond { a } else { b }`, single tail
+            // expression per branch, else required.
+            let cond = lower_expr(&i.cond, census, allow_ok, ctx, phase, env, state)?;
+            if cond.expr.sort() != Sort::Bool {
+                return Err(format!(
+                    "{ctx}: if condition must be bool (named refusal)"
+                ));
+            }
+            fn tail<'a>(block: &'a syn::Block, ctx: &str) -> Result<&'a syn::Expr, String> {
+                match block.stmts.as_slice() {
+                    [syn::Stmt::Expr(e, None)] => Ok(e),
+                    _ => Err(format!(
+                        "{ctx}: if branch must be a single expression (named refusal)"
+                    )),
+                }
+            };
+            let then = lower_expr(tail(&i.then_branch, ctx)?, census, allow_ok, ctx, phase, env, state)?;
+            let else_expr = match &i.else_branch {
+                Some((_, e)) => e,
+                None => {
+                    return Err(format!(
+                        "{ctx}: if without else in contract/spec predicate (named refusal)"
+                    ))
+                }
+            };
+            let els = lower_expr(else_expr, census, allow_ok, ctx, phase, env, state)?;
+            let then = coerce_lit(then, &els);
+            let els = coerce_lit(els, &then);
+            // Unsuffixed literal branch (BV64) resizes to
+            // the other branch width.
+            let resize_lit = |a: Lowered, b: &Lowered| -> Lowered {
+                if let (Expr::Bv(v, 64), Sort::Bv(w)) = (&a.expr, b.expr.sort()) {
+                    if w != 64 {
+                        return Lowered { expr: Expr::bv(*v, w), signed: a.signed };
+                    }
+                }
+                a
+            };
+            let then = resize_lit(then, &els);
+            let els = resize_lit(els, &then);
+            if then.expr.sort() != els.expr.sort() {
+                return Err(format!(
+                    "{ctx}: if branches sort {:?} vs {:?} (named refusal)",
+                    then.expr.sort(),
+                    els.expr.sort()
+                ));
+            }
+            Ok(Lowered {
+                signed: then.signed || els.signed,
+                expr: Expr::ite(cond.expr, then.expr, els.expr),
+            })
+        }
         syn::Expr::Cast(c) => {
             let v = lower_expr(&c.expr, census, allow_ok, ctx, phase, env, state)?;
             let ty = match &*c.ty {
@@ -2601,6 +2667,99 @@ fn lower_quantifier(
     env: &BTreeMap<String, Lowered>,
     state: &mut LowerState,
 ) -> Result<Lowered, String> {
+    // Unbounded form: `forall(i, u32, pred)` /
+    // `exists(i, u32, pred)` — a typed binder with no range.
+    // Lowers to a real SMT quantifier (non-QF logic); the
+    // bounded form below stays QF by unrolling.
+    let unbounded: Option<(String, crate::spec::SpecParamTy, &syn::Expr)> =
+        if c.args.len() == 3 {
+            match (&c.args[0], &c.args[1]) {
+                (syn::Expr::Path(v), syn::Expr::Path(t))
+                    if v.path.segments.len() == 1 && t.path.segments.len() == 1 =>
+                {
+                    let ty_name = t.path.segments[0].ident.to_string();
+                    if matches!(
+                        ty_name.as_str(),
+                        "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32"
+                            | "u64" | "i64" | "usize" | "isize" | "u128" | "i128"
+                    ) {
+                        let ty: syn::Type = syn::parse_str(&ty_name).map_err(|_| {
+                            format!("{ctx}: {kind} binder type `{ty_name}` (named refusal)")
+                        })?;
+                        Some((
+                            v.path.segments[0].ident.to_string(),
+                            crate::spec::SpecParamTy::parse(&ty, ctx)?,
+                            &c.args[2],
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+    if let Some((var, ty, pred)) = unbounded {
+        let shadowed = env.contains_key(&var)
+            || state.bound.contains(&var)
+            || census.args.contains_key(&var)
+            || Some(&var) == census.family_param.as_ref()
+            || census.consts.contains_key(&var)
+            || census.specs.get(&var).is_some()
+            || matches!(
+                var.as_str(),
+                "self" | "ok" | "ret" | "result" | "old" | "post" | "forall" | "exists"
+            );
+        if shadowed {
+            return Err(format!(
+                "{ctx}: {kind} bound variable `{var}` shadows an existing binding (named refusal)"
+            ));
+        }
+        let sort = ty.sort();
+        let mut body_env = env.clone();
+        body_env.insert(
+            var.clone(),
+            Lowered { expr: Expr::var(var.clone(), sort), signed: ty.signed() },
+        );
+        let oblig_snapshot = state.obligations.len();
+        collect_guards(pred, census, allow_ok, ctx, phase, &body_env, state);
+        state.bound.push(var.clone());
+        let out = lower_expr(pred, census, allow_ok, ctx, phase, &body_env, state);
+        state.bound.pop();
+        let out = out?;
+        if out.expr.sort() != Sort::Bool {
+            return Err(format!(
+                "{ctx}: {kind} body must be bool, got {:?} (named refusal)",
+                out.expr.sort()
+            ));
+        }
+        // A division obligation mentioning the bound variable
+        // cannot escape the binder scope.
+        for o in &state.obligations[oblig_snapshot..] {
+            let mut free = BTreeMap::new();
+            o.free_vars(&mut free);
+            if free.contains_key(&var) {
+                return Err(format!(
+                    "{ctx}: division obligation inside unbounded {kind} mentions bound variable `{var}` (guard the denominator inside the predicate; named refusal)"
+                ));
+            }
+        }
+        let binders = vec![(var, sort)];
+        return Ok(Lowered {
+            expr: if kind == "forall" {
+                Expr::forall(binders, out.expr)
+            } else {
+                Expr::exists(binders, out.expr)
+            },
+            signed: false,
+        });
+    }
+    if c.args.len() == 2 {
+        return Err(format!(
+            "{ctx}: {kind}(var, type, pred) unbounded form needs a typed binder (named refusal)"
+        ));
+    }
     if c.args.len() != 3 {
         return Err(format!(
             "{ctx}: {kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
@@ -2784,9 +2943,35 @@ fn lower_spec_call(
     state: &mut LowerState,
 ) -> Result<Lowered, String> {
     let def = census.specs.get(fname).expect("spec checked by caller");
+    // Self-call inside a #[spec(recursive)] body: a named
+    // application of the definition being lowered
+    // (placeholder rewritten to the mangled name at
+    // registration). Mutual recursion still refuses.
+    if state.stack.last().is_some_and(|n| n == fname) && def.recursive {
+        if let Some((_, placeholder, ret_sort)) =
+            state.rec_self.iter().rev().find(|(n, _, _)| n == fname).cloned()
+        {
+            if c.args.len() != def.params.len() {
+                return Err(format!(
+                    "{ctx}: spec `{fname}` takes {} argument(s), got {} (named refusal)",
+                    def.params.len(),
+                    c.args.len()
+                ));
+            }
+            let mut arg_exprs = Vec::new();
+            for ((pname, pty), arg) in def.params.iter().zip(c.args.iter()) {
+                let lowered = lower_expr(arg, census, allow_ok, ctx, phase, env, state)?;
+                arg_exprs.push(check_spec_arg(fname, pname, *pty, lowered, ctx)?.expr);
+            }
+            return Ok(Lowered {
+                expr: Expr::App(placeholder, arg_exprs, ret_sort),
+                signed: def.ret.signed(),
+            });
+        }
+    }
     if state.stack.iter().any(|n| n == fname) {
         return Err(format!(
-            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; named refusal)",
+            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; mutual recursion refused by name, self-recursion needs #[spec(recursive)])",
             state.stack.join(" -> ")
         ));
     }
@@ -2831,6 +3016,11 @@ fn lower_spec_call(
             || census.specs.get(root).is_some()
             || census.consts.contains_key(root)
     });
+    if def.recursive && !closed {
+        return Err(format!(
+            "{ctx}: recursive spec `{fname}` captures call-site leaves (closed specs only; named refusal)"
+        ));
+    }
     let body_ctx = format!("{ctx} (in spec `{fname}`)");
     if closed {
         // Parameter sorts for the definition: the declared
@@ -2868,6 +3058,17 @@ fn lower_spec_call(
         let oblig_snapshot = state.obligations.len();
         collect_guards(&def.body, census, allow_ok, &body_ctx, phase, &body_env, state);
         state.stack.push(fname.to_string());
+        if def.recursive {
+            let ret_sort = match def.ret {
+                crate::spec::SpecParamTy::Bool => Sort::Bool,
+                crate::spec::SpecParamTy::Int { width, .. } => Sort::Bv(width),
+            };
+            state.rec_self.push((
+                fname.to_string(),
+                format!("spec__{fname}__self"),
+                ret_sort,
+            ));
+        }
         let out = lower_expr(
             &def.body,
             census,
@@ -2877,6 +3078,9 @@ fn lower_spec_call(
             &body_env,
             state,
         );
+        if def.recursive {
+            state.rec_self.pop();
+        }
         state.stack.pop();
         state.guards = outer_guards.clone();
         let out = check_spec_body_sort(&body_ctx, def, out?)?;
@@ -2891,10 +3095,20 @@ fn lower_spec_call(
             .map(|(pname, _)| pname.clone())
             .zip(arg_exprs.iter().cloned())
             .collect();
+        let mangled_early = FunDef::mangled_name(fname, &params, &out.expr);
         for o in retain_unguarded(
             body_obligations.iter().map(|o| o.subst(&subst)).collect(),
             &outer_guards,
         ) {
+            let o = if def.recursive {
+                crate::spec::rewrite_app_name(
+                    &o,
+                    &format!("spec__{fname}__self"),
+                    &mangled_early,
+                )
+            } else {
+                o
+            };
             state.obligate(o);
         }
         // Closedness audit: body free variables are exactly
@@ -2910,12 +3124,24 @@ fn lower_spec_call(
                 ));
             }
         }
+        // Recursive identity: hash the placeholder body,
+        // then rewrite self-applications to the mangled name.
         let mangled = FunDef::mangled_name(fname, &params, &out.expr);
         let ret_sort = out.expr.sort();
+        let body = if def.recursive {
+            crate::spec::rewrite_app_name(
+                &out.expr,
+                &format!("spec__{fname}__self"),
+                &mangled,
+            )
+        } else {
+            out.expr
+        };
         state.register(FunDef {
             name: mangled.clone(),
             params,
-            body: out.expr,
+            body,
+            recursive: def.recursive,
         });
         return Ok(Lowered {
             expr: Expr::App(mangled, arg_exprs, ret_sort),

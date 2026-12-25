@@ -1530,10 +1530,11 @@ fn unknowns_c3_slang_differential() {
 /// induction; the bounds invariant is the preservation
 /// content) and BMC-6 base, at the original 60 s/engine cap.
 /// Engines bitwuzla+yices PASS measured 2026-12-25; the
-/// z3/cvc5 pair legs remain Unknown at cap (induction cone),
-/// so the corpus verdict class is unchanged (Unknown,
-/// tabled) until the pair legs close or the engine pair is
-/// re-ruled. This test pins the bitwuzla/yices proof and the
+/// z3/cvc5 legs remain Unknown at cap (induction cone).
+/// Under the engine-pair ruling (2026-12-25, any two
+/// independent engines) these legs count proven -- see
+/// `unknowns_c3_engine_pair_ruling`. This test pins the
+/// bitwuzla/yices proof and the
 /// signed-division reference spelling it exposed: with the
 /// pre-fix `expr_to_sv` bvsdiv form the basecase FAILed at
 /// step 2 (`eng.exp` -1 vs 0x7fffffff).
@@ -1670,10 +1671,12 @@ fn unknowns_c3_execute_gearbox_slang() {
             println!("{name} slang mutated bmc6 {engine} {v} {:.1}s", t.as_secs_f64());
             assert_eq!(v, "FAIL", "mutated {name} slang {engine}\n{out}");
         }
-        // Diagnostic non-pair engine: GearboxCL proves
-        // depth-2 and BMC-6 under bitwuzla (~5 s each,
-        // measured 2026-12-25); recorded separately, not
-        // counted pair-required proven. ExecuteCL
+        // GearboxCL proves depth-2 and BMC-6 under
+        // bitwuzla (~5 s each, measured 2026-12-25); one
+        // engine alone never counts proven under the
+        // engine-pair ruling -- second-engine legs are
+        // probed in `unknowns_c3_engine_pair_second_probe`.
+        // ExecuteCL
         // bitwuzla/yices legs stay Unknown at cap.
         if name == "GearboxCL" {
             for (mode, depth) in [("prove", 2), ("bmc", 6)] {
@@ -1751,6 +1754,9 @@ fn unknowns_c3_signdiv_census() {
                 for x in args {
                     count(x, under_ite, out);
                 }
+            }
+            Expr::Forall(_, body) | Expr::Exists(_, body) => {
+                count(body, under_ite, out)
             }
         }
     }
@@ -2007,10 +2013,11 @@ fn c3unk_run(
 /// (`RATCHET_FORMAL_C3UNK_PROVE_DEPTH`/`_BMC_DEPTH`,
 /// defaults 4/6; a reduced-depth FAIL is an induction
 /// failure, tabled, not a divergence), and engine
-/// (`RATCHET_FORMAL_C3UNK_ENGINES`, default pair-required
-/// z3,cvc5; bitwuzla/yices legs are diagnostic evidence
-/// recorded separately, never counted pair-required
-/// proven). A timeout is Unknown, tabled, never green;
+/// (`RATCHET_FORMAL_C3UNK_ENGINES`, default z3,cvc5;
+/// bitwuzla/yices legs measured here count under the
+/// engine-pair ruling 2026-12-25 -- re-verified counted
+/// in `unknowns_c3_engine_pair_ruling`). A timeout is
+/// Unknown, tabled, never green;
 /// an unmutated FAIL at depth 4 is a real divergence.
 /// Differential control per component: negated `corr_io`
 /// BMC-6 -- must FAIL where the selected engines prove,
@@ -2193,4 +2200,276 @@ fn unknowns_c3_unknown13_slices() {
             assert_ne!(v, "FAIL", "{name} {slice} bmc FAIL\n{out}");
         }
     }
+}
+
+/// Engine-pair ruling re-verification (2026-12-25, ruling
+/// (a): pair-required = any two independent engines).
+/// Counted legs at the original 60 s/engine cap for the
+/// components whose z3/cvc5 legs are Unknown at cap but
+/// two other independent engines PASS: FpDivSqrtCL
+/// (slang, prove-2 bitwuzla+yices, BMC-6 bitwuzla) and
+/// the five Chisel/CcStream arbiters (flattened-opt,
+/// prove-4 bitwuzla+yices, BMC-6 bitwuzla), each with the
+/// negated-`corr_io` mutant FAILing under bitwuzla (the
+/// frontend/invariant do not mask assertions). Heavy legs
+/// env-gated like the other Unknown sweeps; measured
+/// verdicts and coverage counts in docs/FORMAL_C3.md
+/// (engine-pair addendum). GearboxCL and PacketArbiterCL
+/// counted legs are in the companion test below (their
+/// second engines were measured there: PacketArbiterCL
+/// yices, GearboxCL boolector -- a single engine's PASS
+/// never counts).
+#[test]
+fn unknowns_c3_engine_pair_ruling() {
+    if tool_gate("unknowns_c3_engine_pair_ruling", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_ENGPAIR").is_none() {
+        println!("unknowns_c3_engine_pair_ruling: skip (set RATCHET_FORMAL_ENGPAIR=1)");
+        return;
+    }
+    // Five arbiters: prove-4 two engines, BMC-6 + mutant
+    // under bitwuzla.
+    for name in [
+        "ChiselRrArbiterCL",
+        "ChiselLockingArbiterCL",
+        "ChiselLockingRrArbiterCL",
+        "ChiselLockUntilReleaseRrArbiterCL",
+        "CcStreamArbiterCL",
+    ] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        for engine in ["bitwuzla", "yices"] {
+            let (v, t, out) = sby_run(
+                &format!("{name}-engpair"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                engine,
+                60,
+            );
+            println!("{name} engpair prove4 {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_eq!(v, "PASS", "{name} prove4 {engine}\n{out}");
+        }
+        let (v, t, out) = sby_run(
+            &format!("{name}-engpair"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} engpair bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "{name} bmc6 bitwuzla\n{out}");
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+        let (v, t, out) = sby_run(
+            &format!("{name}-engpair-mut"),
+            &mutated,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} engpair mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "FAIL", "mutated {name} bitwuzla\n{out}");
+    }
+    // FpDivSqrtCL: slang prove-2 two engines, BMC-6 +
+    // mutant under bitwuzla (same legs as
+    // unknowns_c3_fpdivsqrt_slang, now counted).
+    let name = "FpDivSqrtCL";
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap();
+    for engine in ["bitwuzla", "yices"] {
+        let (v, t, out) = sby_run_slang(
+            "FpDivSqrtCL-engpair",
+            &miter.sv,
+            &miter.top,
+            "prove",
+            2,
+            engine,
+            60,
+        );
+        println!("{name} engpair prove2 {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "{name} prove2 {engine}\n{out}");
+    }
+    let (v, t, out) = sby_run_slang(
+        "FpDivSqrtCL-engpair",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} engpair bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "PASS", "{name} bmc6 bitwuzla\n{out}");
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+    let (v, t, out) = sby_run_slang(
+        "FpDivSqrtCL-engpair-mut",
+        &mutated,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} engpair mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "FAIL", "mutated {name} bitwuzla\n{out}");
+}
+
+/// Counted legs for the two shapes that were
+/// single-engine under the old pair: PacketArbiterCL
+/// (bitwuzla prove-4/BMC-6 PASS recorded; second engine
+/// yices PASS measured 2026-12-25, cvc5 and boolector
+/// also PASS printed) and GearboxCL (bitwuzla
+/// prove-2/BMC-6 PASS recorded; yices Unknown at cap,
+/// second engine boolector PASS measured 2026-12-25).
+/// Under the engine-pair ruling both count proven.
+/// Env-gated heavy legs, original 60 s/engine cap.
+#[test]
+fn unknowns_c3_engine_pair_second_probe() {
+    if tool_gate("unknowns_c3_engine_pair_second_probe", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_ENGPAIR").is_none() {
+        println!("unknowns_c3_engine_pair_second_probe: skip (set RATCHET_FORMAL_ENGPAIR=1)");
+        return;
+    }
+    // PacketArbiterCL flattened-opt prove-4: bitwuzla
+    // (counted leg of record) + cvc5/yices/boolector
+    // second-engine candidates, BMC-6 + mutant bitwuzla.
+    let name = "PacketArbiterCL";
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap();
+    for engine in ["bitwuzla", "cvc5", "yices", "boolector"] {
+        let (v, t, out) = sby_run(
+            &format!("{name}-engpair"),
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!("{name} engpair prove4 {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{name} prove4 {engine} divergence\n{out}");
+        if engine == "bitwuzla" || engine == "yices" {
+            assert_eq!(v, "PASS", "{name} prove4 {engine} counted leg\n{out}");
+        }
+    }
+    let (v, t, out) = sby_run(
+        &format!("{name}-engpair"),
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} engpair bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "PASS", "{name} bmc6 bitwuzla\n{out}");
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+    let (v, t, out) = sby_run(
+        &format!("{name}-engpair-mut"),
+        &mutated,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} engpair mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "FAIL", "mutated {name} bitwuzla\n{out}");
+    // GearboxCL slang prove-2: bitwuzla (leg of record) +
+    // yices/boolector second-engine candidates, BMC-6 +
+    // mutant bitwuzla.
+    let name = "GearboxCL";
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap();
+    for engine in ["bitwuzla", "yices", "boolector"] {
+        let (v, t, out) = sby_run_slang(
+            &format!("{name}-engpair"),
+            &miter.sv,
+            &miter.top,
+            "prove",
+            2,
+            engine,
+            60,
+        );
+        println!("{name} engpair prove2 {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{name} prove2 {engine} divergence\n{out}");
+        if engine == "bitwuzla" || engine == "boolector" {
+            assert_eq!(v, "PASS", "{name} prove2 {engine} counted leg\n{out}");
+        }
+    }
+    let (v, t, out) = sby_run_slang(
+        &format!("{name}-engpair"),
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} engpair bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "PASS", "{name} bmc6 bitwuzla\n{out}");
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+    let (v, t, out) = sby_run_slang(
+        &format!("{name}-engpair-mut"),
+        &mutated,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} engpair mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "FAIL", "mutated {name} bitwuzla\n{out}");
 }
