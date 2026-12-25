@@ -272,3 +272,61 @@ of the raw shapes — classification, abstraction,
 summaries, slot vis, DAG edges, ambiguity/cycle
 refusal, order — is recomputed in Lean and
 differentially exact on the corpus.
+
+## Syn-parsing trust addendum (2026-12-25)
+
+The remaining named inputs above are now closed or
+narrowed. Syn parsing itself is differential-gated
+against rustc own AST (the compiler parser): `tests/tier3_syn_parse.rs` parses
+the 15 distinct corpus source files with syn
+(`syn_parse.rs` inventory: top-level and inline-module
+items, struct fields, enum variants, impl methods and
+consts, module fns; expression-kind counts over every
+body, initializer, discriminant, const generic argument,
+and array length) and with nightly rustc
+`-Zunpretty=ast-tree`, and requires exact agreement.
+Measured: **15 files, 716 inventory entries, 14,744
+expressions, 0 divergences.** A precedence fixture
+compares preorder expression-kind sequences; mutation
+controls (renamed field, dropped method, parenthesized
+sum) are detected. Tool-absent (no nightly rustc) is
+skip-with-lines, failure under
+`RATCHET_FORMAL_REQUIRE_TOOLS=1`; the ast-tree format is
+nightly-unstable, so a format change fails loudly by
+name rather than silently weakening the gate. Macro
+token re-parse outcome remains recorded in the raw
+shapes (macro bodies are token streams in both parsers;
+the outcome selection is mirrored by `abstractRaw`).
+
+Token rendering is re-derived for every predicate
+classification and metadata derivation consume:
+`Scanner.lean::renderTy`/`renderTokens` recompute
+canonical renderings from the raw shapes and `checkRaw`
+asserts predicate agreement with the actual `ty_text` /
+attribute token text for every consumed needle
+(`CompHandle`, `Caller`, `Pending`, `Next<`, `Probe`,
+`Poison`; `bypass`, `pipe`, `family`, `vis` and the
+vis-from-text decision). Only list attributes are
+checked: path/name-value (doc comment) text is never read
+for a decision. Method metadata is re-derived from raw
+attributes and signature resolve outcomes
+(`methodMetaOk`: kind last-wins, family sticky, vis
+overwrite, guard presence from top-level `rdy =` tokens,
+family parameter, usable). Helper closure selection is
+re-derived from the method call graph against the full
+world-fn inventory (`helperClosureOk`): an omitted
+reachable helper or an extra selected helper fails the
+corpus theorem. Fixture theorems for rendering, metadata,
+and closure are in the axiom gate. Corpus: **60/60
+components exact, 0 divergences, 0 tabled.**
+
+Trust boundary, updated and named: type-resolution
+success (payload types, exposed as per-argument/return
+resolve-ok flags from which `usable` re-derives) and
+hierarchy bind resolution remain inputs. Everything
+downstream of the raw shapes — classification,
+abstraction, rendering predicates, metadata, closure,
+summaries, slot vis, DAG edges, ambiguity/cycle refusal,
+order — is recomputed in Lean and differentially exact
+on the corpus, and the raw shapes themselves are
+differentially exact against rustc parse.
