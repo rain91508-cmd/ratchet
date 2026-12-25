@@ -359,6 +359,11 @@ pub struct ScannerDerivation {
     pub raw_fields: Vec<RawFieldDecl>,
     pub raw_methods: Vec<RawMethodBody>,
     pub raw_helpers: Vec<RawHelperBody>,
+    /// Every world fn/helper candidate (name, arg names) in
+    /// collection order, duplicates kept: the Lean mirror
+    /// re-derives the reachable closure selection from the
+    /// method call graph against this inventory.
+    pub all_helpers: Vec<(String, Vec<String>)>,
     pub cfg_consts: Vec<(String, i64)>,
     pub cfg_bools: Vec<(String, bool)>,
     pub world_consts: Vec<(String, RawExpr)>,
@@ -558,6 +563,16 @@ pub struct RawMethodBody {
     pub name: String,
     pub guard: Option<RawExpr>,
     pub block: Vec<RawExpr>,
+    /// Raw method attributes: kind/vis/family/guard-presence
+    /// are re-derived from these in the Lean mirror.
+    pub attrs: Vec<RawAttr>,
+    /// Typed signature args in order: (name, resolve-ok);
+    /// None marks the family parameter, skipped before
+    /// type resolution. Resolve-ok is the named
+    /// type-resolution (payload) boundary input from which
+    /// usable is re-derived.
+    pub sig_args: Vec<(String, Option<bool>)>,
+    pub ret_resolve_ok: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1654,6 +1669,11 @@ struct Method {
     /// subset (constructors returning Self, Sim arguments):
     /// they are never inlined; calling one refuses by name.
     usable: bool,
+    /// Raw attributes + signature resolve outcomes, exposed
+    /// for the Lean metadata re-derivation (syn trust).
+    raw_attrs: Vec<RawAttr>,
+    sig_args: Vec<(String, Option<bool>)>,
+    ret_resolve_ok: bool,
 }
 
 struct Component {
@@ -3120,6 +3140,7 @@ fn parse_method(
     let mut args = Vec::new();
     let mut family_param = None;
     let mut usable = true;
+    let mut sig_args: Vec<(String, Option<bool>)> = Vec::new();
     for input in &m.sig.inputs {
         if let syn::FnArg::Typed(t) = input {
             let name = match &*t.pat {
@@ -3127,14 +3148,19 @@ fn parse_method(
                 _ => return err(format!("method {}: arg pattern", m.sig.ident)),
             };
             if family && family_param.is_none() {
-                family_param = Some(name);
+                family_param = Some(name.clone());
+                sig_args.push((name, None));
                 continue;
             }
             match resolve_ty(&t.ty, cfg, subst, world) {
-                Ok(ty) => args.push((name, ty)),
+                Ok(ty) => {
+                    sig_args.push((name.clone(), Some(true)));
+                    args.push((name, ty));
+                }
                 Err(e) => {
                     if kind == MethodKind::Plain {
                         usable = false;
+                        sig_args.push((name.clone(), Some(false)));
                         args.push((name, Ty::Unit));
                     } else {
                         return Err(e);
@@ -3143,6 +3169,7 @@ fn parse_method(
             }
         }
     }
+    let mut ret_resolve_ok = true;
     let ret = match &m.sig.output {
         syn::ReturnType::Default => Ty::Unit,
         syn::ReturnType::Type(_, ty) => match resolve_ty(ty, cfg, subst, world) {
@@ -3150,6 +3177,7 @@ fn parse_method(
             Err(e) => {
                 if kind == MethodKind::Plain {
                     usable = false;
+                    ret_resolve_ok = false;
                     Ty::Unit
                 } else {
                     return Err(e);
@@ -3199,6 +3227,9 @@ fn parse_method(
         total,
         axiom,
         usable,
+        raw_attrs: m.attrs.iter().map(raw_attr).collect(),
+        sig_args,
+        ret_resolve_ok,
     })
 }
 
@@ -11995,6 +12026,19 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     name: m.name.clone(),
                     guard: m.guard.as_ref().map(raw_expr),
                     block: raw_block(&m.block),
+                    attrs: m.raw_attrs.clone(),
+                    sig_args: m.sig_args.clone(),
+                    ret_resolve_ok: m.ret_resolve_ok,
+                })
+                .collect(),
+            all_helpers: world
+                .fns
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        f.args.iter().map(|(n, _)| n.clone()).collect(),
+                    )
                 })
                 .collect(),
             raw_helpers,
