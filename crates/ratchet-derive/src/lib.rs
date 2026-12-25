@@ -786,17 +786,48 @@ fn is_capitalized(name: &str) -> bool {
     name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
 }
 
-/// Path-expression rule (§2): a value path in a body or checked helper
-/// is a local, a single-segment const, or `Type::Variant` /
-/// `Type::CONST` (both segments capitalized). A longer path
-/// (`std::f64::consts::PI`, `crate::config::MAX`) or a module path
-/// (`config::MAX`) reads a static/const from unchecked code and is
-/// rejected. Syntactic ceiling, recorded in §2: a single-segment
-/// SCREAMING name and `Type::CONST` cannot be distinguished from a
-/// const/enum variant without type resolution; they are value reads
-/// only — mutation through them is closed by the method whitelist,
-/// the reference-escape rule, and the `unsafe` ban.
+/// Is a path root spelled like a const / unit-variant lookup:
+/// ending in a SCREAMING segment (`crate::foo::BAR`, `Self::MAX`,
+/// `Foo::<N>::MASK`, `std::f64::consts::PI`) or in `Type::Variant`
+/// (last two segments capitalized)? Such a root is a value read;
+/// whether it resolves to a const (pure) or a static (hidden
+/// state) is not macro-visible and is decided by the driver's
+/// MIR walk, exactly as for a single-segment SCREAMING name.
+fn is_const_like_root(segs: &[String]) -> bool {
+    match segs.len() {
+        0 => false,
+        1 => is_screaming(&segs[0]),
+        n => {
+            is_screaming(&segs[n - 1])
+                || (is_capitalized(&segs[n - 2]) && is_capitalized(&segs[n - 1]))
+        }
+    }
+}
+
+/// Path-expression rule (§2): a value path in a body or checked
+/// helper is a local, a const-like path (see `is_const_like_root`:
+/// single- or multi-segment, `crate::foo::BAR`, `Self::MAX`,
+/// `Foo::<N>::MASK`), or `Type::Variant`. A path ending in a
+/// lowercase segment (`config::counter`) is a static/function
+/// value read from unchecked code and is rejected. Syntactic
+/// ceiling, recorded in §2: a const-like path cannot be
+/// distinguished from a static without type resolution; the
+/// driver resolves it — a static, or a const whose initializer
+/// references a static, rejects there by name. They are value
+/// reads only — mutation through them is closed by the method
+/// whitelist, the reference-escape rule, and the `unsafe` ban.
+/// `strict` (state defaults, evaluated in generated construct/
+/// reset code the driver does not walk) keeps the old rule:
+/// single-segment, or last two segments capitalized.
 fn check_path_expr(expr: &Expr) -> Option<Error> {
+    check_path_expr_mode(expr, false)
+}
+
+fn check_path_expr_strict(expr: &Expr) -> Option<Error> {
+    check_path_expr_mode(expr, true)
+}
+
+fn check_path_expr_mode(expr: &Expr, strict: bool) -> Option<Error> {
     let Expr::Path(p) = expr else { return None };
     let segs: Vec<String> = p
         .path
@@ -808,9 +839,15 @@ fn check_path_expr(expr: &Expr) -> Option<Error> {
         // `<Cursor>::Unit` names a variant of a plain type and is a
         // value read like `Cursor::Unit`; `<T as Trait>::...` reads
         // through a trait impl that is not macro-visible.
-        if qself.as_token.is_none()
-            && segs.last().map(|s| is_capitalized(s)).unwrap_or(false)
+        if segs
+            .last()
+            .map(|s| is_capitalized(s) && (!strict || qself.as_token.is_none()))
+            .unwrap_or(false)
         {
+            // `<Cursor>::Unit`, `<Foo<N>>::MASK`, and (non-strict)
+            // `<Foo<N> as Trait>::MASK`: a variant/associated-const
+            // value read. A trait associated const's initializer
+            // is resolved and purity-checked by the driver.
             return None;
         }
         return Some(Error::new_spanned(
@@ -822,14 +859,19 @@ fn check_path_expr(expr: &Expr) -> Option<Error> {
     }
     // A unit variant / associated const spelled through a module
     // path (`types::Deep::Unit`) ends in `Type::Variant` like the
-    // unqualified form; a longer path ending in a lowercase segment
-    // (`config::MAX`, `std::f64::consts::PI`) is a static/const
-    // read from unchecked code. A static spelled `Type::Value` is
-    // caught by the driver's static-reference walk.
+    // unqualified form; a const path (`crate::foo::BAR`,
+    // `config::MAX`, `std::f64::consts::PI`) ends in a SCREAMING
+    // segment. Both are value reads whose const-vs-static
+    // resolution the driver decides. A path ending in a lowercase
+    // segment is a static/function value from unchecked code.
     let ok = segs.len() == 1
-        || (segs.len() >= 2
-            && is_capitalized(&segs[segs.len() - 2])
-            && is_capitalized(&segs[segs.len() - 1]));
+        || if strict {
+            segs.len() >= 2
+                && is_capitalized(&segs[segs.len() - 2])
+                && is_capitalized(&segs[segs.len() - 1])
+        } else {
+            is_const_like_root(&segs)
+        };
     if ok {
         None
     } else {
@@ -837,8 +879,10 @@ fn check_path_expr(expr: &Expr) -> Option<Error> {
             expr,
             format!(
                 "purity (§2): path `{}` in a CL body or #[cl_pure] function \
-                 reads a static/const from unchecked code; only locals, \
-                 single-segment consts, and `Type::Variant` are allowed",
+                 reads a static/function value from unchecked code; only \
+                 locals, const paths ending in a SCREAMING segment \
+                 (`crate::foo::BAR`, `Self::MAX`, `Foo::<N>::MASK`), and \
+                 `Type::Variant` are allowed",
                 segs.join("::")
             ),
         ))
@@ -1373,7 +1417,7 @@ impl Deriver {
             }
             Expr::Field(f) => {
                 if let Some(segs) = root_path(expr) {
-                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                    if !is_const_like_root(&segs) && (segs.len() > 1 || is_screaming(&segs[0])) {
                         self.errors.push(Error::new_spanned(
                             expr,
                             "purity (§2): field access rooted at a static/global                              path in a CL body; globals are unchecked state",
@@ -1388,7 +1432,7 @@ impl Deriver {
             }
             Expr::Index(idx) => {
                 if let Some(segs) = root_path(expr) {
-                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                    if !is_const_like_root(&segs) && (segs.len() > 1 || is_screaming(&segs[0])) {
                         self.errors.push(Error::new_spanned(
                             expr,
                             "purity (§2): index access rooted at a static/global                              path in a CL body; globals are unchecked state",
@@ -1442,7 +1486,7 @@ impl Deriver {
             }
             Expr::Reference(r) => {
                 if let Some(segs) = root_path(&r.expr) {
-                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                    if !is_const_like_root(&segs) && (segs.len() > 1 || is_screaming(&segs[0])) {
                         self.errors.push(Error::new_spanned(
                             expr,
                             "purity (§2): reference to a static/global in a CL body;                              the reference would escape the checked body",
@@ -2840,7 +2884,7 @@ fn check_default_expr(expr: &Expr) -> Option<Error> {
     let err = |msg: &str| Some(Error::new_spanned(expr, msg.to_string()));
     match expr {
         Expr::Lit(_) => None,
-        Expr::Path(_) => check_path_expr(expr),
+        Expr::Path(_) => check_path_expr_strict(expr),
         Expr::Array(a) => a.elems.iter().find_map(check_default_expr),
         Expr::Repeat(r) => {
             check_default_expr(&r.expr).or_else(|| check_default_expr(&r.len))
@@ -6300,7 +6344,7 @@ impl PureWalk<'_> {
             }
             Expr::Reference(r) => {
                 if let Some(segs) = root_path(&r.expr) {
-                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                    if !is_const_like_root(&segs) && (segs.len() > 1 || is_screaming(&segs[0])) {
                         return Err(Error::new_spanned(
                             expr,
                             "purity (§2): reference to a static/global in #[cl_pure] code",
@@ -6403,7 +6447,7 @@ impl PureWalk<'_> {
             }
             Expr::Field(f) => {
                 if let Some(segs) = root_path(expr) {
-                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                    if !is_const_like_root(&segs) && (segs.len() > 1 || is_screaming(&segs[0])) {
                         return Err(Error::new_spanned(
                             expr,
                             "purity (§2): field access rooted at a static/global \
@@ -6420,7 +6464,7 @@ impl PureWalk<'_> {
             }
             Expr::Index(i) => {
                 if let Some(segs) = root_path(expr) {
-                    if segs.len() > 1 || (segs.len() == 1 && is_screaming(&segs[0])) {
+                    if !is_const_like_root(&segs) && (segs.len() > 1 || is_screaming(&segs[0])) {
                         return Err(Error::new_spanned(
                             expr,
                             "purity (§2): index access rooted at a static/global \
@@ -7278,7 +7322,7 @@ mod tests {
                 impl C {
                     #[once]
                     pub fn up(&mut self) {
-                        let _c = Cursor::At(config::MAX as usize);
+                        let _c = Cursor::At(config::counter as usize);
                     }
                 }
             ),
@@ -7302,7 +7346,7 @@ mod tests {
             let msg = impl_err(ts);
             assert!(
                 msg.contains("pure::")
-                    || msg.contains("static/const")
+                    || msg.contains("static/function")
                     || msg.contains("single-field"),
                 "{msg}"
             );
@@ -7771,24 +7815,51 @@ mod tests {
             }
         ));
         assert!(msg.contains("static/global"), "{msg}");
+        // A path ending in a lowercase segment is a static/function
+        // value read and rejects syntactically.
         let msg = impl_err(quote!(
             impl C {
                 #[once]
                 pub fn up(&mut self) {
-                    let _ = config::MAX;
+                    let _ = config::counter;
                 }
             }
         ));
         assert!(msg.contains("unchecked code"), "{msg}");
-        let msg = impl_err(quote!(
+    }
+
+    #[test]
+    fn const_paths_in_body_accepted() {
+        // Multi-segment / associated const paths are value reads;
+        // const-vs-static resolution (and const-initializer
+        // purity) is the driver's MIR walk, like a single-segment
+        // SCREAMING name.
+        let item: ItemImpl = syn::parse2(quote!(
             impl C {
                 #[once]
                 pub fn up(&mut self) {
-                    let _ = std::f64::consts::PI;
+                    let _a = crate::foo::BAR;
+                    let _b = config::MAX;
+                    let _c = std::f64::consts::PI;
+                    let _d = Self::MAX;
+                    let _e = Foo::<8>::MASK;
+                    let _f = crate::foo::TABLE[1];
+                    let _g = crate::foo::CFG.mask;
+                    let _h = <Foo<8> as Mask>::MASK;
                 }
             }
-        ));
-        assert!(msg.contains("unchecked code"), "{msg}");
+        ))
+        .expect("parse");
+        expand_impl(&item).expect("const paths ok");
+        let m: syn::ItemMod = syn::parse2(quote!(
+            pub mod pure {
+                pub fn masked(x: u64) -> u64 {
+                    x & crate::foo::BAR & crate::Foo::<8>::MASK
+                }
+            }
+        ))
+        .expect("parse");
+        expand_pure(&m).expect("const paths in pure helper ok");
     }
 
     #[test]

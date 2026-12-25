@@ -90,6 +90,8 @@ run_fixture clean-ghost       accept ""
 run_fixture clean-totality-axiom accept ""
 run_fixture ghost-wiring      reject "interface-only access"
 run_fixture clean-latency     accept ""
+run_fixture clean-const-paths accept ""
+run_fixture impure-const-paths reject "impure const initializer"
 
 if [ $fail -ne 0 ]; then
     echo "driver fixtures: FAILURES"

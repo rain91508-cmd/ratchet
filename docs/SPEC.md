@@ -1,5 +1,7 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.27)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.28)
 
+v0.28 (2026-12-25): const-path purity resolution (multi-segment /
+associated const paths in checked bodies, driver-checked initializers)
 v0.27 (2026-12-23): auto-synth bounded-unroll phase
 (§13): opt-in (`AutoConfig::unroll`, default off)
 recursion (direct and mutual, clone chain with a named
@@ -1013,11 +1015,21 @@ whitelisted by name (`assert!` family, `panic!` family — no
 temporaries are fixed-size plain data, below) with arguments
 checked as expressions; any other macro
 can expand to arbitrary code and is rejected. Static/global
-access is rejected: method, field, index, and reference access
-rooted at a SCREAMING path, and value paths not ending in
-`Type::Variant` (`std::f64::consts::PI`, `config::MAX`); a unit
-variant spelled through a module path (`types::Deep::Idle`) ends
-in `Type::Variant` and is a value read.
+access is rejected: method access rooted at a SCREAMING path,
+and value paths ending in a lowercase segment (`config::counter`
+— a static/function value). A const-like path — ending in a
+SCREAMING segment at any depth (`crate::foo::BAR`, `config::MAX`,
+`std::f64::consts::PI`, `Self::MAX`, `Foo::<N>::MASK`,
+`<Foo<N> as Trait>::MASK`), or in `Type::Variant`
+(`types::Deep::Idle` through a module path) — is a value read,
+as are field/index/reference accesses rooted at one
+(`crate::foo::TABLE[1]`, `crate::foo::CFG.mask`); whether it
+resolves to a const or a static is not macro-visible and is
+decided by the driver (below), exactly as for a single-segment
+SCREAMING name. State defaults keep the stricter syntactic rule
+(single-segment, or `Type::Variant`/`Type::CONST`): defaults
+evaluate in generated construct/reset code the driver does not
+walk.
 `#[cl_pure]` modules reject function re-exports
 (`pub use std::fs::read;`) and glob imports — only type
 re-exports — and reject macro definitions, trait/union/extern
@@ -1057,7 +1069,19 @@ instances, so impure `Add`/`==`/index/`Drop`/`Clone` impls and
 inherent methods sharing a whitelisted name reject, naming the
 impl; static and thread-local references, interior-mutability
 operations, indirect calls, and calls to unmarked foreign
-functions reject. Constructors lower to MIR aggregates, never
+functions reject. Const paths are resolved here: a path
+resolving to a static rejects naming it, and a const/associated
+const whose initializer references a static or thread-local
+rejects as an impure const initializer naming both — concrete
+consts by evaluating and scanning the value's allocation
+provenance, generic-dependent local consts by walking the
+initializer MIR at the declaration (nested consts and const-fn
+calls included). Recorded ceilings: a foreign generic const and
+a generic trait associated const have no walkable initializer
+at the use site (concrete instantiations are evaluated and
+scanned); const evaluation cannot read mutable state, so a
+static reference in the initializer is the only laundering
+channel either ceiling can hide. Constructors lower to MIR aggregates, never
 calls, so a call resolving to a capitalized function that is not
 a marked `#[cl_pure]` helper rejects — the tuple-variant spelling
 exempted above cannot answer to a function body
