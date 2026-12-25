@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## PrimFifoSyncCL: state=16 inputs=11 step=50 schedule=["testbench(PrimFifoSyncCL.clr)", "testbench(PrimFifoSyncCL.depth)", "testbench(PrimFifoSyncCL.enq)", "testbench(PrimFifoSyncCL.deq)", "testbench(PrimFifoSyncCL.err)", "testbench(PrimFifoSyncCL.full)", "testbench(PrimFifoSyncCL.peek)", "testbench(PrimFifoSyncCL.rdata)", "testbench(PrimFifoSyncCL.rvalid)", "testbench(PrimFifoSyncCL.wready)"] -/
 def PrimFifoSyncCL_leaves : List Leaf := [
@@ -25,18 +26,6 @@ def PrimFifoSyncCL_leaves : List Leaf := [
   ⟨13, "pop_req.consumed", .pendingSlot, none⟩,
   ⟨14, "clr_req.valid", .pendingSlot, none⟩,
   ⟨15, "clr_req.consumed", .pendingSlot, none⟩,
-]
-def PrimFifoSyncCL_summaries : List (String × Summary) := [
-  ("clr", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("depth", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("enq", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("deq", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("err", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("full", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("peek", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("rdata", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("rvalid", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
-  ("wready", { reads := [(15, .stateRead), (14, .stateRead), (6, .stateRead), (8, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (9, .stateRead), (4, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (10, .stateRead), (5, .stateRead), (7, .stateRead)], writes := [(15, .setWrite), (14, .setWrite), (6, .setWrite), (8, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (9, .setWrite), (4, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (10, .setWrite), (5, .setWrite), (7, .setWrite)] }),
 ]
 def PrimFifoSyncCL_actions : List String := ["testbench(PrimFifoSyncCL.enq)", "testbench(PrimFifoSyncCL.deq)", "testbench(PrimFifoSyncCL.peek)", "testbench(PrimFifoSyncCL.clr)", "testbench(PrimFifoSyncCL.wready)", "testbench(PrimFifoSyncCL.rvalid)", "testbench(PrimFifoSyncCL.rdata)", "testbench(PrimFifoSyncCL.full)", "testbench(PrimFifoSyncCL.depth)", "testbench(PrimFifoSyncCL.err)"]
 def PrimFifoSyncCL_edges : List Edge := [(0, 1), (0, 2), (0, 5), (0, 6)]
@@ -180,6 +169,135 @@ def PrimFifoSyncCL_step (state inputs : List Nat) :
   let cse74 := (if (0 == 0) then 0 else cse73)
   let cse75 := (cse74 >= (toSigned128 env[76]!))
   ([(env[60]! % 256), (env[61]! % 256), (env[62]! % 256), (env[63]! % 256), (env[55]! % 4294967296), (env[64]! % 4294967296), (env[65]! % 4294967296), (env[67]! % 4294967296), (env[66]! % 4294967296), (if (env[27]! != 0) then 1 else 0), (Int.emod (toSigned128 env[76]!) 340282366920938463463374607431768211456).toNat, (env[75]! % 256), (if (env[77]! != 0) then 1 else 0), (if (env[78]! != 0) then 1 else 0), (if (env[72]! != 0) then 1 else 0), (if (env[73]! != 0) then 1 else 0)], [(if (env[17]! != 0) then (env[65]! % 4294967296) else 0), (if (env[20]! != 0) then cse13 else 0), (if (if (env[21]! != 0) then (env[27]! != 0) else false) then 1 else 0), (if (if (env[22]! != 0) then ((env[65]! % 4294967296) == ((4 / 1) % 4294967296)) else false) then 1 else 0), (if (env[23]! != 0) then cse13 else 0), (if (env[24]! != 0) then (if ((env[65]! % 4294967296) > 0) then cse11 else (if (4 > 0) then cse11 else 0)) else 0), (if (if (env[25]! != 0) then cse8 else false) then 1 else 0), (if (if (env[26]! != 0) then (((env[65]! % 4294967296) < ((4 / 1) % 4294967296)) && cse5) else false) then 1 else 0)], [(if ((env[18]! != 0) && ((toSigned128 env[34]!) >= 1)) then 1 else 0), (if (((env[29]! != 0) && (env[36]! != 0) && ((env[5]! % 4294967296) >= 4)) || ((!(env[29]! != 0)) && (env[31]! != 0) && (!((env[45]! % 4294967296) > 0)) && (env[36]! != 0) && ((env[44]! % 4294967296) >= 4)) || ((!(env[29]! != 0)) && (env[57]! != 0) && ((env[56]! % 4294967296) >= 4)) || ((env[20]! != 0) && ((env[65]! % 4294967296) > 0) && ((env[55]! % 4294967296) >= 4)) || ((env[20]! != 0) && (!((env[65]! % 4294967296) > 0)) && cse75) || ((env[23]! != 0) && ((env[65]! % 4294967296) > 0) && ((env[55]! % 4294967296) >= 4)) || ((env[23]! != 0) && (!((env[65]! % 4294967296) > 0)) && cse75) || ((env[24]! != 0) && ((env[65]! % 4294967296) > 0) && ((env[55]! % 4294967296) >= 4)) || ((env[24]! != 0) && (!((env[65]! % 4294967296) > 0)) && (4 > 0) && ((env[55]! % 4294967296) >= 4))) then 1 else 0), (if (((!(env[29]! != 0)) && (env[31]! != 0) && ((env[45]! % 4294967296) > 0) && cse1) || ((!(env[29]! != 0)) && (env[31]! != 0) && ((env[45]! % 4294967296) > 0) && (!((((env[43]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296))) && cse1) || ((!(env[29]! != 0)) && (env[31]! != 0) && ((env[45]! % 4294967296) > 0) && ((env[45]! % 4294967296) < 1)) || ((!(env[29]! != 0)) && (env[31]! != 0) && (!((env[45]! % 4294967296) > 0)) && (env[36]! != 0) && cse2) || ((!(env[29]! != 0)) && (env[31]! != 0) && (!((env[45]! % 4294967296) > 0)) && (env[36]! != 0) && (!((((env[47]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296))) && cse2) || ((!(env[29]! != 0)) && (env[31]! != 0) && (!((env[45]! % 4294967296) > 0)) && (env[36]! != 0) && cse3) || ((!(env[29]! != 0)) && (env[31]! != 0) && (!((env[45]! % 4294967296) > 0)) && (env[36]! != 0) && (!((((env[44]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296))) && cse3) || ((!(env[29]! != 0)) && (env[57]! != 0) && cse0) || ((!(env[29]! != 0)) && (env[57]! != 0) && (!((((env[56]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296))) && cse0) || ((!(env[29]! != 0)) && (env[57]! != 0) && ((((env[48]! % 4294967296) + 1) % 4294967296) < (env[48]! % 4294967296))) || (((env[7]! % 4294967296) > 0) && ((env[7]! % 4294967296) < 1))) then 1 else 0), (if (((env[14]! != 0) && (env[15]! != 0)) || ((env[12]! != 0) && (env[13]! != 0)) || ((env[16]! != 0) && (env[70]! != 0) && (!(env[71]! != 0))) || ((env[20]! != 0) && (env[68]! != 0) && (!(env[69]! != 0)))) then 1 else 0)], (((!(env[16]! != 0)) || (!(env[70]! != 0)) || (env[71]! != 0)) && ((!(env[18]! != 0)) || (((env[65]! % 4294967296) < ((4 / 1) % 4294967296)) && cse5 && (((toSigned128 env[34]!) + 1) <= 1))) && ((!(env[20]! != 0)) || (((env[65]! % 4294967296) > 0) && cse5 && ((!(env[68]! != 0)) || (env[69]! != 0)))) && ((!(env[23]! != 0)) || cse8)))
+def PrimFifoSyncCL_commitBody : ActionBody where
+  name := "PrimFifoSyncCL.commit"
+  reads := [0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15]
+  writes := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14, 15]
+  runReads := (fun reads =>
+    let x27 := false
+    let x28 := (if (reads[12]! != 0) then true else (reads[13]! != 0))
+    let x29 := (reads[12]! != 0)
+    let x30 := (if (reads[10]! != 0) then true else (reads[11]! != 0))
+    let x31 := (reads[10]! != 0)
+    let x32 := false
+    let x33 := 0
+    let x34 := 0
+    let x35 := (reads[9]! % 256)
+    let x36 := (if (0 < (toSigned128 reads[8]!)) then true else x32)
+    let x37 := (if (0 < (toSigned128 reads[8]!)) then x35 else x33)
+    let x38 := (if (x29 && x36) then x37 else x35)
+    let x39 := (if (x29 && x36 && ((reads[5]! % 4294967296) == 0)) then x38 else (reads[0]! % 256))
+    let x40 := (if (x29 && x36 && ((reads[5]! % 4294967296) == 1)) then x38 else (reads[1]! % 256))
+    let x41 := (if (x29 && x36 && ((reads[5]! % 4294967296) == 2)) then x38 else (reads[2]! % 256))
+    let x42 := (if (x29 && x36 && ((reads[5]! % 4294967296) == 3)) then x38 else (reads[3]! % 256))
+    let x43 := (if x29 then ((0 / 1) % 4294967296) else (reads[4]! % 4294967296))
+    let x44 := (if x29 then ((0 / 1) % 4294967296) else (reads[5]! % 4294967296))
+    let x45 := (if x29 then ((0 / 1) % 4294967296) else (reads[6]! % 4294967296))
+    let x46 := ((!x29) && x31 && (x45 > 0))
+    let x47 := (if x46 then (((if (((x43 + 1) % 4294967296) == ((4 / 1) % 4294967296)) then 0 else ((x43 + 1) % 4294967296)) / 1) % 4294967296) else x43)
+    let x48 := (if x46 then ((x45 + 4294967296 - 1) % 4294967296) else x45)
+    let x49 := ((!x29) && x31 && (!(x45 > 0)) && x36)
+    let x50 := (if x49 then x37 else x38)
+    let x51 := (if ((!x29) && x31 && (!(x45 > 0)) && x36 && (x44 == 0)) then x50 else x39)
+    let x52 := (if ((!x29) && x31 && (!(x45 > 0)) && x36 && (x44 == 1)) then x50 else x40)
+    let x53 := (if ((!x29) && x31 && (!(x45 > 0)) && x36 && (x44 == 2)) then x50 else x41)
+    let x54 := (if ((!x29) && x31 && (!(x45 > 0)) && x36 && (x44 == 3)) then x50 else x42)
+    let x55 := (if x49 then (((if (((x47 + 1) % 4294967296) == ((4 / 1) % 4294967296)) then 0 else ((x47 + 1) % 4294967296)) / 1) % 4294967296) else x47)
+    let x56 := (if x49 then (((if (((x44 + 1) % 4294967296) == ((4 / 1) % 4294967296)) then 0 else ((x44 + 1) % 4294967296)) / 1) % 4294967296) else x44)
+    let x57 := (if x49 then false else x36)
+    let x58 := (if x49 then 0 else x37)
+    let x59 := (if ((!x29) && x57) then x58 else x50)
+    let x60 := (if ((!x29) && x57 && (x56 == 0)) then x59 else x51)
+    let x61 := (if ((!x29) && x57 && (x56 == 1)) then x59 else x52)
+    let x62 := (if ((!x29) && x57 && (x56 == 2)) then x59 else x53)
+    let x63 := (if ((!x29) && x57 && (x56 == 3)) then x59 else x54)
+    let x64 := (if ((!x29) && x57) then (((if (((x56 + 1) % 4294967296) == ((4 / 1) % 4294967296)) then 0 else ((x56 + 1) % 4294967296)) / 1) % 4294967296) else x56)
+    let x65 := (if ((!x29) && x57) then ((x48 + 1) % 4294967296) else x48)
+    let x66 := (Nat.xor x65 4294967295)
+    let x67 := (if ((reads[7]! % 4294967296) > 0) then (((reads[7]! % 4294967296) + 4294967296 - 1) % 4294967296) else (reads[7]! % 4294967296))
+    let x68 := (if x30 then false else (reads[10]! != 0))
+    let x69 := (if x30 then false else x30)
+    let x70 := (if x28 then false else (reads[12]! != 0))
+    let x71 := (if x28 then false else x28)
+    [x60, x61, x62, x63, x55, x64, x65, x67, x66, (if x27 then 1 else 0), (Int.emod x34 340282366920938463463374607431768211456).toNat, (if x68 then 1 else 0), (if x69 then 1 else 0), (if x70 then 1 else 0), (if x71 then 1 else 0)])
+def PrimFifoSyncCL_actionBodies : List ActionBody := [
+  { name := "testbench(PrimFifoSyncCL.enq)",
+    reads := [10, 11, 18, 19],
+    writes := [10, 11],
+    runReads := (fun reads =>
+    let x74 := (reads[3]! % 256)
+    let x75 := (if ((reads[2]! != 0) && ((toSigned128 reads[0]!) == 0)) then x74 else (reads[1]! % 256))
+    let x76 := (if (reads[2]! != 0) then ((toSigned128 reads[0]!) + 1) else (toSigned128 reads[0]!))
+    [(Int.emod x76 340282366920938463463374607431768211456).toNat, x75]) },
+  { name := "testbench(PrimFifoSyncCL.deq)",
+    reads := [0, 1, 2, 3, 4, 6, 11, 12, 13, 20],
+    writes := [12, 13, 28],
+    runReads := (fun reads =>
+    let x77 := (if (reads[9]! != 0) then true else (reads[7]! != 0))
+    let x78 := (if (reads[9]! != 0) then false else (reads[8]! != 0))
+    [(if x77 then 1 else 0), (if x78 then 1 else 0), (if (reads[9]! != 0) then (if ((reads[5]! % 4294967296) > 0) then (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 256) else (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 256) else (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 256) else (reads[3]! % 256)))) else (reads[6]! % 256)) else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.peek)",
+    reads := [0, 1, 2, 3, 4, 6, 11, 23],
+    writes := [31],
+    runReads := (fun reads =>
+    [(if (reads[7]! != 0) then (if ((reads[5]! % 4294967296) > 0) then (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 256) else (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 256) else (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 256) else (reads[3]! % 256)))) else (reads[6]! % 256)) else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.clr)",
+    reads := [14, 15, 16],
+    writes := [14, 15],
+    runReads := (fun reads =>
+    let x72 := (if (reads[2]! != 0) then true else (reads[0]! != 0))
+    let x73 := (if (reads[2]! != 0) then false else (reads[1]! != 0))
+    [(if x72 then 1 else 0), (if x73 then 1 else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.wready)",
+    reads := [6, 7, 26],
+    writes := [34],
+    runReads := (fun reads =>
+    [(if (if (reads[2]! != 0) then (((reads[0]! % 4294967296) < ((4 / 1) % 4294967296)) && ((4 < 2) || ((reads[1]! % 4294967296) == 0))) else false) then 1 else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.rvalid)",
+    reads := [6, 7, 25],
+    writes := [33],
+    runReads := (fun reads =>
+    [(if (if (reads[2]! != 0) then (((reads[0]! % 4294967296) > 0) && ((4 < 2) || ((reads[1]! % 4294967296) == 0))) else false) then 1 else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.rdata)",
+    reads := [0, 1, 2, 3, 4, 6, 24],
+    writes := [32],
+    runReads := (fun reads =>
+    let cse0 := (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 256) else (reads[3]! % 256))
+    let cse1 := (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 256) else cse0)
+    let cse2 := (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 256) else cse1)
+    [(if (reads[6]! != 0) then (if ((reads[5]! % 4294967296) > 0) then cse2 else (if (4 > 0) then cse2 else 0)) else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.full)",
+    reads := [6, 22],
+    writes := [30],
+    runReads := (fun reads =>
+    [(if (if (reads[1]! != 0) then ((reads[0]! % 4294967296) == ((4 / 1) % 4294967296)) else false) then 1 else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.depth)",
+    reads := [6, 17],
+    writes := [27],
+    runReads := (fun reads =>
+    [(if (reads[1]! != 0) then (reads[0]! % 4294967296) else 0)]) },
+  { name := "testbench(PrimFifoSyncCL.err)",
+    reads := [9, 21],
+    writes := [29],
+    runReads := (fun reads =>
+    [(if (if (reads[1]! != 0) then (reads[0]! != 0) else false) then 1 else 0)]) },
+]
+def PrimFifoSyncCL_summaries : List (String × Summary) :=
+  PrimFifoSyncCL_actionBodies.map fun b => (b.name, b.summary)
+def PrimFifoSyncCL_edgeComplete : Bool :=
+  edgeCompleteBool PrimFifoSyncCL_actionBodies PrimFifoSyncCL_edges
+theorem PrimFifoSyncCL_edgeComplete_true : PrimFifoSyncCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem PrimFifoSyncCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (PrimFifoSyncCL_actionBodies.map ActionBody.toAction) PrimFifoSyncCL_edges o₁)
+    (h₂ : isLinearExtension (PrimFifoSyncCL_actionBodies.map ActionBody.toAction) PrimFifoSyncCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match PrimFifoSyncCL_commitBody.toAction.run s with | .ok s' => execSchedule (PrimFifoSyncCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match PrimFifoSyncCL_commitBody.toAction.run s with | .ok s' => execSchedule (PrimFifoSyncCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant PrimFifoSyncCL_commitBody PrimFifoSyncCL_actionBodies PrimFifoSyncCL_edges PrimFifoSyncCL_edgeComplete_true h₁ h₂ s
 def comp_PrimFifoSyncCL : CorpusComp where
   name := "PrimFifoSyncCL"
   init := PrimFifoSyncCL_init
@@ -193,5 +311,9 @@ def comp_PrimFifoSyncCL : CorpusComp where
   actions := PrimFifoSyncCL_actions
   edges := PrimFifoSyncCL_edges
   order := PrimFifoSyncCL_order
+  commitBody := PrimFifoSyncCL_commitBody
+  actionBodies := PrimFifoSyncCL_actionBodies
+  extSize := 35
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

@@ -1539,19 +1539,35 @@ fn c2_g3_sm_chain_preservation() {
     let proof = ts.prove_step_sliced(&sm_consts(true), &sm_boot_assume(ts), &env, &goal);
     sm_assert_proven("chain step boot=true", &proof);
     // Post-boot: case split on alloc/push pending occupancy
-    // (the symbolic-occupancy query is solver-hard: z3
-    // UNSAT ~59 s, cvc5 Unknown at 60 s; each occupancy case
-    // discharges in seconds on both).
+    // and thread count. Whole-goal per occupancy case
+    // measured z3 ~13 s / cvc5 ~8-12 s alone (~2.3x margin
+    // to the 30 s cap; parallel load pushed it Unknown), and
+    // per-clause decomposition does not shrink the cone
+    // (519 assignments for every clause; free-chain clauses
+    // carry the hardness). Count is bounded 0..=4 by the
+    // count invariant in the assume set, so the five count cases
+    // cover every assumed boundary; concrete count/free
+    // collapses the chain walks.
     let assume = sm_full_assume(ts);
+    // Sequential on purpose: four scoped workers cut wall
+    // 126 s to 53 s but contention inflated the worst leg
+    // 5.6 s to 10.6 s, eating the margin this split buys.
     for case in 0..4 {
-        let mut consts = sm_consts(false);
-        consts.insert("alloc_req.len".to_string(), Expr::int((case & 1) as i128));
-        consts.insert(
-            "push_req.len".to_string(),
-            Expr::int(((case >> 1) & 1) as i128),
-        );
-        let proof = ts.prove_step_sliced(&consts, &assume, &env, &goal);
-        sm_assert_proven(&format!("chain step alloc/push case {case:02b}"), &proof);
+        for count in 0..=4u128 {
+            let mut consts = sm_consts(false);
+            consts.insert("alloc_req.len".to_string(), Expr::int((case & 1) as i128));
+            consts.insert(
+                "push_req.len".to_string(),
+                Expr::int(((case >> 1) & 1) as i128),
+            );
+            consts.insert("count[0]".to_string(), Expr::bv(count, 64));
+            consts.insert("free_count".to_string(), Expr::bv(4 - count, 64));
+            let proof = ts.prove_step_sliced(&consts, &assume, &env, &goal);
+            sm_assert_proven(
+                &format!("chain step alloc/push case {case:02b} count {count}"),
+                &proof,
+            );
+        }
     }
 }
 

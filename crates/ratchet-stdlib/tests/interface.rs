@@ -231,3 +231,98 @@ fn signature_caller_still_works() {
     sim.tick();
     assert!(user.borrow().sent);
 }
+
+// ---- bus / address-map contracts (§14 composition protocols) ----
+
+use ratchet_stdlib::{address_map_ifc, AddressMapIfc, AddressMapIfcBase};
+
+/// Decode-side component implementing AddressMapIfc alone (one
+/// contract per component today).
+#[cl_component]
+pub struct DecoderCL {
+    pub base_addr: u64,
+    pub size: u64,
+}
+
+impl DecoderCL {
+    pub fn construct(base_addr: u64, size: u64) -> Self {
+        Self::cl_new(base_addr, size)
+    }
+}
+
+#[cl_impl(implements = AddressMapIfc)]
+impl DecoderCL {
+    #[callee]
+    pub fn base(&self) -> u64 {
+        self.base_addr
+    }
+    #[callee]
+    pub fn contains(&self, addr: u64) -> bool {
+        addr >= self.base_addr && addr < self.base_addr + self.size
+    }
+}
+
+#[cl_component]
+pub struct DecodeUserCL {
+    #[caller]
+    pub base: ContractCaller<AddressMapIfcBase>,
+    #[caller]
+    pub contains: ContractCaller<address_map_ifc::Contains>,
+    #[state(default = 0)]
+    pub got_base: u64,
+    #[next]
+    pub got_base_next: Next<u64>,
+    #[state(default = false)]
+    pub hit: bool,
+    #[next]
+    pub hit_next: Next<bool>,
+    #[state(default = false)]
+    pub done: bool,
+    #[next]
+    pub done_next: Next<bool>,
+}
+
+impl DecodeUserCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl DecodeUserCL {
+    #[once]
+    pub fn up(&mut self) {
+        if !self.done {
+            if let Some(b) = self.base.try_call(()) {
+                self.got_base_next.set(b);
+            }
+            if let Some(h) = self.contains.try_call(0x1000_0800) {
+                self.hit_next.set(h);
+                self.done_next.set(true);
+            }
+        }
+    }
+}
+
+#[test]
+fn address_map_contract_delivers() {
+    let mut sim = Sim::new();
+    let user = sim.add_named("user", DecodeUserCL::construct());
+    let dec = sim.add_named("uart", DecoderCL::construct(0x1000_0000, 0x1000));
+    bind_contract(&mut user.borrow_mut().base, &dec, DecoderCL::base_ref());
+    bind_contract(&mut user.borrow_mut().contains, &dec, DecoderCL::contains_ref());
+    sim.elaborate().expect("elaborate");
+    let snap = sim.design_snapshot();
+    let d = snap.components.iter().find(|c| c.instance_name.as_deref() == Some("uart")).unwrap();
+    assert_eq!(d.interfaces.len(), 2);
+    assert!(d.interfaces.iter().all(|c| c.interface == "AddressMapIfc"));
+    for _ in 0..10 {
+        sim.tick();
+        if user.borrow().done {
+            break;
+        }
+    }
+    assert!(user.borrow().done);
+    assert_eq!(user.borrow().got_base, 0x1000_0000);
+    assert!(user.borrow().hit);
+}

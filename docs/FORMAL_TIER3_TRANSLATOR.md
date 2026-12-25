@@ -152,11 +152,96 @@ Remaining, separable:
 - Leaf-binding integration with step 3 VC generation
   (goals generated from contracts instead of hand-stated;
   the `lean_goal` define-fun shape is the interface).
-- Wider fragment on demand: `BitVec.extract`/concat,
-  `BitVec.toNat` (bv2nat logic support varies), symbolic
-  shifts via BV amount conversion, array/family leaves
+- Wider fragment on demand: array/family leaves
   as bounded-quantifier bodies over leaf families.
+  (`BitVec.extract`/concat, `BitVec.toNat`, and symbolic
+  shifts landed 2026-12-24; see addendum.)
 - Corpus verdicts: none changed by this landing; the
   acceptance goals are new `lean+smt` entries only.
   Applying the translator to corpus contracts waits on
   step 3/4 (VC generation + spec surface).
+
+## Addendum 2026-12-24 — fragment widening
+
+Extract/concat, `toNat`/`toInt`, `setWidth`, and symbolic
+shifts, on user ruling. Fragment additions:
+
+- `BitVec.extractLsb`/`extractLsb'` with literal bounds,
+  full Lean semantics (out-of-range bits read zero,
+  `lo > hi` is the 1-bit zero; result width cap 128),
+  `BitVec.append` and `++` concat (non-`BitVec` `++`
+  refuses by name), `BitVec.setWidth`/`truncate` to a
+  literal width.
+- `BitVec.toNat`/`toInt` as an exact bit-sum over
+  single-bit extracts, width cap 128. Measured encoding
+  choice: `bv2nat` discharges on cvc5 only and
+  `ubv_to_int`/`sbv_to_int` on neither solver (z3 4.15.5,
+  cvc5 1.0.1-dev), so neither is pair-required usable.
+- Shifts with literal, symbolic-`Nat`, or symbolic-`BitVec`
+  amounts (`<<<`/`>>>`, `shiftLeft`/`ushiftRight`/
+  `sshiftRight`). `Nat` amount: ite chain over `0..w-1`
+  with Lean fill past the width (zero; sign for
+  arithmetic), width cap 128. `BitVec` amount: SMT shift
+  directly, zero-extended to the operand width or guarded
+  when wider, so an amount at or above the width fills
+  instead of wrapping through extracted low bits.
+
+Two latent translator bugs found by the widening goals,
+fixed in the same landing (no prior goal exercised either
+path; committed queries otherwise byte-identical):
+
+- `signExtend`/`zeroExtend` read the implicit operand
+  width as the target width. Target is the explicit
+  argument; narrower than the operand truncates low bits
+  in Lean, for both extends, and now encodes so.
+- Constant-bound extraction recursed into the last
+  argument, reading `hi + 1` as the literal 1. It now
+  evaluates literal `+ - * ^` width/bound arithmetic
+  exactly and refuses symbolic operands, so a symbolic
+  extract bound refuses by name instead of mistranslating.
+  Literal shift amounts are likewise capped at the width,
+  not wrapped modulo `2^w` (`x <<< 256` on `BitVec 8`
+  is 0, not `x`).
+
+Evidence (pair-required, `tier3_translator` test): 11 new
+goals UNSAT both solvers (extract/concat both directions,
+out-of-range extract, toNat bound + injectivity, toInt
+range, setWidth, symbolic-`Nat` shift past width and
+additivity, `BitVec`-amount shift vs its `toNat` form,
+arithmetic-shift sign fill), each leg ≤ 0.19 s. Negative
+controls SAT with witness: weakened extract, weakened
+toNat bound, weakened shift. Encoder xor-differential
+UNSAT with planted mutations xor-SAT for extract/concat,
+toNat (equality-pinned against the `Nat` leaf), and both
+shift amount forms. Refusal set 9 → 12: symbolic extract
+bound, `toNat` width cap, symbolic-`Nat`-shift width cap
+each refuse naming the construct, gated in `check.sh`.
+No corpus verdict changes; new discharges are `lean+smt`
+entries only.
+
+## Addendum 2026-12-24 — lean-smt adoption differential
+
+Adoption landed in `formal-lean-adopt/` (opt-in; see
+workflow addendum): 10 generated-VC leaf-abstracted
+conjuncts discharged by lean-smt reconstruction,
+axiom-clean `[propext, Classical.choice, Quot.sound]`
+(BypassQueue room/nonempty/hist, CcFifo fifo-room/batch,
+Arbiter index/slot-free, breadth queue-deq/normal-enq
+readiness, sink room). `#adopt_check` refuses BV,
+VC-shaped (State/Option/function), and modulo goals by
+name before any `smt` attempt (5 refusal gates).
+
+Differential: the same conjunct statements discharge
+pair-required through this translator (`enq_room`,
+`deq_hist`, `deq_nonempty` pre-existing; `ccfifo_fifo_room`,
+`ccfifo_batch`, `arbiter_index`, `arbiter_slot_free`,
+`breadth_queue_deq_ready`, `breadth_normal_enq_ready`,
+`breadth_sink_room` added), all UNSAT both solvers in
+`tier3_translator`. Two latent translator gaps found by
+the differential and fixed: `decide (count < 4)` in the
+breadth enq readiness conjunct elaborates through
+`Decidable.decide` / `Nat.decLt`, which fell through to
+spec-definition handling and refused; both forms now
+translate as the Bool comparison. No corpus verdict
+changes; adopted conjuncts are `lean`-class additions,
+translator discharges remain `lean+smt`.

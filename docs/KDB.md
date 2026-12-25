@@ -46,7 +46,11 @@ emits the stdlib pipeline's KDB + FST pair.
     role-refined (`set` drives `valid`/`consumed`/`payload`,
     `consume` drives `consumed` and reads `payload`, a peek reads
     `payload`, a valid-test reads `valid`, batch push/drain drive
-    `len`/`entries`, …);
+    `len`/`entries`, …); control-flow reads are included: `if` /
+    `while` conditions and `for` loop iterator/bound reads in the
+    action/method body are part of the read set and drive every
+    field write in that action/method. Callee `rdy` guard reads
+    are separate and drive only `rdy`;
   - callee argument leaves and the `call` strobe are driven by the
     unique calling action's reads (plus `ret`/`rdy` values it
     consumed from other calls); `ret` is driven by the method's
@@ -55,16 +59,28 @@ emits the stdlib pipeline's KDB + FST pair.
     equation (validity/consumed, or batch occupancy, of set-write
     slots not freed on every path before their set);
   - `#[next]` auto-commit drives the paired `#[state]` field
-    (nonblocking, edge-triggered); pending invalidation drives
-    `valid` from `consumed` at COMMIT;
+    (reg, edge-triggered); pending invalidation drives `valid`
+    from `consumed` at COMMIT (the target's storage kind,
+    edge-triggered);
+  - latency `resp_valid()`/`resp()` read the emitted latency
+    response interface signals (`resp_valid` / `resp`); accept
+    actions drive those signals from the accepted argument reads;
   - signals with no derived driver (plain configuration,
     testbench-driven arguments, constants) carry the
     constant-driver sentinel record (driver gid 0).
-  Driver kind: 1 blocking (`#[once]`/callee writes), 2 nonblocking
-  (`#[commit]`, auto-commit, invalidation), 4 port (argument /
-  `ret` / `rdy` / `call`), 0 constant. `edge_triggered` marks the
-  COMMIT-phase drivers. Loads/fanout are not stored; WHAT derives
-  them by inverting the driver records.
+  Driver kind is the target signal's storage class: 2 reg
+  (cross-cycle storage — `#[state]` fields and `#[pending]` slots
+  whose effective visibility is `vis = pipe`; ONCE/callee writes,
+  commit writes, auto-commit, and invalidation all carry the
+  target's kind), 1 combinational/through-path (`#[pending]` slots
+  with `vis = bypass` or no pipe visibility, and `#[next]` fields,
+  which are next-state combinational values and never carry a
+  value across cycles), 4 port (argument / `ret` / `rdy` / `call` /
+  `resp_valid` / `resp`), 0 constant. `edge_triggered` marks the
+  COMMIT-phase drivers
+  (commit action writes, auto-commit, invalidation); ONCE/callee
+  writes have `edge_triggered` false. Loads/fanout are not stored;
+  WHAT derives them by inverting the driver records.
 - **Name stability.** One naming pass feeds both outputs:
   `Sim::trace_layout` builds component scope paths (instance
   names, `_0`/`_1` dedup) and field/interface leaf paths for
@@ -92,8 +108,28 @@ emits the stdlib pipeline's KDB + FST pair.
   `Sim` present in the KDB with matching path and width (FST read
   back with wellen); the execute → redirect → fetch driver chain
   by name, derived-`rdy` and auto-commit edges included; enum
-  literals surviving via type definitions. Loading the pair in
-  WHAT itself remains the manual end-to-end check.
+  literals surviving via type definitions.
+  `crates/ratchet-kdb/tests/driver_cases.rs` isolates every driver
+  rule with exact source/kind/edge sets and listing-line checks:
+  `#[once]`/`#[commit]`/callee writes, pending set/consume/
+  payload-write/take roles, batch push/drain/clear and occupancy
+  `rdy` (including drain-before-push capacity), guard reads,
+  consume-before-set (`consume` with guard, `try_consume`),
+  auto-commit and commit override, pending invalidation, interface
+  arg/`call`/`ret`/`rdy` for `call`/`try_call`/`rdy` and emitted
+  latency `resp_valid`/`resp` signals and driver forms, dynamic vs
+  literal caller-array
+  indices, indexed-family per-entry refinement, literal element
+  refinement, `#[cl_pure]` helpers (set/peek/read-set/take/whole
+  write), Poison `get`/`is_init`/`set`, const-accessor vs plain
+  config reads, testbench-driven sentinels, unbound methods,
+  `vis = pipe` vs `vis = bypass` schedule order and storage-class
+  driver kinds (pipe pending reg, bypass pending through-path),
+  and the global invariants (pool partition, no self/duplicate
+  drivers, field/port/constant kind and edge consistency,
+  definition signals driverless, every instance signal driven,
+  driver lines pointing at the right listing kind). Loading the
+  pair in WHAT itself remains the manual end-to-end check.
 
 ## Mapping details
 

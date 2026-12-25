@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## BufferValidReadyCL: state=6 inputs=4 step=15 schedule=["BufferValidReadyCL.forward", "testbench(BufferValidReadyCL.deq)", "testbench(BufferValidReadyCL.enq)", "testbench(BufferValidReadyCL.peek)"] -/
 def BufferValidReadyCL_leaves : List Leaf := [
@@ -15,11 +16,6 @@ def BufferValidReadyCL_leaves : List Leaf := [
   ⟨3, "pipe_ready.out.valid", .pendingSlot, none⟩,
   ⟨4, "pipe_ready.out.consumed", .pendingSlot, none⟩,
   ⟨5, "pipe_ready.out.payload", .state, none⟩,
-]
-def BufferValidReadyCL_summaries : List (String × Summary) := [
-  ("pipe_ready.deq", { reads := [(4, .stateRead), (5, .stateRead), (3, .stateRead), (1, .stateRead), (2, .stateRead), (0, .stateRead)], writes := [(4, .setWrite), (5, .setWrite), (3, .setWrite), (1, .setWrite), (2, .setWrite), (0, .setWrite)] }),
-  ("pipe_valid.enq", { reads := [(4, .stateRead), (5, .stateRead), (3, .stateRead), (1, .stateRead), (2, .stateRead), (0, .stateRead)], writes := [(4, .setWrite), (5, .setWrite), (3, .setWrite), (1, .setWrite), (2, .setWrite), (0, .setWrite)] }),
-  ("pipe_ready.peek", { reads := [(4, .stateRead), (5, .stateRead), (3, .stateRead), (1, .stateRead), (2, .stateRead), (0, .stateRead)], writes := [(4, .setWrite), (5, .setWrite), (3, .setWrite), (1, .setWrite), (2, .setWrite), (0, .setWrite)] }),
 ]
 def BufferValidReadyCL_actions : List String := ["BufferValidReadyCL.forward", "testbench(BufferValidReadyCL.deq)", "testbench(BufferValidReadyCL.enq)", "testbench(BufferValidReadyCL.peek)"]
 def BufferValidReadyCL_edges : List Edge := [(0, 1), (0, 2), (0, 3)]
@@ -51,6 +47,66 @@ def BufferValidReadyCL_step (state inputs : List Nat) :
   let cseEnv := BufferValidReadyCL_cse env
   let env := BufferValidReadyCL_chunk0 env cseEnv
   ([(if (env[23]! != 0) then 1 else 0), (if (env[24]! != 0) then 1 else 0), (env[25]! % 18446744073709551616), (if (env[18]! != 0) then 1 else 0), (if (env[21]! != 0) then 1 else 0), (env[20]! % 18446744073709551616)], [(if (env[6]! != 0) then (env[20]! % 18446744073709551616) else 0), (if (env[9]! != 0) then (env[20]! % 18446744073709551616) else 0)], [(if ((((!(env[12]! != 0)) || (env[13]! != 0)) && (env[10]! != 0) && (!(env[11]! != 0)) && ((!(env[10]! != 0)) || (env[11]! != 0))) || (((!(env[12]! != 0)) || (env[13]! != 0)) && (env[10]! != 0) && (!(env[11]! != 0)) && (env[12]! != 0) && (!(env[13]! != 0))) || ((env[6]! != 0) && ((!(env[18]! != 0)) || (env[19]! != 0))) || ((env[7]! != 0) && (env[10]! != 0) && (!(env[15]! != 0))) || ((env[9]! != 0) && (!(env[18]! != 0)))) then 1 else 0)], (((!(((!(env[12]! != 0)) || (env[13]! != 0)) && (env[10]! != 0) && (!(env[11]! != 0)))) || (!(env[12]! != 0)) || (env[13]! != 0)) && ((!(env[6]! != 0)) || ((env[18]! != 0) && (!(env[19]! != 0)))) && ((!(env[7]! != 0)) || (!(env[10]! != 0)) || (env[15]! != 0)) && ((!(env[9]! != 0)) || (env[18]! != 0))))
+def BufferValidReadyCL_commitBody : ActionBody where
+  name := "BufferValidReadyCL.commit"
+  reads := [0, 1, 3, 4]
+  writes := [0, 1, 3, 4]
+  runReads := (fun reads =>
+    let x10 := (if (reads[1]! != 0) then false else (reads[0]! != 0))
+    let x11 := (if (reads[1]! != 0) then false else (reads[1]! != 0))
+    let x12 := (if (reads[3]! != 0) then false else (reads[2]! != 0))
+    let x13 := (if (reads[3]! != 0) then false else (reads[3]! != 0))
+    [(if x10 then 1 else 0), (if x11 then 1 else 0), (if x12 then 1 else 0), (if x13 then 1 else 0)])
+def BufferValidReadyCL_actionBodies : List ActionBody := [
+  { name := "BufferValidReadyCL.forward",
+    reads := [0, 1, 2, 3, 4, 5],
+    writes := [1, 3, 4, 5],
+    runReads := (fun reads =>
+    let x14 := (((!(reads[3]! != 0)) || (reads[4]! != 0)) && (reads[0]! != 0) && (!(reads[1]! != 0)))
+    let x15 := (if x14 then true else (reads[1]! != 0))
+    let x16 := (reads[2]! % 18446744073709551616)
+    let x17 := x16
+    let x18 := (if x14 then true else (reads[3]! != 0))
+    let x19 := (if x14 then false else (reads[4]! != 0))
+    let x20 := (if x14 then x17 else (reads[5]! % 18446744073709551616))
+    [(if x15 then 1 else 0), (if x18 then 1 else 0), (if x19 then 1 else 0), x20]) },
+  { name := "testbench(BufferValidReadyCL.deq)",
+    reads := [4, 5, 6],
+    writes := [4, 10],
+    runReads := (fun reads =>
+    let x21 := (if (reads[2]! != 0) then true else (reads[0]! != 0))
+    [(if x21 then 1 else 0), (if (reads[2]! != 0) then (reads[1]! % 18446744073709551616) else 0)]) },
+  { name := "testbench(BufferValidReadyCL.enq)",
+    reads := [0, 1, 2, 7, 8],
+    writes := [0, 1, 2],
+    runReads := (fun reads =>
+    let x22 := (reads[4]! % 18446744073709551616)
+    let x23 := (if (reads[3]! != 0) then true else (reads[0]! != 0))
+    let x24 := (if (reads[3]! != 0) then false else (reads[1]! != 0))
+    let x25 := (if (reads[3]! != 0) then x22 else (reads[2]! % 18446744073709551616))
+    [(if x23 then 1 else 0), (if x24 then 1 else 0), x25]) },
+  { name := "testbench(BufferValidReadyCL.peek)",
+    reads := [5, 9],
+    writes := [11],
+    runReads := (fun reads =>
+    [(if (reads[1]! != 0) then (reads[0]! % 18446744073709551616) else 0)]) },
+]
+def BufferValidReadyCL_summaries : List (String × Summary) :=
+  BufferValidReadyCL_actionBodies.map fun b => (b.name, b.summary)
+def BufferValidReadyCL_edgeComplete : Bool :=
+  edgeCompleteBool BufferValidReadyCL_actionBodies BufferValidReadyCL_edges
+theorem BufferValidReadyCL_edgeComplete_true : BufferValidReadyCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem BufferValidReadyCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (BufferValidReadyCL_actionBodies.map ActionBody.toAction) BufferValidReadyCL_edges o₁)
+    (h₂ : isLinearExtension (BufferValidReadyCL_actionBodies.map ActionBody.toAction) BufferValidReadyCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match BufferValidReadyCL_commitBody.toAction.run s with | .ok s' => execSchedule (BufferValidReadyCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match BufferValidReadyCL_commitBody.toAction.run s with | .ok s' => execSchedule (BufferValidReadyCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant BufferValidReadyCL_commitBody BufferValidReadyCL_actionBodies BufferValidReadyCL_edges BufferValidReadyCL_edgeComplete_true h₁ h₂ s
 def comp_BufferValidReadyCL : CorpusComp where
   name := "BufferValidReadyCL"
   init := BufferValidReadyCL_init
@@ -64,5 +120,9 @@ def comp_BufferValidReadyCL : CorpusComp where
   actions := BufferValidReadyCL_actions
   edges := BufferValidReadyCL_edges
   order := BufferValidReadyCL_order
+  commitBody := BufferValidReadyCL_commitBody
+  actionBodies := BufferValidReadyCL_actionBodies
+  extSize := 12
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

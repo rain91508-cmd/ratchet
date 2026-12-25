@@ -52,8 +52,8 @@ pub use sv::{CostReport, DivModOp, DivModSite, SynthClass, SvLayout, TypeLayout}
 #[doc(hidden)]
 pub use summary::{EmbeddedDispatch, EmbeddedProbe};
 pub use trace::{
-    leaf_bool, leaf_x, FieldTrace, MethodTraceMeta, TraceKind, TraceLeaf, TraceSignalDef,
-    TraceValue,
+    leaf_bool, leaf_x, FieldTrace, LatencyTraceMeta, MethodTraceMeta, TraceKind, TraceLeaf,
+    TraceSignalDef, TraceValue,
 };
 #[doc(hidden)]
 pub use trace::{TraceDescribeDispatch, TraceSampleDispatch};
@@ -694,6 +694,9 @@ pub struct CallerInner<A, R> {
     /// Argument/return trace metadata from the bound `MethodRef`
     /// (§9.1); `None` until bound.
     pub trace_meta: Option<MethodTraceMeta<A, R>>,
+    /// Latency response trace metadata (`resp_valid`/`resp`) for a
+    /// bound `LatencyCaller`; `None` for ordinary callers.
+    pub latency_trace: Option<LatencyTraceMeta>,
     /// Original `call_fn` while a trace wrapper is installed;
     /// restored by `trace_finish`, so the untraced call path is
     /// literally the pre-tracing one.
@@ -730,6 +733,7 @@ impl<A, R> Caller<A, R> {
                 declared: None,
                 contract: None,
                 trace_meta: None,
+                latency_trace: None,
                 trace_orig_call_fn: None,
                 taps: Vec::new(),
             })),

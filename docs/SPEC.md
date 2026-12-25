@@ -1,5 +1,13 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.27)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.31)
 
+v0.31 (2026-12-25): termination variant
+`#[total(variant = <expr>)]` (§12): per-iteration
+decrease + bounded-below obligation for data-dependent
+loops, discharged pair-required alongside the
+bounded-unroll loop-bound obligation; helper form marks
+loops only. Additive.
+v0.28 (2026-12-25): const-path purity resolution (multi-segment /
+associated const paths in checked bodies, driver-checked initializers)
 v0.27 (2026-12-23): auto-synth bounded-unroll phase
 (§13): opt-in (`AutoConfig::unroll`, default off)
 recursion (direct and mutual, clone chain with a named
@@ -100,7 +108,8 @@ v0.20 (2026-12-23): formal Tier 2 totality class + axiom
 surface (§12 formal contract surface): `#[never_panics]`
 on `#[callee]`/`#[once]`/`#[commit]` actions (no fault
 under requires + invariant, discharged as a contract
-verdict leg), `#[total]` = never_panics + bounded-loop
+verdict leg), `#[total]` = never_panics + bounded-loop census, or
+`#[total(variant = <expr>)]` termination variant
 census (not a general termination prover; unbounded or
 data-dependent loop in a total body refuses by name),
 `#[axiom]` / `#[axiom(name = "...")]` callee contracts
@@ -1013,11 +1022,21 @@ whitelisted by name (`assert!` family, `panic!` family — no
 temporaries are fixed-size plain data, below) with arguments
 checked as expressions; any other macro
 can expand to arbitrary code and is rejected. Static/global
-access is rejected: method, field, index, and reference access
-rooted at a SCREAMING path, and value paths not ending in
-`Type::Variant` (`std::f64::consts::PI`, `config::MAX`); a unit
-variant spelled through a module path (`types::Deep::Idle`) ends
-in `Type::Variant` and is a value read.
+access is rejected: method access rooted at a SCREAMING path,
+and value paths ending in a lowercase segment (`config::counter`
+— a static/function value). A const-like path — ending in a
+SCREAMING segment at any depth (`crate::foo::BAR`, `config::MAX`,
+`std::f64::consts::PI`, `Self::MAX`, `Foo::<N>::MASK`,
+`<Foo<N> as Trait>::MASK`), or in `Type::Variant`
+(`types::Deep::Idle` through a module path) — is a value read,
+as are field/index/reference accesses rooted at one
+(`crate::foo::TABLE[1]`, `crate::foo::CFG.mask`); whether it
+resolves to a const or a static is not macro-visible and is
+decided by the driver (below), exactly as for a single-segment
+SCREAMING name. State defaults keep the stricter syntactic rule
+(single-segment, or `Type::Variant`/`Type::CONST`): defaults
+evaluate in generated construct/reset code the driver does not
+walk.
 `#[cl_pure]` modules reject function re-exports
 (`pub use std::fs::read;`) and glob imports — only type
 re-exports — and reject macro definitions, trait/union/extern
@@ -1057,7 +1076,19 @@ instances, so impure `Add`/`==`/index/`Drop`/`Clone` impls and
 inherent methods sharing a whitelisted name reject, naming the
 impl; static and thread-local references, interior-mutability
 operations, indirect calls, and calls to unmarked foreign
-functions reject. Constructors lower to MIR aggregates, never
+functions reject. Const paths are resolved here: a path
+resolving to a static rejects naming it, and a const/associated
+const whose initializer references a static or thread-local
+rejects as an impure const initializer naming both — concrete
+consts by evaluating and scanning the value's allocation
+provenance, generic-dependent local consts by walking the
+initializer MIR at the declaration (nested consts and const-fn
+calls included). Recorded ceilings: a foreign generic const and
+a generic trait associated const have no walkable initializer
+at the use site (concrete instantiations are evaluated and
+scanned); const evaluation cannot read mutable state, so a
+static reference in the initializer is the only laundering
+channel either ceiling can hide. Constructors lower to MIR aggregates, never
 calls, so a call resolving to a capitalized function that is not
 a marked `#[cl_pure]` helper rejects — the tuple-variant spelling
 exempted above cannot answer to a function body
@@ -2567,7 +2598,23 @@ verdict. This is not a general termination prover: an
 unbounded, data-dependent, dynamic-bound, or
 unproven-counter-bound loop in a `#[total]` body (or in a
 bound callee inlined into one) refuses by name at
-encoding. Composition follows the existing projection
+encoding. `#[total(variant = <expr>)]` is the
+termination form: each data-dependent or
+unproven-counter loop instead carries a per-iteration
+obligation that the variant -- evaluated in the loop's
+local environment before/after the body on paths that
+take the iteration and do not break/return -- strictly
+decreases and stays bounded below (signed variants stay
+>= 0), discharged pair-required as its own verdict leg
+alongside never-panics; the bounded-unroll loop-bound
+obligation must also discharge, so a variant never
+licenses silent truncation. The variant form on a
+pure/free helper marks its data-dependent loops only
+(innermost marked context wins under inlining); a
+non-integer or type-changing variant, a variant that
+does not evaluate in a covered loop's environment, and
+a declared variant no data-dependent loop consumed all
+refuse by name. Composition follows the existing projection
 discipline: a caller may assume a callee's never_panics
 only conditional on its requires — the argument part is
 discharged at the call site, the state part is named
@@ -2833,3 +2880,39 @@ no-matches by default and comb+delay substitutions only
 on opt-in. Every transform site, obligation,
 warning, and semantic delta is ledgered in the report; an
 unledgered delta is a bug class.
+
+
+## 14. Composition — parameter negotiation (ratchet-compose)
+
+SoC assembly negotiates parameters between generator instances
+instead of the parent passing them top-down. A protocol carries
+Down (outward to inward), Up (inward to outward), and Edge
+(settled) parameter types plus a required interface contract name:
+every negotiated node carries a `#[cl_interface]` contract, the
+single boundary definition; bare caller/callee groups cannot be
+negotiated. Nodes are fixed, derived from opposite-direction
+parameters of the same generator (direction runtime-checked by
+the builder; same-direction reads are named errors), or boundary
+nodes forwarded out of a wrapper. Negotiation is structure check,
+acyclic parameter dependency graph (cycle is a named error, no
+fixpoint), propagate, per-bind settle, parameter assembly.
+Rejection names bind and values. Pending checks are legal only at
+boundaries. Const-generic parameters dispatch via `specialize!`
+over a per-generator declared specialization set; a negotiated
+value outside the set is a named negotiation error, never silent
+widening. A negotiated wrapper may be frozen as an IP block:
+placement re-settles boundary edges and a changed frozen edge is
+a named error; interiors never re-negotiate. A boundary settled
+with pending checks may complete at placement only as its
+protocol's `frozen_edge_accepts` allows (default exact equality).
+Stdlib protocols (queue, bus, address-map allocation over
+`QueueIfc`/`BusIfc`/`AddressMapIfc`) ship in ratchet-compose;
+address-map base assignment is the pending-boundary completion
+case, overlap checked by the allocator over all settled edges.
+Settled edges record into the design snapshot and KDB listing
+(listing records, not signals). Negotiation lowers
+to ordinary construct/bind elaboration unchanged: negotiated
+values are elaboration constants, topology-is-config preserved,
+no SV/driver impact. The stdlib protocols' settled-edge
+guarantees and contract link are formal-gated
+(docs/FORMAL_COMPOSE.md). Detail: docs/COMPOSE.md.

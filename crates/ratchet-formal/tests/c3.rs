@@ -59,6 +59,24 @@ struct Dut {
 
 const HIERARCHY_TOPS: &[&str] = &["TopCL", "BufferValidReadyCL", "TopPipelineCL"];
 
+fn all_halt_imem_literal() -> String {
+    // Instr { op: 3-bit tag (Halt = 6), rd/rs1/rs2 u8,
+    // imm i64, target u32 } = 123 bits MSB-first;
+    // [Instr; 16] element 0 at LSB, 1968 bits total.
+    let mut acc = vec![0u8; (1968 + 7) / 8];
+    for i in 0..16u32 {
+        let bit = i * 123 + 120;
+        for b in 0..3u32 {
+            if (6u32 >> b) & 1 == 1 {
+                let at = bit + b;
+                acc[(at / 8) as usize] |= 1 << (at % 8);
+            }
+        }
+    }
+    let hex: String = acc.iter().rev().map(|b| format!("{b:02x}")).collect();
+    format!("1968'h{hex}")
+}
+
 fn emit_dut(name: &str) -> Dut {
     let (_, entry) = corpus_enc(name);
     let sources = source_files(entry.file);
@@ -66,6 +84,16 @@ fn emit_dut(name: &str) -> Dut {
     if HIERARCHY_TOPS.contains(&name) {
         let mut design = DesignConfig::new(name).expose_versions();
         design.top = emit_config_for(&cfg);
+        if name == "TopPipelineCL" {
+            // Match the encoder specialization: corpus imem is
+            // all-Halt (Op tag 6, other fields 0), packed
+            // MSB-first per Instr (123 bits), element 0 at LSB.
+            design = design.instance(
+                "fetch",
+                ratchet_sv::EmitConfig::new("FetchCL")
+                    .config_value("imem", &all_halt_imem_literal()),
+            );
+        }
         if name == "TopCL" {
             // Match the encoder specialization: source base/limit.
             design = design.instance(
@@ -858,9 +886,7 @@ fn sby_bmc(name: &str, named: &NamedProp, depth: u32, expect_pass: bool) {
     let (sv, top) = formal_top(name, named);
     let dir = temp_dir(&format!("sby-{name}-{}", named.name.as_deref().unwrap_or("p")));
     std::fs::write(dir.join("design.sv"), &sv).unwrap();
-    let cfg = format!(
-        "[options]\nmode bmc\ndepth {depth}\n\n[engines]\nsmtbmc z3\n\n[script]\nverilog_defines -D RATCHET_FORMAL_ASSERT\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
-    );
+    let cfg = ratchet_formal::refine::sby_config(&top, "bmc", depth, "z3");
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let extra = engine_path(&sby);
     let run = run_tool_env(
@@ -1837,6 +1863,213 @@ fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
                 Expr::ult(Expr::bv_var("tail", 32), Expr::bv(4, 32)),
             ]))
         }
+        "FpDivSqrtCL" => {
+            // Strengthened boundary invariant, proved
+            // base+step pair-required in unknowns_sliced
+            // `unknowns_fpdivsqrt_strengthened_invariant`.
+            // C3 legs stay Unknown at cap with it
+            // (FORMAL_C3 addendum); no verdict claim.
+            use ratchet_formal::Expr;
+            let phase = Expr::bv_var("eng.phase", 32);
+            let resp = Expr::bool_var("resp_slot.valid");
+            Some(Expr::and(vec![
+                Expr::ule(phase.clone(), Expr::bv(2, 32)),
+                Expr::implies(
+                    resp.clone(),
+                    Expr::or(vec![
+                        Expr::and(vec![
+                            Expr::eq(phase.clone(), Expr::bv(0, 32)),
+                            Expr::bool_var("eng_next.valid").not(),
+                        ]),
+                        Expr::and(vec![
+                            Expr::bool_var("eng_next.valid"),
+                            Expr::eq(
+                                Expr::bv_var("eng_next.value.phase", 32),
+                                Expr::bv(0, 32),
+                            ),
+                        ]),
+                    ]),
+                ),
+                Expr::implies(Expr::bool_var("taken.valid"), resp),
+                Expr::implies(
+                    Expr::bool_var("req_slot.valid"),
+                    Expr::bool_var("req_slot.consumed"),
+                ),
+                Expr::bool_var("resp_slot.consumed").not(),
+                Expr::bool_var("taken.consumed").not(),
+                Expr::implies(
+                    Expr::bool_var("eng_next.valid"),
+                    Expr::ule(
+                        Expr::bv_var("eng_next.value.phase", 32),
+                        Expr::bv(2, 32),
+                    ),
+                ),
+            ]))
+        }
+        "UpConverterCL" => {
+            use ratchet_formal::Expr;
+            Some(Expr::and(vec![
+                Expr::ule(Expr::bv_var("demux", 32), Expr::bv(1, 32)),
+                Expr::implies(
+                    Expr::bool_var("taken.valid"),
+                    Expr::bool_var("strobe"),
+                ),
+            ]))
+        }
+        "PacketFifoCL" => {
+            // Corpus point PAYLOAD_DEPTH=4, PARAM_DEPTH=2,
+            // BUFFERED=false: both FIFOs' head/tail/level
+            // relations, occupied-entry Poison init, and the
+            // unbuffered output registers never loading.
+            // Without it state correspondence is not
+            // inductive (prove FAIL both engines, basecase
+            // PASS; 2026-12-25 refused-class attack).
+            use ratchet_formal::Expr;
+            let bv = |n: &str| Expr::bv_var(n, 32);
+            let lit = |v: u128| Expr::bv(v, 32);
+            let mut parts = vec![
+                Expr::ult(bv("pay_head"), lit(4)),
+                Expr::ult(bv("pay_tail"), lit(4)),
+                Expr::ule(bv("pay_level"), lit(4)),
+                Expr::eq(
+                    bv("pay_tail"),
+                    Expr::urem(Expr::add(bv("pay_head"), bv("pay_level")), lit(4)),
+                ),
+                Expr::ult(bv("param_head"), lit(3)),
+                Expr::ult(bv("param_tail"), lit(3)),
+                Expr::ule(bv("param_level"), lit(3)),
+                Expr::eq(
+                    bv("param_tail"),
+                    Expr::urem(
+                        Expr::add(bv("param_head"), bv("param_level")),
+                        lit(3),
+                    ),
+                ),
+                Expr::bool_var("pay_out_valid").not(),
+                Expr::bool_var("param_out_valid").not(),
+                Expr::bool_var("pay_out_data.init").not(),
+                Expr::bool_var("param_out_data.init").not(),
+                Expr::implies(
+                    Expr::bool_var("taken.valid"),
+                    Expr::ugt(bv("pay_level"), lit(0)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("taken_last.valid"),
+                    Expr::bool_var("taken.valid"),
+                ),
+                // A pending accepted beat rides a non-full
+                // FIFO (enq ready was checked post-COMMIT).
+                Expr::implies(
+                    Expr::bool_var("in_req.valid"),
+                    Expr::ult(bv("pay_level"), lit(4)),
+                ),
+                Expr::implies(
+                    Expr::and(vec![
+                        Expr::bool_var("in_req.valid"),
+                        Expr::bool_var("in_req.payload.last"),
+                    ]),
+                    Expr::ult(bv("param_level"), lit(3)),
+                ),
+                Expr::implies(
+                    Expr::bool_var("taken_last.valid"),
+                    Expr::ugt(bv("param_level"), lit(0)),
+                ),
+            ];
+            for i in 0..4u128 {
+                // Offset as (i + depth - head) % depth: the
+                // BV subtraction (i - head) wraps at 2^32,
+                // whose residue mod 3 is not 0, so the
+                // depth-3 param offsets would be wrong.
+                let off = Expr::urem(
+                    Expr::sub(Expr::add(lit(i), lit(4)), bv("pay_head")),
+                    lit(4),
+                );
+                parts.push(Expr::implies(
+                    Expr::ult(off, bv("pay_level")),
+                    Expr::bool_var(format!("pay_data.init[{i}]")),
+                ));
+            }
+            for i in 0..3u128 {
+                let off = Expr::urem(
+                    Expr::sub(Expr::add(lit(i), lit(3)), bv("param_head")),
+                    lit(3),
+                );
+                let init = if i < 2 {
+                    format!("param_data.init[{i}]")
+                } else {
+                    "param_extra.init".to_string()
+                };
+                parts.push(Expr::implies(
+                    Expr::ult(off, bv("param_level")),
+                    Expr::bool_var(init),
+                ));
+            }
+            Some(Expr::and(parts))
+        }
+        "SinkCL" | "RetireSinkCL" => {
+            // Capture-log capacity: count never exceeds the
+            // 64-entry log, a pending beat rides a non-full
+            // log (readiness enforces count < 64 at accept;
+            // commit consumes and increments), and log
+            // entries at/after count are still reset-zero
+            // (writes are sequential from 0).
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("count", 64);
+            let mut parts = vec![
+                Expr::ule(count.clone(), Expr::bv(64, 64)),
+                Expr::implies(
+                    Expr::and(vec![
+                        Expr::bool_var("req.valid"),
+                        Expr::bool_var("req.consumed").not(),
+                    ]),
+                    Expr::ult(count.clone(), Expr::bv(64, 64)),
+                ),
+            ];
+            let logs: &[(&str, u32)] = if name == "SinkCL" {
+                &[("log", 64)]
+            } else {
+                &[("log_pc", 32), ("log_result", 64)]
+            };
+            for (field, w) in logs {
+                for i in 0..64u128 {
+                    parts.push(Expr::implies(
+                        Expr::ule(count.clone(), Expr::bv(i, 64)),
+                        Expr::eq(
+                            Expr::bv_var(format!("{field}[{i}]"), *w),
+                            Expr::bv(0, *w),
+                        ),
+                    ));
+                }
+            }
+            Some(Expr::and(parts))
+        }
+        "TopPipelineCL" => {
+            // Sink child capacity invariant, instance-prefixed.
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("sink.count", 64);
+            let mut parts = vec![
+                Expr::ule(count.clone(), Expr::bv(64, 64)),
+                Expr::implies(
+                    Expr::and(vec![
+                        Expr::bool_var("sink.req.valid"),
+                        Expr::bool_var("sink.req.consumed").not(),
+                    ]),
+                    Expr::ult(count.clone(), Expr::bv(64, 64)),
+                ),
+            ];
+            for (field, w) in [("sink.log_pc", 32), ("sink.log_result", 64)] {
+                for i in 0..64u128 {
+                    parts.push(Expr::implies(
+                        Expr::ule(count.clone(), Expr::bv(i, 64)),
+                        Expr::eq(
+                            Expr::bv_var(format!("{field}[{i}]"), w),
+                            Expr::bv(0, w),
+                        ),
+                    ));
+                }
+            }
+            Some(Expr::and(parts))
+        }
         _ => None,
     }
 }
@@ -1879,14 +2112,7 @@ fn sby_run(
     };
     let dir = temp_dir(&format!("refine-{tag}-{mode}-{engine}"));
     std::fs::write(dir.join("design.sv"), sv).unwrap();
-    let defines = if mode == "prove" {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
-    } else {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT"
-    };
-    let cfg = format!(
-        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
-    );
+    let cfg = ratchet_formal::refine::sby_config(top, mode, depth, engine);
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let run = run_tool_env(
         &sby,
@@ -2070,21 +2296,78 @@ fn c3_packcl_deq_peek_encoder_replay() {
 
 #[test]
 fn c3_g2_refinement_refusals() {
-    // ArbiterCL: caller site-count correspondence gap.
-    let (enc, _) = corpus_enc("ArbiterCL");
-    let dut = emit_dut("ArbiterCL");
-    let err = ratchet_formal::refine::emit_miter(
-        &enc,
-        &dut.sv,
-        &dut.module,
-        &dut.ports,
-        &dut.signals,
-        None,
-    )
-    .err()
-    .expect("ArbiterCL refinement must refuse by name");
-    println!("ArbiterCL refused: {err}");
-    assert!(err.contains("refused by name"), "{err}");
+    // Refused-class attack (2026-12-25): the five
+    // miter-refused and one SV-emission-refused corpus
+    // components whose refusals were formal-layer gaps now
+    // build miters. ArbiterCL caller sites match the SV
+    // site count exactly (exact counter-loop trip bound;
+    // the slack bound encoded 7 sites for a 4-trip loop).
+    // Up/DownConverterCL carry no spurious param leaf
+    // (declared generic default `P = ()` applied instead
+    // of the same-named config parameter). PacketFifoCL
+    // Poison sub-leaves guard on the field init leaf.
+    // PacketDispatcherCL family-callee lengths are in the
+    // corpus specialization. MultiplierCL already built
+    // after the signed-division spelling fix.
+    for name in [
+        "ArbiterCL",
+        "UpConverterCL",
+        "DownConverterCL",
+        "PacketFifoCL",
+        "MultiplierCL",
+        "PacketDispatcherCL",
+    ] {
+        let (enc, _) = corpus_enc(name);
+        if name == "ArbiterCL" {
+            assert_eq!(
+                enc.caller_sites.len(),
+                4,
+                "ArbiterCL caller sites must equal the SV site count"
+            );
+        }
+        if matches!(name, "UpConverterCL" | "DownConverterCL") {
+            assert!(
+                !enc.ts
+                    .state
+                    .iter()
+                    .any(|v| v.name == "in_req.payload.param"),
+                "{name} unit param must not encode a state leaf"
+            );
+        }
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("miter {name} must build: {e}"));
+        println!("{name} miter builds (refused-class attack)");
+    }
+    // D1 decision (2026-12-25): SinkCL / RetireSinkCL /
+    // TopPipelineCL are synth-marked (capture log is a
+    // fixed 64-entry register file, capacity
+    // readiness-enforced; top is pure wiring as TopCL).
+    // Their miters must build; verdict legs are env-gated
+    // in unknowns_c3_d1_synth.
+    for name in ["SinkCL", "RetireSinkCL", "TopPipelineCL"] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("miter {name} must build (D1 synth): {e}"));
+        println!("{name} miter builds (D1 synth decision)");
+    }
     // Regression (2026-12-24 re-verification): the signed
     // overflow lower bound is MIN sign-extended; unfolded,
     // SExt of a literal has no SV form and ExecuteCL /
@@ -2370,4 +2653,152 @@ fn c3_g2_debug_one() {
     if verdict == "FAIL" {
         println!("{out}");
     }
+}
+
+/// D1 synth decision legs (2026-12-25): SinkCL /
+/// RetireSinkCL prove-4 under bitwuzla + boolector
+/// (any-two counted legs; z3/cvc5/yices Unknown at cap
+/// on the 64-entry log register file), BMC-6 bitwuzla,
+/// negated-corr_io mutant BMC-6 FAIL. TopPipelineCL
+/// prove-4 Unknown under z3/bitwuzla/boolector at cap,
+/// BMC-6 bitwuzla PASS, mutant FAIL -- class Unknown,
+/// tabled. Env-gated heavy legs, original 60 s/engine
+/// cap.
+#[test]
+fn unknowns_c3_d1_synth() {
+    if std::env::var_os("RATCHET_FORMAL_D1").is_none() {
+        println!("SKIP unknowns_c3_d1_synth (set RATCHET_FORMAL_D1=1)");
+        return;
+    }
+    if !tools_present(
+        "unknowns_c3_d1_synth",
+        &[("RATCHET_FORMAL_SBY", "sby")],
+    ) {
+        return;
+    }
+    for name in ["SinkCL", "RetireSinkCL"] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        for engine in ["bitwuzla", "boolector"] {
+            let (v, t, out) = sby_run(
+                &format!("{name}-d1"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                engine,
+                60,
+            );
+            println!(
+                "{name} d1 prove4 {engine} {} {:.1}s",
+                match v {
+                    SbyVerdict::Pass => "PASS",
+                    SbyVerdict::Fail => "FAIL",
+                    SbyVerdict::Unknown => "UNKNOWN",
+                },
+                t.as_secs_f64()
+            );
+            assert!(
+                matches!(v, SbyVerdict::Pass),
+                "{name} prove4 {engine} counted leg\n{out}"
+            );
+        }
+        let (v, t, out) = sby_run(
+            &format!("{name}-d1"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} d1 bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+        assert!(matches!(v, SbyVerdict::Pass), "{name} bmc6\n{out}");
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+        let (v, t, out) = sby_run(
+            &format!("{name}-d1-mut"),
+            &mutated,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} d1 mutated bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+        assert!(matches!(v, SbyVerdict::Fail), "mutated {name}\n{out}");
+    }
+    // TopPipelineCL: prove Unknown at cap (no FAIL),
+    // BMC-6 PASS, mutant FAIL.
+    let name = "TopPipelineCL";
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+    for engine in ["z3", "bitwuzla", "boolector"] {
+        let (v, t, out) = sby_run(
+            &format!("{name}-d1"),
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!(
+            "{name} d1 prove4 {engine} {} {:.1}s",
+            match v {
+                SbyVerdict::Pass => "PASS",
+                SbyVerdict::Fail => "FAIL",
+                SbyVerdict::Unknown => "UNKNOWN",
+            },
+            t.as_secs_f64()
+        );
+        assert!(
+            !matches!(v, SbyVerdict::Fail),
+            "{name} prove4 {engine} divergence\n{out}"
+        );
+    }
+    let (v, t, out) = sby_run(
+        &format!("{name}-d1"),
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} d1 bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+    assert!(matches!(v, SbyVerdict::Pass), "{name} bmc6\n{out}");
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+    let (v, t, out) = sby_run(
+        &format!("{name}-d1-mut"),
+        &mutated,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} d1 mutated bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+    assert!(matches!(v, SbyVerdict::Fail), "mutated {name}\n{out}");
 }

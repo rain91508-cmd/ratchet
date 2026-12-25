@@ -131,8 +131,11 @@ pub fn ensures(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Tier 2 totality markers: `#[never_panics]` (no fault
 /// under requires + invariant, discharged as a contract
 /// verdict) and `#[total]` (never_panics plus a bounded-loop
-/// census; not a general termination prover) on
-/// `#[callee]`/`#[once]`/`#[commit]` methods. Inside
+/// census) on `#[callee]`/`#[once]`/`#[commit]` methods;
+/// `#[total(variant = <expr>)]` instead carries a
+/// per-iteration decrease + bounded-below termination
+/// obligation for data-dependent loops (also allowed on a
+/// pure/free helper, marking its loops only). Inside
 /// `#[cl_impl]` the derive expander kind-validates and strips
 /// them; the formal crate reads them from source text.
 #[proc_macro_attribute]

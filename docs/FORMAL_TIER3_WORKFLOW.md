@@ -13,7 +13,7 @@ Every formal verdict names exactly one discharge class:
 
 | Class | Meaning | Trusted base |
 |---|---|---|
-| `smt` | SMT-LIB query, solver pair agreement | encoder, solver pair |
+| `smt` | SMT-LIB query, pair-required agreement (any two independent engines, ruling 2026-12-25; default z3+cvc5) | encoder, agreeing engines |
 | `lean` | Lean proof term, kernel-checked | Lean kernel, semantics encoding, listed axioms |
 | `axiom` | assumed, not discharged (`#[axiom]`) | the axiom itself, listed |
 | `lean+smt` | same contract discharged both ways, agreement recorded | union of both |
@@ -97,3 +97,30 @@ the axiom gate, and the differential replay against the
 committed trace. It is required-green: measured clean build
 is seconds, so skip-with-lines applies only to local runs
 without a toolchain (`formal-lean/check.sh`), not to CI.
+
+## Addendum 2026-12-24 — lean-smt adoption
+
+lean-smt is adopted for Int-class leaf-abstracted goals
+only (probe verdict, `docs/FORMAL_TIER3_LEANSMT_PROBE.md`),
+in the opt-in package `formal-lean-adopt/` — deliberately
+not in the default build or the CI `lean` job
+(dependency weight 602 jobs / ~811 MB / ~7 min cold,
+measured in the probe). Run
+`formal-lean-adopt/check.sh` explicitly, or the formal
+suite with `RATCHET_FORMAL_LEAN_ADOPT=1`.
+
+Discharge class: `lean`. The `smt` tactic reconstructs
+the cvc5 CPC proof into a Lean proof term; the kernel
+checks it and the axiom gate enforces the same allowlist
+`{propext, Classical.choice, Quot.sound}` — no
+`autoSMTSorry` trusted-oracle mode is adopted, and a
+reconstructed conjunct is never counted as a corpus
+verdict (the full generated VCs already carry `lean`
+verdicts in `formal-lean/`; adoption discharges their
+leaf-abstracted conjuncts as an additional path).
+
+Fragment boundary is enforced before discharge by
+`#adopt_check` (`Adopt/Fragment.lean`): `Nat`/`Int`/`Bool`
+leaf binders only; BitVec, State/Option/function/dependent
+binders, and division/modulo refuse by name. Those goals
+belong to the DIY translator (`lean+smt`) or a Lean proof.

@@ -5,7 +5,7 @@
 //! table (field classes are known there, not in the impl macro).
 
 use crate::trace::{
-    FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
+    FieldTrace, LatencyTraceMeta, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
 };
 use crate::sv::{DivModSite, SynthClass, TypeLayout};
 use crate::interface::ContractInfo;
@@ -400,6 +400,11 @@ pub trait CallerState {
         Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
         Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
     )>;
+    /// Latency response trace metadata (`resp_valid`/`resp`), if
+    /// this caller is bound to a `#[latency(..)]` unit.
+    fn latency_trace(&self) -> Option<LatencyTraceMeta> {
+        None
+    }
     /// The bound callee's derived-`rdy` function, if bound.
     fn rdy_fn(&self) -> Option<Rc<dyn Fn() -> bool>>;
     /// Install the trace call wrapper: captures argument/return
@@ -433,6 +438,9 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
             .trace_meta
             .as_ref()
             .map(|m| (m.arg_describe.clone(), m.ret_describe.clone()))
+    }
+    fn latency_trace(&self) -> Option<LatencyTraceMeta> {
+        self.borrow().latency_trace.clone()
     }
     fn rdy_fn(&self) -> Option<Rc<dyn Fn() -> bool>> {
         self.borrow().rdy_fn.clone()

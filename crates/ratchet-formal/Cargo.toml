@@ -6,12 +6,14 @@ license.workspace = true
 description = "Formal layer for Ratchet CL components: transition-semantics encoding to SMT-LIB, invariant/property discharge via solver subprocesses, SVA-style assertion surface"
 
 [dependencies]
+ratchet-compose = { path = "../ratchet-compose" }
 ratchet-sv = { path = "../ratchet-sv" }
 syn = { version = "2", features = ["full", "parsing", "printing"] }
 proc-macro2 = "1"
 quote = "1"
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "parsing", "printing"] }
 ratchet = { path = "../ratchet" }
 ratchet-stdlib = { path = "../ratchet-stdlib" }
 ratchet-derive = { path = "../ratchet-derive" }

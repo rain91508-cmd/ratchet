@@ -869,6 +869,7 @@ impl Randomizer {
             let needs = QueryNeeds {
                 lia: declared.values().any(|s| *s == Sort::Int),
                 bv: declared.values().any(|s| matches!(s, Sort::Bv(_))),
+                quantified: false,
             };
             let caps = config.probe();
             let chosen = config

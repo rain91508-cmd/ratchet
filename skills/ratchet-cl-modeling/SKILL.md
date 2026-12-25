@@ -990,3 +990,16 @@ Accept `rdy()/call()/try_call()`, collect `resp_valid()/resp()`
 exactly N cycles after accept. Pipelined accepts per cycle
 (capacity N+1), multicycle busy until resp consumed. Only
 annotated sites change latency.
+
+## Composition (SPEC §14, docs/COMPOSE.md)
+SoC assembly: `crates/ratchet-compose` negotiates parameters
+between generators over protocols (Down/Up/Edge + required
+interface contract), acyclic, named errors, boundary-only
+pending, frozen wrappers, per-generator specialization sets
+dispatched via specialize!. Lowers to ordinary construct/bind.
+Stdlib protocols in `ratchet_compose::protocols` (queue/bus/
+address-map over QueueIfc/BusIfc/AddressMapIfc in ratchet-stdlib);
+address base pending at freeze completes at placement
+(`frozen_edge_accepts`, pending boundaries only); settled edges
+record into design snapshot + KDB listing. Example:
+`crates/ratchet-compose/examples/soc.rs`.

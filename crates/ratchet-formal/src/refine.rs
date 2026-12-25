@@ -8,8 +8,9 @@
 //! caller-attempt wires) instantiated beside the DUT, with
 //! correspondence assertions and legality assumptions.
 //! Discharge is SymbiYosys `prove` (k-induction, smtbmc
-//! engines; z3 and cvc5 runs must agree) plus a BMC base
-//! check from reset.
+//! engines; pair-required -- any two independent engines
+//! agreeing, engine-pair ruling 2026-12-25, default
+//! z3+cvc5) plus a BMC base check from reset.
 //!
 //! Correspondence proved, exactly:
 //! - State: at each cycle start, DUT registers (`q` phase)
@@ -72,6 +73,98 @@ use crate::smt::{Expr, Sort};
 use crate::sv::{expr_to_sv, pack_leaves, sanitize, slice_compare_clauses, PackedLeaf};
 use ratchet_sv::{LeafClass, PortGroup, PortKind, VersionSignal};
 use std::collections::BTreeMap;
+
+/// SymbiYosys config for a refinement miter run.
+///
+/// The script flattens the miter hierarchy and runs
+/// `opt -full` across module boundaries before `prep`:
+/// without it, `prep` optimizes DUT and reference
+/// separately and the correspondence cone stays
+/// duplicated (measured 2026-12-24: CrcProcessorCL
+/// `corr_r` prove cvc5 Unknown at the 60 s cap with
+/// plain `prep`, PASS ~4 s flattened+optimized, z3
+/// PASS both ways; FpDivSqrtCL remains Unknown both
+/// ways). Flattening/opt are semantics-preserving
+/// yosys passes over the same assertions/assumptions;
+/// the differential control is a mutated miter that
+/// must still FAIL under this script (unknowns_sliced
+/// `unknowns_c3_crc_opt_proven`).
+pub fn sby_config(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "verilog_defines -D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nhierarchy -top {top}\nflatten\nproc\nopt -full\nmemory -nomap\nopt -full\nprep -top {top}\n\n[files]\ndesign.sv\n"
+    )
+}
+
+/// Slang-frontend variant of `sby_config`: `read_slang`
+/// elaborates the miter directly to word-level netlist,
+/// avoiding the yosys AST frontend `proc_mux` decision-tree
+/// explosion on large inlined-helper processes (measured
+/// 2026-12-25: FpDivSqrtCL miter yosys script 113 s plain
+/// `prep` / 146 s flattened+opt, of which `proc_mux` 92 s,
+/// vs ~19 s slang+flatten+`opt -fast` (~28 s with the full-opt pipeline the landed script uses, which cvc5 needs on CrcProcessorCL); the 60 s/engine cap
+/// was consumed before the solver started, so the recorded
+/// Unknown was a frontend timeout, not a solver verdict).
+/// The script is otherwise the same assertions/assumptions;
+/// differential control is a component proven under both
+/// frontends plus a mutated miter that must FAIL under slang
+/// (unknowns_sliced `unknowns_c3_slang_differential`).
+/// Requires the yosys slang plugin (`read_slang`); tool
+/// absence is skip-with-lines at the harness gate.
+pub fn sby_config_slang(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nproc\nopt -full\nmemory -nomap\nopt -full\nprep -top {top}\n\n[files]\ndesign.sv\n"
+    )
+}
+
+/// Lean slang script: `proc -noopt` + `memory -nomap` +
+/// `opt_clean`, no `opt -full`/`prep`. Measured
+/// 2026-12-25 on the LRU miters: `opt -full` + `prep`
+/// cost ~33 s of the 60 s/engine cap on top of ~30 s
+/// `read_slang` elaboration of the DUT text, so the
+/// solver never started; the lean script leaves the
+/// assertion/assumption set unchanged (proc/memory/
+/// opt_clean are semantics-preserving yosys transforms)
+/// and PseudoLruCL/TrueLruCL prove in 47 s/16 s total
+/// under bitwuzla. Differential control: the
+/// negated-`corr_io` mutant must still FAIL BMC under
+/// this script (`unknowns_c3_lru_slang_min`).
+pub fn sby_config_slang_min(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nproc -noopt\nmemory -nomap\nopt_clean\n\n[files]\ndesign.sv\n"
+    )
+}
+
+/// Miter SV spelled for the slang frontend, which does not
+/// know the yosys `$initstate` system name: the initial-state
+/// assumption gate becomes an init-1 flop cleared after the
+/// first clock (same `past_valid` pattern the miter already
+/// uses). Basecase semantics are identical (gate true only
+/// at step 0); in induction the gate flop is anyinit like
+/// `past_valid`, and the induction hypothesis is carried by
+/// the asserted correspondence/invariant, exactly as with
+/// `$initstate` (which is also false at induction start).
+pub fn slang_compatible_sv(sv: &str) -> String {
+    sv.replace(
+        "reg past_valid = 0;",
+        "reg past_valid = 0; reg initstate_r = 1; always @(posedge clk) initstate_r <= 0;",
+    )
+    .replace("$initstate", "initstate_r")
+}
 
 pub struct Miter {
     pub sv: String,
@@ -325,6 +418,52 @@ fn emit_miter_inner(
         signals,
         widths,
     };
+    // Constant step targets (config-derived helper locals
+    // such as `ways = 4`): substituting them into the
+    // spelled expressions collapses fault path conditions
+    // that are constant-false. Without this the
+    // obligations disjunction inlines every fault term
+    // with its full path condition (measured 2026-12-25:
+    // PseudoLruCL `obligations_bad` was a single
+    // 398k-char line; the yosys/slang frontend alone
+    // exceeded the 60 s/engine cap and the solver never
+    // started -- the LRU Unknown class). `simplify` is
+    // semantics-preserving by construction; the
+    // differential gate is the C3 suite (proven miters
+    // stay proven, negated-corr_io mutants still FAIL).
+    let mut const_map: BTreeMap<String, Expr> = BTreeMap::new();
+    for _ in 0..ts.step.len().max(1) {
+        let mut grew = false;
+        for a in &ts.step {
+            if const_map.contains_key(&a.target) {
+                continue;
+            }
+            let e = a.expr.simplify(&const_map);
+            if matches!(e, Expr::Bool(_) | Expr::Bv(..)) {
+                const_map.insert(a.target.clone(), e);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let simp = |e: &Expr| e.simplify(&const_map);
+    // Obligation terms, simplified, one wire per term so
+    // no spelled line inlines the whole disjunction.
+    let obl_terms: Vec<(String, Vec<Expr>)> = ts
+        .obligations
+        .iter()
+        .map(|(class, e)| {
+            let e = simp(e);
+            let terms = match e {
+                Expr::Or(v) => v,
+                Expr::Bool(false) => Vec::new(),
+                other => vec![other],
+            };
+            (class.clone(), terms)
+        })
+        .collect();
     let ref_module = format!("ref_{}", sanitize(&ts.name));
     // ---- reference module ----
     let mut sv = String::new();
@@ -430,9 +569,17 @@ fn emit_miter_inner(
             sanitize(&a.target)
         ));
     }
+    for (class, terms) in &obl_terms {
+        for i in 0..terms.len() {
+            sv.push_str(&format!(
+                "    logic obl_{}_{i};\n",
+                sanitize(class)
+            ));
+        }
+    }
     for a in &ts.step {
         let w = gen.widths[&a.target];
-        let (e, ew) = gen.expr(&a.expr, Some(w))?;
+        let (e, ew) = gen.expr(&simp(&a.expr), Some(w))?;
         sv.push_str(&format!(
             "    assign w_{} = {};\n",
             sanitize(&a.target),
@@ -445,36 +592,40 @@ fn emit_miter_inner(
         let parts: Result<Vec<_>, _> = ts
             .constraints
             .iter()
-            .map(|c| gen.expr(c, Some(1)).map(|(s, _)| s))
+            .map(|c| gen.expr(&simp(c), Some(1)).map(|(s, _)| s))
             .collect();
         format!("({})", parts?.join(" && "))
     };
     sv.push_str(&format!("    assign legal = {legal};\n"));
-    let obligations = if ts.obligations.is_empty() {
+    let mut obl_wires: Vec<String> = Vec::new();
+    for (class, terms) in &obl_terms {
+        for (i, t) in terms.iter().enumerate() {
+            let (e, _) = gen.expr(t, Some(1))?;
+            let wire = format!("obl_{}_{i}", sanitize(class));
+            sv.push_str(&format!("    assign {wire} = {e};\n"));
+            obl_wires.push(wire);
+        }
+    }
+    let obligations = if obl_wires.is_empty() {
         "1'b0".to_string()
     } else {
-        let parts: Result<Vec<_>, _> = ts
-            .obligations
-            .iter()
-            .map(|(_, e)| gen.expr(e, Some(1)).map(|(s, _)| s))
-            .collect();
-        format!("({})", parts?.join(" || "))
+        format!("({})", obl_wires.join(" || "))
     };
     sv.push_str(&format!(
         "    assign obligations_bad = {obligations};\n"
     ));
     let auto_inv = match &ts.auto_invariant {
-        Some(e) => gen.expr(e, Some(1))?.0,
+        Some(e) => gen.expr(&simp(e), Some(1))?.0,
         None => "1'b1".to_string(),
     };
     sv.push_str(&format!("    assign auto_inv = {auto_inv};\n"));
     if let Some(inv) = invariant {
-        let (e, _) = gen.expr(inv, Some(1))?;
+        let (e, _) = gen.expr(&simp(inv), Some(1))?;
         sv.push_str(&format!("    assign inv = {e};\n"));
     }
     for (name, e) in &ts.outputs {
         let w = sort_width(e.sort()).unwrap();
-        let (s, sw) = gen.expr(e, Some(w))?;
+        let (s, sw) = gen.expr(&simp(e), Some(w))?;
         sv.push_str(&format!(
             "    assign out_{} = {};\n",
             sanitize(name),
@@ -486,7 +637,7 @@ fn emit_miter_inner(
             .called_input
             .strip_suffix("_called")
             .unwrap_or(&m.called_input);
-        let (s, _) = gen.expr(&m.rdy, Some(1))?;
+        let (s, _) = gen.expr(&simp(&m.rdy), Some(1))?;
         sv.push_str(&format!(
             "    assign rdy_{} = {s};\n",
             sanitize(prefix)
@@ -496,14 +647,14 @@ fn emit_miter_inner(
         if site.op == "rdy" {
             continue;
         }
-        let (s, _) = gen.expr(&site.attempt, Some(1))?;
+        let (s, _) = gen.expr(&simp(&site.attempt), Some(1))?;
         sv.push_str(&format!(
             "    assign attempt_{} = {s};\n",
             sanitize(&site.ok_input)
         ));
         for (suffix, e) in &site.arg_leaves {
             let w = sort_width(e.sort()).unwrap();
-            let (s, sw) = gen.expr(e, Some(w))?;
+            let (s, sw) = gen.expr(&simp(e), Some(w))?;
             sv.push_str(&format!(
                 "    assign {} = {};\n",
                 arg_leaf_wire(&site.ok_input, suffix),
@@ -514,7 +665,7 @@ fn emit_miter_inner(
     for (name, e) in &ts.post_commit {
         let sort = ts.state_sort(name).unwrap();
         let w = leaf_width(enc, signals, name, sort)?;
-        let (s, sw) = gen.expr(e, Some(w))?;
+        let (s, sw) = gen.expr(&simp(e), Some(w))?;
         sv.push_str(&format!(
             "    assign post_{} = {};\n",
             sanitize(name),
@@ -524,7 +675,7 @@ fn emit_miter_inner(
     for (name, e) in &ts.next_state {
         let sort = ts.state_sort(name).unwrap();
         let w = leaf_width(enc, signals, name, sort)?;
-        let (s, sw) = gen.expr(e, Some(w))?;
+        let (s, sw) = gen.expr(&simp(e), Some(w))?;
         sv.push_str(&format!(
             "    assign nx_{} = {};\n",
             sanitize(name),
@@ -624,11 +775,33 @@ fn emit_miter_inner(
             }
             LeafClass::State if sig.uninit => {
                 // Poison payload: guard on the init leaf.
-                let init_leaf = if let Some((base, idx)) = sig.leaf.rsplit_once('[') {
-                    format!("{base}.init[{idx}")
-                } else {
-                    format!("{}.init", sig.leaf)
-                };
+                // The init leaf names the Poison field, not
+                // the payload sub-leaf: `pay_data[0].first`
+                // guards on `pay_data.init[0]`,
+                // `pay_out_data.first` on `pay_out_data.init`,
+                // scalar `param_data[0]` on
+                // `param_data.init[0]`. Candidates are
+                // structural prefixes of the leaf; the first
+                // that exists as a version signal is the
+                // field's init tracking.
+                let mut candidates: Vec<String> = Vec::new();
+                if let Some((base, rest)) = sig.leaf.split_once('[') {
+                    if let Some((idx, _)) = rest.split_once(']') {
+                        candidates.push(format!("{base}.init[{idx}]"));
+                    }
+                }
+                let mut prefix = sig.leaf.as_str();
+                loop {
+                    candidates.push(format!("{prefix}.init"));
+                    match prefix.rsplit_once('.') {
+                        Some((head, _)) => prefix = head,
+                        None => break,
+                    }
+                }
+                let init_leaf = candidates
+                    .into_iter()
+                    .find(|c| sig_of(c).is_some())
+                    .unwrap_or_default();
                 if sig_of(&init_leaf).is_some() {
                     let (obs, _) = obs_of(&init_leaf, phase)?;
                     Ok(Some(format!("({obs} == 1'b0)")))

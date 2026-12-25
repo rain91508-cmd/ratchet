@@ -3029,10 +3029,11 @@ fn corpus_emission_and_shapes() {
         err.to_string().contains("P2"),
         "TopCL error names P2: {err}"
     );
-    // Unmarked component refused (D1).
-    let err = emit(&stdlib_sources(), &EmitConfig::new("SinkCL"))
-        .expect_err("SinkCL unmarked must be refused");
-    assert!(err.to_string().contains("synth"), "SinkCL error: {err}");
+    // D1 decision (2026-12-25): SinkCL is synth-marked
+    // (64-entry capture log, capacity readiness-enforced).
+    let sink = emit(&stdlib_sources(), &EmitConfig::new("SinkCL"))
+        .expect("SinkCL synth emission");
+    assert!(sink.sv.contains("module SinkCL"), "SinkCL module emitted");
     eprintln!(
         "corpus shapes exercised ({}): {:?}",
         all_shapes.len(),

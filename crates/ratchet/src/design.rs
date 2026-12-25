@@ -113,14 +113,17 @@ pub struct CallerFieldSnapshot {
 /// Which part of a bound interface a trace leaf belongs to. The
 /// interface scope is `<callee scope>.<method>` (or
 /// `<method>[<index>]` for a family entry); leaves under it are the
-/// `rdy` / `call` strobes, the argument leaves, and the `ret`
-/// leaves, in that order.
+/// `rdy` / `call` strobes, the argument leaves, the `ret` leaves,
+/// and (for `#[latency(..)]` units) the `resp_valid` / `resp`
+/// response leaves, in that order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InterfacePart {
     Rdy,
     Call,
     Arg,
     Ret,
+    RespValid,
+    Resp,
 }
 
 /// One trace leaf of a bound interface, tagged with its part.
@@ -174,6 +177,20 @@ pub struct ProbeSnapshot {
     pub target: Option<String>,
 }
 
+/// One settled composition edge (SPEC §14, ratchet-compose):
+/// wrapper, bind (or boundary), protocol, interface contract, and
+/// the settled edge value rendered by the protocol. Recorded into
+/// the `Sim` at composition elaborate time; like probes, these are
+/// listing records for traceability, not trace signals.
+#[derive(Clone, Debug)]
+pub struct ComposeEdgeSnapshot {
+    pub wrapper: String,
+    pub bind: String,
+    pub protocol: String,
+    pub contract: String,
+    pub edge: String,
+}
+
 /// Owned copy of everything an emitter needs from a live `Sim`.
 /// See the module docs for naming and lifetime rules.
 #[derive(Clone, Debug)]
@@ -198,4 +215,9 @@ pub struct DesignSnapshot {
     /// Layer registry: every declared layer name, sorted (flat
     /// strings, Q9). Empty when the design declares no probes.
     pub layers: Vec<String>,
+    /// Settled composition edges recorded by ratchet-compose
+    /// elaboration (§14), in record order (frozen interiors record
+    /// under their own wrapper name). Empty for designs elaborated
+    /// without the composition layer.
+    pub compose_edges: Vec<ComposeEdgeSnapshot>,
 }

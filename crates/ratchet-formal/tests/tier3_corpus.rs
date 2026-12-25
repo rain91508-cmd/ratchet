@@ -668,3 +668,57 @@ fn set_assoc_sim_diff() -> usize {
     println!("tier3 corpus SetAssocLruCL: {cycles} cycles (simulator = encoder)");
     cycles
 }
+
+#[test]
+fn tier3_corpus_action_programs_partition() {
+    // Per-action SSA slices partition the tick step after any
+    // pre-COMMIT default assigns, and every component's
+    // generated module carries a hypothesis-free schedule
+    // invariance theorem with no tabled reason.
+    let files = generate_corpus_files().expect("generate corpus Lean");
+    let mut invariant = 0usize;
+    for (rel, content) in &files {
+        if rel.contains("/Corpus/") {
+            assert!(
+                content.contains("_schedule_invariant"),
+                "{rel}: no schedule invariance theorem"
+            );
+            assert!(
+                content.contains("scheduleTabled := none"),
+                "{rel}: schedule invariance tabled"
+            );
+            invariant += 1;
+        }
+    }
+    assert_eq!(invariant, 60, "corpus components with invariance");
+    for entry in STDLIB_CORPUS {
+        let enc = encode_corpus_entry(entry).expect("encode");
+        let progs = &enc.action_programs;
+        assert!(!progs.is_empty(), "{}: no action programs", entry.name);
+        assert_eq!(progs[0].kind, "commit", "{}: first program", entry.name);
+        let mut cursor = progs[0].assign_start;
+        for prog in progs {
+            assert_eq!(
+                prog.assign_start, cursor,
+                "{}: {} slice not contiguous",
+                entry.name, prog.display
+            );
+            assert!(prog.assign_end >= prog.assign_start);
+            cursor = prog.assign_end;
+        }
+        assert_eq!(
+            cursor,
+            enc.ts.step.len(),
+            "{}: slices do not cover tick step",
+            entry.name
+        );
+        let once = progs.iter().filter(|p| p.action_index.is_some()).count();
+        assert_eq!(
+            once,
+            enc.schedule_dag.actions.len(),
+            "{}: ONCE program count vs DAG",
+            entry.name
+        );
+    }
+    println!("tier3 corpus action programs: 60 components partition, 60 invariance theorems");
+}

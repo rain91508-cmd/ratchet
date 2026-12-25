@@ -5,10 +5,15 @@ import RatchetFormalLean.Arbiter
 import RatchetFormalLean.Top
 import RatchetFormalLean.Proofs
 import RatchetFormalLean.GeneratedVc
+import RatchetFormalLean.BreadthProofs
+import RatchetFormalLean.GeneratedBreadthVc
 import RatchetFormalLean.GeneratedVcGate
 import RatchetFormalLean.GeneratedSpecSurface
 import RatchetFormalLean.Schedule
 import RatchetFormalLean.Elaboration
 import RatchetFormalLean.ElaborationArbiter
 import RatchetFormalLean.ElaborationTop
+import RatchetFormalLean.CorpusActions
 import RatchetFormalLean.Corpus
+import RatchetFormalLean.Scanner
+import RatchetFormalLean.ScannerCorpus

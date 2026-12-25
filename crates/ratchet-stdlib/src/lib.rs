@@ -95,6 +95,48 @@ pub trait QueueIfc<T> {
     fn peek(&self) -> T;
 }
 
+// ============================ bus + address-map interfaces (§14) ============================
+//
+// Contracts for the ratchet-compose stdlib protocols (P3): the
+// protocol (Down/Up/Edge negotiation) lives in ratchet-compose,
+// the boundary definition lives here with the components, as
+// QueueIfc does. Bounds: access stages exactly one claim and
+// makes no calls (callee rule, §2); resp/resp_valid are pure. AddressMapIfc is the decode side of address-map
+// allocation: pure queries over the assigned region (a device that
+// does not decode its own base simply does not implement it; the
+// interconnect decodes).
+
+/// One bus access claim: byte address, write data, direction.
+/// Callee bodies make no interface calls (§2), so a bus responder
+/// (leaf or forwarding interconnect) stages the claim in a pending
+/// slot and completes it in `#[commit]` / `#[once]`; the response
+/// is polled via `resp_valid` / `resp` (SyncRam shape). A write
+/// access also raises `resp_valid` as an ack (resp data unused).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ClTrace)]
+pub struct BusAccess<T> {
+    pub addr: u64,
+    pub data: T,
+    pub write: bool,
+}
+
+#[cl_interface]
+pub trait BusIfc<T> {
+    #[callee(sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn access(&mut self, req: BusAccess<T>);
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn resp(&self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn resp_valid(&self) -> bool;
+}
+
+#[cl_interface]
+pub trait AddressMapIfc {
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn base(&self) -> u64;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn contains(&self, addr: u64) -> bool;
+}
+
 /// Backend selection is elaboration-time cfg (ruled Q1): construct
 /// picks the impl component; the elaborated design contains exactly
 /// the chosen one. No post-elaboration selection exists.
@@ -683,8 +725,12 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 
 /// Sink recording received values in order. `ready` is a state field the
 /// testbench may poke to model downstream backpressure.
-/// Testbench-shaped: deliberately unmarked (not synth, D1).
-#[cl_component]
+/// Synth-marked (D1 decision 2026-12-25): the capture log is a
+/// fixed 64-entry register file and capacity is readiness-enforced
+/// (`count < 64`), so overflow is backpressure, never an
+/// out-of-bounds log write. In SV `ready` is a reset-true register
+/// (the CL poke is a testbench affordance, as with SourceCL config).
+#[cl_component(synth)]
 pub struct SinkCL {
     #[pending]
     pub req: Pending<u64>,
@@ -711,7 +757,7 @@ impl SinkCL {
 
 #[cl_impl]
 impl SinkCL {
-    #[callee(rdy = self.ready)]
+    #[callee(rdy = self.ready && self.count < 64)]
     #[requires(self.count < 64)]
     #[ensures(ok)]
     pub fn recv(&mut self, msg: u64) {

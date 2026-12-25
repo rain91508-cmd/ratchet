@@ -11,6 +11,9 @@
 //! ONCE, serial, outside the schedule DAG — the probe-force
 //! point), so latency is exact regardless of schedule position.
 
+use crate::trace::{
+    leaf_x, LatencyTraceMeta, TraceKind, TraceLeaf, TraceSignalDef,
+};
 use crate::{Caller, CompHandle, MethodRef, Summary, Vis};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -85,6 +88,13 @@ impl<R> LatencyState<R> {
     }
     pub fn resp_valid(&self) -> bool {
         matches!(self.queue.front(), Some((0, _)))
+    }
+    /// Non-destructive view of the held response, if valid.
+    pub fn resp_peek(&self) -> Option<&R> {
+        match self.queue.front() {
+            Some((0, v)) => Some(v),
+            _ => None,
+        }
     }
     pub fn resp(&mut self) -> R {
         assert!(
@@ -227,6 +237,8 @@ pub struct LatencyMethodRef<T, A, R> {
     pub rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
     pub accept_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A)>,
     pub state_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> Rc<RefCell<LatencyState<R>>>>,
+    pub resp_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    pub resp_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
 }
 
 impl<T, A, R> LatencyMethodRef<T, A, R> {
@@ -238,6 +250,8 @@ impl<T, A, R> LatencyMethodRef<T, A, R> {
         rdy_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> bool>,
         accept_fn: Rc<dyn Fn(&Rc<RefCell<T>>, A)>,
         state_fn: Rc<dyn Fn(&Rc<RefCell<T>>) -> Rc<RefCell<LatencyState<R>>>>,
+        resp_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+        resp_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
     ) -> Self {
         LatencyMethodRef {
             name: name.to_string(),
@@ -246,6 +260,8 @@ impl<T, A, R> LatencyMethodRef<T, A, R> {
             rdy_fn,
             accept_fn,
             state_fn,
+            resp_describe,
+            resp_sample,
         }
     }
 }
@@ -257,8 +273,50 @@ pub fn bind_latency<T: 'static, A: 'static, R: 'static>(
     m: LatencyMethodRef<T, A, R>,
 ) {
     let state = (m.state_fn)(&comp.rc());
-    *caller.resp_state.borrow_mut() = Some(state);
+    *caller.resp_state.borrow_mut() = Some(state.clone());
     *caller.info.borrow_mut() = Some(m.info);
+
+    let resp_valid_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)> =
+        Rc::new(|path, out| {
+            let mut p = path.clone();
+            p.push("resp_valid".to_string());
+            out.push(TraceSignalDef {
+                path: p,
+                width: 1,
+                kind: TraceKind::Bit,
+                enum_names: None,
+            });
+        });
+    let resp_describe = m.resp_describe.clone();
+    let mut resp_defs = Vec::new();
+    let mut resp_path = Vec::new();
+    resp_describe(&mut resp_path, &mut resp_defs);
+    let resp_widths: Vec<u32> = resp_defs.iter().map(|d| d.width).collect();
+    let resp_valid_sample: Rc<dyn Fn() -> bool> = {
+        let state = state.clone();
+        Rc::new(move || state.borrow().resp_valid())
+    };
+    let resp_sample: Rc<dyn Fn(&mut Vec<TraceLeaf>)> = {
+        let state = state.clone();
+        let inner = m.resp_sample.clone();
+        Rc::new(move |out| {
+            let s = state.borrow();
+            if let Some(v) = s.resp_peek() {
+                inner(v, out);
+            } else {
+                for w in &resp_widths {
+                    out.push(leaf_x(*w));
+                }
+            }
+        })
+    };
+    caller.inner.inner.borrow_mut().latency_trace = Some(LatencyTraceMeta {
+        resp_valid_describe,
+        resp_describe,
+        resp_valid_sample,
+        resp_sample,
+    });
+
     let accept = m.accept_fn.clone();
     let method_ref = MethodRef::<T, A, ()>::new(
         &m.name,

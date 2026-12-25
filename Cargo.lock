@@ -216,6 +216,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratchet-compose"
+version = "0.1.0"
+dependencies = [
+ "ratchet",
+ "ratchet-stdlib",
+]
+
+[[package]]
 name = "ratchet-derive"
 version = "0.1.0"
 dependencies = [
@@ -231,6 +239,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "ratchet",
+ "ratchet-compose",
  "ratchet-derive",
  "ratchet-stdlib",
  "ratchet-sv",

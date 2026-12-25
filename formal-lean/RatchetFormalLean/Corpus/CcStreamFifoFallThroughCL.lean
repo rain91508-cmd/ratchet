@@ -6,6 +6,7 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
 /-! ## CcStreamFifoFallThroughCL: state=19 inputs=9 step=54 schedule=["testbench(CcStreamFifoFallThroughCL.clr)", "testbench(CcStreamFifoFallThroughCL.enq)", "testbench(CcStreamFifoFallThroughCL.deq)", "testbench(CcStreamFifoFallThroughCL.flush)", "testbench(CcStreamFifoFallThroughCL.peek)", "testbench(CcStreamFifoFallThroughCL.ready)", "testbench(CcStreamFifoFallThroughCL.usage)", "testbench(CcStreamFifoFallThroughCL.valid)"] -/
 def CcStreamFifoFallThroughCL_leaves : List Leaf := [
@@ -28,16 +29,6 @@ def CcStreamFifoFallThroughCL_leaves : List Leaf := [
   ⟨16, "flush_req.consumed", .pendingSlot, none⟩,
   ⟨17, "clr_req.valid", .pendingSlot, none⟩,
   ⟨18, "clr_req.consumed", .pendingSlot, none⟩,
-]
-def CcStreamFifoFallThroughCL_summaries : List (String × Summary) := [
-  ("clr", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("enq", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("deq", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("flush", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("peek", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("ready", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("usage", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
-  ("valid", { reads := [(18, .stateRead), (17, .stateRead), (10, .stateRead), (4, .stateRead), (5, .stateRead), (6, .stateRead), (7, .stateRead), (0, .stateRead), (1, .stateRead), (2, .stateRead), (3, .stateRead), (16, .stateRead), (15, .stateRead), (8, .stateRead), (14, .stateRead), (13, .stateRead), (12, .stateRead), (11, .stateRead), (9, .stateRead)], writes := [(18, .setWrite), (17, .setWrite), (10, .setWrite), (4, .setWrite), (5, .setWrite), (6, .setWrite), (7, .setWrite), (0, .setWrite), (1, .setWrite), (2, .setWrite), (3, .setWrite), (16, .setWrite), (15, .setWrite), (8, .setWrite), (14, .setWrite), (13, .setWrite), (12, .setWrite), (11, .setWrite), (9, .setWrite)] }),
 ]
 def CcStreamFifoFallThroughCL_actions : List String := ["testbench(CcStreamFifoFallThroughCL.enq)", "testbench(CcStreamFifoFallThroughCL.deq)", "testbench(CcStreamFifoFallThroughCL.peek)", "testbench(CcStreamFifoFallThroughCL.flush)", "testbench(CcStreamFifoFallThroughCL.clr)", "testbench(CcStreamFifoFallThroughCL.usage)", "testbench(CcStreamFifoFallThroughCL.ready)", "testbench(CcStreamFifoFallThroughCL.valid)"]
 def CcStreamFifoFallThroughCL_edges : List Edge := [(0, 1), (0, 2), (0, 7)]
@@ -198,6 +189,141 @@ def CcStreamFifoFallThroughCL_step (state inputs : List Nat) :
   let cse75 := (if (0 == 0) then 0 else cse74)
   let cse76 := (cse75 >= (toSigned128 env[88]!))
   ([(env[65]! % 18446744073709551616), (env[68]! % 18446744073709551616), (env[71]! % 18446744073709551616), (env[74]! % 18446744073709551616), (if (env[66]! != 0) then 1 else 0), (if (env[69]! != 0) then 1 else 0), (if (env[72]! != 0) then 1 else 0), (if (env[75]! != 0) then 1 else 0), (env[57]! % 4294967296), (env[76]! % 4294967296), (env[77]! % 4294967296), (Int.emod (toSigned128 env[88]!) 340282366920938463463374607431768211456).toNat, (env[87]! % 18446744073709551616), (if (env[89]! != 0) then 1 else 0), (if (env[90]! != 0) then 1 else 0), (if (env[91]! != 0) then 1 else 0), (if (env[92]! != 0) then 1 else 0), (if (env[84]! != 0) then 1 else 0), (if (env[85]! != 0) then 1 else 0)], [(if (env[22]! != 0) then cse14 else 0), (if (env[24]! != 0) then cse14 else 0), (if (if (env[25]! != 0) then ((env[77]! % 4294967296) < ((4 / 1) % 4294967296)) else false) then 1 else 0), (if (env[26]! != 0) then (env[77]! % 4294967296) else 0), (if (if (env[27]! != 0) then cse5 else false) then 1 else 0)], [(if ((env[20]! != 0) && ((toSigned128 env[36]!) >= 1)) then 1 else 0), (if (((env[22]! != 0) && (!((env[77]! % 4294967296) > 0)) && cse76) || ((env[24]! != 0) && (!((env[77]! % 4294967296) > 0)) && cse76)) then 1 else 0), (if (((!((env[29]! != 0) || (env[31]! != 0))) && (env[33]! != 0) && ((env[55]! % 4294967296) > 0) && cse1) || ((!((env[29]! != 0) || (env[31]! != 0))) && (env[33]! != 0) && ((env[55]! % 4294967296) > 0) && (!((((env[53]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296))) && cse1) || ((!((env[29]! != 0) || (env[31]! != 0))) && (env[33]! != 0) && ((env[55]! % 4294967296) > 0) && ((env[55]! % 4294967296) < 1)) || ((!((env[29]! != 0) || (env[31]! != 0))) && (env[60]! != 0) && cse0) || ((!((env[29]! != 0) || (env[31]! != 0))) && (env[60]! != 0) && (!((((env[54]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296))) && cse0) || ((!((env[29]! != 0) || (env[31]! != 0))) && (env[60]! != 0) && ((((env[58]! % 4294967296) + 1) % 4294967296) < (env[58]! % 4294967296)))) then 1 else 0), (if (((env[22]! != 0) && ((env[77]! % 4294967296) > 0) && cse12) || ((env[24]! != 0) && ((env[77]! % 4294967296) > 0) && cse12)) then 1 else 0), (if (((env[15]! != 0) && (env[16]! != 0)) || ((env[17]! != 0) && (env[18]! != 0)) || ((env[13]! != 0) && (env[14]! != 0)) || ((env[19]! != 0) && (env[82]! != 0) && (!(env[83]! != 0))) || ((env[22]! != 0) && (env[78]! != 0) && (!(env[79]! != 0))) || ((env[23]! != 0) && (env[80]! != 0) && (!(env[81]! != 0)))) then 1 else 0)], (((!(env[19]! != 0)) || (!(env[82]! != 0)) || (env[83]! != 0)) && ((!(env[20]! != 0)) || (((env[77]! % 4294967296) < ((4 / 1) % 4294967296)) && (((toSigned128 env[36]!) + 1) <= 1))) && ((!(env[22]! != 0)) || (cse5 && ((!(env[78]! != 0)) || (env[79]! != 0)))) && ((!(env[23]! != 0)) || (!(env[80]! != 0)) || (env[81]! != 0)) && ((!(env[24]! != 0)) || ((env[77]! % 4294967296) > 0) || (!((toSigned128 env[88]!) == 0)))))
+private def CcStreamFifoFallThroughCL_commitBody_chunk0 (reads : List Nat) (env : Array Nat) : Array Nat :=
+  let x28 := (if (reads[15]! != 0) then true else (reads[16]! != 0))
+  let x29 := (reads[15]! != 0)
+  let x30 := (if (reads[17]! != 0) then true else (reads[18]! != 0))
+  let x31 := (reads[17]! != 0)
+  let x32 := (if (reads[13]! != 0) then true else (reads[14]! != 0))
+  let x33 := (reads[13]! != 0)
+  let x34 := false
+  let x35 := 0
+  let x36 := 0
+  let x37 := (reads[12]! % 18446744073709551616)
+  let x38 := (if (0 < (toSigned128 reads[11]!)) then true else x34)
+  let x39 := (if (0 < (toSigned128 reads[11]!)) then x37 else x35)
+  let x40 := (if ((x29 || x31) && x38) then x39 else x37)
+  let x41 := ((x29 || x31) && x38 && ((reads[9]! % 4294967296) == 0))
+  let x42 := (if x41 then x40 else (reads[0]! % 18446744073709551616))
+  let x43 := (if x41 then true else (reads[4]! != 0))
+  let x44 := ((x29 || x31) && x38 && ((reads[9]! % 4294967296) == 1))
+  let x45 := (if x44 then x40 else (reads[1]! % 18446744073709551616))
+  let x46 := (if x44 then true else (reads[5]! != 0))
+  let x47 := ((x29 || x31) && x38 && ((reads[9]! % 4294967296) == 2))
+  let x48 := (if x47 then x40 else (reads[2]! % 18446744073709551616))
+  let x49 := (if x47 then true else (reads[6]! != 0))
+  let x50 := ((x29 || x31) && x38 && ((reads[9]! % 4294967296) == 3))
+  let x51 := (if x50 then x40 else (reads[3]! % 18446744073709551616))
+  let x52 := (if x50 then true else (reads[7]! != 0))
+  let x53 := (if (x29 || x31) then ((0 / 1) % 4294967296) else (reads[8]! % 4294967296))
+  let x54 := (if (x29 || x31) then ((0 / 1) % 4294967296) else (reads[9]! % 4294967296))
+  let x55 := (if (x29 || x31) then ((0 / 1) % 4294967296) else (reads[10]! % 4294967296))
+  let x56 := ((!(x29 || x31)) && x33 && (x55 > 0))
+  let x57 := (if x56 then (((if (((x53 + 1) % 4294967296) == ((4 / 1) % 4294967296)) then 0 else ((x53 + 1) % 4294967296)) / 1) % 4294967296) else x53)
+  let x58 := (if x56 then ((x55 + 4294967296 - 1) % 4294967296) else x55)
+  let x59 := ((!(x29 || x31)) && x33 && (!(x55 > 0)))
+  let x60 := (if x59 then false else x38)
+  let x61 := (if x59 then 0 else x39)
+  let x62 := ((!(x29 || x31)) && x60)
+  let x63 := (if x62 then x61 else x40)
+  let x64 := ((!(x29 || x31)) && x60 && (x54 == 0))
+  let x65 := (if x64 then x63 else x42)
+  let x66 := (if x64 then true else x43)
+  let x67 := ((!(x29 || x31)) && x60 && (x54 == 1))
+  let x68 := (if x67 then x63 else x45)
+  let x69 := (if x67 then true else x46)
+  let x70 := ((!(x29 || x31)) && x60 && (x54 == 2))
+  let x71 := (if x70 then x63 else x48)
+  let x72 := (if x70 then true else x49)
+  let x73 := ((!(x29 || x31)) && x60 && (x54 == 3))
+  let x74 := (if x73 then x63 else x51)
+  let x75 := (if x73 then true else x52)
+  env |>.push (if x28 then 1 else 0) |>.push (if x29 then 1 else 0) |>.push (if x30 then 1 else 0) |>.push (if x31 then 1 else 0) |>.push (if x32 then 1 else 0) |>.push (if x33 then 1 else 0) |>.push (if x34 then 1 else 0) |>.push x35 |>.push (Int.emod x36 340282366920938463463374607431768211456).toNat |>.push x37 |>.push (if x38 then 1 else 0) |>.push x39 |>.push x40 |>.push (if x41 then 1 else 0) |>.push x42 |>.push (if x43 then 1 else 0) |>.push (if x44 then 1 else 0) |>.push x45 |>.push (if x46 then 1 else 0) |>.push (if x47 then 1 else 0) |>.push x48 |>.push (if x49 then 1 else 0) |>.push (if x50 then 1 else 0) |>.push x51 |>.push (if x52 then 1 else 0) |>.push x53 |>.push x54 |>.push x55 |>.push (if x56 then 1 else 0) |>.push x57 |>.push x58 |>.push (if x59 then 1 else 0) |>.push (if x60 then 1 else 0) |>.push x61 |>.push (if x62 then 1 else 0) |>.push x63 |>.push (if x64 then 1 else 0) |>.push x65 |>.push (if x66 then 1 else 0) |>.push (if x67 then 1 else 0) |>.push x68 |>.push (if x69 then 1 else 0) |>.push (if x70 then 1 else 0) |>.push x71 |>.push (if x72 then 1 else 0) |>.push (if x73 then 1 else 0) |>.push x74 |>.push (if x75 then 1 else 0)
+private def CcStreamFifoFallThroughCL_commitBody_chunk1 (reads : List Nat) (env : Array Nat) : Array Nat :=
+  let x76 := (if (env[34]! != 0) then (((if ((((env[26]! % 4294967296) + 1) % 4294967296) == ((4 / 1) % 4294967296)) then 0 else (((env[26]! % 4294967296) + 1) % 4294967296)) / 1) % 4294967296) else (env[26]! % 4294967296))
+  let x77 := (if (env[34]! != 0) then (((env[30]! % 4294967296) + 1) % 4294967296) else (env[30]! % 4294967296))
+  let x78 := (if (env[4]! != 0) then false else (reads[13]! != 0))
+  let x79 := (if (env[4]! != 0) then false else (env[4]! != 0))
+  let x80 := (if (env[0]! != 0) then false else (reads[15]! != 0))
+  let x81 := (if (env[0]! != 0) then false else (env[0]! != 0))
+  let x82 := (if (env[2]! != 0) then false else (reads[17]! != 0))
+  let x83 := (if (env[2]! != 0) then false else (env[2]! != 0))
+  env |>.push x76 |>.push x77 |>.push (if x78 then 1 else 0) |>.push (if x79 then 1 else 0) |>.push (if x80 then 1 else 0) |>.push (if x81 then 1 else 0) |>.push (if x82 then 1 else 0) |>.push (if x83 then 1 else 0)
+def CcStreamFifoFallThroughCL_commitBody : ActionBody where
+  name := "CcStreamFifoFallThroughCL.commit"
+  reads := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+  writes := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18]
+  runReads := (fun reads =>
+    let env := CcStreamFifoFallThroughCL_commitBody_chunk0 reads #[]
+    let env := CcStreamFifoFallThroughCL_commitBody_chunk1 reads env
+    [(env[37]! % 18446744073709551616), (env[40]! % 18446744073709551616), (env[43]! % 18446744073709551616), (env[46]! % 18446744073709551616), (if (env[38]! != 0) then 1 else 0), (if (env[41]! != 0) then 1 else 0), (if (env[44]! != 0) then 1 else 0), (if (env[47]! != 0) then 1 else 0), (env[29]! % 4294967296), (env[48]! % 4294967296), (env[49]! % 4294967296), (Int.emod (toSigned128 env[8]!) 340282366920938463463374607431768211456).toNat, (if (env[50]! != 0) then 1 else 0), (if (env[51]! != 0) then 1 else 0), (if (env[52]! != 0) then 1 else 0), (if (env[53]! != 0) then 1 else 0), (if (env[54]! != 0) then 1 else 0), (if (env[55]! != 0) then 1 else 0)])
+def CcStreamFifoFallThroughCL_actionBodies : List ActionBody := [
+  { name := "testbench(CcStreamFifoFallThroughCL.enq)",
+    reads := [11, 12, 20, 21],
+    writes := [11, 12],
+    runReads := (fun reads =>
+    let x86 := (reads[3]! % 18446744073709551616)
+    let x87 := (if ((reads[2]! != 0) && ((toSigned128 reads[0]!) == 0)) then x86 else (reads[1]! % 18446744073709551616))
+    let x88 := (if (reads[2]! != 0) then ((toSigned128 reads[0]!) + 1) else (toSigned128 reads[0]!))
+    [(Int.emod x88 340282366920938463463374607431768211456).toNat, x87]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.deq)",
+    reads := [0, 1, 2, 3, 8, 10, 12, 13, 14, 22],
+    writes := [13, 14, 28],
+    runReads := (fun reads =>
+    let x89 := (if (reads[9]! != 0) then true else (reads[7]! != 0))
+    let x90 := (if (reads[9]! != 0) then false else (reads[8]! != 0))
+    [(if x89 then 1 else 0), (if x90 then 1 else 0), (if (reads[9]! != 0) then (if ((reads[5]! % 4294967296) > 0) then (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 18446744073709551616) else (reads[3]! % 18446744073709551616)))) else (reads[6]! % 18446744073709551616)) else 0)]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.peek)",
+    reads := [0, 1, 2, 3, 8, 10, 12, 24],
+    writes := [29],
+    runReads := (fun reads =>
+    [(if (reads[7]! != 0) then (if ((reads[5]! % 4294967296) > 0) then (if ((reads[4]! % 4294967296) == 0) then (reads[0]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 1) then (reads[1]! % 18446744073709551616) else (if ((reads[4]! % 4294967296) == 2) then (reads[2]! % 18446744073709551616) else (reads[3]! % 18446744073709551616)))) else (reads[6]! % 18446744073709551616)) else 0)]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.flush)",
+    reads := [15, 16, 23],
+    writes := [15, 16],
+    runReads := (fun reads =>
+    let x91 := (if (reads[2]! != 0) then true else (reads[0]! != 0))
+    let x92 := (if (reads[2]! != 0) then false else (reads[1]! != 0))
+    [(if x91 then 1 else 0), (if x92 then 1 else 0)]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.clr)",
+    reads := [17, 18, 19],
+    writes := [17, 18],
+    runReads := (fun reads =>
+    let x84 := (if (reads[2]! != 0) then true else (reads[0]! != 0))
+    let x85 := (if (reads[2]! != 0) then false else (reads[1]! != 0))
+    [(if x84 then 1 else 0), (if x85 then 1 else 0)]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.usage)",
+    reads := [10, 26],
+    writes := [31],
+    runReads := (fun reads =>
+    [(if (reads[1]! != 0) then (reads[0]! % 4294967296) else 0)]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.ready)",
+    reads := [10, 25],
+    writes := [30],
+    runReads := (fun reads =>
+    [(if (if (reads[1]! != 0) then ((reads[0]! % 4294967296) < ((4 / 1) % 4294967296)) else false) then 1 else 0)]) },
+  { name := "testbench(CcStreamFifoFallThroughCL.valid)",
+    reads := [10, 11, 27],
+    writes := [32],
+    runReads := (fun reads =>
+    [(if (if (reads[2]! != 0) then (((reads[0]! % 4294967296) > 0) || (!((toSigned128 reads[1]!) == 0))) else false) then 1 else 0)]) },
+]
+def CcStreamFifoFallThroughCL_summaries : List (String × Summary) :=
+  CcStreamFifoFallThroughCL_actionBodies.map fun b => (b.name, b.summary)
+def CcStreamFifoFallThroughCL_edgeComplete : Bool :=
+  edgeCompleteBool CcStreamFifoFallThroughCL_actionBodies CcStreamFifoFallThroughCL_edges
+theorem CcStreamFifoFallThroughCL_edgeComplete_true : CcStreamFifoFallThroughCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem CcStreamFifoFallThroughCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (CcStreamFifoFallThroughCL_actionBodies.map ActionBody.toAction) CcStreamFifoFallThroughCL_edges o₁)
+    (h₂ : isLinearExtension (CcStreamFifoFallThroughCL_actionBodies.map ActionBody.toAction) CcStreamFifoFallThroughCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match CcStreamFifoFallThroughCL_commitBody.toAction.run s with | .ok s' => execSchedule (CcStreamFifoFallThroughCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match CcStreamFifoFallThroughCL_commitBody.toAction.run s with | .ok s' => execSchedule (CcStreamFifoFallThroughCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant CcStreamFifoFallThroughCL_commitBody CcStreamFifoFallThroughCL_actionBodies CcStreamFifoFallThroughCL_edges CcStreamFifoFallThroughCL_edgeComplete_true h₁ h₂ s
 def comp_CcStreamFifoFallThroughCL : CorpusComp where
   name := "CcStreamFifoFallThroughCL"
   init := CcStreamFifoFallThroughCL_init
@@ -211,5 +337,9 @@ def comp_CcStreamFifoFallThroughCL : CorpusComp where
   actions := CcStreamFifoFallThroughCL_actions
   edges := CcStreamFifoFallThroughCL_edges
   order := CcStreamFifoFallThroughCL_order
+  commitBody := CcStreamFifoFallThroughCL_commitBody
+  actionBodies := CcStreamFifoFallThroughCL_actionBodies
+  extSize := 33
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

@@ -726,3 +726,742 @@ Coverage counts move: Unknown 12 -> 13, encode-refused
 1 -> 0; proven 33 and all other classes unchanged;
 total 60.
 
+
+## FpDivSqrt sliced addendum (2026-12-24)
+
+Group-sliced miter sweep for FpDivSqrtCL
+(`emit_miter_sliced`, prove depth 4 z3+cvc5 and BMC
+depth 6 z3, original 60 s/engine cap per query,
+env-gated `unknowns_c3_sliced_sweep` with FpDivSqrtCL
+now in the default targets): `corr_r`, `corr_rnext`,
+`corr_io`, and `auto_inv` slices are **Unknown,
+tabled**, every leg at the cap, under parallel load.
+No FAIL, no correspondence weakening; slice Unknowns
+are induction/bounded-search timeouts, not
+counterexamples. Coverage counts unchanged: proven
+33, Unknown 13, prove-only 2, z3-only 2, harness-only
+1, refused at miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Per-clause slices and a
+strengthened invariant are the separable follow-ups.
+
+## Remaining Unknowns addendum (2026-12-24)
+
+Per-clause sliced sweep (,
+env-gated, 60 s/engine original cap): corr_rnext[i] /
+corr_io[i] slices retain the full corr_r past
+assertion, so clause PASS conjunction is group PASS.
+Measured cvc5 legs: CrcProcessorCL corr_rnext[0]
+**Unknown at cap**, FpDivSqrtCL corr_rnext[0]
+**Unknown at cap** — per-clause decomposition does not
+shrink the cvc5 cone because the induction hypothesis
+and whole DUT are retained in every slice. No FAIL.
+Verdicts unchanged: CrcProcessorCL z3-only,
+FpDivSqrtCL / GearboxCL / ExecuteCL / SeqPlruCL /
+SetAssocLruCL Unknown tabled. Coverage counts
+unchanged: proven 33, Unknown 13, prove-only 2,
+z3-only 2, harness-only 1, refused at miter build 5,
+refused at SV emission 4, encode-refused 0; total 60.
+
+## Native SVA emission addendum (2026-12-24)
+
+Native SVA is the preferred form for external
+formal/simulation tools (user ruling 2026-12-24),
+superseding the G1 deferral above; the monitor RTL
+remains the portable form for yosys/SymbiYosys (checked:
+Icarus and yosys do not parse concurrent SVA, Verilator
+does). `ratchet_formal::sv::emit_native_sva` emits one
+checker module per named property: the same census-leaf
+presentation as the monitor (registered boundary-state
+leaves presenting the encoder init at cycle 0,
+combinational called/arg/ret leaves direct, leaves bound
+through `bind_prop` over an `expose_versions` emission)
+feeding a concurrent
+`assert`/`assume`/`cover property (@(posedge clk)
+disable iff (rst ...) ...)` statement. Report action
+blocks under `RATCHET_NATIVE_SVA_REPORT` display the
+deciding cycle. `append_native_sva` is opt-in
+(`NativeSvaConfig`, default disabled): disabled returns
+the generated SV byte-identical; enabled appends the
+checker modules plus a `bind` into the DUT module
+connecting each leaf input to its bound DUT expression,
+so the DUT text is a byte-identical prefix (asserted in
+tests both ways).
+
+Translation preserves the concrete evaluator / monitor
+attempt semantics exactly, which is not always the
+idiomatic SVA spelling: `disable_if(c, p)` aborts only
+on c at the attempt cycle in the evaluator, while SVA
+`disable iff` aborts on c at any cycle of the attempt,
+so assert/assume spell `(!c) |-> p` and cover spells
+`(c or p)`; the only `disable iff` emitted is reset
+plus the $past-history guard (attempts before cycle
+`past` are undecided in the evaluator, and the guard
+only rises). Overlap/non-overlap with a sequence
+antecedent spell `|->` / `|=>`; a non-sequence
+antecedent spells `(not a) or b` form. Bounded `until`
+with boolean sides spells its deciding-cycle $past
+formula so failure/hit fires exactly at t+n (a bare
+sequence/property `or` is weak in Verilator and does
+not fail at the deciding cycle; checked). Top-level
+`always` unwraps (a concurrent assertion already
+attempts every cycle). Refused by name: nested
+`always`, temporal `$past` (only boolean
+`$past(expr, depth)`), division/remainder in
+arithmetic predicates (SV division by zero is x; the
+guarded-division evaluator form has no exact SVA
+spelling), until/delay-range expansions past the named
+caps (32/64), unbound leaves, duplicate checker
+modules, missing DUT module.
+
+Differential gate (`tests/native_sva.rs`, Verilator
+`--assert --coverage`, report define on; tool absence
+is skip-with-lines): monitor RTL vs native SVA on 10
+directed cases — overlap, delay-range, cover, assume,
+$past, disable-if attempt-only (c rising mid-attempt
+does not save the attempt), bounded until, planted
+arithmetic invariant, eventually, non-overlap — monitor
+bad/hit deciding-cycle sets equal SVA FAIL/HIT cycles
+exactly, planted overlap/arithmetic failures at cycle
+1. Generated-SV integration: BypassQueueCL emission
+with `expose_versions`, three properties appended via
+`bind`; planted `count<=1` fails first at
+attempt/deciding cycle 3, enq-next-valid holds,
+deq-count cover hits. No corpus verdict changes; C3
+coverage counts unchanged.
+## C3 cvc5 flattened-opt addendum (2026-12-24)
+
+The sby script now flattens the miter hierarchy and
+runs `opt -full` across module boundaries before
+`prep` (`refine::sby_config`, used by both C3
+harnesses). Plain `prep` optimizes DUT and reference
+separately; the correspondence cone stays duplicated
+and cvc5 cannot close it. Flatten/opt are
+semantics-preserving yosys passes over identical
+assertions/assumptions; differential control: the
+CrcProcessorCL miter with `corr_io` negated FAILs
+both engines under the same script
+(`unknowns_c3_crc_opt_proven`).
+
+Measured at the original 60 s/engine cap, prove
+depth 4, BMC depth 6:
+
+- **CrcProcessorCL: z3-only -> proven pair-required.**
+  Baseline reproduced at low load: `corr_r` prove
+  z3 PASS 4.1 s, cvc5 Unknown at cap (plain `prep`).
+  Flattened+optimized: `corr_r` cvc5 PASS ~4 s,
+  `corr_rnext`/`corr_io`/`auto_inv` slices PASS both
+  engines, full miter prove z3 PASS ~4 s / cvc5
+  PASS ~6 s, BMC base z3 PASS ~4 s.
+- **FpDivSqrtCL: Unknown, tabled, unchanged.**
+  Flattened+optimized script, strengthened boundary
+  invariant now supplied to the miter (phase<=2,
+  resp/taken coherence, not-consumed; proved
+  base+step in `unknowns_fpdivsqrt_strengthened_
+  invariant`), initial-phase case split 0/1/2,
+  per-clause `corr_rnext[i]` slices, depth 2/3, and
+  synth/abc variants: every prove leg Unknown at
+  cap, both engines. The cone is the bounded-unroll
+  loop body against the one-step recurrence;
+  decomposition does not shrink it. No FAIL, no
+  correspondence weakening.
+- GearboxCL / ExecuteCL full miters under the same
+  script: Unknown both engines at cap, unchanged.
+
+Coverage counts move: proven 33 -> 34, z3-only
+2 -> 1; Unknown 13, prove-only 2, harness-only 1,
+refused at miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
+### Addendum 2026-12-25: FpDivSqrtCL root causes, slang frontend, bounds invariant
+
+The FpDivSqrtCL Unknown above was two stacked defects,
+not one solver-hard cone:
+
+1. **Frontend timeout.** Under the yosys AST frontend
+   the miter script alone exceeds the 60 s/engine cap:
+   plain `prep` 113.6 s, flattened+opt 146 s, of which
+   `proc_mux` 92 s on the DUT `once_phase` decision
+   tree (~2,000 lines from inlined helpers). The solver
+   never started; every recorded leg was a frontend
+   timeout. `refine::sby_config_slang` reads the miter
+   with the yosys slang plugin (`read_slang`, then the
+   same flatten/opt pipeline, ~28 s total) and
+   `refine::slang_compatible_sv` spells `$initstate` as
+   an init-1 flop. Differential gate
+   `unknowns_c3_slang_differential`: CrcProcessorCL
+   full miter prove PASS z3+cvc5 at cap under slang
+   (same verdict as yosys frontend), negated-`corr_io`
+   mutant FAILs both engines under slang.
+2. **Reference signed-division spelling.** With the
+   frontend fixed, the basecase FAILed at step 2:
+   sqrt setup `exp = -2`, `exp.wrapping_div(2)` gave
+   DUT `eng.exp = -1`, reference `0x7fffffff`. SV
+   signedness is context-determined through ternary
+   branches, so `($signed(a) / $signed(b))` inlined
+   under an unsigned ternary evaluated unsigned.
+   `expr_to_sv` now hugs the operation:
+   `$unsigned($signed(a) / $signed(b))`, same for
+   `bvsrem` and `bvashr` (minimal iverilog controls:
+   bare form `0x7fffffff`, hugged form `0xffffffff`;
+   wrapping the whole ternary does not fix it, the
+   context propagates through branches). Signed
+   comparisons are context-safe and unchanged. This
+   was a formal-reference defect, not a DUT defect;
+   any component whose reference inlines signed
+   div/rem/ashr under a ternary was exposed (ExecuteCL
+   class), masked wherever the frontend timed out.
+
+With both fixed and the bounds invariant
+(`fpdivsqrt_invariant` in unknowns_sliced: slot
+lifecycle plus reachable engine bounds at the corpus
+specialization W=8/EXP=4/MAN=3, phase shapes for
+`eng` and valid `eng_next.value`, `quo < 2^(7-count)`,
+sqrt `rem <= 2*quo`, div remainder below divisor /
+below twice divisor at the leading digit):
+
+- **FpDivSqrtCL depth-2 k-induction PASS bitwuzla
+  (~41 s incl. frontend) and yices (~21 s), BMC-6
+  PASS bitwuzla, negated-`corr_io` BMC-6 FAIL**
+  (`unknowns_c3_fpdivsqrt_slang`), all at the original
+  60 s/engine cap. Depth 2 is basecase plus the
+  one-transition induction the bounds invariant
+  carries; weaker bounds failed depth-2 induction on
+  exactly the `quo`/count and leading-digit remainder
+  relations, so the invariant is load-bearing, not
+  decorative.
+- **z3/cvc5 pair legs remain Unknown at cap** under
+  slang+bounds (basecase PASS both; induction cone
+  Unknown, including phase/count case splits via
+  initial-state constraints). The corpus verdict class
+  is therefore unchanged: FpDivSqrtCL Unknown,
+  tabled, until the pair legs close or the engine
+  pair is re-ruled; bitwuzla/yices evidence is
+  recorded separately and not counted as pair-required
+  proven.
+- GearboxCL under slang: basecase PASS, induction
+  Unknown z3+cvc5 at cap, unchanged. ExecuteCL not
+  re-measured this stream.
+
+Coverage counts unchanged: proven 34, Unknown 13,
+prove-only 2, z3-only 1, harness-only 1, refused at
+miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
+### Addendum 2026-12-25: ExecuteCL/GearboxCL slang re-measure
+
+Re-measured under the slang frontend after the
+signed-division reference spelling fix
+(`unknowns_c3_execute_gearbox_slang`, env-gated
+`RATCHET_FORMAL_SLANG_REMEASURE=1`), full miter,
+pair-required z3+cvc5 at the original 60 s/engine cap,
+prove depth 4 and BMC depth 6:
+
+- **ExecuteCL: Unknown both engines, both modes, at
+  cap.** No FAIL: the signed-division-exposed class
+  shows no basecase divergence under the fixed
+  spelling. Diagnostic bitwuzla/yices prove-2 and
+  BMC-6 also Unknown at cap.
+- **GearboxCL: Unknown both pair engines, both modes,
+  at cap**, unchanged. Diagnostic bitwuzla prove-2
+  PASS (~5 s) and BMC-6 PASS (~5 s), pinned in the
+  test and recorded separately, not counted
+  pair-required proven; yices legs Unknown at cap.
+- Differential control: negated `corr_io` FAILs BMC-6
+  both pair engines for both components (ExecuteCL
+  3.2 s/6.9 s, GearboxCL 3.0 s/6.7 s), so the slang
+  frontend does not mask assertions and is not the
+  bottleneck for these two (contrast FpDivSqrtCL):
+  the solver cone is.
+- Measured under parallel load ~16-22; a timeout is
+  Unknown, tabled, never green.
+
+Coverage counts unchanged: proven 34, Unknown 13,
+prove-only 2, z3-only 1, harness-only 1, refused at
+miter build 5, refused at SV emission 4,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
+## Signed-div census addendum (2026-12-25)
+
+Re-verification of the `expr_to_sv` signed-division
+spelling fix landed in the FpDivSqrtCL slang stream
+above (cast hugs the operation:
+`$unsigned($signed(a) / $signed(b))`, same for
+`bvsrem`/`bvashr`). Exposure measured with iverilog
+controls: SV signedness propagates through ternary
+branches, so the pre-fix `bvsdiv`/`bvsrem` forms were
+wrong in **every** context, not only under an outer
+ternary -- their own zero-guard ternary has an unsigned
+branch (root assignment `-2/2 = 0x7fffffff`,
+`-7%2 = 1`). Pre-fix `bvashr` was wrong only under a
+context-propagating ancestor (ternary branch, unsigned
+binary op, unsigned comparison/equality); root, concat,
+unary `-`/`~`, and width-adjust concat are safe. The
+hug spelling is value-exact in all measured contexts.
+The monitor/native-SVA arithmetic spelling was checked
+separately: `PropExpr` has no ternary and the signed
+comparison wrap keeps division/remainder signed
+(measured), so no monitor verdict is exposed.
+
+Census over all 60 corpus transition systems
+(`crates/ratchet-formal/examples/signdiv_census.rs`,
+gated in-suite by `unknowns_c3_signdiv_census`): exactly
+three components carry a signed op in the reference
+step, one `bvsdiv` each, all under ternary branches --
+ExecuteCL (depth 4), TopPipelineCL (depth 4),
+FpDivSqrtCL (depth 1). No `bvsrem` or `bvashr` occurs
+anywhere in the corpus. Encoding diff: the fix touches
+only `expr_to_sv` spelling, so the other 57 reference
+modules are byte-identical pre/post fix and no other
+C3 verdict is touched; C1/C2/C4/CRG discharge reads the
+`Expr` AST, never the SV spelling.
+
+Exposed verdicts re-run pair-required at the original
+60 s/engine cap:
+
+| component | recorded | post-fix re-run |
+|---|---|---|
+| FpDivSqrtCL | Unknown | Unknown (slang addendum above: pair legs Unknown, bitwuzla/yices PASS) |
+| ExecuteCL | Unknown | Unknown, unchanged: full-miter prove depth 4 z3 Unknown 60 s, cvc5 Unknown 60 s, BMC depth 6 z3 Unknown 60 s, no FAIL (`RATCHET_FORMAL_SIGNDIV=1`, under parallel load) |
+| TopPipelineCL | SV-emission-refused (`imem` plain-config) | unchanged by construction: refusal is at DUT emission, the reference is never spelled |
+
+Coverage counts unchanged: proven 34, Unknown 13,
+prove-only 2, z3-only 1, harness-only 1, miter-refused
+5, SV-emission-refused 4, encode-refused 0; total 60.
+Original tables unrewritten.
+
+## Refused-class attack addendum (2026-12-25)
+
+The miter-refused 5 and SV-emission-refused 4 were
+attacked component by component. Six refusals were
+formal-layer gaps and are closed; three are deliberate
+D1 testbench shapes and stand.
+
+Diagnoses and fixes:
+
+- **ArbiterCL (site-count)**: encoder defect. The
+  counter-loop trip bound carried +2 slack and capped
+  symbolic iterations only, encoding 7 caller sites for
+  the 4-trip arbitration loop against 4 SV sites. The
+  bound is now the exact worst-case trip count
+  (exclusive limit ceil(span/step), inclusive
+  floor(span/step)+1) and caps total iterations. Sites
+  7 -> 4, step 94 -> 67.
+- **UpConverterCL / DownConverterCL (param leaf)**:
+  encoder defect. `PacketBeat<Bits<FROM>>` omits `P`,
+  whose declared default is `()`; the encoder dropped
+  defaults and substituted the same-named component
+  config parameter `P = u64`, encoding a spurious
+  64-bit param state leaf with no SV version signal.
+  Declared type/const generic defaults are now recorded
+  and applied to angle-bracketed instantiations that
+  omit trailing arguments (bare struct literals still
+  infer from field values). State leaves 14 -> 13 /
+  9 -> 8, step 70 -> 67 / 68 -> 64.
+- **PacketFifoCL (plain uninit)**: refinement guard
+  defect. Poison sub-leaves (`pay_data[0].first`) looked
+  up a non-existent init leaf (`pay_data.init[0].first`)
+  and refused as plain uninit. The guard now derives
+  the Poison field's init leaf structurally
+  (`pay_data.init[0]`, `pay_out_data.init`). With the
+  corpus-point invariant (FIFO head/tail/level
+  relations, occupied-entry init, unbuffered output
+  registers never loading, pending accepted beat riding
+  a non-full FIFO; per-clause step preservation
+  pair-required in `unknowns_c3_refused_class_invariant`,
+  weak-invariant negative control SAT) correspondence
+  is inductive. Without the invariant prove FAILs both
+  engines with basecase PASS (invariant gap, not a
+  divergence). Note the occupied-offset form
+  `(i + depth - head) % depth`: BV subtraction wrap
+  residue mod 3 is nonzero, so `(i - head) % 3` is the
+  wrong offset at depth 3.
+- **MultiplierCL (sign-extend)**: already closed by the
+  signed-division spelling fix; miter builds, legs
+  Unknown at cap under parallel load.
+- **PacketDispatcherCL (SV emission)**: corpus
+  specialization gap. Family callees `deq`/`peek`
+  present per output (N = 4); the emitter cannot derive
+  a family-callee length from the const parameter, so
+  `field_len("deq", 4)` / `field_len("peek", 4)` are now
+  part of the corpus specialization. Encoding unchanged
+  (transition-system hash identical).
+- **SinkCL / RetireSinkCL / TopPipelineCL (SV
+  emission)**: deliberate D1. Sink and retire sink are
+  testbench-shaped and unmarked (not synth); the top
+  holds the sink as a child. Refusal by name stands;
+  marking them synth is a stdlib design decision, not
+  a formal-layer gap.
+
+Encoding census diff (reverify census, before/after):
+transition systems change for exactly ArbiterCL,
+UpConverterCL, DownConverterCL, PacketArbiterCL
+(step 120 -> 108), PseudoLruCL (3999 -> 2757),
+TrueLruCL (8237 -> 3149), SeqPlruCL (6530 -> 4442),
+SetAssocLruCL (16850 -> 8801), SerDivCL (235 -> 223)
+and the StorageManager fixture (2580 -> 1108) -- dead
+counter-loop iterations removed, plus the two param
+leaves. Fifteen further components change only in the
+recorded loop-bound census text (transition system
+identical); 36 of 61 census lines are byte-identical.
+Lean corpus regenerated (9 modules + traces).
+
+Refinement legs at the original 60 s/engine cap, prove
+depth 4, BMC depth 6, under heavy parallel load
+(load 40-180; Unknowns are load-sensitive and tabled,
+never green; env-gated `RATCHET_FORMAL_C3REF=1` in
+`unknowns_c3_refused_class`, miter-build gate always-on
+in `c3_g2_refinement_refusals`):
+
+| component | prove z3 | prove cvc5 | BMC z3 | class |
+|---|---|---|---|---|
+| DownConverterCL | PASS 21 s | PASS 53 s | PASS 28 s | **proven** |
+| ArbiterCL | PASS 37 s | PASS 23 s | Unknown | prove-only |
+| UpConverterCL | PASS 6 s | Unknown | PASS 21 s | z3-only |
+| PacketDispatcherCL | PASS 10 s | Unknown | PASS 30 s | z3-only |
+| PacketFifoCL | PASS 58 s | Unknown | PASS 37 s | z3-only |
+| MultiplierCL | Unknown | Unknown | Unknown | Unknown |
+
+Coverage counts move: proven 34 -> 35, prove-only
+2 -> 3, z3-only 1 -> 4, Unknown 13 -> 14,
+miter-refused 5 -> 0, SV-emission-refused 4 -> 3,
+harness-only 1, encode-refused 0; total 60. Original
+tables unrewritten.
+
+Merge note (same day): the Lean scanner type-resolution
+mirror now carries declared generic defaults in the raw
+inventory and applies them exactly as the encoder does
+(angle-bracketed instantiations only; defaults resolved
+against earlier parameters; const defaults
+const-evaluated, failure binds nothing), with a
+defaults fixture in `resolve_ty_decisions` and the
+scanner corpus regenerated. Without this the mirror
+refused Up/DownConverterCL payloads the encoder now
+resolves.
+
+## Unknown-13 decomposition addendum (2026-12-25)
+
+Decomposition of the 13 Unknowns by axis, harness
+`unknowns_c3_unknown13_decomp` /
+`unknowns_c3_unknown13_slices` in
+`crates/ratchet-formal/tests/unknowns_sliced.rs`
+(env-gated `RATCHET_FORMAL_C3UNK=1`; frontend, depth,
+and engine selectable, defaults are the original
+flattened-opt script, prove depth 4, BMC depth 6,
+pair-required z3+cvc5, 60 s/engine cap throughout; a
+timeout is Unknown, tabled, never green).
+ExecuteCL, GearboxCL, and FpDivSqrtCL were already
+decomposed in the slang addenda above (pair legs
+Unknown; GearboxCL/FpDivSqrtCL bitwuzla PASS recorded
+separately); this addendum covers the other ten
+(arbiter family, PacketArbiterCL, LRU shapes) with
+bounds invariants supplied to the miter
+(`invariant_for`: arbiter grant/lock index < N=4 and
+lock_count < COUNT=2, PacketArbiterCL grant_state < 4,
+PseudoLruCL packed state < 8, TrueLruCL < 64, joining
+the existing SeqPlruCL/SetAssocLruCL mask bounds; all
+inductive from reset for any request/touch pattern).
+
+**Pair-required legs, flattened-opt + bounds:**
+PacketArbiterCL prove cvc5 PASS 33.1 s, z3 Unknown;
+the other nine prove Unknown both engines; BMC-6 z3
+Unknown all ten. No FAIL. Differential control
+(negated `corr_io`, BMC-6): FAIL both pair engines
+for all six arbiter/Packet shapes (z3 2.8-6.7 s,
+cvc5 4.6-17.2 s), so the frontend and bounds
+invariant do not mask assertions there; the four LRU
+mutant legs are Unknown both engines -- inconclusive
+controls, recorded as such. Slang frontend probe
+(PseudoLruCL): every leg Unknown including the
+mutant, with ~30 s of the cap spent in the frontend
+alone (30k-line miter); slang is not the LRU axis.
+
+**Depth axis:** prove depth 2 / BMC depth 2.
+ChiselLockingArbiterCL, ChiselLockingRrArbiterCL, and
+CcStreamArbiterCL prove-2 z3 FAIL fast (3.8/9.9/9.4 s)
+-- induction-hypothesis failures at reduced depth
+(the depth-4 history constraints are load-bearing for
+the locking shapes), not divergences: BMC-2 PASS for
+the arbiter shapes measured (ChiselRrArbiterCL 7.6 s,
+ChiselLockUntilReleaseRrArbiterCL 8.2 s,
+PacketArbiterCL 4.0 s) and the mutant controls above
+FAIL. PacketArbiterCL prove-2 cvc5 PASS 52.2 s, z3
+Unknown. LRU prove-2 and BMC-2 Unknown both engines.
+
+**Engine axis (diagnostic, not counted
+pair-required):** bitwuzla prove-4 + BMC-6 PASS for
+all six arbiter/Packet shapes (prove 6.7-12.4 s,
+BMC 7.0-11.4 s, mutant FAIL 4.2-9.5 s, under load
+~45); yices prove-4 PASS for the five Chisel/CcStream
+arbiters (9.3-20.2 s, load ~60; PacketArbiterCL yices
+Unknown under that load, some yices BMC/mutant legs
+Unknown load artifacts -- the bitwuzla and pair-engine
+mutant FAILs are the controls of record). The four
+LRU shapes are Unknown on bitwuzla and yices as well,
+prove and BMC, mutant legs included.
+
+So the Unknown-13 splits by mechanism, not by cone
+size alone: six arbiter/Packet shapes are
+pair-engine-hard but bitwuzla/yices-proven (same
+class as GearboxCL/FpDivSqrtCL -- closing them is the
+engine-pair question, not more decomposition);
+ExecuteCL is Unknown on every engine measured;
+the four LRU shapes are Unknown on every engine,
+frontend, and depth measured, mutant legs included
+-- the helper-unroll cone itself, separable follow-up
+is group/clause slices (`unknowns_c3_unknown13_slices`)
+or a touch-case decomposition, neither measured here
+under load.
+
+Merge note (same day): the refused-class stream
+landed first (addendum above; counts there: proven
+35, Unknown 14 with MultiplierCL joining, prove-only
+3, z3-only 4, miter-refused 0, SV-emission-refused
+3) and shrank the LRU/PacketArbiter encodings (dead
+counter-loop iterations removed: PseudoLruCL step
+3999 -> 2757, TrueLruCL 8237 -> 3149, SeqPlruCL
+6530 -> 4442, SetAssocLruCL 16850 -> 8801,
+PacketArbiterCL 120 -> 108). Re-measured on the
+merged tree, pair-required at cap under load ~40-60:
+LRU four and PacketArbiterCL prove/BMC Unknown both
+engines (PacketArbiterCL cvc5 PASS above was at load
+~11 -- load-sensitive, tabled), mutant legs as
+before (PacketArbiterCL FAIL both, LRU Unknown).
+Verdict classes unchanged by this stream; coverage
+counts are the refused-class addendum's. Original
+tables unrewritten.
+
+## Addendum 2026-12-25: full LTL (strong eventually/always/until)
+
+User-identified gap vs SVA/Zaozi LTL, investigated and
+landed. The property surface now carries unbounded LTL
+with unrestricted nesting:
+
+- AST (`prop::Prop`): `StrongEventually` (F),
+  `StrongAlways` (G, nestable; distinct from the
+  trace-bounded `Always` that unwraps at top level),
+  `StrongUntil` (U), `WeakUntil` (W).
+- Surfaces: combinators `s_eventually(p)`, `s_always(p)`,
+  `s_until(a, b)`, `weak_until(a, b)`; `sva!` SVA
+  spellings `req |-> s_eventually grant`,
+  `always s_eventually grant` (fairness),
+  `busy s_until done`, `busy until done`. SVA
+  `s_always` stays refused by name in `sva!`: IEEE 1800
+  16.12.11 makes it bounded-range only (checked under
+  Verilator 5.055: "s_always range must be bounded");
+  unbounded G spells `always`.
+- Concrete evaluator: three-valued finite semantics.
+  A strong obligation undischarged at trace end is
+  undecided (`None`), never a pass; `G F p` never passes
+  on a finite trace; decided-false (busy drops before
+  done, G safety body violated) fails exactly.
+- Native SVA emission (preferred external form):
+  `s_eventually`, `always`, `s_until`, `until` spell
+  natively, nested included. `NativeSva::liveness`
+  flags the property and `window == u32::MAX` marks
+  unbounded. Verilator differential in
+  `tests/ltl.rs`: response attempt discharged at cycle
+  2 (`RATCHET_SVA_PASS resp cyc=2`), pending fairness
+  attempts fail at `$finish` (strong-attempt
+  semantics), matching the evaluator's undecided.
+- Monitor RTL and SMT monitor compilation refuse
+  liveness by name (no finite window); the refusal
+  names the two discharge routes below. Bounded forms
+  (`eventually(n, p)`, `until(a, b, n)`, `##[m:n]`)
+  are unchanged.
+- Discharge (`crate::ltl`, ranking function):
+  `prove_eventually_ranked` (invariant base/step,
+  rank bounded below, rank strictly decreases or goal
+  next tick), `prove_strong_until_ranked` (plus
+  `inv /\ !goal => hold`), `prove_weak_until` (safety
+  only, phase-aware invariant). Every obligation is a
+  one-tick SMT query, pair-required both engines UNSAT;
+  fairness/environment assumptions are named inputs
+  recorded in the verdict, never proved here.
+  Differential/mutation controls in `tests/ltl.rs`:
+  counter eventually/s_until/weak-until proven;
+  constant-rank mutation SAT on `rank-decreases`;
+  fairness-gated counter proves only modulo the named
+  fairness assumption and fails without it.
+
+Boundary: no Buchi/automata product construction and
+no general LTL model checking over the transition
+system; liveness proof is ranking-shaped (the shape
+hardware response/fairness properties take), or native
+SVA handed to an external formal tool. Corpus verdict
+counts unchanged by this stream.
+## Engine-pair ruling addendum (2026-12-25)
+
+Ruling (a): pair-required means **any two independent
+engines** agreeing on a definite verdict, not
+specifically z3+cvc5. The default pair is unchanged
+(z3+cvc5); a single engine's PASS still never counts
+proven; definite disagreement between any two engines
+is still a hard failure; an Unknown leg neither counts
+nor vetoes two agreeing definite legs. Landed in
+`SolverConfig` (`agreed_verdict`, duplicate-kind
+refusal -- the same engine twice is not independent)
+with yices added as a supported engine kind
+(SMT-LIB via `yices-smt2`, `RATCHET_FORMAL_YICES`);
+boolector legs below are sby-engine legs.
+
+Counted legs re-verified at the original 60 s/engine
+cap (`unknowns_c3_engine_pair_ruling` +
+`unknowns_c3_engine_pair_second_probe`, env-gated
+`RATCHET_FORMAL_ENGPAIR=1`, load ~14-20; mutant =
+negated `corr_io` BMC-6 under bitwuzla):
+
+| component | prove legs PASS | BMC-6 | mutant |
+|---|---|---|---|
+| ChiselRrArbiterCL | bitwuzla 5.6 s, yices 6.1 s (depth 4) | bitwuzla PASS 6.6 s | FAIL 5.3 s |
+| ChiselLockingArbiterCL | bitwuzla 4.3 s, yices 4.6 s (depth 4) | bitwuzla PASS 4.1 s | FAIL 3.2 s |
+| ChiselLockingRrArbiterCL | bitwuzla 8.7 s, yices 9.7 s (depth 4) | bitwuzla PASS 8.6 s | FAIL 7.4 s |
+| ChiselLockUntilReleaseRrArbiterCL | bitwuzla 6.8 s, yices 8.4 s (depth 4) | bitwuzla PASS 7.6 s | FAIL 6.2 s |
+| CcStreamArbiterCL | bitwuzla 7.9 s, yices 9.1 s (depth 4) | bitwuzla PASS 8.6 s | FAIL 7.9 s |
+| PacketArbiterCL | bitwuzla 4.4 s, yices 14.7 s (depth 4; cvc5 47.1 s and boolector 4.1 s also PASS) | bitwuzla PASS 5.4 s | FAIL 2.7 s |
+| FpDivSqrtCL | bitwuzla 56.2 s, yices 51.0 s (slang, depth 2, bounds invariant) | bitwuzla PASS 54.3 s | FAIL 46.8 s |
+| GearboxCL | bitwuzla 5.0 s, boolector 12.9 s (slang, depth 2; yices Unknown at cap) | bitwuzla PASS 5.0 s | FAIL 4.2 s |
+
+All eight reclassify Unknown -> **proven**. No FAIL
+divergence on any unmutated leg; no correspondence
+weakening; no timeout inflation (FpDivSqrtCL legs are
+near cap under load -- a timeout there is Unknown,
+tabled, never green, and does not un-prove the
+recorded legs).
+
+Coverage counts move: proven 35 -> 43, Unknown
+14 -> 6 (ExecuteCL, MultiplierCL, and the four LRU
+shapes), prove-only 3, z3-only 4, harness-only 1,
+miter-refused 0, SV-emission-refused 3,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
+## D1 synth decision addendum (2026-12-25)
+
+The three remaining SV-emission refusals are closed by
+a stdlib design decision, not a formal-layer workaround:
+`SinkCL`, `RetireSinkCL`, and `TopPipelineCL` are now
+`#[cl_component(synth)]`.
+
+Evidence for marking rather than permanent refusal:
+the capture/retire logs are fixed 64-entry register
+files (no dynamic storage), every other shape is
+already in the synth subset (pending slot, state
+arrays, dynamic index with generated bounds assertion),
+`SourceCL` (the symmetric testbench source) and `TopCL`
+(pure wiring over synth children) are already
+synth-marked, and the top is pure wiring. The one
+unsound shape was capacity: readiness did not enforce
+`count < 64`, so a 65th accept faulted on the log index
+in CL and aliased under SV address truncation. Capacity
+is now readiness-enforced (`SinkCL.recv` ready only
+while `ready && count < 64`; `RetireSinkCL.recv` only
+while `count < 64`), so overflow is backpressure --
+execute's always-accept assertion fires on a full
+retire log instead of an out-of-bounds write. In SV,
+`SinkCL.ready` is a reset-true register; the CL poke
+remains a testbench affordance. Random-legal stepping
+now records zero obligation violations for all three
+(the log `oob` class is retired). Encoding/Lean corpus
+regeneration touches exactly the three components.
+
+`TopPipelineCL` emission additionally needed the fetch
+instance specialization in the formal harness: corpus
+`imem` is all-Halt, now supplied as the packed SV
+literal matching the encoder config (the recorded
+`imem` plain-config refusal). The sink child is
+instantiated, not externalized.
+
+Refinement legs at the original 60 s/engine cap, prove
+depth 4, BMC depth 6, capacity invariant (`count <= 64`,
+pending beat rides a non-full log, log entries at/after
+`count` reset-zero; without the reset-zero clauses the
+RetireSinkCL boolector leg is load-sensitive at cap),
+env-gated `RATCHET_FORMAL_D1=1` in
+`unknowns_c3_d1_synth`, miter-build gate always-on in
+`c3_g2_refinement_refusals`:
+
+| component | prove legs | BMC-6 | mutant |
+|---|---|---|---|
+| SinkCL | bitwuzla PASS 23.7 s, boolector PASS 45.8 s (z3/cvc5/yices Unknown) | bitwuzla PASS 13.5 s | FAIL 10.7 s |
+| RetireSinkCL | bitwuzla PASS 29.0 s, boolector PASS 56.3 s (z3/cvc5/yices Unknown) | bitwuzla PASS 24.7 s | FAIL 18.4 s |
+| TopPipelineCL | z3/bitwuzla/boolector Unknown | bitwuzla PASS 37.6 s | FAIL 29.1 s |
+
+SinkCL and RetireSinkCL reclassify SV-emission-refused
+-> **proven** under the any-two-engines ruling;
+TopPipelineCL reclassifies SV-emission-refused ->
+Unknown, tabled (prove cone includes ExecuteCL, itself
+Unknown; BMC base passes, no FAIL divergence).
+
+Coverage counts move: proven 43 -> 45, Unknown 6 -> 7
+(ExecuteCL, MultiplierCL, the four LRU shapes,
+TopPipelineCL), prove-only 3, z3-only 4, harness-only
+1, miter-refused 0, SV-emission-refused 3 -> 0,
+encode-refused 0; total 60. Original tables
+## LRU slice decomposition addendum (2026-12-25)
+
+The four LRU Unknowns were frontend-bound, not
+cone-bound. Group/clause slices do not shrink the
+cone (hypothesis retained, full step spelled):
+PseudoLruCL `corr_r` slice prove-4 Unknown at cap on
+z3, cvc5, and bitwuzla at load ~6-11. Diagnosis, two
+stacked frontend costs:
+
+1. `obligations_bad` was spelled as a single
+   398k-char line: every fault term inlined with its
+   full path condition, including constant-false
+   conjuncts over config-derived helper locals
+   (`ways = 4`). `refine::emit_miter` now substitutes
+   constant step targets via `Expr::simplify`
+   (semantics-preserving by construction) into the
+   step/legal/obligations/auto-inv/output spellings
+   and emits one wire per obligation term.
+   PseudoLruCL miter 2.94 MB -> 2.18 MB, longest line
+   398k -> 10k chars.
+2. The slang script's `opt -full` + `prep` cost ~33 s
+   on top of ~30 s `read_slang` elaboration of the
+   DUT text, so the solver never started within the
+   60 s/engine cap. Lean script
+   (`refine::sby_config_slang_min`: `proc -noopt`,
+   `memory -nomap`, `opt_clean`) leaves the
+   assertion/assumption set unchanged.
+
+Counted legs (`unknowns_c3_lru_slang_min`, env-gated
+`RATCHET_FORMAL_LRU=1`, bounds invariant supplied,
+original 60 s/engine cap, any two independent
+engines; mutant = negated `corr_io` BMC-6):
+
+| component | prove-4 PASS | BMC-6 | mutant |
+|---|---|---|---|
+| PseudoLruCL | bitwuzla 33.1 s, boolector 32.2 s | bitwuzla PASS 35.3 s | FAIL 36.0 s |
+| TrueLruCL | bitwuzla 15.2 s, boolector 14.9 s | bitwuzla PASS 16.2 s | FAIL 17.1 s |
+
+Both reclassify Unknown -> **proven**. Differential
+control: mutant FAILs under the lean script, so the
+script and the obligation simplification do not mask
+assertions. z3 leg on PseudoLruCL remains Unknown at
+cap (recorded, does not veto under the engine-pair
+ruling).
+
+SeqPlruCL and SetAssocLruCL stay Unknown, tabled:
+their DUT SV text alone (3.0 MB / 5.4 MB, helper
+unroll duplicated across once/commit/reset phases)
+elaborates >60 s under `read_slang` before any
+solver leg, and >47 s under yosys `read -sv`
+(SeqPlruCL measured). Reference-side simplification
+above applies to their miters too (4.68 MB / 8.30 MB
+total); the remaining cost is DUT-text elaboration,
+separable follow-up is SV-emitter size (phase
+duplication), not decomposition. Mutant legs
+inconclusive (Unknown), recorded as such.
+
+Coverage counts move (merged with the D1 addendum
+above, which landed first at proven 45, Unknown 7,
+SV-emission-refused 0): proven 45 -> 47, Unknown
+7 -> 5 (ExecuteCL, MultiplierCL, SeqPlruCL,
+SetAssocLruCL, TopPipelineCL), prove-only 3, z3-only
+4, harness-only 1, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+Original tables unrewritten.

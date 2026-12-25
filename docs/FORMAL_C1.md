@@ -527,3 +527,120 @@ violations. Simulator differential at the corpus point:
 800 cycles simulator = encoder (req/deq/busy/resp_ready,
 random op/rm/operands).
 
+
+## FpDivSqrt sliced addendum (2026-12-24)
+
+Sliced machinery applied to FpDivSqrtCL's tabled legs
+(pair-required, original 20 s/query cap;
+`unknowns_fpdivsqrt_c1_sliced_legs` in
+`unknowns_sliced.rs`). Slot-lifecycle sliced BMC-6 is
+**UNSAT both engines** (402 assignments, z3 0.061 s /
+cvc5 0.203 s; invariant-strengthened sliced BMC-6
+likewise UNSAT both) — the unsliced cvc5 BMC Unknown
+resolves sliced, so slot-lifecycle is BMC-6 clean
+pair-required. Sliced safety for slot-lifecycle is
+**SAT both engines** (17 assignments): the
+auto-invariant is too weak to prove it inductively, a
+named induction failure, not a reachable violation
+(BMC-6 clean above). div-zero and loop-bound sliced
+safety are UNSAT both, differential against their
+unsliced inductive proofs. Negative controls: planted
+true bad SAT sliced, planted false bad UNSAT sliced.
+Headline counts unchanged (the G2 classification keys
+on the unsliced safety leg): proven inductive 11,
+BMC-6 clean 35, BMC SAT genuine 1, Unknown 13,
+refused 0; total 60. Closing the induction gap needs
+a strengthened component invariant, separable.
+
+## Remaining Unknowns addendum (2026-12-24)
+
+Disjunct-chunked decomposition plus a strengthened
+FpDivSqrtCL invariant, pair-required at the original
+20 s/query cap (:
+, 8 scoped workers over
+independent disjunct ranges, Unknown chunks split
+adaptively; conjunction of chunk UNSAT verdicts is
+whole-class UNSAT; planted-disjunct SAT control).
+Original tables unrewritten.
+
+- **GearboxCL overflow**: BMC-6 cvc5 Unknown ->
+  invariant-sliced BMC-6 **UNSAT both engines**
+  chunked (135 disjuncts, chunk 16, 15 queries / 15
+  proven ranges, 0 unknown). With div-zero, slot, and
+  oob already UNSAT sliced, every GearboxCL obligation
+  class is BMC-6 clean pair-required.
+- **SetAssocLruCL oob**: safety Unknown -> **proven
+  inductive under bounds invariant + caller
+  precondition** (525 disjuncts, chunk 16 adaptive,
+  35 queries / 34 proven ranges / 0 unknown in the
+  measured sweep; base, bounds-preservation, and
+  auto-invariant step legs UNSAT both). Bounds:
+  state < 64, pending payload set < 2 / touch_way < 4;
+  precondition on input set/touch_way/state_read/way
+  indices. Assert-class SAT remains the named
+  precondition violation outside those bounds.
+- **SeqPlruCL oob**: 2,005 disjuncts chunked adaptive
+  under bounds (state/cur < 8, pending payload set/way
+  < 4) + precondition: all ranges UNSAT both engines
+  except a named cluster of 5 single disjuncts
+  (1004, 1007, 1008, 1009, 1011; cones 2,441-2,654
+  assignments, z3 UNSAT 0.2-2.6 s, cvc5 Unknown at
+  cap; set/way case split does not shrink the cone).
+  SeqPlruCL oob remains **Unknown, tabled** on that
+  cluster; no SAT anywhere in the decomposition.
+- **FpDivSqrtCL slot-lifecycle**: strengthened
+  boundary invariant (phase <= 2; resp held only
+  idle-or-pending-idle; taken => resp; req =>
+  consumed; resp/taken not consumed at the boundary;
+  eng_next phase <= 2) — base, per-clause step, and
+  safety for slot-lifecycle / div-zero / loop-bound
+  all **UNSAT both engines**. Dropping the
+  not-consumed clauses re-admits the double-consume
+  witness (safety SAT both), so they are load-bearing.
+  The induction gap named in the sliced addendum is
+  closed; FpDivSqrtCL safety is proven inductive
+  under the strengthened invariant.
+
+Headline counts: the G2 classification keys on the
+unsliced legs, so counts move only where a component
+class is fully discharged by the new legs:
+FpDivSqrtCL Unknown -> proven inductive (11 -> 12
+proven, 13 -> 12 Unknown); GearboxCL and
+SetAssocLruCL per-class legs resolve as above without
+moving their headline classes (other legs tabled);
+SeqPlruCL remains Unknown on the named cluster.
+Total 60.
+
+## SeqPlruCL cluster addendum (2026-12-24)
+
+The 8-disjunct SeqPlruCL oob cluster (995, 996, 1003,
+1004, 1007, 1008, 1009, 1011; the remaining-Unknowns
+sweep measured 5 of them Unknown at cap under load,
+the other 3 load-sensitive) is closed by case split,
+pair-required at the original 20 s/query cap, no
+timeout inflation. Split on boundary leaves the
+plru_next cone branches on: pending payload valid/hit,
+and in the hard valid-and-miss case cur_state
+(exhaustive under bounds cur_state < 8; 10 cases per
+disjunct). Payload-invalid collapses the cone to 6
+assignments, valid-hit to 225-722; valid-miss per
+cur_state value UNSAT both engines, measured worst
+cvc5 18.7 s with 8 workers, Unknowns at 2-4
+workers under parallel load ~17-34, 10.8 s
+sequential hard case; test uses 4 workers with
+adaptive refinement of Unknown cases (access
+payload, then update consumed, then access valid;
+exhaustive splits, cap unchanged per query). Set/way and state-value
+splits were measured not to shrink the cone; a
+tree-bound helper lemma query is equally hard unsplit.
+Planted-true negative control SAT under hard-case
+constants.
+
+With the chunked ranges, SeqPlruCL oob is **proven
+inductive under bounds invariant + caller
+precondition** (base/preservation legs in the chunked
+sweep). Headline counts: SeqPlruCL Unknown -> proven
+inductive (12 -> 13 proven, 12 -> 11 Unknown);
+BMC-6 clean 35, BMC SAT genuine 1, refused 0;
+total 60. Assert-class SAT remains the named caller
+precondition violation outside bounds.

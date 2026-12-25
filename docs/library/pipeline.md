@@ -33,9 +33,10 @@ latency }`; `RetirePkt { pc, result: i64, halt }`.
 Constants: `PROG_LEN = 16`, `DIV_LATENCY = 6`.
 `demo_program() -> [Instr; PROG_LEN]` is the built-in test program.
 
-`FetchCL`/`DecodeCL`/`ExecuteCL` are `#[cl_component(synth)]`;
-`RetireSinkCL` and `TopPipelineCL` are deliberately unmarked
-(testbench log arrays; the top holds the sink as a child).
+All five are `#[cl_component(synth)]` (D1 decision 2026-12-25:
+the retire log is a fixed 64-entry register file with capacity
+readiness-enforced, `recv` ready only while `count < 64`; the
+top is pure wiring over synth children, as `TopCL`).
 
 ## Interface contract
 

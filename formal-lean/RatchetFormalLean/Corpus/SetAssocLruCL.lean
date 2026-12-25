@@ -6,8 +6,9 @@ set_option linter.unusedVariables false
 namespace RatchetFormalLean.Corpus
 
 open RatchetFormalLean.Cl
+open RatchetFormalLean.Schedule
 
-/-! ## SetAssocLruCL: state=21 inputs=19 step=16850 schedule=["testbench(SetAssocLruCL.access)", "testbench(SetAssocLruCL.access_lane[0])", "testbench(SetAssocLruCL.access_lane[1])", "testbench(SetAssocLruCL.access_lane[2])", "testbench(SetAssocLruCL.state_read)", "testbench(SetAssocLruCL.way)"] -/
+/-! ## SetAssocLruCL: state=21 inputs=19 step=8801 schedule=["testbench(SetAssocLruCL.access)", "testbench(SetAssocLruCL.access_lane[0])", "testbench(SetAssocLruCL.access_lane[1])", "testbench(SetAssocLruCL.access_lane[2])", "testbench(SetAssocLruCL.state_read)", "testbench(SetAssocLruCL.way)"] -/
 def SetAssocLruCL_leaves : List Leaf := [
   ⟨0, "state[0]", .state, none⟩,
   ⟨1, "state[1]", .state, none⟩,
@@ -30,14 +31,6 @@ def SetAssocLruCL_leaves : List Leaf := [
   ⟨18, "lane_req[2].payload.is_some", .state, none⟩,
   ⟨19, "lane_req[2].payload.value.set", .state, none⟩,
   ⟨20, "lane_req[2].payload.value.touch_way", .state, none⟩,
-]
-def SetAssocLruCL_summaries : List (String × Summary) := [
-  ("access", { reads := [(3, .stateRead), (4, .stateRead), (5, .stateRead), (2, .stateRead), (7, .stateRead), (8, .stateRead), (9, .stateRead), (10, .stateRead), (6, .stateRead), (12, .stateRead), (13, .stateRead), (14, .stateRead), (15, .stateRead), (11, .stateRead), (17, .stateRead), (18, .stateRead), (19, .stateRead), (20, .stateRead), (16, .stateRead), (0, .stateRead), (1, .stateRead)], writes := [(3, .setWrite), (4, .setWrite), (5, .setWrite), (2, .setWrite), (7, .setWrite), (8, .setWrite), (9, .setWrite), (10, .setWrite), (6, .setWrite), (12, .setWrite), (13, .setWrite), (14, .setWrite), (15, .setWrite), (11, .setWrite), (17, .setWrite), (18, .setWrite), (19, .setWrite), (20, .setWrite), (16, .setWrite), (0, .setWrite), (1, .setWrite)] }),
-  ("access_lane", { reads := [(3, .stateRead), (4, .stateRead), (5, .stateRead), (2, .stateRead), (7, .stateRead), (8, .stateRead), (9, .stateRead), (10, .stateRead), (6, .stateRead), (12, .stateRead), (13, .stateRead), (14, .stateRead), (15, .stateRead), (11, .stateRead), (17, .stateRead), (18, .stateRead), (19, .stateRead), (20, .stateRead), (16, .stateRead), (0, .stateRead), (1, .stateRead)], writes := [(3, .setWrite), (4, .setWrite), (5, .setWrite), (2, .setWrite), (7, .setWrite), (8, .setWrite), (9, .setWrite), (10, .setWrite), (6, .setWrite), (12, .setWrite), (13, .setWrite), (14, .setWrite), (15, .setWrite), (11, .setWrite), (17, .setWrite), (18, .setWrite), (19, .setWrite), (20, .setWrite), (16, .setWrite), (0, .setWrite), (1, .setWrite)] }),
-  ("access_lane", { reads := [(3, .stateRead), (4, .stateRead), (5, .stateRead), (2, .stateRead), (7, .stateRead), (8, .stateRead), (9, .stateRead), (10, .stateRead), (6, .stateRead), (12, .stateRead), (13, .stateRead), (14, .stateRead), (15, .stateRead), (11, .stateRead), (17, .stateRead), (18, .stateRead), (19, .stateRead), (20, .stateRead), (16, .stateRead), (0, .stateRead), (1, .stateRead)], writes := [(3, .setWrite), (4, .setWrite), (5, .setWrite), (2, .setWrite), (7, .setWrite), (8, .setWrite), (9, .setWrite), (10, .setWrite), (6, .setWrite), (12, .setWrite), (13, .setWrite), (14, .setWrite), (15, .setWrite), (11, .setWrite), (17, .setWrite), (18, .setWrite), (19, .setWrite), (20, .setWrite), (16, .setWrite), (0, .setWrite), (1, .setWrite)] }),
-  ("access_lane", { reads := [(3, .stateRead), (4, .stateRead), (5, .stateRead), (2, .stateRead), (7, .stateRead), (8, .stateRead), (9, .stateRead), (10, .stateRead), (6, .stateRead), (12, .stateRead), (13, .stateRead), (14, .stateRead), (15, .stateRead), (11, .stateRead), (17, .stateRead), (18, .stateRead), (19, .stateRead), (20, .stateRead), (16, .stateRead), (0, .stateRead), (1, .stateRead)], writes := [(3, .setWrite), (4, .setWrite), (5, .setWrite), (2, .setWrite), (7, .setWrite), (8, .setWrite), (9, .setWrite), (10, .setWrite), (6, .setWrite), (12, .setWrite), (13, .setWrite), (14, .setWrite), (15, .setWrite), (11, .setWrite), (17, .setWrite), (18, .setWrite), (19, .setWrite), (20, .setWrite), (16, .setWrite), (0, .setWrite), (1, .setWrite)] }),
-  ("state_read", { reads := [(3, .stateRead), (4, .stateRead), (5, .stateRead), (2, .stateRead), (7, .stateRead), (8, .stateRead), (9, .stateRead), (10, .stateRead), (6, .stateRead), (12, .stateRead), (13, .stateRead), (14, .stateRead), (15, .stateRead), (11, .stateRead), (17, .stateRead), (18, .stateRead), (19, .stateRead), (20, .stateRead), (16, .stateRead), (0, .stateRead), (1, .stateRead)], writes := [(3, .setWrite), (4, .setWrite), (5, .setWrite), (2, .setWrite), (7, .setWrite), (8, .setWrite), (9, .setWrite), (10, .setWrite), (6, .setWrite), (12, .setWrite), (13, .setWrite), (14, .setWrite), (15, .setWrite), (11, .setWrite), (17, .setWrite), (18, .setWrite), (19, .setWrite), (20, .setWrite), (16, .setWrite), (0, .setWrite), (1, .setWrite)] }),
-  ("way", { reads := [(3, .stateRead), (4, .stateRead), (5, .stateRead), (2, .stateRead), (7, .stateRead), (8, .stateRead), (9, .stateRead), (10, .stateRead), (6, .stateRead), (12, .stateRead), (13, .stateRead), (14, .stateRead), (15, .stateRead), (11, .stateRead), (17, .stateRead), (18, .stateRead), (19, .stateRead), (20, .stateRead), (16, .stateRead), (0, .stateRead), (1, .stateRead)], writes := [(3, .setWrite), (4, .setWrite), (5, .setWrite), (2, .setWrite), (7, .setWrite), (8, .setWrite), (9, .setWrite), (10, .setWrite), (6, .setWrite), (12, .setWrite), (13, .setWrite), (14, .setWrite), (15, .setWrite), (11, .setWrite), (17, .setWrite), (18, .setWrite), (19, .setWrite), (20, .setWrite), (16, .setWrite), (0, .setWrite), (1, .setWrite)] }),
 ]
 def SetAssocLruCL_actions : List String := ["testbench(SetAssocLruCL.access)", "testbench(SetAssocLruCL.access_lane[0])", "testbench(SetAssocLruCL.access_lane[1])", "testbench(SetAssocLruCL.access_lane[2])", "testbench(SetAssocLruCL.way)", "testbench(SetAssocLruCL.state_read)"]
 def SetAssocLruCL_edges : List Edge := []
@@ -117,6 +110,62 @@ def SetAssocLruCL_step (state inputs : List Nat) :
       if wayC != 0 then lruWay4 (if wayArg = 0 then w0 else w1) else 0],
      [assertFlag, 0, oobFlag, slotFlag], true)
   | _, _ => ([], [], [], false)
+def SetAssocLruCL_commitBody : ActionBody where
+  name := "SetAssocLruCL.commit"
+  reads := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+  writes := [0, 1, 2, 3, 6, 7, 11, 12, 16, 17]
+  runReads := (fun reads =>
+    let a0 := if reads[2]! != 0 && reads[4]! = 0 then lruNext4 reads[0]! reads[5]! else reads[0]!
+    let b0 := if reads[6]! != 0 && reads[8]! != 0 && reads[9]! = 0 then lruNext4 a0 reads[10]! else a0
+    let c0 := if reads[11]! != 0 && reads[13]! != 0 && reads[14]! = 0 then lruNext4 b0 reads[15]! else b0
+    let w0 := if reads[16]! != 0 && reads[18]! != 0 && reads[19]! = 0 then lruNext4 c0 reads[20]! else c0
+    let a1 := if reads[2]! != 0 && reads[4]! = 1 then lruNext4 reads[1]! reads[5]! else reads[1]!
+    let b1 := if reads[6]! != 0 && reads[8]! != 0 && reads[9]! = 1 then lruNext4 a1 reads[10]! else a1
+    let c1 := if reads[11]! != 0 && reads[13]! != 0 && reads[14]! = 1 then lruNext4 b1 reads[15]! else b1
+    let w1 := if reads[16]! != 0 && reads[18]! != 0 && reads[19]! = 1 then lruNext4 c1 reads[20]! else c1
+    [w0, w1, if reads[3]! != 0 then 0 else reads[2]! % 2, 0, if reads[7]! != 0 then 0 else reads[6]! % 2, 0, if reads[12]! != 0 then 0 else reads[11]! % 2, 0, if reads[17]! != 0 then 0 else reads[16]! % 2, 0])
+def SetAssocLruCL_actionBodies : List ActionBody := [
+  { name := "testbench(SetAssocLruCL.access)",
+    reads := [4, 5, 21, 22, 23],
+    writes := [2, 3, 4, 5],
+    runReads := (fun reads => [reads[2]! % 2, 0, if reads[2]! != 0 then reads[3]! else reads[0]!, if reads[2]! != 0 then reads[4]! else reads[1]!]) },
+  { name := "testbench(SetAssocLruCL.access_lane[0])",
+    reads := [8, 9, 10, 24, 25, 26, 27],
+    writes := [6, 7, 8, 9, 10],
+    runReads := (fun reads => [reads[3]! % 2, 0, if reads[3]! != 0 then reads[4]! % 2 else reads[0]!, if reads[3]! != 0 then reads[5]! else reads[1]!, if reads[3]! != 0 then reads[6]! else reads[2]!]) },
+  { name := "testbench(SetAssocLruCL.access_lane[1])",
+    reads := [13, 14, 15, 28, 29, 30, 31],
+    writes := [11, 12, 13, 14, 15],
+    runReads := (fun reads => [reads[3]! % 2, 0, if reads[3]! != 0 then reads[4]! % 2 else reads[0]!, if reads[3]! != 0 then reads[5]! else reads[1]!, if reads[3]! != 0 then reads[6]! else reads[2]!]) },
+  { name := "testbench(SetAssocLruCL.access_lane[2])",
+    reads := [18, 19, 20, 32, 33, 34, 35],
+    writes := [16, 17, 18, 19, 20],
+    runReads := (fun reads => [reads[3]! % 2, 0, if reads[3]! != 0 then reads[4]! % 2 else reads[0]!, if reads[3]! != 0 then reads[5]! else reads[1]!, if reads[3]! != 0 then reads[6]! else reads[2]!]) },
+  { name := "testbench(SetAssocLruCL.way)",
+    reads := [0, 1, 38, 39],
+    writes := [41],
+    runReads := (fun reads => [if reads[2]! != 0 then lruWay4 (if reads[3]! = 0 then reads[0]! else reads[1]!) else 0]) },
+  { name := "testbench(SetAssocLruCL.state_read)",
+    reads := [0, 1, 36, 37],
+    writes := [40],
+    runReads := (fun reads => [if reads[2]! != 0 then (if reads[3]! = 0 then reads[0]! else reads[1]!) else 0]) },
+]
+def SetAssocLruCL_summaries : List (String × Summary) :=
+  SetAssocLruCL_actionBodies.map fun b => (b.name, b.summary)
+def SetAssocLruCL_edgeComplete : Bool :=
+  edgeCompleteBool SetAssocLruCL_actionBodies SetAssocLruCL_edges
+theorem SetAssocLruCL_edgeComplete_true : SetAssocLruCL_edgeComplete = true := by decide
+/-- Hypothesis-free schedule invariance: derived
+summaries are sound by construction and edge
+completeness is decidably checked. -/
+theorem SetAssocLruCL_schedule_invariant
+    {o₁ o₂ : List Nat}
+    (h₁ : isLinearExtension (SetAssocLruCL_actionBodies.map ActionBody.toAction) SetAssocLruCL_edges o₁)
+    (h₂ : isLinearExtension (SetAssocLruCL_actionBodies.map ActionBody.toAction) SetAssocLruCL_edges o₂)
+    (s : Nat → Nat) :
+    SameOutcome (match SetAssocLruCL_commitBody.toAction.run s with | .ok s' => execSchedule (SetAssocLruCL_actionBodies.map ActionBody.toAction) o₁ s' | .error f => .error f)
+      (match SetAssocLruCL_commitBody.toAction.run s with | .ok s' => execSchedule (SetAssocLruCL_actionBodies.map ActionBody.toAction) o₂ s' | .error f => .error f) :=
+  bodies_invariant SetAssocLruCL_commitBody SetAssocLruCL_actionBodies SetAssocLruCL_edges SetAssocLruCL_edgeComplete_true h₁ h₂ s
 def comp_SetAssocLruCL : CorpusComp where
   name := "SetAssocLruCL"
   init := SetAssocLruCL_init
@@ -130,5 +179,9 @@ def comp_SetAssocLruCL : CorpusComp where
   actions := SetAssocLruCL_actions
   edges := SetAssocLruCL_edges
   order := SetAssocLruCL_order
+  commitBody := SetAssocLruCL_commitBody
+  actionBodies := SetAssocLruCL_actionBodies
+  extSize := 42
+  scheduleTabled := none
 
 end RatchetFormalLean.Corpus

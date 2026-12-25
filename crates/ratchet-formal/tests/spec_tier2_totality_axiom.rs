@@ -12,9 +12,13 @@
 //! - `#[total]` = never_panics + bounded-loop census.
 //!   Loops bounded by construction only (proven counter
 //!   bound, concrete unroll/break, const for-range, fixed
-//!   iterator cap); this is not a general termination
-//!   prover, and an unbounded/data-dependent loop in a
-//!   total body refuses by name.
+//!   iterator cap); an unbounded/data-dependent loop in a
+//!   bare-total body refuses by name.
+//! - `#[total(variant = <expr>)]` = termination variant:
+//!   per-iteration decrease + bounded-below obligation
+//!   for data-dependent loops, discharged pair-required
+//!   alongside the loop-bound obligation (helper form
+//!   marks loops only).
 //! - `#[axiom]` / `#[axiom(name = "...")]` on a callee
 //!   contract: ensures assumed without discharge, opt-in
 //!   only, default off. Every verdict depending on an
@@ -427,7 +431,7 @@ pub struct DrainCL {
     println!("total refusal: {e}");
     assert!(e.contains("#[total]"), "{e}");
     assert!(e.contains("data-dependent"), "{e}");
-    assert!(e.contains("not a general termination prover"), "{e}");
+    assert!(e.contains("#[total(variant = <expr>)]"), "{e}");
 
     // Same data-dependent while without #[total]: bounded
     // unroll (64 symbolic iterations) + named loop-bound
@@ -910,4 +914,266 @@ fn totality_corpus_encoding_diff_scope() {
         "totality markers scoped to demonstration components + hierarchy tops"
     );
     println!("corpus totality diff scope: {marked:?} only; axioms nowhere");
+}
+
+/// Termination variant: `#[total(variant = <expr>)]` on an
+/// action (or a pure/free helper, marking its loops only)
+/// replaces the data-dependent-loop refusal with a
+/// per-iteration decrease + bounded-below obligation
+/// (`termination-variant`), discharged pair-required
+/// alongside the bounded-unroll loop-bound obligation --
+/// a variant never licenses silent truncation.
+#[test]
+fn totality_variant_decrease_bounded_and_mutations() {
+    // Positive: variant + loop-bound both discharge.
+    let src = "
+use ratchet::{cl_component, cl_impl, Pending};
+#[cl_component(synth)]
+pub struct DrainVarCL {
+    #[state] pub acc: u64,
+    #[pending] pub req: Pending<u64>,
+}
+#[cl_impl] impl DrainVarCL {
+    #[callee]
+    #[total(variant = k)]
+    #[requires(msg < 10)]
+    #[ensures(ok)]
+    pub fn go(&mut self, msg: u64) {
+        let mut k = msg;
+        while k > 0 {
+            k -= 1;
+        }
+        self.acc = k;
+        self.req.set(k);
+    }
+    #[commit] pub fn up(&mut self) {
+        if self.req.valid() { self.req.consume(); }
+    }
+}";
+    let enc = encode(&[src], &EncodeConfig::new("DrainVarCL"))
+        .expect("variant total encodes");
+    let contract = contract_of(&enc, "go");
+    assert_eq!(contract.total_variant.as_deref(), Some("k"));
+    assert!(
+        enc.ts.shapes.iter().any(|s| s == "termination-variant"),
+        "shapes {:?}",
+        enc.ts.shapes
+    );
+    if solver_gate("totality_variant_decrease_bounded_and_mutations") {
+        let proof = discharge_contract(&enc, contract, None)
+            .expect("discharge variant total");
+        println!("variant total: {} | {}", proof.verdict(), proof.summary());
+        assert!(proof.variant_proven(), "{}", proof.summary());
+        assert!(
+            proof.variant_legs.iter().all(|(_, l)| leg_unsat(l)),
+            "variant legs UNSAT pair-required (counter shape              may discharge syntactically): {}",
+            proof.summary()
+        );
+        assert!(proof.proven(), "{}", proof.summary());
+        assert!(
+            proof.verdict().contains("variant `k`"),
+            "{}",
+            proof.verdict()
+        );
+        assert!(
+            proof.loop_census.iter().any(|l| l.starts_with("variant:")),
+            "census {:?}",
+            proof.loop_census
+        );
+    }
+
+    // Differential: decrease holds but the loop can exceed
+    // the bounded unroll -- loop-bound SAT, not proven.
+    let src = "
+use ratchet::{cl_component, cl_impl, Pending};
+#[cl_component(synth)]
+pub struct DrainBigCL {
+    #[state] pub x: u64,
+    #[pending] pub req: Pending<u64>,
+}
+#[cl_impl] impl DrainBigCL {
+    #[once]
+    #[total(variant = self.x)]
+    pub fn drain(&mut self) {
+        while self.x > 0 {
+            self.x = self.x - 1;
+        }
+    }
+}";
+    let enc = encode(&[src], &EncodeConfig::new("DrainBigCL"))
+        .expect("variant drain encodes");
+    if solver_gate("totality_variant_decrease_bounded_and_mutations") {
+        let proof = discharge_contract(&enc, contract_of(&enc, "drain"), None)
+            .expect("discharge variant drain");
+        println!("variant drain exceed: {}", proof.summary());
+        assert!(proof.variant_proven(), "{}", proof.summary());
+        assert!(!proof.proven(), "loop-bound exceed must not prove");
+        assert!(
+            proof.never_panics_legs.iter().any(|(_, l)| leg_sat(l)),
+            "loop-bound leg SAT: {}",
+            proof.summary()
+        );
+    }
+
+    // Mutations: non-decreasing variant and signed variant
+    // crossing below zero both SAT pair-required.
+    for (name, body, variant) in [
+        (
+            "GrowCL",
+            "let mut k = msg; while k < 10 { k += 1; } self.acc = k; self.req.set(k);",
+            "k",
+        ),
+        (
+            "SkipCL",
+            "let mut k = msg; while k > 0 { k -= 2; } self.acc = k as u64; self.req.set(k as u64);",
+            "k",
+        ),
+    ] {
+        let arg_ty = if name == "SkipCL" { "i64" } else { "u64" };
+        let src = format!(
+            "
+use ratchet::{{cl_component, cl_impl, Pending}};
+#[cl_component(synth)]
+pub struct {name} {{
+    #[state] pub acc: u64,
+    #[pending] pub req: Pending<u64>,
+}}
+#[cl_impl] impl {name} {{
+    #[callee]
+    #[total(variant = {variant})]
+    #[requires(msg < 10)]
+    #[ensures(ok)]
+    pub fn go(&mut self, msg: {arg_ty}) {{
+        {body}
+    }}
+    #[commit] pub fn up(&mut self) {{
+        if self.req.valid() {{ self.req.consume(); }}
+    }}
+}}"
+        );
+        let enc = encode(&[&src], &EncodeConfig::new(name))
+            .unwrap_or_else(|e| panic!("{name} encodes: {e}"));
+        if solver_gate("totality_variant_decrease_bounded_and_mutations") {
+            let proof = discharge_contract(&enc, contract_of(&enc, "go"), None)
+                .expect("discharge mutation");
+            println!("{name} variant mutation: {}", proof.summary());
+            assert!(!proof.variant_proven(), "{name}: {}", proof.summary());
+            assert!(
+                proof.variant_legs.iter().any(|(_, l)| leg_sat(l)),
+                "{name} variant leg SAT both engines: {}",
+                proof.summary()
+            );
+            assert!(!proof.proven());
+        }
+    }
+
+    // Declared-but-unconsumed variant refuses at discharge;
+    // non-integer variant refuses at encode; malformed
+    // variant argument refuses by name.
+    let src = "
+use ratchet::{cl_component, cl_impl, Pending};
+#[cl_component(synth)]
+pub struct NoLoopCL {
+    #[state] pub x: u64,
+    #[pending] pub req: Pending<u64>,
+}
+#[cl_impl] impl NoLoopCL {
+    #[once]
+    #[total(variant = self.x)]
+    pub fn go(&mut self) {
+        self.x = self.x + 1;
+    }
+}";
+    let enc = encode(&[src], &EncodeConfig::new("NoLoopCL"))
+        .expect("unused variant encodes");
+    let e = discharge_contract(&enc, contract_of(&enc, "go"), None)
+        .err()
+        .expect("unused variant must refuse");
+    assert!(e.contains("no data-dependent loop consumed it"), "{e}");
+    let bad = src
+        .replace("variant = self.x", "variant = self.x > 0")
+        .replace(
+            "self.x = self.x + 1;",
+            "while self.x > 0 { self.x = self.x - 1; }",
+        );
+    let e = encode(&[&bad], &EncodeConfig::new("NoLoopCL"))
+        .err()
+        .expect("bool variant must refuse");
+    assert!(e.contains("scalar integer"), "{e}");
+    let bad = src.replace("variant = self.x", "bound = self.x");
+    let e = encode(&[&bad], &EncodeConfig::new("NoLoopCL"))
+        .err()
+        .expect("malformed variant must refuse");
+    assert!(e.contains("variant = <expr>"), "{e}");
+
+    // FpDivSqrtCL fixture: the normalization helper carries
+    // the variant (corpus specialization MAN=3, so the
+    // significand bound is 8); marking the engine #[total]
+    // now encodes, and the variant legs discharge
+    // pair-required. Full never-panics for the engine is
+    // the C1 safety surface, not claimed here.
+    let sources = stdlib_sources("fp_divsqrt");
+    let marked = sources[0]
+        .replace(
+            "#[once]\n    pub fn up_engine",
+            "#[once]\n    #[total]\n    pub fn up_engine",
+        )
+        .replace(
+            "    fn normalize<const EXP: usize, const MAN: usize>(c: FpClass) -> (u64, i32) {",
+            "    #[total(variant = if sig < 8 { 8 - sig } else { 0 })]\n    fn normalize<const EXP: usize, const MAN: usize>(c: FpClass) -> (u64, i32) {",
+        );
+    assert_ne!(marked, sources[0], "variant markers inserted");
+    assert!(marked.contains("variant = if sig < 8"), "normalize marked");
+    let mut marked_sources: Vec<&str> = vec![&marked];
+    marked_sources.extend_from_slice(&sources[1..]);
+    let enc = encode(&marked_sources, &corpus_config("FpDivSqrtCL"))
+        .expect("variant FpDivSqrtCL encodes");
+    let rec = enc
+        .action_faults
+        .iter()
+        .find(|r| r.method == "up_engine")
+        .expect("up_engine fault record");
+    assert!(
+        rec.loops.iter().any(|l| l.starts_with("variant:")),
+        "FpDivSqrt census {:?}",
+        rec.loops
+    );
+    assert!(
+        rec.faults.iter().any(|(c, _)| c == "termination-variant"),
+        "FpDivSqrt variant obligations recorded"
+    );
+    if solver_gate("totality_variant_decrease_bounded_and_mutations") {
+        // Variant obligations alone, sliced safety form:
+        // full contract discharge would also run the
+        // engine's never-panics leg (the C1 surface).
+        let bad = Expr::or(
+            rec.faults
+                .iter()
+                .filter(|(c, _)| c == "termination-variant")
+                .map(|(_, e)| e.clone())
+                .collect(),
+        );
+        let assume: Vec<Expr> = enc
+            .ts
+            .auto_invariant
+            .iter()
+            .cloned()
+            .collect();
+        let proof = enc.ts.prove_safety_sliced(
+            &BTreeMap::new(),
+            &assume,
+            &[],
+            &bad,
+        );
+        println!(
+            "FpDivSqrt variant sliced: assignments={} {}",
+            proof.assignments,
+            leg_summary(&proof.result)
+        );
+        assert!(
+            leg_unsat(&proof.result),
+            "FpDivSqrt variant UNSAT pair-required: {}",
+            leg_summary(&proof.result)
+        );
+    }
 }

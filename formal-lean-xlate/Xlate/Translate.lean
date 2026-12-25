@@ -38,15 +38,31 @@ abstracted):
   discipline. Division obligations inside a spec body are
   instantiated at the call site with the actual arguments.
 - Casts `Int.ofNat` / `Nat.cast` to `Int`, `Int.toNat`,
-  `Int.natAbs`, `abs`, literal-amount shifts,
-  `BitVec.signExtend`/`zeroExtend` to a literal width.
+  `Int.natAbs`, `abs`, `BitVec.signExtend`/`zeroExtend`/
+  `setWidth` to a literal width.
+- `BitVec.extractLsb`/`extractLsb'` with literal bounds
+  (full Lean semantics: out-of-range bits read zero,
+  `lo > hi` is the 1-bit zero), `BitVec.append` / `++`
+  concat, `BitVec.toNat`/`toInt` as an exact bit-sum over
+  `extract` (width cap 128: `bv2nat` is cvc5-only and
+  `ubv_to_int` is in neither solver, measured 2026-12-24,
+  so the pair-required encoding is the bit-sum).
+- Shifts `<<<`/`>>>`, `BitVec.shiftLeft`/`ushiftRight`/
+  `sshiftRight` with literal, symbolic-`Nat`, or
+  symbolic-`BitVec` amounts. A `Nat` amount encodes as an
+  ite chain over `0..w-1` with the Lean fill past the
+  width (zero, sign for `sshiftRight`); a `BitVec` amount
+  rides `bvshl`/`bvlshr`/`bvashr` directly, widened or
+  guarded to the operand width. Symbolic-`Nat` shift
+  width cap 128 (chain length).
 
 Refused by name (non-exhaustive): structure/state binders
 (`State`, `Option`, any non-leaf type), function binders,
 dependent/universe binders, unbounded quantifiers, recursive
 definitions, structure projections, partial application,
-symbolic shift amounts, `Nat` bitwise ops, `BitVec.toNat`,
-theorems used as terms, metavariables.
+symbolic extract bounds/widths, `toNat`/`toInt` or
+symbolic-`Nat`-shift widths over the 128 cap, `Nat`
+bitwise ops, theorems used as terms, metavariables.
 
 Trusted base: this elaborator (statement fidelity), the SMT
 solver pair, and the leaf-binding discipline of whoever states
@@ -105,13 +121,29 @@ def noteSort (s : SSort) : TrM Unit := do
 partial def natLit? (e : Expr) : Option Nat :=
   match e with
   | Expr.lit (Literal.natVal n) => some n
-  | Expr.app f a =>
-    match f.getAppFn with
-    | Expr.const `OfNat.ofNat _ =>
-      match f.getAppArgs[1]? with
+  | Expr.app .. =>
+    let (fn, args) := e.getAppFnArgs
+    match fn with
+    | `OfNat.ofNat =>
+      match args[1]? with
       | some (Expr.lit (Literal.natVal n)) => some n
       | _ => none
-    | _ => natLit? a
+    | `HAdd.hAdd | `HSub.hSub | `HMul.hMul | `HPow.hPow =>
+      -- Constant width/bound arithmetic (`8 + 8`, `7 - 4 + 1`)
+      -- evaluates exactly; a symbolic operand refuses. The
+      -- previous fallback recursed into the last argument and
+      -- read `hi + 1` as the literal 1.
+      if args.size == 6 then
+        match natLit? args[4]!, natLit? args[5]! with
+        | some a, some b =>
+          some (match fn with
+            | `HAdd.hAdd => a + b
+            | `HSub.hSub => a - b
+            | `HMul.hMul => a * b
+            | _ => a ^ b)
+        | _, _ => none
+      else none
+    | _ => none
   | _ => none
 
 /-- Classify a type expression as a leaf sort, if it is one. -/
@@ -297,6 +329,80 @@ partial def trCmp (kind : String) (a b : Expr) : TrM (SSort × String) := do
       | "lt" => "<" | "le" => "<=" | "gt" => ">" | _ => ">="
     return (.bool, s!"({op} {xa} {xb})")
 
+/-- Exact `BitVec.toNat` as a bit-sum over single-bit
+extracts. `bv2nat` discharges on cvc5 only and
+`ubv_to_int` on neither solver (measured 2026-12-24), so
+pair-required discharge needs this encoding; width is
+capped at 128 by the callers. -/
+partial def trBitSum (xa : String) (w : Nat) : String :=
+  let terms := (List.range w).map fun i =>
+    s!"(ite (= ((_ extract {i} {i}) {xa}) (_ bv1 1)) {2 ^ i} 0)"
+  if terms.length == 1 then terms[0]!
+  else "(+ " ++ String.intercalate " " terms ++ ")"
+
+/-- `BitVec.extractLsb hi lo` with full Lean semantics:
+bits at or above the operand width read zero, and
+`lo > hi` is the 1-bit zero (result width `hi - lo + 1`
+with truncated subtraction). -/
+partial def trExtract (hi lo : Nat) (xa : String) (w : Nat) :
+    TrM (SSort × String) := do
+  let rw := hi - lo + 1
+  if rw > 128 then
+    refuse s!"BitVec.extractLsb result width {rw} exceeds cap 128"
+  noteSort (.bv rw)
+  if lo > hi then
+    return (.bv 1, "(_ bv0 1)")
+  else if lo >= w then
+    return (.bv rw, s!"(_ bv0 {rw})")
+  else if hi >= w then
+    return (.bv rw,
+      s!"(concat (_ bv0 {hi - w + 1}) ((_ extract {w - 1} {lo}) {xa}))")
+  else
+    return (.bv rw, s!"((_ extract {hi} {lo}) {xa})")
+
+/-- Shift with literal, symbolic-`Nat`, or symbolic-`BitVec`
+amount. Lean fill past the width: zero for `shl`/`lshr`,
+sign for `ashr`. A literal amount is capped at the width
+(capping, not wrapping: `x <<< 256` on `BitVec 8` is 0,
+not `x`). A symbolic `Nat` amount is an ite chain over
+`0..w-1`; a symbolic `BitVec` amount rides the SMT shift
+directly, zero-extended to the operand width or, when
+wider, guarded so an amount at or above the width fills
+instead of wrapping through the extracted low bits. -/
+partial def trShift (kind : String) (xa : String) (w : Nat)
+    (amt : Expr) : TrM (SSort × String) := do
+  noteSort (.bv w)
+  let op := match kind with
+    | "shl" => "bvshl" | "ashr" => "bvashr" | _ => "bvlshr"
+  let fill :=
+    if kind == "ashr" then
+      s!"(ite (bvslt {xa} (_ bv0 {w})) (_ bv{2 ^ w - 1} {w}) (_ bv0 {w}))"
+    else s!"(_ bv0 {w})"
+  match natLit? amt with
+  | some n =>
+    return (.bv w, s!"({op} {xa} (_ bv{min n w} {w}))")
+  | none =>
+    let (sb, xb) ← trTerm amt
+    match sb with
+    | .nat =>
+      if w > 128 then
+        refuse s!"symbolic Nat shift amount on BitVec {w} exceeds width cap 128 (ite-chain encoding)"
+      noteSort .nat
+      let mut acc := fill
+      for i in (List.range w).reverse do
+        acc := s!"(ite (= {xb} {i}) ({op} {xa} (_ bv{i} {w})) {acc})"
+      return (.bv w, acc)
+    | .bv m =>
+      noteSort (.bv m)
+      if m == w then
+        return (.bv w, s!"({op} {xa} {xb})")
+      else if m < w then
+        return (.bv w, s!"({op} {xa} ((_ zero_extend {w - m}) {xb}))")
+      else
+        return (.bv w,
+          s!"(ite (bvult {xb} (_ bv{w} {m})) ({op} {xa} ((_ extract {w - 1} 0) {xb})) {fill})")
+    | _ => refuse s!"shift amount of sort {repr sb} (only Nat or BitVec amounts are in the fragment)"
+
 /-- Bounded-quantifier bound extraction: `i < k` or
 `lo <= i /\ i < hi` with literal bounds, `i` = bvar 0. -/
 partial def boundRange? (e : Expr) : Option (Nat × Nat) :=
@@ -428,14 +534,9 @@ partial def trApp (fn : Name) (args : Array Expr) : TrM (SSort × String) := do
       | _ => refuse s!"bitwise `{kind}` on {repr sa} (no SMT Int bitwise; refused by name)"
     | "shl" | "shr" =>
       let (sa, xa) ← trTerm args[4]!
-      match sa, natLit? args[5]! with
-      | .bv w, some n =>
-        noteSort sa
-        let op := if kind == "shl" then "bvshl" else "bvlshr"
-        return (sa, s!"({op} {xa} (_ bv{n % 2 ^ w} {w}))")
-      | .bv _, none =>
-        refuse "symbolic shift amount (only literal shifts are in the fragment)"
-      | _, _ => refuse s!"shift on {repr sa}"
+      match sa with
+      | .bv w => trShift (if kind == "shl" then "shl" else "lshr") xa w args[5]!
+      | _ => refuse s!"shift on {repr sa}"
     | _ => refuse s!"unknown operator `{fn}`"
   match fn with
   | `HAdd.hAdd => binOp "add"
@@ -538,9 +639,18 @@ partial def trApp (fn : Name) (args : Array Expr) : TrM (SSort × String) := do
     if args.size != 1 then refuse "partial application of Bool.not"
     let (_, xa) ← trTerm args[0]!
     return (.bool, s!"(not {xa})")
-  | `decide =>
+  | `decide | `Decidable.decide =>
     if args.size != 2 then refuse "partial application of decide"
     return (.bool, ← trProp args[0]!)
+  | `Nat.decLt | `Nat.decLe | `Int.decLt | `Int.decLe =>
+    -- decide (a < b) over Nat/Int leaves elaborates to
+    -- the decidable instance applied directly; it is the
+    -- Bool comparison, not a spec definition. (Found by
+    -- the lean-smt adoption differential: breadth enq
+    -- readiness conjunct carries decide (count < 4).)
+    if args.size != 2 then refuse s!"partial application of `{fn}`"
+    let kind := if fn == `Nat.decLt || fn == `Int.decLt then "lt" else "le"
+    trCmp kind args[0]! args[1]!
   | `BitVec.ult | `BitVec.ule | `BitVec.slt | `BitVec.sle =>
     -- (w a b) returning Bool
     if args.size != 3 then refuse s!"partial application of `{fn}`"
@@ -559,19 +669,125 @@ partial def trApp (fn : Name) (args : Array Expr) : TrM (SSort × String) := do
     if args.size != 3 then refuse s!"partial application of `{fn}`"
     trDivMod (if fn == `BitVec.udiv then "div" else "mod") false args[1]! args[2]!
   | `BitVec.signExtend | `BitVec.zeroExtend =>
-    -- (w v x) in Lean core: target width first.
+    -- ({w} v x): implicit operand width, explicit target.
+    -- (The original code read the implicit width as the
+    -- target; no goal exercised it until the widening
+    -- setWidth/extract goals. Narrower than the operand
+    -- truncates low bits in Lean, for both extends.)
     if args.size != 3 then refuse s!"partial application of `{fn}`"
-    match natLit? args[0]! with
-    | some w =>
+    match natLit? args[1]! with
+    | some v =>
+      if v == 0 then refuse s!"`{fn}` to width 0 (BitVec 0 is outside the leaf fragment)"
       let (sa, xa) ← trTerm args[2]!
       match sa with
-      | .bv v =>
-        if w < v then refuse s!"`{fn}` to narrower width {w} < {v}"
-        noteSort (.bv w)
-        let op := if fn == `BitVec.signExtend then "sign_extend" else "zero_extend"
-        return (.bv w, s!"((_ {op} {w - v}) {xa})")
+      | .bv w =>
+        noteSort (.bv v)
+        if v <= w then
+          return (.bv v, s!"((_ extract {v - 1} 0) {xa})")
+        else
+          let op := if fn == `BitVec.signExtend then "sign_extend" else "zero_extend"
+          return (.bv v, s!"((_ {op} {v - w}) {xa})")
       | _ => refuse s!"`{fn}` on {repr sa}"
     | none => refuse s!"`{fn}` to symbolic width"
+  | `BitVec.extractLsb =>
+    -- ({n} hi lo x)
+    if args.size != 4 then refuse "partial application of BitVec.extractLsb"
+    match natLit? args[1]!, natLit? args[2]! with
+    | some hi, some lo =>
+      let (sa, xa) ← trTerm args[3]!
+      match sa with
+      | .bv w => trExtract hi lo xa w
+      | _ => refuse s!"BitVec.extractLsb on {repr sa}"
+    | none, _ => refuse "BitVec.extractLsb with symbolic hi bound (only literal bounds are in the fragment)"
+    | _, none => refuse "BitVec.extractLsb with symbolic lo bound (only literal bounds are in the fragment)"
+  | `BitVec.extractLsb' =>
+    -- ({n} start len x)
+    if args.size != 4 then refuse "partial application of BitVec.extractLsb'"
+    match natLit? args[1]!, natLit? args[2]! with
+    | some start, some len =>
+      if len == 0 then refuse "BitVec.extractLsb' of length 0 (BitVec 0 is outside the leaf fragment)"
+      let (sa, xa) ← trTerm args[3]!
+      match sa with
+      | .bv w => trExtract (start + len - 1) start xa w
+      | _ => refuse s!"BitVec.extractLsb' on {repr sa}"
+    | none, _ => refuse "BitVec.extractLsb' with symbolic start (only literal bounds are in the fragment)"
+    | _, none => refuse "BitVec.extractLsb' with symbolic length (only literal bounds are in the fragment)"
+  | `BitVec.append =>
+    -- ({n} {m} x y)
+    if args.size != 4 then refuse "partial application of BitVec.append"
+    let (sa, xa) ← trTerm args[2]!
+    let (sb, xb) ← trTerm args[3]!
+    match sa, sb with
+    | .bv wa, .bv wb =>
+      noteSort (.bv (wa + wb))
+      return (.bv (wa + wb), s!"(concat {xa} {xb})")
+    | _, _ => refuse s!"BitVec.append on {repr sa} / {repr sb}"
+  | `HAppend.hAppend =>
+    -- (α β γ inst x y); only BitVec concat is in fragment.
+    if args.size != 6 then refuse "partial application of HAppend.hAppend"
+    match leafSort? args[0]!, leafSort? args[1]! with
+    | some (.bv _), some (.bv _) =>
+      let (sa, xa) ← trTerm args[4]!
+      let (sb, xb) ← trTerm args[5]!
+      match sa, sb with
+      | .bv wa, .bv wb =>
+        noteSort (.bv (wa + wb))
+        return (.bv (wa + wb), s!"(concat {xa} {xb})")
+      | _, _ => refuse s!"HAppend (++) on {repr sa} / {repr sb}"
+    | _, _ =>
+      refuse s!"HAppend (++) on non-BitVec types `{typeHeadName args[0]!}` / `{typeHeadName args[1]!}` (only BitVec concat is in the fragment)"
+  | `BitVec.toNat =>
+    -- ({w} x)
+    if args.size != 2 then refuse "partial application of BitVec.toNat"
+    let (sa, xa) ← trTerm args[1]!
+    match sa with
+    | .bv w =>
+      if w > 128 then
+        refuse s!"BitVec.toNat on BitVec {w} exceeds width cap 128 (bit-sum encoding)"
+      noteSort (.bv w); noteSort .nat
+      return (.nat, trBitSum xa w)
+    | _ => refuse s!"BitVec.toNat on {repr sa}"
+  | `BitVec.toInt =>
+    -- ({w} x): bit-sum, minus 2^w when the sign bit is set.
+    if args.size != 2 then refuse "partial application of BitVec.toInt"
+    let (sa, xa) ← trTerm args[1]!
+    match sa with
+    | .bv w =>
+      if w > 128 then
+        refuse s!"BitVec.toInt on BitVec {w} exceeds width cap 128 (bit-sum encoding)"
+      noteSort (.bv w); noteSort .int
+      let sum := trBitSum xa w
+      return (.int,
+        s!"(ite (= ((_ extract {w - 1} {w - 1}) {xa}) (_ bv1 1)) (- {sum} {2 ^ w}) {sum})")
+    | _ => refuse s!"BitVec.toInt on {repr sa}"
+  | `BitVec.setWidth | `BitVec.truncate =>
+    -- ({w} v x): zero-extend or extract low bits.
+    if args.size != 3 then refuse s!"partial application of `{fn}`"
+    match natLit? args[1]! with
+    | some v =>
+      if v == 0 then refuse s!"`{fn}` to width 0 (BitVec 0 is outside the leaf fragment)"
+      let (sa, xa) ← trTerm args[2]!
+      match sa with
+      | .bv w =>
+        noteSort (.bv v)
+        if v <= w then
+          return (.bv v, s!"((_ extract {v - 1} 0) {xa})")
+        else
+          return (.bv v, s!"((_ zero_extend {v - w}) {xa})")
+      | _ => refuse s!"`{fn}` on {repr sa}"
+    | none => refuse s!"`{fn}` to symbolic width"
+  | `BitVec.shiftLeft | `BitVec.ushiftRight | `BitVec.sshiftRight =>
+    -- ({n} x amt)
+    if args.size != 3 then refuse s!"partial application of `{fn}`"
+    let (sa, xa) ← trTerm args[1]!
+    match sa with
+    | .bv w =>
+      let kind := match fn with
+        | `BitVec.shiftLeft => "shl"
+        | `BitVec.sshiftRight => "ashr"
+        | _ => "lshr"
+      trShift kind xa w args[2]!
+    | _ => refuse s!"`{fn}` on {repr sa}"
   | `Int.ofNat =>
     if args.size != 1 then refuse "partial application of Int.ofNat"
     let (sa, xa) ← trTerm args[0]!
