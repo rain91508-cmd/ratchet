@@ -1,5 +1,6 @@
 import Xlate.Translate
 import RatchetFormalLean.BypassQueue
+import RatchetFormalLean.GeneratedVc
 
 /-!
 Acceptance goals for the Tier 3 step 5 translator. Each
@@ -238,3 +239,60 @@ def weakened_shift : Prop :=
 #smt_query "queries/weakened_shift" weakened_shift
 
 end RatchetFormalLean.Xlate.Goals
+
+/-! ## 6. lean-smt adoption differential (2026-12-24)
+
+Same generated-VC leaf-abstracted conjuncts discharged by
+lean-smt reconstruction in formal-lean-adopt/; here the
+DIY translator discharges them pair-required (lean+smt).
+Agreement of the two paths is the adoption gate. -/
+
+open RatchetFormalLean.GeneratedVc in
+theorem ccfifo_fifo_room (count : Nat)
+    (h : fifoHasRoom count 4) : count + 1 ≤ 4 := by
+  unfold fifoHasRoom at h; omega
+
+open RatchetFormalLean.GeneratedVc in
+theorem ccfifo_batch (pre post : Int)
+    (hroom : batchHasRoom pre) (hgrew : batchGrew pre post) :
+    post ≤ 1 := by
+  unfold batchHasRoom batchGrew at *; omega
+
+open RatchetFormalLean.GeneratedVc in
+theorem arbiter_index (idx : Nat)
+    (h : indexInRange idx 4) : idx + 1 ≤ 4 := by
+  unfold indexInRange at h; omega
+
+open RatchetFormalLean.GeneratedVc in
+theorem arbiter_slot_free (valid consumed : Bool)
+    (h : slotFree valid consumed) :
+    (!valid || consumed) = true := by
+  unfold slotFree at h
+  cases valid <;> cases consumed <;> simp_all
+
+theorem breadth_queue_deq_ready (count : Nat)
+    (popValid popConsumed : Bool)
+    (hfree : popValid = false ∨ popConsumed = true) :
+    (((count != 0) && (!popValid || popConsumed)) = true) ↔
+      count > 0 := by
+  cases popValid <;> cases popConsumed <;> simp_all <;> omega
+
+theorem breadth_normal_enq_ready (count : Nat)
+    (pushValid pushConsumed popValid : Bool)
+    (hfree : pushValid = false ∨ pushConsumed = true) :
+    (((decide (count < 4) || popValid) &&
+        (!pushValid || pushConsumed)) = true) ↔
+      (count < 4 ∨ popValid = true) := by
+  cases pushValid <;> cases pushConsumed <;> cases popValid <;>
+    simp_all <;> omega
+
+theorem breadth_sink_room (count : Nat) (h : count < 64) :
+    count + 1 ≤ 64 := by omega
+
+#smt_query "queries/ccfifo_fifo_room" ccfifo_fifo_room
+#smt_query "queries/ccfifo_batch" ccfifo_batch
+#smt_query "queries/arbiter_index" arbiter_index
+#smt_query "queries/arbiter_slot_free" arbiter_slot_free
+#smt_query "queries/breadth_queue_deq_ready" breadth_queue_deq_ready
+#smt_query "queries/breadth_normal_enq_ready" breadth_normal_enq_ready
+#smt_query "queries/breadth_sink_room" breadth_sink_room

@@ -1,0 +1,10 @@
+(set-logic QF_LIA)
+(declare-const count Int)
+(declare-const popValid Bool)
+(declare-const popConsumed Bool)
+(assert (>= count 0))
+; lean+smt query for breadth_queue_deq_ready: assert negation, UNSAT = goal holds
+(define-fun lean_goal () Bool (=> (or (= popValid false) (= popConsumed true)) (= (= (and (not (= count 0)) (or (not popValid) popConsumed)) true) (> count 0))))
+(assert (not lean_goal))
+(check-sat)
+(get-model)
