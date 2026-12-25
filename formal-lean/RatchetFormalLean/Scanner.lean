@@ -22,14 +22,21 @@ exactly those outputs. A scanner change that alters a
 summary or edge without regenerating (or a mirror change
 that diverges) fails that theorem or the byte-compare.
 
-Trust boundary, named: census field classification
-(`parse_field`: field kind/vis/family/cap from Rust field
-declarations and config specialization) and AST
-serialization (`expr_ast`: syn -> abstract AST, preserving
-exactly scanner distinctions, unhandled kinds as `other`)
-are inputs. Everything downstream of census + AST —
-summaries, slot vis, DAG edges, ambiguity/cycle refusal,
-order — is recomputed here.
+Census/AST trust closure (2026-12-25): the raw field
+declarations (attributes, type shape, config context) and
+raw syn expression/statement/pattern shapes are also
+serialized, and `classifyField` / `abstractRaw` below
+recompute the census kind/vis/family/cap (`parse_field`)
+and the abstract AST (`expr_ast`) from them; each corpus
+module proves `checkRaw` against the actual census and
+ASTs. Remaining boundary, named: syn parsing itself
+(source text and macro token re-parse outcome), token
+rendering (`ty_text`, attribute token text), method/helper
+metadata (kind/vis/family/usable, helper closure), and
+type-resolution success (payload types) are inputs.
+Everything downstream of the raw shapes — classification,
+abstraction, summaries, slot vis, DAG edges,
+ambiguity/cycle refusal, order — is recomputed here.
 -/
 
 namespace RatchetFormalLean.Scanner
@@ -192,6 +199,7 @@ inductive Expr where
   | stmtOther
   | someE (expr : Expr)
   | noneE
+deriving DecidableEq, Repr
 
 
 inductive MethodKind where
@@ -210,11 +218,13 @@ structure Method where
   usable : Bool
   guard : Expr
   block : Expr
+deriving DecidableEq, Repr
 
 structure Helper where
   name : String
   args : List String
   block : Expr
+deriving DecidableEq, Repr
 
 structure Ctx where
   fields : List CensusField
@@ -648,6 +658,564 @@ def deriveAll (fields : List CensusField) (methods : List Method)
     return ⟨summaries, slotVis, edges, deriveOrder actions edges⟩
   else
     none
+
+/-! ## Census/AST re-derivation (raw shapes)
+
+Raw syn shapes transcribed variant-for-variant by the Rust
+encoder (`raw_expr`/`raw_field_decl` in `encode.rs`).
+`abstractRaw` mirrors `expr_ast`/`stmt_ast`/`pattern_class`
+decisions; `classifyField` mirrors `parse_field` census
+classification (kind/vis/family/cap) including its shape
+refusals. Binary encoding as with `Expr`, so `decide`
+evaluates. -/
+
+inductive Raw where
+  | methodCall (method : String) (receiver args : Raw)
+  | call (func args : Raw)
+  | field (base : Raw) (member : String) (named : Bool)
+  | index (base idx : Raw)
+  | assign (left right : Raw)
+  | binary (op : String) (left right : Raw)
+  | ifE (cond thenBlock elseBranch : Raw)
+  | matchE (scrut arms : Raw)
+  | arm (pat guard body : Raw)
+  | patIdent (name : String)
+  | patPath (segments : Raw)
+  | patTupleStruct (segments : Raw)
+  | patStruct (segments : Raw)
+  | patWild
+  | patOr
+  | patOther (kind : String)
+  | whileE (cond body : Raw)
+  | forLoop (expr body : Raw)
+  | loopE (body : Raw)
+  | block (body : Raw)
+  | paren (expr : Raw)
+  | group (expr : Raw)
+  | unary (op : String) (expr : Raw)
+  | cast (expr : Raw)
+  | reference (expr : Raw)
+  | returnE (expr : Raw)
+  | tuple (elems : Raw)
+  | array (elems : Raw)
+  | repeat (expr len : Raw)
+  | structE (fields rest : Raw)
+  | structField (name : Option String) (expr : Raw)
+  | range (start end_ : Raw)
+  | letE (expr : Raw)
+  | macroE (name : String) (outcome : Raw)
+  | macroSingle (expr : Raw)
+  | macroList (args : Raw)
+  | macroNone
+  | path (segments : Raw) (qself : Bool)
+  | seg (name : String)
+  | lit (kind text : String)
+  | other (kind : String)
+  | cons (head tail : Raw)
+  | nil
+  | stmtLocal (init diverge : Raw)
+  | stmtExpr (expr : Raw)
+  | stmtMacro (name : String) (outcome : Raw)
+  | stmtOther (kind : String)
+  | someR (expr : Raw)
+  | noneR
+deriving DecidableEq, Repr
+
+def lastSeg : Raw → String
+  | .cons (.seg n) .nil => n
+  | .cons _ tail => lastSeg tail
+  | _ => ""
+
+def segCount : Raw → Nat
+  | .cons _ tail => segCount tail + 1
+  | _ => 0
+
+/-- `pattern_class`: recorded, never gates arm scanning. -/
+def patClass : Raw → String
+  | .patIdent n => "bare-ident:" ++ n
+  | .patPath segs => "path:" ++ lastSeg segs
+  | .patTupleStruct segs => "tuple-struct:" ++ lastSeg segs
+  | .patStruct segs => "struct:" ++ lastSeg segs
+  | .patWild => "wild"
+  | .patOr => "or"
+  | _ => "other"
+
+def isPrefixChars : List Char → List Char → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs => a == b && isPrefixChars as bs
+
+/-- `LitInt` parse to `usize` as syn `base10_parse` does:
+decimal or `0x`/`0o`/`0b` radix digits (underscores
+ignored), optional alphabetic suffix, value below 2^64;
+anything else is `other` in `expr_ast`. -/
+def digitValue (c : Char) : Nat :=
+  if c.isDigit then c.toNat - '0'.toNat
+  else if 'a' <= c && c <= 'f' then c.toNat - 'a'.toNat + 10
+  else if 'A' <= c && c <= 'F' then c.toNat - 'A'.toNat + 10
+  else 16
+
+def litIntValue (text : String) : Option Nat :=
+  let chars := text.toList.filter fun c => c != '_'
+  let (radix, body) :=
+    if isPrefixChars "0x".toList chars then (16, chars.drop 2)
+    else if isPrefixChars "0o".toList chars then (8, chars.drop 2)
+    else if isPrefixChars "0b".toList chars then (2, chars.drop 2)
+    else (10, chars)
+  let digits := body.takeWhile fun c => digitValue c < radix
+  if digits.isEmpty then
+    none
+  else
+    let rest := body.drop digits.length
+    if rest.all (fun c => c.isAlpha || c.isDigit) &&
+        (rest.isEmpty || (rest.head?.map Char.isAlpha).getD false) then
+      let v := digits.foldl (fun a c => a * radix + digitValue c) 0
+      if v < 18446744073709551616 then some v else none
+    else
+      none
+
+def compoundAssignOps : List String :=
+  ["AddAssign", "SubAssign", "MulAssign", "BitAndAssign",
+   "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign"]
+
+/-- `expr_ast` / `stmt_ast` / `macro_args_ast` decisions:
+which syn variants map to which abstract shapes, the
+compound-assign operator set, path last-segment +
+single-segment flag, literal-int parse, struct field
+names dropped, macro parse outcome selection, unhandled
+variants to `other`. -/
+def abstractRaw : Raw → Expr
+  | .methodCall m receiver args =>
+      .methodCall m (abstractRaw receiver) (abstractRaw args)
+  | .call func args =>
+      let fname := match func with
+        | .path segs _ => some (lastSeg segs)
+        | _ => none
+      .call fname (abstractRaw args)
+  | .field base member _ => .field (abstractRaw base) member
+  | .index base idx => .index (abstractRaw base) (abstractRaw idx)
+  | .assign left right => .assign (abstractRaw left) (abstractRaw right)
+  | .binary op left right =>
+      .binary (compoundAssignOps.contains op)
+        (abstractRaw left) (abstractRaw right)
+  | .ifE cond thenBlock elseBranch =>
+      .ifE (abstractRaw cond) (abstractRaw thenBlock)
+        (abstractRaw elseBranch)
+  | .matchE scrut arms =>
+      .matchE (abstractRaw scrut) (abstractRaw arms)
+  | .arm pat guard body =>
+      .arm (patClass pat) (abstractRaw guard) (abstractRaw body)
+  | .patIdent _ => .other
+  | .patPath _ => .other
+  | .patTupleStruct _ => .other
+  | .patStruct _ => .other
+  | .patWild => .other
+  | .patOr => .other
+  | .patOther _ => .other
+  | .whileE cond body => .whileE (abstractRaw cond) (abstractRaw body)
+  | .forLoop expr body => .forLoop (abstractRaw expr) (abstractRaw body)
+  | .loopE body => .loopE (abstractRaw body)
+  | .block body => .block (abstractRaw body)
+  | .paren e => .paren (abstractRaw e)
+  | .group e => .group (abstractRaw e)
+  | .unary op e => .unary (op == "Deref") (abstractRaw e)
+  | .cast e => .cast (abstractRaw e)
+  | .reference e => .reference (abstractRaw e)
+  | .returnE e => .returnE (abstractRaw e)
+  | .tuple elems => .tuple (abstractRaw elems)
+  | .array elems => .array (abstractRaw elems)
+  | .repeat expr len => .repeat (abstractRaw expr) (abstractRaw len)
+  | .structE fields rest =>
+      .structE (abstractRaw fields) (abstractRaw rest)
+  | .structField _ e => abstractRaw e
+  | .range start end_ => .range (abstractRaw start) (abstractRaw end_)
+  | .letE e => .letE (abstractRaw e)
+  | .macroE name outcome => .macroE name (abstractRaw outcome)
+  | .macroSingle e => .cons (abstractRaw e) .nil
+  | .macroList args => abstractRaw args
+  | .macroNone => .nil
+  | .path segs qself =>
+      .path (lastSeg segs) (segCount segs == 1 && !qself)
+  | .seg _ => .other
+  | .lit kind text =>
+      if kind == "int" then
+        match litIntValue text with
+        | some n => .litInt n
+        | none => .other
+      else
+        .other
+  | .other _ => .other
+  | .cons head tail => .cons (abstractRaw head) (abstractRaw tail)
+  | .nil => .nil
+  | .stmtLocal init diverge =>
+      .stmtLocal (abstractRaw init) (abstractRaw diverge)
+  | .stmtExpr e => .stmtExpr (abstractRaw e)
+  | .stmtMacro name outcome => .stmtMacro name (abstractRaw outcome)
+  | .stmtOther _ => .stmtOther
+  | .someR e => .someE (abstractRaw e)
+  | .noneR => .noneE
+
+inductive RawToken where
+  | ident (name : String)
+  | punct (c : Char)
+  | literal (text : String)
+  | group (delim : String) (tokens : List RawToken)
+
+structure RawAttr where
+  segments : List String
+  metaKind : String
+  tokens : List RawToken
+  tokensText : String
+
+mutual
+
+inductive RawTy where
+  | path (segments : List String) (args : List RawArg)
+  | array (elem : RawTy) (len : Raw)
+  | tuple (elems : List RawTy)
+  | reference (elem : RawTy)
+  | paren (elem : RawTy)
+  | group (elem : RawTy)
+  | other (kind : String)
+
+inductive RawArg where
+  | typeArg (ty : RawTy)
+  | constArg (expr : Raw)
+  | otherArg (kind : String)
+
+end
+
+structure RawFieldDecl where
+  name : String
+  attrs : List RawAttr
+  ty : RawTy
+  tyText : String
+  configValue : Bool
+  fieldLen : Option Nat
+  substConsts : List (String × Int)
+
+structure ConstEnv where
+  cfgConsts : List (String × Int)
+  cfgBools : List (String × Bool)
+  worldConsts : List (String × Raw)
+
+/-- Substring test over char lists (`String.splitOn` does
+not kernel-reduce, which would block corpus `decide`). -/
+def containsSub (s sub : String) : Bool :=
+  let subChars := sub.toList
+  let rec go : List Char → Bool
+    | [] => subChars.isEmpty
+    | c :: cs => isPrefixChars subChars (c :: cs) || go cs
+  go s.toList
+
+def attrName (a : RawAttr) : String :=
+  a.segments.getLast?.getD ""
+
+def hasEqToken (tokens : List RawToken) : Bool :=
+  tokens.any fun t => match t with
+    | .punct '=' => true
+    | _ => false
+
+/-- `parse_vis_tokens`: `bypass` substring wins over
+`pipe`, wherever they appear in the token text. -/
+def parseVisText (text : String) : Option Vis :=
+  if containsSub text "bypass" then some .bypass
+  else if containsSub text "pipe" then some .pipe
+  else none
+
+/-- Attribute fold of `parse_field`: last class attribute
+wins; `pending` list tokens set vis (a non-list `pending`
+leaves earlier vis); a top-level `=` in `state`/`ghost`
+list tokens records a default (its expression parse is
+syn parsing, the named boundary). -/
+def classStep (st : String × Option Vis × Bool) (a : RawAttr) :
+    String × Option Vis × Bool :=
+  match attrName a with
+  | "state" =>
+      ("state", st.2.1,
+        st.2.2 || (a.metaKind == "list" && hasEqToken a.tokens))
+  | "pending" =>
+      ("pending",
+        if a.metaKind == "list" then parseVisText a.tokensText else st.2.1,
+        st.2.2)
+  | "next" => ("next", st.2.1, st.2.2)
+  | "caller" => ("caller", st.2.1, st.2.2)
+  | "ghost" =>
+      ("ghost", st.2.1,
+        st.2.2 || (a.metaKind == "list" && hasEqToken a.tokens))
+  | "probe" => ("probe", st.2.1, st.2.2)
+  | _ => st
+
+/-- `generic_parts`: last path segment, type arguments,
+const arguments (including the uppercase single-segment
+type-path const shape, `PendingBatch<T, MAX>`). -/
+def genericParts : RawTy → Option (String × List RawTy × List Raw)
+  | .path segments args =>
+      segments.getLast?.map fun outer =>
+        let tys := args.filterMap fun a => match a with
+          | .typeArg t => some t
+          | _ => none
+        let consts := args.foldl (fun acc a => match a with
+          | .constArg e => acc ++ [e]
+          | .typeArg (.path [id] _) =>
+              if id.length > 1 &&
+                  id.toList.all (fun c =>
+                    c.isUpper || c.isDigit || c == '_') then
+                acc ++ [.path (.cons (.seg id) .nil) false]
+              else acc
+          | _ => acc) []
+        (outer, tys, consts)
+  | _ => none
+
+def asUsize (i : Int) : Nat :=
+  (i % 18446744073709551616).toNat
+
+def intBitwise (f : Nat → Nat → Nat) (a b : Int) : Int :=
+  let v := f (asUsize a) (asUsize b)
+  if v >= 9223372036854775808 then
+    (v : Int) - 18446744073709551616
+  else
+    (v : Int)
+
+/-- `const_eval_int`: literals, const lookup
+(subst, then config, then bool config, then world const
+recursion), paren/group/cast, negation/not, binary
+arithmetic/comparison/logic. Division/remainder by zero
+refuse (`none`); the Rust remainder path panics instead,
+which no corpus or fixture exercises. -/
+def constEval (env : ConstEnv) (subst : List (String × Int)) :
+    Nat → Raw → Option Int
+  | 0, _ => none
+  | _ + 1, .lit kind text =>
+      if kind == "int" then
+        (litIntValue text).map Int.ofNat
+      else if kind == "bool" then
+        some (if text == "true" then 1 else 0)
+      else
+        none
+  | fuel + 1, .path segs _ =>
+      let id := lastSeg segs
+      match subst.lookup id with
+      | some v => some v
+      | none =>
+          match env.cfgConsts.lookup id with
+          | some v => some v
+          | none =>
+              match env.cfgBools.lookup id with
+              | some b => some (if b then 1 else 0)
+              | none =>
+                  (env.worldConsts.lookup id).bind
+                    (constEval env subst fuel)
+  | fuel + 1, .paren e => constEval env subst fuel e
+  | fuel + 1, .group e => constEval env subst fuel e
+  | fuel + 1, .cast e => constEval env subst fuel e
+  | fuel + 1, .unary op e =>
+      (constEval env subst fuel e).bind fun v =>
+        match op with
+        | "Neg" => some (-v)
+        | "Not" => some (if v == 0 then 1 else 0)
+        | _ => none
+  | fuel + 1, .binary op l r =>
+      (constEval env subst fuel l).bind fun a =>
+        (constEval env subst fuel r).bind fun b =>
+          match op with
+          | "Add" => some (a + b)
+          | "Sub" => some (a - b)
+          | "Mul" => some (a * b)
+          | "Div" => if b == 0 then none else some (a.tdiv b)
+          | "Rem" => if b == 0 then none else some (a.tmod b)
+          | "Shl" => some (a <<< b.toNat)
+          | "Shr" => some (a >>> b.toNat)
+          | "BitAnd" => some (intBitwise Nat.land a b)
+          | "BitOr" => some (intBitwise Nat.lor a b)
+          | "BitXor" => some (intBitwise Nat.xor a b)
+          | "Eq" => some (if a == b then 1 else 0)
+          | "Ne" => some (if a != b then 1 else 0)
+          | "Lt" => some (if a < b then 1 else 0)
+          | "Le" => some (if a <= b then 1 else 0)
+          | "Gt" => some (if a > b then 1 else 0)
+          | "Ge" => some (if a >= b then 1 else 0)
+          | "And" => some (if a != 0 && b != 0 then 1 else 0)
+          | "Or" => some (if a != 0 || b != 0 then 1 else 0)
+          | _ => none
+  | _, _ => none
+
+/-- Family shape of `parse_pending_field` /
+`parse_caller_field`: array length, frozen `Vec` length
+from config, or single. -/
+def familyOf (env : ConstEnv) (raw : RawFieldDecl) :
+    Option (RawTy × Option Nat) :=
+  match raw.ty with
+  | .array elem len =>
+      (constEval env raw.substConsts 64 len).map fun n =>
+        (elem, some (asUsize n))
+  | ty =>
+      (genericParts ty).bind fun (outer, tys, _) =>
+        if outer == "Vec" then
+          match tys.head?, raw.fieldLen with
+          | some inner, some n => some (inner, some n)
+          | _, _ => none
+        else
+          some (ty, none)
+
+/-- `parse_field` census classification. `none` is a named
+refusal in the Rust encoder (wrong outer type, missing
+ghost default, wiring-typed ghost, plain field without
+config value or with a subcomponent handle, negative
+batch capacity, unfrozen `Vec` family). Payload type
+resolution success remains encoder-side. -/
+def classifyField (env : ConstEnv) (raw : RawFieldDecl) :
+    Option CensusField :=
+  let (klass, vis, hasDefault) :=
+    raw.attrs.foldl classStep ("plain", none, false)
+  match klass with
+  | "state" => some ⟨raw.name, .state, none, none, none⟩
+  | "pending" =>
+      (familyOf env raw).bind fun (inner, family) =>
+        (genericParts inner).bind fun (outer, _, consts) =>
+          match outer with
+          | "Pending" =>
+              some ⟨raw.name, .pending, vis, family, none⟩
+          | "PendingBatch" =>
+              consts.head?.bind fun capExpr =>
+                (constEval env raw.substConsts 64 capExpr).bind
+                  fun cap =>
+                    if cap < 0 then none
+                    else
+                      some ⟨raw.name, .batch, vis, family,
+                        some cap.toNat⟩
+          | _ => none
+  | "next" =>
+      (genericParts raw.ty).bind fun (outer, tys, _) =>
+        if outer == "Next" && !tys.isEmpty then
+          some ⟨raw.name, .next, none, none, none⟩
+        else
+          none
+  | "caller" =>
+      (familyOf env raw).bind fun (inner, family) =>
+        (genericParts inner).bind fun (outer, tys, _) =>
+          if outer == "Caller" ||
+              (outer == "ContractCaller" && !tys.isEmpty) then
+            some ⟨raw.name, .caller, none, family, none⟩
+          else
+            none
+  | "ghost" =>
+      if hasDefault &&
+          !["CompHandle", "Caller", "Pending", "Next<",
+            "Probe", "Poison"].any (containsSub raw.tyText) then
+        some ⟨raw.name, .ghost, none, none, none⟩
+      else
+        none
+  | "probe" =>
+      (genericParts raw.ty).bind fun (outer, tys, _) =>
+        if outer == "Probe" && !tys.isEmpty then
+          some ⟨raw.name, .probe, none, none, none⟩
+        else
+          none
+  | _ =>
+      if containsSub raw.tyText "CompHandle" || !raw.configValue then
+        none
+      else
+        some ⟨raw.name, .plain, none, none, none⟩
+
+/-- Whole raw check: classification reproduces the census,
+abstraction reproduces every method guard/block and helper
+block abstract AST. -/
+def checkRaw (env : ConstEnv) (rawFields : List RawFieldDecl)
+    (fields : List CensusField)
+    (rawBodies : List (Raw × Raw)) (methods : List Method)
+    (rawHelpers : List Raw) (helpers : List Helper) : Bool :=
+  (rawFields.mapM (classifyField env) == some fields) &&
+  rawBodies.length == methods.length &&
+  (rawBodies.zip methods).all (fun (b, m) =>
+    abstractRaw b.1 == m.guard && abstractRaw b.2 == m.block) &&
+  rawHelpers.length == helpers.length &&
+  (rawHelpers.zip helpers).all (fun (b, h) =>
+    abstractRaw b == h.block)
+
+/-! Census/AST mutation-control fixtures: the shapes whose
+misclassification or mis-abstraction would silently move
+the census or the scanner input. -/
+
+def fixtureEnv : ConstEnv where
+  cfgConsts := [("MAX", 4)]
+  cfgBools := []
+  worldConsts := [("CAP2", .binary "Add"
+    (.lit "int" "2") (.lit "int" "3"))]
+
+def fixtureAttr (name metaKind text : String)
+    (tokens : List RawToken) : RawAttr :=
+  ⟨[name], metaKind, tokens, text⟩
+
+/-- Batch capacity through the uppercase const shape and a
+world const: `PendingBatch<u8, CAP2>` caps at 5. -/
+theorem classify_batch_world_const :
+    classifyField fixtureEnv
+      ⟨"b", [fixtureAttr "pending" "list" "vis = pipe" []],
+        .path ["PendingBatch"]
+          [.typeArg (.path ["u8"] []),
+           .typeArg (.path ["CAP2"] [])],
+        "PendingBatch<u8,CAP2>", false, none, []⟩
+      = some ⟨"b", .batch, some .pipe, none, some 5⟩ := by decide
+
+/-- Frozen `Vec` family length comes from config, and
+`bypass` wins the vis substring test. -/
+theorem classify_vec_family_vis :
+    classifyField fixtureEnv
+      ⟨"slots",
+        [fixtureAttr "pending" "list" "vis = pipe bypass" []],
+        .path ["Vec"]
+          [.typeArg (.path ["Pending"] [.typeArg (.path ["u8"] [])])],
+        "Vec<Pending<u8>>", false, some 3, []⟩
+      = some ⟨"slots", .pending, some .bypass, some 3, none⟩ := by
+    decide
+
+/-- Last class attribute wins; a default recorded under
+`state` carries into `ghost`. -/
+theorem classify_last_attr_wins :
+    classifyField fixtureEnv
+      ⟨"g",
+        [fixtureAttr "state" "list" "default = 0"
+           [.ident "default", .punct '=', .literal "0"],
+         fixtureAttr "ghost" "path" "" []],
+        .path ["u64"] [], "u64", false, none, []⟩
+      = some ⟨"g", .ghost, none, none, none⟩ := by decide
+
+/-- Ghost without a default and plain without a config
+value refuse. -/
+theorem classify_refusals :
+    classifyField fixtureEnv
+      ⟨"g", [fixtureAttr "ghost" "path" "" []],
+        .path ["u64"] [], "u64", false, none, []⟩ = none &&
+    classifyField fixtureEnv
+      ⟨"p", [], .path ["u64"] [], "u64", false, none, []⟩ = none &&
+    classifyField fixtureEnv
+      ⟨"n", [fixtureAttr "next" "path" "" []],
+        .path ["Pending"] [.typeArg (.path ["u8"] [])],
+        "Pending<u8>", false, none, []⟩ = none := by decide
+
+/-- Abstraction decisions: compound assign, multi-segment
+path, float literal, struct field name dropped, macro
+list outcome. -/
+theorem abstract_decisions :
+    abstractRaw (.binary "AddAssign"
+        (.field (.path (.cons (.seg "self") .nil) false) "cnt" true)
+        (.lit "int" "1"))
+      = .binary true (.field (.path "self" true) "cnt") (.litInt 1) &&
+    abstractRaw (.path (.cons (.seg "a") (.cons (.seg "b") .nil)) false)
+      = .path "b" false &&
+    abstractRaw (.lit "float" "1.5") = .other &&
+    abstractRaw (.lit "int" "0xB") = .litInt 11 &&
+    abstractRaw (.lit "int" "0b101usize") = .litInt 5 &&
+    abstractRaw (.structE
+        (.cons (.structField (some "x") (.lit "int" "7")) .nil) .noneR)
+      = .structE (.cons (.litInt 7) .nil) .noneE &&
+    abstractRaw (.macroE "assert"
+        (.macroList (.cons (.lit "int" "1")
+          (.cons (.lit "str" "\"m\"") .nil))))
+      = .macroE "assert" (.cons (.litInt 1) (.cons .other .nil)) := by
+    decide
+
 
 /-! ## Mutation-control fixtures
 

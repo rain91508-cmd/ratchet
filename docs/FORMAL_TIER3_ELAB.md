@@ -219,3 +219,56 @@ change altering a summary/edge now fails either the
 byte-compare (stale generated modules) or a `decide`
 theorem (mirror divergence), instead of surfacing as a
 later asterisk.
+
+## Census/AST trust closure addendum (2026-12-25)
+
+The two named inputs above — census field classification
+and AST serialization — are now re-derived. The encoder
+exposes, per component, the raw field declarations
+(attribute path segments, meta form, token trees and
+rendered token text, type shape, config context:
+config-value presence, frozen `Vec` family length,
+instance const substitution), the raw syn
+expression/statement/pattern shapes of every method
+guard/block and helper block (variant-for-variant
+transcription, unhandled variants named with no
+children), and the const environment (config consts,
+bool params, world const expressions).
+
+`Scanner.lean::classifyField` mirrors `parse_field`
+census classification: attribute fold with
+last-class-wins and default carry-over, vis substring
+precedence, family shape (array length, frozen `Vec`
+length), `Pending`/`PendingBatch` (capacity through
+`generic_parts` including the uppercase const shape,
+evaluated by a `const_eval_int` mirror), `Next`,
+`Caller`/`ContractCaller`, ghost default/wiring
+refusals, probe, and plain config/handle refusals.
+`Scanner.lean::abstractRaw` mirrors `expr_ast` /
+`stmt_ast` / `pattern_class`: compound-assign operator
+set, path last segment and single-segment flag, literal
+parsing as syn `base10_parse` (radix prefixes included —
+the corpus gate caught a decimal-only first mirror on
+hex literals), struct field names dropped, macro parse
+outcome selection, unhandled variants to `other`.
+Generated modules (61 files, 1,122,308 bytes,
+byte-compared) each prove `checkRaw` by `decide`:
+classification reproduces the census and abstraction
+reproduces every abstract AST, **60/60 components exact,
+0 divergences, 0 tabled**, in the CI axiom gate with the
+classify/abstract fixture theorems. Mutation controls:
+Rust synthetic components (batch capacity through a
+world const, frozen family length, last-attribute-wins,
+compound-assign hex shape) and Lean fixture theorems
+for the same shapes plus refusal cases.
+
+Trust boundary, updated and named: syn parsing itself
+(source text; macro token re-parse outcome), token
+rendering (`ty_text`, attribute token text), method and
+helper metadata (kind/vis/family/usable, helper closure
+selection), hierarchy handle dispatch, and payload type
+resolution success remain inputs. Everything downstream
+of the raw shapes — classification, abstraction,
+summaries, slot vis, DAG edges, ambiguity/cycle
+refusal, order — is recomputed in Lean and
+differentially exact on the corpus.

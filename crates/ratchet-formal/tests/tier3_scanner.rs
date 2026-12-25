@@ -4,11 +4,15 @@
 //! slot vis, DAG edges, and order from census + ASTs and
 //! compare against the actual Rust scanner outputs), plus
 //! corpus reconciliation and macro / bare-`None` mutation
-//! controls on the actual scanner derivation.
+//! controls on the actual scanner derivation. The raw
+//! census/AST layer is gated the same way: generated
+//! `checkRaw` theorems recompute classification and
+//! abstraction from raw shapes, with synthetic mutation
+//! controls below.
 
 use ratchet_formal::corpus::*;
 use ratchet_formal::lean_scanner::generate_scanner_files;
-use ratchet_formal::{encode, EncodeConfig, ScanExprAst};
+use ratchet_formal::{encode, EncodeConfig, RawExpr, RawType, ScanExprAst};
 
 #[test]
 fn tier3_scanner_generate_lean() {
@@ -191,4 +195,111 @@ fn tier3_scanner_bare_none_mutation_control() {
         }),
         "bare-ident:None pattern class not recorded"
     );
+}
+
+/// Census mutation control: batch capacity through a
+/// world const, frozen Vec family length from config, and
+/// last-attribute-wins must reach the census exactly as
+/// the raw declarations state them (the Lean `classifyField`
+/// fixtures assert the same shapes in the mirror).
+#[test]
+fn tier3_scanner_census_mutation_control() {
+    let src = "use ratchet::{cl_component, cl_impl, Pending, PendingBatch};\n\
+        const CAP2: usize = 2 + 3;\n\
+        #[cl_component(synth)]\n\
+        pub struct PlantCL {\n\
+            #[pending(vis = pipe)] pub b: PendingBatch<u8, CAP2>,\n\
+            #[pending(vis = bypass)] pub slots: Vec<Pending<u8>>,\n\
+            #[state] #[pending(vis = bypass)] pub slot: Pending<u8>,\n\
+        }\n\
+        #[cl_impl] impl PlantCL {\n\
+            #[once] pub fn go(&mut self) { self.slot.set(1); }\n\
+        }";
+    let enc = encode(
+        &[src],
+        &EncodeConfig::new("PlantCL").field_len("slots", 3),
+    )
+    .expect("encode synthetic census");
+    let d = &enc.scanner;
+    let field = |n: &str| d.fields.iter().find(|f| f.name == n).unwrap();
+    assert_eq!(field("b").kind, "batch");
+    assert_eq!(field("b").vis.as_deref(), Some("pipe"));
+    assert_eq!(field("b").cap, Some(5));
+    assert_eq!(field("slots").kind, "pending");
+    assert_eq!(field("slots").family, Some(3));
+    // Last class attribute wins over the earlier #[state].
+    assert_eq!(field("slot").kind, "pending");
+    // Raw declarations carry the deciding shapes.
+    let raw = |n: &str| d.raw_fields.iter().find(|f| f.name == n).unwrap();
+    assert_eq!(raw("slots").field_len, Some(3));
+    assert!(matches!(
+        &raw("b").ty,
+        RawType::Path { segments, .. } if segments == &["PendingBatch"]
+    ));
+    assert_eq!(raw("slot").attrs.len(), 2);
+    assert!(d
+        .world_consts
+        .iter()
+        .any(|(n, e)| n == "CAP2"
+            && matches!(e, RawExpr::Binary { op, .. } if op == "Add")));
+}
+
+/// AST mutation control: compound assignment, radix
+/// literal, and multi-segment path shapes must reach the
+/// raw transcription distinctly (the Lean `abstractRaw`
+/// fixture asserts the abstraction decisions).
+#[test]
+fn tier3_scanner_raw_ast_mutation_control() {
+    let enc = synthetic(
+        "pub struct PlantCL {\n\
+             #[state] pub cnt: u64,\n\
+             #[pending(vis = bypass)] pub slot: Pending<u8>,\n\
+         }\n\
+         #[cl_impl] impl PlantCL {\n\
+             #[once] pub fn go(&mut self) {\n\
+                 self.cnt += 0xB;\n\
+                 self.slot.set(1);\n\
+             }\n\
+         }",
+    );
+    let d = &enc.scanner;
+    fn has_compound_hex(e: &RawExpr) -> bool {
+        match e {
+            RawExpr::Binary { op, right, .. } => {
+                op == "AddAssign"
+                    && matches!(
+                        &**right,
+                        RawExpr::Lit { kind, text }
+                            if kind == "int" && text == "0xB"
+                    )
+            }
+            RawExpr::StmtExpr(e) => has_compound_hex(e),
+            _ => false,
+        }
+    }
+    let go = d.raw_methods.iter().find(|m| m.name == "go").unwrap();
+    assert!(
+        go.block.iter().any(has_compound_hex),
+        "compound-assign hex shape missing from raw body: {:?}",
+        go.block
+    );
+    // And the abstract AST carries the compound flag + value.
+    fn has_abstract(e: &ScanExprAst) -> bool {
+        match e {
+            ScanExprAst::Binary {
+                compound_assign,
+                right,
+                ..
+            } => {
+                *compound_assign
+                    && matches!(&**right, ScanExprAst::LitInt(11))
+            }
+            _ => false,
+        }
+    }
+    let method = d.methods.iter().find(|m| m.name == "go").unwrap();
+    assert!(method.block.iter().any(|s| match s {
+        ratchet_formal::ScanStmtAst::Expr(e) => has_abstract(e),
+        _ => false,
+    }));
 }

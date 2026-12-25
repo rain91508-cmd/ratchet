@@ -4,14 +4,18 @@
 //! binds/actions/witnesses and the actual scanner outputs,
 //! with a `decide` theorem that the Lean mirror
 //! (`RatchetFormalLean/Scanner.lean::deriveAll`) recomputes
-//! summaries, slot vis, DAG edges, and order exactly.
+//! summaries, slot vis, DAG edges, and order exactly, plus
+//! raw field declarations and raw syn bodies with a
+//! `checkRaw` theorem recomputing the census classification
+//! and abstract ASTs from the raw shapes.
 //! Byte-compared against regeneration in the suite
 //! (`tests/tier3_scanner.rs`); refused entries are named in
 //! the registry, never omitted silently.
 
 use crate::corpus::{encode_corpus_entry, STDLIB_CORPUS};
 use crate::encode::{
-    CensusField, ScanAction, ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst,
+    CensusField, RawAttr, RawExpr, RawFieldDecl, RawGenericArg, RawToken,
+    RawType, ScanAction, ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst,
     ScanSummary, ScannerDerivation,
 };
 use std::fmt::Write as _;
@@ -302,6 +306,242 @@ fn pairs_str(pairs: &[(String, String)]) -> String {
     )
 }
 
+
+fn raw_cons(items: Vec<String>) -> String {
+    let mut out = ".nil".to_string();
+    for item in items.into_iter().rev() {
+        out = format!("(.cons {item} {out})");
+    }
+    out
+}
+
+fn raw_opt(v: &Option<Box<RawExpr>>) -> String {
+    match v {
+        Some(e) => format!("(.someR {})", raw_expr(e)),
+        None => ".noneR".into(),
+    }
+}
+
+fn raw_segs(segs: &[String]) -> String {
+    raw_cons(segs.iter().map(|seg| format!("(.seg {})", q(seg))).collect())
+}
+
+fn raw_block(b: &[RawExpr]) -> String {
+    raw_cons(b.iter().map(raw_expr).collect())
+}
+
+fn raw_expr(e: &RawExpr) -> String {
+    use RawExpr as R;
+    match e {
+        R::MethodCall { method, receiver, args } => format!(
+            "(.methodCall {} {} {})",
+            q(method),
+            raw_expr(receiver),
+            raw_cons(args.iter().map(raw_expr).collect())
+        ),
+        R::Call { func, args } => format!(
+            "(.call {} {})",
+            raw_expr(func),
+            raw_cons(args.iter().map(raw_expr).collect())
+        ),
+        R::Field { base, member, named } => {
+            format!("(.field {} {} {named})", raw_expr(base), q(member))
+        }
+        R::Index { base, index } => {
+            format!("(.index {} {})", raw_expr(base), raw_expr(index))
+        }
+        R::Assign { left, right } => {
+            format!("(.assign {} {})", raw_expr(left), raw_expr(right))
+        }
+        R::Binary { op, left, right } => format!(
+            "(.binary {} {} {})",
+            q(op),
+            raw_expr(left),
+            raw_expr(right)
+        ),
+        R::If { cond, then_block, else_branch } => format!(
+            "(.ifE {} {} {})",
+            raw_expr(cond),
+            raw_block(then_block),
+            raw_opt(else_branch)
+        ),
+        R::Match { scrut, arms } => format!(
+            "(.matchE {} {})",
+            raw_expr(scrut),
+            raw_cons(arms.iter().map(raw_expr).collect())
+        ),
+        R::Arm { pat, guard, body } => format!(
+            "(.arm {} {} {})",
+            raw_expr(pat),
+            raw_opt(guard),
+            raw_expr(body)
+        ),
+        R::PatIdent(n) => format!("(.patIdent {})", q(n)),
+        R::PatPath(segs) => format!("(.patPath {})", raw_segs(segs)),
+        R::PatTupleStruct(segs) => {
+            format!("(.patTupleStruct {})", raw_segs(segs))
+        }
+        R::PatStruct(segs) => format!("(.patStruct {})", raw_segs(segs)),
+        R::PatWild => ".patWild".into(),
+        R::PatOr => ".patOr".into(),
+        R::PatOther(k) => format!("(.patOther {})", q(k)),
+        R::While { cond, body } => {
+            format!("(.whileE {} {})", raw_expr(cond), raw_block(body))
+        }
+        R::ForLoop { expr, body } => {
+            format!("(.forLoop {} {})", raw_expr(expr), raw_block(body))
+        }
+        R::Loop(body) => format!("(.loopE {})", raw_block(body)),
+        R::Block(body) => format!("(.block {})", raw_block(body)),
+        R::Paren(e) => format!("(.paren {})", raw_expr(e)),
+        R::Group(e) => format!("(.group {})", raw_expr(e)),
+        R::Unary { op, expr } => {
+            format!("(.unary {} {})", q(op), raw_expr(expr))
+        }
+        R::Cast(e) => format!("(.cast {})", raw_expr(e)),
+        R::Reference(e) => format!("(.reference {})", raw_expr(e)),
+        R::Return(e) => format!("(.returnE {})", raw_opt(e)),
+        R::Tuple(elems) => format!(
+            "(.tuple {})",
+            raw_cons(elems.iter().map(raw_expr).collect())
+        ),
+        R::Array(elems) => format!(
+            "(.array {})",
+            raw_cons(elems.iter().map(raw_expr).collect())
+        ),
+        R::Repeat { expr, len } => {
+            format!("(.repeat {} {})", raw_expr(expr), raw_expr(len))
+        }
+        R::Struct { fields, rest } => format!(
+            "(.structE {} {})",
+            raw_cons(fields.iter().map(raw_expr).collect()),
+            raw_opt(rest)
+        ),
+        R::StructField { name, expr } => format!(
+            "(.structField {} {})",
+            opt_str(name),
+            raw_expr(expr)
+        ),
+        R::Range { start, end } => {
+            format!("(.range {} {})", raw_opt(start), raw_opt(end))
+        }
+        R::Let(e) => format!("(.letE {})", raw_expr(e)),
+        R::Macro { name, outcome } => {
+            format!("(.macroE {} {})", q(name), raw_expr(outcome))
+        }
+        R::MacroSingle(e) => format!("(.macroSingle {})", raw_expr(e)),
+        R::MacroList(args) => format!(
+            "(.macroList {})",
+            raw_cons(args.iter().map(raw_expr).collect())
+        ),
+        R::MacroNone => ".macroNone".into(),
+        R::Path { segments, qself } => {
+            format!("(.path {} {qself})", raw_segs(segments))
+        }
+        R::Lit { kind, text } => {
+            format!("(.lit {} {})", q(kind), q(text))
+        }
+        R::Other(k) => format!("(.other {})", q(k)),
+        R::StmtLocal { init, diverge } => format!(
+            "(.stmtLocal {} {})",
+            raw_opt(init),
+            raw_opt(diverge)
+        ),
+        R::StmtExpr(e) => format!("(.stmtExpr {})", raw_expr(e)),
+        R::StmtMacro { name, outcome } => {
+            format!("(.stmtMacro {} {})", q(name), raw_expr(outcome))
+        }
+        R::StmtOther(k) => format!("(.stmtOther {})", q(k)),
+    }
+}
+
+fn raw_token(t: &RawToken) -> String {
+    match t {
+        RawToken::Ident(n) => format!("(.ident {})", q(n)),
+        RawToken::Punct(c) => {
+            let esc = match c {
+                '\'' => "\\'".to_string(),
+                '\\' => "\\\\".to_string(),
+                _ => c.to_string(),
+            };
+            format!("(.punct '{esc}')")
+        }
+        RawToken::Literal(text) => format!("(.literal {})", q(text)),
+        RawToken::Group(delim, toks) => format!(
+            "(.group {} {})",
+            q(delim),
+            list(toks.iter().map(raw_token).collect())
+        ),
+    }
+}
+
+fn raw_attr(a: &RawAttr) -> String {
+    format!(
+        "⟨{}, {}, {}, {}⟩",
+        list(a.segments.iter().map(|seg| q(seg)).collect()),
+        q(&a.meta),
+        list(a.tokens.iter().map(raw_token).collect()),
+        q(&a.tokens_text)
+    )
+}
+
+fn raw_type(t: &RawType) -> String {
+    match t {
+        RawType::Path { segments, args } => format!(
+            "(.path {} {})",
+            list(segments.iter().map(|seg| q(seg)).collect()),
+            list(
+                args.iter()
+                    .map(|a| match a {
+                        RawGenericArg::Type(t) => {
+                            format!("(.typeArg {})", raw_type(t))
+                        }
+                        RawGenericArg::Const(e) => {
+                            format!("(.constArg {})", raw_expr(e))
+                        }
+                        RawGenericArg::Other(k) => {
+                            format!("(.otherArg {})", q(k))
+                        }
+                    })
+                    .collect()
+            )
+        ),
+        RawType::Array { elem, len } => {
+            format!("(.array {} {})", raw_type(elem), raw_expr(len))
+        }
+        RawType::Tuple(elems) => format!(
+            "(.tuple {})",
+            list(elems.iter().map(raw_type).collect())
+        ),
+        RawType::Reference(e) => format!("(.reference {})", raw_type(e)),
+        RawType::Paren(e) => format!("(.paren {})", raw_type(e)),
+        RawType::Group(e) => format!("(.group {})", raw_type(e)),
+        RawType::Other(k) => format!("(.other {})", q(k)),
+    }
+}
+
+fn int_pairs(pairs: &[(String, i64)]) -> String {
+    list(
+        pairs
+            .iter()
+            .map(|(k, v)| format!("({}, {v})", q(k)))
+            .collect(),
+    )
+}
+
+fn raw_field(f: &RawFieldDecl) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}, {}⟩",
+        q(&f.name),
+        list(f.attrs.iter().map(raw_attr).collect()),
+        raw_type(&f.ty),
+        q(&f.ty_text),
+        f.config_value,
+        opt_nat(f.field_len),
+        int_pairs(&f.subst_consts)
+    )
+}
+
 fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     let _ = writeln!(
         out,
@@ -365,6 +605,62 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
         "theorem {name}_derive : deriveAll {name}_fields {name}_methods \
          {name}_helpers {name}_binds {name}_actions {name}_orderBefore \
          = some {name}_expected := by decide"
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_rawFields : List RawFieldDecl := {}",
+        list(d.raw_fields.iter().map(raw_field).collect())
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_constEnv : ConstEnv := ⟨{}, {}, {}⟩",
+        int_pairs(&d.cfg_consts),
+        list(
+            d.cfg_bools
+                .iter()
+                .map(|(k, v)| format!("({}, {v})", q(k)))
+                .collect()
+        ),
+        list(
+            d.world_consts
+                .iter()
+                .map(|(k, e)| format!("({}, {})", q(k), raw_expr(e)))
+                .collect()
+        )
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_rawBodies : List (Raw × Raw) := {}",
+        list(
+            d.raw_methods
+                .iter()
+                .map(|m| format!(
+                    "({}, {})",
+                    match &m.guard {
+                        Some(g) => format!("(.someR {})", raw_expr(g)),
+                        None => ".noneR".into(),
+                    },
+                    raw_block(&m.block)
+                ))
+                .collect()
+        )
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_rawHelpers : List Raw := {}",
+        list(
+            d.raw_helpers
+                .iter()
+                .map(|h| raw_block(&h.block))
+                .collect()
+        )
+    );
+    let _ = writeln!(
+        out,
+        "theorem {name}_census : checkRaw {name}_constEnv \
+         {name}_rawFields {name}_fields {name}_rawBodies \
+         {name}_methods {name}_rawHelpers {name}_helpers \
+         = true := by decide"
     );
 }
 

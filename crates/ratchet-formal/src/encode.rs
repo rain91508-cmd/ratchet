@@ -353,6 +353,217 @@ pub struct ScannerDerivation {
     pub order_before: Vec<(String, String)>,
     pub edges: Vec<(usize, usize)>,
     pub order: Vec<usize>,
+    /// Raw inputs for census/AST re-derivation: field
+    /// declarations, method/helper raw bodies, and the
+    /// const environment classification evaluates against.
+    pub raw_fields: Vec<RawFieldDecl>,
+    pub raw_methods: Vec<RawMethodBody>,
+    pub raw_helpers: Vec<RawHelperBody>,
+    pub cfg_consts: Vec<(String, i64)>,
+    pub cfg_bools: Vec<(String, bool)>,
+    pub world_consts: Vec<(String, RawExpr)>,
+}
+
+/// Raw field declaration as transcribed from syn, before
+/// `parse_field` classification: attribute path segments,
+/// meta form, token trees + rendered token text, the type
+/// shape, and the config context classification reads
+/// (config-value presence, frozen Vec family length,
+/// instance const substitution). The Lean mirror
+/// (`Scanner.lean::classifyField`) recomputes the census
+/// kind/vis/family/cap from this; syn parsing and token
+/// rendering are the named remaining boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFieldDecl {
+    pub name: String,
+    pub attrs: Vec<RawAttr>,
+    pub ty: RawType,
+    /// `ty_text`: token-stream rendering, spaces removed.
+    pub ty_text: String,
+    pub config_value: bool,
+    pub field_len: Option<usize>,
+    pub subst_consts: Vec<(String, i64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawAttr {
+    pub segments: Vec<String>,
+    /// path | list | name-value
+    pub meta: String,
+    pub tokens: Vec<RawToken>,
+    pub tokens_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawToken {
+    Ident(String),
+    Punct(char),
+    Literal(String),
+    Group(String, Vec<RawToken>),
+}
+
+/// Type shape transcription: path segments + last-segment
+/// generic arguments, array element/length, tuple elements,
+/// reference/paren/group wrappers; anything else `Other`
+/// with the syn variant name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawType {
+    Path {
+        segments: Vec<String>,
+        args: Vec<RawGenericArg>,
+    },
+    Array {
+        elem: Box<RawType>,
+        len: RawExpr,
+    },
+    Tuple(Vec<RawType>),
+    Reference(Box<RawType>),
+    Paren(Box<RawType>),
+    Group(Box<RawType>),
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawGenericArg {
+    Type(RawType),
+    Const(RawExpr),
+    Other(String),
+}
+
+/// Raw syn expression/statement/pattern shape, transcribed
+/// variant-for-variant before `expr_ast` abstraction.
+/// Unhandled variants are `Other` with the syn variant name
+/// and no children (the scanner drops them too; if
+/// `expr_ast` ever handles one, the corpus theorem fails).
+/// Macro token re-parsing (single expression vs comma list
+/// vs neither) is syn parsing, recorded as the outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawExpr {
+    MethodCall {
+        method: String,
+        receiver: Box<RawExpr>,
+        args: Vec<RawExpr>,
+    },
+    Call {
+        func: Box<RawExpr>,
+        args: Vec<RawExpr>,
+    },
+    Field {
+        base: Box<RawExpr>,
+        member: String,
+        named: bool,
+    },
+    Index {
+        base: Box<RawExpr>,
+        index: Box<RawExpr>,
+    },
+    Assign {
+        left: Box<RawExpr>,
+        right: Box<RawExpr>,
+    },
+    Binary {
+        op: String,
+        left: Box<RawExpr>,
+        right: Box<RawExpr>,
+    },
+    If {
+        cond: Box<RawExpr>,
+        then_block: Vec<RawExpr>,
+        else_branch: Option<Box<RawExpr>>,
+    },
+    Match {
+        scrut: Box<RawExpr>,
+        arms: Vec<RawExpr>,
+    },
+    Arm {
+        pat: Box<RawExpr>,
+        guard: Option<Box<RawExpr>>,
+        body: Box<RawExpr>,
+    },
+    PatIdent(String),
+    PatPath(Vec<String>),
+    PatTupleStruct(Vec<String>),
+    PatStruct(Vec<String>),
+    PatWild,
+    PatOr,
+    PatOther(String),
+    While {
+        cond: Box<RawExpr>,
+        body: Vec<RawExpr>,
+    },
+    ForLoop {
+        expr: Box<RawExpr>,
+        body: Vec<RawExpr>,
+    },
+    Loop(Vec<RawExpr>),
+    Block(Vec<RawExpr>),
+    Paren(Box<RawExpr>),
+    Group(Box<RawExpr>),
+    Unary {
+        op: String,
+        expr: Box<RawExpr>,
+    },
+    Cast(Box<RawExpr>),
+    Reference(Box<RawExpr>),
+    Return(Option<Box<RawExpr>>),
+    Tuple(Vec<RawExpr>),
+    Array(Vec<RawExpr>),
+    Repeat {
+        expr: Box<RawExpr>,
+        len: Box<RawExpr>,
+    },
+    Struct {
+        fields: Vec<RawExpr>,
+        rest: Option<Box<RawExpr>>,
+    },
+    StructField {
+        name: Option<String>,
+        expr: Box<RawExpr>,
+    },
+    Range {
+        start: Option<Box<RawExpr>>,
+        end: Option<Box<RawExpr>>,
+    },
+    Let(Box<RawExpr>),
+    Macro {
+        name: String,
+        outcome: Box<RawExpr>,
+    },
+    MacroSingle(Box<RawExpr>),
+    MacroList(Vec<RawExpr>),
+    MacroNone,
+    Path {
+        segments: Vec<String>,
+        qself: bool,
+    },
+    Lit {
+        kind: String,
+        text: String,
+    },
+    Other(String),
+    StmtLocal {
+        init: Option<Box<RawExpr>>,
+        diverge: Option<Box<RawExpr>>,
+    },
+    StmtExpr(Box<RawExpr>),
+    StmtMacro {
+        name: String,
+        outcome: Box<RawExpr>,
+    },
+    StmtOther(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawMethodBody {
+    pub name: String,
+    pub guard: Option<RawExpr>,
+    pub block: Vec<RawExpr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHelperBody {
+    pub name: String,
+    pub block: Vec<RawExpr>,
 }
 
 pub type EncResult<T> = Result<T, String>;
@@ -1400,6 +1611,10 @@ struct Field {
     kind: FieldKind,
     default: Option<syn::Expr>,
     uninit: bool,
+    /// Raw declaration transcription for census
+    /// re-derivation (name renamed with the field in a
+    /// hierarchy; config context captured pre-rename).
+    raw: RawFieldDecl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2156,6 +2371,7 @@ fn parse_hierarchy(
             let mut field = parse_field(f, cfg, &subst, world)?;
             rename.insert(fname.clone(), format!("{inst}__{fname}"));
             field.name = format!("{inst}__{fname}");
+            field.raw.name = field.name.clone();
             sub_fields.push(field);
         }
         let raw_methods = impl_methods(files, &type_name);
@@ -2388,6 +2604,7 @@ fn parse_field(
     world: &World,
 ) -> EncResult<Field> {
     let name = f.ident.as_ref().unwrap().to_string();
+    let raw = raw_field_decl(f, cfg, subst);
     let mut class = "plain";
     let mut vis = None;
     let mut default = None;
@@ -2539,7 +2756,7 @@ fn parse_field(
             }
         }
     };
-    Ok(Field { name, kind, default, uninit })
+    Ok(Field { name, kind, default, uninit, raw })
 }
 
 fn family_len(
@@ -3764,6 +3981,443 @@ fn expr_ast(e: &syn::Expr) -> ScanExprAst {
             _ => A::Other,
         },
         _ => A::Other,
+    }
+}
+
+
+// ---------- raw transcription (census/AST re-derivation) ----------
+//
+// Variant-for-variant syn -> raw shape. No classification
+// or abstraction decisions here: every distinction
+// `parse_field` / `expr_ast` reads is preserved, and the
+// Lean mirror makes the decisions. Syn parsing itself
+// (source text, macro token re-parse) and token-stream
+// rendering (`ty_text`, attr token text) are the boundary.
+
+fn raw_tokens(toks: proc_macro2::TokenStream) -> Vec<RawToken> {
+    toks.into_iter()
+        .map(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => RawToken::Ident(i.to_string()),
+            proc_macro2::TokenTree::Punct(p) => RawToken::Punct(p.as_char()),
+            proc_macro2::TokenTree::Literal(l) => {
+                RawToken::Literal(l.to_string())
+            }
+            proc_macro2::TokenTree::Group(g) => RawToken::Group(
+                format!("{:?}", g.delimiter()),
+                raw_tokens(g.stream()),
+            ),
+        })
+        .collect()
+}
+
+fn raw_attr(a: &syn::Attribute) -> RawAttr {
+    let segments = a
+        .path()
+        .segments
+        .iter()
+        .map(|seg| seg.ident.to_string())
+        .collect();
+    match &a.meta {
+        syn::Meta::Path(_) => RawAttr {
+            segments,
+            meta: "path".into(),
+            tokens: Vec::new(),
+            tokens_text: String::new(),
+        },
+        syn::Meta::List(l) => RawAttr {
+            segments,
+            meta: "list".into(),
+            tokens: raw_tokens(l.tokens.clone()),
+            tokens_text: l.tokens.to_string(),
+        },
+        syn::Meta::NameValue(nv) => RawAttr {
+            segments,
+            meta: "name-value".into(),
+            tokens: Vec::new(),
+            tokens_text: quote::ToTokens::to_token_stream(&nv.value)
+                .to_string(),
+        },
+    }
+}
+
+fn raw_type(ty: &syn::Type) -> RawType {
+    match ty {
+        syn::Type::Path(p) => {
+            let seg = p.path.segments.last();
+            let args = match seg.map(|seg| &seg.arguments) {
+                Some(syn::PathArguments::AngleBracketed(ab)) => ab
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        syn::GenericArgument::Type(t) => {
+                            RawGenericArg::Type(raw_type(t))
+                        }
+                        syn::GenericArgument::Const(e) => {
+                            RawGenericArg::Const(raw_expr(e))
+                        }
+                        syn::GenericArgument::Lifetime(_) => {
+                            RawGenericArg::Other("lifetime".into())
+                        }
+                        syn::GenericArgument::AssocType(_) => {
+                            RawGenericArg::Other("assoc-type".into())
+                        }
+                        syn::GenericArgument::AssocConst(_) => {
+                            RawGenericArg::Other("assoc-const".into())
+                        }
+                        syn::GenericArgument::Constraint(_) => {
+                            RawGenericArg::Other("constraint".into())
+                        }
+                        _ => RawGenericArg::Other("other".into()),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            RawType::Path {
+                segments: p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|seg| seg.ident.to_string())
+                    .collect(),
+                args,
+            }
+        }
+        syn::Type::Array(arr) => RawType::Array {
+            elem: Box::new(raw_type(&arr.elem)),
+            len: raw_expr(&arr.len),
+        },
+        syn::Type::Tuple(t) => {
+            RawType::Tuple(t.elems.iter().map(raw_type).collect())
+        }
+        syn::Type::Reference(r) => {
+            RawType::Reference(Box::new(raw_type(&r.elem)))
+        }
+        syn::Type::Paren(p) => RawType::Paren(Box::new(raw_type(&p.elem))),
+        syn::Type::Group(g) => RawType::Group(Box::new(raw_type(&g.elem))),
+        other => RawType::Other(
+            match other {
+                syn::Type::BareFn(_) => "bare-fn",
+                syn::Type::ImplTrait(_) => "impl-trait",
+                syn::Type::Infer(_) => "infer",
+                syn::Type::Macro(_) => "macro",
+                syn::Type::Never(_) => "never",
+                syn::Type::Ptr(_) => "ptr",
+                syn::Type::Slice(_) => "slice",
+                syn::Type::TraitObject(_) => "trait-object",
+                syn::Type::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+fn raw_field_decl(
+    f: &syn::Field,
+    cfg: &EncodeConfig,
+    subst: &Subst,
+) -> RawFieldDecl {
+    let name = f.ident.as_ref().unwrap().to_string();
+    RawFieldDecl {
+        config_value: cfg.config_values.contains_key(&name),
+        field_len: cfg.field_lens.get(&name).copied(),
+        subst_consts: subst
+            .consts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect(),
+        name,
+        attrs: f.attrs.iter().map(raw_attr).collect(),
+        ty: raw_type(&f.ty),
+        ty_text: ty_text(&f.ty),
+    }
+}
+
+fn bin_op_name(op: &syn::BinOp) -> &'static str {
+    use syn::BinOp::*;
+    match op {
+        Add(_) => "Add",
+        Sub(_) => "Sub",
+        Mul(_) => "Mul",
+        Div(_) => "Div",
+        Rem(_) => "Rem",
+        And(_) => "And",
+        Or(_) => "Or",
+        BitXor(_) => "BitXor",
+        BitAnd(_) => "BitAnd",
+        BitOr(_) => "BitOr",
+        Shl(_) => "Shl",
+        Shr(_) => "Shr",
+        Eq(_) => "Eq",
+        Lt(_) => "Lt",
+        Le(_) => "Le",
+        Ne(_) => "Ne",
+        Ge(_) => "Ge",
+        Gt(_) => "Gt",
+        AddAssign(_) => "AddAssign",
+        SubAssign(_) => "SubAssign",
+        MulAssign(_) => "MulAssign",
+        DivAssign(_) => "DivAssign",
+        RemAssign(_) => "RemAssign",
+        BitXorAssign(_) => "BitXorAssign",
+        BitAndAssign(_) => "BitAndAssign",
+        BitOrAssign(_) => "BitOrAssign",
+        ShlAssign(_) => "ShlAssign",
+        ShrAssign(_) => "ShrAssign",
+        _ => "Other",
+    }
+}
+
+fn raw_pat(pat: &syn::Pat) -> RawExpr {
+    let segs = |path: &syn::Path| {
+        path.segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect::<Vec<String>>()
+    };
+    match pat {
+        syn::Pat::Ident(pi) => RawExpr::PatIdent(pi.ident.to_string()),
+        syn::Pat::Path(pp) => RawExpr::PatPath(segs(&pp.path)),
+        syn::Pat::TupleStruct(ts) => {
+            RawExpr::PatTupleStruct(segs(&ts.path))
+        }
+        syn::Pat::Struct(st) => RawExpr::PatStruct(segs(&st.path)),
+        syn::Pat::Wild(_) => RawExpr::PatWild,
+        syn::Pat::Or(_) => RawExpr::PatOr,
+        other => RawExpr::PatOther(
+            match other {
+                syn::Pat::Const(_) => "const",
+                syn::Pat::Lit(_) => "lit",
+                syn::Pat::Macro(_) => "macro",
+                syn::Pat::Range(_) => "range",
+                syn::Pat::Reference(_) => "reference",
+                syn::Pat::Rest(_) => "rest",
+                syn::Pat::Slice(_) => "slice",
+                syn::Pat::Tuple(_) => "tuple",
+                syn::Pat::Type(_) => "type",
+                syn::Pat::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+fn raw_macro_outcome(mac: &syn::Macro) -> RawExpr {
+    if let Ok(e) = syn::parse2::<syn::Expr>(mac.tokens.clone()) {
+        RawExpr::MacroSingle(Box::new(raw_expr(&e)))
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        RawExpr::MacroList(list.iter().map(raw_expr).collect())
+    } else {
+        RawExpr::MacroNone
+    }
+}
+
+fn raw_block(block: &syn::Block) -> Vec<RawExpr> {
+    block.stmts.iter().map(raw_stmt).collect()
+}
+
+fn raw_stmt(stmt: &syn::Stmt) -> RawExpr {
+    match stmt {
+        syn::Stmt::Local(l) => RawExpr::StmtLocal {
+            init: l
+                .init
+                .as_ref()
+                .map(|i| Box::new(raw_expr(&i.expr))),
+            diverge: l.init.as_ref().and_then(|i| {
+                i.diverge
+                    .as_ref()
+                    .map(|(_, d)| Box::new(raw_expr(d)))
+            }),
+        },
+        syn::Stmt::Expr(e, _) => RawExpr::StmtExpr(Box::new(raw_expr(e))),
+        syn::Stmt::Macro(m) => RawExpr::StmtMacro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(raw_macro_outcome(&m.mac)),
+        },
+        syn::Stmt::Item(_) => RawExpr::StmtOther("item".into()),
+    }
+}
+
+fn raw_expr(e: &syn::Expr) -> RawExpr {
+    use RawExpr as R;
+    match e {
+        syn::Expr::MethodCall(mc) => R::MethodCall {
+            method: mc.method.to_string(),
+            receiver: Box::new(raw_expr(&mc.receiver)),
+            args: mc.args.iter().map(raw_expr).collect(),
+        },
+        syn::Expr::Call(c) => R::Call {
+            func: Box::new(raw_expr(&c.func)),
+            args: c.args.iter().map(raw_expr).collect(),
+        },
+        syn::Expr::Field(f) => R::Field {
+            base: Box::new(raw_expr(&f.base)),
+            member: match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            },
+            named: matches!(f.member, syn::Member::Named(_)),
+        },
+        syn::Expr::Index(ix) => R::Index {
+            base: Box::new(raw_expr(&ix.expr)),
+            index: Box::new(raw_expr(&ix.index)),
+        },
+        syn::Expr::Assign(a) => R::Assign {
+            left: Box::new(raw_expr(&a.left)),
+            right: Box::new(raw_expr(&a.right)),
+        },
+        syn::Expr::Binary(b) => R::Binary {
+            op: bin_op_name(&b.op).into(),
+            left: Box::new(raw_expr(&b.left)),
+            right: Box::new(raw_expr(&b.right)),
+        },
+        syn::Expr::If(i) => R::If {
+            cond: Box::new(raw_expr(&i.cond)),
+            then_block: raw_block(&i.then_branch),
+            else_branch: i
+                .else_branch
+                .as_ref()
+                .map(|(_, els)| Box::new(raw_expr(els))),
+        },
+        syn::Expr::Match(m) => R::Match {
+            scrut: Box::new(raw_expr(&m.expr)),
+            arms: m
+                .arms
+                .iter()
+                .map(|arm| R::Arm {
+                    pat: Box::new(raw_pat(&arm.pat)),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|(_, g)| Box::new(raw_expr(g))),
+                    body: Box::new(raw_expr(&arm.body)),
+                })
+                .collect(),
+        },
+        syn::Expr::While(w) => R::While {
+            cond: Box::new(raw_expr(&w.cond)),
+            body: raw_block(&w.body),
+        },
+        syn::Expr::ForLoop(fl) => R::ForLoop {
+            expr: Box::new(raw_expr(&fl.expr)),
+            body: raw_block(&fl.body),
+        },
+        syn::Expr::Loop(l) => R::Loop(raw_block(&l.body)),
+        syn::Expr::Block(b) => R::Block(raw_block(&b.block)),
+        syn::Expr::Paren(p) => R::Paren(Box::new(raw_expr(&p.expr))),
+        syn::Expr::Group(g) => R::Group(Box::new(raw_expr(&g.expr))),
+        syn::Expr::Unary(u) => R::Unary {
+            op: match u.op {
+                syn::UnOp::Deref(_) => "Deref",
+                syn::UnOp::Not(_) => "Not",
+                syn::UnOp::Neg(_) => "Neg",
+                _ => "Other",
+            }
+            .into(),
+            expr: Box::new(raw_expr(&u.expr)),
+        },
+        syn::Expr::Cast(c) => R::Cast(Box::new(raw_expr(&c.expr))),
+        syn::Expr::Reference(r) => {
+            R::Reference(Box::new(raw_expr(&r.expr)))
+        }
+        syn::Expr::Return(r) => {
+            R::Return(r.expr.as_ref().map(|v| Box::new(raw_expr(v))))
+        }
+        syn::Expr::Tuple(t) => {
+            R::Tuple(t.elems.iter().map(raw_expr).collect())
+        }
+        syn::Expr::Array(a) => {
+            R::Array(a.elems.iter().map(raw_expr).collect())
+        }
+        syn::Expr::Repeat(r) => R::Repeat {
+            expr: Box::new(raw_expr(&r.expr)),
+            len: Box::new(raw_expr(&r.len)),
+        },
+        syn::Expr::Struct(s) => R::Struct {
+            fields: s
+                .fields
+                .iter()
+                .map(|f| R::StructField {
+                    name: match &f.member {
+                        syn::Member::Named(id) => Some(id.to_string()),
+                        syn::Member::Unnamed(_) => None,
+                    },
+                    expr: Box::new(raw_expr(&f.expr)),
+                })
+                .collect(),
+            rest: s.rest.as_ref().map(|r| Box::new(raw_expr(r))),
+        },
+        syn::Expr::Range(r) => R::Range {
+            start: r.start.as_ref().map(|a| Box::new(raw_expr(a))),
+            end: r.end.as_ref().map(|b| Box::new(raw_expr(b))),
+        },
+        syn::Expr::Let(l) => R::Let(Box::new(raw_expr(&l.expr))),
+        syn::Expr::Macro(m) => R::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(raw_macro_outcome(&m.mac)),
+        },
+        syn::Expr::Path(p) => R::Path {
+            segments: p
+                .path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect(),
+            qself: p.qself.is_some(),
+        },
+        syn::Expr::Lit(l) => {
+            let kind = match &l.lit {
+                syn::Lit::Int(_) => "int",
+                syn::Lit::Bool(_) => "bool",
+                syn::Lit::Float(_) => "float",
+                syn::Lit::Str(_) => "str",
+                syn::Lit::Char(_) => "char",
+                syn::Lit::Byte(_) => "byte",
+                syn::Lit::ByteStr(_) => "byte-str",
+                syn::Lit::CStr(_) => "c-str",
+                syn::Lit::Verbatim(_) => "verbatim",
+                _ => "other",
+            };
+            R::Lit {
+                kind: kind.into(),
+                text: quote::ToTokens::to_token_stream(&l.lit).to_string(),
+            }
+        }
+        other => R::Other(
+            match other {
+                syn::Expr::Async(_) => "async",
+                syn::Expr::Await(_) => "await",
+                syn::Expr::Break(_) => "break",
+                syn::Expr::Closure(_) => "closure",
+                syn::Expr::Const(_) => "const",
+                syn::Expr::Continue(_) => "continue",
+                syn::Expr::Infer(_) => "infer",
+                syn::Expr::RawAddr(_) => "raw-addr",
+                syn::Expr::Try(_) => "try",
+                syn::Expr::TryBlock(_) => "try-block",
+                syn::Expr::Unsafe(_) => "unsafe",
+                syn::Expr::Verbatim(_) => "verbatim",
+                syn::Expr::Yield(_) => "yield",
+                _ => "other",
+            }
+            .into(),
+        ),
     }
 }
 
@@ -11290,6 +11944,16 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
         helpers.sort_by(|a, b| a.name.cmp(&b.name));
+        let raw_helpers: Vec<RawHelperBody> = helpers
+            .iter()
+            .map(|h| RawHelperBody {
+                name: h.name.clone(),
+                block: world
+                    .find_fn(&h.name)
+                    .map(|f| raw_block(&f.block))
+                    .unwrap_or_default(),
+            })
+            .collect();
         ScannerDerivation {
             fields,
             methods,
@@ -11323,6 +11987,32 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             order_before: cfg.order_before.clone(),
             edges: edges.iter().copied().collect(),
             order: order.clone(),
+            raw_fields: comp.fields.iter().map(|f| f.raw.clone()).collect(),
+            raw_methods: comp
+                .methods
+                .iter()
+                .map(|m| RawMethodBody {
+                    name: m.name.clone(),
+                    guard: m.guard.as_ref().map(raw_expr),
+                    block: raw_block(&m.block),
+                })
+                .collect(),
+            raw_helpers,
+            cfg_consts: cfg
+                .const_params
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            cfg_bools: cfg
+                .bool_params
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            world_consts: world
+                .consts
+                .iter()
+                .map(|(k, e)| (k.clone(), raw_expr(e)))
+                .collect(),
         }
     };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
