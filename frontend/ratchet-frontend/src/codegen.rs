@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ActionKind, ComponentDef, FieldClass, FieldDef, HelperDef, HelperInstance, Model, PlainMethodDef};
+use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ActionKind, ComponentDef, FieldClass, FieldDef, HelperDef, HelperInstance, Model, PlainMethodDef, SelfKind};
 use serde::{Deserialize, Serialize};
 use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -145,6 +145,8 @@ struct State {
     impl_type: Option<String>,
     drain_iters: Vec<HashMap<String, DrainIter>>,
     loops: Vec<LoopCtx>,
+    temp_guards: Vec<Value>,
+    scope_guards: Vec<Vec<Value>>,
 }
 
 impl State {
@@ -162,10 +164,12 @@ impl State {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.drain_iters.push(HashMap::new());
+        self.scope_guards.push(Vec::new());
     }
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.drain_iters.pop();
+        self.scope_guards.pop();
     }
     fn lookup_drain_iter(&self, name: &str) -> Option<DrainIter> {
         for s in self.drain_iters.iter().rev() {
@@ -395,7 +399,7 @@ fn approx_size(ty: &Ty, model: &Model) -> usize {
         Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => 8 + approx_size(e, model),
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 16,
         Ty::CompHandle(_) => 8,
-        Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
+        Ty::Str | Ty::Opaque(_) | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
     }
 }
 
@@ -428,7 +432,7 @@ fn approx_align(ty: &Ty, model: &Model) -> usize {
         Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => approx_align(e, model).max(8),
         Ty::Caller(_, _) | Ty::LatencyCaller(_, _) => 8,
         Ty::CompHandle(_) => 8,
-        Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
+        Ty::Str | Ty::Opaque(_) | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => 8,
     }
 }
 
@@ -602,6 +606,32 @@ fn emit_dynamic_fault(
     builder.ins().return_(&[code]);
     state.terminated = true;
     switch_block(builder, state, ok_block);
+}
+
+fn free_guard(builder: &mut FunctionBuilder, module: &mut ObjectModule, shared: &mut Shared, guard: Value) -> Result<(), String> {
+    let _ = call_extern(
+        builder,
+        module,
+        shared,
+        "ratchet_guard_free",
+        &[types::I64],
+        &[],
+        &[guard],
+    )?;
+    Ok(())
+}
+
+fn free_temp_guards(
+    builder: &mut FunctionBuilder,
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    state: &mut State,
+) -> Result<(), String> {
+    let guards: Vec<Value> = state.temp_guards.drain(..).collect();
+    for g in guards {
+        free_guard(builder, module, shared, g)?;
+    }
+    Ok(())
 }
 
 fn emit_copy(
@@ -791,6 +821,7 @@ fn lower_block(
         match stmt {
             syn::Stmt::Local(local) => {
                 lower_let(builder, module, shared, state, local)?;
+                free_temp_guards(builder, module, shared, state)?;
             }
             syn::Stmt::Expr(expr, semi) => {
                 if semi.is_none() && i + 1 == n {
@@ -798,14 +829,20 @@ fn lower_block(
                 } else {
                     let _ = lower_expr(builder, module, shared, state, expr, None)?;
                 }
+                free_temp_guards(builder, module, shared, state)?;
             }
             syn::Stmt::Item(_) => {
                 return Err("item statements are not supported in CL bodies".to_string());
             }
             syn::Stmt::Macro(m) => {
                 let _ = lower_macro(builder, module, shared, state, &m.mac)?;
+                free_temp_guards(builder, module, shared, state)?;
             }
         }
+    }
+    let scope_guards = state.scope_guards.last().cloned().unwrap_or_default();
+    for g in scope_guards {
+        free_guard(builder, module, shared, g)?;
     }
     state.pop_scope();
     Ok(tail.unwrap_or(Val {
@@ -850,6 +887,13 @@ fn lower_let(
         ann_ty.as_ref(),
     )?;
     let ty = ann_ty.unwrap_or_else(|| val.ty.clone());
+    if matches!(ty, Ty::Ref(_) | Ty::RefMut(_)) {
+        if let Some(guard) = state.temp_guards.pop() {
+            if let Some(scope) = state.scope_guards.last_mut() {
+                scope.push(guard);
+            }
+        }
+    }
     match pat {
         syn::Pat::Ident(pi) => {
             let name = pi.ident.to_string();
@@ -943,7 +987,7 @@ fn lower_place(
             Ok((l.addr, l.ty))
         }
         syn::Expr::Field(f) => {
-            let (base_addr, mut base_ty) = if let syn::Expr::Call(_) = &*f.base {
+            let (base_addr, mut base_ty) = if matches!(&*f.base, syn::Expr::Call(_) | syn::Expr::MethodCall(_)) {
                 let v = lower_expr(builder, module, shared, state, &f.base, None)?;
                 match v.kind {
                     ValKind::Addr(a) => (a, v.ty),
@@ -2959,6 +3003,54 @@ fn lower_call(
     }
     if let syn::Expr::Path(p) = &*c.func {
         if p.path.segments.len() == 2 {
+            let tname = p.path.segments[0].ident.to_string();
+            let mname = p.path.segments[1].ident.to_string();
+            if let Some(pm) = shared
+                .model
+                .plain_methods
+                .get(&(tname.clone(), mname.clone()))
+                .cloned()
+            {
+                if matches!(pm.self_kind, SelfKind::None) {
+                    if c.args.len() != pm.args.len() {
+                        return Err(format!("method {tname}::{mname} arity mismatch"));
+                    }
+                    let mut ptrs = vec![builder.ins().iconst(types::I64, 0)];
+                    for (i, (_, aty)) in pm.args.iter().enumerate() {
+                        let av = lower_expr(builder, module, shared, state, &c.args[i], Some(aty))?;
+                        let ap = val_ptr(builder, module, shared, state, &av)?;
+                        ptrs.push(ap);
+                    }
+                    let is_unit = matches!(pm.ret, Ty::Unit);
+                    let out_addr = if is_unit {
+                        None
+                    } else {
+                        Some(alloc_local(builder, state, &pm.ret, shared.model)?)
+                    };
+                    if let Some(o) = out_addr {
+                        ptrs.push(o);
+                    }
+                    ptrs.push(state.desc);
+                    let fname = format!("__cl_method_{tname}_{mname}");
+                    let params = vec![types::I64; ptrs.len()];
+                    let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
+                    if is_unit {
+                        return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
+                    }
+                    let out = out_addr.unwrap();
+                    if pm.ret.is_scalar() {
+                        let v = builder
+                            .ins()
+                            .load(cl_type(&pm.ret)?, MemFlagsData::trusted(), out, 0);
+                        return Ok(Val { ty: pm.ret, kind: ValKind::Scalar(v) });
+                    }
+                    return Ok(Val { ty: pm.ret, kind: ValKind::Addr(out) });
+                }
+            }
+        }
+    }
+    if let syn::Expr::Path(p) = &*c.func {
+        if p.path.segments.len() == 2 {
         let tname = p.path.segments[0].ident.to_string();
         let cname = p.path.segments[1].ident.to_string();
         if let Some((ty, expr)) = shared
@@ -3512,6 +3604,44 @@ fn lower_method_call(
     };
     if method == "fold" || method == "count" {
         return lower_iter_fold(builder, module, shared, state, m, &method);
+    }
+    if let Ty::CompHandle(cname) = &recv_ty {
+        match method.as_str() {
+            "borrow" | "borrow_mut" => {
+                let fname = if method == "borrow" {
+                    "ratchet_comp_borrow"
+                } else {
+                    "ratchet_comp_borrow_mut"
+                };
+                let guard = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    fname,
+                    &[types::I64],
+                    &[types::I64],
+                    &[recv_addr],
+                )?[0];
+                let data = call_extern(
+                    builder,
+                    module,
+                    shared,
+                    "ratchet_guard_ptr",
+                    &[types::I64],
+                    &[types::I64],
+                    &[guard],
+                )?[0];
+                state.temp_guards.push(guard);
+                let inner = Ty::Struct(cname.clone());
+                let ty = if method == "borrow" {
+                    Ty::Ref(Box::new(inner))
+                } else {
+                    Ty::RefMut(Box::new(inner))
+                };
+                return Ok(Val { ty, kind: ValKind::Addr(data) });
+            }
+            _ => return Err(format!("unsupported CompHandle method `{method}`")),
+        }
     }
     if let Ty::Struct(cname) = &recv_ty {
         if let Some(pm) = shared.model.plain_methods.get(&(cname.clone(), method.clone())).cloned() {
@@ -6499,6 +6629,8 @@ fn compile_helper_fn(
         impl_type,
         drain_iters: vec![HashMap::new()],
         loops: Vec::new(),
+        temp_guards: Vec::new(),
+        scope_guards: vec![Vec::new()],
     };
     if let Some(m) = shared.model.module_maps.get(&state.module_path) {
         crate::types::set_name_map(m.clone());
@@ -7056,6 +7188,8 @@ fn compile_action_named(
         impl_type: None,
         drain_iters: vec![HashMap::new()],
         loops: Vec::new(),
+        temp_guards: Vec::new(),
+        scope_guards: vec![Vec::new()],
     };
     if let Some(m) = shared.model.module_maps.get(&state.module_path) {
         crate::types::set_name_map(m.clone());

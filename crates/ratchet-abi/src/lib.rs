@@ -10,7 +10,7 @@
 
 use ratchet::{
     ActionKind, CallForm, CallSite, Caller, ClActions, ClComponent, CompHandle, Elem, FieldClass,
-    FieldInfo, Registrar, Shape, Sim, SlotRef, Summary, SynthClass, Target, Vis,
+    FieldInfo, FieldTrace, Registrar, Shape, Sim, SlotRef, Summary, SynthClass, Target, Vis,
 };
 use std::cell::{Ref, RefCell, RefMut};
 use std::ffi::c_void;
@@ -60,6 +60,16 @@ pub struct RatchetStrDesc {
 }
 
 unsafe impl Sync for RatchetStrDesc {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RatchetTraceFieldDesc {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub class: u32,
+}
+
+unsafe impl Sync for RatchetTraceFieldDesc {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -183,6 +193,8 @@ pub struct RatchetComponentDesc {
     pub synth: u32,
     pub fields: *const RatchetFieldDesc,
     pub field_count: usize,
+    pub trace_fields: *const RatchetTraceFieldDesc,
+    pub trace_field_count: usize,
     pub methods: *const RatchetMethodDesc,
     pub method_count: usize,
     pub actions: *const RatchetActionDesc,
@@ -388,6 +400,18 @@ impl ClComponent for DynComponent {
                 });
             }
         }
+        let mut trace_fields = Vec::with_capacity(desc.trace_field_count);
+        if !desc.trace_fields.is_null() {
+            let raw = unsafe { slice::from_raw_parts(desc.trace_fields, desc.trace_field_count) };
+            for t in raw {
+                trace_fields.push(FieldTrace {
+                    name: unsafe { str_from_raw(t.name, t.name_len) }.to_string(),
+                    class: field_class(t.class),
+                    describe: Rc::new(|_, _| {}),
+                    sample: Rc::new(|_| {}),
+                });
+            }
+        }
         let reset = hook_closure(&rc, desc.reset);
         let auto_commit = hook_closure(&rc, desc.auto_commit);
         let clear = hook_closure(&rc, desc.clear);
@@ -395,7 +419,7 @@ impl ClComponent for DynComponent {
             unsafe { str_from_raw(desc.name, desc.name_len) },
             synth(desc.synth),
             fields,
-            Vec::new(),
+            trace_fields,
             reset,
             auto_commit,
             clear,
@@ -1044,6 +1068,8 @@ mod tests {
         synth: SYNTH_NONE,
         fields: FIELDS.as_ptr(),
         field_count: FIELDS.len(),
+        trace_fields: ptr::null(),
+        trace_field_count: 0,
         methods: METHODS.as_ptr(),
         method_count: METHODS.len(),
         actions: ACTIONS.as_ptr(),
@@ -1316,6 +1342,19 @@ mod tests {
         exec: Some(slot_apply),
     }];
 
+    static SLOT_TRACE_FIELDS: [RatchetTraceFieldDesc; 2] = [
+        RatchetTraceFieldDesc {
+            name: b"req".as_ptr(),
+            name_len: 3,
+            class: FIELD_PENDING,
+        },
+        RatchetTraceFieldDesc {
+            name: b"applied".as_ptr(),
+            name_len: 7,
+            class: FIELD_STATE,
+        },
+    ];
+
     static SLOT_DESC: RatchetComponentDesc = RatchetComponentDesc {
         name: b"SlotComp".as_ptr(),
         name_len: 8,
@@ -1324,6 +1363,8 @@ mod tests {
         synth: SYNTH_NONE,
         fields: SLOT_FIELDS.as_ptr(),
         field_count: SLOT_FIELDS.len(),
+        trace_fields: SLOT_TRACE_FIELDS.as_ptr(),
+        trace_field_count: SLOT_TRACE_FIELDS.len(),
         methods: SLOT_METHODS.as_ptr(),
         method_count: SLOT_METHODS.len(),
         actions: SLOT_ACTIONS.as_ptr(),
@@ -1396,6 +1437,54 @@ mod tests {
             ratchet_guard_free(guard);
             assert!(ratchet_caller_rdy(caller));
 
+            ratchet_caller_drop(caller);
+            ratchet_comp_handle_free(handle);
+            ratchet_sim_free(sim);
+        }
+    }
+
+    #[test]
+    fn trace_fst_with_descriptor_fields() {
+        unsafe {
+            let sim = ratchet_sim_new();
+            let inst = Box::into_raw(Box::new(SlotComp {
+                req: ratchet::Pending::new(),
+                applied: 0,
+            })) as *mut u8;
+            let handle = ratchet_sim_add_named(sim, b"slot".as_ptr(), 4, &SLOT_DESC, inst);
+            let mut caller_storage = std::mem::MaybeUninit::<Caller<(), ()>>::uninit();
+            let caller = caller_storage.as_mut_ptr() as *mut u8;
+            ratchet_caller_unbound(caller);
+            assert_eq!(ratchet_caller_bind(caller, handle, &SLOT_METHODS[0]), 0);
+            assert_eq!(ratchet_sim_declare_external(sim, caller), 0);
+            let mut err_ptr: *mut u8 = ptr::null_mut();
+            let mut err_len = 0usize;
+            assert_eq!(ratchet_sim_elaborate(sim, &mut err_ptr, &mut err_len), 0);
+            let path = std::env::temp_dir().join(format!(
+                "ratchet_abi_trace_{}.fst",
+                std::process::id()
+            ));
+            let path_str = path.to_string_lossy().into_owned();
+            let rc = ratchet_sim_trace_fst(
+                sim,
+                path_str.as_ptr(),
+                path_str.len(),
+                &mut err_ptr,
+                &mut err_len,
+            );
+            if rc != 0 {
+                let msg = if err_ptr.is_null() {
+                    String::from("<no error>")
+                } else {
+                    String::from_utf8_lossy(slice::from_raw_parts(err_ptr, err_len)).into_owned()
+                };
+                ratchet_free_bytes(err_ptr, err_len);
+                panic!("trace_fst failed: {msg}");
+            }
+            assert_eq!(ratchet_sim_tick_with(sim, ptr::null_mut(), None), 0);
+            assert_eq!(ratchet_sim_trace_finish(sim, &mut err_ptr, &mut err_len), 0);
+            assert!(path.exists());
+            let _ = std::fs::remove_file(&path);
             ratchet_caller_drop(caller);
             ratchet_comp_handle_free(handle);
             ratchet_sim_free(sim);

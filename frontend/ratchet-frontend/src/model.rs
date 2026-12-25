@@ -1078,6 +1078,7 @@ fn parse_model_inner(
     recurse_mods: bool,
     compile_plain_methods: bool,
 ) -> Result<Model, String> {
+    crate::types::set_allow_opaque(compile_plain_methods);
     let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
     let mut pure_paths: HashSet<Vec<String>> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -2294,6 +2295,9 @@ fn parse_model_inner(
                 continue;
             };
             let mname = f.sig.ident.to_string();
+            if !f.sig.generics.params.is_empty() {
+                continue;
+            }
             let self_kind = parse_self_kind(&f.sig);
             let args = match parse_args(
                 &f.sig,
@@ -2325,6 +2329,77 @@ fn parse_model_inner(
                 comp: cname.clone(),
                 name: mname,
                 self_kind,
+                args,
+                ret,
+                body: f.block.clone(),
+                vis: f.vis.clone(),
+                sig: f.sig.clone(),
+                line: f.sig.ident.span().start().line,
+                col: f.sig.ident.span().start().column,
+            });
+        }
+    }
+    for imp in &trait_impls {
+        let Some(cname) = type_name(&imp.self_ty) else {
+            continue;
+        };
+        if components.contains_key(&cname) {
+            continue;
+        }
+        let Some(sd) = structs.get(&cname) else {
+            continue;
+        };
+        if sd.is_generic {
+            continue;
+        }
+        let trait_name = imp
+            .trait_
+            .as_ref()
+            .and_then(|(_, path, _)| path.segments.last())
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+        if trait_name != "Default" {
+            continue;
+        }
+        let tp_set: HashSet<String> = sd.type_params.iter().cloned().collect();
+        let cp_set: HashSet<String> = sd.const_params.iter().cloned().collect();
+        for ii in &imp.items {
+            let syn::ImplItem::Fn(f) = ii else {
+                continue;
+            };
+            if f.sig.ident != "default" {
+                continue;
+            }
+            let args = match parse_args(
+                &f.sig,
+                &const_vals,
+                &supported_struct_names,
+                &enum_names,
+                &cname,
+                &tp_set,
+                &cp_set,
+                &generic_structs,
+            ) {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+            let ret = match parse_ret(
+                &f.sig,
+                &const_vals,
+                &supported_struct_names,
+                &enum_names,
+                &cname,
+                &tp_set,
+                &cp_set,
+                &generic_structs,
+            ) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            plain_methods.entry((cname.clone(), "default".to_string())).or_insert(PlainMethodDef {
+                comp: cname.clone(),
+                name: "default".to_string(),
+                self_kind: SelfKind::None,
                 args,
                 ret,
                 body: f.block.clone(),

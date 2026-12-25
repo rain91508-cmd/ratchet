@@ -56,6 +56,18 @@ pub struct GenericStructInfo {
     pub is_enum: bool,
 }
 
+thread_local! {
+    static ALLOW_OPAQUE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+pub fn set_allow_opaque(v: bool) {
+    ALLOW_OPAQUE.with(|f| f.set(v));
+}
+
+fn allow_opaque() -> bool {
+    ALLOW_OPAQUE.with(|f| f.get())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
     Unit,
@@ -82,6 +94,7 @@ pub enum Ty {
     LatencyCaller(Box<Ty>, Box<Ty>),
     CompHandle(String),
     Str,
+    Opaque(String),
     Ref(Box<Ty>),
     RefMut(Box<Ty>),
     Unknown,
@@ -130,6 +143,7 @@ impl Ty {
             Ty::LatencyCaller(a, r) => format!("lc_{}_{}", a.key(), r.key()),
             Ty::CompHandle(n) => format!("h_{n}"),
             Ty::Str => "str".to_string(),
+            Ty::Opaque(n) => format!("op_{n}"),
             Ty::Ref(e) => format!("r_{}", e.key()),
             Ty::RefMut(e) => format!("rm_{}", e.key()),
             Ty::Unknown => "unknown".to_string(),
@@ -623,7 +637,14 @@ pub fn resolve_type_with_generics(
                 "f32" => Ok(Ty::Float(32)),
                 "f64" => Ok(Ty::Float(64)),
                 "char" => Err("char not supported in CL codegen".to_string()),
-                "String" | "str" => Ok(Ty::Str),
+                "String" => {
+                    if allow_opaque() {
+                        Ok(Ty::Opaque("String".to_string()))
+                    } else {
+                        Ok(Ty::Str)
+                    }
+                }
+                "str" => Ok(Ty::Str),
                 "Self" => {
                     if let Some(s) = self_ty {
                         if structs.contains(s) {
@@ -699,16 +720,20 @@ pub fn resolve_type_with_generics(
                 }
                 "Vec" => {
                     let e = args.first().ok_or("Vec needs a type argument")?.clone();
-                    match &e {
-                        Ty::Pending(_)
-                        | Ty::Next(_)
-                        | Ty::Poison(_)
-                        | Ty::Caller(_, _)
-                        | Ty::CompHandle(_) => Ok(Ty::Vec(Box::new(e))),
-                        _ => Err(
-                            "Vec is only sanctioned as Vec<Pending|Next|Poison|Caller|CompHandle<...>> storage"
-                                .to_string(),
-                        ),
+                    if allow_opaque() {
+                        Ok(Ty::Vec(Box::new(e)))
+                    } else {
+                        match &e {
+                            Ty::Pending(_)
+                            | Ty::Next(_)
+                            | Ty::Poison(_)
+                            | Ty::Caller(_, _)
+                            | Ty::CompHandle(_) => Ok(Ty::Vec(Box::new(e))),
+                            _ => Err(
+                                "Vec is only sanctioned as Vec<Pending|Next|Poison|Caller|CompHandle<...>> storage"
+                                    .to_string(),
+                            ),
+                        }
                     }
                 }
                 _ => {
@@ -759,6 +784,8 @@ pub fn resolve_type_with_generics(
                         Ok(Ty::Struct(key_name))
                     } else if enums.contains(&key_name) {
                         Ok(Ty::Enum(key_name))
+                    } else if allow_opaque() {
+                        Ok(Ty::Opaque(quote::quote!(#ty).to_string()))
                     } else {
                         Err(format!("unknown type `{name}`"))
                     }

@@ -16,6 +16,14 @@ fn enum_rust_path(name: &str) -> String {
     ENUM_PATHS.with(|p| p.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
 }
 
+fn all_generic_params_have_defaults(g: &syn::Generics) -> bool {
+    g.params.iter().all(|p| match p {
+        syn::GenericParam::Const(c) => c.default.is_some(),
+        syn::GenericParam::Type(t) => t.default.is_some(),
+        syn::GenericParam::Lifetime(_) => true,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct LayoutField {
     pub name: String,
@@ -83,7 +91,7 @@ impl LayoutPlan {
         }
 
         for sd in model.structs.values() {
-            if sd.is_generic {
+            if sd.is_generic && !all_generic_params_have_defaults(&sd.generics) {
                 continue;
             }
             let ty = Ty::Struct(sd.name.clone());
@@ -163,9 +171,6 @@ impl LayoutPlan {
                 }
                 Ty::StructInst(_, _, _) => {}
                 Ty::Struct(name) => {
-                    if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
-                        continue;
-                    }
                     let rname = model
                         .structs
                         .get(name)
@@ -471,6 +476,20 @@ impl LayoutPlan {
                         &mut index,
                     );
                 }
+                Ty::Opaque(_) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
                 Ty::Slice(_) | Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => {}
             }
         }
@@ -551,6 +570,7 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
         Ty::CompHandle(n) => format!("CompHandle<{n}>"),
         Ty::Str => "&'static str".to_string(),
+        Ty::Opaque(n) => n.clone(),
         Ty::Ref(e) => format!("&{}", rust_type(e, structs)),
         Ty::RefMut(e) => format!("&mut {}", rust_type(e, structs)),
         Ty::Unknown => "()".to_string(),
