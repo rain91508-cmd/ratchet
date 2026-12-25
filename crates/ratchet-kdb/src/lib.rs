@@ -1242,11 +1242,11 @@ fn encode(
     }
 
     // 8 type_definitions (enum literals survive only here).
-    for (name, _width, literals, decl_line) in enum_types {
+    for (name, width, literals, decl_line) in enum_types {
         let mut td = Msg::new();
         td.str(1, name)
             .enum_(2, 12)
-            .u32(3, 1)
+            .u32(3, *width)
             .u32(4, *decl_line)
             .u32(5, *decl_line);
         for (i, lit) in literals.iter().enumerate() {

@@ -434,6 +434,27 @@ fn pipeline_kdb_format_and_fst_match() {
         .find(|t| get_str(t, 1) == type_name)
         .expect("type definition for op enum");
     assert_eq!(get_var(td, 2), 12);
+    assert_eq!(
+        get_var(td, 3),
+        get_var(op_def, 10) + 1,
+        "enum type width matches signal width"
+    );
+    let type_widths: HashMap<String, u64> = type_defs
+        .iter()
+        .map(|t| (get_str(t, 1), get_var(t, 3)))
+        .collect();
+    for m in modules.iter().filter(|m| !m.is_instance) {
+        for sd in &m.signal_defs {
+            let type_name = get_str(sd, 6);
+            if !type_name.is_empty() {
+                assert_eq!(
+                    type_widths.get(&type_name),
+                    Some(&(get_var(sd, 10) + 1)),
+                    "type width for {type_name}"
+                );
+            }
+        }
+    }
     let literals: Vec<String> = get_msgs(td, 7).iter().map(|e| get_str(e, 1)).collect();
     assert_eq!(literals, vec!["Addi", "Add", "Sub", "Div", "Beq", "Bne", "Halt"]);
 }
