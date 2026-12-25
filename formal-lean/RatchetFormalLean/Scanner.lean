@@ -67,8 +67,18 @@ value types feeding inference are recomputed from
 derivation trees (`typeOfDeriv`) against the census,
 payloads, signature inventory, type environment, ambient
 substitution, and the recorded local-type snapshot.
-Remaining boundary, named: the local-type snapshot
-itself and syn shape transcription. Everything
+Local-snapshot closure (2026-12-25): every site snapshot
+is re-derived by replaying its dependency-closed binding
+provenance (`localSnapshotOk` — declared, value, pattern,
+iterator, parameter, previous, array-upgrade origins
+recomputed against the replay state, alias binds applied,
+snapshot reconstructed in BTree/alias order). Syn shape
+transcription is differential-gated in the Rust suite: an
+independent re-derivation from syn nodes compares every
+expression/type/pattern transcription detail over the
+corpus sources, and syn parsing against rustc. Remaining
+boundary, named: syn parsing/transcription themselves
+(differential-gated, not Lean-recomputed). Everything
 downstream of the raw shapes —
 classification, abstraction, metadata, closure,
 payload/signature resolution, bind resolution, renaming,
@@ -1518,6 +1528,7 @@ structure RawEnumDef where
   name : String
   params : List (String × String)
   variants : List (String × List RawTy)
+  variantFields : List (List (Option String))
   typeDefaults : List (Option RawTy)
   constDefaults : List (Option Raw)
 
@@ -2321,8 +2332,10 @@ outcome from the raw shapes. The trust-inputs closure
 below additionally recomputes reparse shape preservation
 (`renameRaw`), helper signature shapes from the raw
 world-fn inventory, and lowered value types from
-derivation trees (`typeOfDeriv`); the local-type snapshot
-and syn shape transcription remain the named boundary. -/
+derivation trees (`typeOfDeriv`), and each site local-type
+snapshot from its binding provenance (`localSnapshotOk`);
+syn parsing/transcription remain differential-gated in
+the Rust suite, the named boundary. -/
 
 structure RawRename where
   method : String
@@ -2630,6 +2643,8 @@ structure BodyTySite where
   resolved : Option TyRes
   infer : Option BodyInfer
   locals : List (String × TyRes)
+  localsPrefix : String
+  localsProvenance : List Nat
 
 inductive HelperArg where
   | fieldAlias (resolved : Option TyRes)
@@ -2647,6 +2662,67 @@ structure HelperTySite where
   retResolved : Option TyRes
   coerceResolved : List (Option (Option TyRes))
   locals : List (String × TyRes)
+  localsPrefix : String
+  localsProvenance : List Nat
+
+/-- Detailed pattern shape for bind projection. -/
+inductive RawPat where
+  | ident (name : String)
+  | wild
+  | tuple (elems : List RawPat)
+  | tupleStruct (segments : List String)
+      (elems : List RawPat)
+  | structPat (segments : List String)
+      (fields : List (String × RawPat))
+  | orPat (cases : List RawPat)
+  | paren (pat : RawPat)
+  | reference (pat : RawPat)
+  | typePat (pat : RawPat)
+  | other (kind : String)
+
+/-- How one local binding's type was derived; the mirror
+recomputes it from the origin inputs. `recorded` is the
+named fallback (corpus carries none, gated in Rust). -/
+inductive LocalOrigin where
+  | fixedU64
+  | declared (ty : RawTy)
+      (substTypes : List (String × TyRes))
+      (substConsts : List (String × Int))
+  | value (deriv : ValueTyDeriv) (derivPrefix : String)
+      (substTypes : List (String × TyRes))
+      (substConsts : List (String × Int))
+  | pattern (scrut : ValueTyDeriv) (pat : RawPat)
+      (derivPrefix : String)
+      (substTypes : List (String × TyRes))
+      (substConsts : List (String × Int))
+  | iterElem (deriv : ValueTyDeriv) (pat : RawPat)
+      (derivPrefix : String)
+      (substTypes : List (String × TyRes))
+      (substConsts : List (String × Int))
+  | param (arg : Option ValueTyDeriv)
+      (param : Option RawTy) (coerce : Bool)
+      (derivPrefix : String)
+      (substTypes : List (String × TyRes))
+      (substConsts : List (String × Int))
+  | previous
+  | previousKey (key : String)
+  | arrayUpgrade (deriv : ValueTyDeriv) (len : Nat)
+      (derivPrefix : String)
+      (substTypes : List (String × TyRes))
+      (substConsts : List (String × Int))
+  | recorded
+
+/-- One local-type binding event: a write to
+`local_tys[key]`, plus the simultaneous alias bind for a
+helper alias parameter. -/
+structure LocalEvent where
+  seq : Nat
+  pfx : String
+  name : String
+  key : String
+  ty : TyRes
+  origin : LocalOrigin
+  aliasKey : Option String
 
 /-- Cons-encoded struct fields as an association list. -/
 def tyFields : TyRes → List (String × TyRes)
@@ -2804,7 +2880,7 @@ first definition of its name. Lowered value types
 feeding generic inference are recomputed from derivation
 trees against the census/payloads, this inventory, the
 type environment, the ambient substitution, and the
-recorded local-type snapshot. -/
+local-type snapshot, itself replay-verified below. -/
 
 def helperParams (sig : RawHelperSig) :
     List (String × RawTy) :=
@@ -2936,7 +3012,16 @@ def helperRetTy (ctx : ValueCtx)
         (st, sc0)
       match sig.ret with
       | none => some .unit
-      | some ty => resolveTyTop ctx.env ctx.tenv st' sc' ty
+      | some ty =>
+          -- The call value type is the helper tail type,
+          -- whose declared return resolves without the
+          -- primitive-named inference bindings the ambient
+          -- substitution accumulates (a parameter spelled
+          -- `u32` binds that name in `infer_subst`; the
+          -- tail value keeps its declared width).
+          resolveTyTop ctx.env ctx.tenv
+            (st'.filter fun (n, _) => (intTyOf n).isNone)
+            sc' ty
 
 def isSelfPath : ValueTyDeriv → Bool
   | .path ["self"] _ => true
@@ -3071,6 +3156,15 @@ def valueMethodTy (ctx : ValueCtx)
         helperRetTy ctx st sc method
           (argTys.filterMap id) turbo
 
+/-- `merge_val` type rule: unit yields the other side,
+`Option<()>` yields the other option, otherwise the
+first (then / later-arm) type wins. -/
+def mergeTy : TyRes → TyRes → TyRes
+  | .unit, b => b
+  | a, .unit => a
+  | .option .unit, b => b
+  | a, _ => a
+
 /-- Lowered value type recomputed from its derivation
 tree. `none` is a shape outside the mirrored fragment
 (named refusal in the Rust lowering, or a derivation the
@@ -3116,11 +3210,31 @@ def typeOfDeriv (ctx : ValueCtx)
           else
             match ctx.env.worldConsts.lookup
                 (prev ++ "::" ++ last) with
-            | some e => typeOfRawConst ctx sc fuel e
+            | some e =>
+                match typeOfRawConst ctx sc fuel e with
+                | some t => some t
+                | none =>
+                    -- Associated const of struct/enum type
+                    -- (struct-literal value): the type is
+                    -- the qualifying type itself.
+                    if (ctx.tenv.structs.any
+                        fun d => d.name == prev) ||
+                        (ctx.tenv.enums.any
+                          fun d => d.name == prev) then
+                      resolveTyTop ctx.env ctx.tenv st sc
+                        (.path [prev] [])
+                    else none
             | none =>
                 match st.lookup prev with
                 | some t => some t
                 | none =>
+                    if (ctx.tenv.structs.any
+                        fun d => d.name == prev) ||
+                        (ctx.tenv.enums.any
+                          fun d => d.name == prev) then
+                      resolveTyTop ctx.env ctx.tenv st sc
+                        (.path [prev] [])
+                    else
                     match enumSiteName ctx.tenv last
                         (some prev) true with
                     | some ename =>
@@ -3148,7 +3262,8 @@ def typeOfDeriv (ctx : ValueCtx)
           match bt with
           | .struct _ fs => (tyFields fs).lookup member
           | .tuple elems =>
-              member.toNat?.bind fun i => (tyElems elems)[i]?
+              (tyElems elems)[member.toList.foldl
+                (fun acc c => acc * 10 + (c.toNat - 48)) 0]?
           | _ => none
   | fuel + 1, st, sc, .index base _idx =>
       match placeField base with
@@ -3156,8 +3271,8 @@ def typeOfDeriv (ctx : ValueCtx)
           match censusLookup ctx name with
           | some (f, payloads) =>
               match f.kind, payloads.head? with
-              | .state, some (.array elem _) => some elem
               | .batch, some p => some p
+              | _, some (.array elem _) => some elem
               | _, _ => none
           | none => none
       | none =>
@@ -3243,10 +3358,11 @@ def typeOfDeriv (ctx : ValueCtx)
             match lt, rt with
             | .bool, .bool => some .bool
             | .int wa sa ba, .int wb sb bb =>
-                let bits := ba || bb
-                let signed := if op == "Shl" || op == "Shr"
-                  then sa else !bits && (sa || sb)
-                some (.int (max wa wb) signed bits)
+                if op == "Shl" || op == "Shr" then some lt
+                else
+                  let bits := ba || bb
+                  let signed := !bits && (sa || sb)
+                  some (.int (max wa wb) signed bits)
             | _, _ => none
   | fuel + 1, st, sc, .unary op expr =>
       (typeOfDeriv ctx locals fuel st sc expr).bind fun t =>
@@ -3298,21 +3414,30 @@ def typeOfDeriv (ctx : ValueCtx)
         (typeOfDeriv ctx locals fuel st sc r).map fun t =>
           (t, r)
       let fakeSite : BodyTySite :=
-        ⟨"struct-literal", ty, st, sc, none, none, locals⟩
+        ⟨"struct-literal", ty, st, sc, none, none, locals, "", []⟩
       let (st', sc') := structSiteSubst ctx.tenv fakeSite
         name fieldTys restTy
       resolveTyTop ctx.env ctx.tenv st' sc' ty
   | fuel + 1, st, sc, .ifE thenBlock elseBranch =>
-      match elseBranch with
-      | some e => typeOfDeriv ctx locals fuel st sc e
-      | none =>
-          typeOfDeriv ctx locals fuel st sc
-            (.block thenBlock)
+      match typeOfDeriv ctx locals fuel st sc
+            (.block thenBlock),
+          elseBranch with
+      | some tt, some e =>
+          (typeOfDeriv ctx locals fuel st sc e).map
+            (mergeTy tt)
+      | some tt, none => some (mergeTy tt .unit)
+      | none, _ => none
   | fuel + 1, st, sc, .matchE arms =>
-      match derivItems arms with
-      | .arm body :: _ =>
-          typeOfDeriv ctx locals fuel st sc body
-      | _ => none
+      (derivItems arms).foldl
+        (fun acc arm =>
+          match arm, acc with
+          | .arm body, some prev =>
+              (typeOfDeriv ctx locals fuel st sc body).map
+                fun t => mergeTy t prev
+          | .arm body, none =>
+              typeOfDeriv ctx locals fuel st sc body
+          | _, _ => acc)
+        none
   | fuel + 1, st, sc, .block body =>
       match (derivItems body).getLast? with
       | some (.stmtExpr e) =>
@@ -3342,9 +3467,266 @@ def typeOfDerivTop (ctx : ValueCtx)
     (d : ValueTyDeriv) : Option TyRes :=
   typeOfDeriv ctx locals 100 st sc d
 
-def bodySiteOk (ctx : ValueCtx) (site : BodyTySite) : Bool :=
+
+/-! ## Local-snapshot trust closure
+
+A site's local-type snapshot is re-derived by replaying
+its dependency-closed binding events: each event's type is
+recomputed from its origin (declared shape resolution,
+value derivation against the replayed snapshot at the
+derivation prefix, pattern projection against the
+scrutinee derivation, parameter coercion, previous
+binding, array upgrade), then applied to the replay state
+(local types + aliases). The snapshot construction itself
+(prefix stripping, BTree key order, alias override in
+place or append) mirrors `locals_snapshot` exactly. -/
+
+def tyVariants : TyRes → List (String × List TyRes)
+  | .enum _ vs => variantList vs
+  | _ => []
+where
+  variantList : TyRes → List (String × List TyRes)
+    | .cons (.variant n elems) rest =>
+        (n, tyElems elems) :: variantList rest
+    | _ => []
+
+def listIndexOf {α : Type} [DecidableEq α] :
+    List α → α → Nat
+  | [], _ => 0
+  | x :: xs, y => if x == y then 0 else listIndexOf xs y + 1
+
+def listGet {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, n + 1 => listGet xs n
+
+/-- Pattern-bind projection (`pattern_match` /
+`bind_pattern`): the type bound to `bind` when matching
+`pat` against a scrutinee of type `scrutTy`, or `none`
+when the pattern binds no such name (bare `None` and bare
+unit-variant names are variant patterns, not bindings). -/
+def patternBindTy (tenv : TypeEnv) :
+    Nat → RawPat → TyRes → String → Option TyRes
+  | 0, _, _, _ => none
+  | _ + 1, .ident n, scrutTy, bind =>
+      if n != bind then none
+      else if n == "None" then
+        match scrutTy with
+        | .option _ => none
+        | _ => some scrutTy
+      else
+        match scrutTy with
+        | .enum _ _ =>
+            if (tyVariants scrutTy).any (fun (vn, _) => vn == n)
+            then none
+            else some scrutTy
+        | _ => some scrutTy
+  | fuel + 1, .tuple elems, scrutTy, bind =>
+      match scrutTy with
+      | .tuple ts =>
+          (elems.zip (tyElems ts)).foldl
+            (fun acc (pat, ty) =>
+              acc.or (patternBindTy tenv fuel pat ty bind))
+            none
+      | _ => none
+  | fuel + 1, .tupleStruct segments elems, scrutTy, bind =>
+      match segments.getLast? with
+      | some "Some" =>
+          match scrutTy, elems.head? with
+          | .option inner, some pat =>
+              patternBindTy tenv fuel pat inner bind
+          | _, _ => none
+      | some vname =>
+          match scrutTy with
+          | .enum _ _ =>
+              match (tyVariants scrutTy).find?
+                  (fun (vn, _) => vn == vname) with
+              | some (_, tys) =>
+                  (elems.zip tys).foldl
+                    (fun acc (pat, ty) =>
+                      acc.or
+                        (patternBindTy tenv fuel pat ty bind))
+                    none
+              | none => none
+          | .tuple ts =>
+              (elems.zip (tyElems ts)).foldl
+                (fun acc (pat, ty) =>
+                  acc.or (patternBindTy tenv fuel pat ty bind))
+                none
+          | _ => none
+      | none => none
+  | fuel + 1, .structPat segments fields, scrutTy, bind =>
+      match scrutTy with
+      | .enum ename _ =>
+          match segments.getLast? with
+          | some vname =>
+              let variants := tyVariants scrutTy
+              let vi := listIndexOf (variants.map Prod.fst) vname
+              let tys := ((variants.find?
+                (fun (vn, _) => vn == vname)).map
+                Prod.snd).getD []
+              let fnames := (((selectedEnums tenv).find?
+                (fun d => d.name == ename)).map
+                (fun d => (listGet d.variantFields vi).getD
+                  [])).getD []
+              fields.foldl
+                (fun acc (fname, pat) =>
+                  let j := listIndexOf fnames (some fname)
+                  let ty := (listGet tys j).getD .unit
+                  acc.or (patternBindTy tenv fuel pat ty bind))
+                none
+          | none => none
+      | .struct _ _ =>
+          fields.foldl
+            (fun acc (fname, pat) =>
+              let ty := ((tyFields scrutTy).lookup
+                fname).getD .unit
+              acc.or (patternBindTy tenv fuel pat ty bind))
+            none
+      | _ => none
+  | fuel + 1, .orPat cases, scrutTy, bind =>
+      cases.foldl
+        (fun acc pat =>
+          acc.or (patternBindTy tenv fuel pat scrutTy bind))
+        none
+  | fuel + 1, .paren pat, scrutTy, bind =>
+      patternBindTy tenv fuel pat scrutTy bind
+  | fuel + 1, .reference pat, scrutTy, bind =>
+      patternBindTy tenv fuel pat scrutTy bind
+  | fuel + 1, .typePat pat, scrutTy, bind =>
+      patternBindTy tenv fuel pat scrutTy bind
+  | _ + 1, _, _, _ => none
+
+structure LocalState where
+  locals : List (String × TyRes)
+  aliases : List (String × String)
+
+@[reducible]
+def assocSet {α : Type} :
+    List (String × α) → String → α →
+      List (String × α)
+  | [], k, v => [(k, v)]
+  | (n, old) :: xs, k, v =>
+      if n == k then (k, v) :: xs
+      else (n, old) :: assocSet xs k v
+
+/-- `locals_snapshot` mirror: BTree key order, prefix
+stripping (empty remainder dropped, first name wins),
+then alias override in place or append in alias key
+order, reading the target's current type. -/
+@[reducible]
+def snapshotOfState (st : LocalState) (pfx : String) :
+    List (String × TyRes) :=
+  let sortedLocals :=
+    sortBy (fun a b => a.1 <= b.1) st.locals
+  let entries := sortedLocals.foldl
+    (fun acc (k, t) =>
+      match stripPrefix pfx k with
+      | some name =>
+          if name != "" &&
+              !(acc.any (fun (n, _) => n == name)) then
+            acc ++ [(name, t)]
+          else acc
+      | none => acc)
+    []
+  let sortedAliases :=
+    sortBy (fun a b => a.1 <= b.1) st.aliases
+  sortedAliases.foldl
+    (fun acc (mangled, target) =>
+      match stripPrefix pfx mangled,
+          st.locals.lookup target with
+      | some name, some t =>
+          if acc.any (fun (n, _) => n == name) then
+            acc.map (fun (n, old) =>
+              if n == name then (n, t) else (n, old))
+          else acc ++ [(name, t)]
+      | _, _ => acc)
+    entries
+
+def isScalarTy : TyRes → Bool
+  | .bool => true
+  | .int _ _ _ => true
+  | _ => false
+
+/-- Recompute one binding event's type from its origin
+against the replay state before the event. -/
+@[reducible]
+def localOriginTy (ctx : ValueCtx) (st : LocalState)
+    (ev : LocalEvent) : Option TyRes :=
+  match ev.origin with
+  | .fixedU64 => some (.int 64 false false)
+  | .declared ty substTypes substConsts =>
+      resolveTyTop ctx.env ctx.tenv substTypes substConsts ty
+  | .value deriv derivPrefix substTypes substConsts =>
+      typeOfDerivTop ctx (snapshotOfState st derivPrefix)
+        substTypes substConsts deriv
+  | .pattern scrut pat derivPrefix substTypes substConsts =>
+      (typeOfDerivTop ctx (snapshotOfState st derivPrefix)
+        substTypes substConsts scrut).bind fun scrutTy =>
+        patternBindTy ctx.tenv 100 pat scrutTy ev.name
+  | .iterElem deriv pat derivPrefix substTypes substConsts =>
+      (typeOfDerivTop ctx (snapshotOfState st derivPrefix)
+        substTypes substConsts deriv).bind fun arrTy =>
+        match arrTy with
+        | .array elem _ =>
+            patternBindTy ctx.tenv 100 pat elem ev.name
+        | _ => none
+  | .param arg param coerce derivPrefix substTypes
+      substConsts =>
+      let argTy := arg.bind fun deriv =>
+        typeOfDerivTop ctx (snapshotOfState st derivPrefix)
+          substTypes substConsts deriv
+      let paramTy := param.bind fun ty =>
+        resolveTyTop ctx.env ctx.tenv substTypes
+          substConsts ty
+      match arg, argTy, paramTy with
+      | some _, some argT, some paramT =>
+          if coerce && isScalarTy argT && isScalarTy paramT then
+            some paramT
+          else some argT
+      | some _, some argT, none => some argT
+      | none, _, _ => some (paramTy.getD .unit)
+      | _, _, _ => none
+  | .previous => st.locals.lookup ev.key
+  | .previousKey k => st.locals.lookup k
+  | .arrayUpgrade deriv len derivPrefix substTypes
+      substConsts =>
+      (typeOfDerivTop ctx (snapshotOfState st derivPrefix)
+        substTypes substConsts deriv).map fun elem =>
+        .array elem len
+  | .recorded => some ev.ty
+
+/-- Replay a site's provenance events from the shared
+table (sequence order, every origin recomputed) and
+check the derived snapshot equals the recorded one. -/
+@[reducible]
+def localSnapshotOk (ctx : ValueCtx)
+    (table : List LocalEvent) (seqs : List Nat)
+    (pfx : String) (locals : List (String × TyRes)) :
+    Bool :=
+  let evs := seqs.filterMap fun seq =>
+    table.find? (fun e => e.seq == seq)
+  evs.length == seqs.length &&
+  (let (ok, _, st) := evs.foldl
+      (fun (acc : Bool × Nat × LocalState) ev =>
+        let (ok, lastSeq, st) := acc
+        let ok := ok && lastSeq < ev.seq + 1 &&
+          (localOriginTy ctx st ev == some ev.ty)
+        let st : LocalState :=
+          ⟨assocSet st.locals ev.key ev.ty,
+           match ev.aliasKey with
+           | some aliasKey =>
+               assocSet st.aliases aliasKey ev.key
+           | none => st.aliases⟩
+        (ok, ev.seq + 1, st))
+      (true, 0, ⟨[], []⟩)
+   ok && snapshotOfState st pfx == locals)
+
+def bodySiteOk (ctx : ValueCtx) (table : List LocalEvent) (site : BodyTySite) : Bool :=
   let env := ctx.env
   let tenv := ctx.tenv
+  localSnapshotOk ctx table site.localsProvenance
+      site.localsPrefix site.locals &&
   match site.infer with
   | some (.struct name fields rest) =>
       site.kind == "struct-literal" &&
@@ -3412,13 +3794,16 @@ def helperCoerceOk (env : ConstEnv) (tenv : TypeEnv)
       helperCoerceOk env tenv st sc args [] rest
   | _, _, _ => false
 
-def helperSiteOk (ctx : ValueCtx) (site : HelperTySite) :
+def helperSiteOk (ctx : ValueCtx) (table : List LocalEvent)
+    (site : HelperTySite) :
     Bool :=
   let env := ctx.env
   let tenv := ctx.tenv
   let sc0 := site.turboConsts ++ site.substConsts
   let (aliasOk, st, sc) := helperArgsGo env tenv site.args
     site.params site.substTypes sc0
+  localSnapshotOk ctx table site.localsProvenance
+      site.localsPrefix site.locals &&
   helperSiteSigOk ctx.sigs site &&
   site.args.all (fun a => match a with
     | .val t d =>
@@ -3457,7 +3842,8 @@ def checkRaw (env : ConstEnv) (tenv : TypeEnv)
     (renames : List RawRename)
     (bodySites : List BodyTySite)
     (helperSites : List HelperTySite)
-    (rawHelperSigs : List RawHelperSig) : Bool :=
+    (rawHelperSigs : List RawHelperSig)
+    (localEvents : List LocalEvent) : Bool :=
   let ctx : ValueCtx :=
     ⟨env, tenv, fields, payloads, rawHelperSigs⟩
   (rawFields.mapM (classifyField env) == some fields) &&
@@ -3476,8 +3862,8 @@ def checkRaw (env : ConstEnv) (tenv : TypeEnv)
   helperClosureOk methods helpers allHelpers &&
   helperSigsOk rawHelperSigs allHelpers &&
   renamesOk hierarchy fields methods renames &&
-  bodySites.all (bodySiteOk ctx) &&
-  helperSites.all (helperSiteOk ctx) &&
+  bodySites.all (bodySiteOk ctx localEvents) &&
+  helperSites.all (helperSiteOk ctx localEvents) &&
   (match hierarchy with
    | none =>
        binds.isEmpty && forwarded.isEmpty &&
@@ -3591,7 +3977,7 @@ def fixtureTypeEnv : TypeEnv where
       [none, some (.tuple [])], []⟩]
   enums := [
     ⟨"State", [], [("Idle", []), ("Run", [.path ["u8"] []]) ],
-      [], []⟩]
+      [[], [none]], [], []⟩]
   interfaces := [
     ⟨"QueueIfc", ["T"],
       [("enq", [.path ["T"] []], .tuple []),
@@ -3836,8 +4222,60 @@ theorem rename_tokens_decisions :
         none, none, .nil, .nil, none, none, none, none,
         none, none⟩] := by decide
 
+/-- Fixture binding events: `bv : Bits<8>` and `xv : u16`
+declared, determining the fixture sites' snapshots. -/
+def fixtureLocalEvents : List LocalEvent := [
+  ⟨0, "", "bv", "bv", .int 8 false true,
+    .declared (.path ["Bits"] [.constArg (.lit "int" "8")])
+      [] [], none⟩,
+  ⟨1, "", "xv", "xv", .int 16 false false,
+    .declared (.path ["u16"] []) [] [], none⟩]
+
+
+/-- Local-snapshot replay decisions: declared, value,
+pattern (Some projection), previous-key alias override
+replay to the recorded snapshot; a mutated origin type, a
+mutated snapshot entry, out-of-order provenance, and a
+dangling sequence index all refuse. -/
+theorem local_snapshot_decisions :
+    (let evs : List LocalEvent := fixtureLocalEvents ++ [
+      ⟨2, "", "y", "y", .int 8 false true,
+        .value (.path ["bv"] none) "" [] [], none⟩,
+      ⟨3, "", "ov", "ov", .option (.int 8 false true),
+        .declared (.path ["Option"]
+          [.typeArg (.path ["Bits"]
+            [.constArg (.lit "int" "8")])]) [] [], none⟩,
+      ⟨4, "", "z", "z", .int 8 false true,
+        .pattern (.path ["ov"] none)
+          (.tupleStruct ["Some"] [.ident "z"]) "" [] [],
+        none⟩,
+      ⟨5, "h::", "a", "bv", .int 8 false true,
+        .previousKey "bv", some "h::a"⟩]
+     localSnapshotOk fixtureValueCtx evs [0, 1, 2, 3, 4] ""
+        [("bv", .int 8 false true), ("ov",
+          .option (.int 8 false true)),
+         ("xv", .int 16 false false),
+         ("y", .int 8 false true),
+         ("z", .int 8 false true)] &&
+     localSnapshotOk fixtureValueCtx evs [0, 5] "h::"
+        [("a", .int 8 false true)] &&
+     !localSnapshotOk fixtureValueCtx evs [0, 1, 2] ""
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false),
+         ("y", .int 16 false false)] &&
+     !localSnapshotOk fixtureValueCtx
+        [⟨0, "", "bv", "bv", .int 8 false true,
+          .declared (.path ["u8"] []) [] [], none⟩]
+        [0] "" [("bv", .int 8 false true)] &&
+     !localSnapshotOk fixtureValueCtx evs [1, 0] ""
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false)] &&
+     !localSnapshotOk fixtureValueCtx evs [0, 99] ""
+        [("bv", .int 8 false true)]) = true := by
+  decide
+
 theorem body_site_decisions :
-    bodySiteOk fixtureValueCtx
+    bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"struct-literal", .path ["Wrap"] [], [], [],
         some (.struct "Wrap"
           (.cons (.field "v" (.int 8 false true))
@@ -3847,8 +4285,8 @@ theorem body_site_decisions :
            ("x", .int 16 false false, .path ["xv"] none)]
           none),
         [("bv", .int 8 false true),
-         ("xv", .int 16 false false)]⟩ &&
-    !bodySiteOk fixtureValueCtx
+         ("xv", .int 16 false false)], "", [0, 1]⟩ &&
+    !bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"struct-literal", .path ["Wrap"] [], [], [],
         some (.struct "Wrap"
           (.cons (.field "v" (.int 8 false true))
@@ -3858,10 +4296,10 @@ theorem body_site_decisions :
            ("x", .int 16 false false, .path ["xv"] none)]
           none),
         [("bv", .int 8 false true),
-         ("xv", .int 16 false false)]⟩ &&
+         ("xv", .int 16 false false)], "", [0, 1]⟩ &&
     -- Value-type mutation: recorded field type disagrees
     -- with the derivation tree (bv is Bits<8>, not u16).
-    !bodySiteOk fixtureValueCtx
+    !bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"struct-literal", .path ["Wrap"] [], [], [],
         some (.struct "Wrap"
           (.cons (.field "v" (.int 8 false true))
@@ -3871,37 +4309,37 @@ theorem body_site_decisions :
            ("x", .int 16 false false, .path ["xv"] none)]
           none),
         [("bv", .int 8 false true),
-         ("xv", .int 16 false false)]⟩ &&
-    bodySiteOk fixtureValueCtx
+         ("xv", .int 16 false false)], "", [0, 1]⟩ &&
+    bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"cast",
         .path ["Bits"] [.typeArg (.path ["MAX"] [])], [], [],
-        some (.int 4 false true), none, []⟩ &&
-    bodySiteOk fixtureValueCtx
+        some (.int 4 false true), none, [], "", []⟩ &&
+    bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"enum-unit", .path ["State"] [], [], [],
         some (.enum "State"
           (.cons (.variant "Idle" .nil)
             (.cons (.variant "Run"
               (.cons (.int 8 false false) .nil)) .nil))),
-        some (.enum "Idle" none true), []⟩ &&
-    !bodySiteOk fixtureValueCtx
+        some (.enum "Idle" none true), [], "", []⟩ &&
+    !bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"enum-unit", .path ["State"] [], [], [],
         some (.enum "State"
           (.cons (.variant "Idle" .nil)
             (.cons (.variant "Run"
               (.cons (.int 8 false false) .nil)) .nil))),
-        some (.enum "Run" none true), []⟩ &&
-    bodySiteOk fixtureValueCtx
+        some (.enum "Run" none true), [], "", []⟩ &&
+    bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"assoc-const", .path ["T"] [], [], [],
-        some (.int 64 false false), none, []⟩ &&
-    bodySiteOk fixtureValueCtx
+        some (.int 64 false false), none, [], "", []⟩ &&
+    bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"let-ascription", .path ["Mystery"] [], [], [],
-        none, none, []⟩ &&
-    !bodySiteOk fixtureValueCtx
+        none, none, [], "", []⟩ &&
+    !bodySiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"let-ascription", .path ["Mystery"] [], [], [],
-        some .bool, none, []⟩ := by decide
+        some .bool, none, [], "", []⟩ := by decide
 
 theorem helper_site_decisions :
-    helperSiteOk fixtureValueCtx
+    helperSiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"h",
         [.path ["Bits"] [.typeArg (.path ["W"] [])],
          .path ["T"] [],
@@ -3915,7 +4353,7 @@ theorem helper_site_decisions :
         [some (some (.int 8 false true)),
          some (some (.int 16 false false)), none],
         [("bv", .int 8 false true),
-         ("xv", .int 16 false false)]⟩ &&
+         ("xv", .int 16 false false)], "", [0, 1]⟩ &&
     -- Signature transcription: inventory re-derives
     -- all_helpers; a site whose params disagree with the
     -- first definition refuses.
@@ -3925,8 +4363,8 @@ theorem helper_site_decisions :
       [("h", ["a", "b"]), ("widen", ["x"])] &&
     !helperSiteSigOk fixtureValueCtx.sigs
       ⟨"h", [.path ["u8"] []], some (.path ["T"] []),
-        [], [], [], [], none, [], []⟩ &&
-    !helperSiteOk fixtureValueCtx
+        [], [], [], [], none, [], [], "", []⟩ &&
+    !helperSiteOk fixtureValueCtx fixtureLocalEvents
       ⟨"h",
         [.path ["Bits"] [.typeArg (.path ["W"] [])],
          .path ["T"] [],
@@ -3940,7 +4378,7 @@ theorem helper_site_decisions :
         [some (some (.int 8 false true)),
          some (some (.int 16 false false)), none],
         [("bv", .int 8 false true),
-         ("xv", .int 16 false false)]⟩ := by decide
+         ("xv", .int 16 false false)], "", [0, 1]⟩ := by decide
 
 /-- Batch capacity through the uppercase const shape and a
 world const: `PendingBatch<u8, CAP2>` caps at 5. -/

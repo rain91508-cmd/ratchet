@@ -56,6 +56,8 @@ fn tier3_scanner_corpus_reconciles() {
     let mut touches = 0usize;
     let (mut renames, mut body_sites, mut helper_sites,
          mut raw_sigs, mut deriv_inputs) = (0, 0, 0, 0, 0);
+    let (mut prov_refs, mut local_events, mut snapshot_entries,
+         mut max_prov) = (0, 0, 0, 0);
     for entry in STDLIB_CORPUS {
         let enc = encode_corpus_entry(entry)
             .unwrap_or_else(|e| panic!("{}: encode refused: {e}", entry.name));
@@ -89,6 +91,36 @@ fn tier3_scanner_corpus_reconciles() {
                 entry.name
             );
         }
+        // Local-snapshot provenance: every site reference
+        // resolves in the shared table, no recorded fallback
+        // origin anywhere in the corpus.
+        for ev in &d.local_events {
+            assert!(
+                !matches!(ev.origin,
+                    ratchet_formal::LocalOrigin::Recorded),
+                "{}: recorded local origin for {}",
+                entry.name, ev.name
+            );
+        }
+        local_events += d.local_events.len();
+        for site in &d.body_sites {
+            prov_refs += site.locals_provenance.len();
+            snapshot_entries += site.locals.len();
+            max_prov = max_prov.max(site.locals_provenance.len());
+            for seq in &site.locals_provenance {
+                assert!(d.local_events.iter().any(|e| e.seq == *seq),
+                    "{}: dangling provenance seq {seq}", entry.name);
+            }
+        }
+        for site in &d.helper_sites {
+            prov_refs += site.locals_provenance.len();
+            snapshot_entries += site.locals.len();
+            max_prov = max_prov.max(site.locals_provenance.len());
+            for seq in &site.locals_provenance {
+                assert!(d.local_events.iter().any(|e| e.seq == *seq),
+                    "{}: dangling provenance seq {seq}", entry.name);
+            }
+        }
         renames += d.renames.len();
         body_sites += d.body_sites.len();
         helper_sites += d.helper_sites.len();
@@ -120,6 +152,12 @@ fn tier3_scanner_corpus_reconciles() {
         "trust inputs: {renames} renames, {body_sites} body \
          sites, {helper_sites} helper sites, {raw_sigs} raw \
          helper sigs, {deriv_inputs} value derivations"
+    );
+    println!(
+        "local snapshots: {prov_refs} provenance refs, \
+         {local_events} unique binding events, \
+         {snapshot_entries} snapshot entries, max {max_prov} \
+         events per site, 0 recorded origins"
     );
     println!(
         "scanner corpus: {encoded} components, {actions} actions, \

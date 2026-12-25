@@ -10,8 +10,10 @@
 //! abstract ASTs, rendering predicates, method metadata,
 //! helper closure selection, field payload / signature type
 //! resolution, hierarchy bind resolution, subcomponent
-//! token renaming, and body-local / helper type-resolution
-//! sites from the raw shapes.
+//! token renaming, body-local / helper type-resolution
+//! sites, and each site local-type snapshot (replayed from
+//! its dependency-closed binding provenance table) from
+//! the raw shapes.
 //! Byte-compared against regeneration in the suite
 //! (`tests/tier3_scanner.rs`); refused entries are named in
 //! the registry, never omitted silently.
@@ -22,7 +24,7 @@ use crate::encode::{
     RawAttr, RawConstructStmt, RawEnumDef, RawExpr, RawFieldDecl,
     RawGenericArg, RawHierarchy, RawInterfaceDef, RawMethodBody,
     RawHelperSig, RawRename, RawStructDef, RawToken, RawType,
-    ScanAction, ValueTyDeriv,
+    ScanAction, ValueTyDeriv, RawPat, LocalOrigin, LocalEvent,
     ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst, ScanSummary,
     ScannerDerivation, TyRes,
 };
@@ -675,7 +677,7 @@ fn raw_struct_def(d: &RawStructDef) -> String {
 fn raw_enum_def(d: &RawEnumDef) -> String {
     let (td, cd) = raw_defaults(&d.type_defaults, &d.const_defaults);
     format!(
-        "⟨{}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}⟩",
         q(&d.name),
         pairs_str(&d.params),
         list(
@@ -686,6 +688,12 @@ fn raw_enum_def(d: &RawEnumDef) -> String {
                     q(n),
                     list(ts.iter().map(raw_type).collect())
                 ))
+                .collect()
+        ),
+        list(
+            d.variant_fields
+                .iter()
+                .map(|fs| list(fs.iter().map(opt_str).collect()))
                 .collect()
         ),
         td,
@@ -973,16 +981,163 @@ fn body_infer(v: &Option<BodyInfer>) -> String {
     }
 }
 
-fn body_site(site: &BodyTySite) -> String {
+fn raw_pat(p: &RawPat) -> String {
+    match p {
+        RawPat::Ident(n) => format!("(.ident {})", q(n)),
+        RawPat::Wild => ".wild".into(),
+        RawPat::Tuple(es) => format!(
+            "(.tuple {})",
+            list(es.iter().map(raw_pat).collect())
+        ),
+        RawPat::TupleStruct { segments, elems } => format!(
+            "(.tupleStruct {} {})",
+            list(segments.iter().map(|seg| q(seg)).collect()),
+            list(elems.iter().map(raw_pat).collect())
+        ),
+        RawPat::Struct { segments, fields } => format!(
+            "(.structPat {} {})",
+            list(segments.iter().map(|seg| q(seg)).collect()),
+            list(
+                fields
+                    .iter()
+                    .map(|(n, f)| format!("({}, {})", q(n), raw_pat(f)))
+                    .collect()
+            )
+        ),
+        RawPat::Or(cs) => format!(
+            "(.orPat {})",
+            list(cs.iter().map(raw_pat).collect())
+        ),
+        RawPat::Paren(e) => format!("(.paren {})", raw_pat(e)),
+        RawPat::Reference(e) => {
+            format!("(.reference {})", raw_pat(e))
+        }
+        RawPat::Type(e) => format!("(.typePat {})", raw_pat(e)),
+        RawPat::Other(k) => format!("(.other {})", q(k)),
+    }
+}
+
+fn local_origin(o: &LocalOrigin) -> String {
+    match o {
+        LocalOrigin::FixedU64 => ".fixedU64".into(),
+        LocalOrigin::Declared {
+            ty,
+            subst_types: st,
+            subst_consts: sc,
+        } => format!(
+            "(.declared {} {} {})",
+            raw_type(ty),
+            subst_types(st),
+            int_pairs(sc)
+        ),
+        LocalOrigin::Value {
+            deriv: d,
+            deriv_prefix,
+            subst_types: st,
+            subst_consts: sc,
+        } => format!(
+            "(.value {} {} {} {})",
+            deriv(d),
+            q(deriv_prefix),
+            subst_types(st),
+            int_pairs(sc)
+        ),
+        LocalOrigin::Pattern {
+            scrut,
+            pat,
+            deriv_prefix,
+            subst_types: st,
+            subst_consts: sc,
+        } => format!(
+            "(.pattern {} {} {} {} {})",
+            deriv(scrut),
+            raw_pat(pat),
+            q(deriv_prefix),
+            subst_types(st),
+            int_pairs(sc)
+        ),
+        LocalOrigin::IterElem {
+            deriv: d,
+            pat,
+            deriv_prefix,
+            subst_types: st,
+            subst_consts: sc,
+        } => format!(
+            "(.iterElem {} {} {} {} {})",
+            deriv(d),
+            raw_pat(pat),
+            q(deriv_prefix),
+            subst_types(st),
+            int_pairs(sc)
+        ),
+        LocalOrigin::Param {
+            arg,
+            param,
+            coerce,
+            deriv_prefix,
+            subst_types: st,
+            subst_consts: sc,
+        } => format!(
+            "(.param {} {} {coerce} {} {} {})",
+            match arg {
+                Some(d) => format!("(some {})", deriv(d)),
+                None => "none".into(),
+            },
+            opt_raw_type(param),
+            q(deriv_prefix),
+            subst_types(st),
+            int_pairs(sc)
+        ),
+        LocalOrigin::Previous => ".previous".into(),
+        LocalOrigin::PreviousKey(k) => {
+            format!("(.previousKey {})", q(k))
+        }
+        LocalOrigin::ArrayUpgrade {
+            deriv: d,
+            len,
+            deriv_prefix,
+            subst_types: st,
+            subst_consts: sc,
+        } => format!(
+            "(.arrayUpgrade {} {len} {} {} {})",
+            deriv(d),
+            q(deriv_prefix),
+            subst_types(st),
+            int_pairs(sc)
+        ),
+        LocalOrigin::Recorded => ".recorded".into(),
+    }
+}
+
+fn local_event(e: &LocalEvent) -> String {
     format!(
         "⟨{}, {}, {}, {}, {}, {}, {}⟩",
+        e.seq,
+        q(&e.prefix),
+        q(&e.name),
+        q(&e.key),
+        ty_res(&e.ty),
+        local_origin(&e.origin),
+        opt_str(&e.alias_key)
+    )
+}
+
+fn provenance(seqs: &[usize]) -> String {
+    list(seqs.iter().map(|n| n.to_string()).collect())
+}
+
+fn body_site(site: &BodyTySite) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
         q(&site.kind),
         raw_type(&site.ty),
         subst_types(&site.subst_types),
         int_pairs(&site.subst_consts),
         opt_ty_res(&site.resolved),
         body_infer(&site.infer),
-        subst_types(&site.locals)
+        subst_types(&site.locals),
+        q(&site.locals_prefix),
+        provenance(&site.locals_provenance)
     )
 }
 
@@ -998,7 +1153,7 @@ fn helper_arg(a: &HelperArg) -> String {
 
 fn helper_site(site: &HelperTySite) -> String {
     format!(
-        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
         q(&site.name),
         list(site.params.iter().map(raw_type).collect()),
         opt_raw_type(&site.ret),
@@ -1018,7 +1173,9 @@ fn helper_site(site: &HelperTySite) -> String {
                 })
                 .collect()
         ),
-        subst_types(&site.locals)
+        subst_types(&site.locals),
+        q(&site.locals_prefix),
+        provenance(&site.locals_provenance)
     )
 }
 
@@ -1197,13 +1354,18 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "def {name}_localEvents : List LocalEvent := {}",
+        list(d.local_events.iter().map(local_event).collect())
+    );
+    let _ = writeln!(
+        out,
         "theorem {name}_census : checkRaw {name}_constEnv \
          {name}_typeEnv {name}_rawFields {name}_fields \
          {name}_payloads {name}_rawBodies {name}_methods \
          {name}_rawHelpers {name}_helpers {name}_allHelpers \
          {name}_hierarchy {name}_binds {name}_forwarded \
          {name}_renames {name}_bodySites {name}_helperSites \
-         {name}_rawHelperSigs = true := by decide"
+         {name}_rawHelperSigs {name}_localEvents = true := by decide"
     );
 }
 

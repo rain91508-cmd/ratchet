@@ -33,7 +33,8 @@ pub use encode::{
     RawGenericArg, RawHelperBody, RawMethodBody, RawToken, RawType, TyRes,
     RawStructDef, RawEnumDef, RawInterfaceDef, RawHierarchy, RawConstructStmt,
     RawRename, BodyInfer, BodyTySite, HelperArg, HelperTySite,
-    RawHelperSig, RawHelperInput, ValueTyDeriv,
+    RawHelperSig, RawHelperInput, ValueTyDeriv, RawPat, LocalOrigin, LocalEvent,
+    transcription_details,
 };
 pub use prop::Prop;
 pub use smt::{
