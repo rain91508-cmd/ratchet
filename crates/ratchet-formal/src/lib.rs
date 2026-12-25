@@ -19,12 +19,14 @@ pub mod sv;
 pub mod smt;
 pub mod ts;
 pub mod lean_corpus;
+pub mod lean_scanner;
 pub mod vcgen;
 
 pub use contract::Contract;
 pub use encode::{
     encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, MethodSummary,
-    ScheduleAction, ScheduleDag,
+    ScheduleAction, ScheduleDag, CensusField, ScanAction, ScanExprAst, ScanHelper,
+    ScanMethod, ScanStmtAst, ScanSummary, ScanTouch, ScannerDerivation,
 };
 pub use prop::Prop;
 pub use smt::{

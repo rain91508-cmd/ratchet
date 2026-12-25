@@ -1,0 +1,19 @@
+import RatchetFormalLean.Scanner
+
+set_option maxHeartbeats 1000000
+set_option maxRecDepth 10000
+namespace RatchetFormalLean.ScannerCorpus
+
+open RatchetFormalLean.Scanner
+
+/-! SpillRegisterCL: fields=6 methods=5 helpers=0 actions=3 edges=0 -/
+def SpillRegisterCL_fields : List CensusField := [⟨"a_data", .state, none, none, none⟩, ⟨"a_valid", .state, none, none, none⟩, ⟨"b_data", .state, none, none, none⟩, ⟨"b_valid", .state, none, none, none⟩, ⟨"in_req", .pending, (some .pipe), none, none⟩, ⟨"taken", .pending, none, none, none⟩]
+def SpillRegisterCL_methods : List Method := [⟨"construct", .plain, none, false, none, false, .noneE, (.cons (.stmtExpr (.call (some "cl_new") .nil)) .nil)⟩, ⟨"enq", .callee, (some .pipe), false, none, true, (.someE (.binary false (.unary false (.field (.path "self" true) "a_valid")) (.unary false (.field (.path "self" true) "b_valid")))), (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "in_req") (.cons (.path "msg" true) .nil))) .nil)⟩, ⟨"deq", .callee, none, false, none, true, (.someE (.binary false (.field (.path "self" true) "a_valid") (.unary false (.methodCall "valid" (.field (.path "self" true) "taken") .nil)))), (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "taken") (.cons (.tuple .nil) .nil))) (.cons (.stmtExpr (.methodCall "get" (.field (.path "self" true) "a_data") .nil)) .nil))⟩, ⟨"peek", .callee, none, false, none, true, (.someE (.field (.path "self" true) "a_valid")), (.cons (.stmtExpr (.methodCall "get" (.field (.path "self" true) "a_data") .nil)) .nil)⟩, ⟨"up_state", .commit, none, false, none, true, .noneE, (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "taken") .nil) (.cons (.stmtExpr (.methodCall "consume" (.field (.path "self" true) "taken") .nil)) (.cons (.stmtExpr (.ifE (.field (.path "self" true) "b_valid") (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "a_data") (.cons (.methodCall "get" (.field (.path "self" true) "b_data") .nil) .nil))) (.cons (.stmtExpr (.assign (.field (.path "self" true) "b_valid") .other)) .nil)) (.someE (.block (.cons (.stmtExpr (.assign (.field (.path "self" true) "a_valid") .other)) .nil))))) .nil)) .noneE)) (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "in_req") .nil) (.cons (.stmtLocal (.someE (.methodCall "consume" (.field (.path "self" true) "in_req") .nil)) .noneE) (.cons (.stmtExpr (.ifE (.unary false (.field (.path "self" true) "a_valid")) (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "a_data") (.cons (.path "v" true) .nil))) (.cons (.stmtExpr (.assign (.field (.path "self" true) "a_valid") .other)) .nil)) (.someE (.block (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "b_data") (.cons (.path "v" true) .nil))) (.cons (.stmtExpr (.assign (.field (.path "self" true) "b_valid") .other)) .nil)))))) .nil)) .noneE)) .nil))⟩]
+def SpillRegisterCL_helpers : List Helper := []
+def SpillRegisterCL_binds : List (String × String) := []
+def SpillRegisterCL_actions : List ActionInput := [⟨"enq", "testbench(SpillRegisterCL.enq)", .callee, none, 0⟩, ⟨"deq", "testbench(SpillRegisterCL.deq)", .callee, none, 0⟩, ⟨"peek", "testbench(SpillRegisterCL.peek)", .callee, none, 0⟩]
+def SpillRegisterCL_orderBefore : List (String × String) := []
+def SpillRegisterCL_expected : Derivation := ⟨[⟨[⟨"in_req", .whole, .set⟩], ["a_valid", "b_valid"], []⟩, ⟨[⟨"taken", .whole, .validTest⟩, ⟨"taken", .whole, .set⟩], ["a_data", "a_valid"], []⟩, ⟨[], ["a_data", "a_valid"], []⟩], [("in_req", .pipe)], [], [1, 0, 2]⟩
+theorem SpillRegisterCL_derive : deriveAll SpillRegisterCL_fields SpillRegisterCL_methods SpillRegisterCL_helpers SpillRegisterCL_binds SpillRegisterCL_actions SpillRegisterCL_orderBefore = some SpillRegisterCL_expected := by decide
+
+end RatchetFormalLean.ScannerCorpus

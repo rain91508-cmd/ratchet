@@ -1,0 +1,19 @@
+import RatchetFormalLean.Scanner
+
+set_option maxHeartbeats 1000000
+set_option maxRecDepth 10000
+namespace RatchetFormalLean.ScannerCorpus
+
+open RatchetFormalLean.Scanner
+
+/-! DecodeCL: fields=7 methods=2 helpers=0 actions=1 edges=0 -/
+def DecodeCL_fields : List CensusField := [⟨"held", .pending, none, none, none⟩, ⟨"forwarded", .state, none, none, none⟩, ⟨"forwarded_next", .next, none, none, none⟩, ⟨"stall_cycles", .state, none, none, none⟩, ⟨"stall_cycles_next", .next, none, none, none⟩, ⟨"deq_in", .caller, none, none, none⟩, ⟨"send", .caller, none, none, none⟩]
+def DecodeCL_methods : List Method := [⟨"construct", .plain, none, false, none, false, .noneE, (.cons (.stmtExpr (.call (some "cl_new") .nil)) .nil)⟩, ⟨"up_decode", .once, none, false, none, true, .noneE, (.cons (.stmtLocal (.someE (.path "None" true)) .noneE) (.cons (.stmtLocal (.someE .other) .noneE) (.cons (.stmtExpr (.ifE (.methodCall "valid" (.field (.path "self" true) "held") .nil) (.cons (.stmtExpr (.assign (.path "fwd" true) (.call (some "Some") (.cons (.methodCall "peek" (.field (.path "self" true) "held") .nil) .nil)))) (.cons (.stmtExpr (.assign (.path "from_held" true) .other)) .nil)) (.someE (.block (.cons (.stmtExpr (.matchE (.methodCall "try_call" (.field (.path "self" true) "deq_in") (.cons (.tuple .nil) .nil)) (.cons (.arm "tuple-struct:Some" .noneE (.block (.cons (.stmtLocal (.someE (.matchE (.field (.field (.path "p" true) "instr") "op") (.cons (.arm "path:Div" .noneE (.path "DIV_LATENCY" true)) (.cons (.arm "wild" .noneE (.litInt 1)) .nil)))) .noneE) (.cons (.stmtExpr (.assign (.path "fwd" true) (.call (some "Some") (.cons (.structE (.cons (.field (.path "p" true) "pc") (.cons (.field (.path "p" true) "instr") (.cons (.field (.path "p" true) "fresh") (.cons (.path "latency" true) .nil)))) .noneE) .nil)))) .nil)))) (.cons (.arm "bare-ident:None" .noneE (.block .nil)) .nil)))) .nil))))) (.cons (.stmtExpr (.matchE (.path "fwd" true) (.cons (.arm "tuple-struct:Some" .noneE (.block (.cons (.stmtExpr (.ifE (.methodCall "is_some" (.methodCall "try_call" (.field (.path "self" true) "send") (.cons (.path "d" true) .nil)) .nil) (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "forwarded_next") (.cons (.binary false (.field (.path "self" true) "forwarded") (.litInt 1)) .nil))) (.cons (.stmtExpr (.ifE (.path "from_held" true) (.cons (.stmtExpr (.methodCall "consume" (.field (.path "self" true) "held") .nil)) .nil) .noneE)) .nil)) (.someE (.ifE (.path "from_held" true) (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "stall_cycles_next") (.cons (.binary false (.field (.path "self" true) "stall_cycles") (.litInt 1)) .nil))) .nil) (.someE (.block (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "held") (.cons (.path "d" true) .nil))) (.cons (.stmtExpr (.methodCall "set" (.field (.path "self" true) "stall_cycles_next") (.cons (.binary false (.field (.path "self" true) "stall_cycles") (.litInt 1)) .nil))) .nil)))))))) .nil))) (.cons (.arm "bare-ident:None" .noneE (.block .nil)) .nil)))) .nil))))⟩]
+def DecodeCL_helpers : List Helper := []
+def DecodeCL_binds : List (String × String) := []
+def DecodeCL_actions : List ActionInput := [⟨"up_decode", "DecodeCL.up_decode", .once, none, 0⟩]
+def DecodeCL_orderBefore : List (String × String) := []
+def DecodeCL_expected : Derivation := ⟨[⟨[⟨"held", .whole, .validTest⟩, ⟨"held", .whole, .peek⟩, ⟨"forwarded_next", .whole, .nextWrite⟩, ⟨"held", .whole, .consume⟩, ⟨"stall_cycles_next", .whole, .nextWrite⟩, ⟨"held", .whole, .set⟩], ["forwarded", "stall_cycles"], []⟩], [], [], [0]⟩
+theorem DecodeCL_derive : deriveAll DecodeCL_fields DecodeCL_methods DecodeCL_helpers DecodeCL_binds DecodeCL_actions DecodeCL_orderBefore = some DecodeCL_expected := by decide
+
+end RatchetFormalLean.ScannerCorpus

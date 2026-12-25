@@ -155,6 +155,206 @@ pub struct ScheduleDag {
     pub order: Vec<usize>,
 }
 
+/// Scanner re-derivation surface (Tier 3): the elaborator
+/// scanner's census, method/helper ASTs (abstracted to
+/// exactly the distinctions `Scanner::scan_expr` makes),
+/// per-action summaries, resolved slot visibility, and the
+/// derived DAG, exposed so the Lean mirror
+/// (`formal-lean/RatchetFormalLean/Scanner.lean`) can
+/// recompute summaries/census/DAG from the ASTs and be
+/// differentially gated against this actual derivation on
+/// the whole corpus. Names are scanner-internal
+/// (`owner__method` in a hierarchy); the exposed
+/// `schedule_dag` action names are renamed `owner.method`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CensusField {
+    pub name: String,
+    /// state | pending | batch | next | caller | plain |
+    /// probe | ghost
+    pub kind: String,
+    pub vis: Option<String>,
+    pub family: Option<usize>,
+    pub cap: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanTouch {
+    pub field: String,
+    /// whole | family | dynamic | index:<n>
+    pub elem: String,
+    pub op: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ScanSummary {
+    pub touches: Vec<ScanTouch>,
+    pub state_reads: Vec<String>,
+    pub state_writes: Vec<String>,
+}
+
+/// Abstract statement: exactly the `Scanner::scan_stmt`
+/// distinctions (item statements drop, as in the scanner).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanStmtAst {
+    Local {
+        init: Option<Box<ScanExprAst>>,
+        diverge: Option<Box<ScanExprAst>>,
+    },
+    Expr(Box<ScanExprAst>),
+    Macro {
+        name: String,
+        args: Vec<ScanExprAst>,
+    },
+    Other,
+}
+
+/// Abstract expression: exactly the `Scanner::scan_expr` /
+/// `Scanner::place` distinctions. Unhandled syn kinds are
+/// `Other` and scan to nothing, mirroring the scanner's
+/// fallthrough arm (children included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanExprAst {
+    MethodCall {
+        method: String,
+        receiver: Box<ScanExprAst>,
+        args: Vec<ScanExprAst>,
+    },
+    Call {
+        /// Last path segment, if the callee is a path.
+        fname: Option<String>,
+        args: Vec<ScanExprAst>,
+    },
+    Field {
+        base: Box<ScanExprAst>,
+        member: String,
+    },
+    Index {
+        base: Box<ScanExprAst>,
+        index: Box<ScanExprAst>,
+    },
+    Assign {
+        left: Box<ScanExprAst>,
+        right: Box<ScanExprAst>,
+    },
+    Binary {
+        compound_assign: bool,
+        left: Box<ScanExprAst>,
+        right: Box<ScanExprAst>,
+    },
+    If {
+        cond: Box<ScanExprAst>,
+        then_block: Vec<ScanStmtAst>,
+        else_branch: Option<Box<ScanExprAst>>,
+    },
+    Match {
+        scrut: Box<ScanExprAst>,
+        /// (pattern class, guard, body). Pattern class is
+        /// recorded (`bare-ident:None` for the bare-`None`
+        /// binding-pattern shape) but, as in the scanner,
+        /// does not gate scanning: every arm is scanned.
+        arms: Vec<(String, Option<Box<ScanExprAst>>, Box<ScanExprAst>)>,
+    },
+    While {
+        cond: Box<ScanExprAst>,
+        body: Vec<ScanStmtAst>,
+    },
+    ForLoop {
+        expr: Box<ScanExprAst>,
+        body: Vec<ScanStmtAst>,
+    },
+    Loop(Vec<ScanStmtAst>),
+    Block(Vec<ScanStmtAst>),
+    Paren(Box<ScanExprAst>),
+    Group(Box<ScanExprAst>),
+    Unary {
+        deref: bool,
+        expr: Box<ScanExprAst>,
+    },
+    Cast(Box<ScanExprAst>),
+    Reference(Box<ScanExprAst>),
+    Return(Option<Box<ScanExprAst>>),
+    Tuple(Vec<ScanExprAst>),
+    Array(Vec<ScanExprAst>),
+    Repeat {
+        expr: Box<ScanExprAst>,
+        len: Box<ScanExprAst>,
+    },
+    Struct {
+        fields: Vec<ScanExprAst>,
+        rest: Option<Box<ScanExprAst>>,
+    },
+    Range {
+        start: Option<Box<ScanExprAst>>,
+        end: Option<Box<ScanExprAst>>,
+    },
+    Let(Box<ScanExprAst>),
+    Macro {
+        name: String,
+        /// Token stream parsed as the scanner parses it:
+        /// single expression, else comma expression list,
+        /// else empty. `ghost!` args are recorded; the
+        /// scanner (and mirror) scan nothing for `ghost!`.
+        args: Vec<ScanExprAst>,
+    },
+    /// Path expression: last segment + single-segment flag
+    /// (`self` recognition is single-segment only).
+    Path {
+        name: String,
+        single: bool,
+    },
+    LitInt(usize),
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanMethod {
+    pub name: String,
+    /// callee | once | commit | plain
+    pub kind: String,
+    pub vis: Option<String>,
+    pub family: bool,
+    pub family_param: Option<String>,
+    pub usable: bool,
+    pub guard: Option<ScanExprAst>,
+    pub block: Vec<ScanStmtAst>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanHelper {
+    pub name: String,
+    pub args: Vec<String>,
+    pub block: Vec<ScanStmtAst>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanAction {
+    pub index: usize,
+    /// Scanner-internal method name (`owner__method`).
+    pub method: String,
+    pub display: String,
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    pub site: usize,
+    pub summary: ScanSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ScannerDerivation {
+    pub fields: Vec<CensusField>,
+    pub methods: Vec<ScanMethod>,
+    /// Helper fns reachable by name from method/helper
+    /// bodies (the scanner expansion closure).
+    pub helpers: Vec<ScanHelper>,
+    /// Internal caller field -> callee method.
+    pub binds: Vec<(String, String)>,
+    pub actions: Vec<ScanAction>,
+    /// Resolved slot visibility (field, bypass|pipe).
+    pub slot_vis: Vec<(String, String)>,
+    pub order_before: Vec<(String, String)>,
+    pub edges: Vec<(usize, usize)>,
+    pub order: Vec<usize>,
+}
+
 pub type EncResult<T> = Result<T, String>;
 fn err<T>(m: impl Into<String>) -> EncResult<T> {
     Err(m.into())
@@ -1304,6 +1504,9 @@ pub struct Encoded {
     /// This is the per-action body source for Lean corpus
     /// action generation; whole-tick `ts.step` is unchanged.
     pub action_programs: Vec<ActionProgram>,
+    /// Scanner derivation (census/summaries/DAG + abstract
+    /// ASTs) for the Lean scanner mirror differential.
+    pub scanner: ScannerDerivation,
 }
 
 /// One action's SSA slice of a tick (see
@@ -3323,6 +3526,367 @@ fn method_summary(
     }
     scanner.scan_block(&m.block, &mut sum);
     sum
+}
+
+
+// ---------- scanner derivation exposure (Lean mirror) ----------
+
+fn elem_name(e: Elem) -> String {
+    match e {
+        Elem::Whole => "whole".into(),
+        Elem::Family => "family".into(),
+        Elem::Dynamic => "dynamic".into(),
+        Elem::Index(i) => format!("index:{i}"),
+    }
+}
+
+fn summary_public(sum: &Summary) -> ScanSummary {
+    ScanSummary {
+        touches: sum
+            .touches
+            .iter()
+            .map(|(f, e, op)| ScanTouch {
+                field: f.clone(),
+                elem: elem_name(*e),
+                op: op.name().into(),
+            })
+            .collect(),
+        state_reads: sum.state_reads.iter().cloned().collect(),
+        state_writes: sum.state_writes.iter().cloned().collect(),
+    }
+}
+
+fn macro_args_ast(mac: &syn::Macro) -> Vec<ScanExprAst> {
+    if let Ok(e) = syn::parse2::<syn::Expr>(mac.tokens.clone()) {
+        vec![expr_ast(&e)]
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        list.iter().map(expr_ast).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn pattern_class(pat: &syn::Pat) -> String {
+    match pat {
+        syn::Pat::Ident(pi) => format!("bare-ident:{}", pi.ident),
+        syn::Pat::Path(pp) => format!(
+            "path:{}",
+            pp.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default()
+        ),
+        syn::Pat::TupleStruct(ts) => format!(
+            "tuple-struct:{}",
+            ts.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default()
+        ),
+        syn::Pat::Struct(st) => format!(
+            "struct:{}",
+            st.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default()
+        ),
+        syn::Pat::Wild(_) => "wild".into(),
+        syn::Pat::Or(_) => "or".into(),
+        _ => "other".into(),
+    }
+}
+
+fn block_ast(block: &syn::Block) -> Vec<ScanStmtAst> {
+    block.stmts.iter().map(stmt_ast).collect()
+}
+
+fn stmt_ast(stmt: &syn::Stmt) -> ScanStmtAst {
+    match stmt {
+        syn::Stmt::Local(l) => ScanStmtAst::Local {
+            init: l.init.as_ref().map(|i| Box::new(expr_ast(&i.expr))),
+            diverge: l
+                .init
+                .as_ref()
+                .and_then(|i| i.diverge.as_ref().map(|(_, d)| Box::new(expr_ast(d)))),
+        },
+        syn::Stmt::Expr(e, _) => ScanStmtAst::Expr(Box::new(expr_ast(e))),
+        syn::Stmt::Macro(m) => ScanStmtAst::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            args: macro_args_ast(&m.mac),
+        },
+        _ => ScanStmtAst::Other,
+    }
+}
+
+fn expr_ast(e: &syn::Expr) -> ScanExprAst {
+    use ScanExprAst as A;
+    match e {
+        syn::Expr::MethodCall(mc) => A::MethodCall {
+            method: mc.method.to_string(),
+            receiver: Box::new(expr_ast(&mc.receiver)),
+            args: mc.args.iter().map(expr_ast).collect(),
+        },
+        syn::Expr::Call(c) => A::Call {
+            fname: match &*c.func {
+                syn::Expr::Path(p) => {
+                    p.path.segments.last().map(|s| s.ident.to_string())
+                }
+                _ => None,
+            },
+            args: c.args.iter().map(expr_ast).collect(),
+        },
+        syn::Expr::Field(f) => A::Field {
+            base: Box::new(expr_ast(&f.base)),
+            member: match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            },
+        },
+        syn::Expr::Index(ix) => A::Index {
+            base: Box::new(expr_ast(&ix.expr)),
+            index: Box::new(expr_ast(&ix.index)),
+        },
+        syn::Expr::Assign(a) => A::Assign {
+            left: Box::new(expr_ast(&a.left)),
+            right: Box::new(expr_ast(&a.right)),
+        },
+        syn::Expr::Binary(b) => A::Binary {
+            compound_assign: matches!(
+                b.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ),
+            left: Box::new(expr_ast(&b.left)),
+            right: Box::new(expr_ast(&b.right)),
+        },
+        syn::Expr::If(i) => A::If {
+            cond: Box::new(expr_ast(&i.cond)),
+            then_block: block_ast(&i.then_branch),
+            else_branch: i
+                .else_branch
+                .as_ref()
+                .map(|(_, els)| Box::new(expr_ast(els))),
+        },
+        syn::Expr::Match(m) => A::Match {
+            scrut: Box::new(expr_ast(&m.expr)),
+            arms: m
+                .arms
+                .iter()
+                .map(|arm| {
+                    (
+                        pattern_class(&arm.pat),
+                        arm.guard
+                            .as_ref()
+                            .map(|(_, g)| Box::new(expr_ast(g))),
+                        Box::new(expr_ast(&arm.body)),
+                    )
+                })
+                .collect(),
+        },
+        syn::Expr::While(w) => A::While {
+            cond: Box::new(expr_ast(&w.cond)),
+            body: block_ast(&w.body),
+        },
+        syn::Expr::ForLoop(fl) => A::ForLoop {
+            expr: Box::new(expr_ast(&fl.expr)),
+            body: block_ast(&fl.body),
+        },
+        syn::Expr::Loop(l) => A::Loop(block_ast(&l.body)),
+        syn::Expr::Block(b) => A::Block(block_ast(&b.block)),
+        syn::Expr::Paren(p) => A::Paren(Box::new(expr_ast(&p.expr))),
+        syn::Expr::Group(g) => A::Group(Box::new(expr_ast(&g.expr))),
+        syn::Expr::Unary(u) => A::Unary {
+            deref: matches!(u.op, syn::UnOp::Deref(_)),
+            expr: Box::new(expr_ast(&u.expr)),
+        },
+        syn::Expr::Cast(c) => A::Cast(Box::new(expr_ast(&c.expr))),
+        syn::Expr::Reference(r) => A::Reference(Box::new(expr_ast(&r.expr))),
+        syn::Expr::Return(r) => {
+            A::Return(r.expr.as_ref().map(|v| Box::new(expr_ast(v))))
+        }
+        syn::Expr::Tuple(t) => A::Tuple(t.elems.iter().map(expr_ast).collect()),
+        syn::Expr::Array(a) => A::Array(a.elems.iter().map(expr_ast).collect()),
+        syn::Expr::Repeat(r) => A::Repeat {
+            expr: Box::new(expr_ast(&r.expr)),
+            len: Box::new(expr_ast(&r.len)),
+        },
+        syn::Expr::Struct(s) => A::Struct {
+            fields: s.fields.iter().map(|f| expr_ast(&f.expr)).collect(),
+            rest: s.rest.as_ref().map(|r| Box::new(expr_ast(r))),
+        },
+        syn::Expr::Range(r) => A::Range {
+            start: r.start.as_ref().map(|a| Box::new(expr_ast(a))),
+            end: r.end.as_ref().map(|b| Box::new(expr_ast(b))),
+        },
+        syn::Expr::Let(l) => A::Let(Box::new(expr_ast(&l.expr))),
+        syn::Expr::Macro(m) => A::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            args: macro_args_ast(&m.mac),
+        },
+        syn::Expr::Path(p) => A::Path {
+            name: p
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            single: p.path.segments.len() == 1 && p.qself.is_none(),
+        },
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i
+                .base10_parse::<usize>()
+                .map(A::LitInt)
+                .unwrap_or(A::Other),
+            _ => A::Other,
+        },
+        _ => A::Other,
+    }
+}
+
+fn collect_call_names_expr(e: &ScanExprAst, out: &mut BTreeSet<String>) {
+    use ScanExprAst as A;
+    match e {
+        A::Call { fname, args } => {
+            if let Some(f) = fname {
+                out.insert(f.clone());
+            }
+            for a in args {
+                collect_call_names_expr(a, out);
+            }
+        }
+        A::MethodCall { receiver, args, .. } => {
+            collect_call_names_expr(receiver, out);
+            for a in args {
+                collect_call_names_expr(a, out);
+            }
+        }
+        A::Field { base, .. } => collect_call_names_expr(base, out),
+        A::Index { base, index } => {
+            collect_call_names_expr(base, out);
+            collect_call_names_expr(index, out);
+        }
+        A::Assign { left, right } | A::Binary { left, right, .. } => {
+            collect_call_names_expr(left, out);
+            collect_call_names_expr(right, out);
+        }
+        A::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_call_names_expr(cond, out);
+            collect_call_names_block(then_block, out);
+            if let Some(e) = else_branch {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Match { scrut, arms } => {
+            collect_call_names_expr(scrut, out);
+            for (_, g, b) in arms {
+                if let Some(g) = g {
+                    collect_call_names_expr(g, out);
+                }
+                collect_call_names_expr(b, out);
+            }
+        }
+        A::While { cond, body } => {
+            collect_call_names_expr(cond, out);
+            collect_call_names_block(body, out);
+        }
+        A::ForLoop { expr, body } => {
+            collect_call_names_expr(expr, out);
+            collect_call_names_block(body, out);
+        }
+        A::Loop(b) | A::Block(b) => collect_call_names_block(b, out),
+        A::Paren(e)
+        | A::Group(e)
+        | A::Cast(e)
+        | A::Reference(e)
+        | A::Let(e)
+        | A::Unary { expr: e, .. } => collect_call_names_expr(e, out),
+        A::Return(e) => {
+            if let Some(e) = e {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Tuple(v) | A::Array(v) => {
+            for e in v {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Repeat { expr, len } => {
+            collect_call_names_expr(expr, out);
+            collect_call_names_expr(len, out);
+        }
+        A::Struct { fields, rest } => {
+            for e in fields {
+                collect_call_names_expr(e, out);
+            }
+            if let Some(r) = rest {
+                collect_call_names_expr(r, out);
+            }
+        }
+        A::Range { start, end } => {
+            if let Some(e) = start {
+                collect_call_names_expr(e, out);
+            }
+            if let Some(e) = end {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Macro { args, .. } => {
+            for e in args {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Path { .. } | A::LitInt(_) | A::Other => {}
+    }
+}
+
+fn collect_call_names_block(b: &[ScanStmtAst], out: &mut BTreeSet<String>) {
+    for st in b {
+        match st {
+            ScanStmtAst::Local { init, diverge } => {
+                if let Some(e) = init {
+                    collect_call_names_expr(e, out);
+                }
+                if let Some(e) = diverge {
+                    collect_call_names_expr(e, out);
+                }
+            }
+            ScanStmtAst::Expr(e) => collect_call_names_expr(e, out),
+            ScanStmtAst::Macro { args, .. } => {
+                for e in args {
+                    collect_call_names_expr(e, out);
+                }
+            }
+            ScanStmtAst::Other => {}
+        }
+    }
 }
 
 /// Derived-`rdy` analysis for one callee (spec §3): which
@@ -10641,6 +11205,126 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         edges: edges.iter().copied().collect(),
         order: order.clone(),
     };
+    // Scanner derivation exposure for the Lean mirror:
+    // census + abstract ASTs + actual summaries/DAG.
+    let scanner_derivation = {
+        let fields: Vec<CensusField> = comp
+            .fields
+            .iter()
+            .map(|f| {
+                let (kind, vis, family, cap) = match &f.kind {
+                    FieldKind::State { .. } => ("state", None, None, None),
+                    FieldKind::Pending { vis, family, .. } => {
+                        ("pending", *vis, *family, None)
+                    }
+                    FieldKind::Batch {
+                        cap, vis, family, ..
+                    } => ("batch", *vis, *family, Some(*cap)),
+                    FieldKind::Next { .. } => ("next", None, None, None),
+                    FieldKind::Caller { family, .. } => {
+                        ("caller", None, *family, None)
+                    }
+                    FieldKind::Plain { .. } => ("plain", None, None, None),
+                    FieldKind::Probe { .. } => ("probe", None, None, None),
+                    FieldKind::Ghost { .. } => ("ghost", None, None, None),
+                };
+                CensusField {
+                    name: f.name.clone(),
+                    kind: kind.into(),
+                    vis: vis.map(|v| v.name().into()),
+                    family,
+                    cap,
+                }
+            })
+            .collect();
+        let methods: Vec<ScanMethod> = comp
+            .methods
+            .iter()
+            .map(|m| ScanMethod {
+                name: m.name.clone(),
+                kind: match m.kind {
+                    MethodKind::Callee => "callee",
+                    MethodKind::Once => "once",
+                    MethodKind::Commit => "commit",
+                    MethodKind::Plain => "plain",
+                }
+                .into(),
+                vis: m.vis.map(|v| v.name().into()),
+                family: m.family,
+                family_param: m.family_param.clone(),
+                usable: m.usable,
+                guard: m.guard.as_ref().map(expr_ast),
+                block: block_ast(&m.block),
+            })
+            .collect();
+        // Reachable helper closure by call name.
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for m in &methods {
+            if let Some(g) = &m.guard {
+                collect_call_names_expr(g, &mut wanted);
+            }
+            collect_call_names_block(&m.block, &mut wanted);
+        }
+        let mut helpers: Vec<ScanHelper> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let mut added = false;
+            for name in wanted.clone() {
+                if seen.contains(&name) {
+                    continue;
+                }
+                seen.insert(name.clone());
+                if let Some(fdef) = world.find_fn(&name) {
+                    let block = block_ast(&fdef.block);
+                    collect_call_names_block(&block, &mut wanted);
+                    helpers.push(ScanHelper {
+                        name: fdef.name.clone(),
+                        args: fdef.args.iter().map(|(n, _)| n.clone()).collect(),
+                        block,
+                    });
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        helpers.sort_by(|a, b| a.name.cmp(&b.name));
+        ScannerDerivation {
+            fields,
+            methods,
+            helpers,
+            binds: comp
+                .binds
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            actions: actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| ScanAction {
+                    index: i,
+                    method: a.name.clone(),
+                    display: a.display.clone(),
+                    kind: match comp.methods[a.method].kind {
+                        MethodKind::Once => "once",
+                        _ => "callee",
+                    }
+                    .into(),
+                    family_idx: a.family_idx,
+                    site: a.site,
+                    summary: summary_public(&summaries[i]),
+                })
+                .collect(),
+            slot_vis: slot_vis
+                .iter()
+                .map(|(k, v)| (k.clone(), v.name().into()))
+                .collect(),
+            order_before: cfg.order_before.clone(),
+            edges: edges.iter().copied().collect(),
+            order: order.clone(),
+        }
+    };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
     ts.assumptions.push(
         "external callee calls occur at their derived-schedule points, at most one per site per tick, in schedule order"
@@ -11143,6 +11827,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         ghost_leaves,
         action_faults: action_fault_records,
         action_programs,
+        scanner: scanner_derivation,
     })
 }
 
