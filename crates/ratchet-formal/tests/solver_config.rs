@@ -81,7 +81,7 @@ fn gate_s_malformed_config_refuses_by_name() {
     assert!(e.contains("single-engine"), "{e}");
     // Unknown engine / policy / timeout / duplicate / empty.
     for pairs in [
-        vec![("RATCHET_FORMAL_SOLVERS", "yices")],
+        vec![("RATCHET_FORMAL_SOLVERS", "boolector")],
         vec![("RATCHET_FORMAL_AGREEMENT", "majority")],
         vec![("RATCHET_FORMAL_SOLVER_TIMEOUT_SECS", "soon")],
         vec![("RATCHET_FORMAL_SOLVERS", "z3,z3")],
@@ -187,4 +187,118 @@ fn gate_s_bitwuzla_bv_verdicts_and_lia_capability_refusal() {
         let rs = pair.check(&bv_query(false)).expect("bitwuzla+z3 bv");
         assert!(rs.iter().all(|r| r.is_unsat()), "{rs:?}");
     }
+}
+
+/// Engine-pair ruling (2026-12-25): pair-required is any
+/// two independent engines, not specifically z3+cvc5.
+/// Yices is a supported engine kind (SMT-LIB via
+/// yices-smt2); the default pair is unchanged.
+#[test]
+fn engpair_yices_selection_and_independence() {
+    let cfg = cfg_from(&[
+        ("RATCHET_FORMAL_SOLVERS", "bitwuzla,yices"),
+        ("RATCHET_FORMAL_YICES", "/opt/yices-smt2"),
+    ])
+    .expect("bitwuzla+yices selection");
+    assert_eq!(cfg.engine_names(), "bitwuzla, yices");
+    assert_eq!(cfg.policy, AgreementPolicy::PairRequired);
+    assert_eq!(cfg.engines[1].program, "/opt/yices-smt2");
+    // Default program for yices is the SMT-LIB front end
+    // (a path-env override in the process env may replace
+    // it in the built config, so assert the kind default).
+    assert_eq!(EngineKind::Yices.default_program(), "yices-smt2");
+    let cfg = cfg_from(&[("RATCHET_FORMAL_SOLVERS", "yices,z3")])
+        .expect("yices+z3 selection");
+    assert_eq!(cfg.engine_names(), "yices, z3");
+    // Same kind twice is one engine agreeing with itself:
+    // refused by name even hand-built past env parsing.
+    let dup = SolverConfig {
+        engines: vec![
+            ratchet_formal::EngineConfig::new(EngineKind::Z3),
+            ratchet_formal::EngineConfig::with_program(
+                EngineKind::Z3,
+                "/opt/other-z3",
+            ),
+        ],
+        timeout: Duration::from_secs(30),
+        policy: AgreementPolicy::PairRequired,
+    };
+    let e = dup.check_shape().unwrap_err();
+    assert!(e.contains("independent"), "{e}");
+}
+
+/// Counted verdict under the ruling: two agreeing definite
+/// legs count, Unknown legs neither count nor veto, one
+/// definite leg alone never counts, disagreement never
+/// counts.
+#[test]
+fn engpair_agreed_verdict() {
+    use ratchet_formal::smt::{SolverResult, Verdict};
+    use std::collections::BTreeMap;
+    let r = |name: &str, v: Verdict| SolverResult {
+        solver: name.to_string(),
+        verdict: v,
+        elapsed: Duration::ZERO,
+    };
+    let sat = || Verdict::Sat(BTreeMap::new());
+    let unk = || Verdict::Unknown("timeout".into());
+    assert_eq!(
+        SolverConfig::agreed_verdict(&[r("bitwuzla", Verdict::Unsat), r("yices", Verdict::Unsat)]),
+        Some(false)
+    );
+    assert_eq!(
+        SolverConfig::agreed_verdict(&[
+            r("z3", unk()),
+            r("bitwuzla", Verdict::Unsat),
+            r("yices", Verdict::Unsat),
+        ]),
+        Some(false)
+    );
+    assert_eq!(
+        SolverConfig::agreed_verdict(&[r("bitwuzla", Verdict::Unsat), r("yices", unk())]),
+        None
+    );
+    assert_eq!(
+        SolverConfig::agreed_verdict(&[r("bitwuzla", sat()), r("yices", Verdict::Unsat)]),
+        None
+    );
+    assert_eq!(
+        SolverConfig::agreed_verdict(&[r("z3", sat()), r("cvc5", sat())]),
+        Some(true)
+    );
+}
+
+/// Yices verdicts through the same SMT-LIB emission when
+/// configured by path (absence without the variable is an
+/// explicit skip, with it a failure -- bitwuzla discipline).
+#[test]
+fn engpair_yices_verdicts() {
+    let Some(path) = std::env::var("RATCHET_FORMAL_YICES").ok() else {
+        eprintln!(
+            "SKIP engpair_yices: RATCHET_FORMAL_YICES unset; yices verdict set not run"
+        );
+        return;
+    };
+    let pair = SolverConfig {
+        engines: vec![
+            ratchet_formal::EngineConfig::with_program(EngineKind::Yices, path),
+            ratchet_formal::EngineConfig::new(EngineKind::Z3),
+        ],
+        timeout: Duration::from_secs(30),
+        policy: AgreementPolicy::PairRequired,
+    };
+    let caps = pair.probe();
+    assert!(caps[0].available, "yices: {}", caps[0].detail);
+    assert!(caps[0].qf_bv, "yices QF_BV probe: {}", caps[0].detail);
+    assert!(caps[0].qf_lia, "yices QF_LIA probe: {}", caps[0].detail);
+    for (q, want_sat) in [(bv_query(true), true), (bv_query(false), false)] {
+        let rs = pair.check(&q).expect("yices+z3 bv");
+        assert_eq!(
+            SolverConfig::agreed_verdict(&rs),
+            Some(want_sat),
+            "{rs:?}"
+        );
+    }
+    let rs = pair.check(&lia_query()).expect("yices+z3 lia");
+    assert_eq!(SolverConfig::agreed_verdict(&rs), Some(true), "{rs:?}");
 }

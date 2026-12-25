@@ -5,15 +5,26 @@
 //! Default discipline is unchanged from the spike/C1: the
 //! z3 + cvc5 pair, agreement required on every definite
 //! verdict, a timeout is `Unknown` (tabled, never green), an
+//! Engine-pair ruling (2026-12-25): pair-required means any
+//! two independent engines agreeing on a definite verdict,
+//! not specifically z3+cvc5 -- the default pair is unchanged,
+//! but a counted verdict may rest on any two distinct engine
+//! kinds (e.g. bitwuzla+yices in C3 refinement, where the
+//! z3/cvc5 legs are Unknown at cap). A single engine's PASS
+//! still never counts proven, definite disagreement between
+//! any two engines is still a hard failure, and an Unknown
+//! leg neither counts nor vetoes two agreeing definite legs
+//! ([`SolverConfig::agreed_verdict`]).
 //! absent solver is an explicit skip (or a failure under
 //! `RATCHET_FORMAL_REQUIRE_SOLVERS=1`). Configuration only
 //! changes verdict policy when the user explicitly asks:
 //!
 //! - engines: `RATCHET_FORMAL_SOLVERS=z3,cvc5` (comma list;
-//!   supported engines `z3`, `cvc5`, `bitwuzla`), or the
-//!   programmatic [`SolverConfig`] builder;
+//!   supported engines `z3`, `cvc5`, `bitwuzla`, `yices`), or
+//!   the programmatic [`SolverConfig`] builder;
 //! - program paths: `RATCHET_FORMAL_Z3`, `RATCHET_FORMAL_CVC5`,
-//!   `RATCHET_FORMAL_BITWUZLA` (path overrides, as before —
+//!   `RATCHET_FORMAL_BITWUZLA`, `RATCHET_FORMAL_YICES`
+//!   (path overrides, as before —
 //!   setting a path alone does not select the engine);
 //! - timeout: `RATCHET_FORMAL_SOLVER_TIMEOUT_SECS` (as before);
 //! - agreement: `RATCHET_FORMAL_AGREEMENT=pair|single`
@@ -41,6 +52,7 @@ pub enum EngineKind {
     Z3,
     Cvc5,
     Bitwuzla,
+    Yices,
 }
 
 impl EngineKind {
@@ -49,6 +61,16 @@ impl EngineKind {
             EngineKind::Z3 => "z3",
             EngineKind::Cvc5 => "cvc5",
             EngineKind::Bitwuzla => "bitwuzla",
+            EngineKind::Yices => "yices",
+        }
+    }
+    /// Default program name on PATH. Yices' SMT-LIB front
+    /// end is `yices-smt2` (the `yices` binary speaks the
+    /// native Yices language, not SMT-LIB).
+    pub fn default_program(self) -> &'static str {
+        match self {
+            EngineKind::Yices => "yices-smt2",
+            other => other.name(),
         }
     }
     /// Environment variable carrying a program-path override.
@@ -57,6 +79,7 @@ impl EngineKind {
             EngineKind::Z3 => "RATCHET_FORMAL_Z3",
             EngineKind::Cvc5 => "RATCHET_FORMAL_CVC5",
             EngineKind::Bitwuzla => "RATCHET_FORMAL_BITWUZLA",
+            EngineKind::Yices => "RATCHET_FORMAL_YICES",
         }
     }
     pub fn parse(s: &str) -> Result<EngineKind, String> {
@@ -64,8 +87,9 @@ impl EngineKind {
             "z3" => Ok(EngineKind::Z3),
             "cvc5" => Ok(EngineKind::Cvc5),
             "bitwuzla" => Ok(EngineKind::Bitwuzla),
+            "yices" => Ok(EngineKind::Yices),
             other => Err(format!(
-                "unknown solver engine `{other}` (supported: z3, cvc5, bitwuzla; named refusal)"
+                "unknown solver engine `{other}` (supported: z3, cvc5, bitwuzla, yices; named refusal)"
             )),
         }
     }
@@ -77,6 +101,9 @@ impl EngineKind {
                 vec!["--lang=smt2".into(), "--produce-models".into()]
             }
             EngineKind::Bitwuzla => vec!["--produce-models".into()],
+            // yices-smt2 reads SMT-LIB on stdin as-is;
+            // (get-model) in the query drives model output.
+            EngineKind::Yices => vec![],
         }
     }
 }
@@ -94,7 +121,7 @@ impl EngineConfig {
     /// override applied when set.
     pub fn new(kind: EngineKind) -> EngineConfig {
         let program = std::env::var(kind.path_env())
-            .unwrap_or_else(|_| kind.name().to_string());
+            .unwrap_or_else(|_| kind.default_program().to_string());
         EngineConfig {
             kind,
             program,
@@ -122,8 +149,11 @@ impl EngineConfig {
 /// How many engines must agree on a definite verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgreementPolicy {
-    /// Standing ruling (default): at least two engines, and
-    /// definite disagreement is a hard failure.
+    /// Standing ruling (default; engine-pair re-ruling
+    /// 2026-12-25): any two independent engines agreeing on
+    /// a definite verdict -- distinct engine kinds, not a
+    /// named pair -- and definite disagreement between any
+    /// two is a hard failure.
     PairRequired,
     /// Explicit user configuration: exactly one engine; its
     /// definite verdict stands alone. Named in every result
@@ -362,6 +392,17 @@ impl SolverConfig {
     /// construction-from-env and again at discharge, so a
     /// hand-built config cannot smuggle a policy violation.
     pub fn check_shape(&self) -> Result<(), String> {
+        // Independence: the same engine kind twice is one
+        // engine, however it is configured -- it cannot
+        // satisfy pair-required by agreeing with itself.
+        for (i, e) in self.engines.iter().enumerate() {
+            if self.engines[..i].iter().any(|o| o.kind == e.kind) {
+                return Err(format!(
+                    "solver engine {} configured twice: pair-required needs two independent engines (named refusal)",
+                    e.kind.name()
+                ));
+            }
+        }
         match self.policy {
             AgreementPolicy::PairRequired if self.engines.len() < 2 => Err(
                 format!(
@@ -396,6 +437,33 @@ impl SolverConfig {
             self.policy.name(),
             self.timeout.as_secs()
         )
+    }
+
+    /// The counted pair-required verdict over discharge
+    /// results, per the 2026-12-25 engine-pair ruling:
+    /// `Some(true)` (SAT) / `Some(false)` (UNSAT) when at
+    /// least two independent engines return that definite
+    /// verdict and no engine returns the opposite definite
+    /// verdict. Unknown legs neither count nor veto. One
+    /// definite leg alone is `None` -- never proven.
+    /// (Definite disagreement is already a hard `Err` in
+    /// discharge; this also returns `None` for it so a
+    /// caller inspecting raw results cannot count it.)
+    pub fn agreed_verdict(results: &[SolverResult]) -> Option<bool> {
+        let mut sat = 0usize;
+        let mut unsat = 0usize;
+        for r in results {
+            if r.is_sat() {
+                sat += 1;
+            } else if r.is_unsat() {
+                unsat += 1;
+            }
+        }
+        match (sat, unsat) {
+            (n, 0) if n >= 2 => Some(true),
+            (0, n) if n >= 2 => Some(false),
+            _ => None,
+        }
     }
 
     /// Probe every configured engine on representative

@@ -1616,6 +1616,11 @@ impl Solver {
             .solver(Duration::from_secs(120))
             .with_env_timeout()
     }
+    pub fn yices() -> Solver {
+        crate::solver::EngineConfig::new(crate::solver::EngineKind::Yices)
+            .solver(Duration::from_secs(120))
+            .with_env_timeout()
+    }
     fn with_env_timeout(mut self) -> Solver {
         // Legacy constructors keep the env timeout discipline;
         // SolverConfig-built solvers carry an explicit one.
