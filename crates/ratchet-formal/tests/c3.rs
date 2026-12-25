@@ -858,9 +858,7 @@ fn sby_bmc(name: &str, named: &NamedProp, depth: u32, expect_pass: bool) {
     let (sv, top) = formal_top(name, named);
     let dir = temp_dir(&format!("sby-{name}-{}", named.name.as_deref().unwrap_or("p")));
     std::fs::write(dir.join("design.sv"), &sv).unwrap();
-    let cfg = format!(
-        "[options]\nmode bmc\ndepth {depth}\n\n[engines]\nsmtbmc z3\n\n[script]\nverilog_defines -D RATCHET_FORMAL_ASSERT\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
-    );
+    let cfg = ratchet_formal::refine::sby_config(&top, "bmc", depth, "z3");
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let extra = engine_path(&sby);
     let run = run_tool_env(
@@ -1837,6 +1835,49 @@ fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
                 Expr::ult(Expr::bv_var("tail", 32), Expr::bv(4, 32)),
             ]))
         }
+        "FpDivSqrtCL" => {
+            // Strengthened boundary invariant, proved
+            // base+step pair-required in unknowns_sliced
+            // `unknowns_fpdivsqrt_strengthened_invariant`.
+            // C3 legs stay Unknown at cap with it
+            // (FORMAL_C3 addendum); no verdict claim.
+            use ratchet_formal::Expr;
+            let phase = Expr::bv_var("eng.phase", 32);
+            let resp = Expr::bool_var("resp_slot.valid");
+            Some(Expr::and(vec![
+                Expr::ule(phase.clone(), Expr::bv(2, 32)),
+                Expr::implies(
+                    resp.clone(),
+                    Expr::or(vec![
+                        Expr::and(vec![
+                            Expr::eq(phase.clone(), Expr::bv(0, 32)),
+                            Expr::bool_var("eng_next.valid").not(),
+                        ]),
+                        Expr::and(vec![
+                            Expr::bool_var("eng_next.valid"),
+                            Expr::eq(
+                                Expr::bv_var("eng_next.value.phase", 32),
+                                Expr::bv(0, 32),
+                            ),
+                        ]),
+                    ]),
+                ),
+                Expr::implies(Expr::bool_var("taken.valid"), resp),
+                Expr::implies(
+                    Expr::bool_var("req_slot.valid"),
+                    Expr::bool_var("req_slot.consumed"),
+                ),
+                Expr::bool_var("resp_slot.consumed").not(),
+                Expr::bool_var("taken.consumed").not(),
+                Expr::implies(
+                    Expr::bool_var("eng_next.valid"),
+                    Expr::ule(
+                        Expr::bv_var("eng_next.value.phase", 32),
+                        Expr::bv(2, 32),
+                    ),
+                ),
+            ]))
+        }
         _ => None,
     }
 }
@@ -1879,14 +1920,7 @@ fn sby_run(
     };
     let dir = temp_dir(&format!("refine-{tag}-{mode}-{engine}"));
     std::fs::write(dir.join("design.sv"), sv).unwrap();
-    let defines = if mode == "prove" {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
-    } else {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT"
-    };
-    let cfg = format!(
-        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
-    );
+    let cfg = ratchet_formal::refine::sby_config(top, mode, depth, engine);
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let run = run_tool_env(
         &sby,

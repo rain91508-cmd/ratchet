@@ -331,6 +331,50 @@ fn invariant_for(name: &str) -> Option<Expr> {
                 .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(64, 32)))
                 .collect(),
         )),
+        // Strengthened boundary invariant proved in
+        // `unknowns_fpdivsqrt_strengthened_invariant`
+        // (base + per-clause step, pair-required); the
+        // miter assumes it at $initstate and asserts it
+        // thereafter. Measured: FpDivSqrtCL C3 legs stay
+        // Unknown at cap with it (addendum), so this is
+        // strengthening without a verdict claim.
+        "FpDivSqrtCL" => {
+            let phase = Expr::bv_var("eng.phase", 32);
+            let resp = Expr::bool_var("resp_slot.valid");
+            Some(Expr::and(vec![
+                Expr::ule(phase.clone(), Expr::bv(2, 32)),
+                Expr::implies(
+                    resp.clone(),
+                    Expr::or(vec![
+                        Expr::and(vec![
+                            Expr::eq(phase.clone(), Expr::bv(0, 32)),
+                            Expr::bool_var("eng_next.valid").not(),
+                        ]),
+                        Expr::and(vec![
+                            Expr::bool_var("eng_next.valid"),
+                            Expr::eq(
+                                Expr::bv_var("eng_next.value.phase", 32),
+                                Expr::bv(0, 32),
+                            ),
+                        ]),
+                    ]),
+                ),
+                Expr::implies(Expr::bool_var("taken.valid"), resp),
+                Expr::implies(
+                    Expr::bool_var("req_slot.valid"),
+                    Expr::bool_var("req_slot.consumed"),
+                ),
+                Expr::bool_var("resp_slot.consumed").not(),
+                Expr::bool_var("taken.consumed").not(),
+                Expr::implies(
+                    Expr::bool_var("eng_next.valid"),
+                    Expr::ule(
+                        Expr::bv_var("eng_next.value.phase", 32),
+                        Expr::bv(2, 32),
+                    ),
+                ),
+            ]))
+        }
         _ => None,
     }
 }
@@ -354,14 +398,7 @@ fn sby_run(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("design.sv"), sv).unwrap();
-    let defines = if mode == "prove" {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
-    } else {
-        "verilog_defines -D RATCHET_FORMAL_ASSERT"
-    };
-    let cfg = format!(
-        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\n{defines}\nread -sv design.sv\nprep -top {top}\n\n[files]\ndesign.sv\n"
-    );
+    let cfg = ratchet_formal::refine::sby_config(top, mode, depth, engine);
     std::fs::write(dir.join("check.sby"), cfg).unwrap();
     let path = format!(
         "{}:{}",
@@ -943,5 +980,76 @@ fn unknowns_c3_clause_sweep() {
                 i += 1;
             }
         }
+    }
+}
+
+/// CrcProcessorCL C3 proven pair-required under the
+/// flattened+optimized sby script (`refine::sby_config`):
+/// full miter prove PASS z3+cvc5 and BMC base PASS z3 at
+/// the original 60 s/engine cap. Differential control:
+/// the same miter with `corr_io` negated must FAIL both
+/// engines under the same script, so flatten/opt does
+/// not mask assertions. FpDivSqrtCL legs under the same
+/// script + strengthened invariant stay Unknown at cap
+/// (env-gated sweep; measured in the FORMAL_C3
+/// addendum, no PASS claimed).
+#[test]
+fn unknowns_c3_crc_opt_proven() {
+    if tool_gate("unknowns_c3_crc_opt_proven", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    let (enc, _) = corpus_enc("CrcProcessorCL");
+    let dut = emit_dut("CrcProcessorCL");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+    )
+    .unwrap();
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run(
+            "CrcProcessorCL-opt",
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!("CrcProcessorCL full prove {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "CrcProcessorCL prove {engine}\n{out}");
+    }
+    let (v, t, out) = sby_run(
+        "CrcProcessorCL-opt",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "z3",
+        60,
+    );
+    println!("CrcProcessorCL bmc z3 {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "PASS", "CrcProcessorCL bmc\n{out}");
+    // Negative control: negated corr_io assertion.
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "mutation must apply");
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run(
+            "CrcProcessorCL-opt-mut",
+            &mutated,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!(
+            "CrcProcessorCL mutated prove {engine} {v} {:.1}s",
+            t.as_secs_f64()
+        );
+        assert_eq!(v, "FAIL", "mutated CrcProcessorCL prove {engine}\n{out}");
     }
 }
