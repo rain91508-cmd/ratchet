@@ -101,9 +101,9 @@ const CASES: &[Case] = &[
     Case { comp: "NormalQueueCL", method: "enq", rdy: "(and (or (bvult |count#16| ((_ extract 31 0) (_ bv4 64))) |pop_req.valid#23|) (or (not |push_req.valid#17|) |push_req.consumed#18|))" },
     Case { comp: "NormalQueueCL", method: "deq", rdy: "(and (bvugt |count#16| (_ bv0 32)) (or (not |pop_req.valid#19|) |pop_req.consumed#20|))" },
     Case { comp: "IncrStage", method: "recv_req", rdy: "(or (not |req.valid#3|) |req.consumed#4|)" },
-    Case { comp: "SinkCL", method: "recv", rdy: "(and ready (or (not |req.valid#70|) |req.consumed#71|))" },
+    Case { comp: "SinkCL", method: "recv", rdy: "(and ready (bvult |count#67| (_ bv64 64)) (or (not |req.valid#70|) |req.consumed#71|))" },
     Case { comp: "FetchCL", method: "redirect", rdy: "(or (not |redir.valid#11|) |redir.consumed#12|)" },
-    Case { comp: "RetireSinkCL", method: "recv", rdy: "(or (not |req.valid#135|) |req.consumed#136|)" },
+    Case { comp: "RetireSinkCL", method: "recv", rdy: "(and (bvult |count#133| (_ bv64 64)) (or (not |req.valid#135|) |req.consumed#136|))" },
 ];
 
 fn free_inv(enc: &ratchet_formal::Encoded, valid: &str, consumed: &str) -> String {
@@ -275,8 +275,9 @@ fn case_cfg(enc: &ratchet_formal::Encoded, case: &Case) -> VcConfig {
             );
         }
         ("SinkCL", "recv") => {
-            let (ready, rv, rc) = (
+            let (ready, count, rv, rc) = (
                 sidx(enc, "ready"),
+                sidx(enc, "count"),
                 sidx(enc, "req.valid"),
                 sidx(enc, "req.consumed"),
             );
@@ -287,11 +288,11 @@ fn case_cfg(enc: &ratchet_formal::Encoded, case: &Case) -> VcConfig {
             cfg = cfg.bind("pre:count", nat_leaf("s", sidx(enc, "count"))).bind(
                 "ok",
                 LeafBinding::bool_(format!(
-                    "((s {ready} != 0) && (!(s {rv} != 0) || (s {rc} != 0)))"
+                    "((s {ready} != 0) && decide (s {count} < 64) && (!(s {rv} != 0) || (s {rc} != 0)))"
                 )),
             );
             cfg.proof = Some(format!(
-                "  intro hI _hR hcalled hstep\n  \
+                "  intro hI hR hcalled hstep\n  \
                  have _hpost := BreadthProofs.sink_recv_post_valid \
                  s post hcalled hstep\n  \
                  obtain ⟨hready, hfreeI⟩ := hI\n  \
@@ -300,7 +301,8 @@ fn case_cfg(enc: &ratchet_formal::Encoded, case: &Case) -> VcConfig {
                  | inl h => left; simp [h]\n    \
                  | inr h => right; simp [h]\n  \
                  exact BreadthProofs.sink_ready (s {ready} != 0) \
-                 (s {rv} != 0) (s {rc} != 0) (by simp [hready]) hfree"
+                 (s {count}) (s {rv} != 0) (s {rc} != 0) \
+                 (by simp [hready]) hR hfree"
             ));
         }
         ("FetchCL", "redirect") => {
@@ -321,20 +323,28 @@ fn case_cfg(enc: &ratchet_formal::Encoded, case: &Case) -> VcConfig {
             );
         }
         ("RetireSinkCL", "recv") => {
+            let (count, rv, rc) = (
+                sidx(enc, "count"),
+                sidx(enc, "req.valid"),
+                sidx(enc, "req.consumed"),
+            );
             cfg.invariant = Some(free_inv(enc, "req.valid", "req.consumed"));
             cfg = cfg
-                .bind("pre:count", nat_leaf("s", sidx(enc, "count")))
-                .bind("ok", LeafBinding::bool_(slot_ok("req.valid", "req.consumed")));
-            cfg.proof = Some(
-                "  intro hI _hR hcalled hstep\n  \
+                .bind("pre:count", nat_leaf("s", count))
+                .bind(
+                    "ok",
+                    LeafBinding::bool_(format!(
+                        "(decide (s {count} < 64) && (!(s {rv} != 0) || (s {rc} != 0)))"
+                    )),
+                );
+            cfg.proof = Some(format!(
+                "  intro hI hR hcalled hstep\n  \
                  have _hpost := BreadthProofs.retireSink_recv_post_valid \
                  s post hcalled hstep\n  \
-                 exact (BreadthProofs.slot_free_iff _ _).mpr (by\n    \
-                 cases hI with\n    \
-                 | inl h => left; simp [h]\n    \
-                 | inr h => right; simp [h])"
-                    .into(),
-            );
+                 cases hI with\n  \
+                 | inl h => simp [h, hR]\n  \
+                 | inr h => simp [h, hR]"
+            ));
         }
         other => panic!("breadth case {other:?}"),
     }

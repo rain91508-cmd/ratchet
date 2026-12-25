@@ -21,7 +21,8 @@ use crate::encode::{
     BodyInfer, BodyTySite, CensusField, HelperArg, HelperTySite,
     RawAttr, RawConstructStmt, RawEnumDef, RawExpr, RawFieldDecl,
     RawGenericArg, RawHierarchy, RawInterfaceDef, RawMethodBody,
-    RawRename, RawStructDef, RawToken, RawType, ScanAction,
+    RawHelperSig, RawRename, RawStructDef, RawToken, RawType,
+    ScanAction, ValueTyDeriv,
     ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst, ScanSummary,
     ScannerDerivation, TyRes,
 };
@@ -763,9 +764,153 @@ fn opt_tokens(v: &Option<Vec<RawToken>>) -> String {
     }
 }
 
+
+fn opt_raw_expr(v: &Option<RawExpr>) -> String {
+    match v {
+        Some(e) => format!("(some {})", raw_expr(e)),
+        None => "none".into(),
+    }
+}
+
+fn deriv(d: &ValueTyDeriv) -> String {
+    use ValueTyDeriv as D;
+    match d {
+        D::Lit { kind, text } => {
+            format!("(.lit {} {})", q(kind), q(text))
+        }
+        D::Path { segments, bits_width } => format!(
+            "(.path {} {})",
+            list(segments.iter().map(|seg| q(seg)).collect()),
+            match bits_width {
+                Some(e) => format!("(some {})", raw_expr(e)),
+                None => "none".into(),
+            }
+        ),
+        D::Field { base, member, named } => format!(
+            "(.field {} {} {named})",
+            deriv(base),
+            q(member)
+        ),
+        D::MethodCall { method, receiver, args, turbo } => format!(
+            "(.methodCall {} {} {} {})",
+            q(method),
+            deriv(receiver),
+            deriv(args),
+            list(turbo.iter().map(raw_expr).collect())
+        ),
+        D::Call { func, args, turbo } => format!(
+            "(.call {} {} {})",
+            deriv(func),
+            deriv(args),
+            list(turbo.iter().map(raw_expr).collect())
+        ),
+        D::Index { base, index } => {
+            format!("(.index {} {})", deriv(base), deriv(index))
+        }
+        D::Binary { op, left, right } => format!(
+            "(.binary {} {} {})",
+            q(op),
+            deriv(left),
+            deriv(right)
+        ),
+        D::Unary { op, expr } => {
+            format!("(.unary {} {})", q(op), deriv(expr))
+        }
+        D::Cast { expr, ty } => {
+            format!("(.cast {} {})", deriv(expr), raw_type(ty))
+        }
+        D::Reference(e) => format!("(.reference {})", deriv(e)),
+        D::Paren(e) => format!("(.paren {})", deriv(e)),
+        D::Group(e) => format!("(.group {})", deriv(e)),
+        D::Tuple(e) => format!("(.tuple {})", deriv(e)),
+        D::Array(e) => format!("(.array {})", deriv(e)),
+        D::Repeat { expr, len } => {
+            format!("(.repeat {} {})", deriv(expr), raw_expr(len))
+        }
+        D::Struct { ty, fields, rest } => format!(
+            "(.struct {} {} {})",
+            raw_type(ty),
+            deriv(fields),
+            match rest {
+                Some(r) => format!("(some {})", deriv(r)),
+                None => "none".into(),
+            }
+        ),
+        D::StructField { name, expr } => format!(
+            "(.structField {} {})",
+            opt_str(name),
+            deriv(expr)
+        ),
+        D::Range { start, end } => format!(
+            "(.range {} {})",
+            match start {
+                Some(e) => format!("(some {})", deriv(e)),
+                None => "none".into(),
+            },
+            match end {
+                Some(e) => format!("(some {})", deriv(e)),
+                None => "none".into(),
+            }
+        ),
+        D::If { then_block, else_branch } => format!(
+            "(.ifE {} {})",
+            deriv(then_block),
+            match else_branch {
+                Some(e) => format!("(some {})", deriv(e)),
+                None => "none".into(),
+            }
+        ),
+        D::Match { arms } => format!("(.matchE {})", deriv(arms)),
+        D::Arm { body } => format!("(.arm {})", deriv(body)),
+        D::Block(e) => format!("(.block {})", deriv(e)),
+        D::StmtExpr(e) => format!("(.stmtExpr {})", deriv(e)),
+        D::StmtLocal => ".stmtLocal".into(),
+        D::StmtMacro { name, outcome } => {
+            format!("(.stmtMacro {} {})", q(name), deriv(outcome))
+        }
+        D::StmtOther(k) => format!("(.stmtOther {})", q(k)),
+        D::Macro { name, outcome } => {
+            format!("(.macroE {} {})", q(name), deriv(outcome))
+        }
+        D::MacroSingle(e) => format!("(.macroSingle {})", deriv(e)),
+        D::MacroList(e) => format!("(.macroList {})", deriv(e)),
+        D::MacroNone => ".macroNone".into(),
+        D::Return => ".returnE".into(),
+        D::Let(e) => format!("(.letE {})", deriv(e)),
+        D::While => ".whileE".into(),
+        D::ForLoop => ".forLoop".into(),
+        D::Loop => ".loopE".into(),
+        D::Assign => ".assign".into(),
+        D::Other(k) => format!("(.other {})", q(k)),
+        D::Cons(h, t) => format!("(.cons {} {})", deriv(h), deriv(t)),
+        D::Nil => ".nil".into(),
+    }
+}
+
+fn raw_helper_sig(sig: &RawHelperSig) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}⟩",
+        q(&sig.name),
+        list(sig.type_params.iter().map(|n| q(n)).collect()),
+        list(sig.const_params.iter().map(|n| q(n)).collect()),
+        list(
+            sig.inputs
+                .iter()
+                .map(|i| format!(
+                    "⟨{}, {}, {}⟩",
+                    q(&i.kind),
+                    opt_str(&i.name),
+                    opt_raw_type(&i.ty)
+                ))
+                .collect()
+        ),
+        opt_raw_type(&sig.ret)
+    )
+}
+
 fn raw_rename(r: &RawRename) -> String {
     format!(
-        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
         q(&r.method),
         pairs_str2(&r.rename),
         list(r.block_pre.iter().map(raw_token).collect()),
@@ -775,7 +920,15 @@ fn raw_rename(r: &RawRename) -> String {
         opt_tokens(&r.requires_pre),
         opt_tokens(&r.requires_post),
         opt_tokens(&r.ensures_pre),
-        opt_tokens(&r.ensures_post)
+        opt_tokens(&r.ensures_post),
+        raw_block(&r.block_pre_shape),
+        raw_block(&r.block_post_shape),
+        opt_raw_expr(&r.guard_pre_shape),
+        opt_raw_expr(&r.guard_post_shape),
+        opt_raw_expr(&r.requires_pre_shape),
+        opt_raw_expr(&r.requires_post_shape),
+        opt_raw_expr(&r.ensures_pre_shape),
+        opt_raw_expr(&r.ensures_post_shape)
     )
 }
 
@@ -795,10 +948,20 @@ fn body_infer(v: &Option<BodyInfer>) -> String {
             list(
                 fields
                     .iter()
-                    .map(|(n, t)| format!("({}, {})", q(n), ty_res(t)))
+                    .map(|(n, t, d)| format!(
+                        "({}, {}, {})",
+                        q(n),
+                        ty_res(t),
+                        deriv(d)
+                    ))
                     .collect()
             ),
-            opt_ty_res(rest)
+            match rest {
+                Some((t, d)) => {
+                    format!("(some ({}, {}))", ty_res(t), deriv(d))
+                }
+                None => "none".into(),
+            }
         ),
         Some(BodyInfer::Enum { variant, qualified, unit }) => {
             format!(
@@ -812,13 +975,14 @@ fn body_infer(v: &Option<BodyInfer>) -> String {
 
 fn body_site(site: &BodyTySite) -> String {
     format!(
-        "⟨{}, {}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}, {}⟩",
         q(&site.kind),
         raw_type(&site.ty),
         subst_types(&site.subst_types),
         int_pairs(&site.subst_consts),
         opt_ty_res(&site.resolved),
-        body_infer(&site.infer)
+        body_infer(&site.infer),
+        subst_types(&site.locals)
     )
 }
 
@@ -828,13 +992,13 @@ fn helper_arg(a: &HelperArg) -> String {
             format!("(.fieldAlias {})", opt_ty_res(r))
         }
         HelperArg::LocalAlias => ".localAlias".into(),
-        HelperArg::Val(t) => format!("(.val {})", ty_res(t)),
+        HelperArg::Val(t, d) => format!("(.val {} {})", ty_res(t), deriv(d)),
     }
 }
 
 fn helper_site(site: &HelperTySite) -> String {
     format!(
-        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
+        "⟨{}, {}, {}, {}, {}, {}, {}, {}, {}, {}⟩",
         q(&site.name),
         list(site.params.iter().map(raw_type).collect()),
         opt_raw_type(&site.ret),
@@ -853,7 +1017,8 @@ fn helper_site(site: &HelperTySite) -> String {
                     None => "none".into(),
                 })
                 .collect()
-        )
+        ),
+        subst_types(&site.locals)
     )
 }
 
@@ -1027,13 +1192,18 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     );
     let _ = writeln!(
         out,
+        "def {name}_rawHelperSigs : List RawHelperSig := {}",
+        list(d.raw_helper_sigs.iter().map(raw_helper_sig).collect())
+    );
+    let _ = writeln!(
+        out,
         "theorem {name}_census : checkRaw {name}_constEnv \
          {name}_typeEnv {name}_rawFields {name}_fields \
          {name}_payloads {name}_rawBodies {name}_methods \
          {name}_rawHelpers {name}_helpers {name}_allHelpers \
          {name}_hierarchy {name}_binds {name}_forwarded \
          {name}_renames {name}_bodySites {name}_helperSites \
-         = true := by decide"
+         {name}_rawHelperSigs = true := by decide"
     );
 }
 

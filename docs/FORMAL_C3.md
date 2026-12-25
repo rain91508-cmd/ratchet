@@ -1338,6 +1338,68 @@ miter-refused 0, SV-emission-refused 3,
 encode-refused 0; total 60. Original tables
 unrewritten.
 
+## D1 synth decision addendum (2026-12-25)
+
+The three remaining SV-emission refusals are closed by
+a stdlib design decision, not a formal-layer workaround:
+`SinkCL`, `RetireSinkCL`, and `TopPipelineCL` are now
+`#[cl_component(synth)]`.
+
+Evidence for marking rather than permanent refusal:
+the capture/retire logs are fixed 64-entry register
+files (no dynamic storage), every other shape is
+already in the synth subset (pending slot, state
+arrays, dynamic index with generated bounds assertion),
+`SourceCL` (the symmetric testbench source) and `TopCL`
+(pure wiring over synth children) are already
+synth-marked, and the top is pure wiring. The one
+unsound shape was capacity: readiness did not enforce
+`count < 64`, so a 65th accept faulted on the log index
+in CL and aliased under SV address truncation. Capacity
+is now readiness-enforced (`SinkCL.recv` ready only
+while `ready && count < 64`; `RetireSinkCL.recv` only
+while `count < 64`), so overflow is backpressure --
+execute's always-accept assertion fires on a full
+retire log instead of an out-of-bounds write. In SV,
+`SinkCL.ready` is a reset-true register; the CL poke
+remains a testbench affordance. Random-legal stepping
+now records zero obligation violations for all three
+(the log `oob` class is retired). Encoding/Lean corpus
+regeneration touches exactly the three components.
+
+`TopPipelineCL` emission additionally needed the fetch
+instance specialization in the formal harness: corpus
+`imem` is all-Halt, now supplied as the packed SV
+literal matching the encoder config (the recorded
+`imem` plain-config refusal). The sink child is
+instantiated, not externalized.
+
+Refinement legs at the original 60 s/engine cap, prove
+depth 4, BMC depth 6, capacity invariant (`count <= 64`,
+pending beat rides a non-full log, log entries at/after
+`count` reset-zero; without the reset-zero clauses the
+RetireSinkCL boolector leg is load-sensitive at cap),
+env-gated `RATCHET_FORMAL_D1=1` in
+`unknowns_c3_d1_synth`, miter-build gate always-on in
+`c3_g2_refinement_refusals`:
+
+| component | prove legs | BMC-6 | mutant |
+|---|---|---|---|
+| SinkCL | bitwuzla PASS 23.7 s, boolector PASS 45.8 s (z3/cvc5/yices Unknown) | bitwuzla PASS 13.5 s | FAIL 10.7 s |
+| RetireSinkCL | bitwuzla PASS 29.0 s, boolector PASS 56.3 s (z3/cvc5/yices Unknown) | bitwuzla PASS 24.7 s | FAIL 18.4 s |
+| TopPipelineCL | z3/bitwuzla/boolector Unknown | bitwuzla PASS 37.6 s | FAIL 29.1 s |
+
+SinkCL and RetireSinkCL reclassify SV-emission-refused
+-> **proven** under the any-two-engines ruling;
+TopPipelineCL reclassifies SV-emission-refused ->
+Unknown, tabled (prove cone includes ExecuteCL, itself
+Unknown; BMC base passes, no FAIL divergence).
+
+Coverage counts move: proven 43 -> 45, Unknown 6 -> 7
+(ExecuteCL, MultiplierCL, the four LRU shapes,
+TopPipelineCL), prove-only 3, z3-only 4, harness-only
+1, miter-refused 0, SV-emission-refused 3 -> 0,
+encode-refused 0; total 60. Original tables
 ## LRU slice decomposition addendum (2026-12-25)
 
 The four LRU Unknowns were frontend-bound, not
@@ -1395,9 +1457,11 @@ separable follow-up is SV-emitter size (phase
 duplication), not decomposition. Mutant legs
 inconclusive (Unknown), recorded as such.
 
-Coverage counts move: proven 43 -> 45, Unknown
-6 -> 4 (ExecuteCL, MultiplierCL, SeqPlruCL,
-SetAssocLruCL), prove-only 3, z3-only 4,
-harness-only 1, miter-refused 0, SV-emission-refused
-3, encode-refused 0; total 60. Original tables
-unrewritten.
+Coverage counts move (merged with the D1 addendum
+above, which landed first at proven 45, Unknown 7,
+SV-emission-refused 0): proven 45 -> 47, Unknown
+7 -> 5 (ExecuteCL, MultiplierCL, SeqPlruCL,
+SetAssocLruCL, TopPipelineCL), prove-only 3, z3-only
+4, harness-only 1, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+Original tables unrewritten.

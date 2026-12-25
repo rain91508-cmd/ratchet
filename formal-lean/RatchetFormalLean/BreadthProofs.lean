@@ -71,14 +71,19 @@ theorem normal_enq_ready_iff (count cap : Nat)
   | inl h => simp [h]
   | inr h => simp [h]
 
-/-- Sink recv readiness under ready + free req slot. -/
-theorem sink_ready (ready reqValid reqConsumed : Bool)
+/-- Sink recv readiness under ready + non-full log
+(capacity readiness, D1 decision 2026-12-25) + free
+req slot. -/
+theorem sink_ready (ready : Bool) (count : Nat)
+    (reqValid reqConsumed : Bool)
     (hready : ready = true)
+    (hcount : count < 64)
     (hfree : reqValid = false ∨ reqConsumed = true) :
-    (ready && ((!reqValid) || reqConsumed)) = true := by
+    (ready && decide (count < 64) &&
+      ((!reqValid) || reqConsumed)) = true := by
   cases hfree with
-  | inl h => simp [hready, h]
-  | inr h => simp [hready, h]
+  | inl h => simp [hready, hcount, h]
+  | inr h => simp [hready, hcount, h]
 
 /-! ## Per-component action-body post lemmas
 
@@ -235,11 +240,15 @@ theorem queue_deq_mutated_ensures_false (count : Nat)
 /-- Mutated sink ensures (ok is false) under ready +
 free req slot. -/
 theorem sink_mutated_ensures_false
-    (ready reqValid reqConsumed : Bool)
+    (ready : Bool) (count : Nat)
+    (reqValid reqConsumed : Bool)
     (hready : ready = true)
+    (hcount : count < 64)
     (hfree : reqValid = false ∨ reqConsumed = true) :
-    ¬ (ready && ((!reqValid) || reqConsumed)) = false := by
-  have h := sink_ready ready reqValid reqConsumed hready hfree
+    ¬ (ready && decide (count < 64) &&
+      ((!reqValid) || reqConsumed)) = false := by
+  have h := sink_ready ready count reqValid reqConsumed
+    hready hcount hfree
   simp [h]
 
 end RatchetFormalLean.BreadthProofs

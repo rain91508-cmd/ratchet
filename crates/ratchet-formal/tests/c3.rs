@@ -59,6 +59,24 @@ struct Dut {
 
 const HIERARCHY_TOPS: &[&str] = &["TopCL", "BufferValidReadyCL", "TopPipelineCL"];
 
+fn all_halt_imem_literal() -> String {
+    // Instr { op: 3-bit tag (Halt = 6), rd/rs1/rs2 u8,
+    // imm i64, target u32 } = 123 bits MSB-first;
+    // [Instr; 16] element 0 at LSB, 1968 bits total.
+    let mut acc = vec![0u8; (1968 + 7) / 8];
+    for i in 0..16u32 {
+        let bit = i * 123 + 120;
+        for b in 0..3u32 {
+            if (6u32 >> b) & 1 == 1 {
+                let at = bit + b;
+                acc[(at / 8) as usize] |= 1 << (at % 8);
+            }
+        }
+    }
+    let hex: String = acc.iter().rev().map(|b| format!("{b:02x}")).collect();
+    format!("1968'h{hex}")
+}
+
 fn emit_dut(name: &str) -> Dut {
     let (_, entry) = corpus_enc(name);
     let sources = source_files(entry.file);
@@ -66,6 +84,16 @@ fn emit_dut(name: &str) -> Dut {
     if HIERARCHY_TOPS.contains(&name) {
         let mut design = DesignConfig::new(name).expose_versions();
         design.top = emit_config_for(&cfg);
+        if name == "TopPipelineCL" {
+            // Match the encoder specialization: corpus imem is
+            // all-Halt (Op tag 6, other fields 0), packed
+            // MSB-first per Instr (123 bits), element 0 at LSB.
+            design = design.instance(
+                "fetch",
+                ratchet_sv::EmitConfig::new("FetchCL")
+                    .config_value("imem", &all_halt_imem_literal()),
+            );
+        }
         if name == "TopCL" {
             // Match the encoder specialization: source base/limit.
             design = design.instance(
@@ -1978,6 +2006,70 @@ fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
             }
             Some(Expr::and(parts))
         }
+        "SinkCL" | "RetireSinkCL" => {
+            // Capture-log capacity: count never exceeds the
+            // 64-entry log, a pending beat rides a non-full
+            // log (readiness enforces count < 64 at accept;
+            // commit consumes and increments), and log
+            // entries at/after count are still reset-zero
+            // (writes are sequential from 0).
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("count", 64);
+            let mut parts = vec![
+                Expr::ule(count.clone(), Expr::bv(64, 64)),
+                Expr::implies(
+                    Expr::and(vec![
+                        Expr::bool_var("req.valid"),
+                        Expr::bool_var("req.consumed").not(),
+                    ]),
+                    Expr::ult(count.clone(), Expr::bv(64, 64)),
+                ),
+            ];
+            let logs: &[(&str, u32)] = if name == "SinkCL" {
+                &[("log", 64)]
+            } else {
+                &[("log_pc", 32), ("log_result", 64)]
+            };
+            for (field, w) in logs {
+                for i in 0..64u128 {
+                    parts.push(Expr::implies(
+                        Expr::ule(count.clone(), Expr::bv(i, 64)),
+                        Expr::eq(
+                            Expr::bv_var(format!("{field}[{i}]"), *w),
+                            Expr::bv(0, *w),
+                        ),
+                    ));
+                }
+            }
+            Some(Expr::and(parts))
+        }
+        "TopPipelineCL" => {
+            // Sink child capacity invariant, instance-prefixed.
+            use ratchet_formal::Expr;
+            let count = Expr::bv_var("sink.count", 64);
+            let mut parts = vec![
+                Expr::ule(count.clone(), Expr::bv(64, 64)),
+                Expr::implies(
+                    Expr::and(vec![
+                        Expr::bool_var("sink.req.valid"),
+                        Expr::bool_var("sink.req.consumed").not(),
+                    ]),
+                    Expr::ult(count.clone(), Expr::bv(64, 64)),
+                ),
+            ];
+            for (field, w) in [("sink.log_pc", 32), ("sink.log_result", 64)] {
+                for i in 0..64u128 {
+                    parts.push(Expr::implies(
+                        Expr::ule(count.clone(), Expr::bv(i, 64)),
+                        Expr::eq(
+                            Expr::bv_var(format!("{field}[{i}]"), w),
+                            Expr::bv(0, w),
+                        ),
+                    ));
+                }
+            }
+            Some(Expr::and(parts))
+        }
         _ => None,
     }
 }
@@ -2255,20 +2347,26 @@ fn c3_g2_refinement_refusals() {
         .unwrap_or_else(|e| panic!("miter {name} must build: {e}"));
         println!("{name} miter builds (refused-class attack)");
     }
-    // Remaining SV-emission refusals are deliberate D1:
-    // SinkCL / RetireSinkCL are testbench-shaped and
-    // unmarked (not synth), TopPipelineCL holds the sink.
-    // Refusal by name stands; marking them synth is a
-    // stdlib design decision, not a formal-layer gap.
-    for name in ["SinkCL", "RetireSinkCL"] {
-        let (_, entry) = corpus_enc(name);
-        let sources = source_files(entry.file);
-        let cfg = corpus_config(name);
-        let err = emit(&sources, &emit_config_for(&cfg).expose_versions())
-            .err()
-            .unwrap_or_else(|| panic!("{name} emission must refuse by name"));
-        println!("{name} emission refused: {err}");
-        assert!(err.0.contains("synth"), "{err}");
+    // D1 decision (2026-12-25): SinkCL / RetireSinkCL /
+    // TopPipelineCL are synth-marked (capture log is a
+    // fixed 64-entry register file, capacity
+    // readiness-enforced; top is pure wiring as TopCL).
+    // Their miters must build; verdict legs are env-gated
+    // in unknowns_c3_d1_synth.
+    for name in ["SinkCL", "RetireSinkCL", "TopPipelineCL"] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("miter {name} must build (D1 synth): {e}"));
+        println!("{name} miter builds (D1 synth decision)");
     }
     // Regression (2026-12-24 re-verification): the signed
     // overflow lower bound is MIN sign-extended; unfolded,
@@ -2555,4 +2653,152 @@ fn c3_g2_debug_one() {
     if verdict == "FAIL" {
         println!("{out}");
     }
+}
+
+/// D1 synth decision legs (2026-12-25): SinkCL /
+/// RetireSinkCL prove-4 under bitwuzla + boolector
+/// (any-two counted legs; z3/cvc5/yices Unknown at cap
+/// on the 64-entry log register file), BMC-6 bitwuzla,
+/// negated-corr_io mutant BMC-6 FAIL. TopPipelineCL
+/// prove-4 Unknown under z3/bitwuzla/boolector at cap,
+/// BMC-6 bitwuzla PASS, mutant FAIL -- class Unknown,
+/// tabled. Env-gated heavy legs, original 60 s/engine
+/// cap.
+#[test]
+fn unknowns_c3_d1_synth() {
+    if std::env::var_os("RATCHET_FORMAL_D1").is_none() {
+        println!("SKIP unknowns_c3_d1_synth (set RATCHET_FORMAL_D1=1)");
+        return;
+    }
+    if !tools_present(
+        "unknowns_c3_d1_synth",
+        &[("RATCHET_FORMAL_SBY", "sby")],
+    ) {
+        return;
+    }
+    for name in ["SinkCL", "RetireSinkCL"] {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        for engine in ["bitwuzla", "boolector"] {
+            let (v, t, out) = sby_run(
+                &format!("{name}-d1"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                engine,
+                60,
+            );
+            println!(
+                "{name} d1 prove4 {engine} {} {:.1}s",
+                match v {
+                    SbyVerdict::Pass => "PASS",
+                    SbyVerdict::Fail => "FAIL",
+                    SbyVerdict::Unknown => "UNKNOWN",
+                },
+                t.as_secs_f64()
+            );
+            assert!(
+                matches!(v, SbyVerdict::Pass),
+                "{name} prove4 {engine} counted leg\n{out}"
+            );
+        }
+        let (v, t, out) = sby_run(
+            &format!("{name}-d1"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} d1 bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+        assert!(matches!(v, SbyVerdict::Pass), "{name} bmc6\n{out}");
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+        let (v, t, out) = sby_run(
+            &format!("{name}-d1-mut"),
+            &mutated,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} d1 mutated bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+        assert!(matches!(v, SbyVerdict::Fail), "mutated {name}\n{out}");
+    }
+    // TopPipelineCL: prove Unknown at cap (no FAIL),
+    // BMC-6 PASS, mutant FAIL.
+    let name = "TopPipelineCL";
+    let (enc, _) = corpus_enc(name);
+    let dut = emit_dut(name);
+    let inv = invariant_for(name);
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+    for engine in ["z3", "bitwuzla", "boolector"] {
+        let (v, t, out) = sby_run(
+            &format!("{name}-d1"),
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!(
+            "{name} d1 prove4 {engine} {} {:.1}s",
+            match v {
+                SbyVerdict::Pass => "PASS",
+                SbyVerdict::Fail => "FAIL",
+                SbyVerdict::Unknown => "UNKNOWN",
+            },
+            t.as_secs_f64()
+        );
+        assert!(
+            !matches!(v, SbyVerdict::Fail),
+            "{name} prove4 {engine} divergence\n{out}"
+        );
+    }
+    let (v, t, out) = sby_run(
+        &format!("{name}-d1"),
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} d1 bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+    assert!(matches!(v, SbyVerdict::Pass), "{name} bmc6\n{out}");
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+    let (v, t, out) = sby_run(
+        &format!("{name}-d1-mut"),
+        &mutated,
+        &miter.top,
+        "bmc",
+        6,
+        "bitwuzla",
+        60,
+    );
+    println!("{name} d1 mutated bmc6 bitwuzla {:.1}s", t.as_secs_f64());
+    assert!(matches!(v, SbyVerdict::Fail), "mutated {name}\n{out}");
 }

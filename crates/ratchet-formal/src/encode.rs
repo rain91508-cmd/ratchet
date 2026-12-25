@@ -398,6 +398,12 @@ pub struct ScannerDerivation {
     pub body_sites: Vec<BodyTySite>,
     /// Helper-inlining type-resolution sites, deduplicated.
     pub helper_sites: Vec<HelperTySite>,
+    /// Raw world fn/helper signature inventory in collection
+    /// order (duplicates kept): the Lean mirror re-derives
+    /// each helper site's parameter/return shapes and the
+    /// `all_helpers` arg names from these raw inputs, so
+    /// signature shape transcription is checked, not trusted.
+    pub raw_helper_sigs: Vec<RawHelperSig>,
 }
 
 /// Resolved value type, transcribed from the encoder `Ty`
@@ -722,6 +728,18 @@ pub struct RawRename {
     pub requires_post: Option<Vec<RawToken>>,
     pub ensures_pre: Option<Vec<RawToken>>,
     pub ensures_post: Option<Vec<RawToken>>,
+    /// Raw syn shapes before/after renaming: the Lean mirror
+    /// recomputes the post shape as the rename applied to the
+    /// pre shape (`renameRaw`), so reparse shape preservation
+    /// is checked, not trusted.
+    pub block_pre_shape: Vec<RawExpr>,
+    pub block_post_shape: Vec<RawExpr>,
+    pub guard_pre_shape: Option<RawExpr>,
+    pub guard_post_shape: Option<RawExpr>,
+    pub requires_pre_shape: Option<RawExpr>,
+    pub requires_post_shape: Option<RawExpr>,
+    pub ensures_pre_shape: Option<RawExpr>,
+    pub ensures_post_shape: Option<RawExpr>,
 }
 
 /// Inference inputs a body-local resolution depended on:
@@ -732,8 +750,8 @@ pub struct RawRename {
 pub enum BodyInfer {
     Struct {
         name: String,
-        fields: Vec<(String, TyRes)>,
-        rest: Option<TyRes>,
+        fields: Vec<(String, TyRes, ValueTyDeriv)>,
+        rest: Option<(TyRes, ValueTyDeriv)>,
     },
     Enum {
         variant: String,
@@ -757,6 +775,9 @@ pub struct BodyTySite {
     pub subst_consts: Vec<(String, i64)>,
     pub resolved: Option<TyRes>,
     pub infer: Option<BodyInfer>,
+    /// Local-variable type snapshot at the site (unmangled
+    /// names): the environment value-type derivations read.
+    pub locals: Vec<(String, TyRes)>,
 }
 
 /// One helper-call argument as lowering classified it:
@@ -768,7 +789,7 @@ pub struct BodyTySite {
 pub enum HelperArg {
     FieldAlias(Option<TyRes>),
     LocalAlias,
-    Val(TyRes),
+    Val(TyRes, ValueTyDeriv),
 }
 
 /// One helper inlining's type-resolution decisions:
@@ -790,6 +811,85 @@ pub struct HelperTySite {
     pub subst_consts: Vec<(String, i64)>,
     pub ret_resolved: Option<TyRes>,
     pub coerce_resolved: Vec<Option<Option<TyRes>>>,
+    /// Local-variable type snapshot at the call site.
+    pub locals: Vec<(String, TyRes)>,
+}
+
+/// One raw helper signature input as transcribed from syn:
+/// receiver, typed ident pattern (kept as a parameter), or
+/// typed other pattern (skipped by collection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHelperInput {
+    pub kind: String,
+    pub name: Option<String>,
+    pub ty: Option<RawType>,
+}
+
+/// Raw world fn/helper signature: generic parameter names,
+/// raw inputs, return shape (`None` = default unit). The
+/// Lean mirror re-derives the collected parameter list
+/// (typed-ident inputs only) and ties every helper site's
+/// shapes to the first definition of its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHelperSig {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub const_params: Vec<String>,
+    pub inputs: Vec<RawHelperInput>,
+    pub ret: Option<RawType>,
+}
+
+/// Value-type derivation tree for one lowered expression
+/// feeding generic inference (struct-literal field/rest
+/// value, helper argument value): the expression shape with
+/// the type-relevant details raw shapes drop (cast target,
+/// struct path type, literal suffix text, macro outcome).
+/// Binary cons-encoded like `RawExpr` so Lean `decide`
+/// kernel-reduces. The Lean mirror recomputes the lowered
+/// value type from this tree against the census/payloads,
+/// helper signature inventory, type environment, ambient
+/// substitution, and the recorded local-type snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueTyDeriv {
+    Lit { kind: String, text: String },
+    Path { segments: Vec<String>, bits_width: Option<Box<RawExpr>> },
+    Field { base: Box<ValueTyDeriv>, member: String, named: bool },
+    MethodCall { method: String, receiver: Box<ValueTyDeriv>, args: Box<ValueTyDeriv>, turbo: Vec<RawExpr> },
+    Call { func: Box<ValueTyDeriv>, args: Box<ValueTyDeriv>, turbo: Vec<RawExpr> },
+    Index { base: Box<ValueTyDeriv>, index: Box<ValueTyDeriv> },
+    Binary { op: String, left: Box<ValueTyDeriv>, right: Box<ValueTyDeriv> },
+    Unary { op: String, expr: Box<ValueTyDeriv> },
+    Cast { expr: Box<ValueTyDeriv>, ty: RawType },
+    Reference(Box<ValueTyDeriv>),
+    Paren(Box<ValueTyDeriv>),
+    Group(Box<ValueTyDeriv>),
+    Tuple(Box<ValueTyDeriv>),
+    Array(Box<ValueTyDeriv>),
+    Repeat { expr: Box<ValueTyDeriv>, len: RawExpr },
+    Struct { ty: RawType, fields: Box<ValueTyDeriv>, rest: Option<Box<ValueTyDeriv>> },
+    StructField { name: Option<String>, expr: Box<ValueTyDeriv> },
+    Range { start: Option<Box<ValueTyDeriv>>, end: Option<Box<ValueTyDeriv>> },
+    If { then_block: Box<ValueTyDeriv>, else_branch: Option<Box<ValueTyDeriv>> },
+    Match { arms: Box<ValueTyDeriv> },
+    Arm { body: Box<ValueTyDeriv> },
+    Block(Box<ValueTyDeriv>),
+    StmtExpr(Box<ValueTyDeriv>),
+    StmtLocal,
+    StmtMacro { name: String, outcome: Box<ValueTyDeriv> },
+    StmtOther(String),
+    Macro { name: String, outcome: Box<ValueTyDeriv> },
+    MacroSingle(Box<ValueTyDeriv>),
+    MacroList(Box<ValueTyDeriv>),
+    MacroNone,
+    Return,
+    Let(Box<ValueTyDeriv>),
+    While,
+    ForLoop,
+    Loop,
+    Assign,
+    Other(String),
+    Cons(Box<ValueTyDeriv>, Box<ValueTyDeriv>),
+    Nil,
 }
 
 pub type EncResult<T> = Result<T, String>;
@@ -1276,6 +1376,7 @@ struct World {
     raw_structs: Vec<RawStructDef>,
     raw_enums: Vec<RawEnumDef>,
     raw_interfaces: Vec<RawInterfaceDef>,
+    raw_fns: Vec<RawHelperSig>,
 }
 
 fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
@@ -1517,6 +1618,12 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                 };
                 let (total_variant, total_variant_err) =
                     helper_total_variant(&f.attrs, &f.sig.ident.to_string());
+                world.raw_fns.push(raw_helper_sig(
+                    &f.sig.ident.to_string(),
+                    &f.sig.generics,
+                    &f.sig.inputs,
+                    &f.sig.output,
+                ));
                 world.fns.push(FnDef {
                     name: f.sig.ident.to_string(),
                     type_params: tp,
@@ -1590,6 +1697,12 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                                 &m.attrs,
                                 &m.sig.ident.to_string(),
                             );
+                        world.raw_fns.push(raw_helper_sig(
+                            &m.sig.ident.to_string(),
+                            &m.sig.generics,
+                            &m.sig.inputs,
+                            &m.sig.output,
+                        ));
                         world.fns.push(FnDef {
                             name: m.sig.ident.to_string(),
                             type_params: tp,
@@ -2910,6 +3023,13 @@ fn parse_hierarchy(
             let guard_pre = etoks(&method.guard);
             let requires_pre = etoks(&method.requires);
             let ensures_pre = etoks(&method.ensures);
+            let block_pre_shape = raw_block(&method.block);
+            let guard_pre_shape =
+                method.guard.as_ref().map(raw_expr);
+            let requires_pre_shape =
+                method.requires.as_ref().map(raw_expr);
+            let ensures_pre_shape =
+                method.ensures.as_ref().map(raw_expr);
             method.block = rename_block(&method.block, &rename)?;
             if let Some(g) = &method.guard {
                 method.guard = Some(rename_expr(g, &rename)?);
@@ -2934,6 +3054,20 @@ fn parse_hierarchy(
                 requires_post: etoks(&method.requires),
                 ensures_pre,
                 ensures_post: etoks(&method.ensures),
+                block_pre_shape,
+                block_post_shape: raw_block(&method.block),
+                guard_pre_shape,
+                guard_post_shape: method.guard.as_ref().map(raw_expr),
+                requires_pre_shape,
+                requires_post_shape: method
+                    .requires
+                    .as_ref()
+                    .map(raw_expr),
+                ensures_pre_shape,
+                ensures_post_shape: method
+                    .ensures
+                    .as_ref()
+                    .map(raw_expr),
             });
             methods.push(method);
         }
@@ -5116,6 +5250,343 @@ fn raw_expr(e: &syn::Expr) -> RawExpr {
     }
 }
 
+
+fn raw_helper_sig(
+    name: &str,
+    generics: &syn::Generics,
+    inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>,
+    output: &syn::ReturnType,
+) -> RawHelperSig {
+    let (tp, cp) = generic_names(generics);
+    RawHelperSig {
+        name: name.into(),
+        type_params: tp,
+        const_params: cp,
+        inputs: inputs
+            .iter()
+            .map(|a| match a {
+                syn::FnArg::Receiver(_) => RawHelperInput {
+                    kind: "receiver".into(),
+                    name: None,
+                    ty: None,
+                },
+                syn::FnArg::Typed(t) => match &*t.pat {
+                    syn::Pat::Ident(pi) => RawHelperInput {
+                        kind: "typed-ident".into(),
+                        name: Some(pi.ident.to_string()),
+                        ty: Some(raw_type(&t.ty)),
+                    },
+                    _ => RawHelperInput {
+                        kind: "typed-other".into(),
+                        name: None,
+                        ty: Some(raw_type(&t.ty)),
+                    },
+                },
+            })
+            .collect(),
+        ret: match output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, ty) => Some(raw_type(ty)),
+        },
+    }
+}
+
+fn deriv_list(items: Vec<ValueTyDeriv>) -> ValueTyDeriv {
+    let mut out = ValueTyDeriv::Nil;
+    for it in items.into_iter().rev() {
+        out = ValueTyDeriv::Cons(Box::new(it), Box::new(out));
+    }
+    out
+}
+
+fn deriv_block(block: &syn::Block) -> ValueTyDeriv {
+    deriv_list(block.stmts.iter().map(deriv_stmt).collect())
+}
+
+fn deriv_stmt(stmt: &syn::Stmt) -> ValueTyDeriv {
+    match stmt {
+        syn::Stmt::Local(_) => ValueTyDeriv::StmtLocal,
+        syn::Stmt::Expr(e, _) => {
+            ValueTyDeriv::StmtExpr(Box::new(value_deriv(e)))
+        }
+        syn::Stmt::Macro(m) => ValueTyDeriv::StmtMacro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(deriv_macro_outcome(&m.mac)),
+        },
+        syn::Stmt::Item(_) => ValueTyDeriv::StmtOther("item".into()),
+    }
+}
+
+fn deriv_macro_outcome(mac: &syn::Macro) -> ValueTyDeriv {
+    if let Ok(e) = syn::parse2::<syn::Expr>(mac.tokens.clone()) {
+        ValueTyDeriv::MacroSingle(Box::new(value_deriv(&e)))
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        ValueTyDeriv::MacroList(Box::new(deriv_list(
+            list.iter().map(value_deriv).collect(),
+        )))
+    } else {
+        ValueTyDeriv::MacroNone
+    }
+}
+
+/// Transcribe one lowered expression into its value-type
+/// derivation tree (shape only; the Lean mirror recomputes
+/// the type). Unhandled variants are `Other` by name.
+fn value_deriv(e: &syn::Expr) -> ValueTyDeriv {
+    use ValueTyDeriv as D;
+    match e {
+        syn::Expr::Lit(l) => {
+            let (kind, text) = match &l.lit {
+                syn::Lit::Int(i) => ("int", i.to_string()),
+                syn::Lit::Bool(b) => {
+                    ("bool", if b.value { "true" } else { "false" }.into())
+                }
+                syn::Lit::Float(f) => ("float", f.to_string()),
+                syn::Lit::Str(v) => ("str", v.value()),
+                syn::Lit::Char(c) => ("char", c.value().to_string()),
+                _ => ("other", String::new()),
+            };
+            D::Lit { kind: kind.into(), text }
+        }
+        syn::Expr::Path(p) => {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect();
+            let bits_width = if segs.len() >= 2
+                && segs[segs.len() - 2] == "Bits"
+            {
+                match &p.path.segments[segs.len() - 2].arguments {
+                    syn::PathArguments::AngleBracketed(ab) => ab
+                        .args
+                        .iter()
+                        .find_map(|a| match a {
+                            syn::GenericArgument::Const(e) => {
+                                Some(Box::new(raw_expr(e)))
+                            }
+                            syn::GenericArgument::Type(t) => {
+                                // Named const argument as type path.
+                                Some(Box::new(RawExpr::Path {
+                                    segments: vec![ty_text(t)],
+                                    qself: false,
+                                }))
+                            }
+                            _ => None,
+                        }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            D::Path { segments: segs, bits_width }
+        }
+        syn::Expr::Field(f) => D::Field {
+            base: Box::new(value_deriv(&f.base)),
+            member: match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            },
+            named: matches!(f.member, syn::Member::Named(_)),
+        },
+        syn::Expr::MethodCall(mc) => D::MethodCall {
+            method: mc.method.to_string(),
+            receiver: Box::new(value_deriv(&mc.receiver)),
+            args: Box::new(deriv_list(
+                mc.args.iter().map(value_deriv).collect(),
+            )),
+            turbo: mc
+                .turbofish
+                .as_ref()
+                .map(|t| {
+                    t.args
+                        .iter()
+                        .filter_map(|a| match a {
+                            syn::GenericArgument::Const(e) => {
+                                Some(raw_expr(e))
+                            }
+                            syn::GenericArgument::Type(t) => {
+                                Some(RawExpr::Path {
+                                    segments: vec![ty_text(t)],
+                                    qself: false,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        syn::Expr::Call(c) => D::Call {
+            func: Box::new(value_deriv(&c.func)),
+            args: Box::new(deriv_list(
+                c.args.iter().map(value_deriv).collect(),
+            )),
+            turbo: match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|seg| match &seg.arguments {
+                        syn::PathArguments::AngleBracketed(ab) => {
+                            Some(
+                                ab.args
+                                    .iter()
+                                    .filter_map(|a| match a {
+                                        syn::GenericArgument::Const(e) => {
+                                            Some(raw_expr(e))
+                                        }
+                                        syn::GenericArgument::Type(t) => {
+                                            Some(RawExpr::Path {
+                                                segments: vec![ty_text(t)],
+                                                qself: false,
+                                            })
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            },
+        },
+        syn::Expr::Index(ix) => D::Index {
+            base: Box::new(value_deriv(&ix.expr)),
+            index: Box::new(value_deriv(&ix.index)),
+        },
+        syn::Expr::Binary(b) => {
+            if is_assign_op(&b.op) {
+                D::Assign
+            } else {
+                D::Binary {
+                    op: bin_op_name(&b.op).into(),
+                    left: Box::new(value_deriv(&b.left)),
+                    right: Box::new(value_deriv(&b.right)),
+                }
+            }
+        }
+        syn::Expr::Unary(u) => D::Unary {
+            op: match u.op {
+                syn::UnOp::Deref(_) => "Deref",
+                syn::UnOp::Not(_) => "Not",
+                syn::UnOp::Neg(_) => "Neg",
+                _ => "Other",
+            }
+            .into(),
+            expr: Box::new(value_deriv(&u.expr)),
+        },
+        syn::Expr::Cast(c) => D::Cast {
+            expr: Box::new(value_deriv(&c.expr)),
+            ty: raw_type(&c.ty),
+        },
+        syn::Expr::Reference(r) => {
+            D::Reference(Box::new(value_deriv(&r.expr)))
+        }
+        syn::Expr::Paren(p) => D::Paren(Box::new(value_deriv(&p.expr))),
+        syn::Expr::Group(g) => D::Group(Box::new(value_deriv(&g.expr))),
+        syn::Expr::Tuple(t) => D::Tuple(Box::new(deriv_list(
+            t.elems.iter().map(value_deriv).collect(),
+        ))),
+        syn::Expr::Array(a) => D::Array(Box::new(deriv_list(
+            a.elems.iter().map(value_deriv).collect(),
+        ))),
+        syn::Expr::Repeat(r) => D::Repeat {
+            expr: Box::new(value_deriv(&r.expr)),
+            len: raw_expr(&r.len),
+        },
+        syn::Expr::Struct(s) => D::Struct {
+            ty: raw_type(&syn::Type::Path(syn::TypePath {
+                qself: None,
+                path: s.path.clone(),
+            })),
+            fields: Box::new(deriv_list(
+                s.fields
+                    .iter()
+                    .map(|f| D::StructField {
+                        name: match &f.member {
+                            syn::Member::Named(id) => {
+                                Some(id.to_string())
+                            }
+                            syn::Member::Unnamed(_) => None,
+                        },
+                        expr: Box::new(value_deriv(&f.expr)),
+                    })
+                    .collect(),
+            )),
+            rest: s.rest.as_ref().map(|r| Box::new(value_deriv(r))),
+        },
+        syn::Expr::Range(r) => D::Range {
+            start: r.start.as_ref().map(|e| Box::new(value_deriv(e))),
+            end: r.end.as_ref().map(|e| Box::new(value_deriv(e))),
+        },
+        syn::Expr::If(i) => D::If {
+            then_block: Box::new(deriv_block(&i.then_branch)),
+            else_branch: i
+                .else_branch
+                .as_ref()
+                .map(|(_, e)| Box::new(value_deriv(e))),
+        },
+        syn::Expr::Match(m) => D::Match {
+            arms: Box::new(deriv_list(
+                m.arms
+                    .iter()
+                    .map(|a| D::Arm {
+                        body: Box::new(value_deriv(&a.body)),
+                    })
+                    .collect(),
+            )),
+        },
+        syn::Expr::Block(b) => D::Block(Box::new(deriv_block(&b.block))),
+        syn::Expr::Macro(m) => D::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(deriv_macro_outcome(&m.mac)),
+        },
+        syn::Expr::Return(_) => D::Return,
+        syn::Expr::Let(l) => D::Let(Box::new(value_deriv(&l.expr))),
+        syn::Expr::While(_) => D::While,
+        syn::Expr::ForLoop(_) => D::ForLoop,
+        syn::Expr::Loop(_) => D::Loop,
+        syn::Expr::Assign(_) => D::Assign,
+        other => D::Other(
+            match other {
+                syn::Expr::Async(_) => "async",
+                syn::Expr::Await(_) => "await",
+                syn::Expr::Break(_) => "break",
+                syn::Expr::Closure(_) => "closure",
+                syn::Expr::Const(_) => "const",
+                syn::Expr::Continue(_) => "continue",
+                syn::Expr::Infer(_) => "infer",
+                syn::Expr::Try(_) => "try",
+                syn::Expr::TryBlock(_) => "try-block",
+                syn::Expr::Unsafe(_) => "unsafe",
+                syn::Expr::Verbatim(_) => "verbatim",
+                syn::Expr::Yield(_) => "yield",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
 fn collect_call_names_expr(e: &ScanExprAst, out: &mut BTreeSet<String>) {
     use ScanExprAst as A;
     match e {
@@ -5642,6 +6113,34 @@ impl<'a> Lower<'a> {
         )
     }
 
+    fn locals_snapshot(&self) -> Vec<(String, TyRes)> {
+        let mut out: Vec<(String, TyRes)> = Vec::new();
+        for (k, ty) in &self.local_tys {
+            if let Some(name) = k.strip_prefix(&self.prefix) {
+                if !name.is_empty()
+                    && !out.iter().any(|(n, _)| n == name)
+                {
+                    out.push((name.to_string(), ty_res(ty)));
+                }
+            }
+        }
+        // Reference aliases read through to the aliased type.
+        for (mangled, target) in &self.aliases {
+            if let Some(name) = mangled.strip_prefix(&self.prefix) {
+                if let Some(ty) = self.local_tys.get(target) {
+                    if let Some(slot) =
+                        out.iter_mut().find(|(n, _)| n == name)
+                    {
+                        slot.1 = ty_res(ty);
+                    } else {
+                        out.push((name.to_string(), ty_res(ty)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn record_body_site(
         &mut self,
         kind: &str,
@@ -5658,6 +6157,7 @@ impl<'a> Lower<'a> {
             subst_consts,
             resolved: resolved.map(ty_res),
             infer,
+            locals: self.locals_snapshot(),
         };
         if !self.body_sites.contains(&site) {
             self.body_sites.push(site);
@@ -8422,9 +8922,17 @@ impl<'a> Lower<'a> {
                 name: name.clone(),
                 fields: field_vals
                     .iter()
-                    .map(|(n, v)| (n.clone(), ty_res(&v.ty)))
+                    .zip(s.fields.iter())
+                    .map(|((n, v), f)| {
+                        (n.clone(), ty_res(&v.ty), value_deriv(&f.expr))
+                    })
                     .collect(),
-                rest: rest_base.as_ref().map(|b| ty_res(&b.ty)),
+                rest: rest_base.as_ref().map(|b| {
+                    (
+                        ty_res(&b.ty),
+                        value_deriv(s.rest.as_ref().unwrap()),
+                    )
+                }),
             }),
         );
         let ty = sty_res?;
@@ -10392,7 +10900,7 @@ impl<'a> Lower<'a> {
             if let Some(pt) = &param_ty {
                 infer_subst(pt, &v.ty, self.cfg, &mut subst, self.world);
             }
-            arg_kinds.push(HelperArg::Val(ty_res(&v.ty)));
+            arg_kinds.push(HelperArg::Val(ty_res(&v.ty), value_deriv(a)));
             binds.push(ArgBind::Val(v));
         }
         if let Some(sv) = &self_val {
@@ -10431,6 +10939,7 @@ impl<'a> Lower<'a> {
             subst_consts,
             ret_resolved: ret_res.as_ref().ok().map(ty_res),
             coerce_resolved,
+            locals: self.locals_snapshot(),
         });
         let ret_ty = ret_res?;
         self.call_counter += 1;
@@ -13317,6 +13826,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             // Filled after lowering below.
             body_sites: Vec::new(),
             helper_sites: Vec::new(),
+            raw_helper_sigs: world.raw_fns.clone(),
         }
     };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();

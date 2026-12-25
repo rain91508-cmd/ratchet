@@ -107,9 +107,8 @@ fn g1_generic_legal_stepping() {
             entry.name
         );
         // Obligation violations under random legal stimulus
-        // are expected only where named: log-array sinks
-        // overflow their log over 200 cycles (oob), and
-        // ExecuteCL's caller-environment `_ok` inputs are
+        // are expected only where named: ExecuteCL's
+        // caller-environment `_ok` inputs are
         // unconstrained by composition (C2), so its retire
         // assert / div / oob obligations can fire.
         // SeqPlruCL/SetAssocLruCL assert `set < SETS` on
@@ -121,7 +120,6 @@ fn g1_generic_legal_stepping() {
         // violation-free here; the G2 discharge tables
         // these precisely.
         let allowed: &[&str] = match entry.name {
-            "SinkCL" | "RetireSinkCL" => &["oob"],
             "ExecuteCL" => &["assert", "div-zero", "oob"],
             "SeqPlruCL" => &["assert", "oob"],
             "SetAssocLruCL" => &["assert", "oob"],

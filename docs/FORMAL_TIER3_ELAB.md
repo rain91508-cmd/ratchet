@@ -450,3 +450,63 @@ ambiguity/cycle refusal, order — is recomputed in Lean
 and differentially exact on the corpus, and the raw
 shapes themselves are differentially exact against rustc
 parse.
+
+
+## Addendum (2026-12-25): trust-inputs closure
+
+The three inputs named at the end of the body-renaming
+addendum are now recomputed in the Lean mirror:
+
+- **Reparse shape preservation.** Each rename record
+  carries the pre/post raw syn shapes of block, guard,
+  requires, and ensures. `renameRaw` recomputes the post
+  shape from the pre shape (`self.<name>` field access
+  and method calls renamed for map names, recursion
+  everywhere else including macro outcomes), so the
+  renamed tokens are checked to parse as the same shape
+  with exactly the renamed members. Syn parsing itself
+  remains differential-gated against rustc.
+- **Helper signature transcription.** The raw world-fn
+  inventory (free functions and impl methods, collection
+  order, duplicates kept) is serialized with each input
+  classified receiver / typed-ident / typed-other. The
+  mirror re-derives the collected parameter list
+  (typed-ident only), ties `all_helpers` to the
+  inventory, and ties every helper site's parameter and
+  return shapes to the first definition of its name.
+- **Lowered value types.** Every struct-literal field/rest
+  value and helper argument value feeding generic
+  inference carries a derivation tree (literal suffix,
+  path, field, index, slot/value method, call, binary,
+  cast target, struct literal, control shapes).
+  `typeOfDeriv` recomputes the lowered type against the
+  census fields/payloads, the signature inventory, the
+  type environment, the ambient substitution, and the
+  recorded local-type snapshot; the recorded inference
+  input must equal the recomputed type.
+
+Corpus: 41 rename records, 332 body sites, 117 helper
+sites, 2,883 raw helper signatures, 384 value
+derivations. Generated modules (61 files, 3,175,158
+bytes, byte-compared) prove the extended `checkRaw` by
+`decide`: **60/60 components exact, 0 divergences, 0
+tabled**. Mutation controls: Rust synthetic components
+(rename pre/post shapes, struct field and helper
+argument derivation trees, locals snapshot, raw signature
+inventory) and Lean fixture theorems (mutated post shape
+refuses, signature inventory/site mismatch refuses,
+recorded field type disagreeing with its derivation
+refuses).
+
+Trust boundary, updated and named: the local-type
+snapshot itself and syn shape transcription remain
+inputs; syn parsing is differential-gated against rustc.
+Everything downstream of the raw shapes — classification,
+abstraction, rendering predicates, metadata, closure,
+field payload and signature type resolution, hierarchy
+bind resolution, token renaming and reparse shape,
+helper signature derivation, lowered value types,
+body-local and helper type resolution, summaries, slot
+vis, DAG edges, ambiguity/cycle refusal, order — is
+recomputed in Lean and differentially exact on the
+corpus.

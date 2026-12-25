@@ -27,8 +27,10 @@ result exact but ready waveform differs from the reference.
 | `SourceCL` | `construct(base, limit)` | `out: Caller<u64, ()>` | sends `base .. base+limit`, ≤1/cycle, retries until accepted |
 | `TopCL` | `construct(sim, base, limit)` | `send: Caller<(), u64>` (forwarded queue `deq`) | `SourceCL → IncrStage → BypassQueueCL<u64, 4>` |
 
-All are `#[cl_component(synth)]` except `SinkCL` (testbench-shaped,
-deliberately unmarked). `construct()` takes no arguments except
+All are `#[cl_component(synth)]` (D1 decision 2026-12-25:
+`SinkCL`'s 64-entry capture log is a fixed register file with
+capacity readiness-enforced, `recv` ready only while
+`ready && count < 64`). `construct()` takes no arguments except
 `ArbiterCL::construct(policy)`, `SourceCL::construct(base, limit)`,
 and `TopCL::construct(sim, base, limit) -> CompHandle<TopCL>`.
 

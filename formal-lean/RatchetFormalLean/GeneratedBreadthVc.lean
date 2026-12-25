@@ -81,15 +81,15 @@ theorem IncrStage.recv_req_vc_generated (s post : Nat → Nat) :
   exact BreadthProofs.slot_free_iff _ _
 
 theorem SinkCL.recv_vc_generated (s post : Nat → Nat) :
-    ((s 3 != 0 ∧ (s 0 = 0 ∨ s 1 != 0))) → ((s 4) < (64 : Nat)) → (s 71 = 1) → (((SinkCL_actionBodies.get ⟨0, by decide⟩).toAction.run s = .ok post)) → ((((s 3 != 0) && (!(s 0 != 0) || (s 1 != 0)))) = true) := by
-  intro hI _hR hcalled hstep
+    ((s 3 != 0 ∧ (s 0 = 0 ∨ s 1 != 0))) → ((s 4) < (64 : Nat)) → (s 71 = 1) → (((SinkCL_actionBodies.get ⟨0, by decide⟩).toAction.run s = .ok post)) → ((((s 3 != 0) && decide (s 4 < 64) && (!(s 0 != 0) || (s 1 != 0)))) = true) := by
+  intro hI hR hcalled hstep
   have _hpost := BreadthProofs.sink_recv_post_valid s post hcalled hstep
   obtain ⟨hready, hfreeI⟩ := hI
   have hfree : (s 0 != 0) = false ∨ (s 1 != 0) = true := by
     cases hfreeI with
     | inl h => left; simp [h]
     | inr h => right; simp [h]
-  exact BreadthProofs.sink_ready (s 3 != 0) (s 0 != 0) (s 1 != 0) (by simp [hready]) hfree
+  exact BreadthProofs.sink_ready (s 3 != 0) (s 4) (s 0 != 0) (s 1 != 0) (by simp [hready]) hR hfree
 
 theorem FetchCL.redirect_vc_generated (s post : Nat → Nat) :
     ((s 15 = 0 ∨ s 16 != 0)) → True → (s 18 = 1) → (((FetchCL_actionBodies.get ⟨0, by decide⟩).toAction.run s = .ok post)) → (((!(s 15 != 0) || (s 16 != 0))) = true) := by
@@ -101,12 +101,11 @@ theorem FetchCL.redirect_vc_generated (s post : Nat → Nat) :
     | inr h => right; simp [h])
 
 theorem RetireSinkCL.recv_vc_generated (s post : Nat → Nat) :
-    ((s 0 = 0 ∨ s 1 != 0)) → ((s 5) < (64 : Nat)) → (s 135 = 1) → (((RetireSinkCL_actionBodies.get ⟨0, by decide⟩).toAction.run s = .ok post)) → (((!(s 0 != 0) || (s 1 != 0))) = true) := by
-  intro hI _hR hcalled hstep
+    ((s 0 = 0 ∨ s 1 != 0)) → ((s 5) < (64 : Nat)) → (s 135 = 1) → (((RetireSinkCL_actionBodies.get ⟨0, by decide⟩).toAction.run s = .ok post)) → (((decide (s 5 < 64) && (!(s 0 != 0) || (s 1 != 0)))) = true) := by
+  intro hI hR hcalled hstep
   have _hpost := BreadthProofs.retireSink_recv_post_valid s post hcalled hstep
-  exact (BreadthProofs.slot_free_iff _ _).mpr (by
-    cases hI with
-    | inl h => left; simp [h]
-    | inr h => right; simp [h])
+  cases hI with
+  | inl h => simp [h, hR]
+  | inr h => simp [h, hR]
 
 end RatchetFormalLean.GeneratedBreadthVc
