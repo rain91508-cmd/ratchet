@@ -144,6 +144,9 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Scanner.classify_last_attr_wins
 #print axioms RatchetFormalLean.Scanner.classify_refusals
 #print axioms RatchetFormalLean.Scanner.abstract_decisions
+#print axioms RatchetFormalLean.Scanner.render_ty_predicates
+#print axioms RatchetFormalLean.Scanner.method_meta_derivation
+#print axioms RatchetFormalLean.Scanner.helper_closure_selection
 #print axioms RatchetFormalLean.Scanner.checkDag_no_observable_unordered
 #print axioms RatchetFormalLean.ScannerCorpus.BypassQueueCL_derive
 #print axioms RatchetFormalLean.ScannerCorpus.BypassQueueCL_census

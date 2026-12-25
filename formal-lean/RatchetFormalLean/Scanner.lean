@@ -29,17 +29,29 @@ serialized, and `classifyField` / `abstractRaw` below
 recompute the census kind/vis/family/cap (`parse_field`)
 and the abstract AST (`expr_ast`) from them; each corpus
 module proves `checkRaw` against the actual census and
-ASTs. Remaining boundary, named: syn parsing itself
-(source text and macro token re-parse outcome), token
-rendering (`ty_text`, attribute token text), method/helper
-metadata (kind/vis/family/usable, helper closure), and
-type-resolution success (payload types) are inputs.
+ASTs. Syn-parsing trust closure (2026-12-25): token rendering
+is re-derived for every predicate classification and
+metadata derivation actually consume (`renderTy` /
+`renderTokens` agreement in `checkRaw`), method metadata
+(kind/vis/family/family-param/guard-presence/usable) is
+re-derived from raw attributes and signature resolve
+outcomes, and the helper closure selection is re-derived
+from the method call graph against the full world-fn
+inventory. Syn parsing itself (source text to raw shapes,
+macro token re-parse outcome) is differential-gated
+against rustc's own AST in the Rust suite
+(`tests/tier3_syn_parse.rs`). Remaining boundary, named:
+type-resolution success (payload types, the resolve-ok
+flags) and hierarchy bind resolution are inputs.
 Everything downstream of the raw shapes — classification,
-abstraction, summaries, slot vis, DAG edges,
-ambiguity/cycle refusal, order — is recomputed here.
+abstraction, metadata, closure, summaries, slot vis, DAG
+edges, ambiguity/cycle refusal, order — is recomputed
+here.
 -/
 
 namespace RatchetFormalLean.Scanner
+
+set_option maxRecDepth 10000
 
 inductive Vis where
   | bypass
@@ -1118,20 +1130,376 @@ def classifyField (env : ConstEnv) (raw : RawFieldDecl) :
       else
         some ⟨raw.name, .plain, none, none, none⟩
 
+
+/-! ## Syn-parsing trust: rendering, metadata, closure
+
+Token rendering (`ty_text`, attribute token text) enters
+classification and metadata derivation only through
+substring predicates. `renderTy`/`renderTokens` recompute
+a canonical rendering from the raw shapes; `checkRaw`
+asserts predicate agreement with the actual rendered
+text for every needle consumed, so a rendering divergence
+that could move a decision fails the corpus theorem. -/
+
+/-- Canonical text of a raw expression (const generic
+arguments, array lengths): every name/literal the raw
+shape carries, so substring predicates see them all. -/
+def renderRaw : Raw → String
+  | .methodCall m receiver args =>
+      renderRaw receiver ++ "." ++ m ++ "(" ++ renderRaw args ++ ")"
+  | .call func args =>
+      renderRaw func ++ "(" ++ renderRaw args ++ ")"
+  | .field base member _ => renderRaw base ++ "." ++ member
+  | .index base idx => renderRaw base ++ "[" ++ renderRaw idx ++ "]"
+  | .assign l r => renderRaw l ++ "=" ++ renderRaw r
+  | .binary op l r => renderRaw l ++ op ++ renderRaw r
+  | .ifE c t e => renderRaw c ++ renderRaw t ++ renderRaw e
+  | .matchE scrut arms => renderRaw scrut ++ renderRaw arms
+  | .arm pat guard body =>
+      renderRaw pat ++ renderRaw guard ++ renderRaw body
+  | .patIdent n => n
+  | .patPath segs => renderRaw segs
+  | .patTupleStruct segs => renderRaw segs
+  | .patStruct segs => renderRaw segs
+  | .patWild => "_"
+  | .patOr => "|"
+  | .patOther kind => kind
+  | .whileE c body => renderRaw c ++ renderRaw body
+  | .forLoop e body => renderRaw e ++ renderRaw body
+  | .loopE body => renderRaw body
+  | .block body => renderRaw body
+  | .paren e => "(" ++ renderRaw e ++ ")"
+  | .group e => "(" ++ renderRaw e ++ ")"
+  | .unary op e => op ++ renderRaw e
+  | .cast e => renderRaw e
+  | .reference e => "&" ++ renderRaw e
+  | .returnE e => renderRaw e
+  | .tuple elems => "(" ++ renderRaw elems ++ ")"
+  | .array elems => "[" ++ renderRaw elems ++ "]"
+  | .repeat e len => "[" ++ renderRaw e ++ ";" ++ renderRaw len ++ "]"
+  | .structE fields rest => renderRaw fields ++ renderRaw rest
+  | .structField name e => name.getD "" ++ ":" ++ renderRaw e
+  | .range a b => renderRaw a ++ ".." ++ renderRaw b
+  | .letE e => renderRaw e
+  | .macroE name outcome => name ++ renderRaw outcome
+  | .macroSingle e => renderRaw e
+  | .macroList args => renderRaw args
+  | .macroNone => ""
+  | .path segs _ => renderRaw segs
+  | .seg n => n ++ "::"
+  | .lit _ text => text
+  | .other kind => kind
+  | .cons head tail => renderRaw head ++ "," ++ renderRaw tail
+  | .nil => ""
+  | .stmtLocal init diverge => renderRaw init ++ renderRaw diverge
+  | .stmtExpr e => renderRaw e
+  | .stmtMacro name outcome => name ++ renderRaw outcome
+  | .stmtOther kind => kind
+  | .someR e => renderRaw e
+  | .noneR => ""
+
+/-- Canonical type rendering from the raw type shape:
+path segments and last-segment generic arguments (the
+shape `raw_type` transcribes), array/tuple/reference/
+paren/group wrappers. Fuel-bounded so kernel decide
+reduces (mutual RawTy/RawArg recursion does not). -/
+def renderTyGo : Nat → RawTy → String
+  | 0, _ => ""
+  | fuel + 1, .path segments args =>
+      String.intercalate "::" segments ++
+        (if args.isEmpty then ""
+         else "<" ++ String.intercalate ","
+           (args.map fun a => match a with
+             | .typeArg ty => renderTyGo fuel ty
+             | .constArg e => renderRaw e
+             | .otherArg kind => kind) ++ ">")
+  | fuel + 1, .array elem len =>
+      "[" ++ renderTyGo fuel elem ++ ";" ++ renderRaw len ++ "]"
+  | fuel + 1, .tuple elems =>
+      "(" ++ String.intercalate ","
+        (elems.map (renderTyGo fuel)) ++ ")"
+  | fuel + 1, .reference elem => "&" ++ renderTyGo fuel elem
+  | fuel + 1, .paren elem => "(" ++ renderTyGo fuel elem ++ ")"
+  | fuel + 1, .group elem => "(" ++ renderTyGo fuel elem ++ ")"
+  | _ + 1, .other kind => kind
+
+def renderTy (ty : RawTy) : String := renderTyGo 100 ty
+
+/-- Canonical attribute token rendering from raw tokens.
+Fuel-bounded stack expansion so kernel  reduces
+(nested-list structural recursion compiles through
+well-founded recursion and does not reduce). -/
+def renderTokensGo : Nat → List RawToken → String
+  | 0, _ => ""
+  | _ + 1, [] => ""
+  | fuel + 1, .ident n :: rest => n ++ " " ++ renderTokensGo fuel rest
+  | fuel + 1, .punct c :: rest =>
+      String.singleton c ++ renderTokensGo fuel rest
+  | fuel + 1, .literal text :: rest =>
+      text ++ " " ++ renderTokensGo fuel rest
+  | fuel + 1, .group delim toks :: rest =>
+      let (openS, closeS) := match delim with
+        | "Parenthesis" => ("(", ")")
+        | "Brace" => ("{", "}")
+        | "Bracket" => ("[", "]")
+        | _ => ("", "")
+      openS ++ renderTokensGo fuel
+        (toks ++ [.literal closeS] ++ rest)
+
+def renderTokens (toks : List RawToken) : String :=
+  renderTokensGo 2000 toks
+
+/-- Needles `classifyField` and hierarchy dispatch test
+against `ty_text`. -/
+def tyNeedles : List String :=
+  ["CompHandle", "Caller", "Pending", "Next<", "Probe", "Poison"]
+
+def renderFieldOk (raw : RawFieldDecl) : Bool :=
+  tyNeedles.all fun n =>
+    containsSub (renderTy raw.ty) n == containsSub raw.tyText n
+
+/-- Suffix of `s` from the first occurrence of `sub`
+(the `text.find "vis"` slice in `parse_method`). -/
+def suffixFrom (s sub : String) : String :=
+  let subChars := sub.toList
+  let rec go : List Char → String
+    | [] => ""
+    | c :: cs =>
+        if isPrefixChars subChars (c :: cs) then
+          String.ofList (c :: cs)
+        else go cs
+  go s.toList
+
+/-- Vis decision from attribute token text, as
+`parse_method` derives it: slice from first `vis`, then
+`bypass` wins over `pipe`. -/
+def visFromText (text : String) : Option Vis :=
+  if containsSub text "vis" then parseVisText (suffixFrom text "vis")
+  else none
+
+/-- Attribute rendering agreement for every predicate
+metadata/classification consume: vis needles, `family`,
+and the vis-from-text decision. -/
+def renderAttrOk (a : RawAttr) : Bool :=
+  -- Only list attributes carry tokens classification or
+  -- metadata consume; path/name-value (doc comments)
+  -- text is never read for a decision.
+  a.metaKind != "list" ||
+    (let rendered := renderTokens a.tokens
+     ["bypass", "pipe", "family", "vis"].all (fun n =>
+       containsSub rendered n == containsSub a.tokensText n) &&
+     visFromText rendered == visFromText a.tokensText)
+
+structure RawMethodDecl where
+  name : String
+  attrs : List RawAttr
+  sigArgs : List (String × Option Bool)
+  retResolveOk : Bool
+  guard : Raw
+  block : Raw
+
+/-- Top-level `rdy =` token pair (the guard scan in
+`parse_method` reads top-level tokens only). -/
+def hasRdyEq : List RawToken → Bool
+  | .ident "rdy" :: .punct '=' :: _ => true
+  | _ :: rest => hasRdyEq rest
+  | [] => false
+
+/-- `parse_method` metadata fold: last kind attribute
+wins; `family` sticky, vis overwritten per callee list
+attribute, guard presence sticky. -/
+def methodMetaStep
+    (st : MethodKind × Bool × Option Vis × Bool) (a : RawAttr) :
+    MethodKind × Bool × Option Vis × Bool :=
+  match attrName a with
+  | "callee" =>
+      if a.metaKind == "list" then
+        (.callee,
+         st.2.1 || containsSub a.tokensText "family",
+         if containsSub a.tokensText "vis" then
+           parseVisText (suffixFrom a.tokensText "vis")
+         else st.2.2.1,
+         st.2.2.2 || hasRdyEq a.tokens)
+      else
+        (.callee, st.2.1, st.2.2.1, st.2.2.2)
+  | "once" => (.once, st.2.1, st.2.2.1, st.2.2.2)
+  | "commit" => (.commit, st.2.1, st.2.2.1, st.2.2.2)
+  | _ => st
+
+/-- Derived metadata must equal the actual method's:
+kind/vis/family, family parameter (first typed arg when
+family), guard presence, and usable (plain methods only
+lose usability, on signature resolve failure — the
+resolve-ok flags are the named payload boundary). -/
+def methodMetaOk (raw : RawMethodDecl) (m : Method) : Bool :=
+  let (kind, family, vis, guardPresent) :=
+    raw.attrs.foldl methodMetaStep (.plain, false, none, false)
+  let familyParam :=
+    if family then raw.sigArgs.head?.map Prod.fst else none
+  let usable :=
+    kind != .plain ||
+      (raw.sigArgs.all (fun a => a.2 != some false) &&
+        raw.retResolveOk)
+  kind == m.kind && family == m.family && vis == m.vis &&
+    familyParam == m.familyParam && usable == m.usable &&
+    guardPresent == (m.guard != .noneE) &&
+    raw.attrs.all renderAttrOk
+
+/-- Call names in an abstract AST (`collect_call_names`). -/
+def collectCallNames : Expr → List String
+  | .methodCall _ receiver args =>
+      collectCallNames receiver ++ collectCallNames args
+  | .call fname args =>
+      (match fname with | some f => [f] | none => []) ++
+        collectCallNames args
+  | .field base _ => collectCallNames base
+  | .index base idx => collectCallNames base ++ collectCallNames idx
+  | .assign l r => collectCallNames l ++ collectCallNames r
+  | .binary _ l r => collectCallNames l ++ collectCallNames r
+  | .ifE c t e =>
+      collectCallNames c ++ collectCallNames t ++ collectCallNames e
+  | .matchE scrut arms =>
+      collectCallNames scrut ++ collectCallNames arms
+  | .arm _ guard body => collectCallNames guard ++ collectCallNames body
+  | .whileE c body => collectCallNames c ++ collectCallNames body
+  | .forLoop e body => collectCallNames e ++ collectCallNames body
+  | .loopE body => collectCallNames body
+  | .block body => collectCallNames body
+  | .paren e => collectCallNames e
+  | .group e => collectCallNames e
+  | .unary _ e => collectCallNames e
+  | .cast e => collectCallNames e
+  | .reference e => collectCallNames e
+  | .returnE e => collectCallNames e
+  | .tuple elems => collectCallNames elems
+  | .array elems => collectCallNames elems
+  | .repeat e len => collectCallNames e ++ collectCallNames len
+  | .structE fields rest =>
+      collectCallNames fields ++ collectCallNames rest
+  | .range a b => collectCallNames a ++ collectCallNames b
+  | .letE e => collectCallNames e
+  | .macroE _ args => collectCallNames args
+  | .path _ _ => []
+  | .litInt _ => []
+  | .other => []
+  | .cons head tail => collectCallNames head ++ collectCallNames tail
+  | .nil => []
+  | .stmtLocal init diverge =>
+      collectCallNames init ++ collectCallNames diverge
+  | .stmtExpr e => collectCallNames e
+  | .stmtMacro _ args => collectCallNames args
+  | .stmtOther => []
+  | .someE e => collectCallNames e
+  | .noneE => []
+
+/-- Helper closure selection re-derivation: names wanted
+from method guards/blocks, expanded through the selected
+helpers' own call names (fuel-bounded fixpoint), must
+select exactly the actual helpers from the full world-fn
+inventory (first definition wins, sorted by name). An
+omitted reachable helper or an extra selected helper
+fails. -/
+def helperClosureOk (methods : List Method) (helpers : List Helper)
+    (allHelpers : List (String × List String)) : Bool :=
+  let wanted0 := methods.flatMap fun m =>
+    collectCallNames m.guard ++ collectCallNames m.block
+  let expand : List String → List String := fun names =>
+    names ++ helpers.flatMap (fun h =>
+      if names.contains h.name then collectCallNames h.block else [])
+  let closure := (List.range (helpers.length + 1)).foldl
+    (fun names _ => expand names) wanted0
+  let found := (allHelpers.filterMap fun (n, _) =>
+    if closure.contains n then some n else none).foldl
+      (fun acc n => insertSorted n acc) []
+  found == helpers.map Helper.name &&
+    helpers.all fun h =>
+      (allHelpers.find? fun (n, _) => n == h.name).map Prod.snd
+        == some h.args
+
 /-- Whole raw check: classification reproduces the census,
 abstraction reproduces every method guard/block and helper
-block abstract AST. -/
+block abstract AST, rendering predicates agree, method
+metadata re-derives, and helper closure selection
+re-derives against the world-fn inventory. -/
 def checkRaw (env : ConstEnv) (rawFields : List RawFieldDecl)
     (fields : List CensusField)
-    (rawBodies : List (Raw × Raw)) (methods : List Method)
-    (rawHelpers : List Raw) (helpers : List Helper) : Bool :=
+    (rawBodies : List RawMethodDecl) (methods : List Method)
+    (rawHelpers : List Raw) (helpers : List Helper)
+    (allHelpers : List (String × List String)) : Bool :=
   (rawFields.mapM (classifyField env) == some fields) &&
+  rawFields.all renderFieldOk &&
+  rawFields.all (fun f => f.attrs.all renderAttrOk) &&
   rawBodies.length == methods.length &&
   (rawBodies.zip methods).all (fun (b, m) =>
-    abstractRaw b.1 == m.guard && abstractRaw b.2 == m.block) &&
+    abstractRaw b.guard == m.guard &&
+    abstractRaw b.block == m.block &&
+    methodMetaOk b m) &&
   rawHelpers.length == helpers.length &&
   (rawHelpers.zip helpers).all (fun (b, h) =>
-    abstractRaw b == h.block)
+    abstractRaw b == h.block) &&
+  helperClosureOk methods helpers allHelpers
+
+
+/-! Syn-parsing mutation-control fixtures: rendering
+predicate agreement, metadata derivation, and closure
+selection shapes whose mis-derivation would silently move
+the census or the scanner input. -/
+
+/-- Rendering: nested `Next<Pending<..>>` and a handle
+type agree on every consumed needle; a mutated actual
+text claiming `CompHandle` disagrees. -/
+theorem render_ty_predicates :
+    renderFieldOk ⟨"n", [],
+      .path ["Next"] [.typeArg (.path ["Pending"]
+        [.typeArg (.path ["u8"] [])])],
+      "Next<Pending<u8>>", false, none, []⟩ &&
+    renderFieldOk ⟨"h", [],
+      .path ["CompHandle"] [.typeArg (.path ["Queue"] [])],
+      "CompHandle<Queue>", false, none, []⟩ &&
+    !renderFieldOk ⟨"h", [], .path ["Queue"] [],
+      "CompHandle<Queue>", false, none, []⟩ := by decide
+
+/-- Metadata: family callee with vis and guard derives
+kind/vis/family/family-param; plain method with a failed
+signature resolve derives unusable. -/
+theorem method_meta_derivation :
+    methodMetaOk
+      ⟨"enq",
+       [⟨["callee"], "list",
+          [.ident "family", .punct ',',
+           .ident "vis", .punct '=', .ident "bypass", .punct ',',
+           .ident "rdy", .punct '=', .ident "self"],
+          "family , vis = bypass , rdy = self"⟩],
+       [("idx", none), ("v", some true)], true,
+       .someR (.path (.cons (.seg "self") .nil) false), .nil⟩
+      ⟨"enq", .callee, some .bypass, true, some "idx", true,
+       .someE (.path "self" true), .nil⟩ &&
+    methodMetaOk
+      ⟨"make", [], [("cfg", some false)], false, .noneR, .nil⟩
+      ⟨"make", .plain, none, false, none, false, .noneE, .nil⟩ &&
+    !methodMetaOk
+      ⟨"make", [], [("cfg", some false)], false, .noneR, .nil⟩
+      ⟨"make", .plain, none, false, none, true, .noneE, .nil⟩ := by
+    decide
+
+/-- Closure: a helper reachable only through another
+helper is selected; omitting it or selecting an
+unreachable helper fails. -/
+theorem helper_closure_selection :
+    let callA : Expr :=
+      .cons (.stmtExpr (.call (some "helper_a") .nil)) .nil
+    let callB : Expr :=
+      .cons (.stmtExpr (.call (some "helper_b") .nil)) .nil
+    let methods : List Method :=
+      [⟨"m", .callee, none, false, none, true, .noneE, callA⟩]
+    let helpers : List Helper :=
+      [⟨"helper_a", ["x"], callB⟩, ⟨"helper_b", [], .nil⟩]
+    let all : List (String × List String) :=
+      [("helper_a", ["x"]), ("helper_b", []), ("unused", [])]
+    helperClosureOk methods helpers all &&
+    !helperClosureOk methods [⟨"helper_a", ["x"], callB⟩] all &&
+    !helperClosureOk methods
+      (helpers ++ [⟨"unused", [], .nil⟩]) all := by decide
 
 /-! Census/AST mutation-control fixtures: the shapes whose
 misclassification or mis-abstraction would silently move

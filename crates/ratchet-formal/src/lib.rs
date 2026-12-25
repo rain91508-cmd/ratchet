@@ -20,6 +20,7 @@ pub mod smt;
 pub mod ts;
 pub mod lean_corpus;
 pub mod lean_scanner;
+pub mod syn_parse;
 pub mod vcgen;
 
 pub use contract::Contract;

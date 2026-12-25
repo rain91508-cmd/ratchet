@@ -236,6 +236,20 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
         }
         lines.push(String::new());
     }
+    if !snap.compose_edges.is_empty() {
+        // Settled composition edges (§14): listing records like
+        // probes, not signals -- the FST path-match invariant is
+        // untouched, negotiated parameters trace as the
+        // specializations/config they lowered to.
+        lines.push("compose edges:".into());
+        for e in &snap.compose_edges {
+            lines.push(format!(
+                "  compose {}: {} [{}] {}",
+                e.wrapper, e.bind, e.contract, e.edge
+            ));
+        }
+        lines.push(String::new());
+    }
     if !snap.schedule.is_empty() {
         lines.push("schedule:".into());
         for step in &snap.schedule {

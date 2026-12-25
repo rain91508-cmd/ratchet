@@ -1326,6 +1326,9 @@ pub struct Sim {
     schedule: Option<Vec<SchedNode>>,
     node_names: Vec<String>,
     binding_snapshot: Vec<(usize, String, Option<usize>, Option<Target>)>,
+    /// Settled composition edges recorded by ratchet-compose
+    /// elaboration (§14); exported in the design snapshot.
+    compose_edges: Vec<crate::design::ComposeEdgeSnapshot>,
     /// Rendered SV P0 report (layout + div/mod cost + notes), built
     /// at elaboration when any component is synth/blackbox.
     sv_report: Option<String>,
@@ -1501,6 +1504,7 @@ impl Sim {
             schedule: None,
             node_names: Vec::new(),
             binding_snapshot: Vec::new(),
+            compose_edges: Vec::new(),
             sv_report: None,
             seed: None,
             parallel_threads: 0,
@@ -3687,7 +3691,16 @@ impl Sim {
                 })
                 .collect(),
             layers: self.layers(),
+            compose_edges: self.compose_edges.clone(),
         }
+    }
+
+    /// Record one settled composition edge (§14) for the design
+    /// snapshot / KDB listing. Called by ratchet-compose at
+    /// elaborate time, once per settled bind/boundary; designs
+    /// elaborated without composition record none.
+    pub fn record_compose_edge(&mut self, edge: crate::design::ComposeEdgeSnapshot) {
+        self.compose_edges.push(edge);
     }
 
     // ---------- FST waveform tracing (§9.1) ----------

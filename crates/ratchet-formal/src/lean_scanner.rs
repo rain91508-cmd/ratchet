@@ -6,17 +6,19 @@
 //! (`RatchetFormalLean/Scanner.lean::deriveAll`) recomputes
 //! summaries, slot vis, DAG edges, and order exactly, plus
 //! raw field declarations and raw syn bodies with a
-//! `checkRaw` theorem recomputing the census classification
-//! and abstract ASTs from the raw shapes.
+//! `checkRaw` theorem recomputing the census classification,
+//! abstract ASTs, rendering predicates, method metadata,
+//! and helper closure selection from the raw shapes.
 //! Byte-compared against regeneration in the suite
 //! (`tests/tier3_scanner.rs`); refused entries are named in
 //! the registry, never omitted silently.
 
 use crate::corpus::{encode_corpus_entry, STDLIB_CORPUS};
 use crate::encode::{
-    CensusField, RawAttr, RawExpr, RawFieldDecl, RawGenericArg, RawToken,
-    RawType, ScanAction, ScanExprAst, ScanHelper, ScanMethod, ScanStmtAst,
-    ScanSummary, ScannerDerivation,
+    CensusField, RawAttr, RawExpr, RawFieldDecl, RawGenericArg,
+    RawMethodBody, RawToken, RawType, ScanAction, ScanExprAst,
+    ScanHelper, ScanMethod, ScanStmtAst, ScanSummary,
+    ScannerDerivation,
 };
 use std::fmt::Write as _;
 
@@ -542,6 +544,33 @@ fn raw_field(f: &RawFieldDecl) -> String {
     )
 }
 
+fn raw_method(m: &RawMethodBody) -> String {
+    format!(
+        "⟨{}, {}, {}, {}, {}, {}⟩",
+        q(&m.name),
+        list(m.attrs.iter().map(raw_attr).collect()),
+        list(
+            m.sig_args
+                .iter()
+                .map(|(n, ok)| format!(
+                    "({}, {})",
+                    q(n),
+                    match ok {
+                        Some(b) => format!("(some {b})"),
+                        None => "none".into(),
+                    }
+                ))
+                .collect()
+        ),
+        m.ret_resolve_ok,
+        match &m.guard {
+            Some(g) => format!("(.someR {})", raw_expr(g)),
+            None => ".noneR".into(),
+        },
+        raw_block(&m.block)
+    )
+}
+
 fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     let _ = writeln!(
         out,
@@ -630,17 +659,19 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
     );
     let _ = writeln!(
         out,
-        "def {name}_rawBodies : List (Raw × Raw) := {}",
+        "def {name}_rawBodies : List RawMethodDecl := {}",
+        list(d.raw_methods.iter().map(raw_method).collect())
+    );
+    let _ = writeln!(
+        out,
+        "def {name}_allHelpers : List (String × List String) := {}",
         list(
-            d.raw_methods
+            d.all_helpers
                 .iter()
-                .map(|m| format!(
+                .map(|(n, args)| format!(
                     "({}, {})",
-                    match &m.guard {
-                        Some(g) => format!("(.someR {})", raw_expr(g)),
-                        None => ".noneR".into(),
-                    },
-                    raw_block(&m.block)
+                    q(n),
+                    list(args.iter().map(|a| q(a)).collect())
                 ))
                 .collect()
         )
@@ -660,7 +691,7 @@ fn gen_component(name: &str, d: &ScannerDerivation, out: &mut String) {
         "theorem {name}_census : checkRaw {name}_constEnv \
          {name}_rawFields {name}_fields {name}_rawBodies \
          {name}_methods {name}_rawHelpers {name}_helpers \
-         = true := by decide"
+         {name}_allHelpers = true := by decide"
     );
 }
 
