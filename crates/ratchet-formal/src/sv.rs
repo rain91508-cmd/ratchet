@@ -1866,19 +1866,29 @@ pub fn expr_to_sv(
                 // encoding exactly, fault obligations aside.
                 "bvudiv" => format!("({sb} == {w}'b0 ? {} : ({sa} / {sb}))", lit(u128::MAX, w)),
                 "bvurem" => format!("({sb} == {w}'b0 ? {sa} : ({sa} % {sb}))"),
+                // $unsigned wrapper: SV signedness is
+                // context-determined through ternary
+                // branches, so a bare $signed(a)/$signed(b)
+                // inlined under an unsigned ite branch
+                // divides unsigned (measured: -2/2 gave
+                // 0x7fffffff in the FpDivSqrtCL miter).
+                // The cast must hug the operation itself:
+                // wrapping the whole ternary still lets
+                // context propagate through its branches.
+                // Same for bvsrem/bvashr.
                 "bvsdiv" => format!(
-                    "({sb} == {w}'b0 ? ($signed({sa}) < 0 ? {w}'h1 : {}) : ($signed({sa}) / $signed({sb})))",
+                    "({sb} == {w}'b0 ? ($signed({sa}) < 0 ? {w}'h1 : {}) : $unsigned($signed({sa}) / $signed({sb})))",
                     lit(u128::MAX, w)
                 ),
                 "bvsrem" => {
-                    format!("({sb} == {w}'b0 ? {sa} : ($signed({sa}) % $signed({sb})))")
+                    format!("({sb} == {w}'b0 ? {sa} : $unsigned($signed({sa}) % $signed({sb})))")
                 }
                 "bvand" => format!("({sa} & {sb})"),
                 "bvor" => format!("({sa} | {sb})"),
                 "bvxor" => format!("({sa} ^ {sb})"),
                 "bvshl" => format!("({sa} << {sb})"),
                 "bvlshr" => format!("({sa} >> {sb})"),
-                "bvashr" => format!("($signed({sa}) >>> {sb})"),
+                "bvashr" => format!("$unsigned($signed({sa}) >>> {sb})"),
                 other => return Err(format!("Expr op `{other}` has no SV form (refused by name)")),
             };
             Ok((s, w))
