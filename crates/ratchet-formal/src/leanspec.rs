@@ -513,6 +513,7 @@ pub fn lean_spec_smt_form(def: &LeanSpecDef) -> Result<FunDef, String> {
         name: lean_spec_app_name(&def.qualified),
         params,
         body,
+        recursive: false,
     })
 }
 
@@ -692,6 +693,7 @@ pub fn lean_spec_refs(e: &Expr) -> Vec<String> {
                 walk(a, out);
                 walk(b, out);
             }
+            Expr::Forall(_, body) | Expr::Exists(_, body) => walk(body, out),
             Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => {}
         }
     }
@@ -791,6 +793,14 @@ pub fn coerce_lean_spec_args(e: &Expr, forms: &[FunDef]) -> Result<Expr, String>
         Expr::Concat(a, b) => Expr::Concat(
             Box::new(coerce_lean_spec_args(a, forms)?),
             Box::new(coerce_lean_spec_args(b, forms)?),
+        ),
+        Expr::Forall(binders, body) => Expr::Forall(
+            binders.clone(),
+            Box::new(coerce_lean_spec_args(body, forms)?),
+        ),
+        Expr::Exists(binders, body) => Expr::Exists(
+            binders.clone(),
+            Box::new(coerce_lean_spec_args(body, forms)?),
         ),
         Expr::Bool(_) | Expr::Bv(_, _) | Expr::Var(_, _) => e.clone(),
     })

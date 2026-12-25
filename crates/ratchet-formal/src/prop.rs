@@ -1123,10 +1123,20 @@ fn expand_prop_quantifier(
     spec_stack: &mut Vec<String>,
     guards: &[PropExpr],
 ) -> Result<Prop, String> {
+    if args.len() == 2 {
+        return Err(format!(
+            "unbounded {kind}(var, type, pred) in property surface: monitor/SVA form has no unbounded quantifier (named refusal; use #[requires]/#[ensures] or a bounded range)"
+        ));
+    }
     if args.len() != 3 {
         return Err(format!(
             "{kind}(var, lo..hi, pred) takes 3 arguments, got {} (named refusal)",
             args.len()
+        ));
+    }
+    if matches!(args[1], syn::Expr::Path(_)) {
+        return Err(format!(
+            "unbounded {kind}(var, type, pred) in property surface: monitor/SVA form has no unbounded quantifier (named refusal; use #[requires]/#[ensures] or a bounded range)"
         ));
     }
     let var = match args[0] {

@@ -2041,6 +2041,10 @@ pub fn expr_to_sv(
         Expr::App(name, _, _) => Err(format!(
             "spec application `{name}` in SV emission (refused by name; expand_apps first)"
         )),
+        Expr::Forall(..) | Expr::Exists(..) => Err(
+            "unbounded quantifier in SV emission (refused by name; no SV form, SMT/Lean discharge only)"
+                .to_string(),
+        ),
         Expr::Concat(a, b) => {
             let (sa, wa) = expr_to_sv(a, vars, None)?;
             let (sb, wb) = expr_to_sv(b, vars, None)?;

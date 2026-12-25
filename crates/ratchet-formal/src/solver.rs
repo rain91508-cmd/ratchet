@@ -186,6 +186,9 @@ impl AgreementPolicy {
 pub struct QueryNeeds {
     pub lia: bool,
     pub bv: bool,
+    /// Unbounded quantifiers or recursive definitions:
+    /// non-QF logic (ALL), capability-probed per engine.
+    pub quantified: bool,
 }
 
 impl QueryNeeds {
@@ -197,6 +200,10 @@ impl QueryNeeds {
         QueryNeeds {
             lia: vars.values().any(|s| *s == Sort::Int),
             bv: vars.values().any(|s| matches!(s, Sort::Bv(_))),
+            quantified: q.asserts.iter().any(|a| a.has_quantifier())
+                || q.defs
+                    .iter()
+                    .any(|d| d.recursive || d.body.has_quantifier()),
         }
     }
     /// Needs for an SMT-LIB logic name (translator queries
@@ -205,11 +212,12 @@ impl QueryNeeds {
     /// named refusal, never a guess.
     pub fn from_logic_name(logic: &str) -> Result<QueryNeeds, String> {
         match logic {
-            "QF_BV" => Ok(QueryNeeds { lia: false, bv: true }),
-            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds { lia: true, bv: false }),
+            "QF_BV" => Ok(QueryNeeds { lia: false, bv: true, quantified: false }),
+            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds { lia: true, bv: false, quantified: false }),
             "QF_AUFBVLIA" | "QF_AUFBVNIA" => {
-                Ok(QueryNeeds { lia: true, bv: true })
+                Ok(QueryNeeds { lia: true, bv: true, quantified: false })
             }
+            "ALL" => Ok(QueryNeeds { lia: true, bv: true, quantified: true }),
             other => Err(format!(
                 "unknown SMT logic `{other}` (named refusal)"
             )),
@@ -217,6 +225,9 @@ impl QueryNeeds {
     }
 
     pub fn logic_name(self) -> &'static str {
+        if self.quantified {
+            return "ALL";
+        }
         match (self.lia, self.bv) {
             (true, true) => "QF_AUFBVLIA",
             (true, false) => "QF_LIA",
@@ -224,6 +235,9 @@ impl QueryNeeds {
         }
     }
     fn describe(self) -> String {
+        if self.quantified {
+            return "quantified/recursive (ALL)".into();
+        }
         match (self.lia, self.bv) {
             (true, true) => "Int-sorted + bitvector (QF_AUFBVLIA)".into(),
             (true, false) => "Int-sorted (QF_LIA)".into(),
@@ -243,11 +257,15 @@ pub struct EngineCapabilities {
     pub qf_bv: bool,
     pub qf_lia: bool,
     pub mixed: bool,
+    pub quantified: bool,
     pub detail: String,
 }
 
 impl EngineCapabilities {
     pub fn supports(&self, needs: QueryNeeds) -> bool {
+        if needs.quantified {
+            return self.quantified;
+        }
         match (needs.lia, needs.bv) {
             (true, true) => self.mixed,
             (true, false) => self.qf_lia,
@@ -490,6 +508,7 @@ impl SolverConfig {
                 qf_bv: false,
                 qf_lia: false,
                 mixed: false,
+                quantified: false,
                 detail: format!(
                     "{} not found (set {} or PATH)",
                     e.kind.name(),
@@ -525,9 +544,10 @@ impl SolverConfig {
             }
             true
         };
-        let qf_bv = run(QueryNeeds { lia: false, bv: true });
-        let qf_lia = run(QueryNeeds { lia: true, bv: false });
-        let mixed = run(QueryNeeds { lia: true, bv: true });
+        let qf_bv = run(QueryNeeds { lia: false, bv: true, quantified: false });
+        let qf_lia = run(QueryNeeds { lia: true, bv: false, quantified: false });
+        let mixed = run(QueryNeeds { lia: true, bv: true, quantified: false });
+        let quantified = run(QueryNeeds { lia: false, bv: false, quantified: true });
         EngineCapabilities {
             kind: e.kind,
             program: e.program.clone(),
@@ -535,6 +555,7 @@ impl SolverConfig {
             qf_bv,
             qf_lia,
             mixed,
+            quantified,
             detail,
         }
     }
@@ -692,6 +713,21 @@ fn representative_queries(needs: QueryNeeds) -> Vec<(Query, bool)> {
         sat.assert(Expr::ugt(y.clone(), Expr::int(3)));
         unsat.assert(Expr::ugt(y.clone(), Expr::int(3)));
         unsat.assert(Expr::ult(y, Expr::int(2)));
+    }
+    if needs.quantified {
+        let j = Expr::int_var("probe_j");
+        sat.assert(Expr::forall(
+            vec![("probe_j".into(), Sort::Int)],
+            Expr::implies(
+                Expr::uge(j.clone(), Expr::int(0)),
+                Expr::uge(Expr::add(j.clone(), j.clone()), j),
+            ),
+        ));
+        let i = Expr::int_var("probe_i");
+        unsat.assert(Expr::forall(
+            vec![("probe_i".into(), Sort::Int)],
+            Expr::uge(Expr::add(i.clone(), i.clone()), i),
+        ));
     }
     vec![(sat, true), (unsat, false)]
 }
