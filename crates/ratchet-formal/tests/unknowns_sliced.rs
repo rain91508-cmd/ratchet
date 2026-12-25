@@ -941,13 +941,13 @@ fn unknowns_seqplru_cluster_split() {
     }
     assert_eq!(cases.len(), 10);
     let cluster = [995usize, 996, 1003, 1004, 1007, 1008, 1009, 1011];
-    // Two workers, cases sequential inside each
-    // disjunct: measured worst cvc5 18.7 s with 8
-    // workers and Unknown at 4 under parallel load
-    // ~34, ~10.8 s sequential hard case; 2 workers
-    // keeps margin under the original cap without
-    // timeout inflation.
-    for chunk in cluster.chunks(2) {
+    // Four workers, cases sequential inside each
+    // disjunct, adaptive refinement on Unknown (below):
+    // measured worst cvc5 18.7 s with 8 workers,
+    // Unknowns at 2-4 workers under parallel load
+    // ~17-34, ~10.8 s sequential hard case. Refinement
+    // splits only Unknown cases, cap unchanged.
+    for chunk in cluster.chunks(4) {
     std::thread::scope(|scope| {
         let handles: Vec<_> = chunk
             .iter()
@@ -958,19 +958,69 @@ fn unknowns_seqplru_cluster_split() {
                 let cases = cases.clone();
                 let d = ds[i].clone();
                 scope.spawn(move || {
-                    for (ci, consts) in cases.iter().enumerate() {
+                    // Adaptive refinement: a case Unknown at
+                    // cap under load splits further on
+                    // access payload (exhaustive < 4 under
+                    // bounds), then update consumed, then
+                    // access valid. Cap unchanged per query;
+                    // conjunction of subcases is the case.
+                    let mut stack: Vec<(usize, BTreeMap<String, Expr>, usize)> =
+                        cases.into_iter().enumerate().map(|(ci, c)| (ci, c, 0)).collect();
+                    while let Some((ci, consts, depth)) = stack.pop() {
                         let p = ts.prove_safety_sliced(
-                            consts,
+                            &consts,
                             &[inv.clone()],
                             &env,
                             &d,
                         );
-                        println!("SeqPlruCL disjunct {i} case {ci}: {}", p.summary());
-                        assert!(
-                            p.proven(),
-                            "SeqPlruCL disjunct {i} case {ci} must be UNSAT both: {}",
+                        println!(
+                            "SeqPlruCL disjunct {i} case {ci} depth {depth}: {}",
                             p.summary()
                         );
+                        if p.proven() {
+                            continue;
+                        }
+                        assert!(
+                            !p.result.0.is_sat() && !p.result.1.is_sat(),
+                            "SeqPlruCL disjunct {i} case {ci} SAT: {}",
+                            p.summary()
+                        );
+                        match depth {
+                            0 => {
+                                for v in 0..4u128 {
+                                    let mut c = consts.clone();
+                                    c.insert(
+                                        "access_req.payload".to_string(),
+                                        Expr::bv(v, 32),
+                                    );
+                                    stack.push((ci, c, 1));
+                                }
+                            }
+                            1 => {
+                                for v in [false, true] {
+                                    let mut c = consts.clone();
+                                    c.insert(
+                                        "update_req.consumed".to_string(),
+                                        Expr::Bool(v),
+                                    );
+                                    stack.push((ci, c, 2));
+                                }
+                            }
+                            2 => {
+                                for v in [false, true] {
+                                    let mut c = consts.clone();
+                                    c.insert(
+                                        "access_req.valid".to_string(),
+                                        Expr::Bool(v),
+                                    );
+                                    stack.push((ci, c, 3));
+                                }
+                            }
+                            _ => panic!(
+                                "SeqPlruCL disjunct {i} case {ci} Unknown after refinement: {}",
+                                p.summary()
+                            ),
+                        }
                     }
                 })
             })

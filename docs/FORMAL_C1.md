@@ -625,9 +625,12 @@ and in the hard valid-and-miss case cur_state
 disjunct). Payload-invalid collapses the cone to 6
 assignments, valid-hit to 225-722; valid-miss per
 cur_state value UNSAT both engines, measured worst
-cvc5 18.7 s with 8 workers, Unknown at 4 under
-parallel load ~34, 10.8 s sequential hard case;
-test uses 2 workers. Set/way and state-value
+cvc5 18.7 s with 8 workers, Unknowns at 2-4
+workers under parallel load ~17-34, 10.8 s
+sequential hard case; test uses 4 workers with
+adaptive refinement of Unknown cases (access
+payload, then update consumed, then access valid;
+exhaustive splits, cap unchanged per query). Set/way and state-value
 splits were measured not to shrink the cone; a
 tree-bound helper lemma query is equally hard unsplit.
 Planted-true negative control SAT under hard-case
