@@ -180,6 +180,14 @@ fn tier3_translator_gates() {
         "bv_shift_nat_add",
         "bv_shift_bv_amount",
         "bv_sshiftRight_ge",
+        // lean-smt adoption differential conjuncts.
+        "ccfifo_fifo_room",
+        "ccfifo_batch",
+        "arbiter_index",
+        "arbiter_slot_free",
+        "breadth_queue_deq_ready",
+        "breadth_normal_enq_ready",
+        "breadth_sink_room",
     ] {
         discharge(name, &query_text(name), true);
     }

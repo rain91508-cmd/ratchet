@@ -639,9 +639,18 @@ partial def trApp (fn : Name) (args : Array Expr) : TrM (SSort × String) := do
     if args.size != 1 then refuse "partial application of Bool.not"
     let (_, xa) ← trTerm args[0]!
     return (.bool, s!"(not {xa})")
-  | `decide =>
+  | `decide | `Decidable.decide =>
     if args.size != 2 then refuse "partial application of decide"
     return (.bool, ← trProp args[0]!)
+  | `Nat.decLt | `Nat.decLe | `Int.decLt | `Int.decLe =>
+    -- decide (a < b) over Nat/Int leaves elaborates to
+    -- the decidable instance applied directly; it is the
+    -- Bool comparison, not a spec definition. (Found by
+    -- the lean-smt adoption differential: breadth enq
+    -- readiness conjunct carries decide (count < 4).)
+    if args.size != 2 then refuse s!"partial application of `{fn}`"
+    let kind := if fn == `Nat.decLt || fn == `Int.decLt then "lt" else "le"
+    trCmp kind args[0]! args[1]!
   | `BitVec.ult | `BitVec.ule | `BitVec.slt | `BitVec.sle =>
     -- (w a b) returning Bool
     if args.size != 3 then refuse s!"partial application of `{fn}`"

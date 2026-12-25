@@ -1,0 +1,11 @@
+(set-logic QF_LIA)
+(declare-const count Int)
+(declare-const pushValid Bool)
+(declare-const pushConsumed Bool)
+(declare-const popValid Bool)
+(assert (>= count 0))
+; lean+smt query for breadth_normal_enq_ready: assert negation, UNSAT = goal holds
+(define-fun lean_goal () Bool (=> (or (= pushValid false) (= pushConsumed true)) (= (= (and (or (< count 4) popValid) (or (not pushValid) pushConsumed)) true) (or (< count 4) (= popValid true)))))
+(assert (not lean_goal))
+(check-sat)
+(get-model)
