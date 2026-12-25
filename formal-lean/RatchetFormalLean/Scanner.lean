@@ -59,10 +59,17 @@ selection, associated consts, let ascriptions, helper
 alias/inference/return/coercion resolution — is
 recomputed from the raw type shapes, ambient
 substitutions, and inference inputs (`bodySiteOk` /
-`helperSiteOk`). Remaining boundary, named: reparse
-success after renaming, helper signature shape
-transcription, and lowered value types feeding inference
-are inputs. Everything downstream of the raw shapes —
+`helperSiteOk`). Trust-inputs closure (2026-12-25):
+reparse shape preservation is recomputed (`renameRaw`
+on the pre/post raw shapes), helper signature shapes are
+re-derived from the raw world-fn inventory, and lowered
+value types feeding inference are recomputed from
+derivation trees (`typeOfDeriv`) against the census,
+payloads, signature inventory, type environment, ambient
+substitution, and the recorded local-type snapshot.
+Remaining boundary, named: the local-type snapshot
+itself and syn shape transcription. Everything
+downstream of the raw shapes —
 classification, abstraction, metadata, closure,
 payload/signature resolution, bind resolution, renaming,
 body-local resolution, summaries, slot vis, DAG edges,
@@ -2310,10 +2317,12 @@ associated const, let ascription) plus helper-inlining
 site (alias resolution, generic inference in argument
 order, return and coercion resolution). The mirror
 recomputes the post token trees and every resolution
-outcome from the raw shapes. Reparse success, helper
-signature shape transcription, and lowered value types
-feeding inference remain inputs, named in the ELAB
-addendum. -/
+outcome from the raw shapes. The trust-inputs closure
+below additionally recomputes reparse shape preservation
+(`renameRaw`), helper signature shapes from the raw
+world-fn inventory, and lowered value types from
+derivation trees (`typeOfDeriv`); the local-type snapshot
+and syn shape transcription remain the named boundary. -/
 
 structure RawRename where
   method : String
@@ -2326,6 +2335,14 @@ structure RawRename where
   requiresPost : Option (List RawToken)
   ensuresPre : Option (List RawToken)
   ensuresPost : Option (List RawToken)
+  blockPreShape : Raw
+  blockPostShape : Raw
+  guardPreShape : Option Raw
+  guardPostShape : Option Raw
+  requiresPreShape : Option Raw
+  requiresPostShape : Option Raw
+  ensuresPreShape : Option Raw
+  ensuresPostShape : Option Raw
 
 /-- `rename_self_tokens`: `self.<name>` for names in the
 map, recursing into groups; string literals are single
@@ -2383,11 +2400,133 @@ def optTokensEq (rename : List (String × String)) :
       tokensEqTop (renameTokensTop rename pre) post
   | _, _ => false
 
+
+/-- Rename applied to a raw syn shape: `self.<name>` field
+access and `self.<name>(..)` method calls for map names,
+recursing everywhere else. Macro outcomes are raw shapes
+of the re-parsed macro tokens, so renaming inside macro
+bodies is shape-checked the same way. Reparse shape
+preservation: the post-rename shape must recompute
+exactly from the pre-rename shape. -/
+def renameRaw (rename : List (String × String)) :
+    Nat → Raw → Raw
+  | 0, r => r
+  | fuel + 1, .field (.path segs qself) member named =>
+      if segCount segs == 1 && lastSeg segs == "self" then
+        match rename.lookup member with
+        | some new =>
+            .field (.path segs qself) new named
+        | none => .field (.path segs qself) member named
+      else
+        .field (renameRaw rename fuel (.path segs qself))
+          member named
+  | fuel + 1, .methodCall method receiver args =>
+      let method' := match receiver with
+        | .path segs _ =>
+            if segCount segs == 1 && lastSeg segs == "self" then
+              (rename.lookup method).getD method
+            else method
+        | _ => method
+      .methodCall method' (renameRaw rename fuel receiver)
+        (renameRaw rename fuel args)
+  | fuel + 1, .call func args =>
+      .call (renameRaw rename fuel func)
+        (renameRaw rename fuel args)
+  | fuel + 1, .field base member named =>
+      .field (renameRaw rename fuel base) member named
+  | fuel + 1, .index base idx =>
+      .index (renameRaw rename fuel base)
+        (renameRaw rename fuel idx)
+  | fuel + 1, .assign l r =>
+      .assign (renameRaw rename fuel l)
+        (renameRaw rename fuel r)
+  | fuel + 1, .binary op l r =>
+      .binary op (renameRaw rename fuel l)
+        (renameRaw rename fuel r)
+  | fuel + 1, .ifE c t e =>
+      .ifE (renameRaw rename fuel c)
+        (renameRaw rename fuel t) (renameRaw rename fuel e)
+  | fuel + 1, .matchE scrut arms =>
+      .matchE (renameRaw rename fuel scrut)
+        (renameRaw rename fuel arms)
+  | fuel + 1, .arm pat guard body =>
+      .arm pat (renameRaw rename fuel guard)
+        (renameRaw rename fuel body)
+  | fuel + 1, .whileE c body =>
+      .whileE (renameRaw rename fuel c)
+        (renameRaw rename fuel body)
+  | fuel + 1, .forLoop e body =>
+      .forLoop (renameRaw rename fuel e)
+        (renameRaw rename fuel body)
+  | fuel + 1, .loopE body =>
+      .loopE (renameRaw rename fuel body)
+  | fuel + 1, .block body =>
+      .block (renameRaw rename fuel body)
+  | fuel + 1, .paren e => .paren (renameRaw rename fuel e)
+  | fuel + 1, .group e => .group (renameRaw rename fuel e)
+  | fuel + 1, .unary op e =>
+      .unary op (renameRaw rename fuel e)
+  | fuel + 1, .cast e => .cast (renameRaw rename fuel e)
+  | fuel + 1, .reference e =>
+      .reference (renameRaw rename fuel e)
+  | fuel + 1, .returnE e =>
+      .returnE (renameRaw rename fuel e)
+  | fuel + 1, .tuple elems =>
+      .tuple (renameRaw rename fuel elems)
+  | fuel + 1, .array elems =>
+      .array (renameRaw rename fuel elems)
+  | fuel + 1, .repeat e len =>
+      .repeat (renameRaw rename fuel e)
+        (renameRaw rename fuel len)
+  | fuel + 1, .structE fields rest =>
+      .structE (renameRaw rename fuel fields)
+        (renameRaw rename fuel rest)
+  | fuel + 1, .structField name e =>
+      .structField name (renameRaw rename fuel e)
+  | fuel + 1, .range a b =>
+      .range (renameRaw rename fuel a)
+        (renameRaw rename fuel b)
+  | fuel + 1, .letE e => .letE (renameRaw rename fuel e)
+  | fuel + 1, .macroE name outcome =>
+      .macroE name (renameRaw rename fuel outcome)
+  | fuel + 1, .macroSingle e =>
+      .macroSingle (renameRaw rename fuel e)
+  | fuel + 1, .macroList args =>
+      .macroList (renameRaw rename fuel args)
+  | fuel + 1, .stmtLocal init diverge =>
+      .stmtLocal (renameRaw rename fuel init)
+        (renameRaw rename fuel diverge)
+  | fuel + 1, .stmtExpr e =>
+      .stmtExpr (renameRaw rename fuel e)
+  | fuel + 1, .stmtMacro name outcome =>
+      .stmtMacro name (renameRaw rename fuel outcome)
+  | fuel + 1, .someR e => .someR (renameRaw rename fuel e)
+  | fuel + 1, .cons h t =>
+      .cons (renameRaw rename fuel h)
+        (renameRaw rename fuel t)
+  | _ + 1, r => r
+
+def renameRawTop (rename : List (String × String))
+    (r : Raw) : Raw :=
+  renameRaw rename 100000 r
+
+def optRenameRawOk (rename : List (String × String)) :
+    Option Raw → Option Raw → Bool
+  | none, none => true
+  | some pre, some post => renameRawTop rename pre == post
+  | _, _ => false
+
 def renameOk (r : RawRename) : Bool :=
   tokensEqTop (renameTokensTop r.rename r.blockPre) r.blockPost &&
   optTokensEq r.rename r.guardPre r.guardPost &&
   optTokensEq r.rename r.requiresPre r.requiresPost &&
-  optTokensEq r.rename r.ensuresPre r.ensuresPost
+  optTokensEq r.rename r.ensuresPre r.ensuresPost &&
+  renameRawTop r.rename r.blockPreShape == r.blockPostShape &&
+  optRenameRawOk r.rename r.guardPreShape r.guardPostShape &&
+  optRenameRawOk r.rename r.requiresPreShape
+    r.requiresPostShape &&
+  optRenameRawOk r.rename r.ensuresPreShape
+    r.ensuresPostShape
 
 /-- Rename-map derivation: for the instance owning the
 method, map keys are exactly its flattened census fields
@@ -2419,9 +2558,67 @@ def renamesOk (hier : Option RawHierarchy)
                   stripPrefix (inst ++ "__") m.name))) &&
         renameOk r
 
+inductive ValueTyDeriv where
+  | lit (kind text : String)
+  | path (segments : List String) (bitsWidth : Option Raw)
+  | field (base : ValueTyDeriv) (member : String)
+      (named : Bool)
+  | methodCall (method : String) (receiver args : ValueTyDeriv)
+      (turbo : List Raw)
+  | call (func args : ValueTyDeriv) (turbo : List Raw)
+  | index (base idx : ValueTyDeriv)
+  | binary (op : String) (left right : ValueTyDeriv)
+  | unary (op : String) (expr : ValueTyDeriv)
+  | cast (expr : ValueTyDeriv) (ty : RawTy)
+  | reference (expr : ValueTyDeriv)
+  | paren (expr : ValueTyDeriv)
+  | group (expr : ValueTyDeriv)
+  | tuple (elems : ValueTyDeriv)
+  | array (elems : ValueTyDeriv)
+  | repeat (expr : ValueTyDeriv) (len : Raw)
+  | struct (ty : RawTy) (fields : ValueTyDeriv)
+      (rest : Option ValueTyDeriv)
+  | structField (name : Option String) (expr : ValueTyDeriv)
+  | range (start end_ : Option ValueTyDeriv)
+  | ifE (thenBlock : ValueTyDeriv)
+      (elseBranch : Option ValueTyDeriv)
+  | matchE (arms : ValueTyDeriv)
+  | arm (body : ValueTyDeriv)
+  | block (body : ValueTyDeriv)
+  | stmtExpr (expr : ValueTyDeriv)
+  | stmtLocal
+  | stmtMacro (name : String) (outcome : ValueTyDeriv)
+  | stmtOther (kind : String)
+  | macroE (name : String) (outcome : ValueTyDeriv)
+  | macroSingle (expr : ValueTyDeriv)
+  | macroList (args : ValueTyDeriv)
+  | macroNone
+  | returnE
+  | letE (expr : ValueTyDeriv)
+  | whileE
+  | forLoop
+  | loopE
+  | assign
+  | other (kind : String)
+  | cons (head tail : ValueTyDeriv)
+  | nil
+
+structure RawHelperInput where
+  kind : String
+  name : Option String
+  ty : Option RawTy
+
+structure RawHelperSig where
+  name : String
+  typeParams : List String
+  constParams : List String
+  inputs : List RawHelperInput
+  ret : Option RawTy
+
 inductive BodyInfer where
   | struct (name : String)
-      (fields : List (String × TyRes)) (rest : Option TyRes)
+      (fields : List (String × TyRes × ValueTyDeriv))
+      (rest : Option (TyRes × ValueTyDeriv))
   | enum (variant : String) (qualified : Option String)
       (unit : Bool)
 
@@ -2432,11 +2629,12 @@ structure BodyTySite where
   substConsts : List (String × Int)
   resolved : Option TyRes
   infer : Option BodyInfer
+  locals : List (String × TyRes)
 
 inductive HelperArg where
   | fieldAlias (resolved : Option TyRes)
   | localAlias
-  | val (ty : TyRes)
+  | val (ty : TyRes) (deriv : ValueTyDeriv)
 
 structure HelperTySite where
   name : String
@@ -2448,6 +2646,7 @@ structure HelperTySite where
   substConsts : List (String × Int)
   retResolved : Option TyRes
   coerceResolved : List (Option (Option TyRes))
+  locals : List (String × TyRes)
 
 /-- Cons-encoded struct fields as an association list. -/
 def tyFields : TyRes → List (String × TyRes)
@@ -2538,18 +2737,19 @@ rest value types against the definition, inferred
 bindings for the struct's own parameters overriding the
 ambient substitution. -/
 def structSiteSubst (tenv : TypeEnv) (site : BodyTySite)
-    (name : String) (fields : List (String × TyRes))
-    (rest : Option TyRes) :
+    (name : String)
+    (fields : List (String × TyRes × ValueTyDeriv))
+    (rest : Option (TyRes × ValueTyDeriv)) :
     List (String × TyRes) × List (String × Int) :=
   match tenv.structs.find? (fun d => d.name == name) with
   | none => (site.substTypes, site.substConsts)
   | some defn =>
-      let inferred : List (String × TyRes) × List (String × Int) := fields.foldl (fun (state : List (String × TyRes) × List (String × Int)) (fname, v) =>
+      let inferred : List (String × TyRes) × List (String × Int) := fields.foldl (fun (state : List (String × TyRes) × List (String × Int)) (fname, v, _) =>
         match defn.fields.lookup fname with
         | some fty => inferSubstTop tenv fty v state.1 state.2
         | none => state) ([], [])
       let inferred := match rest with
-        | some (.struct _ fs) =>
+        | some (.struct _ fs, _) =>
             defn.fields.foldl (fun (state : List (String × TyRes) × List (String × Int)) (fname, fty) =>
               match (tyFields fs).lookup fname with
               | some aty =>
@@ -2592,11 +2792,570 @@ def enumSiteName (tenv : TypeEnv) (variant : String)
           n == variant && (!unit || ts.isEmpty)).map
         (fun d => d.name)
 
-def bodySiteOk (env : ConstEnv) (tenv : TypeEnv)
-    (site : BodyTySite) : Bool :=
+
+/-! ## Trust inputs: helper signatures + lowered value types
+
+Helper signature shapes are re-derived from the raw
+world-fn inventory (typed-ident inputs are the collected
+parameters; receiver and other-pattern inputs are
+skipped, exactly as `collect_world` does), and every
+helper site's parameter/return shapes must match the
+first definition of its name. Lowered value types
+feeding generic inference are recomputed from derivation
+trees against the census/payloads, this inventory, the
+type environment, the ambient substitution, and the
+recorded local-type snapshot. -/
+
+def helperParams (sig : RawHelperSig) :
+    List (String × RawTy) :=
+  sig.inputs.filterMap fun i =>
+    match i.kind, i.name, i.ty with
+    | "typed-ident", some n, some t => some (n, t)
+    | _, _, _ => none
+
+def rawTysEq (a b : List RawTy) : Bool :=
+  a.length == b.length &&
+    (a.zip b).all fun (x, y) => rawTyEq 100 x y
+
+def optRawTyEq : Option RawTy → Option RawTy → Bool
+  | none, none => true
+  | some a, some b => rawTyEq 100 a b
+  | _, _ => false
+
+/-- The inventory re-derives `all_helpers` (name + collected
+arg names, collection order, duplicates kept). -/
+def helperSigsOk (sigs : List RawHelperSig)
+    (allHelpers : List (String × List String)) : Bool :=
+  sigs.map (fun sig =>
+    (sig.name, (helperParams sig).map Prod.fst)) == allHelpers
+
+/-- A helper site's shapes match the first inventory
+definition of its name (`find_fn`). -/
+def helperSiteSigOk (sigs : List RawHelperSig)
+    (site : HelperTySite) : Bool :=
+  match sigs.find? fun sig => sig.name == site.name with
+  | some sig =>
+      rawTysEq site.params ((helperParams sig).map Prod.snd) &&
+        optRawTyEq site.ret sig.ret
+  | none => false
+
+structure ValueCtx where
+  env : ConstEnv
+  tenv : TypeEnv
+  fields : List CensusField
+  payloads : List (List TyRes)
+  sigs : List RawHelperSig
+
+def derivItems : ValueTyDeriv → List ValueTyDeriv
+  | .cons h t => h :: derivItems t
+  | _ => []
+
+def endsWithStr (s suffix : String) : Bool :=
+  let sc := s.toList
+  let xc := suffix.toList
+  sc.length >= xc.length &&
+    sc.drop (sc.length - xc.length) == xc
+
+/-- Integer literal type: suffix width/signedness, default
+64-bit unsigned (`path_expr` literal arm). -/
+def litTy (kind text : String) : Option TyRes :=
+  if kind == "bool" then some .bool
+  else if kind != "int" then none
+  else
+    let suffixes : List (String × Nat × Bool) :=
+      [("u128", 128, false), ("i128", 128, true),
+       ("usize", 64, false), ("isize", 64, true),
+       ("u64", 64, false), ("i64", 64, true),
+       ("u32", 32, false), ("i32", 32, true),
+       ("u16", 16, false), ("i16", 16, true),
+       ("u8", 8, false), ("i8", 8, true)]
+    match suffixes.find? fun (suf, _, _) =>
+        endsWithStr text suf with
+    | some (_, w, signed) => some (.int w signed false)
+    | none => some (.int 64 false false)
+
+def censusLookup (ctx : ValueCtx) (name : String) :
+    Option (CensusField × List TyRes) :=
+  (ctx.fields.zip ctx.payloads).find?
+    fun (f, _) => f.name == name
+
+/-- Type of a world-const raw shape (const paths in value
+position lower the const expression). -/
+def typeOfRawConst (ctx : ValueCtx)
+    (sc : List (String × Int)) : Nat → Raw → Option TyRes
+  | 0, _ => none
+  | _ + 1, .lit kind text => litTy kind text
+  | fuel + 1, .path segs _ =>
+      let id := lastSeg segs
+      if (sc.lookup id).isSome ||
+          (ctx.env.cfgConsts.lookup id).isSome then
+        some (.int 64 false false)
+      else if (ctx.env.cfgBools.lookup id).isSome then
+        some .bool
+      else
+        (ctx.env.worldConsts.lookup id).bind
+          (typeOfRawConst ctx sc fuel)
+  | fuel + 1, .paren e => typeOfRawConst ctx sc fuel e
+  | fuel + 1, .group e => typeOfRawConst ctx sc fuel e
+  | fuel + 1, .unary op e =>
+      (typeOfRawConst ctx sc fuel e).bind fun t =>
+        if op == "Not" && t == .bool then some .bool
+        else if op == "Neg" || op == "Not" then some t
+        else none
+  | fuel + 1, .binary op l r =>
+      (typeOfRawConst ctx sc fuel l).bind fun _ =>
+        (typeOfRawConst ctx sc fuel r).bind fun _ =>
+          if ["Eq", "Ne", "Lt", "Le", "Gt", "Ge", "And",
+              "Or"].contains op then
+            some .bool
+          else
+            some (.int 64 false false)
+  | _, _ => none
+
+def turboBinds (ctx : ValueCtx) (sc : List (String × Int))
+    (constParams : List String) (turbo : List Raw) :
+    List (String × Int) :=
+  (constParams.zip turbo).filterMap fun (cp, e) =>
+    (constEval ctx.env sc 64 e).map fun v => (cp, v)
+
+/-- Helper/plain-method return type: inference from
+argument value types against parameter patterns in order
+(turbofish const binds first), then return resolution —
+the `call_helper` replay, for a call in value position. -/
+def helperRetTy (ctx : ValueCtx)
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (name : String) (argTys : List TyRes)
+    (turbo : List Raw) : Option TyRes :=
+  match ctx.sigs.find? fun sig => sig.name == name with
+  | none => none
+  | some sig =>
+      let sc0 := turboBinds ctx sc sig.constParams turbo ++ sc
+      let (st', sc') := ((helperParams sig).zip argTys).foldl
+        (fun state (param, aty) =>
+          inferSubstTop ctx.tenv param.2 aty state.1 state.2)
+        (st, sc0)
+      match sig.ret with
+      | none => some .unit
+      | some ty => resolveTyTop ctx.env ctx.tenv st' sc' ty
+
+def isSelfPath : ValueTyDeriv → Bool
+  | .path ["self"] _ => true
+  | _ => false
+
+/-- Census place receiver: `self.<field>` or
+`self.<field>[idx]`. -/
+def placeField : ValueTyDeriv → Option String
+  | .field base member _ =>
+      if isSelfPath base then some member else none
+  | .index (.field base member _) _ =>
+      if isSelfPath base then some member else none
+  | _ => none
+
+def slotMethodTy (kind : FieldKind) (cap : Option Nat)
+    (payloads : List TyRes) (method : String) :
+    Option TyRes :=
+  let payload := payloads.head?
+  match kind, method with
+  | .pending, "valid" => some .bool
+  | .pending, "consumed" => some .bool
+  | .pending, "peek" => payload
+  | .pending, "peek_mut" => payload
+  | .pending, "consume" => payload
+  | .pending, "try_consume" => payload.map .option
+  | .pending, "set" => some .unit
+  | .batch, "len" => some (.int 64 false false)
+  | .batch, "capacity" => some (.int 64 false false)
+  | .batch, "is_empty" => some .bool
+  | .batch, "is_full" => some .bool
+  | .batch, "drain" =>
+      payload.bind fun p => cap.map fun c => .array p c
+  | .batch, "clear" =>
+      payload.bind fun p => cap.map fun c => .array p c
+  | .batch, "as_slice" =>
+      payload.bind fun p => cap.map fun c => .array p c
+  | .batch, "push" => some .unit
+  | .next, "valid" => some .bool
+  | .next, "peek" => payload
+  | .next, "take" => payload
+  | .next, "set" => some .unit
+  | .caller, "rdy" => some .bool
+  | .caller, "call" => payloads[1]?
+  | .caller, "try_call" => (payloads[1]?).map .option
+  | _, _ => none
+
+/-- Value-method return type (`value_method`): Bits and
+Option operations, wrapping/saturating/checked arithmetic
+(base type, checked wrapped in Option), else a plain
+helper method by name from the signature inventory. -/
+def valueMethodTy (ctx : ValueCtx)
+    (locals : List (String × TyRes)) (fuel : Nat)
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (method : String) (baseTy : TyRes)
+    (argTys : List (Option TyRes)) (turbo : List Raw) :
+    Option TyRes :=
+  let turboW := (turbo.head?.bind
+    (constEval ctx.env sc 64)).map Int.toNat
+  match method with
+  | "clone" => some baseTy
+  | "into" => some baseTy
+  | "get" =>
+      if argTys.isEmpty then some baseTy
+      else
+        match baseTy with
+        | .int _ _ true => some .bool
+        | _ => none
+  | "as_usize" => some (.int 64 false false)
+  | "as_u64" => some (.int 64 false false)
+  | "as_i64" => some (.int 64 true false)
+  | "is_some" => some .bool
+  | "is_none" => some .bool
+  | "is_zero" => some .bool
+  | "to_bool" => some .bool
+  | "unwrap" =>
+      match baseTy with
+      | .option elem => some elem
+      | _ => none
+  | "expect" =>
+      match baseTy with
+      | .option elem => some elem
+      | _ => none
+  | "unwrap_or" =>
+      match baseTy with
+      | .option elem => some elem
+      | _ => none
+  | "unwrap_or_default" =>
+      match baseTy with
+      | .option elem => some elem
+      | _ => none
+  | "take" => some baseTy
+  | "to_u64" => some (.int 64 false false)
+  | "to_u128" => some (.int 128 false false)
+  | "to_i128" => some (.int 128 true false)
+  | "width" => some (.int 64 false false)
+  | "set" =>
+      match baseTy with
+      | .int _ _ true => some .unit
+      | _ => none
+  | "slice" =>
+      turboW.map fun w => .int w false true
+  | "zext" =>
+      some (.int (turboW.getD
+        (match baseTy with
+         | .int w _ _ => w
+         | _ => 64)) false true)
+  | "sext" =>
+      some (.int (turboW.getD
+        (match baseTy with
+         | .int w _ _ => w
+         | _ => 64)) false true)
+  | "sign_extend" =>
+      some (.int (turboW.getD
+        (match baseTy with
+         | .int w _ _ => w
+         | _ => 64)) false true)
+  | "concat" =>
+      let ow := match argTys.head?.join with
+        | some (.int w _ _) => w
+        | _ => 64
+      let bw := match baseTy with
+        | .int w _ _ => w
+        | _ => 64
+      some (.int (turboW.getD (bw + ow)) false true)
+  | _ =>
+      if isPrefixChars "checked_".toList method.toList then
+        some (.option baseTy)
+      else if isPrefixChars "wrapping_".toList method.toList ||
+          isPrefixChars "saturating_".toList method.toList then
+        some baseTy
+      else
+        helperRetTy ctx st sc method
+          (argTys.filterMap id) turbo
+
+/-- Lowered value type recomputed from its derivation
+tree. `none` is a shape outside the mirrored fragment
+(named refusal in the Rust lowering, or a derivation the
+mirror does not cover — either way the corpus theorem
+fails rather than trusting the recorded type). -/
+def typeOfDeriv (ctx : ValueCtx)
+    (locals : List (String × TyRes)) :
+    Nat → List (String × TyRes) → List (String × Int) →
+      ValueTyDeriv → Option TyRes
+  | 0, _, _, _ => none
+  | _ + 1, _, _, .lit kind text => litTy kind text
+  | fuel + 1, st, sc, .path segments bitsWidth =>
+      match segments with
+      | [name] =>
+          match locals.lookup name with
+          | some t => some t
+          | none =>
+              if name == "None" then some (.option .unit)
+              else if (sc.lookup name).isSome ||
+                  (ctx.env.cfgConsts.lookup name).isSome then
+                some (.int 64 false false)
+              else if (ctx.env.cfgBools.lookup name).isSome then
+                some .bool
+              else
+                match ctx.env.worldConsts.lookup name with
+                | some e => typeOfRawConst ctx sc fuel e
+                | none =>
+                    match enumSiteName ctx.tenv name none true with
+                    | some ename =>
+                        resolveTyTop ctx.env ctx.tenv st sc
+                          (.path [ename] [])
+                    | none => none
+      | _ =>
+          let last := segments.getLast?.getD ""
+          let prev := (segments.dropLast).getLast?.getD ""
+          if prev == "Bits" &&
+              (last == "ZERO" || last == "ONES") then
+            let w := match bitsWidth with
+              | some e =>
+                  (constEval ctx.env sc 64 e).getD 64
+              | none => (sc.lookup "W").getD 64
+            some (.int w.toNat false true)
+          else
+            match ctx.env.worldConsts.lookup
+                (prev ++ "::" ++ last) with
+            | some e => typeOfRawConst ctx sc fuel e
+            | none =>
+                match st.lookup prev with
+                | some t => some t
+                | none =>
+                    match enumSiteName ctx.tenv last
+                        (some prev) true with
+                    | some ename =>
+                        resolveTyTop ctx.env ctx.tenv st sc
+                          (.path [ename] [])
+                    | none =>
+                        match ctx.env.worldConsts.lookup last with
+                        | some e =>
+                            typeOfRawConst ctx sc fuel e
+                        | none => none
+  | fuel + 1, st, sc, .field base member _ =>
+      if isSelfPath base &&
+          (locals.lookup "self").isNone then
+        match censusLookup ctx member with
+        | some (f, payloads) =>
+            match f.kind with
+            | .state => payloads.head?
+            | .ghost => payloads.head?
+            | .plain => payloads.head?
+            | .probe => payloads.head?
+            | _ => none
+        | none => none
+      else
+        (typeOfDeriv ctx locals fuel st sc base).bind fun bt =>
+          match bt with
+          | .struct _ fs => (tyFields fs).lookup member
+          | .tuple elems =>
+              member.toNat?.bind fun i => (tyElems elems)[i]?
+          | _ => none
+  | fuel + 1, st, sc, .index base _idx =>
+      match placeField base with
+      | some name =>
+          match censusLookup ctx name with
+          | some (f, payloads) =>
+              match f.kind, payloads.head? with
+              | .state, some (.array elem _) => some elem
+              | .batch, some p => some p
+              | _, _ => none
+          | none => none
+      | none =>
+          (typeOfDeriv ctx locals fuel st sc base).bind
+            fun bt =>
+              match bt with
+              | .array elem _ => some elem
+              | _ => none
+  | fuel + 1, st, sc, .methodCall method receiver args turbo =>
+      let argTys := (derivItems args).map
+        (typeOfDeriv ctx locals fuel st sc)
+      match placeField receiver with
+      | some name =>
+          match censusLookup ctx name with
+          | some (f, payloads) =>
+              match slotMethodTy f.kind f.cap payloads method with
+              | some t => some t
+              | none =>
+                  -- Value method on a state/plain field.
+                  let baseTy := match receiver with
+                    | .index _ _ =>
+                        match payloads.head? with
+                        | some (.array elem _) => some elem
+                        | other => other
+                    | _ => payloads.head?
+                  baseTy.bind fun bt =>
+                    valueMethodTy ctx locals fuel st sc
+                      method bt argTys turbo
+          | none => none
+      | none =>
+          (typeOfDeriv ctx locals fuel st sc receiver).bind
+            fun bt =>
+              valueMethodTy ctx locals fuel st sc
+                method bt argTys turbo
+  | fuel + 1, st, sc, .call func args turbo =>
+      let argTys := (derivItems args).map
+        (typeOfDeriv ctx locals fuel st sc)
+      match func with
+      | .path segments bitsWidth =>
+          let last := segments.getLast?.getD ""
+          let prev := (segments.dropLast).getLast?.getD ""
+          if last == "Some" then
+            (argTys.head?.join).map .option
+          else if last == "from_u64" || last == "from_u128" ||
+              last == "from_bool" then
+            let w := match bitsWidth with
+              | some e =>
+                  (constEval ctx.env sc 64 e).getD 64
+              | none => 64
+            some (.int w.toNat false true)
+          else
+            match enumSiteName ctx.tenv last
+                (if segments.length >= 2 then some prev
+                 else none) false with
+            | some ename =>
+                resolveTyTop ctx.env ctx.tenv st sc
+                  (.path [ename] [])
+            | none =>
+                match ctx.tenv.structs.find?
+                    fun d => d.name == last with
+                | some defn =>
+                    if defn.tupleFields.isSome then
+                      (argTys.foldl (fun acc t =>
+                          acc.bind fun rs =>
+                            t.map (rs ++ [.]))
+                        (some [])).map fun ts =>
+                          .tuple (consTyRes ts)
+                    else
+                      helperRetTy ctx st sc last
+                        (argTys.filterMap id) turbo
+                | none =>
+                    helperRetTy ctx st sc last
+                      (argTys.filterMap id) turbo
+      | _ => none
+  | fuel + 1, st, sc, .binary op left right =>
+      (typeOfDeriv ctx locals fuel st sc left).bind fun lt =>
+        (typeOfDeriv ctx locals fuel st sc right).bind fun rt =>
+          if op == "And" || op == "Or" then some .bool
+          else if ["Eq", "Ne", "Lt", "Le", "Gt",
+              "Ge"].contains op then
+            some .bool
+          else
+            match lt, rt with
+            | .bool, .bool => some .bool
+            | .int wa sa ba, .int wb sb bb =>
+                let bits := ba || bb
+                let signed := if op == "Shl" || op == "Shr"
+                  then sa else !bits && (sa || sb)
+                some (.int (max wa wb) signed bits)
+            | _, _ => none
+  | fuel + 1, st, sc, .unary op expr =>
+      (typeOfDeriv ctx locals fuel st sc expr).bind fun t =>
+        match op, t with
+        | "Deref", _ => some t
+        | "Not", .bool => some .bool
+        | "Not", .int _ _ _ => some t
+        | "Neg", .int _ _ _ => some t
+        | _, _ => none
+  | _ + 1, st, sc, .cast _ ty =>
+      resolveTyTop ctx.env ctx.tenv st sc ty
+  | fuel + 1, st, sc, .reference e =>
+      typeOfDeriv ctx locals fuel st sc e
+  | fuel + 1, st, sc, .paren e =>
+      typeOfDeriv ctx locals fuel st sc e
+  | fuel + 1, st, sc, .group e =>
+      typeOfDeriv ctx locals fuel st sc e
+  | fuel + 1, st, sc, .tuple elems =>
+      let items := derivItems elems
+      if items.isEmpty then some .unit
+      else
+        ((items.map (typeOfDeriv ctx locals fuel st sc)).foldl
+          (fun acc t => acc.bind fun rs => t.map (rs ++ [.]))
+          (some [])).map fun ts => .tuple (consTyRes ts)
+  | fuel + 1, st, sc, .array elems =>
+      let items := derivItems elems
+      match items.getLast? with
+      | some last =>
+          (typeOfDeriv ctx locals fuel st sc last).map fun t =>
+            .array t items.length
+      | none => some (.array .unit 0)
+  | fuel + 1, st, sc, .repeat expr len =>
+      (constEval ctx.env sc 64 len).bind fun n =>
+        if n < 0 then none
+        else
+          (typeOfDeriv ctx locals fuel st sc expr).map fun t =>
+            .array t n.toNat
+  | fuel + 1, st, sc, .struct ty fields rest =>
+      let name := match ty with
+        | .path segments _ => segments.getLast?.getD ""
+        | _ => ""
+      let fieldTys := (derivItems fields).filterMap fun f =>
+        match f with
+        | .structField (some fname) expr =>
+            (typeOfDeriv ctx locals fuel st sc expr).map
+              fun t => (fname, t, expr)
+        | _ => none
+      let restTy := rest.bind fun r =>
+        (typeOfDeriv ctx locals fuel st sc r).map fun t =>
+          (t, r)
+      let fakeSite : BodyTySite :=
+        ⟨"struct-literal", ty, st, sc, none, none, locals⟩
+      let (st', sc') := structSiteSubst ctx.tenv fakeSite
+        name fieldTys restTy
+      resolveTyTop ctx.env ctx.tenv st' sc' ty
+  | fuel + 1, st, sc, .ifE thenBlock elseBranch =>
+      match elseBranch with
+      | some e => typeOfDeriv ctx locals fuel st sc e
+      | none =>
+          typeOfDeriv ctx locals fuel st sc
+            (.block thenBlock)
+  | fuel + 1, st, sc, .matchE arms =>
+      match derivItems arms with
+      | .arm body :: _ =>
+          typeOfDeriv ctx locals fuel st sc body
+      | _ => none
+  | fuel + 1, st, sc, .block body =>
+      match (derivItems body).getLast? with
+      | some (.stmtExpr e) =>
+          typeOfDeriv ctx locals fuel st sc e
+      | some (.stmtMacro _ _) => some .unit
+      | _ => some .unit
+  | fuel + 1, st, sc, .stmtExpr e =>
+      typeOfDeriv ctx locals fuel st sc e
+  | _ + 1, _, _, .stmtLocal => some .unit
+  | _ + 1, _, _, .stmtMacro _ _ => some .unit
+  | _ + 1, _, _, .macroE name _ =>
+      if ["assert", "debug_assert", "ghost", "panic",
+          "todo", "unreachable"].contains name then
+        some .unit
+      else none
+  | _ + 1, _, _, .returnE => some .unit
+  | _ + 1, _, _, .letE _ => some .bool
+  | _ + 1, _, _, .whileE => some .unit
+  | _ + 1, _, _, .forLoop => some .unit
+  | _ + 1, _, _, .loopE => some .unit
+  | _ + 1, _, _, .assign => some .unit
+  | _, _, _, _ => none
+
+def typeOfDerivTop (ctx : ValueCtx)
+    (locals : List (String × TyRes))
+    (st : List (String × TyRes)) (sc : List (String × Int))
+    (d : ValueTyDeriv) : Option TyRes :=
+  typeOfDeriv ctx locals 100 st sc d
+
+def bodySiteOk (ctx : ValueCtx) (site : BodyTySite) : Bool :=
+  let env := ctx.env
+  let tenv := ctx.tenv
   match site.infer with
   | some (.struct name fields rest) =>
       site.kind == "struct-literal" &&
+      fields.all (fun (_, t, d) =>
+        typeOfDerivTop ctx site.locals site.substTypes
+          site.substConsts d == some t) &&
+      (match rest with
+       | some (t, d) =>
+           typeOfDerivTop ctx site.locals site.substTypes
+             site.substConsts d == some t
+       | none => true) &&
       (let (st, sc) := structSiteSubst tenv site name fields rest
        site.resolved == resolveTyTop env tenv st sc site.ty)
   | some (.enum variant qualified unit) =>
@@ -2633,7 +3392,7 @@ def helperArgsGo (env : ConstEnv) (tenv : TypeEnv) :
       (resolved == expected && ok, st, sc)
   | .localAlias :: args, params, st, sc =>
       helperArgsGo env tenv args (params.drop 1) st sc
-  | .val ty :: args, params, st, sc =>
+  | .val ty _ :: args, params, st, sc =>
       let (st, sc) := match params.head? with
         | some pt => inferSubstTop tenv pt ty st sc
         | none => (st, sc)
@@ -2644,7 +3403,7 @@ def helperCoerceOk (env : ConstEnv) (tenv : TypeEnv)
     List HelperArg → List RawTy →
       List (Option (Option TyRes)) → Bool
   | [], _, [] => true
-  | .val _ :: args, pt :: params, some expected :: rest =>
+  | .val _ _ :: args, pt :: params, some expected :: rest =>
       expected == resolveTyTop env tenv st sc pt &&
         helperCoerceOk env tenv st sc args params rest
   | _ :: args, _ :: params, none :: rest =>
@@ -2653,11 +3412,19 @@ def helperCoerceOk (env : ConstEnv) (tenv : TypeEnv)
       helperCoerceOk env tenv st sc args [] rest
   | _, _, _ => false
 
-def helperSiteOk (env : ConstEnv) (tenv : TypeEnv)
-    (site : HelperTySite) : Bool :=
+def helperSiteOk (ctx : ValueCtx) (site : HelperTySite) :
+    Bool :=
+  let env := ctx.env
+  let tenv := ctx.tenv
   let sc0 := site.turboConsts ++ site.substConsts
   let (aliasOk, st, sc) := helperArgsGo env tenv site.args
     site.params site.substTypes sc0
+  helperSiteSigOk ctx.sigs site &&
+  site.args.all (fun a => match a with
+    | .val t d =>
+        typeOfDerivTop ctx site.locals site.substTypes
+          site.substConsts d == some t
+    | _ => true) &&
   aliasOk &&
   (match site.ret with
    | none => site.retResolved == some .unit
@@ -2689,7 +3456,10 @@ def checkRaw (env : ConstEnv) (tenv : TypeEnv)
     (binds forwarded : List (String × String))
     (renames : List RawRename)
     (bodySites : List BodyTySite)
-    (helperSites : List HelperTySite) : Bool :=
+    (helperSites : List HelperTySite)
+    (rawHelperSigs : List RawHelperSig) : Bool :=
+  let ctx : ValueCtx :=
+    ⟨env, tenv, fields, payloads, rawHelperSigs⟩
   (rawFields.mapM (classifyField env) == some fields) &&
   rawFields.all renderFieldOk &&
   rawFields.all (fun f => f.attrs.all renderAttrOk) &&
@@ -2704,9 +3474,10 @@ def checkRaw (env : ConstEnv) (tenv : TypeEnv)
   (rawHelpers.zip helpers).all (fun (b, h) =>
     abstractRaw b == h.block) &&
   helperClosureOk methods helpers allHelpers &&
+  helperSigsOk rawHelperSigs allHelpers &&
   renamesOk hierarchy fields methods renames &&
-  bodySites.all (bodySiteOk env tenv) &&
-  helperSites.all (helperSiteOk env tenv) &&
+  bodySites.all (bodySiteOk ctx) &&
+  helperSites.all (helperSiteOk ctx) &&
   (match hierarchy with
    | none =>
        binds.isEmpty && forwarded.isEmpty &&
@@ -2825,6 +3596,26 @@ def fixtureTypeEnv : TypeEnv where
     ⟨"QueueIfc", ["T"],
       [("enq", [.path ["T"] []], .tuple []),
        ("deq", [], .path ["T"] [])]⟩]
+
+def fixtureValueCtx : ValueCtx where
+  env := fixtureEnv
+  tenv := fixtureTypeEnv
+  fields := [⟨"req", .pending, none, none, none⟩,
+    ⟨"q", .state, none, none, none⟩]
+  payloads := [[.int 64 false false], [.int 8 false true]]
+  sigs := [
+    ⟨"h", ["T"], ["W"],
+      [⟨"typed-ident", some "a",
+        some (.path ["Bits"] [.typeArg (.path ["W"] [])])⟩,
+       ⟨"typed-ident", some "b", some (.path ["T"] [])⟩,
+       ⟨"typed-ident", some "c",
+        some (.reference (.path ["u8"] []))⟩,
+       ⟨"typed-other", none, some (.path ["bool"] [])⟩],
+      some (.path ["T"] [])⟩,
+    ⟨"widen", [], [],
+      [⟨"receiver", none, none⟩,
+       ⟨"typed-ident", some "x", some (.path ["u8"] [])⟩],
+      some (.path ["u64"] [])⟩]
 
 theorem resolve_ty_decisions :
     resolveTyTop fixtureEnv fixtureTypeEnv [] []
@@ -3009,85 +3800,147 @@ theorem rename_tokens_decisions :
            .punct ';', .literal "\"self.req\""]],
         some [.ident "self", .punct '.', .ident "req"],
         some [.ident "self", .punct '.', .ident "leaf__req"],
+        none, none, none, none,
+        .cons (.stmtExpr
+          (.methodCall "valid"
+            (.field (.path (.cons (.seg "self") .nil) false)
+              "req" true) .nil)) .nil,
+        .cons (.stmtExpr
+          (.methodCall "valid"
+            (.field (.path (.cons (.seg "self") .nil) false)
+              "leaf__req" true) .nil)) .nil,
+        some (.field (.path (.cons (.seg "self") .nil) false)
+          "req" true),
+        some (.field (.path (.cons (.seg "self") .nil) false)
+          "leaf__req" true),
         none, none, none, none⟩ &&
+    -- Reparse shape mutation: post shape not the rename of
+    -- the pre shape (member left unrenamed) refuses.
+    !renameOk
+      ⟨"leaf__recv", [("req", "leaf__req")],
+        [], [], none, none, none, none, none, none,
+        .field (.path (.cons (.seg "self") .nil) false)
+          "req" true,
+        .field (.path (.cons (.seg "self") .nil) false)
+          "req" true,
+        none, none, none, none, none, none⟩ &&
     !renameOk
       ⟨"leaf__recv", [("req", "leaf__req")],
         [.ident "self", .punct '.', .ident "req"],
         [.ident "self", .punct '.', .ident "req"],
-        none, none, none, none, none, none⟩ &&
+        none, none, none, none, none, none,
+        .nil, .nil, none, none, none, none, none, none⟩ &&
     renamesOk none [] [] [] &&
     !renamesOk none [] []
       [⟨"leaf__recv", [], [], [], none, none, none, none,
+        none, none, .nil, .nil, none, none, none, none,
         none, none⟩] := by decide
 
 theorem body_site_decisions :
-    bodySiteOk fixtureEnv fixtureTypeEnv
+    bodySiteOk fixtureValueCtx
       ⟨"struct-literal", .path ["Wrap"] [], [], [],
         some (.struct "Wrap"
           (.cons (.field "v" (.int 8 false true))
             (.cons (.field "x" (.int 16 false false)) .nil))),
         some (.struct "Wrap"
-          [("v", .int 8 false true), ("x", .int 16 false false)]
-          none)⟩ &&
-    !bodySiteOk fixtureEnv fixtureTypeEnv
+          [("v", .int 8 false true, .path ["bv"] none),
+           ("x", .int 16 false false, .path ["xv"] none)]
+          none),
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false)]⟩ &&
+    !bodySiteOk fixtureValueCtx
       ⟨"struct-literal", .path ["Wrap"] [], [], [],
         some (.struct "Wrap"
           (.cons (.field "v" (.int 8 false true))
             (.cons (.field "x" (.int 64 false false)) .nil))),
         some (.struct "Wrap"
-          [("v", .int 8 false true), ("x", .int 16 false false)]
-          none)⟩ &&
-    bodySiteOk fixtureEnv fixtureTypeEnv
+          [("v", .int 8 false true, .path ["bv"] none),
+           ("x", .int 16 false false, .path ["xv"] none)]
+          none),
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false)]⟩ &&
+    -- Value-type mutation: recorded field type disagrees
+    -- with the derivation tree (bv is Bits<8>, not u16).
+    !bodySiteOk fixtureValueCtx
+      ⟨"struct-literal", .path ["Wrap"] [], [], [],
+        some (.struct "Wrap"
+          (.cons (.field "v" (.int 8 false true))
+            (.cons (.field "x" (.int 16 false false)) .nil))),
+        some (.struct "Wrap"
+          [("v", .int 16 false false, .path ["bv"] none),
+           ("x", .int 16 false false, .path ["xv"] none)]
+          none),
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false)]⟩ &&
+    bodySiteOk fixtureValueCtx
       ⟨"cast",
         .path ["Bits"] [.typeArg (.path ["MAX"] [])], [], [],
-        some (.int 4 false true), none⟩ &&
-    bodySiteOk fixtureEnv fixtureTypeEnv
+        some (.int 4 false true), none, []⟩ &&
+    bodySiteOk fixtureValueCtx
       ⟨"enum-unit", .path ["State"] [], [], [],
         some (.enum "State"
           (.cons (.variant "Idle" .nil)
             (.cons (.variant "Run"
               (.cons (.int 8 false false) .nil)) .nil))),
-        some (.enum "Idle" none true)⟩ &&
-    !bodySiteOk fixtureEnv fixtureTypeEnv
+        some (.enum "Idle" none true), []⟩ &&
+    !bodySiteOk fixtureValueCtx
       ⟨"enum-unit", .path ["State"] [], [], [],
         some (.enum "State"
           (.cons (.variant "Idle" .nil)
             (.cons (.variant "Run"
               (.cons (.int 8 false false) .nil)) .nil))),
-        some (.enum "Run" none true)⟩ &&
-    bodySiteOk fixtureEnv fixtureTypeEnv
+        some (.enum "Run" none true), []⟩ &&
+    bodySiteOk fixtureValueCtx
       ⟨"assoc-const", .path ["T"] [], [], [],
-        some (.int 64 false false), none⟩ &&
-    bodySiteOk fixtureEnv fixtureTypeEnv
+        some (.int 64 false false), none, []⟩ &&
+    bodySiteOk fixtureValueCtx
       ⟨"let-ascription", .path ["Mystery"] [], [], [],
-        none, none⟩ &&
-    !bodySiteOk fixtureEnv fixtureTypeEnv
+        none, none, []⟩ &&
+    !bodySiteOk fixtureValueCtx
       ⟨"let-ascription", .path ["Mystery"] [], [], [],
-        some .bool, none⟩ := by decide
+        some .bool, none, []⟩ := by decide
 
 theorem helper_site_decisions :
-    helperSiteOk fixtureEnv fixtureTypeEnv
+    helperSiteOk fixtureValueCtx
       ⟨"h",
         [.path ["Bits"] [.typeArg (.path ["W"] [])],
          .path ["T"] [],
          .reference (.path ["u8"] [])],
         some (.path ["T"] []),
-        [.val (.int 8 false true), .val (.int 16 false false),
+        [.val (.int 8 false true) (.path ["bv"] none),
+         .val (.int 16 false false) (.path ["xv"] none),
          .fieldAlias (some (.int 8 false false))],
         [], [], [],
         some (.int 16 false false),
         [some (some (.int 8 false true)),
-         some (some (.int 16 false false)), none]⟩ &&
-    !helperSiteOk fixtureEnv fixtureTypeEnv
+         some (some (.int 16 false false)), none],
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false)]⟩ &&
+    -- Signature transcription: inventory re-derives
+    -- all_helpers; a site whose params disagree with the
+    -- first definition refuses.
+    helperSigsOk fixtureValueCtx.sigs
+      [("h", ["a", "b", "c"]), ("widen", ["x"])] &&
+    !helperSigsOk fixtureValueCtx.sigs
+      [("h", ["a", "b"]), ("widen", ["x"])] &&
+    !helperSiteSigOk fixtureValueCtx.sigs
+      ⟨"h", [.path ["u8"] []], some (.path ["T"] []),
+        [], [], [], [], none, [], []⟩ &&
+    !helperSiteOk fixtureValueCtx
       ⟨"h",
         [.path ["Bits"] [.typeArg (.path ["W"] [])],
-         .path ["T"] []],
+         .path ["T"] [],
+         .reference (.path ["u8"] [])],
         some (.path ["T"] []),
-        [.val (.int 8 false true), .val (.int 16 false false)],
+        [.val (.int 8 false true) (.path ["bv"] none),
+         .val (.int 16 false false) (.path ["xv"] none),
+         .fieldAlias (some (.int 8 false false))],
         [], [], [],
         some (.int 64 false false),
         [some (some (.int 8 false true)),
-         some (some (.int 16 false false))]⟩ := by decide
+         some (some (.int 16 false false)), none],
+        [("bv", .int 8 false true),
+         ("xv", .int 16 false false)]⟩ := by decide
 
 /-- Batch capacity through the uppercase const shape and a
 world const: `PendingBatch<u8, CAP2>` caps at 5. -/

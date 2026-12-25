@@ -54,6 +54,8 @@ fn tier3_scanner_corpus_reconciles() {
     let mut actions = 0usize;
     let mut edges = 0usize;
     let mut touches = 0usize;
+    let (mut renames, mut body_sites, mut helper_sites,
+         mut raw_sigs, mut deriv_inputs) = (0, 0, 0, 0, 0);
     for entry in STDLIB_CORPUS {
         let enc = encode_corpus_entry(entry)
             .unwrap_or_else(|e| panic!("{}: encode refused: {e}", entry.name));
@@ -87,12 +89,38 @@ fn tier3_scanner_corpus_reconciles() {
                 entry.name
             );
         }
+        renames += d.renames.len();
+        body_sites += d.body_sites.len();
+        helper_sites += d.helper_sites.len();
+        raw_sigs += d.raw_helper_sigs.len();
+        for site in &d.body_sites {
+            if let Some(ratchet_formal::BodyInfer::Struct {
+                fields, rest, ..
+            }) = &site.infer
+            {
+                deriv_inputs += fields.len()
+                    + usize::from(rest.is_some());
+            }
+        }
+        for site in &d.helper_sites {
+            deriv_inputs += site
+                .args
+                .iter()
+                .filter(|a| matches!(
+                    a, ratchet_formal::HelperArg::Val(..)))
+                .count();
+        }
         encoded += 1;
         actions += d.actions.len();
         edges += d.edges.len();
         touches += d.actions.iter().map(|a| a.summary.touches.len()).sum::<usize>();
     }
     assert_eq!(encoded, STDLIB_CORPUS.len());
+    println!(
+        "trust inputs: {renames} renames, {body_sites} body \
+         sites, {helper_sites} helper sites, {raw_sigs} raw \
+         helper sigs, {deriv_inputs} value derivations"
+    );
     println!(
         "scanner corpus: {encoded} components, {actions} actions, \
          {edges} edges, {touches} summary touches reconciled"
@@ -543,6 +571,14 @@ fn tier3_scanner_rename_mutation_control() {
     assert!(pre.iter().any(|n| n == "req"), "{pre:?}");
     assert!(!post.iter().any(|n| n == "req"), "{post:?}");
     assert!(post.iter().any(|n| n == "leaf__req"), "{post:?}");
+    // Reparse shapes: pre shape names `req`, post shape
+    // names only the renamed member (Lean `renameRaw`
+    // recomputes the post shape from the pre shape).
+    let pre_shape = format!("{:?}", r.block_pre_shape);
+    let post_shape = format!("{:?}", r.block_post_shape);
+    assert!(pre_shape.contains("\"req\""), "{pre_shape}");
+    assert!(!post_shape.contains("\"req\""), "{post_shape}");
+    assert!(post_shape.contains("leaf__req"), "{post_shape}");
     // Plain components record no renames.
     let plain = synthetic(
         "pub struct PlantCL { #[state] pub o: u8 }\n\
@@ -621,4 +657,31 @@ fn tier3_scanner_body_site_mutation_control() {
         helper.ret_resolved,
         Some(TyRes::Int { width: 8, signed: false, bits: true })
     );
+    // Trust inputs: field value derivation trees and the
+    // helper argument derivation are recorded (Lean
+    // `typeOfDeriv` recomputes the recorded types), the
+    // locals snapshot carries `w`, and the raw helper
+    // signature inventory transcribes `widen`.
+    let Some(ratchet_formal::BodyInfer::Struct { fields, .. }) =
+        &lit.infer
+    else {
+        panic!("struct infer");
+    };
+    let v_deriv = format!("{:?}", fields[0].2);
+    assert!(v_deriv.contains("from_u64"), "{v_deriv}");
+    assert!(helper.locals.iter().any(|(n, _)| n == "w"));
+    let arg_deriv = match &helper.args[0] {
+        ratchet_formal::HelperArg::Val(_, d) => format!("{d:?}"),
+        other => panic!("helper arg {other:?}"),
+    };
+    assert!(arg_deriv.contains("\"v\""), "{arg_deriv}");
+    let widen = d
+        .raw_helper_sigs
+        .iter()
+        .find(|s| s.name == "widen")
+        .expect("widen raw sig");
+    assert_eq!(widen.inputs.len(), 1);
+    assert_eq!(widen.inputs[0].kind, "typed-ident");
+    assert_eq!(widen.inputs[0].name.as_deref(), Some("b"));
+    assert!(widen.ret.is_some());
 }
