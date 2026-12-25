@@ -2170,7 +2170,13 @@ fn unknowns_c3_unknown13_slices() {
                 slice,
             )
             .unwrap_or_else(|e| panic!("{name} slice {slice}: {e}"));
-            for engine in ["z3", "cvc5"] {
+            let engines: Vec<String> = std::env::var("RATCHET_FORMAL_C3UNK_ENGINES")
+                .unwrap_or_else(|_| "z3,cvc5".to_string())
+                .split(",")
+                .map(|e| e.to_string())
+                .collect();
+            for engine in &engines {
+                let engine = engine.as_str();
                 let (v, t, out) = c3unk_run(
                     &format!("{name}-{slice}-c3unk"),
                     &miter.sv,
@@ -2191,10 +2197,11 @@ fn unknowns_c3_unknown13_slices() {
                 &miter.top,
                 "bmc",
                 6,
-                "z3",
+                &engines[0],
             );
             println!(
-                "{name} slice={slice} c3unk bmc6 z3 {v} {:.1}s",
+                "{name} slice={slice} c3unk bmc6 {} {v} {:.1}s",
+                engines[0],
                 t.as_secs_f64()
             );
             assert_ne!(v, "FAIL", "{name} {slice} bmc FAIL\n{out}");
@@ -2472,4 +2479,159 @@ fn unknowns_c3_engine_pair_second_probe() {
     );
     println!("{name} engpair mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
     assert_eq!(v, "FAIL", "mutated {name} bitwuzla\n{out}");
+}
+
+/// LRU C3 under the lean slang script (2026-12-25):
+/// the four LRU Unknowns were frontend-bound, not
+/// cone-bound -- `obligations_bad` spelled as one
+/// 398k-char inlined disjunction (now constant-folded
+/// + per-term wires in `refine::emit_miter`) and
+/// `opt -full`/`prep` eating the cap after ~30 s of
+/// `read_slang` DUT elaboration (lean script:
+/// `refine::sby_config_slang_min`). Counted legs at
+/// the original 60 s/engine cap, any two independent
+/// engines (ruling 2026-12-25): PseudoLruCL and
+/// TrueLruCL prove-4 PASS, BMC-6 PASS, negated
+/// `corr_io` mutant FAILs BMC (frontend/script do not
+/// mask assertions). SeqPlruCL/SetAssocLruCL DUT text
+/// (3.0 MB/5.4 MB) elaborates >60 s alone under
+/// read_slang, so their legs stay Unknown, tabled,
+/// mutant inconclusive -- printed, never green.
+/// Env-gated heavy legs; targets/engines selectable.
+#[test]
+fn unknowns_c3_lru_slang_min() {
+    if tool_gate("unknowns_c3_lru_slang_min", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_LRU").is_none() {
+        println!("unknowns_c3_lru_slang_min: skip (set RATCHET_FORMAL_LRU=1)");
+        return;
+    }
+    let targets = std::env::var("RATCHET_FORMAL_LRU_TARGETS")
+        .unwrap_or_else(|_| "PseudoLruCL,TrueLruCL".to_string());
+    let engines: Vec<String> = std::env::var("RATCHET_FORMAL_LRU_ENGINES")
+        .unwrap_or_else(|_| "bitwuzla,boolector".to_string())
+        .split(',')
+        .map(|e| e.to_string())
+        .collect();
+    for name in targets.split(',') {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        let counted = matches!(name, "PseudoLruCL" | "TrueLruCL");
+        for engine in &engines {
+            let (v, t, out) = sby_run_slang_min(
+                &format!("{name}-lru"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                engine,
+                60,
+            );
+            println!("{name} lru prove4 {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_ne!(v, "FAIL", "{name} prove4 {engine} divergence\n{out}");
+            if counted {
+                assert_eq!(v, "PASS", "{name} prove4 {engine} counted leg\n{out}");
+            }
+        }
+        let (v, t, out) = sby_run_slang_min(
+            &format!("{name}-lru"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            6,
+            &engines[0],
+            60,
+        );
+        println!("{name} lru bmc6 {} {v} {:.1}s", engines[0], t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{name} bmc6 divergence\n{out}");
+        if counted {
+            assert_eq!(v, "PASS", "{name} bmc6 counted leg\n{out}");
+        }
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+        let (v, t, out) = sby_run_slang_min(
+            &format!("{name}-lru-mut"),
+            &mutated,
+            &miter.top,
+            "bmc",
+            6,
+            &engines[0],
+            60,
+        );
+        println!(
+            "{name} lru mutated bmc6 {} {v} {:.1}s",
+            engines[0],
+            t.as_secs_f64()
+        );
+        assert_ne!(v, "PASS", "mutated {name} masked\n{out}");
+        if counted {
+            assert_eq!(v, "FAIL", "mutated {name} differential control\n{out}");
+        }
+    }
+}
+
+/// `sby_run_slang` under the lean script
+/// (`refine::sby_config_slang_min`).
+fn sby_run_slang_min(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_lru", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangmin-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_min(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
 }

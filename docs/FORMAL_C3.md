@@ -1337,3 +1337,67 @@ shapes), prove-only 3, z3-only 4, harness-only 1,
 miter-refused 0, SV-emission-refused 3,
 encode-refused 0; total 60. Original tables
 unrewritten.
+
+## LRU slice decomposition addendum (2026-12-25)
+
+The four LRU Unknowns were frontend-bound, not
+cone-bound. Group/clause slices do not shrink the
+cone (hypothesis retained, full step spelled):
+PseudoLruCL `corr_r` slice prove-4 Unknown at cap on
+z3, cvc5, and bitwuzla at load ~6-11. Diagnosis, two
+stacked frontend costs:
+
+1. `obligations_bad` was spelled as a single
+   398k-char line: every fault term inlined with its
+   full path condition, including constant-false
+   conjuncts over config-derived helper locals
+   (`ways = 4`). `refine::emit_miter` now substitutes
+   constant step targets via `Expr::simplify`
+   (semantics-preserving by construction) into the
+   step/legal/obligations/auto-inv/output spellings
+   and emits one wire per obligation term.
+   PseudoLruCL miter 2.94 MB -> 2.18 MB, longest line
+   398k -> 10k chars.
+2. The slang script's `opt -full` + `prep` cost ~33 s
+   on top of ~30 s `read_slang` elaboration of the
+   DUT text, so the solver never started within the
+   60 s/engine cap. Lean script
+   (`refine::sby_config_slang_min`: `proc -noopt`,
+   `memory -nomap`, `opt_clean`) leaves the
+   assertion/assumption set unchanged.
+
+Counted legs (`unknowns_c3_lru_slang_min`, env-gated
+`RATCHET_FORMAL_LRU=1`, bounds invariant supplied,
+original 60 s/engine cap, any two independent
+engines; mutant = negated `corr_io` BMC-6):
+
+| component | prove-4 PASS | BMC-6 | mutant |
+|---|---|---|---|
+| PseudoLruCL | bitwuzla 33.1 s, boolector 32.2 s | bitwuzla PASS 35.3 s | FAIL 36.0 s |
+| TrueLruCL | bitwuzla 15.2 s, boolector 14.9 s | bitwuzla PASS 16.2 s | FAIL 17.1 s |
+
+Both reclassify Unknown -> **proven**. Differential
+control: mutant FAILs under the lean script, so the
+script and the obligation simplification do not mask
+assertions. z3 leg on PseudoLruCL remains Unknown at
+cap (recorded, does not veto under the engine-pair
+ruling).
+
+SeqPlruCL and SetAssocLruCL stay Unknown, tabled:
+their DUT SV text alone (3.0 MB / 5.4 MB, helper
+unroll duplicated across once/commit/reset phases)
+elaborates >60 s under `read_slang` before any
+solver leg, and >47 s under yosys `read -sv`
+(SeqPlruCL measured). Reference-side simplification
+above applies to their miters too (4.68 MB / 8.30 MB
+total); the remaining cost is DUT-text elaboration,
+separable follow-up is SV-emitter size (phase
+duplication), not decomposition. Mutant legs
+inconclusive (Unknown), recorded as such.
+
+Coverage counts move: proven 43 -> 45, Unknown
+6 -> 4 (ExecuteCL, MultiplierCL, SeqPlruCL,
+SetAssocLruCL), prove-only 3, z3-only 4,
+harness-only 1, miter-refused 0, SV-emission-refused
+3, encode-refused 0; total 60. Original tables
+unrewritten.

@@ -126,6 +126,29 @@ pub fn sby_config_slang(top: &str, mode: &str, depth: u32, engine: &str) -> Stri
     )
 }
 
+/// Lean slang script: `proc -noopt` + `memory -nomap` +
+/// `opt_clean`, no `opt -full`/`prep`. Measured
+/// 2026-12-25 on the LRU miters: `opt -full` + `prep`
+/// cost ~33 s of the 60 s/engine cap on top of ~30 s
+/// `read_slang` elaboration of the DUT text, so the
+/// solver never started; the lean script leaves the
+/// assertion/assumption set unchanged (proc/memory/
+/// opt_clean are semantics-preserving yosys transforms)
+/// and PseudoLruCL/TrueLruCL prove in 47 s/16 s total
+/// under bitwuzla. Differential control: the
+/// negated-`corr_io` mutant must still FAIL BMC under
+/// this script (`unknowns_c3_lru_slang_min`).
+pub fn sby_config_slang_min(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nproc -noopt\nmemory -nomap\nopt_clean\n\n[files]\ndesign.sv\n"
+    )
+}
+
 /// Miter SV spelled for the slang frontend, which does not
 /// know the yosys `$initstate` system name: the initial-state
 /// assumption gate becomes an init-1 flop cleared after the
@@ -395,6 +418,52 @@ fn emit_miter_inner(
         signals,
         widths,
     };
+    // Constant step targets (config-derived helper locals
+    // such as `ways = 4`): substituting them into the
+    // spelled expressions collapses fault path conditions
+    // that are constant-false. Without this the
+    // obligations disjunction inlines every fault term
+    // with its full path condition (measured 2026-12-25:
+    // PseudoLruCL `obligations_bad` was a single
+    // 398k-char line; the yosys/slang frontend alone
+    // exceeded the 60 s/engine cap and the solver never
+    // started -- the LRU Unknown class). `simplify` is
+    // semantics-preserving by construction; the
+    // differential gate is the C3 suite (proven miters
+    // stay proven, negated-corr_io mutants still FAIL).
+    let mut const_map: BTreeMap<String, Expr> = BTreeMap::new();
+    for _ in 0..ts.step.len().max(1) {
+        let mut grew = false;
+        for a in &ts.step {
+            if const_map.contains_key(&a.target) {
+                continue;
+            }
+            let e = a.expr.simplify(&const_map);
+            if matches!(e, Expr::Bool(_) | Expr::Bv(..)) {
+                const_map.insert(a.target.clone(), e);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let simp = |e: &Expr| e.simplify(&const_map);
+    // Obligation terms, simplified, one wire per term so
+    // no spelled line inlines the whole disjunction.
+    let obl_terms: Vec<(String, Vec<Expr>)> = ts
+        .obligations
+        .iter()
+        .map(|(class, e)| {
+            let e = simp(e);
+            let terms = match e {
+                Expr::Or(v) => v,
+                Expr::Bool(false) => Vec::new(),
+                other => vec![other],
+            };
+            (class.clone(), terms)
+        })
+        .collect();
     let ref_module = format!("ref_{}", sanitize(&ts.name));
     // ---- reference module ----
     let mut sv = String::new();
@@ -500,9 +569,17 @@ fn emit_miter_inner(
             sanitize(&a.target)
         ));
     }
+    for (class, terms) in &obl_terms {
+        for i in 0..terms.len() {
+            sv.push_str(&format!(
+                "    logic obl_{}_{i};\n",
+                sanitize(class)
+            ));
+        }
+    }
     for a in &ts.step {
         let w = gen.widths[&a.target];
-        let (e, ew) = gen.expr(&a.expr, Some(w))?;
+        let (e, ew) = gen.expr(&simp(&a.expr), Some(w))?;
         sv.push_str(&format!(
             "    assign w_{} = {};\n",
             sanitize(&a.target),
@@ -515,36 +592,40 @@ fn emit_miter_inner(
         let parts: Result<Vec<_>, _> = ts
             .constraints
             .iter()
-            .map(|c| gen.expr(c, Some(1)).map(|(s, _)| s))
+            .map(|c| gen.expr(&simp(c), Some(1)).map(|(s, _)| s))
             .collect();
         format!("({})", parts?.join(" && "))
     };
     sv.push_str(&format!("    assign legal = {legal};\n"));
-    let obligations = if ts.obligations.is_empty() {
+    let mut obl_wires: Vec<String> = Vec::new();
+    for (class, terms) in &obl_terms {
+        for (i, t) in terms.iter().enumerate() {
+            let (e, _) = gen.expr(t, Some(1))?;
+            let wire = format!("obl_{}_{i}", sanitize(class));
+            sv.push_str(&format!("    assign {wire} = {e};\n"));
+            obl_wires.push(wire);
+        }
+    }
+    let obligations = if obl_wires.is_empty() {
         "1'b0".to_string()
     } else {
-        let parts: Result<Vec<_>, _> = ts
-            .obligations
-            .iter()
-            .map(|(_, e)| gen.expr(e, Some(1)).map(|(s, _)| s))
-            .collect();
-        format!("({})", parts?.join(" || "))
+        format!("({})", obl_wires.join(" || "))
     };
     sv.push_str(&format!(
         "    assign obligations_bad = {obligations};\n"
     ));
     let auto_inv = match &ts.auto_invariant {
-        Some(e) => gen.expr(e, Some(1))?.0,
+        Some(e) => gen.expr(&simp(e), Some(1))?.0,
         None => "1'b1".to_string(),
     };
     sv.push_str(&format!("    assign auto_inv = {auto_inv};\n"));
     if let Some(inv) = invariant {
-        let (e, _) = gen.expr(inv, Some(1))?;
+        let (e, _) = gen.expr(&simp(inv), Some(1))?;
         sv.push_str(&format!("    assign inv = {e};\n"));
     }
     for (name, e) in &ts.outputs {
         let w = sort_width(e.sort()).unwrap();
-        let (s, sw) = gen.expr(e, Some(w))?;
+        let (s, sw) = gen.expr(&simp(e), Some(w))?;
         sv.push_str(&format!(
             "    assign out_{} = {};\n",
             sanitize(name),
@@ -556,7 +637,7 @@ fn emit_miter_inner(
             .called_input
             .strip_suffix("_called")
             .unwrap_or(&m.called_input);
-        let (s, _) = gen.expr(&m.rdy, Some(1))?;
+        let (s, _) = gen.expr(&simp(&m.rdy), Some(1))?;
         sv.push_str(&format!(
             "    assign rdy_{} = {s};\n",
             sanitize(prefix)
@@ -566,14 +647,14 @@ fn emit_miter_inner(
         if site.op == "rdy" {
             continue;
         }
-        let (s, _) = gen.expr(&site.attempt, Some(1))?;
+        let (s, _) = gen.expr(&simp(&site.attempt), Some(1))?;
         sv.push_str(&format!(
             "    assign attempt_{} = {s};\n",
             sanitize(&site.ok_input)
         ));
         for (suffix, e) in &site.arg_leaves {
             let w = sort_width(e.sort()).unwrap();
-            let (s, sw) = gen.expr(e, Some(w))?;
+            let (s, sw) = gen.expr(&simp(e), Some(w))?;
             sv.push_str(&format!(
                 "    assign {} = {};\n",
                 arg_leaf_wire(&site.ok_input, suffix),
@@ -584,7 +665,7 @@ fn emit_miter_inner(
     for (name, e) in &ts.post_commit {
         let sort = ts.state_sort(name).unwrap();
         let w = leaf_width(enc, signals, name, sort)?;
-        let (s, sw) = gen.expr(e, Some(w))?;
+        let (s, sw) = gen.expr(&simp(e), Some(w))?;
         sv.push_str(&format!(
             "    assign post_{} = {};\n",
             sanitize(name),
@@ -594,7 +675,7 @@ fn emit_miter_inner(
     for (name, e) in &ts.next_state {
         let sort = ts.state_sort(name).unwrap();
         let w = leaf_width(enc, signals, name, sort)?;
-        let (s, sw) = gen.expr(e, Some(w))?;
+        let (s, sw) = gen.expr(&simp(e), Some(w))?;
         sv.push_str(&format!(
             "    assign nx_{} = {};\n",
             sanitize(name),
