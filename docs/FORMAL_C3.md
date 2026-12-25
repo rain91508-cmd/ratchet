@@ -1213,8 +1213,22 @@ frontend, and depth measured, mutant legs included
 -- the helper-unroll cone itself, separable follow-up
 is group/clause slices (`unknowns_c3_unknown13_slices`)
 or a touch-case decomposition, neither measured here
-under load. Coverage counts unchanged: proven 34,
-Unknown 13, prove-only 2, z3-only 1, harness-only 1,
-miter-refused 5, SV-emission-refused 4,
-encode-refused 0; total 60. Original tables
-unrewritten.
+under load.
+
+Merge note (same day): the refused-class stream
+landed first (addendum above; counts there: proven
+35, Unknown 14 with MultiplierCL joining, prove-only
+3, z3-only 4, miter-refused 0, SV-emission-refused
+3) and shrank the LRU/PacketArbiter encodings (dead
+counter-loop iterations removed: PseudoLruCL step
+3999 -> 2757, TrueLruCL 8237 -> 3149, SeqPlruCL
+6530 -> 4442, SetAssocLruCL 16850 -> 8801,
+PacketArbiterCL 120 -> 108). Re-measured on the
+merged tree, pair-required at cap under load ~40-60:
+LRU four and PacketArbiterCL prove/BMC Unknown both
+engines (PacketArbiterCL cvc5 PASS above was at load
+~11 -- load-sensitive, tabled), mutant legs as
+before (PacketArbiterCL FAIL both, LRU Unknown).
+Verdict classes unchanged by this stream; coverage
+counts are the refused-class addendum's. Original
+tables unrewritten.
