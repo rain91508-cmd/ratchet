@@ -1140,3 +1140,95 @@ defaults fixture in `resolve_ty_decisions` and the
 scanner corpus regenerated. Without this the mirror
 refused Up/DownConverterCL payloads the encoder now
 resolves.
+
+## Unknown-13 decomposition addendum (2026-12-25)
+
+Decomposition of the 13 Unknowns by axis, harness
+`unknowns_c3_unknown13_decomp` /
+`unknowns_c3_unknown13_slices` in
+`crates/ratchet-formal/tests/unknowns_sliced.rs`
+(env-gated `RATCHET_FORMAL_C3UNK=1`; frontend, depth,
+and engine selectable, defaults are the original
+flattened-opt script, prove depth 4, BMC depth 6,
+pair-required z3+cvc5, 60 s/engine cap throughout; a
+timeout is Unknown, tabled, never green).
+ExecuteCL, GearboxCL, and FpDivSqrtCL were already
+decomposed in the slang addenda above (pair legs
+Unknown; GearboxCL/FpDivSqrtCL bitwuzla PASS recorded
+separately); this addendum covers the other ten
+(arbiter family, PacketArbiterCL, LRU shapes) with
+bounds invariants supplied to the miter
+(`invariant_for`: arbiter grant/lock index < N=4 and
+lock_count < COUNT=2, PacketArbiterCL grant_state < 4,
+PseudoLruCL packed state < 8, TrueLruCL < 64, joining
+the existing SeqPlruCL/SetAssocLruCL mask bounds; all
+inductive from reset for any request/touch pattern).
+
+**Pair-required legs, flattened-opt + bounds:**
+PacketArbiterCL prove cvc5 PASS 33.1 s, z3 Unknown;
+the other nine prove Unknown both engines; BMC-6 z3
+Unknown all ten. No FAIL. Differential control
+(negated `corr_io`, BMC-6): FAIL both pair engines
+for all six arbiter/Packet shapes (z3 2.8-6.7 s,
+cvc5 4.6-17.2 s), so the frontend and bounds
+invariant do not mask assertions there; the four LRU
+mutant legs are Unknown both engines -- inconclusive
+controls, recorded as such. Slang frontend probe
+(PseudoLruCL): every leg Unknown including the
+mutant, with ~30 s of the cap spent in the frontend
+alone (30k-line miter); slang is not the LRU axis.
+
+**Depth axis:** prove depth 2 / BMC depth 2.
+ChiselLockingArbiterCL, ChiselLockingRrArbiterCL, and
+CcStreamArbiterCL prove-2 z3 FAIL fast (3.8/9.9/9.4 s)
+-- induction-hypothesis failures at reduced depth
+(the depth-4 history constraints are load-bearing for
+the locking shapes), not divergences: BMC-2 PASS for
+the arbiter shapes measured (ChiselRrArbiterCL 7.6 s,
+ChiselLockUntilReleaseRrArbiterCL 8.2 s,
+PacketArbiterCL 4.0 s) and the mutant controls above
+FAIL. PacketArbiterCL prove-2 cvc5 PASS 52.2 s, z3
+Unknown. LRU prove-2 and BMC-2 Unknown both engines.
+
+**Engine axis (diagnostic, not counted
+pair-required):** bitwuzla prove-4 + BMC-6 PASS for
+all six arbiter/Packet shapes (prove 6.7-12.4 s,
+BMC 7.0-11.4 s, mutant FAIL 4.2-9.5 s, under load
+~45); yices prove-4 PASS for the five Chisel/CcStream
+arbiters (9.3-20.2 s, load ~60; PacketArbiterCL yices
+Unknown under that load, some yices BMC/mutant legs
+Unknown load artifacts -- the bitwuzla and pair-engine
+mutant FAILs are the controls of record). The four
+LRU shapes are Unknown on bitwuzla and yices as well,
+prove and BMC, mutant legs included.
+
+So the Unknown-13 splits by mechanism, not by cone
+size alone: six arbiter/Packet shapes are
+pair-engine-hard but bitwuzla/yices-proven (same
+class as GearboxCL/FpDivSqrtCL -- closing them is the
+engine-pair question, not more decomposition);
+ExecuteCL is Unknown on every engine measured;
+the four LRU shapes are Unknown on every engine,
+frontend, and depth measured, mutant legs included
+-- the helper-unroll cone itself, separable follow-up
+is group/clause slices (`unknowns_c3_unknown13_slices`)
+or a touch-case decomposition, neither measured here
+under load.
+
+Merge note (same day): the refused-class stream
+landed first (addendum above; counts there: proven
+35, Unknown 14 with MultiplierCL joining, prove-only
+3, z3-only 4, miter-refused 0, SV-emission-refused
+3) and shrank the LRU/PacketArbiter encodings (dead
+counter-loop iterations removed: PseudoLruCL step
+3999 -> 2757, TrueLruCL 8237 -> 3149, SeqPlruCL
+6530 -> 4442, SetAssocLruCL 16850 -> 8801,
+PacketArbiterCL 120 -> 108). Re-measured on the
+merged tree, pair-required at cap under load ~40-60:
+LRU four and PacketArbiterCL prove/BMC Unknown both
+engines (PacketArbiterCL cvc5 PASS above was at load
+~11 -- load-sensitive, tabled), mutant legs as
+before (PacketArbiterCL FAIL both, LRU Unknown).
+Verdict classes unchanged by this stream; coverage
+counts are the refused-class addendum's. Original
+tables unrewritten.
