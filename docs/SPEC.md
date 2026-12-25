@@ -1,4 +1,4 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.29)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.30)
 
 v0.28 (2026-12-25): const-path purity resolution (multi-segment /
 associated const paths in checked bodies, driver-checked initializers)
@@ -2879,7 +2879,15 @@ over a per-generator declared specialization set; a negotiated
 value outside the set is a named negotiation error, never silent
 widening. A negotiated wrapper may be frozen as an IP block:
 placement re-settles boundary edges and a changed frozen edge is
-a named error; interiors never re-negotiate. Negotiation lowers
+a named error; interiors never re-negotiate. A boundary settled
+with pending checks may complete at placement only as its
+protocol's `frozen_edge_accepts` allows (default exact equality).
+Stdlib protocols (queue, bus, address-map allocation over
+`QueueIfc`/`BusIfc`/`AddressMapIfc`) ship in ratchet-compose;
+address-map base assignment is the pending-boundary completion
+case, overlap checked by the allocator over all settled edges.
+Settled edges record into the design snapshot and KDB listing
+(listing records, not signals). Negotiation lowers
 to ordinary construct/bind elaboration unchanged: negotiated
 values are elaboration constants, topology-is-config preserved,
 no SV/formal/driver impact. Detail: docs/COMPOSE.md.
