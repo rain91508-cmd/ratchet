@@ -948,3 +948,52 @@ prove-only 2, z3-only 1, harness-only 1, refused at
 miter build 5, refused at SV emission 4,
 encode-refused 0; total 60. Original tables
 unrewritten.
+
+## Signed-div census addendum (2026-12-25)
+
+Re-verification of the `expr_to_sv` signed-division
+spelling fix landed in the FpDivSqrtCL slang stream
+above (cast hugs the operation:
+`$unsigned($signed(a) / $signed(b))`, same for
+`bvsrem`/`bvashr`). Exposure measured with iverilog
+controls: SV signedness propagates through ternary
+branches, so the pre-fix `bvsdiv`/`bvsrem` forms were
+wrong in **every** context, not only under an outer
+ternary -- their own zero-guard ternary has an unsigned
+branch (root assignment `-2/2 = 0x7fffffff`,
+`-7%2 = 1`). Pre-fix `bvashr` was wrong only under a
+context-propagating ancestor (ternary branch, unsigned
+binary op, unsigned comparison/equality); root, concat,
+unary `-`/`~`, and width-adjust concat are safe. The
+hug spelling is value-exact in all measured contexts.
+The monitor/native-SVA arithmetic spelling was checked
+separately: `PropExpr` has no ternary and the signed
+comparison wrap keeps division/remainder signed
+(measured), so no monitor verdict is exposed.
+
+Census over all 60 corpus transition systems
+(`crates/ratchet-formal/examples/signdiv_census.rs`,
+gated in-suite by `unknowns_c3_signdiv_census`): exactly
+three components carry a signed op in the reference
+step, one `bvsdiv` each, all under ternary branches --
+ExecuteCL (depth 4), TopPipelineCL (depth 4),
+FpDivSqrtCL (depth 1). No `bvsrem` or `bvashr` occurs
+anywhere in the corpus. Encoding diff: the fix touches
+only `expr_to_sv` spelling, so the other 57 reference
+modules are byte-identical pre/post fix and no other
+C3 verdict is touched; C1/C2/C4/CRG discharge reads the
+`Expr` AST, never the SV spelling.
+
+Exposed verdicts re-run pair-required at the original
+60 s/engine cap:
+
+| component | recorded | post-fix re-run |
+|---|---|---|
+| FpDivSqrtCL | Unknown | Unknown (slang addendum above: pair legs Unknown, bitwuzla/yices PASS) |
+| ExecuteCL | Unknown | Unknown, unchanged: full-miter prove depth 4 z3 Unknown 60 s, cvc5 Unknown 60 s, BMC depth 6 z3 Unknown 60 s, no FAIL (`RATCHET_FORMAL_SIGNDIV=1`, under parallel load) |
+| TopPipelineCL | SV-emission-refused (`imem` plain-config) | unchanged by construction: refusal is at DUT emission, the reference is never spelled |
+
+Coverage counts unchanged: proven 34, Unknown 13,
+prove-only 2, z3-only 1, harness-only 1, miter-refused
+5, SV-emission-refused 4, encode-refused 0; total 60.
+Original tables unrewritten.

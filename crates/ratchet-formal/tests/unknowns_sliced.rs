@@ -1463,3 +1463,163 @@ fn unknowns_c3_fpdivsqrt_slang() {
     );
     assert_eq!(v, "FAIL", "mutated FpDivSqrtCL slang\n{out}");
 }
+
+/// Signed-div census re-verification (2026-12-25): the
+/// `expr_to_sv` bvsdiv/bvsrem/bvashr spelling fix (cast
+/// hugs the operation; SV signedness propagates through
+/// ternary branches, and the div/rem zero-guard ternary
+/// alone poisoned the pre-fix form in every context --
+/// measured iverilog: root `-2/2 = 0x7fffffff`,
+/// `-7%2 = 1`; bvashr wrong only under a propagating
+/// ancestor). Census over all 60 corpus transition
+/// systems (`examples/signdiv_census.rs`): exactly three
+/// components carry a signed op in the reference step,
+/// one `bvsdiv` each, all under ternary branches --
+/// ExecuteCL, TopPipelineCL, FpDivSqrtCL; no
+/// bvsrem/bvashr anywhere in the corpus. The other 57
+/// reference modules are byte-identical pre/post fix, so
+/// no other C3 verdict is touched. TopPipelineCL is
+/// SV-emission-refused (never spelled); FpDivSqrtCL was
+/// re-measured post-fix in the slang addendum. ExecuteCL
+/// is the one exposed verdict re-run here (env-gated
+/// heavy legs, original 60 s/engine cap, prove depth 4
+/// pair-required + BMC depth 6).
+#[test]
+fn unknowns_c3_signdiv_census() {
+    fn count(e: &Expr, under_ite: bool, out: &mut Vec<(&'static str, bool)>) {
+        match e {
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
+            Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) => count(a, under_ite, out),
+            Expr::And(v) | Expr::Or(v) => {
+                for x in v {
+                    count(x, under_ite, out);
+                }
+            }
+            Expr::Implies(a, b) | Expr::Eq(a, b) | Expr::Concat(a, b) => {
+                count(a, under_ite, out);
+                count(b, under_ite, out);
+            }
+            Expr::Ite(c, a, b) => {
+                count(c, under_ite, out);
+                count(a, true, out);
+                count(b, true, out);
+            }
+            Expr::BvBin(op, a, b) => {
+                if matches!(*op, "bvsdiv" | "bvsrem" | "bvashr") {
+                    out.push((op, under_ite));
+                }
+                count(a, under_ite, out);
+                count(b, under_ite, out);
+            }
+            Expr::BvCmp(_, a, b) => {
+                count(a, under_ite, out);
+                count(b, under_ite, out);
+            }
+            Expr::ZExt(a, _) | Expr::SExt(a, _) | Expr::Extract(a, ..) => {
+                count(a, under_ite, out)
+            }
+            Expr::App(_, args, _) => {
+                for x in args {
+                    count(x, under_ite, out);
+                }
+            }
+        }
+    }
+    let mut exposed: Vec<(&str, Vec<(&'static str, bool)>)> = Vec::new();
+    for entry in STDLIB_CORPUS {
+        let enc = encode_corpus_entry(entry)
+            .unwrap_or_else(|e| panic!("encode {}: {e}", entry.name));
+        let mut out = Vec::new();
+        for a in &enc.ts.step {
+            count(&a.expr, false, &mut out);
+        }
+        if !out.is_empty() {
+            exposed.push((entry.name, out));
+        }
+    }
+    assert_eq!(
+        exposed,
+        vec![
+            ("ExecuteCL", vec![("bvsdiv", true)]),
+            ("TopPipelineCL", vec![("bvsdiv", true)]),
+            ("FpDivSqrtCL", vec![("bvsdiv", true)]),
+        ],
+        "signed-op census changed; re-verify exposed C3 verdicts"
+    );
+    // Spelling gate: the cast hugs the operation for all
+    // three ops (pre-fix forms divided/shifted unsigned
+    // under a ternary).
+    let vars = |n: &str, s: ratchet_formal::smt::Sort| {
+        let w = match s {
+            ratchet_formal::smt::Sort::Bv(w) => w,
+            _ => 32,
+        };
+        Ok::<(String, u32), String>((n.to_string(), w))
+    };
+    let a = Expr::bv_var("a", 32);
+    let b = Expr::bv_var("b", 32);
+    for (e, want) in [
+        (
+            Expr::sdiv(a.clone(), b.clone()),
+            "$unsigned($signed(a) / $signed(b))",
+        ),
+        (
+            Expr::srem(a.clone(), b.clone()),
+            "$unsigned($signed(a) % $signed(b))",
+        ),
+        (Expr::ashr(a, b), "$unsigned($signed(a) >>> b)"),
+    ] {
+        let (sv, _) = ratchet_formal::sv::expr_to_sv(&e, &vars, Some(32)).unwrap();
+        assert!(sv.contains(want), "spelling {sv} must contain {want}");
+    }
+    // ExecuteCL exposed-verdict re-run, env-gated heavy
+    // legs at the original cap; no FAIL is the gate,
+    // PASS/UNKNOWN printed for the addendum.
+    if std::env::var_os("RATCHET_FORMAL_SIGNDIV").is_none() {
+        println!("unknowns_c3_signdiv_census: ExecuteCL legs skip (set RATCHET_FORMAL_SIGNDIV=1)");
+        return;
+    }
+    if tool_gate("unknowns_c3_signdiv_census", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    let (enc, _) = corpus_enc("ExecuteCL");
+    let dut = emit_dut("ExecuteCL");
+    let inv = invariant_for("ExecuteCL");
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        inv.as_ref(),
+    )
+    .unwrap();
+    assert!(
+        miter.sv.contains("$unsigned($signed("),
+        "ExecuteCL reference must carry the hug spelling"
+    );
+    for engine in ["z3", "cvc5"] {
+        let (v, t, out) = sby_run(
+            "ExecuteCL-signdiv",
+            &miter.sv,
+            &miter.top,
+            "prove",
+            4,
+            engine,
+            60,
+        );
+        println!("ExecuteCL signdiv prove {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "ExecuteCL signdiv prove {engine} FAIL\n{out}");
+    }
+    let (v, t, out) = sby_run(
+        "ExecuteCL-signdiv",
+        &miter.sv,
+        &miter.top,
+        "bmc",
+        6,
+        "z3",
+        60,
+    );
+    println!("ExecuteCL signdiv bmc z3 {v} {:.1}s", t.as_secs_f64());
+    assert_ne!(v, "FAIL", "ExecuteCL signdiv bmc FAIL\n{out}");
+}
