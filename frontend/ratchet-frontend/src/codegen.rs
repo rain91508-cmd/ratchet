@@ -1203,10 +1203,7 @@ fn lower_place(
             let elem_ty = elem_ty.clone();
             let len = match &_len {
                 ArrayLen::Const(n) => builder.ins().iconst(types::I64, *n as i64),
-                ArrayLen::Param(_) => {
-                    let key = format!("ty.{}.len", base_ty.key());
-                    load_layout(builder, shared, state, &key)?
-                }
+                ArrayLen::Param(_) => builder.ins().iconst(types::I64, i64::MAX),
             };
             let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx, len);
             let oob_code = get_oob_code(shared, &base_ty);
@@ -4885,6 +4882,17 @@ fn lower_int_method(
                 let max = emit_iconst(builder, &ty, -1)?;
                 builder.ins().select(ov, max, res)
             }
+        }
+        "min" | "max" => {
+            let rv = lower_rhs(builder, module, shared, state)?;
+            let cc = match (method, it.signed) {
+                ("min", true) => IntCC::SignedLessThan,
+                ("min", false) => IntCC::UnsignedLessThan,
+                ("max", true) => IntCC::SignedGreaterThan,
+                _ => IntCC::UnsignedGreaterThan,
+            };
+            let cmp = builder.ins().icmp(cc, lv, rv);
+            builder.ins().select(cmp, lv, rv)
         }
         "wrapping_add" => {
             let rv = lower_rhs(builder, module, shared, state)?;
