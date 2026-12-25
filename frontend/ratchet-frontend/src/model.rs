@@ -114,6 +114,11 @@ pub struct PlainMethodDef {
     pub self_kind: SelfKind,
     pub args: Vec<(String, Ty)>,
     pub ret: Ty,
+    pub body: syn::Block,
+    pub vis: syn::Visibility,
+    pub sig: syn::Signature,
+    pub line: usize,
+    pub col: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -637,11 +642,25 @@ fn collect_mod_items(
 }
 
 pub fn parse_model(paths: &[&Path]) -> Result<Model, String> {
-    parse_model_inner(paths, false)
+    parse_model_inner(paths, false, false)
 }
 
 pub fn parse_model_tree(paths: &[&Path]) -> Result<Model, String> {
-    parse_model_inner(paths, true)
+    parse_model_inner(paths, true, false)
+}
+
+pub fn parse_model_with_plain_methods(
+    paths: &[&Path],
+    compile_plain_methods: bool,
+) -> Result<Model, String> {
+    parse_model_inner(paths, false, compile_plain_methods)
+}
+
+pub fn parse_model_tree_with_plain_methods(
+    paths: &[&Path],
+    compile_plain_methods: bool,
+) -> Result<Model, String> {
+    parse_model_inner(paths, true, compile_plain_methods)
 }
 
 fn collect_struct_insts_ty(ty: &Ty, out: &mut Vec<(String, Vec<Ty>, Vec<ArrayLen>)>) {
@@ -1054,7 +1073,11 @@ fn set_module_map(module_maps: &HashMap<Vec<String>, HashMap<String, String>>, p
     crate::types::set_name_map(map);
 }
 
-fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, String> {
+fn parse_model_inner(
+    paths: &[&Path],
+    recurse_mods: bool,
+    compile_plain_methods: bool,
+) -> Result<Model, String> {
     let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
     let mut pure_paths: HashSet<Vec<String>> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -2240,9 +2263,78 @@ fn parse_model_inner(paths: &[&Path], recurse_mods: bool) -> Result<Model, Strin
                     self_kind,
                     args,
                     ret,
+                    body: f.block.clone(),
+                    vis: f.vis.clone(),
+                    sig: f.sig.clone(),
+                    line: f.sig.ident.span().start().line,
+                    col: f.sig.ident.span().start().column,
                 },
             );
         }
+    }
+
+    if compile_plain_methods {
+    for imp in &inherent_impls {
+        let Some(cname) = type_name(&imp.self_ty) else {
+            continue;
+        };
+        if components.contains_key(&cname) {
+            continue;
+        }
+        let Some(sd) = structs.get(&cname) else {
+            continue;
+        };
+        if sd.is_generic {
+            continue;
+        }
+        let tp_set: HashSet<String> = sd.type_params.iter().cloned().collect();
+        let cp_set: HashSet<String> = sd.const_params.iter().cloned().collect();
+        for ii in &imp.items {
+            let syn::ImplItem::Fn(f) = ii else {
+                continue;
+            };
+            let mname = f.sig.ident.to_string();
+            let self_kind = parse_self_kind(&f.sig);
+            let args = match parse_args(
+                &f.sig,
+                &const_vals,
+                &supported_struct_names,
+                &enum_names,
+                &cname,
+                &tp_set,
+                &cp_set,
+                &generic_structs,
+            ) {
+                Ok(a) => a,
+                Err(_) => continue,
+            };
+            let ret = match parse_ret(
+                &f.sig,
+                &const_vals,
+                &supported_struct_names,
+                &enum_names,
+                &cname,
+                &tp_set,
+                &cp_set,
+                &generic_structs,
+            ) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            plain_methods.entry((cname.clone(), mname.clone())).or_insert(PlainMethodDef {
+                comp: cname.clone(),
+                name: mname,
+                self_kind,
+                args,
+                ret,
+                body: f.block.clone(),
+                vis: f.vis.clone(),
+                sig: f.sig.clone(),
+                line: f.sig.ident.span().start().line,
+                col: f.sig.ident.span().start().column,
+            });
+        }
+    }
     }
 
     let mut foreign_helpers: Vec<(Option<String>, syn::ItemFn)> = Vec::new();

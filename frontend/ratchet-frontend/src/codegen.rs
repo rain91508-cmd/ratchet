@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ComponentDef, HelperDef, HelperInstance, Model};
+use crate::model::{rewrite_ty_struct_insts, subst_ty, ActionDef, ActionKind, ComponentDef, FieldClass, FieldDef, HelperDef, HelperInstance, Model, PlainMethodDef};
 use serde::{Deserialize, Serialize};
 use crate::types::{align_up, eval_const_int, resolve_const_arg, resolve_type, resolve_type_with_generics, ArrayLen, IntTy, Ty};
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -2499,6 +2499,12 @@ fn lower_struct_lit(
         Some(seg) => seg.ident.to_string(),
         None => return Err("empty struct path".to_string()),
     };
+    if name == "Self" {
+        name = state
+            .impl_type
+            .clone()
+            .unwrap_or_else(|| state.comp_name.clone());
+    }
     if let Some(Ty::Struct(n)) = expected {
         if let Some(sd) = shared.model.structs.get(n) {
             if sd.rust_name.starts_with(&format!("{name}<")) {
@@ -2986,7 +2992,13 @@ fn lower_call(
         }
         // Tuple struct construction.
         if let Some(last_seg) = p.path.segments.last() {
-            let sname = last_seg.ident.to_string();
+            let mut sname = last_seg.ident.to_string();
+            if sname == "Self" {
+                sname = state
+                    .impl_type
+                    .clone()
+                    .unwrap_or_else(|| state.comp_name.clone());
+            }
             if let Some(sd) = shared.model.structs.get(&sname).cloned() {
                 if !sd.is_component
                     && !sd.fields.is_empty()
@@ -3522,7 +3534,11 @@ fn lower_method_call(
                 ptrs.push(o);
             }
             let fname = format!("__cl_method_{cname}_{method}");
-            let params = vec![types::I64; ptrs.len()];
+            let mut params = vec![types::I64; ptrs.len()];
+            if !shared.model.components.contains_key(cname) {
+                ptrs.push(state.desc);
+                params.push(types::I64);
+            }
             let _ = call_extern(builder, module, shared, &fname, &params, &[], &ptrs)?;
             if is_unit {
                 return Ok(Val { ty: Ty::Unit, kind: ValKind::Unit });
@@ -4461,7 +4477,7 @@ fn lower_int_method(
         if m.args.len() != 1 {
             return Err(format!("integer method `{method}` expects one arg"));
         }
-        let r = lower_expr(builder, module, shared, state, &m.args[0], None)?;
+        let r = lower_expr(builder, module, shared, state, &m.args[0], Some(&ty))?;
         let rv_raw = load_scalar(builder, &r)?;
         let rty = r.ty.int().ok_or("integer method arg must be integer")?;
         let rv = if rty.bits < it.bits {
@@ -6583,6 +6599,97 @@ fn compile_one_helper(
     Ok((bytes, out))
 }
 
+fn compile_one_plain_method(
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    model: &Model,
+    layouts: &LayoutPlan,
+    pm: &PlainMethodDef,
+    fctx: &mut FunctionBuilderContext,
+    next_assert: i32,
+    next_oob: i32,
+) -> Result<(Vec<u8>, CodegenOutput), String> {
+    let sd = model
+        .structs
+        .get(&pm.comp)
+        .ok_or_else(|| format!("plain method {}::{}: unknown struct", pm.comp, pm.name))?;
+    let comp = ComponentDef {
+        name: sd.name.clone(),
+        module_path: Vec::new(),
+        rust_path: sd.rust_path.clone(),
+        fields: sd
+            .fields
+            .iter()
+            .map(|f| FieldDef {
+                name: f.name.clone(),
+                ty: f.ty.clone(),
+                class: FieldClass::Plain,
+                probe_expr: None,
+                probe_target: None,
+            })
+            .collect(),
+        actions: Vec::new(),
+        synth: false,
+        rust_name: sd.rust_name.clone(),
+        is_generic: false,
+        generics: sd.generics.clone(),
+        type_params: Vec::new(),
+        const_params: Vec::new(),
+        const_param_types: Vec::new(),
+        const_args: Vec::new(),
+        type_args: Vec::new(),
+    };
+    let action = ActionDef {
+        name: pm.name.clone(),
+        kind: ActionKind::Callee,
+        self_kind: pm.self_kind,
+        args: pm.args.clone(),
+        ret: pm.ret.clone(),
+        body: pm.body.clone(),
+        vis: pm.vis.clone(),
+        sig: pm.sig.clone(),
+        line: pm.line,
+        col: pm.col,
+    };
+    let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
+        .map_err(|e| format!("object builder: {e}"))?;
+    let mut module = ObjectModule::new(obj_builder);
+    let mut shared = Shared {
+        model,
+        layouts,
+        externs: HashMap::new(),
+        faults: Vec::new(),
+        next_assert_code: next_assert,
+        oob_codes: HashMap::new(),
+        next_oob_code: next_oob,
+        bits_widths: BTreeSet::new(),
+        bits_slices: BTreeSet::new(),
+        bits_exts: BTreeSet::new(),
+        bits_concat: BTreeSet::new(),
+        struct_binops: BTreeSet::new(),
+        enum_makes: BTreeMap::new(),
+        enum_fields: BTreeMap::new(),
+        helper_instances: Vec::new(),
+    };
+    let fname = format!("__cl_method_{}_{}", pm.comp, pm.name);
+    compile_action_named(&mut module, &mut shared, &comp, &action, fctx, &fname)
+        .map_err(|e| format!("{}:{}: {}::{}: {e}", pm.line, pm.col, pm.comp, pm.name))?;
+    let product = module.finish();
+    let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
+    let out = CodegenOutput {
+        faults: shared.faults,
+        bits_widths: shared.bits_widths,
+        bits_slices: shared.bits_slices,
+        bits_exts: shared.bits_exts,
+        bits_concat: shared.bits_concat,
+        struct_binops: shared.struct_binops,
+        enum_makes: shared.enum_makes,
+        enum_fields: shared.enum_fields,
+        helper_instances: shared.helper_instances,
+        compiled_helpers: BTreeMap::new(),
+    };
+    Ok((bytes, out))
+}
+
 pub fn emit_object(
     model: &Model,
     layouts: &LayoutPlan,
@@ -6667,6 +6774,31 @@ pub fn emit_object(
             }
         }
     }
+    for ((cname, mname), pm) in &model.plain_methods {
+        if model.components.contains_key(cname) {
+            continue;
+        }
+        let (bytes, part) = compile_one_plain_method(
+            &isa,
+            model,
+            layouts,
+            pm,
+            &mut fctx,
+            next_assert,
+            next_oob,
+        )?;
+        bump_counters(&mut next_assert, &mut next_oob, &part.faults);
+        merge_output(&mut global, part);
+        let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
+        expected_objects.insert(fname.clone());
+        let out_path = out_dir.join(fname);
+        let unchanged = std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
+        if !unchanged {
+            std::fs::write(&out_path, &bytes)
+                .map_err(|e| format!("write object: {e}"))?;
+        }
+    }
+
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
     for v in model.helper_overloads.values() {
         for h in v {
@@ -6846,6 +6978,18 @@ fn compile_action(
     fctx: &mut FunctionBuilderContext,
 ) -> Result<(), String> {
     let fname = format!("__cl_{}_{}", comp.name, action.name);
+    compile_action_named(module, shared, comp, action, fctx, &fname)
+}
+
+fn compile_action_named(
+    module: &mut ObjectModule,
+    shared: &mut Shared,
+    comp: &ComponentDef,
+    action: &ActionDef,
+    fctx: &mut FunctionBuilderContext,
+    fname: &str,
+) -> Result<(), String> {
+    let fname = fname.to_string();
     let mut params: Vec<Type> = Vec::new();
     params.push(types::I64); // self_ptr
     for _ in &action.args {

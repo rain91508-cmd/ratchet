@@ -14,6 +14,10 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend run  <model.rs> <out_dir> [extra.rs]");
     eprintln!("       ratchet-frontend emit-tree <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend run-tree  <lib.rs> <out_dir>");
+    eprintln!("       ratchet-frontend emit-tb <model.rs> <out_dir> [extra.rs]");
+    eprintln!("       ratchet-frontend run-tb  <model.rs> <out_dir> [extra.rs]");
+    eprintln!("       ratchet-frontend emit-tree-tb <lib.rs> <out_dir>");
+    eprintln!("       ratchet-frontend run-tree-tb  <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend check <model.rs> [extra.rs]");
     std::process::exit(2);
 }
@@ -51,6 +55,48 @@ fn main() {
                 std::process::exit(1);
             }
             println!("emitted {}", out_dir.display());
+        }
+        "emit-tb" => {
+            if let Err(e) = stub::emit_crate_tb(&paths, &out_dir) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            println!("emitted {}", out_dir.display());
+        }
+        "run-tb" => {
+            if let Err(e) = stub::emit_crate_tb(&paths, &out_dir) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            let status = Command::new("cargo")
+                .arg("test")
+                .current_dir(&out_dir)
+                .status()
+                .expect("spawn cargo test");
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
+        "emit-tree-tb" => {
+            if let Err(e) = stub::emit_crate_tree_tb(&paths, &out_dir) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            println!("emitted {}", out_dir.display());
+        }
+        "run-tree-tb" => {
+            if let Err(e) = stub::emit_crate_tree_tb(&paths, &out_dir) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            let status = Command::new("cargo")
+                .arg("test")
+                .current_dir(&out_dir)
+                .status()
+                .expect("spawn cargo test");
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
         }
         "emit-tree" => {
             let t = Instant::now();

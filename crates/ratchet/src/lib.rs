@@ -305,6 +305,18 @@ impl<T: Copy, const N: usize> PendingBatch<T, N> {
         N
     }
 
+    /// Raw field offsets for the C ABI facade: `(entries, len, written)`.
+    /// The facade copies elements by `size_of::<T>()` and uses these
+    /// offsets instead of re-declaring the generic layout.
+    #[doc(hidden)]
+    pub const fn __cl_raw_layout() -> (usize, usize, usize) {
+        (
+            std::mem::offset_of!(Self, entries),
+            std::mem::offset_of!(Self, len),
+            std::mem::offset_of!(Self, written),
+        )
+    }
+
     /// The live entries, oldest first. Payload: bodies only, never
     /// guards (§3). Charged as a payload read in the summary (§4).
     pub fn as_slice(&self) -> &[T] {
@@ -670,6 +682,10 @@ pub struct CallerInner<A, R> {
     pub target: Option<Target>,
     pub rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     pub call_fn: Option<Rc<dyn Fn(A) -> R>>,
+    /// Type-erased call path for the C ABI facade. `None` for callers
+    /// bound through the typed `bind` path; `call_raw` requires this
+    /// path and panics when it is absent.
+    pub raw_call_fn: Option<Rc<dyn Fn(*const u8, *mut u8)>>,
     pub declared: Option<DeclaredSummary>,
     /// Interface contract this caller was bound under (§3 API/impl),
     /// via `bind_contract`; elaboration re-checks the bound against
@@ -710,6 +726,7 @@ impl<A, R> Caller<A, R> {
                 target: None,
                 rdy_fn: None,
                 call_fn: None,
+                raw_call_fn: None,
                 declared: None,
                 contract: None,
                 trace_meta: None,
@@ -770,6 +787,33 @@ impl<A, R> Caller<A, R> {
             finish(&ret);
         }
         ret
+    }
+
+    /// Type-erased transfer used by the C ABI facade. The caller must
+    /// pass pointers to values of the bound argument/return types; the
+    /// binding owns the copy/move semantics. Panics if the caller was
+    /// not bound through the raw path.
+    pub fn call_raw(&self, args: *const u8, ret: *mut u8) {
+        if !self.rdy() {
+            let name = self
+                .inner
+                .borrow()
+                .target
+                .as_ref()
+                .map(|t| t.method.clone())
+                .unwrap_or_else(|| "<unbound>".to_string());
+            panic!(
+                "CL hard error: call() to `{name}` with rdy() == false \
+                 (guard violation; use try_call or establish readiness)"
+            );
+        }
+        let f = self
+            .inner
+            .borrow()
+            .raw_call_fn
+            .clone()
+            .expect("call_raw on a caller without a raw binding");
+        f(args, ret);
     }
 
     /// Atomic test-and-transfer: if `rdy()`, execute and return

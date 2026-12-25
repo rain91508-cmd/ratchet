@@ -1,7 +1,7 @@
 use crate::codegen;
 use crate::codegen::CodegenOutput;
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{parse_model, ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
+use crate::model::{ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
 use crate::types::Ty;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
@@ -261,6 +261,7 @@ fn write_module_cache(path: &Path, key: u64, text: &str) -> Result<(), String> {
 struct SourceManifest {
     version: u32,
     tree: bool,
+    tb: bool,
     paths: Vec<String>,
     files: Vec<(String, u64)>,
     generated: Vec<(String, u64)>,
@@ -287,7 +288,7 @@ fn canonical_string(path: &Path) -> String {
         .to_string()
 }
 
-fn manifest_fast_path(out_dir: &Path, tree: bool, paths: &[String]) -> bool {
+fn manifest_fast_path(out_dir: &Path, tree: bool, tb: bool, paths: &[String]) -> bool {
     let manifest_path = out_dir.join(".ratchet-cache/source_manifest.json");
     let Ok(text) = std::fs::read_to_string(&manifest_path) else {
         return false;
@@ -295,7 +296,7 @@ fn manifest_fast_path(out_dir: &Path, tree: bool, paths: &[String]) -> bool {
     let Ok(m) = serde_json::from_str::<SourceManifest>(&text) else {
         return false;
     };
-    if m.version != MANIFEST_VERSION || m.tree != tree || m.paths != paths {
+    if m.version != MANIFEST_VERSION || m.tree != tree || m.tb != tb || m.paths != paths {
         return false;
     }
     for (p, h) in &m.files {
@@ -2724,27 +2725,40 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 }
 
 pub fn emit_crate(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, false)
+    emit_crate_with(model_paths, out_dir, false, false)
 }
 
 pub fn emit_crate_tree(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, true)
+    emit_crate_with(model_paths, out_dir, true, false)
 }
 
-fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<(), String> {
+pub fn emit_crate_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, false, true)
+}
+
+pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, true, true)
+}
+
+fn emit_crate_with(
+    model_paths: &[&Path],
+    out_dir: &Path,
+    tree: bool,
+    tb_mode: bool,
+) -> Result<(), String> {
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t0 = Instant::now();
     let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
-    if manifest_fast_path(out_dir, tree, &path_strings) {
+    if manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
         if timing {
             eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
         }
         return Ok(());
     }
     let model = if tree {
-        crate::model::parse_model_tree(model_paths)?
+        crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
     } else {
-        parse_model(model_paths)?
+        crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
     };
     if timing {
         eprintln!("timing parse: {:.3}s", t0.elapsed().as_secs_f64());
@@ -2861,6 +2875,7 @@ ratchet = {{ path = "{}" }}
     let manifest = SourceManifest {
         version: MANIFEST_VERSION,
         tree,
+        tb: tb_mode,
         paths: path_strings,
         files: model.source_files.clone(),
         generated: vec![
