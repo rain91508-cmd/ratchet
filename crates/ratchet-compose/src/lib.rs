@@ -347,6 +347,7 @@ impl GeneratorDef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeRef {
+    wrapper: usize,
     gen: usize,
     node: usize,
 }
@@ -362,14 +363,17 @@ struct Bind {
 
 /// A wrapper under construction: generator instances + binds.
 pub struct Wrapper {
+    id: usize,
     name: String,
     generators: Vec<GeneratorDef>,
     binds: Vec<Bind>,
+    invalid_binds: Vec<String>,
 }
 
 impl Wrapper {
     pub fn new(name: &str) -> Wrapper {
-        Wrapper { name: name.to_string(), generators: Vec::new(), binds: Vec::new() }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Wrapper { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), name: name.to_string(), generators: Vec::new(), binds: Vec::new(), invalid_binds: Vec::new() }
     }
     pub fn add(&mut self, def: GeneratorDef) -> usize {
         self.generators.push(def);
@@ -382,10 +386,11 @@ impl Wrapper {
             .iter()
             .position(|n| n.name == name)
             .unwrap_or_else(|| panic!("compose: generator '{}' has no node '{name}'", g.name));
-        NodeRef { gen, node }
+        NodeRef { wrapper: self.id, gen, node }
     }
     #[track_caller]
     pub fn bind(&mut self, source: NodeRef, target: NodeRef) {
+        self.check_foreign(source, target);
         self.binds.push(Bind { source, target, bind_fn: None, location: loc(Location::caller()) });
     }
     /// Bind with elaboration wiring closure (today's
@@ -397,6 +402,7 @@ impl Wrapper {
         target: NodeRef,
         f: impl Fn(&HS, &HT, &mut Sim) -> ComposeResult<()> + 'static,
     ) {
+        self.check_foreign(source, target);
         self.binds.push(Bind {
             source,
             target,
@@ -437,6 +443,16 @@ impl Wrapper {
         self.add(def)
     }
 
+    fn check_foreign(&mut self, source: NodeRef, target: NodeRef) {
+        for r in [source, target] {
+            if r.wrapper != self.id {
+                self.invalid_binds.push(format!(
+                    "compose: foreign node handle (generator {}, node {}) bound in wrapper '{}' - handles belong to their own wrapper",
+                    r.gen, r.node, self.name
+                ));
+            }
+        }
+    }
     fn node_def(&self, r: NodeRef) -> &NodeDef {
         &self.generators[r.gen].nodes[r.node]
     }
@@ -446,6 +462,7 @@ impl Wrapper {
 
     /// Structure check, propagate, settle, assemble parameters.
     pub fn negotiate(self) -> ComposeResult<NegotiatedDesign> {
+        if let Some(e) = self.invalid_binds.first() { return Err(e.clone()); }
         // ---- structure ----
         let mut seen = std::collections::HashSet::new();
         for g in &self.generators {
@@ -486,7 +503,7 @@ impl Wrapper {
         }
         for (gi, g) in self.generators.iter().enumerate() {
             for (ni, n) in g.nodes.iter().enumerate() {
-                if !n.is_boundary() && !bound.contains_key(&NodeRef { gen: gi, node: ni }) {
+                if !n.is_boundary() && !bound.contains_key(&NodeRef { wrapper: self.id, gen: gi, node: ni }) {
                     return Err(format!(
                         "compose: node {}.{} is not bound and not a boundary (at {})",
                         g.name, n.name, n.location
@@ -511,7 +528,7 @@ impl Wrapper {
                     let src = if is_down { &n.down_source } else { &n.up_source };
                     let d = match src {
                         Source::Fixed(_) | Source::Boundary(_) => Vec::new(),
-                        Source::AcrossBind => peer(NodeRef { gen: gi, node: ni })
+                        Source::AcrossBind => peer(NodeRef { wrapper: self.id, gen: gi, node: ni })
                             .map(|p| vec![Slot(p.gen, p.node, is_down)])
                             .unwrap_or_default(),
                         // Derive conservatively reads all
@@ -584,7 +601,7 @@ impl Wrapper {
             let value: Option<Erased> = match src {
                 Source::Fixed(v) => Some(v.clone()),
                 Source::Boundary(v) => v.clone(),
-                Source::AcrossBind => peer(NodeRef { gen: gi, node: ni })
+                Source::AcrossBind => peer(NodeRef { wrapper: self.id, gen: gi, node: ni })
                     .and_then(|p| values.get(&Slot(p.gen, p.node, is_down)).cloned().flatten()),
                 Source::Derive(f) => {
                     let mut downs: HashMap<String, Erased> = HashMap::new();
