@@ -124,6 +124,14 @@ pub struct Contract {
     /// termination prover, and an unbounded/data-dependent
     /// loop in a total body refuses by name.
     pub total: bool,
+    /// `#[total(variant = <expr>)]` termination variant
+    /// text, when spelled. Data-dependent loops then carry
+    /// per-iteration decrease + bounded-below obligations
+    /// (`termination-variant` fault class) discharged
+    /// pair-required alongside the loop-bound obligation;
+    /// a declared variant that no loop consumed refuses
+    /// at discharge by name.
+    pub total_variant: Option<String>,
     /// Tier 2 axiom: listing name of the assumed ensures,
     /// when `#[axiom]` marks this contract. The ensures is
     /// assumed without discharge (opt-in only, default
@@ -153,6 +161,7 @@ impl Contract {
             has_contract_predicate: true,
             never_panics: false,
             total: false,
+            total_variant: None,
             axiom: None,
             axiom_explicit: false,
         }
@@ -169,6 +178,17 @@ impl Contract {
     pub fn total(mut self) -> Contract {
         self.total = true;
         self.never_panics = true;
+        self
+    }
+    /// Combinator form of `#[total(variant = <expr>)]`:
+    /// names the variant the encoding's
+    /// `termination-variant` obligations were generated
+    /// from (the obligations themselves come from the
+    /// source annotation at encode time).
+    pub fn total_variant(mut self, variant: &str) -> Contract {
+        self.total = true;
+        self.never_panics = true;
+        self.total_variant = Some(variant.to_string());
         self
     }
     /// Combinator form of `#[axiom(name = "...")]`: the
@@ -378,6 +398,15 @@ pub struct ContractProof {
     /// excluded. UNSAT = never_panics discharged. Empty
     /// when the contract carries no totality marker.
     pub never_panics_legs: Vec<(String, Leg)>,
+    /// Termination-variant legs: per action, the
+    /// `termination-variant` obligations alone under the
+    /// never-panics context. UNSAT pair-required =
+    /// decrease + bounded-below discharged. Empty when no
+    /// variant loop lowered into the action.
+    pub variant_legs: Vec<(String, Leg)>,
+    /// Variant text from the contract, or recovered from
+    /// the loop census (helper-marked variant).
+    pub total_variant: Option<String>,
     /// Whether the contract is `#[total]` (never_panics
     /// plus the bounded-loop census in `loop_census`).
     pub total: bool,
@@ -425,6 +454,14 @@ impl ContractProof {
         !self.never_panics_legs.is_empty()
             && self.never_panics_legs.iter().all(|(_, l)| leg_unsat(l))
     }
+    /// Variant decrease + bounded-below discharged
+    /// pair-required (vacuously true with no variant legs;
+    /// a declared-but-unconsumed variant refuses at
+    /// discharge, so emptiness here is never a silent
+    /// pass for a spelled variant).
+    pub fn variant_proven(&self) -> bool {
+        self.variant_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
     /// Fully proven with no axiom dependency. An
     /// axiom-assumed ensures is never `proven`, however
     /// the other legs (never_panics, a second proven
@@ -438,6 +475,7 @@ impl ContractProof {
                 .never_panics_legs
                 .iter()
                 .all(|(_, l)| leg_unsat(l))
+            && self.variant_proven()
             && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
     }
     /// One-line verdict naming assumption vs proof.
@@ -453,7 +491,15 @@ impl ContractProof {
             v
         } else if self.proven() {
             if self.never_panics_proven() && self.total {
-                "proven (total: never-panics + bounded-loop census)".to_string()
+                match &self.total_variant {
+                    Some(v) => format!(
+                        "proven (total: never-panics + variant `{v}` decrease/bounded-below + loop-bound)"
+                    ),
+                    None => {
+                        "proven (total: never-panics + bounded-loop census)"
+                            .to_string()
+                    }
+                }
             } else if self.never_panics_proven() {
                 "proven (incl. never-panics)".to_string()
             } else {
@@ -514,6 +560,18 @@ impl ContractProof {
                     .join("; ")
             )
         };
+        let variant = if self.variant_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " variant [{}]",
+                self.variant_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         let loops = if self.total {
             format!(
                 " total loops [{}]",
@@ -557,7 +615,7 @@ impl ContractProof {
         // Axiom listing is unconditional: every verdict
         // summary names its axiom dependencies, empty or not.
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
@@ -758,6 +816,7 @@ pub fn discharge_contract_with_sites(
     // fault, the body does not run); once/commit actions
     // run unconditionally in the tick.
     let mut never_panics_legs = Vec::new();
+    let mut variant_legs: Vec<(String, Leg)> = Vec::new();
     let mut loop_census: Vec<String> = Vec::new();
     if contract.never_panics || contract.total {
         // Records to discharge: one per callee summary, or
@@ -823,14 +882,43 @@ pub fn discharge_contract_with_sites(
             for site in sites {
                 q.assert(ts.at_cycle(&site.ensures_assumption, 0));
             }
-            let mut bad: Vec<Expr> =
-                rec.faults.iter().map(|(_, e)| e.clone()).collect();
+            // Termination-variant leg: same context, the
+            // variant obligations alone, so the verdict
+            // names decrease/bounded-below separately from
+            // the loop-bound and fault classes.
+            let variant_bad: Vec<Expr> = rec
+                .faults
+                .iter()
+                .filter(|(c, _)| c == "termination-variant")
+                .map(|(_, e)| e.clone())
+                .collect();
+            if !variant_bad.is_empty() {
+                let mut vq = q.clone();
+                vq.assert(ts.at_cycle(&Expr::or(variant_bad), 0));
+                variant_legs.push((
+                    format!("{} termination-variant", rec.base),
+                    check_both(&vq),
+                ));
+            }
+            // Variant obligations discharge in their own
+            // leg above; never-panics keeps every other
+            // fault class, loop-bound included.
+            let mut bad: Vec<Expr> = rec
+                .faults
+                .iter()
+                .filter(|(c, _)| c != "termination-variant")
+                .map(|(_, e)| e.clone())
+                .collect();
             for site in sites {
                 bad.push(site.requires_obligation.clone().not());
             }
             q.assert(ts.at_cycle(&Expr::or(bad), 0));
             let mut classes: Vec<String> = Vec::new();
-            for (class, _) in &rec.faults {
+            for (class, _) in rec
+                .faults
+                .iter()
+                .filter(|(c, _)| c != "termination-variant")
+            {
                 if !classes.contains(class) {
                     classes.push(class.clone());
                 }
@@ -969,6 +1057,26 @@ pub fn discharge_contract_with_sites(
             }
         }
     }
+    // A spelled variant that no data-dependent loop
+    // consumed is a named refusal, never a silent pass.
+    let census_variant = loop_census
+        .iter()
+        .find(|l| l.starts_with("variant:"))
+        .and_then(|l| {
+            l.split("variant `")
+                .nth(1)
+                .and_then(|rest| rest.split('`').next())
+                .map(|v| v.to_string())
+        });
+    if let Some(v) = &contract.total_variant {
+        if census_variant.is_none() {
+            return Err(format!(
+                "contract {}: #[total(variant = {v})] declared but no data-dependent loop consumed it (named refusal)",
+                contract.name()
+            ));
+        }
+    }
+    let total_variant = contract.total_variant.clone().or(census_variant);
     Ok(ContractProof {
         ensures_legs,
         cover,
@@ -977,6 +1085,8 @@ pub fn discharge_contract_with_sites(
         specs_used: contract.specs_used.clone(),
         div_guard_legs,
         never_panics_legs,
+        variant_legs,
+        total_variant,
         total: contract.total,
         loop_census,
         axioms_used,

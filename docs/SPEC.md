@@ -1,5 +1,11 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.30)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.31)
 
+v0.31 (2026-12-25): termination variant
+`#[total(variant = <expr>)]` (§12): per-iteration
+decrease + bounded-below obligation for data-dependent
+loops, discharged pair-required alongside the
+bounded-unroll loop-bound obligation; helper form marks
+loops only. Additive.
 v0.28 (2026-12-25): const-path purity resolution (multi-segment /
 associated const paths in checked bodies, driver-checked initializers)
 v0.27 (2026-12-23): auto-synth bounded-unroll phase
@@ -102,7 +108,8 @@ v0.20 (2026-12-23): formal Tier 2 totality class + axiom
 surface (§12 formal contract surface): `#[never_panics]`
 on `#[callee]`/`#[once]`/`#[commit]` actions (no fault
 under requires + invariant, discharged as a contract
-verdict leg), `#[total]` = never_panics + bounded-loop
+verdict leg), `#[total]` = never_panics + bounded-loop census, or
+`#[total(variant = <expr>)]` termination variant
 census (not a general termination prover; unbounded or
 data-dependent loop in a total body refuses by name),
 `#[axiom]` / `#[axiom(name = "...")]` callee contracts
@@ -2591,7 +2598,23 @@ verdict. This is not a general termination prover: an
 unbounded, data-dependent, dynamic-bound, or
 unproven-counter-bound loop in a `#[total]` body (or in a
 bound callee inlined into one) refuses by name at
-encoding. Composition follows the existing projection
+encoding. `#[total(variant = <expr>)]` is the
+termination form: each data-dependent or
+unproven-counter loop instead carries a per-iteration
+obligation that the variant -- evaluated in the loop's
+local environment before/after the body on paths that
+take the iteration and do not break/return -- strictly
+decreases and stays bounded below (signed variants stay
+>= 0), discharged pair-required as its own verdict leg
+alongside never-panics; the bounded-unroll loop-bound
+obligation must also discharge, so a variant never
+licenses silent truncation. The variant form on a
+pure/free helper marks its data-dependent loops only
+(innermost marked context wins under inlining); a
+non-integer or type-changing variant, a variant that
+does not evaluate in a covered loop's environment, and
+a declared variant no data-dependent loop consumed all
+refuse by name. Composition follows the existing projection
 discipline: a caller may assume a callee's never_panics
 only conditional on its requires — the argument part is
 discharged at the call site, the state part is named

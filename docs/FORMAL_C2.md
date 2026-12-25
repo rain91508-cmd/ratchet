@@ -697,6 +697,57 @@ unbounded loop; action-only marker assumed at a caller
 site; internal bound-callee discharge inside a hierarchy
 top.
 
+## Termination variant addendum (2026-12-25)
+
+`#[total(variant = <expr>)]` is the termination form of
+`#[total]`: on a callee/once/commit action it is
+never-panics plus, for each data-dependent or
+unproven-counter loop in the body, a per-iteration
+obligation that the variant expression -- evaluated in
+the loop's local environment before and after the body,
+on every path that takes the iteration and does not
+break/return -- strictly decreases and stays bounded
+below (signed variants stay >= 0; unsigned variants are
+bounded below by construction). The obligation class is
+`termination-variant`, attributed to the containing
+action and discharged pair-required as its own verdict
+leg alongside never-panics. The bounded-unroll
+loop-bound obligation stands alongside it and must also
+discharge: a variant whose loop can exceed the unroll
+cap is not proven (differential fixture: decrease UNSAT,
+loop-bound SAT), so a variant never licenses silent
+truncation. The census records `variant: while ...`
+entries in place of `unbounded:` for variant-covered
+loops; bare `#[total]` refusal is unchanged.
+
+The variant form is also allowed on a pure/free helper,
+marking its data-dependent loops only (no contract, no
+never-panics claim); the innermost marked context wins
+when helpers inline into a total action. A variant must
+be a scalar integer of stable type across the iteration,
+must evaluate in each covered loop's environment, and a
+declared variant that no data-dependent loop consumed
+refuses at discharge by name. Variant arithmetic is
+specification: its own faults are not charged.
+
+Fixture: FpDivSqrtCL's normalization helper marked
+`#[total(variant = if sig < 8 { 8 - sig } else { 0 })]`
+(corpus specialization MAN=3) with the engine marked
+`#[total]` encodes and its variant legs discharge
+pair-required; the engine's full never-panics remains
+the C1 safety surface and is not claimed by this
+fixture (sliced safety form, 227 assignments, UNSAT
+both engines). The counter shape `x - 1` under `x > 0`
+discharges syntactically at encode time (assumption
+simplification over the iteration condition); other
+shapes carry the solver obligation. Mutations:
+non-decreasing variant and signed
+variant crossing below zero both SAT pair-required.
+Gates: `totality_variant_decrease_bounded_and_mutations`
+in `crates/ratchet-formal/tests/spec_tier2_totality_axiom.rs`,
+derive marker validation (variant form accepted on
+actions and pure helpers, malformed argument refused).
+
 ## StorageManager seam closed (2026-12-23)
 
 The tabled Unknown above is retired. Diagnosis first:

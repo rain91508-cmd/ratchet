@@ -1181,6 +1181,81 @@ struct FnDef {
     args: Vec<(String, syn::Type)>,
     ret: Option<syn::Type>,
     block: syn::Block,
+    /// `#[total(variant = <expr>)]` termination variant for
+    /// data-dependent loops in this helper (evaluated in the
+    /// loop's local environment at each iteration).
+    total_variant: Option<syn::Expr>,
+    /// Malformed/duplicate total marker on this helper,
+    /// refused by name when the helper is inlined
+    /// (collect_world is infallible).
+    total_variant_err: Option<String>,
+}
+
+/// Parse a `#[total]` attribute: bare, or
+/// `#[total(variant = <expr>)]` (termination variant).
+fn parse_total_variant(
+    a: &syn::Attribute,
+    ctx: &str,
+) -> EncResult<Option<syn::Expr>> {
+    match &a.meta {
+        syn::Meta::Path(_) => Ok(None),
+        syn::Meta::List(l) => {
+            let nv: syn::MetaNameValue =
+                syn::parse2(l.tokens.clone()).map_err(|_| {
+                    format!(
+                        "{ctx}: #[total] takes no arguments or variant = <expr> (named refusal)"
+                    )
+                })?;
+            if !nv.path.is_ident("variant") {
+                return err(format!(
+                    "{ctx}: #[total] takes no arguments or variant = <expr> (named refusal)"
+                ));
+            }
+            Ok(Some(nv.value.clone()))
+        }
+        _ => err(format!(
+            "{ctx}: #[total] takes no arguments or variant = <expr> (named refusal)"
+        )),
+    }
+}
+
+/// Total-marker scan for free/plain helpers (infallible
+/// collection): returns (variant, error).
+fn helper_total_variant(
+    attrs: &[syn::Attribute],
+    ctx: &str,
+) -> (Option<syn::Expr>, Option<String>) {
+    let mut variant = None;
+    let mut seen = false;
+    for a in attrs {
+        match attr_name(a).as_str() {
+            "total" => {
+                if seen {
+                    return (
+                        None,
+                        Some(format!(
+                            "{ctx}: duplicate #[total] attribute (named refusal)"
+                        )),
+                    );
+                }
+                seen = true;
+                match parse_total_variant(a, ctx) {
+                    Ok(v) => variant = v,
+                    Err(e) => return (None, Some(e)),
+                }
+            }
+            "never_panics" => {
+                return (
+                    None,
+                    Some(format!(
+                        "{ctx}: #[never_panics] applies to #[callee]/#[once]/#[commit] methods only, not pure helpers (named refusal)"
+                    )),
+                );
+            }
+            _ => {}
+        }
+    }
+    (variant, None)
 }
 
 #[derive(Default)]
@@ -1440,6 +1515,8 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     syn::ReturnType::Default => None,
                     syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
                 };
+                let (total_variant, total_variant_err) =
+                    helper_total_variant(&f.attrs, &f.sig.ident.to_string());
                 world.fns.push(FnDef {
                     name: f.sig.ident.to_string(),
                     type_params: tp,
@@ -1447,6 +1524,8 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     args,
                     ret,
                     block: (*f.block).clone(),
+                    total_variant,
+                    total_variant_err,
                 });
             }
             syn::Item::Const(c) => {
@@ -1506,6 +1585,11 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                             syn::ReturnType::Default => None,
                             syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
                         };
+                        let (total_variant, total_variant_err) =
+                            helper_total_variant(
+                                &m.attrs,
+                                &m.sig.ident.to_string(),
+                            );
                         world.fns.push(FnDef {
                             name: m.sig.ident.to_string(),
                             type_params: tp,
@@ -1513,6 +1597,8 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                             args,
                             ret,
                             block: m.block.clone(),
+                            total_variant,
+                            total_variant_err,
                         });
                     }
                 }
@@ -2050,6 +2136,13 @@ struct Method {
     /// implies `never_panics` plus the bounded-loop census.
     never_panics: bool,
     total: bool,
+    /// `#[total(variant = <expr>)]` termination variant:
+    /// data-dependent loops in this method (or, for a plain
+    /// helper, in the helper) carry a decrease +
+    /// bounded-below obligation per iteration instead of
+    /// refusing by name. The bounded-unroll loop-bound
+    /// obligation still stands and must also discharge.
+    total_variant: Option<syn::Expr>,
     /// Tier 2 axiom contract: `#[axiom]` /
     /// `#[axiom(name = "...")]` on a callee with ensures.
     /// Outer None = no axiom; inner None = default listing
@@ -3418,6 +3511,7 @@ fn parse_method(
     let mut ensures = None;
     let mut never_panics = false;
     let mut total = false;
+    let mut total_variant: Option<syn::Expr> = None;
     let mut axiom: Option<Option<String>> = None;
     let mut guard = None;
     let mut vis = None;
@@ -3474,7 +3568,8 @@ fn parse_method(
             "once" => kind = MethodKind::Once,
             "commit" => kind = MethodKind::Commit,
             "never_panics" | "total" => {
-                let flag = if attr_name(a) == "total" {
+                let is_total = attr_name(a) == "total";
+                let flag = if is_total {
                     &mut total
                 } else {
                     &mut never_panics
@@ -3486,11 +3581,15 @@ fn parse_method(
                         attr_name(a)
                     ));
                 }
-                if !matches!(a.meta, syn::Meta::Path(_)) {
+                if is_total {
+                    total_variant = parse_total_variant(
+                        a,
+                        &format!("method {}", m.sig.ident),
+                    )?;
+                } else if !matches!(a.meta, syn::Meta::Path(_)) {
                     return err(format!(
-                        "method {}: #[{}] takes no arguments (named refusal)",
-                        m.sig.ident,
-                        attr_name(a)
+                        "method {}: #[never_panics] takes no arguments (named refusal)",
+                        m.sig.ident
                     ));
                 }
                 *flag = true;
@@ -3644,9 +3743,11 @@ fn parse_method(
             m.sig.ident
         ));
     }
-    if (never_panics || total) && kind == MethodKind::Plain {
+    if kind == MethodKind::Plain
+        && (never_panics || (total && total_variant.is_none()))
+    {
         return err(format!(
-            "method {}: #[never_panics]/#[total] apply to #[callee]/#[once]/#[commit] methods only, not pure helpers (named refusal)",
+            "method {}: #[never_panics]/#[total] apply to #[callee]/#[once]/#[commit] methods only, not pure helpers (#[total(variant = <expr>)] on a helper marks its data-dependent loops only; named refusal)",
             m.sig.ident
         ));
     }
@@ -3656,8 +3757,10 @@ fn parse_method(
             m.sig.ident
         ));
     }
-    // #[total] is never_panics plus the bounded-loop census.
-    let never_panics = never_panics || total;
+    // #[total] is never_panics plus the bounded-loop census
+    // (a plain helper's variant marker is loop-only).
+    let never_panics =
+        never_panics || (total && kind != MethodKind::Plain);
     Ok(Method {
         name: m.sig.ident.to_string(),
         kind,
@@ -3672,6 +3775,7 @@ fn parse_method(
         ensures,
         never_panics,
         total,
+        total_variant,
         axiom,
         usable,
         raw_attrs: m.attrs.iter().map(raw_attr).collect(),
@@ -5504,9 +5608,12 @@ struct Lower<'a> {
     action_loops: BTreeMap<String, Vec<String>>,
     /// `#[total]` methods whose bodies are currently
     /// lowering (the action itself, plus any bound callee
-    /// inlined into it): an unbounded loop inside refuses
-    /// by name against the innermost total context.
-    total_context: Vec<String>,
+    /// or variant-marked helper inlined into it): an
+    /// unbounded loop inside refuses by name against the
+    /// innermost total context unless that context carries
+    /// a termination variant, in which case each iteration
+    /// carries a decrease + bounded-below obligation.
+    total_context: Vec<(String, Option<syn::Expr>)>,
     /// Body-local / helper type-resolution sites for the
     /// Lean re-derivation (deduplicated on record).
     body_sites: Vec<BodyTySite>,
@@ -5617,13 +5724,156 @@ impl<'a> Lower<'a> {
     }
 
     /// Named refusal for an unbounded/data-dependent loop
-    /// inside a `#[total]` body, if one is lowering.
+    /// inside a `#[total]` body, if one is lowering and
+    /// the innermost context carries no termination
+    /// variant.
     fn total_loop_refusal(&self, what: &str) -> Option<String> {
-        self.total_context.last().map(|ctx| {
+        match self.total_context.last() {
+            Some((ctx, None)) => Some(format!(
+                "method {ctx}: #[total] body contains {what}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total(variant = <expr>)] carries a decrease + bounded-below obligation instead; named refusal)"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Innermost termination variant, if the innermost
+    /// total context carries one.
+    fn total_variant(&self) -> Option<(String, syn::Expr)> {
+        match self.total_context.last() {
+            Some((ctx, Some(v))) => Some((ctx.clone(), v.clone())),
+            _ => None,
+        }
+    }
+
+    /// Evaluate the innermost variant expression in the
+    /// current local environment. Variant arithmetic is
+    /// specification, not model code: its own faults are
+    /// not charged (wrapping/totalized semantics of the
+    /// lowered expression stand). The variant must be a
+    /// scalar integer; anything else refuses by name.
+    fn eval_variant(
+        &mut self,
+        cond: &Expr,
+    ) -> EncResult<Option<(Expr, bool, u32)>> {
+        let Some((ctx, vexpr)) = self.total_variant() else {
+            return Ok(None);
+        };
+        let saved = self.suppress_obligations;
+        self.suppress_obligations = true;
+        let v = self.expr(&vexpr, cond);
+        self.suppress_obligations = saved;
+        let v = v.map_err(|e| {
             format!(
-                "method {ctx}: #[total] body contains {what}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)"
+                "method {ctx}: #[total(variant = {})] does not evaluate in this loop's environment: {e} (named refusal)",
+                quote::ToTokens::to_token_stream(&vexpr)
             )
-        })
+        })?;
+        match v.ty {
+            Ty::Int { width, signed, .. } => {
+                Ok(Some((v.expr(), signed, width)))
+            }
+            other => err(format!(
+                "method {ctx}: #[total(variant = {})] must be a scalar integer, got {} (named refusal)",
+                quote::ToTokens::to_token_stream(&vexpr),
+                other.describe()
+            )),
+        }
+    }
+
+    /// Per-iteration termination obligation: on every path
+    /// that takes the iteration and does not break/return,
+    /// the variant strictly decreases and stays bounded
+    /// below (signed variants stay >= 0; unsigned variants
+    /// are bounded below by construction). Discharged
+    /// pair-required with the action's other fault classes;
+    /// the bounded-unroll loop-bound obligation stands
+    /// alongside it and must also discharge, so a variant
+    /// never licenses silent truncation.
+    fn variant_obligation(
+        &mut self,
+        before: (Expr, bool, u32),
+        iter_cond: &Expr,
+    ) -> EncResult<()> {
+        let (bexpr, bsigned, bwidth) = before;
+        let Some((aexpr, asigned, awidth)) =
+            self.eval_variant(iter_cond)?
+        else {
+            return Ok(());
+        };
+        if asigned != bsigned || awidth != bwidth {
+            return err(
+                "#[total(variant = ...)] changes integer type across a loop iteration (named refusal)"
+                    .to_string(),
+            );
+        }
+        // Simplify before/after under the iteration
+        // condition's conjuncts (assign_if ite chains
+        // collapse), then a syntactic decrease rule for
+        // the counter shape `x - 1` under `x > 0`: the
+        // obligation is then false by construction and
+        // no solver leg is needed for that iteration.
+        let assumptions: Vec<Expr> = match iter_cond {
+            Expr::And(parts) => parts.clone(),
+            other => vec![other.clone()],
+        };
+        // Resolve SSA version definitions for the syntactic
+        // check only (the solver obligation keeps the
+        // versioned form): after is then
+        // ite(iter_cond, before - 1, before) for the
+        // counter shape and collapses under assumptions.
+        // One level only: full resolution of assign_if
+        // chains is exponential (each version mentions
+        // its predecessor twice).
+        let resolve_once = |e: &Expr| -> Expr {
+            match e {
+                Expr::Var(name, _) => self
+                    .env
+                    .assigns
+                    .iter()
+                    .rev()
+                    .find(|a| &a.target == name)
+                    .map(|a| a.expr.clone())
+                    .unwrap_or_else(|| e.clone()),
+                other => other.clone(),
+            }
+        };
+        let syntactic_decrease = syntactic_variant_decrease(
+            &assume_simplify(&resolve_once(&aexpr), &assumptions),
+            &assume_simplify(&bexpr, &assumptions),
+            bsigned,
+            &assumptions,
+        );
+        let bexpr = assume_simplify(&bexpr, &assumptions);
+        let aexpr = assume_simplify(&aexpr, &assumptions);
+        let decrease = if syntactic_decrease {
+            Expr::Bool(true)
+        } else if bsigned {
+            Expr::slt(aexpr.clone(), bexpr.clone())
+        } else {
+            Expr::ult(aexpr.clone(), bexpr.clone())
+        };
+        let bounded = if syntactic_decrease {
+            Expr::Bool(true)
+        } else if bsigned {
+            Expr::and(vec![
+                Expr::slt(aexpr, Expr::bv(0, bwidth)).not(),
+                Expr::slt(bexpr, Expr::bv(0, bwidth)).not(),
+            ])
+        } else {
+            Expr::Bool(true)
+        };
+        let (brk, _) = self.loop_flags.last().cloned().unwrap_or((
+            Expr::Bool(false),
+            Expr::Bool(false),
+        ));
+        let violation = Expr::and(vec![
+            brk.not(),
+            self.returned.clone().not(),
+            Expr::and(vec![decrease, bounded]).not(),
+        ]);
+        self.shape("termination-variant");
+        self.oblig("termination-variant", iter_cond, violation);
+        Ok(())
     }
 
     fn field(&self, name: &str) -> EncResult<&'a Field> {
@@ -6331,7 +6581,8 @@ impl<'a> Lower<'a> {
         // census wherever its body is inlined.
         let pushed_total = m.total;
         if pushed_total {
-            self.total_context.push(callee_name.to_string());
+            self.total_context
+                .push((callee_name.to_string(), m.total_variant.clone()));
         }
         if let Some(fp) = &m.family_param {
             let v = Val::scalar(
@@ -6647,6 +6898,137 @@ fn coerce_signed(e: Expr, signed: bool, target: Sort) -> Expr {
         (Sort::Bv(w), Sort::Bv(t)) if w < t && signed => e.sext(t),
         _ => coerce(e, target),
     }
+}
+
+/// Simplify an expression under assumed-true conjuncts:
+/// assumed subterms fold to true, ite on an assumed (or
+/// assumed-false) condition collapses. Sound by
+/// construction; used for variant obligations, whose
+/// before/after trees carry assign_if ite chains keyed
+/// on the iteration condition.
+fn assume_simplify(e: &Expr, assumptions: &[Expr]) -> Expr {
+    if assumptions.iter().any(|a| a == e) {
+        return Expr::Bool(true);
+    }
+    match e {
+        Expr::Not(a) => {
+            if assumptions.iter().any(|x| x == &**a) {
+                Expr::Bool(false)
+            } else {
+                assume_simplify(a, assumptions).not()
+            }
+        }
+        Expr::And(parts) => Expr::and(
+            parts
+                .iter()
+                .map(|p| assume_simplify(p, assumptions))
+                .collect(),
+        ),
+        Expr::Or(parts) => Expr::or(
+            parts
+                .iter()
+                .map(|p| assume_simplify(p, assumptions))
+                .collect(),
+        ),
+        Expr::Implies(a, b) => Expr::implies(
+            assume_simplify(a, assumptions),
+            assume_simplify(b, assumptions),
+        ),
+        Expr::Eq(a, b) => Expr::eq(
+            assume_simplify(a, assumptions),
+            assume_simplify(b, assumptions),
+        ),
+        Expr::Ite(c, a, b) => {
+            let c = assume_simplify(c, assumptions);
+            match c {
+                Expr::Bool(true) => assume_simplify(a, assumptions),
+                Expr::Bool(false) => assume_simplify(b, assumptions),
+                c => Expr::ite(
+                    c,
+                    assume_simplify(a, assumptions),
+                    assume_simplify(b, assumptions),
+                ),
+            }
+        }
+        Expr::BvBin(op, a, b) => Expr::BvBin(
+            op,
+            Box::new(assume_simplify(a, assumptions)),
+            Box::new(assume_simplify(b, assumptions)),
+        ),
+        Expr::BvCmp(op, a, b) => Expr::BvCmp(
+            op,
+            Box::new(assume_simplify(a, assumptions)),
+            Box::new(assume_simplify(b, assumptions)),
+        ),
+        Expr::BvNot(a) => {
+            Expr::BvNot(Box::new(assume_simplify(a, assumptions)))
+        }
+        Expr::BvNeg(a) => {
+            Expr::BvNeg(Box::new(assume_simplify(a, assumptions)))
+        }
+        Expr::ZExt(a, w) => {
+            Expr::ZExt(Box::new(assume_simplify(a, assumptions)), *w)
+        }
+        Expr::SExt(a, w) => {
+            Expr::SExt(Box::new(assume_simplify(a, assumptions)), *w)
+        }
+        Expr::Extract(a, hi, lo) => Expr::Extract(
+            Box::new(assume_simplify(a, assumptions)),
+            *hi,
+            *lo,
+        ),
+        Expr::Concat(a, b) => Expr::Concat(
+            Box::new(assume_simplify(a, assumptions)),
+            Box::new(assume_simplify(b, assumptions)),
+        ),
+        Expr::App(name, args, sort) => Expr::App(
+            name.clone(),
+            args.iter()
+                .map(|a| assume_simplify(a, assumptions))
+                .collect(),
+            *sort,
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Syntactic variant decrease for the counter shape:
+/// after is `before - 1` (BV sub by literal 1) and an
+/// assumption gives before > 0 (ugt/sgt against 0, or
+/// before != 0 unsigned). Then after < before in the
+/// variant's signedness and after >= 0, with no wrap.
+fn syntactic_variant_decrease(
+    after: &Expr,
+    before: &Expr,
+    signed: bool,
+    assumptions: &[Expr],
+) -> bool {
+    let Expr::BvBin("bvsub", a, b) = after else {
+        return false;
+    };
+    if &**a != before || !matches!(&**b, Expr::Bv(1, _)) {
+        return false;
+    }
+    assumptions.iter().any(|x| match x {
+        Expr::BvCmp(op, lhs, rhs) => {
+            &**lhs == before
+                && matches!(&**rhs, Expr::Bv(0, _))
+                && if signed {
+                    *op == "bvsgt"
+                } else {
+                    *op == "bvugt"
+                }
+        }
+        Expr::Not(inner) => match &**inner {
+            Expr::Eq(lhs, rhs) => {
+                !signed
+                    && &**lhs == before
+                    && matches!(&**rhs, Expr::Bv(0, _))
+            }
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 impl<'a> Lower<'a> {
@@ -9908,9 +10290,19 @@ impl<'a> Lower<'a> {
         }
         self.returned = Expr::Bool(false);
         self.ret_ty = m.ret.clone();
+        // A variant-marked plain helper carries its own
+        // termination context into its loops.
+        let pushed_variant = m.total_variant.is_some();
+        if pushed_variant {
+            self.total_context
+                .push((m.name.clone(), m.total_variant.clone()));
+        }
         self.helper_depth += 1;
         let tail = self.block_value(&m.block, cond);
         self.helper_depth -= 1;
+        if pushed_variant {
+            self.total_context.pop();
+        }
         let result = tail.map(|tail| self.finish_value(tail));
         self.prefix = saved_prefix;
         self.returned = saved_returned;
@@ -10097,11 +10489,22 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if let Some(e) = &fdef.total_variant_err {
+            return err(e.clone());
+        }
         self.returned = Expr::Bool(false);
         self.ret_ty = ret_ty;
+        let pushed_variant = fdef.total_variant.is_some();
+        if pushed_variant {
+            self.total_context
+                .push((fdef.name.clone(), fdef.total_variant.clone()));
+        }
         self.helper_depth += 1;
         let tail = self.block_value(&fdef.block, cond);
         self.helper_depth -= 1;
+        if pushed_variant {
+            self.total_context.pop();
+        }
         let result = tail.map(|tail| self.finish_value(tail));
         self.prefix = saved_prefix;
         self.returned = saved_returned;
@@ -11146,6 +11549,7 @@ impl<'a> Lower<'a> {
         // census records it unbounded, so #[total] still
         // refuses by name.
         let mut data_bound_obligation = false;
+        let mut variant_used = false;
         for _ in 0..256 {
             // Proven counter bound is a total trip count:
             // iterations past it are dead by the bound
@@ -11179,7 +11583,17 @@ impl<'a> Lower<'a> {
                         self.define_local(&name, v, &eff);
                     }
                     self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
+                    let variant_before =
+                        if matches!(counter_bound, Some((_, true))) {
+                            None
+                        } else {
+                            self.eval_variant(&eff)?
+                        };
                     self.block_value(&w.body, &eff)?;
+                    if let Some(before) = variant_before {
+                        variant_used = true;
+                        self.variant_obligation(before, &eff)?;
+                    }
                 }
                 None => {
                     symbolic_iters += 1;
@@ -11242,7 +11656,17 @@ impl<'a> Lower<'a> {
                         self.define_local(&name, v, &iter_cond);
                     }
                     self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
+                    let variant_before =
+                        if matches!(counter_bound, Some((_, true))) {
+                            None
+                        } else {
+                            self.eval_variant(&iter_cond)?
+                        };
                     self.block_value(&w.body, &iter_cond)?;
+                    if let Some(before) = variant_before {
+                        variant_used = true;
+                        self.variant_obligation(before, &iter_cond)?;
+                    }
                 }
             }
         }
@@ -11254,7 +11678,18 @@ impl<'a> Lower<'a> {
         // completed above only via its loop-bound obligation
         // (or the total refusal); record it unbounded.
         let cond_text = quote::ToTokens::to_token_stream(&w.cond).to_string();
-        match counter_bound {
+        if variant_used {
+            let vtext = self
+                .total_variant()
+                .map(|(_, v)| {
+                    quote::ToTokens::to_token_stream(&v).to_string()
+                })
+                .unwrap_or_default();
+            self.record_loop(format!(
+                "variant: while {cond_text} (variant `{vtext}`; decrease + bounded-below obligation; bounded unroll + loop-bound obligation)"
+            ));
+        } else {
+            match counter_bound {
             Some((bound, true)) => self.record_loop(format!(
                 "bounded: while {cond_text} (proven counter bound {bound})"
             )),
@@ -11264,15 +11699,17 @@ impl<'a> Lower<'a> {
             _ if data_bound_obligation => self.record_loop(format!(
                 "unbounded: while {cond_text} (data-dependent; bounded unroll 64 + loop-bound obligation)"
             )),
-            _ => self.record_loop(format!(
-                "bounded: while {cond_text} (concrete unroll, {symbolic_iters} symbolic iterations)"
-            )),
+                _ => self.record_loop(format!(
+                    "bounded: while {cond_text} (concrete unroll, {symbolic_iters} symbolic iterations)"
+                )),
+            }
         }
         Ok(())
     }
 
     fn loop_stmt(&mut self, l: &syn::ExprLoop, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let mut variant_used = false;
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for _ in 0..256 {
             let eff = Expr::and(vec![
@@ -11288,7 +11725,12 @@ impl<'a> Lower<'a> {
                 break;
             }
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
+            let variant_before = self.eval_variant(&eff)?;
             self.block_value(&l.body, &eff)?;
+            if let Some(before) = variant_before {
+                variant_used = true;
+                self.variant_obligation(before, &eff)?;
+            }
         }
         let brk = self.loop_flags.last().unwrap().0.clone();
         self.loop_flags.pop();
@@ -11315,15 +11757,39 @@ impl<'a> Lower<'a> {
                     self.returned.clone().not(),
                 ]),
             );
-            self.record_loop(
-                "unbounded: loop (data-dependent; bounded unroll 256 + loop-bound obligation)"
-                    .to_string(),
-            );
+            if variant_used {
+                let vtext = self
+                    .total_variant()
+                    .map(|(_, v)| {
+                        quote::ToTokens::to_token_stream(&v).to_string()
+                    })
+                    .unwrap_or_default();
+                self.record_loop(format!(
+                    "variant: loop (variant `{vtext}`; decrease + bounded-below obligation; bounded unroll 256 + loop-bound obligation)"
+                ));
+            } else {
+                self.record_loop(
+                    "unbounded: loop (data-dependent; bounded unroll 256 + loop-bound obligation)"
+                        .to_string(),
+                );
+            }
             return Ok(());
         }
-        self.record_loop(
-            "bounded: loop (concrete break bound)".to_string(),
-        );
+        if variant_used {
+            let vtext = self
+                .total_variant()
+                .map(|(_, v)| {
+                    quote::ToTokens::to_token_stream(&v).to_string()
+                })
+                .unwrap_or_default();
+            self.record_loop(format!(
+                "variant: loop (variant `{vtext}`; decrease + bounded-below obligation; concrete break bound)"
+            ));
+        } else {
+            self.record_loop(
+                "bounded: loop (concrete break bound)".to_string(),
+            );
+        }
         Ok(())
     }
 
@@ -11685,6 +12151,11 @@ fn build_contracts(
 ) -> EncResult<Vec<Contract>> {
     let mut out = Vec::new();
     for m in &comp.methods {
+        if m.kind == MethodKind::Plain {
+            // A plain helper's variant marker is loop-only;
+            // it is not a contract.
+            continue;
+        }
         if m.requires.is_none()
             && m.ensures.is_none()
             && !m.never_panics
@@ -11764,6 +12235,9 @@ fn build_contracts(
             has_contract_predicate: m.requires.is_some() || m.ensures.is_some(),
             never_panics: m.never_panics,
             total: m.total,
+            total_variant: m.total_variant.as_ref().map(|v| {
+                quote::ToTokens::to_token_stream(v).to_string()
+            }),
             axiom,
             axiom_explicit,
         });
@@ -12941,9 +13415,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         lower.ret_ty = Ty::Unit;
         lower.fault_action = fault_key.clone();
         if m.total {
-            lower
-                .total_context
-                .push(action_display(&comp, cfg, &m.name));
+            lower.total_context.push((
+                action_display(&comp, cfg, &m.name),
+                m.total_variant.clone(),
+            ));
         }
         let commit_result = lower.block_value(&m.block, &Expr::Bool(true));
         if m.total {
@@ -13041,7 +13516,9 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 let fault_key = format!("once:{}", m.name);
                 lower.fault_action = fault_key.clone();
                 if m.total {
-                    lower.total_context.push(a.display.clone());
+                    lower
+                        .total_context
+                        .push((a.display.clone(), m.total_variant.clone()));
                 }
                 let once_result = lower.block_value(&m.block, &Expr::Bool(true));
                 if m.total {
@@ -13080,7 +13557,9 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 let fault_key = format!("callee:{base}");
                 lower.fault_action = fault_key.clone();
                 if m.total {
-                    lower.total_context.push(a.display.clone());
+                    lower
+                        .total_context
+                        .push((a.display.clone(), m.total_variant.clone()));
                 }
                 let called = lower.add_input(format!("{base}_called"), Sort::Bool);
                 // Guard + exact derived rdy, evaluated at the

@@ -4341,6 +4341,12 @@ pub fn expand_impl_with(
                     let ckind = attr_ident(attr).unwrap();
                     let kind_ok = match ckind.as_str() {
                         "axiom" => kind == MethodKind::Callee,
+                        // A variant-marked pure helper marks
+                        // its data-dependent loops only.
+                        "total" => {
+                            kind != MethodKind::Pure
+                                || matches!(&attr.meta, syn::Meta::List(_))
+                        }
                         _ => kind != MethodKind::Pure,
                     };
                     if !kind_ok {
@@ -6706,7 +6712,7 @@ mod tests {
                     #[total(3)]
                     pub fn go(&mut self) {}
                 }),
-                "#[total] takes no arguments",
+                "#[total] takes no arguments or variant",
             ),
             (
                 quote!(impl C {
@@ -6743,7 +6749,30 @@ mod tests {
             .err()
             .expect("total with arguments refuses")
             .to_string();
-        assert!(msg.contains("#[total] takes no arguments"), "{msg}");
+        assert!(
+            msg.contains("#[total] takes no arguments or variant"),
+            "{msg}"
+        );
+        expand_totality_attr_item(
+            "total",
+            quote!(variant = x),
+            quote!(fn f() {}),
+        )
+        .expect("total variant passes through");
+        // Variant-marked pure helper inside #[cl_impl] is
+        // accepted (loop marker only) and stripped.
+        let ok = expand_impl_item(
+            quote!(),
+            quote!(
+                impl C {
+                    #[total(variant = sig)]
+                    pub fn helper(&mut self) {}
+                }
+            ),
+        )
+        .expect("variant helper expansion ok")
+        .to_string();
+        assert!(!ok.contains("variant"), "marker stripped: {ok}");
         expand_totality_attr_item(
             "axiom",
             quote!(name = "ffi_echo"),
@@ -11479,13 +11508,30 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
 // const parameter. Anything else is a hard compile error
 // naming the leaf, never silently dropped.
 
-/// Tier 2 totality / axiom markers: `#[never_panics]` and
-/// `#[total]` are bare; `#[axiom]` is bare or
-/// `#[axiom(name = "...")]` with a flat listing name. Any
-/// other argument refuses by name.
+/// Tier 2 totality / axiom markers: `#[never_panics]` is
+/// bare; `#[total]` is bare or
+/// `#[total(variant = <expr>)]` (termination variant);
+/// `#[axiom]` is bare or `#[axiom(name = "...")]` with a
+/// flat listing name. Any other argument refuses by name.
 fn validate_totality_attr(kind: &str, attr: &Attribute) -> syn::Result<()> {
     match &attr.meta {
         syn::Meta::Path(_) => Ok(()),
+        syn::Meta::List(l) if kind == "total" => {
+            let nv: syn::MetaNameValue =
+                syn::parse2(l.tokens.clone()).map_err(|_| {
+                    Error::new_spanned(
+                        attr,
+                        "#[total] takes no arguments or variant = <expr> (named refusal)",
+                    )
+                })?;
+            if !nv.path.is_ident("variant") {
+                return Err(Error::new_spanned(
+                    attr,
+                    "#[total] takes no arguments or variant = <expr> (named refusal)",
+                ));
+            }
+            Ok(())
+        }
         syn::Meta::List(l) if kind == "axiom" => {
             let toks = l.tokens.to_string();
             // name = "..." only; parse as a name-value pair.
@@ -11524,7 +11570,12 @@ fn validate_totality_attr(kind: &str, attr: &Attribute) -> syn::Result<()> {
         }
         _ => Err(Error::new_spanned(
             attr,
-            format!("#[{kind}] takes no arguments (named refusal)"),
+            if kind == "total" {
+                "#[total] takes no arguments or variant = <expr> (named refusal)"
+                    .to_string()
+            } else {
+                format!("#[{kind}] takes no arguments (named refusal)")
+            },
         )),
     }
 }
@@ -11539,13 +11590,18 @@ pub fn expand_totality_attr_item(
     // #[cl_impl], expand_impl strips and kind-validates it
     // before this macro would ever run.
     if !attr.is_empty() {
-        if kind != "axiom" {
+        if kind == "never_panics" {
             return Err(Error::new(
                 proc_macro2::Span::call_site(),
-                format!("#[{kind}] takes no arguments (named refusal)"),
+                "#[never_panics] takes no arguments (named refusal)"
+                    .to_string(),
             ));
         }
-        let fake: Attribute = syn::parse_quote!(#[axiom(#attr)]);
+        let fake: Attribute = if kind == "total" {
+            syn::parse_quote!(#[total(#attr)])
+        } else {
+            syn::parse_quote!(#[axiom(#attr)])
+        };
         validate_totality_attr(kind, &fake)?;
     }
     Ok(item)
