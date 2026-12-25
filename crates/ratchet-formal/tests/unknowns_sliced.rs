@@ -425,6 +425,51 @@ fn invariant_for(name: &str) -> Option<Expr> {
                 .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(64, 32)))
                 .collect(),
         )),
+        // Packed-state mask bounds, same class as the
+        // SeqPlruCL/SetAssocLruCL wrappers: PseudoLruCL
+        // WAYS=4 state is WAYS-1=3 bits, TrueLruCL WAYS=4
+        // state is WAYS*(WAYS-1)/2=6 bits; both next-state
+        // helpers mask on every write, so the bound is
+        // inductive for any touch value.
+        "PseudoLruCL" => Some(Expr::ult(
+            Expr::bv_var("state", 32),
+            Expr::bv(8, 32),
+        )),
+        "TrueLruCL" => Some(Expr::ult(
+            Expr::bv_var("state", 32),
+            Expr::bv(64, 32),
+        )),
+        // Arbiter index/count bounds at the corpus point
+        // N=4, COUNT=2: choice helpers return an index
+        // below N (fall-through N-1), lock_count cycles
+        // modulo COUNT, grant/rr registers hold or load a
+        // requesting index below N. Inductive from the
+        // zero reset state for any request pattern.
+        "ChiselRrArbiterCL" => Some(Expr::ult(
+            Expr::bv_var("last_grant", 32),
+            Expr::bv(4, 32),
+        )),
+        "ChiselLockingArbiterCL" => Some(Expr::and(vec![
+            Expr::ult(Expr::bv_var("lock_idx", 32), Expr::bv(4, 32)),
+            Expr::ult(Expr::bv_var("lock_count", 32), Expr::bv(2, 32)),
+        ])),
+        "ChiselLockingRrArbiterCL" => Some(Expr::and(vec![
+            Expr::ult(Expr::bv_var("last_grant", 32), Expr::bv(4, 32)),
+            Expr::ult(Expr::bv_var("lock_idx", 32), Expr::bv(4, 32)),
+            Expr::ult(Expr::bv_var("lock_count", 32), Expr::bv(2, 32)),
+        ])),
+        "ChiselLockUntilReleaseRrArbiterCL" => Some(Expr::and(vec![
+            Expr::ult(Expr::bv_var("last_grant", 32), Expr::bv(4, 32)),
+            Expr::ult(Expr::bv_var("locked_grant", 32), Expr::bv(4, 32)),
+        ])),
+        "CcStreamArbiterCL" => Some(Expr::and(vec![
+            Expr::ult(Expr::bv_var("rr_q", 32), Expr::bv(4, 32)),
+            Expr::ult(Expr::bv_var("lock_idx", 32), Expr::bv(4, 32)),
+        ])),
+        "PacketArbiterCL" => Some(Expr::ult(
+            Expr::bv_var("grant_state", 32),
+            Expr::bv(4, 32),
+        )),
         // Strengthened bounds invariant (see
         // `fpdivsqrt_invariant`); the miter assumes it at
         // $initstate and asserts it thereafter.
@@ -1707,4 +1752,228 @@ fn unknowns_c3_signdiv_census() {
     );
     println!("ExecuteCL signdiv bmc z3 {v} {:.1}s", t.as_secs_f64());
     assert_ne!(v, "FAIL", "ExecuteCL signdiv bmc FAIL\n{out}");
+}
+
+/// Frontend selection for the Unknown-13 decomposition:
+/// `yosys` (default; flattened-opt script, the CrcProcessorCL
+/// closure route) or `slang` (read_slang, the FpDivSqrtCL
+/// route). Measured 2026-12-25: PseudoLruCL under slang
+/// spends ~30 s of the 60 s cap in the frontend alone and
+/// every leg including the mutated control is Unknown, so
+/// the yosys frontend is the first decomposition axis for
+/// the arbiter/LRU shapes and slang the second.
+fn c3unk_run(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+) -> (String, Duration, String) {
+    if std::env::var("RATCHET_FORMAL_C3UNK_FRONTEND").as_deref() == Ok("slang") {
+        sby_run_slang(tag, sv, top, mode, depth, engine, 60)
+    } else {
+        sby_run(tag, sv, top, mode, depth, engine, 60)
+    }
+}
+
+/// C3 Unknown-13 decomposition (2026-12-25): the ten
+/// Unknowns not yet re-measured under the flattened-opt
+/// script that closed CrcProcessorCL (arbiter family +
+/// LRU shapes; ExecuteCL, GearboxCL, FpDivSqrtCL were
+/// re-measured in the slang addenda and stay Unknown
+/// pair-required). Axes, all at the original 60 s/engine
+/// cap: frontend (`RATCHET_FORMAL_C3UNK_FRONTEND=yosys`
+/// default flattened-opt, or `slang`), bounds invariant
+/// (`invariant_for`: arbiter index/count, LRU packed-state
+/// mask), prove/BMC depth
+/// (`RATCHET_FORMAL_C3UNK_PROVE_DEPTH`/`_BMC_DEPTH`,
+/// defaults 4/6; a reduced-depth FAIL is an induction
+/// failure, tabled, not a divergence), and engine
+/// (`RATCHET_FORMAL_C3UNK_ENGINES`, default pair-required
+/// z3,cvc5; bitwuzla/yices legs are diagnostic evidence
+/// recorded separately, never counted pair-required
+/// proven). A timeout is Unknown, tabled, never green;
+/// an unmutated FAIL at depth 4 is a real divergence.
+/// Differential control per component: negated `corr_io`
+/// BMC-6 -- must FAIL where the selected engines prove,
+/// must not PASS anywhere (an Unknown mutant leg is an
+/// inconclusive control, recorded as such). Heavy legs
+/// env-gated like the other Unknown sweeps; targets via
+/// RATCHET_FORMAL_C3UNK_TARGETS=Name,Name. Measured
+/// verdicts in docs/FORMAL_C3.md (Unknown-13 addendum).
+#[test]
+fn unknowns_c3_unknown13_decomp() {
+    if tool_gate("unknowns_c3_unknown13_decomp", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_C3UNK").is_none() {
+        println!("unknowns_c3_unknown13_decomp: skip (set RATCHET_FORMAL_C3UNK=1)");
+        return;
+    }
+    let targets = std::env::var("RATCHET_FORMAL_C3UNK_TARGETS").unwrap_or_else(|_| {
+        "ChiselRrArbiterCL,ChiselLockingArbiterCL,ChiselLockingRrArbiterCL,\
+         ChiselLockUntilReleaseRrArbiterCL,CcStreamArbiterCL,PacketArbiterCL,\
+         PseudoLruCL,TrueLruCL,SeqPlruCL,SetAssocLruCL"
+            .to_string()
+    });
+    let prove_depth: u32 = std::env::var("RATCHET_FORMAL_C3UNK_PROVE_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let bmc_depth: u32 = std::env::var("RATCHET_FORMAL_C3UNK_BMC_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    for name in targets.split(',') {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        let engines: Vec<String> = std::env::var("RATCHET_FORMAL_C3UNK_ENGINES")
+            .unwrap_or_else(|_| "z3,cvc5".to_string())
+            .split(',')
+            .map(|e| e.to_string())
+            .collect();
+        let mut pair_proven = true;
+        for engine in &engines {
+            let (v, t, out) = c3unk_run(
+                &format!("{name}-c3unk"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                prove_depth,
+                engine,
+            );
+            println!(
+                "{name} c3unk prove{prove_depth} {engine} {v} {:.1}s",
+                t.as_secs_f64()
+            );
+            if prove_depth >= 4 {
+                assert_ne!(v, "FAIL", "{name} prove {engine} divergence\n{out}");
+            }
+            pair_proven &= v == "PASS";
+        }
+        let (v, t, out) = c3unk_run(
+            &format!("{name}-c3unk"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            bmc_depth,
+            &engines[0],
+        );
+        println!(
+            "{name} c3unk bmc{bmc_depth} {} {v} {:.1}s",
+            engines[0],
+            t.as_secs_f64()
+        );
+        assert_ne!(v, "FAIL", "{name} bmc divergence\n{out}");
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+        for engine in &engines {
+            let (v, t, out) = c3unk_run(
+                &format!("{name}-c3unk-mut"),
+                &mutated,
+                &miter.top,
+                "bmc",
+                6,
+                engine,
+            );
+            println!(
+                "{name} c3unk mutated bmc6 {engine} {v} {:.1}s",
+                t.as_secs_f64()
+            );
+            // Differential control: where the pair proves,
+            // the mutant must FAIL (frontend/invariant do
+            // not mask assertions); where the cone is
+            // Unknown at cap the mutant leg is itself
+            // Unknown and only must not PASS -- recorded
+            // as an inconclusive control in the addendum.
+            if pair_proven {
+                assert_eq!(v, "FAIL", "mutated {name} {engine}\n{out}");
+            } else {
+                assert_ne!(v, "PASS", "mutated {name} {engine} masked\n{out}");
+            }
+        }
+    }
+}
+
+/// Group-slice decomposition for Unknown-13 components
+/// whose full miter stays Unknown under slang: per-group
+/// sliced miters (`emit_miter_sliced`, hypothesis
+/// retained) under the slang frontend, prove depth 4
+/// pair-required, BMC depth 6 z3, original 60 s/engine
+/// cap. Conjunction of slice PASS verdicts is exactly
+/// the full-miter PASS. Env-gated; targets via
+/// RATCHET_FORMAL_C3UNK_SLICE_TARGETS=Name:slice,slice;Name:...
+#[test]
+fn unknowns_c3_unknown13_slices() {
+    if tool_gate("unknowns_c3_unknown13_slices", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_C3UNK").is_none() {
+        println!("unknowns_c3_unknown13_slices: skip (set RATCHET_FORMAL_C3UNK=1)");
+        return;
+    }
+    let targets = std::env::var("RATCHET_FORMAL_C3UNK_SLICE_TARGETS").unwrap_or_else(|_| {
+        "ChiselRrArbiterCL:corr_r,corr_rnext,corr_io,auto_inv;\
+         PacketArbiterCL:corr_r,corr_rnext,corr_io,auto_inv;\
+         PseudoLruCL:corr_r,corr_rnext,corr_io,auto_inv,inv;\
+         TrueLruCL:corr_r,corr_rnext,corr_io,auto_inv,inv"
+            .to_string()
+    });
+    for part in targets.split(';') {
+        let (name, slices) = part.split_once(':').expect("Name:slices");
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        for slice in slices.split(',') {
+            let miter = ratchet_formal::refine::emit_miter_sliced(
+                &enc,
+                &dut.sv,
+                &dut.module,
+                &dut.ports,
+                &dut.signals,
+                inv.as_ref(),
+                slice,
+            )
+            .unwrap_or_else(|e| panic!("{name} slice {slice}: {e}"));
+            for engine in ["z3", "cvc5"] {
+                let (v, t, out) = c3unk_run(
+                    &format!("{name}-{slice}-c3unk"),
+                    &miter.sv,
+                    &miter.top,
+                    "prove",
+                    4,
+                    engine,
+                );
+                println!(
+                    "{name} slice={slice} c3unk prove4 {engine} {v} {:.1}s",
+                    t.as_secs_f64()
+                );
+                assert_ne!(v, "FAIL", "{name} {slice} {engine} FAIL\n{out}");
+            }
+            let (v, t, out) = c3unk_run(
+                &format!("{name}-{slice}-c3unk"),
+                &miter.sv,
+                &miter.top,
+                "bmc",
+                6,
+                "z3",
+            );
+            println!(
+                "{name} slice={slice} c3unk bmc6 z3 {v} {:.1}s",
+                t.as_secs_f64()
+            );
+            assert_ne!(v, "FAIL", "{name} {slice} bmc FAIL\n{out}");
+        }
+    }
 }
