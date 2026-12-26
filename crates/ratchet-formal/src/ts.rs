@@ -13,6 +13,7 @@
 //!   - counterexample rendering from a solver model.
 
 use crate::smt::{check_both, Expr, Query, SolverResult, Sort};
+use crate::solver::SolverConfig;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -435,9 +436,11 @@ impl SlicedProof {
             "UNKNOWN"
         };
         format!(
-            "{verdict} ({} assignments, z3 {:.3}s, cvc5 {:.3}s)",
+            "{verdict} ({} assignments, {} {:.3}s, {} {:.3}s)",
             self.assignments,
+            self.result.0.solver,
             self.result.0.elapsed.as_secs_f64(),
+            self.result.1.solver,
             self.result.1.elapsed.as_secs_f64()
         )
     }
@@ -456,8 +459,10 @@ impl TransitionSystem {
         &self,
         roots: &[Expr],
         consts: &BTreeMap<String, Expr>,
+        include_constraints: bool,
     ) -> (Vec<(String, Sort, Expr)>, BTreeMap<String, Expr>) {
-        // Backward slice from roots + legality constraints.
+        // Backward slice from roots (+ legality constraints
+        // unless the caller proves unconditionally).
         let defs: BTreeMap<String, usize> = self
             .step
             .iter()
@@ -466,7 +471,12 @@ impl TransitionSystem {
             .collect();
         let mut needed: std::collections::BTreeSet<String> = Default::default();
         let mut stack: Vec<String> = Vec::new();
-        for r in roots.iter().chain(self.constraints.iter()) {
+        let constraint_roots: &[Expr] = if include_constraints {
+            &self.constraints
+        } else {
+            &[]
+        };
+        for r in roots.iter().chain(constraint_roots.iter()) {
             let mut fv = BTreeMap::new();
             r.free_vars(&mut fv);
             stack.extend(fv.into_keys());
@@ -498,7 +508,7 @@ impl TransitionSystem {
         // Second slice: only assignments the simplified roots
         // and constraints still reference.
         let mut need2: std::collections::BTreeSet<String> = Default::default();
-        for r in roots.iter().chain(self.constraints.iter()) {
+        for r in roots.iter().chain(constraint_roots.iter()) {
             let mut fv = BTreeMap::new();
             r.simplify(&subst).free_vars(&mut fv);
             need2.extend(fv.into_keys());
@@ -538,6 +548,7 @@ impl TransitionSystem {
         subst: &BTreeMap<String, Expr>,
         assume: &[Expr],
         env: &[Expr],
+        include_constraints: bool,
     ) {
         for (t, s, e) in assigns {
             q.assert(Expr::eq(
@@ -548,8 +559,10 @@ impl TransitionSystem {
         for a in assume {
             q.assert(self.state_at(&a.simplify(subst), 0));
         }
-        for c in &self.constraints {
-            q.assert(self.at_cycle(&c.simplify(subst), 0));
+        if include_constraints {
+            for c in &self.constraints {
+                q.assert(self.at_cycle(&c.simplify(subst), 0));
+            }
         }
         let input_names: std::collections::BTreeSet<String> =
             self.inputs.iter().map(|v| v.name.clone()).collect();
@@ -606,6 +619,69 @@ impl TransitionSystem {
         env: &[Expr],
         goal: &[Expr],
     ) -> SlicedProof {
+        self.prove_step_sliced_inner(consts, assume, env, goal, true, None)
+    }
+
+    /// One-tick clause-preservation proof with no
+    /// no-fault assumption and no legality constraints:
+    /// `assume` + `env` alone imply `goal` at the next
+    /// boundary, even on ticks where an obligation
+    /// fires or a call is illegal. The slice is the goal
+    /// cone only -- neither `obligations_bad` nor the
+    /// legality constraints are roots or asserted -- so
+    /// this discharges where those cones (helper unrolls
+    /// behind every callee) make the conditional query
+    /// Unknown. Stronger than `prove_step_sliced` for
+    /// the same assume/env, so callers typically widen
+    /// `env` with the caller precondition the safety
+    /// legs already use; safety itself remains a
+    /// separate `prove_safety_sliced` obligation and is
+    /// not implied by this proof. Dropping assumptions
+    /// is sound for preservation: UNSAT here implies
+    /// the conditional preservation.
+    pub fn prove_step_sliced_unconditional(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+    ) -> SlicedProof {
+        self.prove_step_sliced_inner(consts, assume, env, goal, false, None)
+    }
+
+    /// Unconditional preservation under an explicit
+    /// solver configuration (any two independent engines
+    /// pair-required, per the standing ruling): for
+    /// cones where the default pair's second engine is
+    /// Unknown at cap but another independent engine
+    /// discharges. The configuration's timeout is the
+    /// per-query cap; exactly two engines are required
+    /// so the verdict pair is never single-engine.
+    pub fn prove_step_sliced_unconditional_with_config(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+        cfg: &SolverConfig,
+    ) -> SlicedProof {
+        assert_eq!(
+            cfg.engines.len(),
+            2,
+            "sliced preservation pair needs exactly two engines"
+        );
+        self.prove_step_sliced_inner(consts, assume, env, goal, false, Some(cfg))
+    }
+
+    fn prove_step_sliced_inner(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+        assume_no_fault: bool,
+        cfg: Option<&SolverConfig>,
+    ) -> SlicedProof {
         let mut goal_vars: std::collections::BTreeSet<String> = Default::default();
         for g in goal {
             let mut fv = BTreeMap::new();
@@ -633,14 +709,26 @@ impl TransitionSystem {
                 }
             }
         }
-        roots.push(self.obligations_bad());
-        let (assigns, subst) = self.sliced_assignments(&roots, consts);
+        if assume_no_fault {
+            roots.push(self.obligations_bad());
+        }
+        let (assigns, subst) =
+            self.sliced_assignments(&roots, consts, assume_no_fault);
         let mut q = Query::new();
-        self.assert_sliced_tick(&mut q, &assigns, &subst, assume, env);
-        q.assert(
-            self.at_cycle(&self.obligations_bad().simplify(&subst), 0)
-                .not(),
+        self.assert_sliced_tick(
+            &mut q,
+            &assigns,
+            &subst,
+            assume,
+            env,
+            assume_no_fault,
         );
+        if assume_no_fault {
+            q.assert(
+                self.at_cycle(&self.obligations_bad().simplify(&subst), 0)
+                    .not(),
+            );
+        }
         for (name, e) in &self.next_state {
             if goal_vars.contains(name) {
                 q.assert(Expr::eq(
@@ -657,9 +745,22 @@ impl TransitionSystem {
             .map(|g| g.rename(&|x: &str| format!("{x}@1")))
             .collect();
         q.assert(Expr::and(goal_next).not());
+        let result = match cfg {
+            Some(cfg) => {
+                let mut it = cfg
+                    .check(&q)
+                    .unwrap_or_else(|e| panic!("solver configuration: {e}"))
+                    .into_iter();
+                (
+                    it.next().expect("first engine result"),
+                    it.next().expect("second engine result"),
+                )
+            }
+            None => check_both(&q),
+        };
         SlicedProof {
             assignments: assigns.len(),
-            result: check_both(&q),
+            result,
         }
     }
 
@@ -690,9 +791,9 @@ impl TransitionSystem {
                 }
             }
         }
-        let (assigns, subst) = self.sliced_assignments(&roots, consts);
+        let (assigns, subst) = self.sliced_assignments(&roots, consts, true);
         let mut q = Query::new();
-        self.assert_sliced_tick(&mut q, &assigns, &subst, assume, env);
+        self.assert_sliced_tick(&mut q, &assigns, &subst, assume, env, true);
         q.assert(self.at_cycle(&bad.simplify(&subst), 0));
         SlicedProof {
             assignments: assigns.len(),
