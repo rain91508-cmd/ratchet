@@ -23,6 +23,17 @@ fn guide_sva_and_ltl_examples() {
 }
 
 #[test]
+fn guide_sysfn_examples() {
+    let sys = ratchet::sva! {
+        census(req, grant, count, busy);
+        edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
+        quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
+        arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+    };
+    assert_eq!(sys.len(), 3);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

@@ -10424,7 +10424,13 @@ impl SvaParser {
                 }
             }
         }
-        // $past/$rose/$fell/$stable
+        // Sampled-value system functions:
+        // $past(p), $rose/$fell/$stable/$changed(leaf),
+        // $onehot/$onehot0(leaf), $countones(leaf) cmp rhs.
+        // A leaf argument lowers to the exact SysFn node
+        // (full-value $stable, LSB $rose/$fell); a boolean
+        // -expression argument to $rose/$fell/$stable/
+        // $changed keeps the historical boolean desugaring.
         if self.eat_punct('$') {
             let fname = match self.next() {
                 Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
@@ -10435,6 +10441,173 @@ impl SvaParser {
             sub.sequences = self.sequences.clone();
             sub.specs = self.specs.clone();
             sub.spec_stack = self.spec_stack.clone();
+            // Pure leaf path? ident (.ident | [lit])*
+            fn leaf_path_toks(
+                toks: &[proc_macro2::TokenTree],
+            ) -> Option<(String, String)> {
+                let root = match toks.first() {
+                    Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                    _ => return None,
+                };
+                let mut leaf = root.clone();
+                let mut i = 1;
+                while i < toks.len() {
+                    match &toks[i] {
+                        proc_macro2::TokenTree::Punct(p) if p.as_char() == '.' => {
+                            match toks.get(i + 1) {
+                                Some(proc_macro2::TokenTree::Ident(id)) => {
+                                    leaf = format!("{leaf}.{}", id);
+                                    i += 2;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        proc_macro2::TokenTree::Group(g)
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Bracket =>
+                        {
+                            let inner: Vec<_> =
+                                g.stream().into_iter().collect();
+                            match inner.as_slice() {
+                                [proc_macro2::TokenTree::Literal(l)] => {
+                                    leaf = format!("{leaf}[{l}]");
+                                    i += 1;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Some((leaf, root))
+            }
+            let sysfn_kind = match fname.as_str() {
+                "rose" => Some(quote!(::ratchet_formal::prop::SysFn::Rose)),
+                "fell" => Some(quote!(::ratchet_formal::prop::SysFn::Fell)),
+                "stable" => Some(quote!(::ratchet_formal::prop::SysFn::Stable)),
+                "changed" => {
+                    Some(quote!(::ratchet_formal::prop::SysFn::Changed))
+                }
+                "onehot" => Some(quote!(::ratchet_formal::prop::SysFn::OneHot)),
+                "onehot0" => {
+                    Some(quote!(::ratchet_formal::prop::SysFn::OneHot0))
+                }
+                _ => None,
+            };
+            if sysfn_kind.is_some() || fname == "countones" {
+                if let Some((leaf, root)) = leaf_path_toks(&sub.toks) {
+                    if !self.census.is_empty() && !self.census.contains(&root) {
+                        return Err(self.err(format!(
+                            "sva!: leaf `{root}` is not in the declared census ({}) — unknown leaf",
+                            self.census.join(", ")
+                        )));
+                    }
+                    if let Some(kind) = sysfn_kind {
+                        let base = quote!(
+                            ::ratchet_formal::prop::Prop::SysFn(#kind, #leaf.to_string())
+                        );
+                        return self.maybe_repetition(base);
+                    }
+                    // $countones(leaf) [cmp (literal | leaf)]
+                    let op = if self.peek_punct('=') || self.peek_punct('!')
+                        || self.peek_punct('<') || self.peek_punct('>')
+                    {
+                        let first = match self.next() {
+                            Some(proc_macro2::TokenTree::Punct(p)) => p.as_char(),
+                            _ => unreachable!(),
+                        };
+                        let eq = self.eat_punct('=');
+                        match (first, eq) {
+                            ('=', true) => "==",
+                            ('!', true) => "!=",
+                            ('<', true) => "<=",
+                            ('<', false) => "<",
+                            ('>', true) => ">=",
+                            ('>', false) => ">",
+                            _ => {
+                                return Err(self.err(
+                                    "expected comparison after $countones(..) in sva! DSL"
+                                        .into(),
+                                ))
+                            }
+                        }
+                    } else {
+                        "!="
+                    };
+                    let rhs = if matches!(
+                        self.peek(),
+                        Some(proc_macro2::TokenTree::Literal(_))
+                    ) || self.peek_punct('-')
+                    {
+                        let v = self.int_lit()?;
+                        quote!(::ratchet_formal::prop::PropExpr::Const(#v))
+                    } else if matches!(
+                        self.peek(),
+                        Some(proc_macro2::TokenTree::Ident(_))
+                    ) {
+                        // Leaf-path RHS: consume ident (.ident|[lit])*
+                        let start = self.pos;
+                        self.pos += 1;
+                        loop {
+                            if self.peek_punct('.')
+                                && matches!(
+                                    self.toks.get(self.pos + 1),
+                                    Some(proc_macro2::TokenTree::Ident(_))
+                                )
+                            {
+                                self.pos += 2;
+                            } else if matches!(
+                                self.peek(),
+                                Some(proc_macro2::TokenTree::Group(g))
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Bracket
+                            ) {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let (leaf, root) =
+                            leaf_path_toks(&self.toks[start..self.pos])
+                                .ok_or_else(|| {
+                                    self.err(
+                                        "bad leaf path after $countones comparison in sva! DSL"
+                                            .into(),
+                                    )
+                                })?;
+                        if !self.census.is_empty()
+                            && !self.census.contains(&root)
+                        {
+                            return Err(self.err(format!(
+                                "sva!: leaf `{root}` is not in the declared census ({}) — unknown leaf",
+                                self.census.join(", ")
+                            )));
+                        }
+                        quote!(::ratchet_formal::prop::PropExpr::Leaf(
+                            #leaf.to_string()
+                        ))
+                    } else {
+                        quote!(::ratchet_formal::prop::PropExpr::Const(0))
+                    };
+                    let base = quote!(
+                        ::ratchet_formal::prop::Prop::ArithCmp {
+                            lhs: ::ratchet_formal::prop::PropExpr::CountOnes(
+                                #leaf.to_string()
+                            ),
+                            op: #op,
+                            rhs: #rhs,
+                        }
+                    );
+                    return self.maybe_repetition(base);
+                }
+                if fname == "onehot" || fname == "onehot0" || fname == "countones" {
+                    return Err(self.refused(&format!(
+                        "${fname} of a non-leaf expression (sampled-value bit functions take a census leaf)"
+                    )));
+                }
+                // $rose/$fell/$stable/$changed of a boolean
+                // expression: historical desugaring below.
+            }
             let inner = sub.prop()?;
             return Ok(match fname.as_str() {
                 "past" => quote!(::ratchet_formal::prop::Prop::Past(Box::new(#inner))),
@@ -10458,6 +10631,18 @@ impl SvaParser {
                         ::ratchet_formal::prop::Prop::Not(Box::new(
                             ::ratchet_formal::prop::Prop::Past(Box::new(#inner)),
                         )),
+                    ]),
+                ])),
+                "changed" => quote!(::ratchet_formal::prop::Prop::Or(vec![
+                    ::ratchet_formal::prop::Prop::And(vec![
+                        #inner.clone(),
+                        ::ratchet_formal::prop::Prop::Not(Box::new(
+                            ::ratchet_formal::prop::Prop::Past(Box::new(#inner.clone())),
+                        )),
+                    ]),
+                    ::ratchet_formal::prop::Prop::And(vec![
+                        ::ratchet_formal::prop::Prop::Not(Box::new(#inner.clone())),
+                        ::ratchet_formal::prop::Prop::Past(Box::new(#inner)),
                     ]),
                 ])),
                 other => {

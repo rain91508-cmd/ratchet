@@ -59,11 +59,39 @@ let props = ratchet::sva! {
 ```
 
 Bounded fragment: `|->` overlapping, `|=>` non-overlapping,
-`##n`, `##[lo:hi]`, sequences, `[*n]`, `$rose/$fell/$past`,
-`disable iff`, bounded until/eventually, in-block
+`##n`, `##[lo:hi]`, sequences, `[*n]`, `$past`,
+sampled-value system functions (below), `disable iff`,
+bounded until/eventually, in-block
 `spec name(params) = <prop>;` declarations, bounded
 `forall(i, lo..hi, pred)` unrolled. Assert = bad stays 0,
 cover = SAT hit, assume = per-cycle legality.
+
+Sampled-value system functions over a census leaf, exact
+IEEE 1800 semantics: `$rose(x)`/`$fell(x)` test the leaf's
+least significant bit against the previous cycle,
+`$stable(x)`/`$changed(x)` the full value (so
+`$stable(count)` fails on `2 -> 3`, where nonzero-ness is
+stable), `$onehot(x)`/`$onehot0(x)` exactly/at most one bit
+set, and `$countones(x)` as an arithmetic term in a
+comparison. History functions (`$rose`/`$fell`/`$stable`/
+`$changed`) are undecided at attempt cycle 0, like `$past`;
+bit functions decide immediately. Combinator forms
+`rose(x)`, `stable(x)`, `onehot(x)`, `countones(x) <= 1`
+lower to the identical AST. A boolean-expression argument
+to `$rose`/`$fell`/`$stable`/`$changed` keeps the boolean
+desugaring; bit functions refuse non-leaf arguments by
+name, and `$onehot`/`$countones` on an Int-sorted leaf
+refuse in SMT compilation (no width; Bool/BV leaves are
+exact in evaluator, SMT, monitor, and native SVA).
+
+```rust
+let sys = ratchet::sva! {
+    census(req, grant, count, busy);
+    edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
+    quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
+    arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+};
+```
 
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules

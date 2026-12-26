@@ -8,6 +8,14 @@
 //!   boolean: `&&`, `||`, `!`
 //!   temporal: `next(p)`, `delay(n, p)`, `delay_range(m, n, p)`,
 //!     `eventually(n, p)`, `until(a, b, n)`
+//!   sampled-value system functions over a census leaf:
+//!     `rose(x)` / `fell(x)` (LSB 0->1 / 1->0, SVA
+//!     `$rose`/`$fell`), `stable(x)` / `changed(x)`
+//!     (full value vs previous cycle, `$stable`/`$changed`),
+//!     `onehot(x)` / `onehot0(x)` (exactly / at most one
+//!     bit set), and `countones(x)` as an arithmetic term
+//!     (`$countones(x) <= 1`). History functions are
+//!     undecided at attempt cycle 0, like `$past`.
 //!   implication: `overlap(a, b)` (|->), `nonoverlap(a, b)` (|=>)
 //!   `disable_if(c, p)`, `always(p)` (bounded by the trace /
 //!     unroll depth)
@@ -54,6 +62,11 @@ pub enum PropExpr {
     Bin(&'static str, Box<PropExpr>, Box<PropExpr>),
     /// Signedness/width context: (signed, width).
     Typed(Box<PropExpr>, bool, u32),
+    /// `$countones(leaf)`: population count of the leaf's
+    /// bits (SVA returns a 32-bit integer; a typed context
+    /// resizes). Bool leaf counts 0/1; Int-sorted leaves
+    /// refuse by name in SMT compilation (no width).
+    CountOnes(String),
 }
 
 impl PropExpr {
@@ -64,6 +77,9 @@ impl PropExpr {
             }
             PropExpr::Const(_) => {}
             PropExpr::Neg(e) | PropExpr::Typed(e, ..) => e.leaves(out),
+            PropExpr::CountOnes(name) => {
+                out.insert(name.clone());
+            }
             PropExpr::Bin(_, a, b) => {
                 a.leaves(out);
                 b.leaves(out);
@@ -102,6 +118,10 @@ impl PropExpr {
             PropExpr::Const(v) => Some(Self::wrap(*v, ctx)),
             PropExpr::Neg(e) => Some(Self::wrap(-e.eval(row, ctx)?, ctx)),
             PropExpr::Typed(e, signed, w) => e.eval(row, Some((*signed, *w))),
+            PropExpr::CountOnes(name) => {
+                let v = *row.get(name)?;
+                Some(Self::wrap(v.count_ones() as i128, ctx))
+            }
             PropExpr::Bin(op, a, b) => {
                 let x = a.eval(row, ctx)?;
                 let y = b.eval(row, ctx)?;
@@ -126,6 +146,46 @@ impl PropExpr {
                 Some(Self::wrap(v, ctx))
             }
         }
+    }
+}
+
+/// Sampled-value system function over one census leaf
+/// (IEEE 1800 sampled value functions): `$rose`/`$fell`
+/// test the leaf's least significant bit against the
+/// previous cycle, `$stable`/`$changed` the full value,
+/// `$onehot`/`$onehot0` the current bit population.
+/// `$countones` is the arithmetic form
+/// (`PropExpr::CountOnes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysFn {
+    Rose,
+    Fell,
+    Stable,
+    Changed,
+    OneHot,
+    OneHot0,
+}
+
+impl SysFn {
+    /// SVA spelling, e.g. `$rose`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SysFn::Rose => "$rose",
+            SysFn::Fell => "$fell",
+            SysFn::Stable => "$stable",
+            SysFn::Changed => "$changed",
+            SysFn::OneHot => "$onehot",
+            SysFn::OneHot0 => "$onehot0",
+        }
+    }
+    /// History functions need the previous cycle: attempt
+    /// cycle 0 is undecided (evaluator) / refused (SMT
+    /// compile) / disabled (native SVA, monitor invalid).
+    pub fn needs_history(&self) -> bool {
+        matches!(
+            self,
+            SysFn::Rose | SysFn::Fell | SysFn::Stable | SysFn::Changed
+        )
     }
 }
 
@@ -174,6 +234,9 @@ pub enum Prop {
     /// $past(p): p at the previous cycle. Attempt cycles in
     /// BMC/monitor compilation must start at >= 1 when present.
     Past(Box<Prop>),
+    /// Sampled-value system function over a census leaf:
+    /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`.
+    SysFn(SysFn, String),
 }
 
 impl Prop {
@@ -183,6 +246,24 @@ impl Prop {
             op: "!=",
             value: 0,
         }
+    }
+    pub fn rose(name: &str) -> Prop {
+        Prop::SysFn(SysFn::Rose, name.into())
+    }
+    pub fn fell(name: &str) -> Prop {
+        Prop::SysFn(SysFn::Fell, name.into())
+    }
+    pub fn stable(name: &str) -> Prop {
+        Prop::SysFn(SysFn::Stable, name.into())
+    }
+    pub fn changed(name: &str) -> Prop {
+        Prop::SysFn(SysFn::Changed, name.into())
+    }
+    pub fn onehot(name: &str) -> Prop {
+        Prop::SysFn(SysFn::OneHot, name.into())
+    }
+    pub fn onehot0(name: &str) -> Prop {
+        Prop::SysFn(SysFn::OneHot0, name.into())
     }
     pub fn cmp(name: &str, op: &'static str, value: i128) -> Prop {
         Prop::Leaf {
@@ -199,6 +280,9 @@ impl Prop {
             Prop::ArithCmp { lhs, rhs, .. } => {
                 lhs.leaves(out);
                 rhs.leaves(out);
+            }
+            Prop::SysFn(_, name) => {
+                out.insert(name.clone());
             }
             Prop::Not(p)
             | Prop::Next(p)
@@ -225,7 +309,7 @@ impl Prop {
     /// property may inspect. `always` is unbounded (None).
     pub fn window(&self) -> Option<u32> {
         match self {
-            Prop::Leaf { .. } | Prop::ArithCmp { .. } => Some(0),
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => Some(0),
             Prop::Not(p) => p.window(),
             Prop::And(v) | Prop::Or(v) => {
                 let mut m = 0;
@@ -262,7 +346,7 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..) => true,
-            Prop::Leaf { .. } | Prop::ArithCmp { .. } => false,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
             | Prop::Next(p)
             | Prop::Delay(_, p)
@@ -396,6 +480,26 @@ impl Prop {
                 } else {
                     p.eval(rows, t - 1)
                 }
+            }
+            Prop::SysFn(kind, name) => {
+                let cur = *rows.get(t)?.get(name)?;
+                Some(match kind {
+                    SysFn::OneHot => cur.count_ones() == 1,
+                    SysFn::OneHot0 => cur.count_ones() <= 1,
+                    SysFn::Rose | SysFn::Fell | SysFn::Stable | SysFn::Changed => {
+                        if t == 0 {
+                            return None;
+                        }
+                        let prev = *rows.get(t - 1)?.get(name)?;
+                        match kind {
+                            SysFn::Rose => cur & 1 == 1 && prev & 1 == 0,
+                            SysFn::Fell => cur & 1 == 0 && prev & 1 == 1,
+                            SysFn::Stable => cur == prev,
+                            SysFn::Changed => cur != prev,
+                            _ => unreachable!(),
+                        }
+                    }
+                })
             }
             Prop::StrongEventually(p) => {
                 // F p on a finite trace: true once p holds,
@@ -616,6 +720,49 @@ impl Prop {
                 PropExpr::Typed(inner, signed, w) => {
                     compile_arith(inner, ts, t, Some((*signed, *w)))
                 }
+                PropExpr::CountOnes(name) => {
+                    let expr = ts
+                        .leaves
+                        .get(name)
+                        .map(|leaf| ts.at_cycle(leaf, t))
+                        .ok_or_else(|| {
+                            format!("property leaf `{name}` is not in the census")
+                        })?;
+                    // SVA $countones returns a 32-bit integer;
+                    // a typed context resizes (truncating sum,
+                    // matching the evaluator's wrap).
+                    let rw = ctx.map(|(_, w)| w).unwrap_or(32).max(1);
+                    let one = Expr::bv(1, rw);
+                    let zero = Expr::bv(0, rw);
+                    let sum = match expr.sort() {
+                        Sort::Bool => Expr::ite(expr, one, zero),
+                        Sort::Bv(w) => {
+                            let mut acc = zero.clone();
+                            for k in 0..w {
+                                let bit = Expr::Extract(
+                                    Box::new(expr.clone()),
+                                    k,
+                                    k,
+                                );
+                                acc = Expr::add(
+                                    acc,
+                                    Expr::ite(
+                                        Expr::eq(bit, Expr::bv(1, 1)),
+                                        one.clone(),
+                                        zero.clone(),
+                                    ),
+                                );
+                            }
+                            acc
+                        }
+                        Sort::Int => {
+                            return Err(format!(
+                                "$countones on Int-sorted leaf `{name}` has no width (named refusal; bit functions need a Bool/BV leaf)"
+                            ))
+                        }
+                    };
+                    Ok((sum, ctx.or(Some((false, rw)))))
+                }
                 PropExpr::Bin(op, a, b) => {
                     let (x, cx) = compile_arith(a, ts, t, ctx)?;
                     let (y, cy) = compile_arith(b, ts, t, ctx)?;
@@ -739,6 +886,77 @@ impl Prop {
                     return Err("$past at attempt cycle 0 has no history".into());
                 }
                 p.compile_inner(ts, t - 1, depth)?
+            }
+            Prop::SysFn(kind, name) => {
+                let cur = ts.at_cycle(&ts.leaves[name], t);
+                let lsb = |e: &Expr| -> Expr {
+                    match e.sort() {
+                        crate::smt::Sort::Bool => e.clone(),
+                        crate::smt::Sort::Bv(_) => Expr::eq(
+                            Expr::Extract(Box::new(e.clone()), 0, 0),
+                            Expr::bv(1, 1),
+                        ),
+                        // Int leaves are nonnegative count
+                        // projections; Euclidean mod 2 is the LSB.
+                        crate::smt::Sort::Int => {
+                            Expr::eq(Expr::urem(e.clone(), Expr::int(2)), Expr::int(1))
+                        }
+                    }
+                };
+                match kind {
+                    SysFn::OneHot | SysFn::OneHot0 => match cur.sort() {
+                        crate::smt::Sort::Bool => {
+                            if *kind == SysFn::OneHot {
+                                cur
+                            } else {
+                                Expr::Bool(true)
+                            }
+                        }
+                        crate::smt::Sort::Bv(w) => {
+                            let cleared = Expr::eq(
+                                Expr::bvand(
+                                    cur.clone(),
+                                    Expr::sub(cur.clone(), Expr::bv(1, w)),
+                                ),
+                                Expr::bv(0, w),
+                            );
+                            if *kind == SysFn::OneHot {
+                                Expr::and(vec![
+                                    Expr::eq(cur, Expr::bv(0, w)).not(),
+                                    cleared,
+                                ])
+                            } else {
+                                cleared
+                            }
+                        }
+                        crate::smt::Sort::Int => {
+                            return Err(format!(
+                                "{} on Int-sorted leaf `{name}` has no width (named refusal; bit functions need a Bool/BV leaf)",
+                                kind.name()
+                            ))
+                        }
+                    },
+                    SysFn::Rose | SysFn::Fell | SysFn::Stable | SysFn::Changed => {
+                        if t == 0 {
+                            return Err(format!(
+                                "{} at attempt cycle 0 has no history",
+                                kind.name()
+                            ));
+                        }
+                        let prev = ts.at_cycle(&ts.leaves[name], t - 1);
+                        match kind {
+                            SysFn::Rose => {
+                                Expr::and(vec![lsb(&cur), lsb(&prev).not()])
+                            }
+                            SysFn::Fell => {
+                                Expr::and(vec![lsb(&cur).not(), lsb(&prev)])
+                            }
+                            SysFn::Stable => Expr::eq(cur, prev),
+                            SysFn::Changed => Expr::eq(cur, prev).not(),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
             }
             Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
@@ -940,6 +1158,28 @@ fn parse_prop_inner(
                 "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
                 "s_until" => Ok(Prop::StrongUntil(prop_arg(0)?, prop_arg(1)?)),
                 "weak_until" => Ok(Prop::WeakUntil(prop_arg(0)?, prop_arg(1)?)),
+                "rose" | "fell" | "stable" | "changed" | "onehot" | "onehot0" => {
+                    if args.len() != 1 {
+                        return Err(format!(
+                            "{fname}(leaf) takes 1 argument, got {} (named refusal)",
+                            args.len()
+                        ));
+                    }
+                    let leaf = prop_leaf_path(args[0]).ok_or_else(|| {
+                        format!(
+                            "{fname} argument must be a census leaf path (named refusal; sampled-value functions take a leaf, not a temporal property)"
+                        )
+                    })?;
+                    let kind = match fname.as_str() {
+                        "rose" => SysFn::Rose,
+                        "fell" => SysFn::Fell,
+                        "stable" => SysFn::Stable,
+                        "changed" => SysFn::Changed,
+                        "onehot" => SysFn::OneHot,
+                        _ => SysFn::OneHot0,
+                    };
+                    Ok(Prop::SysFn(kind, leaf))
+                }
                 "forall" | "exists" => {
                     expand_prop_quantifier(fname.as_str(), &args, specs, spec_stack, guards)
                 }
@@ -1495,6 +1735,19 @@ fn parse_prop_expr(
                 }
                 _ => return Err("call form in property arithmetic".to_string()),
             };
+            if fname == "countones" {
+                if c.args.len() != 1 {
+                    return Err(format!(
+                        "countones(leaf) takes 1 argument, got {} (named refusal)",
+                        c.args.len()
+                    ));
+                }
+                let leaf = prop_leaf_path(&c.args[0]).ok_or_else(|| {
+                    "countones argument must be a census leaf path (named refusal)"
+                        .to_string()
+                })?;
+                return Ok(PropExpr::CountOnes(leaf));
+            }
             let Some(def) = specs.get(&fname) else {
                 return Err(format!(
                     "call `{fname}` in property arithmetic is not a #[spec] value helper (named refusal)"

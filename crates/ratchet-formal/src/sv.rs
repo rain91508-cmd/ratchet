@@ -841,6 +841,21 @@ fn arith_cmp_expr(
                 })?;
                 Ok((leaf_expr(name)?, b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
             }
+            PropExpr::CountOnes(name) => {
+                if !by_leaf.contains_key(name.as_str()) {
+                    return Err(format!(
+                        "leaf `{name}` has no binding (refused by name)"
+                    ));
+                }
+                // $countones is exact in both routes: the
+                // monitor evaluates it on the attempt-relative
+                // leaf value, native SVA on the sampled leaf.
+                Ok((
+                    format!("$countones({})", leaf_expr(name)?),
+                    ctx.map(|(_, w)| w).unwrap_or(32),
+                    false,
+                ))
+            }
             PropExpr::Const(v) => {
                 let w = ctx.map(|(_, w)| w).unwrap_or(64);
                 Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
@@ -891,6 +906,13 @@ pub struct Monitor {
 fn past_depth(prop: &Prop) -> u32 {
     match prop {
         Prop::Leaf { .. } | Prop::ArithCmp { .. } => 0,
+        Prop::SysFn(kind, _) => {
+            if kind.needs_history() {
+                1
+            } else {
+                0
+            }
+        }
         Prop::Past(p) => 1 + past_depth(p),
         Prop::Not(p)
         | Prop::Next(p)
@@ -1060,6 +1082,36 @@ pub fn emit_monitor(
                 prop_expr(p, d, by_leaf, leaf_at)?
             ),
             Prop::Past(p) => prop_expr(p, d - 1, by_leaf, leaf_at)?,
+            Prop::SysFn(kind, name) => {
+                use crate::prop::SysFn;
+                let b = by_leaf[name.as_str()];
+                let cur = leaf_at(name, d);
+                let lsb = |v: &str| -> String {
+                    if b.width <= 1 {
+                        v.to_string()
+                    } else {
+                        format!("{v}[0]")
+                    }
+                };
+                match kind {
+                    SysFn::Rose => {
+                        let prev = leaf_at(name, d - 1);
+                        format!("({} && !{})", lsb(&cur), lsb(&prev))
+                    }
+                    SysFn::Fell => {
+                        let prev = leaf_at(name, d - 1);
+                        format!("(!{} && {})", lsb(&cur), lsb(&prev))
+                    }
+                    SysFn::Stable => {
+                        format!("({cur} == {})", leaf_at(name, d - 1))
+                    }
+                    SysFn::Changed => {
+                        format!("({cur} != {})", leaf_at(name, d - 1))
+                    }
+                    SysFn::OneHot => format!("$onehot({cur})"),
+                    SysFn::OneHot0 => format!("$onehot0({cur})"),
+                }
+            }
             Prop::Always(p) => prop_expr(p, d, by_leaf, leaf_at)?,
             Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
@@ -1298,7 +1350,7 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
         PropExpr::Neg(inner) | PropExpr::Typed(inner, ..) => {
             sva_check_no_division(inner)
         }
-        PropExpr::Leaf(_) | PropExpr::Const(_) => Ok(()),
+        PropExpr::Leaf(_) | PropExpr::Const(_) | PropExpr::CountOnes(_) => Ok(()),
     }
 }
 
@@ -1356,6 +1408,18 @@ fn sva_bool_expr(
             } else {
                 format!("({})", parts.join(" || "))
             })
+        }
+        Prop::SysFn(kind, name) => {
+            if !by_leaf.contains_key(name.as_str()) {
+                return Err(format!(
+                    "native SVA: leaf `{name}` has no binding (refused by name)"
+                ));
+            }
+            Some(format!(
+                "{}({})",
+                kind.name(),
+                format!("leaf_{}", sanitize(name))
+            ))
         }
         Prop::Past(_) => {
             // Flatten $past($past(..)) to $past(expr, depth).
@@ -1582,7 +1646,7 @@ fn sva_translate(
                     .to_string(),
             )
         }
-        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::Past(_) => {
+        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::Past(_) | Prop::SysFn(..) => {
             unreachable!("boolean fragment handled above")
         }
     })
@@ -1606,7 +1670,7 @@ pub fn emit_native_sva(
     fn contains_always(prop: &Prop) -> bool {
         match prop {
             Prop::Always(_) => true,
-            Prop::Leaf { .. } | Prop::ArithCmp { .. } => false,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
             | Prop::Next(p)
             | Prop::Delay(_, p)
