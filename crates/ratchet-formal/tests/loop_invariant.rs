@@ -2,9 +2,11 @@
 //! `loop_invariant!(pred);` leading in a loop body emits
 //! entry + preservation obligations (class
 //! `loop-invariant`), discharged pair-required as their
-//! own contract leg; proven() requires them. Transition
-//! encoding is unstrengthened (no assumption cut), so
-//! simulator/encoder differential is unchanged.
+//! own contract leg; proven() requires them. Assumption
+//! cut: head facts are asserted in ensures / div-guard /
+//! never-panics / variant legs only after the invariant
+//! leg proves pair-required. Transition encoding and
+//! ts.obligations stay uncut (differential unchanged).
 
 use ratchet_formal::contract::{discharge_contract, leg_sat, leg_unsat};
 use ratchet_formal::{encode, solver_gate, EncodeConfig};
@@ -135,4 +137,81 @@ pub struct CountInvCL {{
         assert_eq!(next.get("x").copied(), Some(0));
         assert_eq!(violated.iter().any(|c| c == "loop-invariant"), expect_viol, "{violated:?}");
     }
+}
+
+fn src_ensures(inv: &str, ensures: &str) -> String {
+    format!(
+        "
+use ratchet::{{cl_component, cl_impl, loop_invariant, Pending}};
+#[cl_component(synth)]
+pub struct DrainCutCL {{
+    #[state] pub acc: u64,
+    #[pending] pub req: Pending<u64>,
+}}
+#[cl_impl] impl DrainCutCL {{
+    #[callee]
+    #[total]
+    #[requires(msg < 4)]
+    #[ensures({ensures})]
+    pub fn go(&mut self, msg: u64) {{
+        let mut a = 0u64;
+        for i in 0..4 {{
+            loop_invariant!({inv});
+            a += 1;
+        }}
+        let _ = msg;
+        self.acc = a;
+        self.req.set(a);
+    }}
+    #[commit] pub fn up(&mut self) {{
+        if self.req.valid() {{ self.req.consume(); }}
+    }}
+}}"
+    )
+}
+
+#[test]
+fn loop_invariant_cut_applied_after_proof() {
+    // Head facts recorded per action, shape ledgered, and
+    // never enter ts.obligations (C1/C3 stay uncut).
+    let s = src_ensures("a == i", "ok && post(self.acc) == 4");
+    let enc = encode(&[&s], &EncodeConfig::new("DrainCutCL")).expect("encode");
+    assert!(enc.ts.shapes.iter().any(|x| x == "loop-invariant-cut"), "{:?}", enc.ts.shapes);
+    let rec = enc.action_faults.iter().find(|r| r.base == "go").unwrap();
+    assert!(!rec.loop_inv_cuts.is_empty(), "cuts recorded");
+    assert!(rec.faults.iter().any(|(c, _)| c == "loop-invariant"));
+    // Differential: transition encoding identical to the
+    // unannotated component (cut is discharge-side only).
+    let plain = s.replace("            loop_invariant!(a == i);\n", "");
+    let enc_plain = encode(&[&plain], &EncodeConfig::new("DrainCutCL")).expect("encode plain");
+    assert_eq!(format!("{:?}", enc.ts.step), format!("{:?}", enc_plain.ts.step));
+    assert_eq!(format!("{:?}", enc.ts.next_state), format!("{:?}", enc_plain.ts.next_state));
+    assert_eq!(format!("{:?}", enc.ts.outputs), format!("{:?}", enc_plain.ts.outputs));
+    if !solver_gate("loop_invariant_cut_applied_after_proof") { return; }
+    let contract = enc.contracts.iter().find(|c| c.method == "go").unwrap().clone();
+    let proof = discharge_contract(&enc, &contract, None).expect("discharge");
+    println!("{} | {}", proof.verdict(), proof.summary());
+    assert!(proof.loop_invariant_proven(), "{}", proof.summary());
+    assert!(proof.loop_invariant_cut_applied, "{}", proof.summary());
+    assert!(proof.summary().contains("loop-invariant-cut"), "{}", proof.summary());
+    assert!(proof.proven(), "{}", proof.summary());
+}
+
+#[test]
+fn loop_invariant_cut_withheld_when_unproven() {
+    // Mutation: invariant a == i + 1 is false at entry.
+    // Blindly assuming its head facts would prove the
+    // false ensures acc == 5; the gate must withhold the
+    // cut, the invariant leg SATs, ensures SATs, and the
+    // verdict is not proven.
+    if !solver_gate("loop_invariant_cut_withheld_when_unproven") { return; }
+    let s = src_ensures("a == i + 1", "ok && post(self.acc) == 5");
+    let enc = encode(&[&s], &EncodeConfig::new("DrainCutCL")).expect("encode mutation");
+    let contract = enc.contracts.iter().find(|c| c.method == "go").unwrap().clone();
+    let proof = discharge_contract(&enc, &contract, None).expect("discharge mutation");
+    println!("{} | {}", proof.verdict(), proof.summary());
+    assert!(!proof.loop_invariant_proven(), "{}", proof.summary());
+    assert!(!proof.loop_invariant_cut_applied, "{}", proof.summary());
+    assert!(!proof.summary().contains("loop-invariant-cut"), "{}", proof.summary());
+    assert!(!proof.proven(), "{}", proof.summary());
 }

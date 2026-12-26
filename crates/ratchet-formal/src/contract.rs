@@ -409,6 +409,14 @@ pub struct ContractProof {
     /// alone. UNSAT pair-required = invariant established
     /// and preserved. Empty when no annotated loop.
     pub loop_invariant_legs: Vec<(String, Leg)>,
+    /// Assumption cut applied: loop-invariant head facts
+    /// (`iter_cond => invariant`) were asserted as
+    /// assumptions in ensures / div-guard / never-panics /
+    /// variant legs. Only ever true when the corresponding
+    /// entry+preservation leg proved pair-required first;
+    /// an unproven invariant assumes nothing, and the
+    /// summary names the cut whenever it was applied.
+    pub loop_invariant_cut_applied: bool,
     /// Variant text from the contract, or recovered from
     /// the loop census (helper-marked variant).
     pub total_variant: Option<String>,
@@ -593,6 +601,11 @@ impl ContractProof {
                     .join("; ")
             )
         };
+        let loop_cut = if self.loop_invariant_cut_applied {
+            " loop-invariant-cut"
+        } else {
+            ""
+        };
         let loops = if self.total {
             format!(
                 " total loops [{}]",
@@ -636,7 +649,7 @@ impl ContractProof {
         // Axiom listing is unconditional: every verdict
         // summary names its axiom dependencies, empty or not.
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loop_inv}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loop_inv}{loop_cut}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
@@ -750,6 +763,108 @@ pub fn discharge_contract_with_sites(
     };
     let mut not_run: Vec<String> = Vec::new();
     let ensures_assumed = contract.axiom.is_some();
+    // Loop-invariant legs first (assumption cut): entry +
+    // preservation discharge pair-required BEFORE any head
+    // fact is assumed anywhere. Only bases whose leg
+    // proves UNSAT may assert their `iter_cond =>
+    // invariant` cuts in the ensures / div-guard /
+    // never-panics / variant legs below; an unproven
+    // invariant assumes nothing. The leg context here is
+    // the never-panics context (own call legality
+    // excluded, site ensures assumed); the ensures /
+    // div-guard legs additionally require no sites, so a
+    // cut proved using a site contract never imports that
+    // dependency into the ensures leg.
+    let has_loop_inv = records.iter().any(|r| {
+        r.faults.iter().any(|(c, _)| c == "loop-invariant")
+    });
+    let mut loop_invariant_legs: Vec<(String, Leg)> = Vec::new();
+    let mut loop_census: Vec<String> = Vec::new();
+    let mut leg_records: Vec<&ActionFaults> = Vec::new();
+    let mut cut_proven_bases: Vec<String> = Vec::new();
+    let mut loop_invariant_cut_applied = false;
+    if contract.never_panics || contract.total || has_loop_inv {
+        leg_records = if summaries.is_empty() {
+            records.clone()
+        } else {
+            let mut v = Vec::new();
+            for summary in &summaries {
+                let rec = records
+                    .iter()
+                    .find(|r| r.base == summary.base)
+                    .ok_or_else(|| {
+                        format!(
+                            "contract {}: no action fault record for `{}` in encoding of {} (named refusal)",
+                            contract.name(),
+                            summary.base,
+                            enc.ts.name
+                        )
+                    })?;
+                v.push(*rec);
+            }
+            v
+        };
+        for rec in &leg_records {
+            for l in &rec.loops {
+                if contract.total && l.starts_with("unbounded:") {
+                    return Err(format!(
+                        "contract {}: #[total] body contains {l}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)",
+                        contract.name()
+                    ));
+                }
+                if !loop_census.contains(l) {
+                    loop_census.push(l.clone());
+                }
+            }
+        }
+        for rec in &leg_records {
+            let inv_bad: Vec<Expr> = rec
+                .faults
+                .iter()
+                .filter(|(c, _)| c == "loop-invariant")
+                .map(|(_, e)| e.clone())
+                .collect();
+            if inv_bad.is_empty() {
+                continue;
+            }
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            for site in sites {
+                q.define_all(&site.spec_defs);
+            }
+            unroll_tick_excluding(ts, &mut q, &rec.call_constraints);
+            inv_at(&mut q, 0);
+            if let Some(summary) = summaries.iter().find(|m| m.base == rec.base) {
+                let subst = callee_subst(summary, contract)?;
+                q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+                for other in &enc.methods {
+                    if other.called_input != summary.called_input {
+                        q.assert(
+                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
+                        );
+                    }
+                }
+                if contract.has_contract_predicate {
+                    q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+                    for g in &contract.requires_div_guards {
+                        q.assert(ts.at_cycle(&g.subst(&subst), 0));
+                    }
+                }
+            }
+            for site in sites {
+                q.assert(ts.at_cycle(&site.ensures_assumption, 0));
+            }
+            q.assert(ts.at_cycle(&Expr::or(inv_bad), 0));
+            let leg = check_both(&q);
+            if leg_unsat(&leg) && !rec.loop_inv_cuts.is_empty() {
+                cut_proven_bases.push(rec.base.clone());
+            }
+            loop_invariant_legs.push((
+                format!("{} loop-invariant", rec.base),
+                leg,
+            ));
+        }
+    }
     // Ensures legs: discharged, unless this is an axiom
     // contract (assumed, named not-run) or an action-only
     // totality marker (no predicate).
@@ -782,6 +897,14 @@ pub fn discharge_contract_with_sites(
             // by the caller at the site (or named residue).
             for g in &contract.requires_div_guards {
                 q.assert(ts.at_cycle(&g.subst(&subst), 0));
+            }
+            if sites.is_empty() && cut_proven_bases.contains(&summary.base) {
+                if let Some(rec) = records.iter().find(|r| r.base == summary.base) {
+                    for cut in &rec.loop_inv_cuts {
+                        q.assert(ts.at_cycle(cut, 0));
+                        loop_invariant_cut_applied = true;
+                    }
+                }
             }
             q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
             ensures_legs.push((summary.base.clone(), check_both(&q)));
@@ -819,6 +942,14 @@ pub fn discharge_contract_with_sites(
                 for rg in &contract.requires_div_guards {
                     q.assert(ts.at_cycle(&rg.subst(&subst), 0));
                 }
+                if sites.is_empty() && cut_proven_bases.contains(&summary.base) {
+                    if let Some(rec) = records.iter().find(|r| r.base == summary.base) {
+                        for cut in &rec.loop_inv_cuts {
+                            q.assert(ts.at_cycle(cut, 0));
+                            loop_invariant_cut_applied = true;
+                        }
+                    }
+                }
                 q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
                 div_guard_legs.push((
                     format!("{} guard{gi} {g}", summary.base),
@@ -838,47 +969,7 @@ pub fn discharge_contract_with_sites(
     // run unconditionally in the tick.
     let mut never_panics_legs = Vec::new();
     let mut variant_legs: Vec<(String, Leg)> = Vec::new();
-    let mut loop_invariant_legs: Vec<(String, Leg)> = Vec::new();
-    let mut loop_census: Vec<String> = Vec::new();
-    let has_loop_inv = records.iter().any(|r| {
-        r.faults.iter().any(|(c, _)| c == "loop-invariant")
-    });
     if contract.never_panics || contract.total || has_loop_inv {
-        // Records to discharge: one per callee summary, or
-        // every once/commit action of the method.
-        let leg_records: Vec<&ActionFaults> = if summaries.is_empty() {
-            records.clone()
-        } else {
-            let mut v = Vec::new();
-            for summary in &summaries {
-                let rec = records
-                    .iter()
-                    .find(|r| r.base == summary.base)
-                    .ok_or_else(|| {
-                        format!(
-                            "contract {}: no action fault record for `{}` in encoding of {} (named refusal)",
-                            contract.name(),
-                            summary.base,
-                            enc.ts.name
-                        )
-                    })?;
-                v.push(*rec);
-            }
-            v
-        };
-        for rec in &leg_records {
-            for l in &rec.loops {
-                if contract.total && l.starts_with("unbounded:") {
-                    return Err(format!(
-                        "contract {}: #[total] body contains {l}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)",
-                        contract.name()
-                    ));
-                }
-                if !loop_census.contains(l) {
-                    loop_census.push(l.clone());
-                }
-            }
-        }
         for rec in &leg_records {
             let mut q = Query::new();
             q.define_all(&contract.spec_defs);
@@ -907,6 +998,15 @@ pub fn discharge_contract_with_sites(
             for site in sites {
                 q.assert(ts.at_cycle(&site.ensures_assumption, 0));
             }
+            // Assumption cut: head facts asserted only
+            // because this action's entry+preservation leg
+            // already proved pair-required above.
+            if cut_proven_bases.contains(&rec.base) {
+                for cut in &rec.loop_inv_cuts {
+                    q.assert(ts.at_cycle(cut, 0));
+                    loop_invariant_cut_applied = true;
+                }
+            }
             // Termination-variant leg: same context, the
             // variant obligations alone, so the verdict
             // names decrease/bounded-below separately from
@@ -923,20 +1023,6 @@ pub fn discharge_contract_with_sites(
                 variant_legs.push((
                     format!("{} termination-variant", rec.base),
                     check_both(&vq),
-                ));
-            }
-            let inv_bad: Vec<Expr> = rec
-                .faults
-                .iter()
-                .filter(|(c, _)| c == "loop-invariant")
-                .map(|(_, e)| e.clone())
-                .collect();
-            if !inv_bad.is_empty() {
-                let mut iq = q.clone();
-                iq.assert(ts.at_cycle(&Expr::or(inv_bad), 0));
-                loop_invariant_legs.push((
-                    format!("{} loop-invariant", rec.base),
-                    check_both(&iq),
                 ));
             }
             // Variant obligations discharge in their own
@@ -1129,6 +1215,7 @@ pub fn discharge_contract_with_sites(
         never_panics_legs,
         variant_legs,
         loop_invariant_legs,
+        loop_invariant_cut_applied,
         total_variant,
         total: contract.total,
         loop_census,

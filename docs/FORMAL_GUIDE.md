@@ -193,10 +193,17 @@ preservation obligations, class `loop-invariant`,
 discharged pair-required as their own contract leg;
 `proven()` requires them, census records the invariant.
 Non-leading, outside-loop, and non-bool forms refuse by
-name. The transition encoding is not strengthened by
-the predicate (no assumption cut): the invariant is a
-proved obligation and a smaller separate leg, not a
-cone cut; loop-bound still must discharge.
+name. Assumption cut: entry+preservation legs discharge
+first, pair-required; only then are the per-iteration
+head facts (`iter_cond => pred`) asserted as assumptions
+in the ensures / div-guard / never-panics / variant legs
+(summary names `loop-invariant-cut`). An unproven
+invariant assumes nothing. The transition encoding and
+`ts.obligations` stay uncut, so C1/C3 discharge is
+unchanged; loop-bound still must discharge. Ensures /
+div-guard cuts additionally require no caller sites, so a
+cut proved using a site contract never imports that
+dependency into the ensures leg.
 `#[axiom]` is opt-in, listed
 unconditionally, never counts proven; corpus use is none,
 scan-asserted.
