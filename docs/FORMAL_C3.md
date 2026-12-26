@@ -1591,3 +1591,57 @@ separate Unknown-5 stream. Counts unchanged: proven 47,
 Unknown 5, prove-only 3, z3-only 4, harness-only 1,
 miter-refused 0, SV-emission-refused 0; total 60.
 Original tables unrewritten.
+
+## Addendum 2026-12-26 (Unknown-5 invariant strengthening)
+
+Strengthened boundary invariants for the five Unknowns
+in the unknowns harness (`invariant_for`), plus a
+slang `opt -fast` script (`sby_config_slang_fast`):
+constant folding across the DUT/reference boundary at
+lower frontend cost than full opt/prep, assertion set
+unchanged, mutant control under the same script.
+Boundary is post-ONCE, so clauses are over
+effective/conditional values: ExecuteCL effective
+countdown (`div_rem_next` if valid) against the riding
+packet's latency and op tag; MultiplierCL op-tag bound
+and unclaimed request; SeqPlruCL state/cur mask bounds
+with pending set bounds; SetAssocLruCL mask bounds
+plus transitive-tournament (total-order) reachable
+states, 24 of 64 per set, with pending set bounds;
+TopPipelineCL at the all-Halt corpus point (every
+occupied packet slot is the pc-0 Halt packet with
+latency 1, fetch issues at most that packet, execute
+never rides/flushes/drops, register file and retire
+log zero, depth-2 queue shapes). Gate
+`unknowns_c3_unknown5_invariant_gate`: init holds for
+all five (planted false conjunct fails init);
+per-clause step preservation sliced pair-required
+(env-gated `RATCHET_FORMAL_UNK5_INV=1`) proven for
+ExecuteCL, MultiplierCL, and TopPipelineCL (197
+clauses); SeqPlruCL/SetAssocLruCL state-bound clause
+z3 UNSAT, cvc5 Unknown at the 20 s sliced cap (helper
+unroll cone) -- the miter asserts the invariant
+thereafter in any case, so no clause silently
+strengthens a counted leg.
+
+**Verdicts** (prove-4, 60 s/engine cap, strengthened
+invariant): TopPipelineCL bitwuzla PASS 45.2 s under
+`opt -fast` (47.1 s full slang; lean-min and yosys
+scripts Unknown, depth-2 induction FAIL before the
+invariant is now Unknown lean-min / PASS bitwuzla
+slang), BMC-6 PASS 23.5 s, mutant FAIL 19.3 s;
+boolector/yices/z3/cvc5 Unknown at cap under every
+script tried, so TopPipelineCL is bitwuzla-only, not
+any-two proven. ExecuteCL, MultiplierCL, SeqPlruCL,
+SetAssocLruCL prove Unknown bitwuzla+boolector under
+lean-min, `opt -fast`, and full slang scripts; their
+cones remain solver/frontend-bound at cap (64-bit
+multiply/CLMUL, execute datapath, LRU helper unroll
+elaboration). No FAIL divergence.
+
+Coverage counts: proven 47, Unknown 4 (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only 3,
+z3-only 4, bitwuzla-only 1 (TopPipelineCL),
+harness-only 1, miter-refused 0, SV-emission-refused
+0, encode-refused 0; total 60. Original tables
+unrewritten.

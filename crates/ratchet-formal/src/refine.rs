@@ -149,6 +149,25 @@ pub fn sby_config_slang_min(top: &str, mode: &str, depth: u32, engine: &str) -> 
     )
 }
 
+/// Slang frontend with `opt -fast` instead of the full
+/// opt/prep pipeline: constant folding across the
+/// DUT/reference boundary (the slang script's win on
+/// invariant-strengthened miters) at a fraction of the
+/// frontend cost, leaving more of the 60 s/engine cap to
+/// the solver. Assertion/assumption set unchanged;
+/// differential control is the negated-`corr_io` mutant
+/// under the same script.
+pub fn sby_config_slang_fast(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nproc\nmemory -nomap\nopt -fast\nopt_clean\n\n[files]\ndesign.sv\n"
+    )
+}
+
 /// Miter SV spelled for the slang frontend, which does not
 /// know the yosys `$initstate` system name: the initial-state
 /// assumption gate becomes an init-1 flop cleared after the

@@ -529,20 +529,368 @@ fn packet_fifo_invariant() -> Expr {
     Expr::and(parts)
 }
 
+
+/// Unknown-5 strengthened boundary invariants
+/// (2026-12-26). Boundary is post-ONCE: pending and
+/// `Next` slots presented this tick ride to next tick's
+/// COMMIT, so clauses are over effective/conditional
+/// values, not slot invalidity. Component clauses are
+/// reachable-state facts at the corpus specialization,
+/// preserved under legal inputs with no fault obligation
+/// violated; the gate test below checks init and
+/// per-component step preservation sliced pair-required,
+/// and the miter asserts the invariant thereafter, so a
+/// non-inductive clause fails the prove leg rather than
+/// silently strengthening it.
+fn execute_invariant() -> Expr {
+    // Boundary is post-ONCE: `div_rem_next` may hold the
+    // value COMMIT applies next tick, so the relation is
+    // over the effective countdown. A consumed `cur` is
+    // the completing packet (effective countdown zero);
+    // an unconsumed riding packet has effective countdown
+    // at least one and below its latency (set from
+    // `latency - 1`, decremented while it rides).
+    let cur = Expr::bool_var("cur.valid");
+    let consumed = Expr::bool_var("cur.consumed");
+    let eff = Expr::ite(
+        Expr::bool_var("div_rem_next.valid"),
+        Expr::bv_var("div_rem_next.value", 32),
+        Expr::bv_var("div_rem", 32),
+    );
+    Expr::and(vec![
+        Expr::implies(
+            Expr::and(vec![cur.clone(), consumed.clone().not()]),
+            Expr::and(vec![
+                Expr::ule(Expr::bv(1, 32), eff.clone()),
+                Expr::ult(eff.clone(), Expr::bv_var("cur.payload.latency", 32)),
+                Expr::ult(Expr::bv_var("cur.payload.instr.op.tag", 8), Expr::bv(7, 8)),
+            ]),
+        ),
+        Expr::implies(
+            Expr::or(vec![cur.not(), consumed]),
+            Expr::eq(eff, Expr::bv(0, 32)),
+        ),
+    ])
+}
+
+fn multiplier_invariant() -> Expr {
+    Expr::and(vec![
+        // Presented in ONCE, consumed by COMMIT next tick;
+        // never claimed at the boundary.
+        Expr::bool_var("req.consumed").not(),
+        // Loaded only from a representable issue tag.
+        Expr::ult(Expr::bv_var("op_q.tag", 8), Expr::bv(8, 8)),
+        Expr::implies(
+            Expr::bool_var("req.valid"),
+            Expr::ult(Expr::bv_var("req.payload.op.tag", 8), Expr::bv(8, 8)),
+        ),
+    ])
+}
+
+/// TrueLRU WAYS=4 reachable packed states are exactly the
+/// transitive tournaments (total orders, 24 of 64): pair
+/// bit (i, j), i < j, set means j is more recent than i,
+/// and `lru_next` makes the touched way most recent,
+/// preserving transitivity for any touch value.
+fn lru_transitive(state: &str) -> Expr {
+    let bit = |i: u32| {
+        Expr::eq(
+            Expr::Extract(Box::new(Expr::bv_var(state, 32)), i, i),
+            Expr::bv(1, 1),
+        )
+    };
+    // Pair-bit indices (0,1)=0 (0,2)=1 (0,3)=2 (1,2)=3
+    // (1,3)=4 (2,3)=5; forbid both directed 3-cycles.
+    let mut parts = Vec::new();
+    for (ij, jk, ik) in [(0u32, 3u32, 1u32), (0, 4, 2), (1, 5, 2), (3, 5, 4)] {
+        parts.push(
+            Expr::and(vec![bit(ij), bit(jk), bit(ik).not()]).not(),
+        );
+        parts.push(
+            Expr::and(vec![bit(ij).not(), bit(jk).not(), bit(ik)]).not(),
+        );
+    }
+    Expr::and(parts)
+}
+
+fn seq_plru_invariant() -> Expr {
+    let mut parts: Vec<Expr> = (0..4)
+        .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(8, 32)))
+        .collect();
+    parts.push(Expr::ult(Expr::bv_var("cur_state", 32), Expr::bv(8, 32)));
+    // Presented in ONCE, consumed by COMMIT next tick;
+    // never claimed at the boundary.
+    for n in ["access_req", "update_req"] {
+        parts.push(Expr::bool_var(format!("{n}.consumed")).not());
+    }
+    parts.push(Expr::implies(
+        Expr::bool_var("access_req.valid"),
+        Expr::ult(Expr::bv_var("access_req.payload", 32), Expr::bv(4, 32)),
+    ));
+    parts.push(Expr::implies(
+        Expr::and(vec![
+            Expr::bool_var("update_req.valid"),
+            Expr::bool_var("update_req.payload.valid"),
+        ]),
+        Expr::ult(Expr::bv_var("update_req.payload.set", 32), Expr::bv(4, 32)),
+    ));
+    Expr::and(parts)
+}
+
+fn set_assoc_lru_invariant() -> Expr {
+    let mut parts = Vec::new();
+    for i in 0..2 {
+        parts.push(Expr::ult(
+            Expr::bv_var(format!("state[{i}]"), 32),
+            Expr::bv(64, 32),
+        ));
+        parts.push(lru_transitive(&format!("state[{i}]")));
+    }
+    // Presented in ONCE, consumed by COMMIT next tick;
+    // never claimed at the boundary.
+    parts.push(Expr::bool_var("access_req.consumed").not());
+    parts.push(Expr::implies(
+        Expr::bool_var("access_req.valid"),
+        Expr::ult(Expr::bv_var("access_req.payload.set", 32), Expr::bv(2, 32)),
+    ));
+    for lane in 0..3 {
+        parts.push(Expr::bool_var(format!("lane_req[{lane}].consumed")).not());
+        parts.push(Expr::implies(
+            Expr::and(vec![
+                Expr::bool_var(format!("lane_req[{lane}].valid")),
+                Expr::bool_var(format!("lane_req[{lane}].payload.is_some")),
+            ]),
+            Expr::ult(
+                Expr::bv_var(format!("lane_req[{lane}].payload.value.set"), 32),
+                Expr::bv(2, 32),
+            ),
+        ));
+    }
+    Expr::and(parts)
+}
+
+/// TopPipelineCL at the corpus point: fetch imem is the
+/// all-Halt literal, so every packet that can occupy a
+/// queue/held/cur slot is the pc-0 Halt packet with
+/// latency 1, execute never holds a multi-cycle packet,
+/// never flushes or drops, the register file stays zero,
+/// and the retire log stays zero. Fetch issues at most
+/// the pc-0 Halt before halting. Queue shape clauses
+/// mirror the standalone queue invariants at depth 2.
+fn top_pipeline_invariant() -> Expr {
+    let bv = |n: String, w: u32| Expr::bv_var(n, w);
+    let eq0 = |n: String, w: u32| Expr::eq(bv(n, w), Expr::bv(0, w));
+    let mut parts: Vec<Expr> = Vec::new();
+    // Packet shape under a guard (occupied / valid slot).
+    let packet = |parts: &mut Vec<Expr>, prefix: &str, guard: Expr, latency: bool| {
+        let mut clauses = vec![
+            eq0(format!("{prefix}.pc"), 32),
+            Expr::eq(bv(format!("{prefix}.instr.op.tag"), 8), Expr::bv(6, 8)),
+            eq0(format!("{prefix}.instr.rd"), 8),
+            eq0(format!("{prefix}.instr.rs1"), 8),
+            eq0(format!("{prefix}.instr.rs2"), 8),
+            eq0(format!("{prefix}.instr.imm"), 64),
+            eq0(format!("{prefix}.instr.target"), 32),
+            Expr::bool_var(format!("{prefix}.fresh")).not(),
+        ];
+        if latency {
+            clauses.push(Expr::eq(
+                bv(format!("{prefix}.latency"), 32),
+                Expr::bv(1, 32),
+            ));
+        }
+        parts.push(Expr::implies(guard, Expr::and(clauses)));
+    };
+    // Fetch: at most the pc-0 Halt issues before halting;
+    // no redirect is ever presented (Halt is not taken).
+    parts.push(Expr::ule(bv("fetch.pc".into(), 32), Expr::bv(1, 32)));
+    parts.push(Expr::implies(
+        Expr::eq(bv("fetch.pc".into(), 32), Expr::bv(1, 32)),
+        Expr::bool_var("fetch.halted"),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.halted").not(),
+        eq0("fetch.pc".into(), 32),
+    ));
+    parts.push(Expr::bool_var("fetch.need_fresh").not());
+    parts.push(Expr::bool_var("fetch.redir.valid").not());
+    parts.push(Expr::bool_var("fetch.redir.consumed").not());
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.pc_next.valid"),
+        Expr::ule(bv("fetch.pc_next.value".into(), 32), Expr::bv(1, 32)),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.halted_next.valid"),
+        Expr::bool_var("fetch.halted_next.value"),
+    ));
+    // Issuing the pc-0 Halt sets pc_next and halted_next
+    // together; no other path sets pc_next to 1.
+    parts.push(Expr::implies(
+        Expr::and(vec![
+            Expr::bool_var("fetch.pc_next.valid"),
+            Expr::eq(bv("fetch.pc_next.value".into(), 32), Expr::bv(1, 32)),
+        ]),
+        Expr::and(vec![
+            Expr::bool_var("fetch.halted_next.valid"),
+            Expr::bool_var("fetch.halted_next.value"),
+        ]),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.need_fresh_next.valid"),
+        Expr::bool_var("fetch.need_fresh_next.value").not(),
+    ));
+    // Queues at depth 2.
+    for q in ["fd_queue", "de_queue"] {
+        let count = bv(format!("{q}.count"), 32);
+        let head = bv(format!("{q}.head"), 32);
+        let tail = bv(format!("{q}.tail"), 32);
+        parts.push(Expr::ule(count.clone(), Expr::bv(2, 32)));
+        parts.push(Expr::ult(head.clone(), Expr::bv(2, 32)));
+        parts.push(Expr::ult(tail.clone(), Expr::bv(2, 32)));
+        parts.push(Expr::eq(
+            tail,
+            Expr::urem(Expr::add(head.clone(), count.clone()), Expr::bv(2, 32)),
+        ));
+        for n in ["push_req", "pop_req", "bypassed"] {
+            parts.push(Expr::bool_var(format!("{q}.{n}.consumed")).not());
+        }
+        // Pending-slot shape at depth 2: a pop rides a
+        // non-empty queue; a bypass push rides an empty
+        // queue with its push still pending; a normal
+        // queue push rides room or a pending pop, a bypass
+        // queue push rides room.
+        parts.push(Expr::implies(
+            Expr::bool_var(format!("{q}.pop_req.valid")),
+            Expr::ugt(count.clone(), Expr::bv(0, 32)),
+        ));
+        if q == "fd_queue" {
+            parts.push(Expr::implies(
+                Expr::bool_var("fd_queue.push_req.valid"),
+                Expr::ult(count.clone(), Expr::bv(2, 32)),
+            ));
+            parts.push(Expr::implies(
+                Expr::bool_var("fd_queue.bypassed.valid"),
+                Expr::and(vec![
+                    Expr::eq(count.clone(), Expr::bv(0, 32)),
+                    Expr::bool_var("fd_queue.push_req.valid"),
+                ]),
+            ));
+        } else {
+            parts.push(Expr::implies(
+                Expr::bool_var("de_queue.push_req.valid"),
+                Expr::or(vec![
+                    Expr::ult(count.clone(), Expr::bv(2, 32)),
+                    Expr::bool_var("de_queue.pop_req.valid"),
+                ]),
+            ));
+            // NormalQueueCL never sets `bypassed`.
+            parts.push(Expr::bool_var("de_queue.bypassed.valid").not());
+        }
+        for i in 0..2u128 {
+            // Occupied entries are initialized (Poison set
+            // on push, never cleared).
+            let off = Expr::urem(
+                Expr::sub(Expr::add(Expr::bv(i, 32), Expr::bv(2, 32)), head.clone()),
+                Expr::bv(2, 32),
+            );
+            parts.push(Expr::implies(
+                Expr::ult(off, count.clone()),
+                Expr::bool_var(format!("{q}.data.init[{i}]")),
+            ));
+        }
+    }
+    for i in 0..2 {
+        packet(
+            &mut parts,
+            &format!("fd_queue.data[{i}]"),
+            Expr::bool_var(format!("fd_queue.data.init[{i}]")),
+            false,
+        );
+        packet(
+            &mut parts,
+            &format!("de_queue.data[{i}]"),
+            Expr::bool_var(format!("de_queue.data.init[{i}]")),
+            true,
+        );
+    }
+    packet(
+        &mut parts,
+        "fd_queue.push_req.payload",
+        Expr::bool_var("fd_queue.push_req.valid"),
+        false,
+    );
+    packet(
+        &mut parts,
+        "de_queue.push_req.payload",
+        Expr::bool_var("de_queue.push_req.valid"),
+        true,
+    );
+    // Decode held packet.
+    packet(
+        &mut parts,
+        "decode.held.payload",
+        Expr::bool_var("decode.held.valid"),
+        true,
+    );
+    // Execute: latency-1 Halt only, register file zero.
+    parts.push(Expr::bool_var("execute.cur.valid").not());
+    parts.push(Expr::bool_var("execute.cur.consumed").not());
+    parts.push(eq0("execute.div_rem".into(), 32));
+    parts.push(Expr::bool_var("execute.flushing").not());
+    parts.push(eq0("execute.dropped".into(), 64));
+    for i in 0..8 {
+        parts.push(eq0(format!("execute.regs[{i}]"), 64));
+    }
+    parts.push(Expr::implies(
+        Expr::bool_var("execute.div_rem_next.valid"),
+        eq0("execute.div_rem_next.value".into(), 32),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("execute.flushing_next.valid"),
+        Expr::bool_var("execute.flushing_next.value").not(),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("execute.dropped_next.valid"),
+        eq0("execute.dropped_next.value".into(), 64),
+    ));
+    for i in 0..8 {
+        parts.push(Expr::implies(
+            Expr::bool_var("execute.regs_next.valid"),
+            eq0(format!("execute.regs_next.value[{i}]"), 64),
+        ));
+    }
+    packet(
+        &mut parts,
+        "execute.cur.payload",
+        Expr::bool_var("execute.cur.valid"),
+        true,
+    );
+    // Retire sink: request presented in ONCE, consumed
+    // by COMMIT next tick; log zero.
+    parts.push(Expr::bool_var("sink.req.consumed").not());
+    parts.push(Expr::implies(
+        Expr::bool_var("sink.req.valid"),
+        Expr::and(vec![
+            eq0("sink.req.payload.pc".into(), 32),
+            eq0("sink.req.payload.result".into(), 64),
+            Expr::bool_var("sink.req.payload.halt"),
+        ]),
+    ));
+    parts.push(Expr::ule(bv("sink.count".into(), 64), Expr::bv(64, 64)));
+    for i in 0..64 {
+        parts.push(eq0(format!("sink.log_pc[{i}]"), 32));
+        parts.push(eq0(format!("sink.log_result[{i}]"), 64));
+    }
+    Expr::and(parts)
+}
+
 fn invariant_for(name: &str) -> Option<Expr> {
     match name {
-        "SeqPlruCL" => {
-            let mut parts: Vec<Expr> = (0..4)
-                .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(8, 32)))
-                .collect();
-            parts.push(Expr::ult(Expr::bv_var("cur_state", 32), Expr::bv(8, 32)));
-            Some(Expr::and(parts))
-        }
-        "SetAssocLruCL" => Some(Expr::and(
-            (0..2)
-                .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(64, 32)))
-                .collect(),
-        )),
+        "SeqPlruCL" => Some(seq_plru_invariant()),
+        "SetAssocLruCL" => Some(set_assoc_lru_invariant()),
+        "ExecuteCL" => Some(execute_invariant()),
+        "MultiplierCL" => Some(multiplier_invariant()),
+        "TopPipelineCL" => Some(top_pipeline_invariant()),
         // Packed-state mask bounds, same class as the
         // SeqPlruCL/SetAssocLruCL wrappers: PseudoLruCL
         // WAYS=4 state is WAYS-1=3 bits, TrueLruCL WAYS=4
@@ -2672,6 +3020,135 @@ fn sby_run_slang_min(
     )
 }
 
+
+fn sby_run_slang_fast(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_fast", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangfast-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_fast(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+/// Unknown-5 strengthened invariant gate: init satisfies
+/// each invariant and one tick preserves it sliced
+/// pair-required under the auto-invariant, legality, no
+/// fault obligation, and the same enum-tag
+/// representability assumptions the miter packs on
+/// environment leaves. A planted false conjunct fails
+/// init, so the gate is not vacuous.
+#[test]
+fn unknowns_c3_unknown5_invariant_gate() {
+    if !solver_gate("unknowns_c3_unknown5_invariant_gate") {
+        return;
+    }
+    set_c1_cap();
+    let targets = std::env::var("RATCHET_FORMAL_UNK5_INV_TARGETS").unwrap_or_else(|_| {
+        "ExecuteCL,MultiplierCL,SeqPlruCL,SetAssocLruCL,TopPipelineCL".to_string()
+    });
+    for name in targets.split(',') {
+        let (enc, _) = corpus_enc(name);
+        let inv = invariant_for(name).unwrap_or_else(|| panic!("{name} invariant"));
+        assert_init_holds(name, &enc, &inv);
+        let env: Vec<Expr> = match name {
+            "ExecuteCL" => vec![Expr::ult(
+                Expr::bv_var("deq_in_site0_ret.instr.op.tag", 8),
+                Expr::bv(7, 8),
+            )],
+            "MultiplierCL" => vec![Expr::ult(
+                Expr::bv_var("issue_arg0.op.tag", 8),
+                Expr::bv(8, 8),
+            )],
+            _ => Vec::new(),
+        };
+        if std::env::var_os("RATCHET_FORMAL_UNK5_INV").is_none() {
+            println!("{name} invariant preservation skip (set RATCHET_FORMAL_UNK5_INV=1)");
+            continue;
+        }
+        // Per-clause preservation: whole-invariant goal
+        // cone is the tabled Unknown cone; each clause
+        // sliced against the full invariant assumption is
+        // the decomposition that discharges.
+        let clauses: Vec<Expr> = match &inv {
+            Expr::And(cs) => cs.clone(),
+            other => vec![other.clone()],
+        };
+        for (i, clause) in clauses.iter().enumerate() {
+            let p = enc.ts.prove_step_sliced(
+                &BTreeMap::new(),
+                &[inv_of(&enc), inv.clone()],
+                &env,
+                std::slice::from_ref(clause),
+            );
+            if std::env::var_os("RATCHET_FORMAL_UNK5_INV_PROBE").is_some() {
+                println!("{name} clause {i}: {}", p.summary());
+            } else {
+                assert_unsat(
+                    &format!("{name} strengthened invariant step clause {i}"),
+                    &p,
+                );
+            }
+        }
+    }
+    // Negative control: a false conjunct fails init.
+    let (enc, _) = corpus_enc("ExecuteCL");
+    let bad = Expr::and(vec![
+        invariant_for("ExecuteCL").unwrap(),
+        Expr::eq(Expr::bv_var("div_rem", 32), Expr::bv(1, 32)),
+    ]);
+    let init: BTreeMap<String, u128> = enc
+        .ts
+        .init
+        .iter()
+        .map(|(n, e)| (n.clone(), e.eval(&BTreeMap::new())))
+        .collect();
+    assert_eq!(bad.eval(&init), 0, "planted invariant must fail init");
+}
+
 /// Unknown-5 decomposition (2026-12-25): ExecuteCL,
 /// MultiplierCL, SeqPlruCL, SetAssocLruCL,
 /// TopPipelineCL under the lean slang script
@@ -2711,6 +3188,7 @@ fn unknowns_c3_unknown5() {
         match script.as_str() {
             "min" => sby_run_slang_min(tag, sv, top, mode, d, engine, 60),
             "slang" => sby_run_slang(tag, sv, top, mode, d, engine, 60),
+            "fast" => sby_run_slang_fast(tag, sv, top, mode, d, engine, 60),
             _ => sby_run(tag, sv, top, mode, d, engine, 60),
         }
     };
