@@ -452,3 +452,151 @@ fn probe_native_sva_expands_inline_rw_refuses() {
         .expect_err("rw bind must refuse");
     assert!(err.contains("rw probe"), "named rw refusal: {err}");
 }
+
+// ---------- hierarchy subcomponent probe contract ----------
+
+const SRC_HIERARCHY_PROBE: &str = r#"
+use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Next, Pending, Probe, Sim};
+
+#[cl_component]
+pub struct LeafCL {
+    #[state(default = 0)]
+    pub pc: u64,
+    #[next]
+    pub pc_next: Next<u64>,
+    #[pending(vis = bypass)]
+    pub redir: Pending<u64>,
+    pub base: u64,
+    #[probe(layer = "debug", expr = self.pc + self.base)]
+    pub pc_probe: Probe<u64>,
+    #[probe(layer = "debug", expr = self.pc_probe + 4)]
+    pub pc_probe_next: Probe<u64>,
+    #[probe(rw, layer = "debug", target = self.pc)]
+    pub pc_force: Probe<u64>,
+}
+impl LeafCL {
+    pub fn construct() -> Self { Self::cl_new(4096) }
+}
+#[cl_impl]
+impl LeafCL {
+    #[callee(vis = bypass)]
+    #[requires(self.pc_probe >= 4096 && self.pc_probe_next >= 4100)]
+    #[ensures(post(self.pc_probe) >= 4096 && post(self.pc_probe_next) >= 4100)]
+    pub fn redirect(&mut self, v: u64) { self.redir.set(v); }
+    #[once]
+    pub fn step(&mut self) {
+        if self.redir.valid() {
+            self.pc_next.set(self.redir.consume());
+        } else {
+            self.pc_next.set(self.pc + 4);
+        }
+    }
+}
+
+#[cl_component]
+pub struct TopProbeCL {
+    #[caller]
+    pub send: Caller<u64, ()>,
+    pub leaf: CompHandle<LeafCL>,
+}
+impl TopProbeCL {
+    pub fn construct(sim: &mut Sim) -> CompHandle<TopProbeCL> {
+        let leaf = sim.add(LeafCL::construct());
+        let top = sim.add(TopProbeCL::cl_new(leaf.clone()));
+        bind(&mut top.borrow_mut().send, &leaf, LeafCL::redirect_ref());
+        top
+    }
+}
+#[cl_impl]
+impl TopProbeCL {}
+"#;
+
+#[test]
+fn hierarchy_subcomponent_probe_contract_resolves() {
+    use ratchet_formal::contract::discharge_contract;
+    use ratchet_formal::solver_gate;
+    // Exact flattened config wins over the shared
+    // unqualified value (base=1 would break every bound).
+    let cfg = EncodeConfig::new("TopProbeCL")
+        .config_value("base", "1")
+        .config_value("leaf__base", "4096");
+    let enc = encode(&[SRC_HIERARCHY_PROBE], &cfg).expect("encode hierarchy probe");
+    // Differential: the shared unqualified spelling alone
+    // resolves to the identical census/contract.
+    let shared_cfg =
+        EncodeConfig::new("TopProbeCL").config_value("base", "4096");
+    let shared =
+        encode(&[SRC_HIERARCHY_PROBE], &shared_cfg).expect("encode shared config");
+    assert_eq!(shared.probe_leaves, enc.probe_leaves);
+    assert_eq!(shared.probe_layers, enc.probe_layers);
+    let shared_contract = shared
+        .contracts
+        .iter()
+        .find(|c| c.method == "leaf.redirect")
+        .expect("shared leaf contract");
+    let exact_contract = enc
+        .contracts
+        .iter()
+        .find(|c| c.method == "leaf.redirect")
+        .expect("exact leaf contract");
+    assert_eq!(shared_contract.requires, exact_contract.requires);
+    assert_eq!(shared_contract.ensures, exact_contract.ensures);
+    assert_eq!(enc.probe_leaves, vec!["leaf.pc_probe", "leaf.pc_probe_next"]);
+    let ledger: Vec<(&str, &str, bool)> = enc
+        .probe_layers
+        .iter()
+        .map(|p| (p.field.as_str(), p.layer.as_str(), p.rw))
+        .collect();
+    assert_eq!(
+        ledger,
+        vec![
+            ("leaf.pc_probe", "debug", false),
+            ("leaf.pc_probe_next", "debug", false),
+            ("leaf.pc_force", "debug", true),
+        ]
+    );
+    let leaf = &enc.ts.leaves["leaf.pc_probe_next"];
+    let env: std::collections::BTreeMap<String, u128> =
+        [("leaf.pc".to_string(), 8)].into_iter().collect();
+    assert_eq!(leaf.eval(&env), 4108);
+    let contract = enc
+        .contracts
+        .iter()
+        .find(|c| c.method == "leaf.redirect")
+        .expect("leaf redirect contract")
+        .clone();
+    let mut fv = std::collections::BTreeMap::new();
+    contract.requires.free_vars(&mut fv);
+    contract.ensures.free_vars(&mut fv);
+    assert!(
+        fv.keys().all(|k| !k.contains("pc_probe")),
+        "hierarchy probe substituted: {:?}",
+        fv.keys().collect::<Vec<_>>()
+    );
+    if solver_gate("hierarchy_subcomponent_probe_contract") {
+        let proof = discharge_contract(&enc, &contract, None).expect("discharge hierarchy");
+        assert!(proof.proven(), "hierarchy probe contract: {}", proof.summary());
+        let bad = SRC_HIERARCHY_PROBE.replace(
+            "post(self.pc_probe) >= 4096",
+            "post(self.pc_probe) > 8192",
+        );
+        let enc2 = encode(&[&bad], &cfg).expect("encode mutated hierarchy");
+        let c2 = enc2
+            .contracts
+            .iter()
+            .find(|c| c.method == "leaf.redirect")
+            .unwrap()
+            .clone();
+        let proof2 = discharge_contract(&enc2, &c2, None).expect("discharge mutated hierarchy");
+        assert!(!proof2.proven(), "mutated hierarchy must not prove: {}", proof2.summary());
+    }
+    let rw = SRC_HIERARCHY_PROBE.replace(
+        "#[requires(self.pc_probe >= 4096 && self.pc_probe_next >= 4100)]",
+        "#[requires(self.pc_force >= 0)]",
+    );
+    let err = match encode(&[&rw], &cfg) {
+        Ok(_) => panic!("hierarchy rw probe contract must refuse"),
+        Err(e) => e,
+    };
+    assert!(err.contains("rw probe"), "named hierarchy rw refusal: {err}");
+}

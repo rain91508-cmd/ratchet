@@ -229,10 +229,17 @@ preservation obligations, class `loop-invariant`,
 discharged pair-required as their own contract leg;
 `proven()` requires them, census records the invariant.
 Non-leading, outside-loop, and non-bool forms refuse by
-name. The transition encoding is not strengthened by
-the predicate (no assumption cut): the invariant is a
-proved obligation and a smaller separate leg, not a
-cone cut; loop-bound still must discharge.
+name. Assumption cut: entry+preservation legs discharge
+first, pair-required; only then are the per-iteration
+head facts (`iter_cond => pred`) asserted as assumptions
+in the ensures / div-guard / never-panics / variant legs
+(summary names `loop-invariant-cut`). An unproven
+invariant assumes nothing. The transition encoding and
+`ts.obligations` stay uncut, so C1/C3 discharge is
+unchanged; loop-bound still must discharge. Ensures /
+div-guard cuts additionally require no caller sites, so a
+cut proved using a site contract never imports that
+dependency into the ensures leg.
 `#[axiom]` is opt-in, listed
 unconditionally, never counts proven; corpus use is none,
 scan-asserted.
@@ -347,8 +354,16 @@ listed in `encoded.probe_leaves`. Contracts read it as
 concrete evaluator read the leaf by name, and native
 SVA/monitor binding expands the expression inline over
 the bound state leaves — the probe itself is not emitted
-to SV, so no probe signal needs to exist there. The probe
-expression must be in the contract fragment (state leaves,
+to SV, so no probe signal needs to exist there. In a
+hierarchy, a subcomponent contract still spells it
+`self.<probe>` / `post(self.<probe>)`; census resolution
+maps it to the flattened instance probe, whose boundary
+leaf is `<instance>.<probe>` (probe-of-probe included).
+Plain config fields read by the probe expression resolve
+the same way as in transition-system lowering: an exact
+flattened config value (`leaf__base`) wins over the shared
+unqualified value (`base`).
+The probe expression must be in the contract fragment (state leaves,
 config consts, arithmetic incl. `wrapping_add/sub/mul`,
 specs); composite probe types refuse by name. An `rw`
 probe has no derived leaf: force/release is a testbench
