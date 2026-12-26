@@ -168,6 +168,45 @@ pub fn sby_config_slang_fast(top: &str, mode: &str, depth: u32, engine: &str) ->
     )
 }
 
+/// Slang frontend with `opt -full` but no `prep`:
+/// full optimization across the DUT/reference boundary
+/// without the prep pipeline cost. Measured 2026-12-26
+/// on TopPipelineCL: boolector prove PASS where
+/// `opt -fast`, lean-min, and full slang (opt -full +
+/// prep) all Unknown at the 60 s/engine cap -- prep
+/// transforms hurt this cone, opt -full alone shrinks
+/// it enough for a second engine. Assertion/assumption
+/// set unchanged; differential control is the
+/// negated-`corr_io` mutant under the same script.
+pub fn sby_config_slang_optfull(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]
+mode {mode}
+depth {depth}
+
+[engines]
+smtbmc {engine}
+
+[script]
+read_slang --top {top} --empty-blackboxes {defines} design.sv
+hierarchy -top {top}
+flatten
+proc
+memory -nomap
+opt -full
+opt_clean
+
+[files]
+design.sv
+"
+    )
+}
+
 /// Miter SV spelled for the slang frontend, which does not
 /// know the yosys `$initstate` system name: the initial-state
 /// assumption gate becomes an init-1 flop cleared after the

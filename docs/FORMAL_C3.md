@@ -1645,3 +1645,27 @@ z3-only 4, bitwuzla-only 1 (TopPipelineCL),
 harness-only 1, miter-refused 0, SV-emission-refused
 0, encode-refused 0; total 60. Original tables
 unrewritten.
+
+## Addendum 2026-12-26 (TopPipelineCL second engine)
+
+TopPipelineCL second-engine attack: group slices
+(corr_io/corr_rnext/inv/auto_inv/corr_r) boolector
+Unknown at cap under `opt -fast` (hypothesis retained,
+cone does not shrink); depth-2 boolector/yices/z3/cvc5
+Unknown; abc pdr and aiger suprove timeout. Frontend
+is not the wall (read_slang + opt -fast 4.7 s). New
+script `sby_config_slang_optfull` (`opt -full`, no
+`prep`): prep transforms hurt this cone, opt -full
+alone shrinks it enough. Counted legs (prove-4,
+60 s/engine cap, strengthened invariant, harness
+`unknowns_c3_unknown5` script=optfull, load ~70):
+boolector PASS 55.7 s, bitwuzla PASS 46.9 s, BMC-6
+boolector PASS 23.6 s, negated-corr_io mutant FAIL
+18.2 s. TopPipelineCL is any-two proven.
+
+Coverage counts: proven 48, Unknown 4 (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only 3,
+z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
+unrewritten.
