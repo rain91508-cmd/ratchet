@@ -1,4 +1,5 @@
 use crate::codegen;
+use crate::hash::{FastMap, FastSet};
 use crate::codegen::CodegenOutput;
 use crate::layouts::{rust_type, LayoutPlan};
 use crate::model::{ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
@@ -18,13 +19,12 @@ fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
     }
 }
 
-fn fnv1a(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+
+/// Append a token stream without an intermediate String
+/// allocation (stub render writes ~19 MB of tokens).
+fn push_tokens(out: &mut String, ts: &TokenStream) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{ts}");
 }
 
 fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
@@ -79,8 +79,8 @@ fn touch_relink_sources(out_dir: &Path) {
     }
 }
 
-const MANIFEST_VERSION: u32 = 3;
-const STUB_MODULE_CACHE_VERSION: &str = "2";
+const MANIFEST_VERSION: u32 = 4;
+const STUB_MODULE_CACHE_VERSION: &str = "4";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -200,9 +200,9 @@ fn model_shape_hash(model: &Model) -> u64 {
         }
     }
     for f in &model.plain_fns {
-        let _ = write!(s, "F{};", f.sig.ident);
+        let _ = write!(s, "F{};", f);
     }
-    fnv1a(&s)
+    crate::hash::fast_hash_str(&s)
 }
 
 fn cg_helper_hash(cg: &CodegenOutput) -> u64 {
@@ -223,54 +223,140 @@ fn cg_helper_hash(cg: &CodegenOutput) -> u64 {
         s.push_str(i);
         s.push('|');
     }
-    fnv1a(&s)
+    crate::hash::fast_hash_str(&s)
 }
 
-fn module_source_hash(model: &Model, path: &[String], include_children: bool) -> u64 {
-    let mut s = String::new();
-    s.push_str(&path.join("::"));
-    s.push('|');
-    for (p, item) in &model.module_items {
-        let matches = if include_children {
-            p.starts_with(path)
-        } else {
-            p == path
-        };
-        if matches {
-            s.push_str(&quote!(#item).to_string());
-            s.push('\n');
+/// Precomputed module tree index: children, item indices,
+/// per-module source hashes, and components by module, all
+/// in one pass. Previously every module re-scanned all
+/// module_items (children, own items, source hash, cl_pure
+/// check) and dispatch generation re-scanned all
+/// components per module: O(modules x items).
+struct ModuleIndex {
+    children: FastMap<Vec<String>, Vec<String>>,
+    items: FastMap<Vec<String>, Vec<usize>>,
+    source_hash: FastMap<Vec<String>, u64>,
+    subtree_hash: FastMap<Vec<String>, u64>,
+    has_cl_pure_impl: FastSet<Vec<String>>,
+    struct_item_names: FastSet<String>,
+    comps_by_module: FastMap<Vec<String>, Vec<String>>,
+}
+
+impl ModuleIndex {
+    fn build(model: &Model) -> Self {
+        let mut children: FastMap<Vec<String>, Vec<String>> = FastMap::default();
+        let mut items: FastMap<Vec<String>, Vec<usize>> = FastMap::default();
+        let mut hashers: FastMap<Vec<String>, crate::hash::FastHasher> = FastMap::default();
+        let mut has_cl_pure_impl: FastSet<Vec<String>> = FastSet::default();
+        let mut struct_item_names: FastSet<String> = FastSet::default();
+        let mut scratch = String::new();
+        for (idx, (path, item)) in model.module_items.iter().enumerate() {
+            items.entry(path.clone()).or_default().push(idx);
+            for depth in 0..path.len() {
+                let parent = path[..depth].to_vec();
+                let child = &path[depth];
+                let entry = children.entry(parent).or_default();
+                if !entry.contains(child) {
+                    entry.push(child.clone());
+                }
+            }
+            let h = hashers.entry(path.clone()).or_default();
+            hash_tokens_of(h, item, &mut scratch);
+            if matches!(item, syn::Item::Impl(_)) && item_has_attr(item, "cl_pure") {
+                has_cl_pure_impl.insert(path.clone());
+            }
+            if let syn::Item::Struct(s) = item {
+                struct_item_names.insert(s.ident.to_string());
+            }
+        }
+        // Modules with no direct items still need entries.
+        let mut all_paths: Vec<Vec<String>> = children.keys().cloned().collect();
+        all_paths.push(Vec::new());
+        for (parent, cs) in &children {
+            for c in cs {
+                let mut cp = parent.clone();
+                cp.push(c.clone());
+                all_paths.push(cp);
+            }
+        }
+        let source_hash: FastMap<Vec<String>, u64> = hashers
+            .into_iter()
+            .map(|(p, h)| (p, h.finish()))
+            .collect();
+        fn subtree(
+            path: &[String],
+            children: &FastMap<Vec<String>, Vec<String>>,
+            source_hash: &FastMap<Vec<String>, u64>,
+            memo: &mut FastMap<Vec<String>, u64>,
+        ) -> u64 {
+            if let Some(v) = memo.get(path) {
+                return *v;
+            }
+            let mut h = crate::hash::FastHasher::new();
+            for seg in path {
+                h.write_str(seg);
+            }
+            h.write_u64(source_hash.get(path).copied().unwrap_or(0));
+            if let Some(cs) = children.get(path) {
+                for c in cs {
+                    let mut cp = path.to_vec();
+                    cp.push(c.clone());
+                    h.write_u64(subtree(&cp, children, source_hash, memo));
+                }
+            }
+            let v = h.finish();
+            memo.insert(path.to_vec(), v);
+            v
+        }
+        let mut subtree_hash: FastMap<Vec<String>, u64> = FastMap::default();
+        for p in &all_paths {
+            subtree(p, &children, &source_hash, &mut subtree_hash);
+        }
+        let mut comps_by_module: FastMap<Vec<String>, Vec<String>> = FastMap::default();
+        for comp in model.components.values() {
+            comps_by_module
+                .entry(comp.module_path.clone())
+                .or_default()
+                .push(comp.name.clone());
+        }
+        ModuleIndex {
+            children,
+            items,
+            source_hash,
+            subtree_hash,
+            has_cl_pure_impl,
+            struct_item_names,
+            comps_by_module,
         }
     }
-    fnv1a(&s)
+
+    fn children_of(&self, path: &[String]) -> &[String] {
+        self.children.get(path).map(|v| v.as_slice()).unwrap_or(&[])
+    }
 }
 
 fn module_cache_key(
-    model: &Model,
+    index: &ModuleIndex,
     path: &[String],
     model_hash: u64,
     cg_hash: u64,
     pure: bool,
 ) -> u64 {
-    let mut s = format!(
-        "{}|{}|{:016x}|",
-        STUB_MODULE_CACHE_VERSION,
-        path.join("::"),
-        model_hash
-    );
-    let uses_cg = pure
-        || model.module_items.iter().any(|(p, item)| {
-            p == path
-                && matches!(item, syn::Item::Impl(_))
-                && item_has_attr(item, "cl_pure")
-        });
-    if uses_cg {
-        s.push_str(&format!("{:016x}|", cg_hash));
+    let mut h = crate::hash::FastHasher::new();
+    h.write_str(STUB_MODULE_CACHE_VERSION);
+    for seg in path {
+        h.write_str(seg);
     }
-    s.push_str(&format!(
-        "{:016x}",
-        module_source_hash(model, path, pure)
-    ));
-    fnv1a(&s)
+    h.write_u64(model_hash);
+    if pure || index.has_cl_pure_impl.contains(path) {
+        h.write_u64(cg_hash);
+    }
+    h.write_u64(if pure {
+        index.subtree_hash.get(path).copied().unwrap_or(0)
+    } else {
+        index.source_hash.get(path).copied().unwrap_or(0)
+    });
+    h.finish()
 }
 
 fn module_cache_path(cache_dir: &Path, path: &[String]) -> std::path::PathBuf {
@@ -313,17 +399,9 @@ struct SourceManifest {
     objects: Vec<(String, u64)>,
 }
 
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in bytes {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
 
 fn file_hash(path: &Path) -> Option<u64> {
-    std::fs::read(path).ok().map(|b| hash_bytes(&b))
+    std::fs::read(path).ok().map(|b| crate::hash::fast_hash(&b))
 }
 
 fn canonical_string(path: &Path) -> String {
@@ -665,12 +743,9 @@ fn generics_no_defaults(g: &syn::Generics) -> syn::Generics {
     g
 }
 
-fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<String, String> {
+fn dispatch_traits_source(model: &Model, comps: &[String]) -> Result<String, String> {
     let mut out = String::new();
-    for comp in model.components.values() {
-        if comp.module_path != module_path {
-            continue;
-        }
+    for comp in comps.iter().filter_map(|n| model.components.get(n)) {
         if !comp.is_generic
             || !model
                 .instantiations
@@ -701,7 +776,7 @@ fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<Strin
                 #(#methods)*
             }
         };
-        out.push_str(&tokens.to_string());
+        push_tokens(&mut out, &tokens);
         out.push_str("\n\n");
     }
     Ok(out)
@@ -795,19 +870,16 @@ fn dispatch_lookup_source(model: &Model, cg: &codegen::CodegenOutput) -> Result<
                     #body
                 }
             };
-            out.push_str(&tokens.to_string());
+            push_tokens(&mut out, &tokens);
             out.push_str("\n\n");
         }
     }
     Ok(out)
 }
 
-fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Result<String, String> {
+fn dispatch_blanket_impls_source(model: &Model, comps: &[String]) -> Result<String, String> {
     let mut out = String::new();
-    for comp in model.components.values() {
-        if comp.module_path != module_path {
-            continue;
-        }
+    for comp in comps.iter().filter_map(|n| model.components.get(n)) {
         if !comp.is_generic {
             continue;
         }
@@ -902,7 +974,7 @@ fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Resul
                 #(#methods)*
             }
         };
-        out.push_str(&tokens.to_string());
+        push_tokens(&mut out, &tokens);
         out.push_str("\n\n");
     }
     Ok(out)
@@ -1194,7 +1266,7 @@ fn ty_has_param(ty: &Ty) -> bool {
 
 fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
-    let mut emitted_consts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut emitted_consts: FastSet<String> = FastSet::default();
     for (name, _c) in &model.const_items {
         let name = name.clone();
         if !emitted_consts.insert(name.clone()) {
@@ -1939,7 +2011,7 @@ fn model_has_name(model: &Model, name: &str) -> bool {
         || model.components.contains_key(name)
         || model.consts.contains_key(name)
         || model.helper_fns.contains_key(name)
-        || model.plain_fns.iter().any(|f| f.sig.ident == name)
+        || model.plain_fns.iter().any(|f| f == name)
 }
 
 fn ty_has_missing(model: &Model, ty: &Ty) -> bool {
@@ -1979,6 +2051,7 @@ fn emit_source_item(
     model: &Model,
     out: &mut String,
     cg: &codegen::CodegenOutput,
+    index: &ModuleIndex,
 ) -> Result<(), String> {
     match item {
         syn::Item::Struct(s) if item_has_attr(item, "cl_component") => {
@@ -2033,34 +2106,34 @@ fn emit_source_item(
             } else {
                 expanded
             };
-            out.push_str(&patched.to_string());
+            push_tokens(out, &patched);
             out.push_str("\n\n");
         }
         syn::Item::Struct(s) => {
             let mut s2 = s.clone();
             let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
-            out.push_str(&s2.to_token_stream().to_string());
+            push_tokens(out, &s2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
                 let mut di: syn::DeriveInput = syn::parse_quote!(#s);
                 di.attrs.clear();
                 let trace = ratchet_derive::expand_trace_derive(&di)
                     .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))?;
-                out.push_str(&trace.to_string());
+                push_tokens(out, &trace);
                 out.push_str("\n\n");
             }
         }
         syn::Item::Enum(e) => {
             let mut e2 = e.clone();
             let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
-            out.push_str(&e2.to_token_stream().to_string());
+            push_tokens(out, &e2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
                 let mut di: syn::DeriveInput = syn::parse_quote!(#e);
                 di.attrs.clear();
                 let trace = ratchet_derive::expand_trace_derive(&di)
                     .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))?;
-                out.push_str(&trace.to_string());
+                push_tokens(out, &trace);
                 out.push_str("\n\n");
             }
         }
@@ -2103,7 +2176,7 @@ fn emit_source_item(
             } else {
                 expanded
             };
-            out.push_str(&patched.to_string());
+            push_tokens(out, &patched);
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) if item_has_attr(item, "cl_pure") => {
@@ -2121,7 +2194,7 @@ fn emit_source_item(
             if let Some(tname) = tname {
                 patch_pure_impl(&mut em, &tname, cg);
             }
-            out.push_str(&em.to_token_stream().to_string());
+            push_tokens(out, &em.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) => {
@@ -2130,9 +2203,7 @@ fn emit_source_item(
                 if let syn::Type::Path(tp) = &*imp.self_ty {
                     if let Some(seg) = tp.path.segments.last() {
                         let n = seg.ident.to_string();
-                        let has_struct_item = model.module_items.iter().any(|(_, it)| {
-                            matches!(it, syn::Item::Struct(s) if s.ident == n)
-                        });
+                        let has_struct_item = index.struct_item_names.contains(&n);
                         if !model.structs.contains_key(&n) && !has_struct_item {
                             return Ok(());
                         }
@@ -2145,17 +2216,17 @@ fn emit_source_item(
                     }
                 }
             }
-            out.push_str(&patched.to_token_stream().to_string());
+            push_tokens(out, &patched.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) if item_has_attr(item, "spec") => {
             let expanded = ratchet_derive::expand_spec_item(f.to_token_stream())
                 .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))?;
-            out.push_str(&expanded.to_string());
+            push_tokens(out, &expanded);
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) => {
-            out.push_str(&f.to_token_stream().to_string());
+            push_tokens(out, &f.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) if item_has_attr(item, "cl_interface") => {
@@ -2163,28 +2234,28 @@ fn emit_source_item(
             t2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_interface").unwrap_or(false));
             let expanded = ratchet_derive::expand_interface_item(t2.to_token_stream())
                 .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))?;
-            out.push_str(&expanded.to_string());
+            push_tokens(out, &expanded);
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) => {
-            out.push_str(&t.to_token_stream().to_string());
+            push_tokens(out, &t.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Const(c) => {
-            out.push_str(&c.to_token_stream().to_string());
+            push_tokens(out, &c.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Type(t) => {
-            out.push_str(&t.to_token_stream().to_string());
+            push_tokens(out, &t.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Use(u) => {
-            out.push_str(&u.to_token_stream().to_string());
+            push_tokens(out, &u.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Mod(m) => {
             if m.content.is_some() {
-                out.push_str(&m.to_token_stream().to_string());
+                push_tokens(out, &m.to_token_stream());
                 out.push_str("\n\n");
             }
         }
@@ -2656,27 +2727,18 @@ fn patch_pure_module(
     }
 }
 
-fn build_module_item(path: &[String], model: &Model) -> syn::ItemMod {
+fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> syn::ItemMod {
     let name = syn::Ident::new(path.last().map(|s| s.as_str()).unwrap_or("root"), proc_macro2::Span::call_site());
     let mut items: Vec<syn::Item> = Vec::new();
-    for (p, it) in &model.module_items {
-        if p == path {
-            items.push(it.clone());
+    if let Some(idxs) = index.items.get(path) {
+        for &i in idxs {
+            items.push(model.module_items[i].1.clone());
         }
     }
-    let mut children: Vec<String> = Vec::new();
-    for (p, _) in &model.module_items {
-        if p.len() > path.len() && p.starts_with(path) {
-            let c = p[path.len()].clone();
-            if !children.contains(&c) {
-                children.push(c);
-            }
-        }
-    }
-    for c in children {
+    for c in index.children_of(path) {
         let mut cp = path.to_vec();
-        cp.push(c);
-        items.push(syn::Item::Mod(build_module_item(&cp, model)));
+        cp.push(c.clone());
+        items.push(syn::Item::Mod(build_module_item(&cp, model, index)));
     }
     syn::ItemMod {
         attrs: Vec::new(),
@@ -2823,24 +2885,19 @@ fn emit_module_tree(
     cache_dir: &Path,
     model_hash: u64,
     cg_hash: u64,
+    index: &ModuleIndex,
 ) -> Result<(), String> {
-    let mut children: Vec<String> = Vec::new();
-    for (p, _) in &model.module_items {
-        if p.len() > path.len() && p.starts_with(path) {
-            let c = p[path.len()].clone();
-            if !children.contains(&c) {
-                children.push(c);
-            }
-        }
-    }
-    let key = module_cache_key(model, path, model_hash, cg_hash, false);
+    let children: Vec<String> = index.children_of(path).to_vec();
+    let key = module_cache_key(index, path, model_hash, cg_hash, false);
     let cache_path = module_cache_path(cache_dir, path);
     let own = if let Some(cached) = read_module_cache(&cache_path, key) {
         cached
     } else {
         let mut own = String::new();
-        for (p, item) in &model.module_items {
-            if p == path {
+        let own_idxs: &[usize] = index.items.get(path).map(|v| v.as_slice()).unwrap_or(&[]);
+        for &idx in own_idxs {
+            let item = &model.module_items[idx].1;
+            {
                 if path.is_empty() {
                     if let syn::Item::Use(u) = item {
                         let first = match &u.tree {
@@ -2875,16 +2932,21 @@ fn emit_module_tree(
                     }
                 }
                 if path.is_empty() {
-                    emit_source_item(item, model, &mut own, cg)?;
+                    emit_source_item(item, model, &mut own, cg, index)?;
                 } else {
                     let mut it = item.clone();
                     widen_item_vis(&mut it);
-                    emit_source_item(&it, model, &mut own, cg)?;
+                    emit_source_item(&it, model, &mut own, cg, index)?;
                 }
             }
         }
-        own.push_str(&dispatch_traits_source(model, path)?);
-        own.push_str(&dispatch_blanket_impls_source(model, path)?);
+        let comps: &[String] = index
+            .comps_by_module
+            .get(path)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        own.push_str(&dispatch_traits_source(model, comps)?);
+        own.push_str(&dispatch_blanket_impls_source(model, comps)?);
         write_module_cache(&cache_path, key, &own)?;
         own
     };
@@ -2893,26 +2955,27 @@ fn emit_module_tree(
         let mut cp = path.to_vec();
         cp.push(c.clone());
         if model.pure_paths.contains(&cp) {
-            let key = module_cache_key(model, &cp, model_hash, cg_hash, true);
+            let key = module_cache_key(index, &cp, model_hash, cg_hash, true);
             let cache_path = module_cache_path(cache_dir, &cp);
             let text = if let Some(cached) = read_module_cache(&cache_path, key) {
                 cached
             } else {
-                let m = build_module_item(&cp, model);
+                let m = build_module_item(&cp, model, index);
                 let expanded = ratchet_derive::expand_pure(&m)
                     .map_err(|e| format!("expand_pure {c}: {e}"))?;
                 let mut em: syn::ItemMod = syn::parse2(expanded)
                     .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
                 patch_pure_module(&mut em, &cp, model, cg);
                 widen_module_vis(&mut em);
-                let text = format!("{}\n\n", em.to_token_stream().to_string());
+                let mut text = em.to_token_stream().to_string();
+                text.push_str("\n\n");
                 write_module_cache(&cache_path, key, &text)?;
                 text
             };
             out.push_str(&text);
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
-            emit_module_tree(model, &cp, out, cg, cache_dir, model_hash, cg_hash)?;
+            emit_module_tree(model, &cp, out, cg, cache_dir, model_hash, cg_hash, index)?;
             out.push_str("}\n\n");
         }
     }
@@ -2925,7 +2988,9 @@ pub fn emit_stub(
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
 ) -> Result<String, String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(
+        (model.module_items.len() * 4096).clamp(1 << 16, 32 << 20),
+    );
     out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
     let has_plain_methods = model
         .plain_methods
@@ -2943,7 +3008,8 @@ pub fn emit_stub(
     let model_hash = model_shape_hash(model);
     let cg_hash = cg_helper_hash(cg);
     let t = Instant::now();
-    emit_module_tree(model, &[], &mut out, cg, cache_dir, model_hash, cg_hash)?;
+    let index = ModuleIndex::build(model);
+    emit_module_tree(model, &[], &mut out, cg, cache_dir, model_hash, cg_hash, &index)?;
     if timing {
         eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
     }
@@ -3304,7 +3370,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
             }
             "hashmap_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::new()); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::FastMap::default()); }}\n}}\n\n"
                 ));
             }
             "vec_len_data" => {
@@ -3548,6 +3614,319 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     s
 }
 
+/// Stub signature: exact structural hash of everything
+/// `emit_stub` consumes, except bodies that the stub
+/// replaces with frontend-compiled wrappers. A body-only
+/// edit to a compiled action/plain method/pure helper
+/// therefore leaves the signature unchanged and the 19 MB
+/// stub render (and write) is skipped entirely; any
+/// signature, layout, shim, fallback-body, or
+/// header change re-renders. Blanking is conservative:
+/// a body is excluded only where the corresponding patch
+/// function provably replaces it (mirroring its
+/// conditions); everything else is hashed in full.
+const STUB_SIGNATURE_VERSION: u64 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct StubRecord {
+    sig: u64,
+    stub_hash: u64,
+    stub_len: u64,
+    stdlib: bool,
+    /// Signature prefix (shape/layouts/cg/pure/env) the
+    /// per-file contributions below were computed under.
+    #[serde(default)]
+    prefix: u64,
+    /// (file hash, first module path, item count,
+    /// contribution) per source-file segment, in collect
+    /// order. Reused when prefix and file content are
+    /// unchanged, so a one-file edit rehashes one file's
+    /// items instead of the whole tree.
+    #[serde(default)]
+    files: Vec<(u64, String, usize, u64)>,
+}
+
+fn hash_token_stream(
+    h: &mut crate::hash::FastHasher,
+    ts: TokenStream,
+    scratch: &mut String,
+) {
+    use std::fmt::Write as _;
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => {
+                h.write_u64(g.delimiter() as u64 + 1);
+                hash_token_stream(h, g.stream(), scratch);
+                h.write_u64(0xff);
+            }
+            proc_macro2::TokenTree::Ident(id) => {
+                scratch.clear();
+                let _ = write!(scratch, "{id}");
+                h.write_str(scratch);
+            }
+            proc_macro2::TokenTree::Punct(p) => {
+                h.write_u64(p.as_char() as u64);
+                h.write_u64(p.spacing() as u64);
+            }
+            proc_macro2::TokenTree::Literal(l) => {
+                scratch.clear();
+                let _ = write!(scratch, "{l}");
+                h.write_str(scratch);
+            }
+        }
+    }
+}
+
+fn hash_tokens_of<T: ToTokens>(
+    h: &mut crate::hash::FastHasher,
+    t: &T,
+    scratch: &mut String,
+) {
+    hash_token_stream(h, t.to_token_stream(), scratch);
+}
+
+/// Whether patch_cl_impl / patch_plain_impl /
+/// patch_pure_impl replaces this method's body in the
+/// stub, so the body cannot affect stub text.
+fn body_replaced_in_stub(
+    item: &syn::Item,
+    imp: &syn::ItemImpl,
+    f: &syn::ImplItemFn,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+) -> bool {
+    let tname = match &*imp.self_ty {
+        syn::Type::Path(tp) => match tp.path.segments.last() {
+            Some(seg) => seg.ident.to_string(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let mname = f.sig.ident.to_string();
+    if item_has_attr(item, "cl_impl") {
+        if std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some() {
+            return false;
+        }
+        let Some(comp) = model.components.get(&tname) else {
+            return false;
+        };
+        if comp.is_generic
+            && !model
+                .instantiations
+                .iter()
+                .any(|i| i.comp_name == comp.name)
+        {
+            return false;
+        }
+        if cg.fallback_actions.contains(&format!("{tname}::{mname}")) {
+            return false;
+        }
+        return comp.actions.iter().any(|a| {
+            a.name == mname
+                && !matches!(a.kind, ActionKind::Latency | ActionKind::Probe)
+        });
+    }
+    if item_has_attr(item, "cl_pure") {
+        if std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some() {
+            return false;
+        }
+        if f.sig.constness.is_some()
+            || !f.sig.generics.params.is_empty()
+            || f.sig
+                .inputs
+                .iter()
+                .any(|i| matches!(i, syn::FnArg::Receiver(_)))
+        {
+            return false;
+        }
+        // patch_pure_impl also requires every arg pattern to
+        // be a plain ident.
+        if !f.sig.inputs.iter().all(|i| match i {
+            syn::FnArg::Typed(pt) => matches!(&*pt.pat, syn::Pat::Ident(_)),
+            syn::FnArg::Receiver(_) => false,
+        }) {
+            return false;
+        }
+        let wname = format!("__cl_helper_impl_{tname}_{}_{}", mname, f.sig.inputs.len());
+        return cg.compiled_helpers.contains_key(&wname);
+    }
+    if imp.trait_.is_some() || model.components.contains_key(&tname) {
+        return false;
+    }
+    // patch_plain_impl conditions.
+    if model
+        .structs
+        .get(&tname)
+        .map(|s| s.is_generic)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if f.sig.constness.is_some()
+        || f.sig.asyncness.is_some()
+        || f.sig.unsafety.is_some()
+        || !f.sig.generics.params.is_empty()
+    {
+        return false;
+    }
+    if !model
+        .plain_methods
+        .contains_key(&(tname.clone(), mname.clone()))
+    {
+        return false;
+    }
+    if cg
+        .fallback_plain_methods
+        .contains(&format!("{tname}::{mname}"))
+    {
+        return false;
+    }
+    // patch_plain_impl requires plain-ident arg patterns,
+    // and a return type it can name for non-unit methods.
+    if !f.sig.inputs.iter().all(|i| match i {
+        syn::FnArg::Typed(pt) => matches!(&*pt.pat, syn::Pat::Ident(_)),
+        syn::FnArg::Receiver(_) => true,
+    }) {
+        return false;
+    }
+    let pm = &model.plain_methods[&(tname, mname)];
+    pm.ret.is_unit() || matches!(f.sig.output, syn::ReturnType::Type(_, _))
+}
+
+fn hash_item_for_stub(
+    h: &mut crate::hash::FastHasher,
+    path: &[String],
+    item: &syn::Item,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    scratch: &mut String,
+) {
+    for seg in path {
+        h.write_str(seg);
+    }
+    h.write_u64(0x9e37);
+    if model.pure_paths.contains(path) {
+        // Pure modules are expanded and patched as a
+        // whole; hash in full (conservative).
+        hash_tokens_of(h, item, scratch);
+        return;
+    }
+    match item {
+        syn::Item::Impl(imp) => {
+            for a in &imp.attrs {
+                hash_tokens_of(h, a, scratch);
+            }
+            hash_tokens_of(h, &imp.generics, scratch);
+            if let Some((bang, trait_path, _)) = &imp.trait_ {
+                h.write_u64(bang.is_some() as u64);
+                hash_tokens_of(h, trait_path, scratch);
+            }
+            hash_tokens_of(h, &imp.self_ty, scratch);
+            for ii in &imp.items {
+                match ii {
+                    syn::ImplItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_of(h, a, scratch);
+                        }
+                        hash_tokens_of(h, &f.vis, scratch);
+                        hash_tokens_of(h, &f.sig, scratch);
+                        if body_replaced_in_stub(item, imp, f, model, cg) {
+                            h.write_u64(0xb0d1);
+                        } else {
+                            hash_tokens_of(h, &f.block, scratch);
+                        }
+                    }
+                    other => hash_tokens_of(h, other, scratch),
+                }
+            }
+        }
+        other => hash_tokens_of(h, other, scratch),
+    }
+}
+
+fn stub_signature(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+    cg_json: &str,
+    cached: Option<&StubRecord>,
+) -> (u64, u64, Vec<(u64, String, usize, u64)>) {
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t_sig = Instant::now();
+    let mut h = crate::hash::FastHasher::new();
+    h.write_u64(STUB_SIGNATURE_VERSION);
+    h.write_u64(model_shape_hash(model));
+    for f in &layouts.fields {
+        h.write_str(&f.name);
+        h.write_str(&f.expr);
+    }
+    h.write_bytes(cg_json.as_bytes());
+    let mut pure: Vec<&Vec<String>> = model.pure_paths.iter().collect();
+    pure.sort();
+    for p in pure {
+        for seg in p {
+            h.write_str(seg);
+        }
+        h.write_u64(0x7075);
+    }
+    for var in [
+        "RATCHET_FRONTEND_SKIP_HELPERS",
+        "RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS",
+        "RATCHET_FRONTEND_TRACE_HELPERS",
+    ] {
+        h.write_u64(std::env::var_os(var).is_some() as u64);
+    }
+    let prefix = h.finish();
+    if timing {
+        eprintln!("timing stub signature prefix: {:.3}s", t_sig.elapsed().as_secs_f64());
+    }
+    // Per-file-segment contributions, cached in the stub
+    // record under the same prefix: blanking decisions
+    // depend only on prefix inputs plus the item itself,
+    // so an unchanged file under an unchanged prefix
+    // contributes identically.
+    let cache: std::collections::HashMap<(u64, &str, usize), u64> = match cached {
+        Some(r) if r.prefix == prefix => r
+            .files
+            .iter()
+            .map(|(fh, path, n, c)| ((*fh, path.as_str(), *n), *c))
+            .collect(),
+        _ => Default::default(),
+    };
+    let items = &model.module_items;
+    let mut files: Vec<(u64, String, usize, u64)> = Vec::new();
+    let mut scratch = String::new();
+    let mut i = 0;
+    while i < items.len() {
+        let fid = model.item_files.get(i).copied().unwrap_or(u32::MAX);
+        let mut j = i + 1;
+        while j < items.len() && model.item_files.get(j).copied().unwrap_or(u32::MAX) == fid {
+            j += 1;
+        }
+        let file_hash = model
+            .source_files
+            .get(fid as usize)
+            .map(|(_, fh)| *fh)
+            .unwrap_or(0);
+        let first_path = items[i].0.join("::");
+        let count = j - i;
+        let contrib = match cache.get(&(file_hash, first_path.as_str(), count)) {
+            Some(c) => *c,
+            None => {
+                let mut ch = crate::hash::FastHasher::new();
+                for (path, item) in &items[i..j] {
+                    hash_item_for_stub(&mut ch, path, item, model, cg, &mut scratch);
+                }
+                ch.finish()
+            }
+        };
+        h.write_u64(contrib);
+        files.push((file_hash, first_path, count, contrib));
+        i = j;
+    }
+    (h.finish(), prefix, files)
+}
+
 pub fn emit_crate(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
     emit_crate_with(model_paths, out_dir, false, false)
 }
@@ -3605,34 +3984,82 @@ fn emit_crate_with(
     let cache_dir = out_dir.join(".ratchet-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
     let cg_json = serde_json::to_string(&cg).map_err(|e| format!("serialize codegen output: {e}"))?;
-    let stub_key = format!(
-        "stub_{:016x}_{:016x}.rs",
-        model.source_hash,
-        fnv1a(&format!("2|{cg_json}"))
-    );
-    let stub_cache = cache_dir.join(&stub_key);
-    let cache_hit = stub_cache.exists();
-    let stub = if cache_hit {
-        std::fs::read_to_string(&stub_cache)
-            .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
+    // Signature skip: if everything the stub depends on is
+    // unchanged (body-only edit to compiled code), the
+    // existing src/lib.rs is already exact; skip the render
+    // and the write. The record's stub hash/length are
+    // trusted at the same level as the meta index's object
+    // sizes; a same-length tampered lib.rs is not detected
+    // until the signature changes.
+    let record_path = cache_dir.join("stub_record.json");
+    let record: Option<StubRecord> = std::fs::read_to_string(&record_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let (sig, sig_prefix, sig_files) =
+        stub_signature(&model, &layouts, &cg, &cg_json, record.as_ref());
+    let lib_rs = out_dir.join("src/lib.rs");
+    let sig_hit = record.as_ref().map(|r| {
+        r.sig == sig
+            && std::fs::metadata(&lib_rs)
+                .map(|md| md.len() == r.stub_len)
+                .unwrap_or(false)
+    }).unwrap_or(false);
+    let (stub_hash, stub_stdlib) = if sig_hit {
+        let r = record.as_ref().unwrap();
+        (r.stub_hash, r.stdlib)
     } else {
-        let stub = emit_stub(&model, &layouts, &cg, &cache_dir)?;
-        std::fs::write(&stub_cache, &stub)
-            .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
-        stub
-    };
-    if timing {
-        eprintln!("timing stub: {:.3}s (cache {})", t3.elapsed().as_secs_f64(), cache_hit);
-    }
-    if let Ok(rd) = std::fs::read_dir(&cache_dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("stub_") && name.ends_with(".rs") && name != stub_key {
-                let _ = std::fs::remove_file(e.path());
+        let stub_key = format!(
+            "stub_{:016x}_{:016x}.rs",
+            model.source_hash,
+            crate::hash::fast_hash_str(&format!("3|{cg_json}"))
+        );
+        let stub_cache = cache_dir.join(&stub_key);
+        let stub = if stub_cache.exists() {
+            std::fs::read_to_string(&stub_cache)
+                .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
+        } else {
+            let stub = emit_stub(&model, &layouts, &cg, &cache_dir)?;
+            std::fs::write(&stub_cache, &stub)
+                .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
+            stub
+        };
+        if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("stub_") && name.ends_with(".rs") && name != stub_key {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
         }
+        let stub_hash = crate::hash::fast_hash(stub.as_bytes());
+        let unchanged = record
+            .as_ref()
+            .map(|r| r.stub_hash == stub_hash && r.stub_len == stub.len() as u64)
+            .unwrap_or(false)
+            && std::fs::metadata(&lib_rs)
+                .map(|md| md.len() == stub.len() as u64)
+                .unwrap_or(false);
+        if !unchanged {
+            std::fs::write(&lib_rs, &stub)
+                .map_err(|e| format!("write {}: {e}", lib_rs.display()))?;
+        }
+        let stdlib = stub.contains("ratchet_stdlib");
+        let rec = StubRecord {
+            sig,
+            stub_hash,
+            stub_len: stub.len() as u64,
+            stdlib,
+            prefix: sig_prefix,
+            files: sig_files,
+        };
+        if let Ok(json) = serde_json::to_string(&rec) {
+            let _ = write_if_changed(&record_path, &json);
+        }
+        (stub_hash, stdlib)
+    };
+    if timing {
+        eprintln!("timing stub: {:.3}s (signature {})", t3.elapsed().as_secs_f64(), sig_hit);
     }
-    write_if_changed(&out_dir.join("src/lib.rs"), &stub)?;
 
     let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/ratchet")
@@ -3642,7 +4069,7 @@ fn emit_crate_with(
         .parent()
         .map(|p| p.join("ratchet-stdlib"))
         .unwrap_or_else(|| ratchet_path.clone());
-    let stdlib_dep = if stub.contains("ratchet_stdlib") {
+    let stdlib_dep = if stub_stdlib {
         format!("ratchet-stdlib = {{ path = \"{}\" }}\n", stdlib_path.display())
     } else {
         String::new()
@@ -3669,6 +4096,12 @@ edition = "2021"
 [lib]
 name = "retire_m0"
 path = "src/lib.rs"
+
+# Generated stub: no DWARF in the fast path (token-soup
+# line info is useless and debuginfo dominates stub
+# build/link time). Override with CARGO_PROFILE_DEV_DEBUG.
+[profile.dev]
+debug = false
 
 [dependencies]
 ratchet = {{ path = "{}" }}
@@ -3740,11 +4173,11 @@ ratchet = {{ path = "{}" }}
         paths: path_strings,
         files: model.source_files.clone(),
         generated: vec![
-            ("src/lib.rs".to_string(), hash_bytes(stub.as_bytes())),
-            ("Cargo.toml".to_string(), hash_bytes(cargo_toml.as_bytes())),
-            ("build.rs".to_string(), hash_bytes(build_rs.as_bytes())),
-            ("objects.rsp".to_string(), hash_bytes(rsp.as_bytes())),
-            ("tests/m0.rs".to_string(), hash_bytes(tb.as_bytes())),
+            ("src/lib.rs".to_string(), stub_hash),
+            ("Cargo.toml".to_string(), crate::hash::fast_hash(cargo_toml.as_bytes())),
+            ("build.rs".to_string(), crate::hash::fast_hash(build_rs.as_bytes())),
+            ("objects.rsp".to_string(), crate::hash::fast_hash(rsp.as_bytes())),
+            ("tests/m0.rs".to_string(), crate::hash::fast_hash(tb.as_bytes())),
         ],
         objects,
     };

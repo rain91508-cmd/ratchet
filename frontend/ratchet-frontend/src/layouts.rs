@@ -1,14 +1,15 @@
 #![allow(dead_code)]
 use crate::model::{Model, StructDef};
 use crate::types::Ty;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::hash::FastMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::cell::RefCell;
 
 thread_local! {
-    static ENUM_PATHS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static ENUM_PATHS: RefCell<FastMap<String, String>> = RefCell::new(FastMap::default());
 }
 
-pub fn set_enum_paths(paths: HashMap<String, String>) {
+pub fn set_enum_paths(paths: FastMap<String, String>) {
     ENUM_PATHS.with(|p| *p.borrow_mut() = paths);
 }
 
@@ -55,7 +56,7 @@ pub struct LayoutField {
 #[derive(Clone, Debug)]
 pub struct LayoutPlan {
     pub fields: Vec<LayoutField>,
-    pub index: HashMap<String, usize>,
+    pub index: FastMap<String, usize>,
     pub types: BTreeMap<String, Ty>,
 }
 
@@ -69,7 +70,7 @@ impl LayoutPlan {
     }
 
     pub fn build(model: &Model) -> Self {
-        let mut epaths: HashMap<String, String> = HashMap::new();
+        let mut epaths: FastMap<String, String> = FastMap::default();
         for ed in model.enums.values() {
             epaths.insert(ed.name.clone(), ed.rust_path.clone());
         }
@@ -197,8 +198,8 @@ impl LayoutPlan {
         add_ty(model, &Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
 
         let mut fields: Vec<LayoutField> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
-        let push = |key: String, expr: String, fields: &mut Vec<LayoutField>, index: &mut HashMap<String, usize>| {
+        let mut index: FastMap<String, usize> = FastMap::default();
+        let push = |key: String, expr: String, fields: &mut Vec<LayoutField>, index: &mut FastMap<String, usize>| {
             if index.contains_key(&key) {
                 return;
             }

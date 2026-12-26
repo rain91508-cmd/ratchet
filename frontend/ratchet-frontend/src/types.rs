@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use crate::hash::{FastMap, FastSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IntTy {
@@ -289,8 +289,8 @@ pub fn tuple_layout(es: &[Ty]) -> Option<(usize, usize, Vec<usize>)> {
 
 pub fn resolve_const_arg(
     expr: &syn::Expr,
-    consts: &HashMap<String, i128>,
-    const_params: &HashSet<String>,
+    consts: &FastMap<String, i128>,
+    const_params: &FastSet<String>,
 ) -> Result<ArrayLen, String> {
     // A const parameter shadows a same-named global const
     // (e.g. MemIQCL's IQ_SIZE vs params::IQ_SIZE = 64).
@@ -325,8 +325,8 @@ pub fn resolve_const_arg(
 
 
 thread_local! {
-    static TYPE_ALIASES: std::cell::RefCell<std::collections::HashMap<String, syn::ItemType>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static TYPE_ALIASES: std::cell::RefCell<FastMap<String, syn::ItemType>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 pub fn set_type_aliases(items: &[syn::ItemType]) {
@@ -340,11 +340,11 @@ pub fn set_type_aliases(items: &[syn::ItemType]) {
 }
 
 thread_local! {
-    static NAME_MAP: std::cell::RefCell<std::collections::HashMap<String, String>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static NAME_MAP: std::cell::RefCell<std::rc::Rc<FastMap<String, String>>> =
+        std::cell::RefCell::new(std::rc::Rc::new(FastMap::default()));
 }
 
-pub fn set_name_map(map: std::collections::HashMap<String, String>) {
+pub fn set_name_map(map: std::rc::Rc<FastMap<String, String>>) {
     NAME_MAP.with(|m| *m.borrow_mut() = map);
 }
 
@@ -357,8 +357,8 @@ pub fn resolve_name(name: &str) -> String {
 }
 
 struct AliasSubst {
-    types: std::collections::HashMap<String, syn::Type>,
-    consts: std::collections::HashMap<String, syn::Expr>,
+    types: FastMap<String, syn::Type>,
+    consts: FastMap<String, syn::Expr>,
 }
 
 impl syn::visit_mut::VisitMut for AliasSubst {
@@ -416,8 +416,8 @@ pub fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
     let name = seg.ident.to_string();
     let alias = TYPE_ALIASES.with(|m| m.borrow().get(&name).cloned())?;
     let mut subst = AliasSubst {
-        types: std::collections::HashMap::new(),
-        consts: std::collections::HashMap::new(),
+        types: FastMap::default(),
+        consts: FastMap::default(),
     };
     let mut provided: Vec<syn::GenericArgument> = Vec::new();
     if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
@@ -535,12 +535,12 @@ fn expand_aliases_in_type(ty: &syn::Type, depth: usize) -> syn::Type {
 
 pub fn resolve_type(
     ty: &syn::Type,
-    consts: &HashMap<String, i128>,
-    structs: &HashSet<String>,
-    enums: &HashSet<String>,
+    consts: &FastMap<String, i128>,
+    structs: &FastSet<String>,
+    enums: &FastSet<String>,
     self_ty: Option<&str>,
-    type_params: &HashSet<String>,
-    const_params: &HashSet<String>,
+    type_params: &FastSet<String>,
+    const_params: &FastSet<String>,
 ) -> Result<Ty, String> {
     resolve_type_with_generics(
         ty,
@@ -556,12 +556,12 @@ pub fn resolve_type(
 
 pub fn resolve_type_with_generics(
     ty: &syn::Type,
-    consts: &HashMap<String, i128>,
-    structs: &HashSet<String>,
-    enums: &HashSet<String>,
+    consts: &FastMap<String, i128>,
+    structs: &FastSet<String>,
+    enums: &FastSet<String>,
     self_ty: Option<&str>,
-    type_params: &HashSet<String>,
-    const_params: &HashSet<String>,
+    type_params: &FastSet<String>,
+    const_params: &FastSet<String>,
     generic_structs: &std::collections::BTreeMap<String, GenericStructInfo>,
 ) -> Result<Ty, String> {
     if let Some(expanded) = expand_alias_type(ty, 0) {
@@ -921,7 +921,7 @@ pub fn resolve_type_with_generics(
     }
 }
 
-pub fn eval_const_int(expr: &syn::Expr, consts: &HashMap<String, i128>) -> Result<i128, String> {
+pub fn eval_const_int(expr: &syn::Expr, consts: &FastMap<String, i128>) -> Result<i128, String> {
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => i

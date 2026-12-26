@@ -1,5 +1,6 @@
 mod check;
 mod codegen;
+mod hash;
 mod layouts;
 mod model;
 mod stub;

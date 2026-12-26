@@ -14,7 +14,8 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::hash::{FastMap, FastSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::visit::Visit;
 
@@ -109,10 +110,10 @@ pub struct CodegenOutput {
 struct Shared<'a> {
     model: &'a Model,
     layouts: &'a LayoutPlan,
-    externs: HashMap<String, FuncId>,
+    externs: FastMap<String, FuncId>,
     faults: Vec<(i32, String)>,
     next_assert_code: i32,
-    oob_codes: HashMap<usize, i32>,
+    oob_codes: FastMap<usize, i32>,
     next_oob_code: i32,
     bits_widths: BTreeSet<usize>,
     bits_slices: BTreeSet<(usize, usize)>,
@@ -186,14 +187,14 @@ struct State {
     ret_ty: Ty,
     local_addrs: Vec<Value>,
     next_local_idx: usize,
-    scopes: Vec<HashMap<String, Local>>,
+    scopes: Vec<FastMap<String, Local>>,
     blocks: Vec<Block>,
     terminated: bool,
-    const_values: HashMap<String, i128>,
-    const_types: HashMap<String, Ty>,
-    type_subst: HashMap<String, Ty>,
+    const_values: FastMap<String, i128>,
+    const_types: FastMap<String, Ty>,
+    type_subst: FastMap<String, Ty>,
     impl_type: Option<String>,
-    drain_iters: Vec<HashMap<String, DrainIter>>,
+    drain_iters: Vec<FastMap<String, DrainIter>>,
     loops: Vec<LoopCtx>,
     temp_guards: Vec<Value>,
     scope_guards: Vec<Vec<Value>>,
@@ -212,8 +213,8 @@ impl State {
         self.scopes.last_mut().unwrap().insert(name, local);
     }
     fn push_scope(&mut self) {
-        self.scopes.push(HashMap::new());
-        self.drain_iters.push(HashMap::new());
+        self.scopes.push(FastMap::default());
+        self.drain_iters.push(FastMap::default());
         self.scope_guards.push(Vec::new());
     }
     fn pop_scope(&mut self) {
@@ -234,7 +235,7 @@ impl State {
     }
 }
 
-fn state_const_vals(shared: &Shared, state: &State) -> HashMap<String, i128> {
+fn state_const_vals(shared: &Shared, state: &State) -> FastMap<String, i128> {
     let mut m = shared.model.const_vals();
     for (k, v) in &state.const_values {
         m.insert(k.clone(), *v);
@@ -262,7 +263,7 @@ fn bits_width_from_seg(
         syn::PathArguments::AngleBracketed(ab) => {
             let first = ab.args.first().ok_or("Bits needs a width argument")?;
             let consts = state_const_vals(shared, state);
-            let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+            let cp: FastSet<String> = state.const_values.keys().cloned().collect();
             let len = match first {
                 syn::GenericArgument::Const(e) => resolve_const_arg(e, &consts, &cp)?,
                 syn::GenericArgument::Type(t) => {
@@ -305,7 +306,7 @@ fn method_turbofish_const(
     };
     let first = tf.args.first().ok_or("empty method turbofish")?;
     let consts = state_const_vals(shared, state);
-    let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+    let cp: FastSet<String> = state.const_values.keys().cloned().collect();
     let len = match first {
         syn::GenericArgument::Const(e) => resolve_const_arg(e, &consts, &cp)?,
         syn::GenericArgument::Type(t) => {
@@ -339,8 +340,8 @@ fn resolve_state_ty(
     shared: &Shared,
     state: &State,
 ) -> Result<Ty, String> {
-    let tp: HashSet<String> = state.type_subst.keys().cloned().collect();
-    let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+    let tp: FastSet<String> = state.type_subst.keys().cloned().collect();
+    let cp: FastSet<String> = state.const_values.keys().cloned().collect();
     let consts = state_const_vals(shared, state);
     let resolved = resolve_type_with_generics(
         ty,
@@ -998,14 +999,14 @@ fn scan_vec_pushes(
     shared: &Shared,
     state: &mut State,
     block: &syn::Block,
-) -> HashMap<String, Ty> {
+) -> FastMap<String, Ty> {
     // Manual recursive walk in source order, maintaining scratch
     // bindings in state (caller pushes/pops the scope).
     fn walk_expr(
         shared: &Shared,
         state: &mut State,
         expr: &syn::Expr,
-        pushes: &mut HashMap<String, Option<Ty>>,
+        pushes: &mut FastMap<String, Option<Ty>>,
     ) {
         match expr {
             syn::Expr::MethodCall(m) => {
@@ -1145,7 +1146,7 @@ fn scan_vec_pushes(
         shared: &Shared,
         state: &mut State,
         block: &syn::Block,
-        pushes: &mut HashMap<String, Option<Ty>>,
+        pushes: &mut FastMap<String, Option<Ty>>,
     ) {
         for stmt in &block.stmts {
             match stmt {
@@ -1169,7 +1170,7 @@ fn scan_vec_pushes(
             }
         }
     }
-    let mut pushes: HashMap<String, Option<Ty>> = HashMap::new();
+    let mut pushes: FastMap<String, Option<Ty>> = FastMap::default();
     walk_block(shared, state, block, &mut pushes);
     pushes.into_iter().filter_map(|(k, v)| v.map(|t| (k, t))).collect()
 }
@@ -1237,7 +1238,7 @@ fn lower_let(
     shared: &mut Shared,
     state: &mut State,
     local: &syn::Local,
-    inferred_vecs: &HashMap<String, Ty>,
+    inferred_vecs: &FastMap<String, Ty>,
 ) -> Result<(), String> {
     let (pat, mut ann_ty) = match &local.pat {
         syn::Pat::Type(pt) => {
@@ -2096,7 +2097,7 @@ fn resolve_enum_variant(
                 Some(Ty::EnumInst(n, ts)) if n == &ename => ts.clone(),
                 _ => return None,
             };
-            let mut map = HashMap::new();
+            let mut map = FastMap::default();
             for (tp, arg) in ed.type_params.iter().zip(args.iter()) {
                 map.insert(tp.clone(), arg.clone());
             }
@@ -2111,7 +2112,7 @@ fn resolve_enum_variant(
     None
 }
 
-fn subst_ty_simple(ty: &Ty, map: &HashMap<String, Ty>) -> Ty {
+fn subst_ty_simple(ty: &Ty, map: &FastMap<String, Ty>) -> Ty {
     match ty {
         Ty::Param(n) => map.get(n).cloned().unwrap_or_else(|| ty.clone()),
         Ty::Array(e, l) => Ty::Array(Box::new(subst_ty_simple(e, map)), l.clone()),
@@ -3716,8 +3717,8 @@ fn infer_expr_ty(
 fn unify_ty_infer(
     param: &Ty,
     actual: &Ty,
-    type_map: &mut HashMap<String, Ty>,
-    const_map: &mut HashMap<String, i128>,
+    type_map: &mut FastMap<String, Ty>,
+    const_map: &mut FastMap<String, i128>,
 ) {
     match (param, actual) {
         (Ty::Param(p), a) => {
@@ -4103,13 +4104,13 @@ fn lower_generic_assoc_call(
                 }
             }
         };
-        let type_map: HashMap<String, Ty> = sd
+        let type_map: FastMap<String, Ty> = sd
             .type_params
             .iter()
             .cloned()
             .zip(type_args.iter().cloned())
             .collect();
-        let const_map: HashMap<String, i128> = sd
+        let const_map: FastMap<String, i128> = sd
             .const_params
             .iter()
             .cloned()
@@ -4669,7 +4670,7 @@ fn lower_call(
                                 }
                                 syn::GenericArgument::Const(e) => {
                                     let consts = state_const_vals(shared, state);
-                                    let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+                                    let cp: FastSet<String> = state.const_values.keys().cloned().collect();
                                     cs.push(resolve_const_arg(e, &consts, &cp)?);
                                 }
                                 _ => {}
@@ -4795,8 +4796,8 @@ fn lower_call(
                     h.args.len()
                 );
                 if h.is_generic {
-                    let mut type_map: HashMap<String, Ty> = HashMap::new();
-                    let mut const_map: HashMap<String, i128> = HashMap::new();
+                    let mut type_map: FastMap<String, Ty> = FastMap::default();
+                    let mut const_map: FastMap<String, i128> = FastMap::default();
                     let mut turbofish: Vec<String> = Vec::new();
                     let mut mangled_parts: Vec<String> = Vec::new();
                     if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
@@ -4810,7 +4811,7 @@ fn lower_call(
                         for ((is_const, pname), garg) in h.generic_order.iter().zip(ab.args.iter()) {
                             if *is_const {
                                 let consts = state_const_vals(shared, state);
-                                let cp: HashSet<String> = state.const_values.keys().cloned().collect();
+                                let cp: FastSet<String> = state.const_values.keys().cloned().collect();
                                 let v = match garg {
                                     syn::GenericArgument::Const(e) => {
                                         eval_const_int(e, &consts).map_err(|e| {
@@ -5316,11 +5317,7 @@ fn lower_name_string(
                 return Err("add_named name must be a string".to_string());
             };
             let fmt = s.value().replace('{', "{{").replace('}', "}}");
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in fmt.bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
+            let h = crate::hash::fast_hash_str(&fmt);
             let fname = format!("__cl_format_{h:016x}");
             shared.format_shims.entry(fname.clone()).or_insert((fmt, Vec::new()));
             let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
@@ -7467,8 +7464,8 @@ fn int_ty_from_suffix(suffix: &str) -> Option<Ty> {
 
 fn eval_const_expr(
     expr: &syn::Expr,
-    consts: &HashMap<String, i128>,
-    const_types: &HashMap<String, Ty>,
+    consts: &FastMap<String, i128>,
+    const_types: &FastMap<String, Ty>,
     expected: Option<&Ty>,
 ) -> Result<(i128, Ty), String> {
     match expr {
@@ -7546,11 +7543,11 @@ fn eval_const_expr(
             let target = resolve_type(
                 &c.ty,
                 consts,
-                &HashSet::new(),
-                &HashSet::new(),
+                &FastSet::default(),
+                &FastSet::default(),
                 None,
-                &HashSet::new(),
-                &HashSet::new(),
+                &FastSet::default(),
+                &FastSet::default(),
             )?;
             let it = target.int().ok_or("const_lit cast target must be integer")?;
             let mask = if it.bits >= 128 {
@@ -7700,11 +7697,12 @@ fn lower_macro(
                 arg_ptrs.push(val_ptr(builder, module, shared, state, &v)?);
             }
             // Deterministic shim name from fmt + arg types.
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in fmt.bytes().chain(arg_tys.iter().flat_map(|t| t.key().into_bytes())) {
-                h ^= b as u64;
-                h = h.wrapping_mul(0x100000001b3);
+            let mut hasher = crate::hash::FastHasher::new();
+            hasher.write_str(&fmt);
+            for t in &arg_tys {
+                hasher.write_str(&t.key());
             }
+            let h = hasher.finish();
             let fname = format!("__cl_format_{h:016x}");
             shared.format_shims.entry(fname.clone()).or_insert((fmt, arg_tys));
             let out_addr = alloc_local(builder, state, &Ty::String, shared.model)?;
@@ -7835,7 +7833,7 @@ fn collect_iter_chain<'a>(
     Ok(expr)
 }
 
-fn collect_pat_names(pat: &syn::Pat, out: &mut HashSet<String>) {
+fn collect_pat_names(pat: &syn::Pat, out: &mut FastSet<String>) {
     match pat {
         syn::Pat::Ident(pi) => {
             out.insert(pi.ident.to_string());
@@ -7853,7 +7851,7 @@ fn collect_pat_names(pat: &syn::Pat, out: &mut HashSet<String>) {
 
 struct FreeVarCollector {
     names: Vec<String>,
-    bound: HashSet<String>,
+    bound: FastSet<String>,
 }
 
 impl<'ast> Visit<'ast> for FreeVarCollector {
@@ -7957,14 +7955,14 @@ fn compile_closure_fn(
         ret_ty: ret_ty.clone(),
         local_addrs,
         next_local_idx: 0,
-        scopes: vec![HashMap::new()],
+        scopes: vec![FastMap::default()],
         blocks: vec![entry],
         terminated: false,
         const_values: outer.const_values.clone(),
         const_types: outer.const_types.clone(),
         type_subst: outer.type_subst.clone(),
         impl_type: outer.impl_type.clone(),
-        drain_iters: vec![HashMap::new()],
+        drain_iters: vec![FastMap::default()],
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
@@ -8011,7 +8009,7 @@ fn compile_closure_with_captures(
     arg_tys: &[Ty],
     ret_ty: &Ty,
 ) -> Result<(FuncId, Value), String> {
-    let mut bound = HashSet::new();
+    let mut bound = FastSet::default();
     for p in &closure.inputs {
         collect_pat_names(p, &mut bound);
     }
@@ -9755,7 +9753,7 @@ fn bind_match_pat(
                     .as_ref()
                     .and_then(|e| e.variant_fields.get(&vname).cloned())
                     .unwrap_or_default();
-                let mut map = HashMap::new();
+                let mut map = FastMap::default();
                 if let Some(e) = &ed {
                     for (tp, arg) in e.type_params.iter().zip(args.iter()) {
                         map.insert(tp.clone(), arg.clone());
@@ -9810,7 +9808,7 @@ fn bind_match_pat(
                     .as_ref()
                     .and_then(|e| e.variant_field_names.get(&vname).cloned())
                     .unwrap_or_default();
-                let mut map = HashMap::new();
+                let mut map = FastMap::default();
                 if let Some(e) = &ed {
                     for (tp, arg) in e.type_params.iter().zip(args.iter()) {
                         map.insert(tp.clone(), arg.clone());
@@ -9902,16 +9900,8 @@ fn lower_match_arm(
     Ok(())
 }
 
-const CACHE_VERSION: &str = "7";
+const CACHE_VERSION: &str = "8";
 
-fn fnv1a(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
 
 
 /// Per-function object cache. Failures are cached too:
@@ -9968,7 +9958,7 @@ impl CacheIndex {
         }
     }
 
-    fn save(&mut self, cache_dir: &Path, expected: &HashSet<String>) {
+    fn save(&mut self, cache_dir: &Path, expected: &FastSet<String>) {
         self.objects.retain(|name, _| {
             let keep = expected.contains(name);
             if !keep {
@@ -10146,7 +10136,7 @@ fn plain_method_cache_key(
     }
     let body = &pm.body;
     let _ = write!(s, "|{}", quote::quote!(#body).to_string());
-    format!("{:016x}", fnv1a(&s))
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
 fn context_hash(model: &Model) -> u64 {
@@ -10228,7 +10218,7 @@ fn context_hash(model: &Model) -> u64 {
     for (k, g) in &model.generic_structs {
         let _ = write!(s, "G{}|{}|{:?}|", k, g.is_enum, g.params);
     }
-    fnv1a(&s)
+    crate::hash::fast_hash_str(&s)
 }
 
 fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String {
@@ -10240,7 +10230,7 @@ fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String
     }
     let body = &action.body;
     let _ = write!(s, "|{}", quote::quote!(#body).to_string());
-    format!("{:016x}", fnv1a(&s))
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
 fn safe_name(s: &str) -> String {
@@ -10322,10 +10312,10 @@ fn compile_one_action(
     let mut shared = Shared {
         model,
         layouts,
-        externs: HashMap::new(),
+        externs: FastMap::default(),
         faults: Vec::new(),
         next_assert_code: next_assert,
-        oob_codes: HashMap::new(),
+        oob_codes: FastMap::default(),
         next_oob_code: next_oob,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
@@ -10409,7 +10399,7 @@ fn helper_cache_key(
     if let Some(body) = &h.body {
         let _ = write!(s, "|{}", quote::quote!(#body));
     }
-    format!("{:016x}", fnv1a(&s))
+    format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
 fn find_helper_def<'a>(model: &'a Model, inst: &HelperInstance) -> Option<&'a HelperDef> {
@@ -10434,9 +10424,9 @@ fn compile_helper_fn(
     fname: &str,
     concrete_args: &[(String, Ty)],
     concrete_ret: &Ty,
-    type_subst: HashMap<String, Ty>,
-    const_values: HashMap<String, i128>,
-    const_types: HashMap<String, Ty>,
+    type_subst: FastMap<String, Ty>,
+    const_values: FastMap<String, i128>,
+    const_types: FastMap<String, Ty>,
     fctx: &mut FunctionBuilderContext,
 ) -> Result<(), String> {
     let mut params: Vec<Type> = Vec::new();
@@ -10506,14 +10496,14 @@ fn compile_helper_fn(
         ret_ty: concrete_ret.clone(),
         local_addrs,
         next_local_idx: 0,
-        scopes: vec![HashMap::new()],
+        scopes: vec![FastMap::default()],
         blocks: vec![entry],
         terminated: false,
         const_values,
         const_types,
         type_subst,
         impl_type,
-        drain_iters: vec![HashMap::new()],
+        drain_iters: vec![FastMap::default()],
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
@@ -10521,7 +10511,7 @@ fn compile_helper_fn(
     if let Some(m) = shared.model.module_maps.get(&state.module_path) {
         crate::types::set_name_map(m.clone());
     } else {
-        crate::types::set_name_map(HashMap::new());
+        crate::types::set_name_map(std::rc::Rc::new(FastMap::default()));
     }
     for ((aname, aty), aptr) in concrete_args.iter().zip(arg_ptrs.iter()) {
         if matches!(aty, Ty::Ref(_) | Ty::RefMut(_))
@@ -10565,9 +10555,9 @@ fn compile_one_helper(
     fname: &str,
     concrete_args: &[(String, Ty)],
     concrete_ret: &Ty,
-    type_subst: HashMap<String, Ty>,
-    const_values: HashMap<String, i128>,
-    const_types: HashMap<String, Ty>,
+    type_subst: FastMap<String, Ty>,
+    const_values: FastMap<String, i128>,
+    const_types: FastMap<String, Ty>,
     next_assert: i32,
     next_oob: i32,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
@@ -10578,10 +10568,10 @@ fn compile_one_helper(
     let mut shared = Shared {
         model,
         layouts,
-        externs: HashMap::new(),
+        externs: FastMap::default(),
         faults: Vec::new(),
         next_assert_code: next_assert,
-        oob_codes: HashMap::new(),
+        oob_codes: FastMap::default(),
         next_oob_code: next_oob,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
@@ -10704,10 +10694,10 @@ fn compile_one_plain_method(
     let mut shared = Shared {
         model,
         layouts,
-        externs: HashMap::new(),
+        externs: FastMap::default(),
         faults: Vec::new(),
         next_assert_code: next_assert,
-        oob_codes: HashMap::new(),
+        oob_codes: FastMap::default(),
         next_oob_code: next_oob,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
@@ -10811,7 +10801,7 @@ pub fn emit_object(
     let mut next_assert = 4000;
     let mut next_oob = 2000;
     let mut fctx = FunctionBuilderContext::new();
-    let mut expected_objects: HashSet<String> = HashSet::new();
+    let mut expected_objects: FastSet<String> = FastSet::default();
     let mut objects_changed = false;
 
     let skip_component_actions = std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some();
@@ -11010,9 +11000,9 @@ pub fn emit_object(
                 &fname,
                 &h.args,
                 &h.ret,
-                HashMap::new(),
-                HashMap::new(),
-                HashMap::new(),
+                FastMap::default(),
+                FastMap::default(),
+                FastMap::default(),
                 next_assert,
                 next_oob,
             ) {
@@ -11069,10 +11059,10 @@ pub fn emit_object(
             continue;
         }
         let fname = pure_fn_name(&inst.wrapper_name);
-        let type_subst: HashMap<String, Ty> = inst.type_args.iter().cloned().collect();
-        let const_values: HashMap<String, i128> =
+        let type_subst: FastMap<String, Ty> = inst.type_args.iter().cloned().collect();
+        let const_values: FastMap<String, i128> =
             inst.const_args.iter().map(|(n, _, v)| (n.clone(), *v)).collect();
-        let const_types: HashMap<String, Ty> = inst
+        let const_types: FastMap<String, Ty> = inst
             .const_args
             .iter()
             .map(|(n, t, _)| (n.clone(), t.clone()))
@@ -11219,8 +11209,8 @@ fn compile_action_named(
                 .stack_addr(types::I64, stack_slot, (i * LOCAL_STRIDE) as i32),
         );
     }
-    let mut const_values: HashMap<String, i128> = HashMap::new();
-    let mut const_types: HashMap<String, Ty> = HashMap::new();
+    let mut const_values: FastMap<String, i128> = FastMap::default();
+    let mut const_types: FastMap<String, Ty> = FastMap::default();
     for (name, ty, value) in &comp.const_args {
         const_values.insert(name.clone(), *value);
         const_types.insert(name.clone(), ty.clone());
@@ -11235,14 +11225,14 @@ fn compile_action_named(
         ret_ty: action.ret.clone(),
         local_addrs,
         next_local_idx: 0,
-        scopes: vec![HashMap::new()],
+        scopes: vec![FastMap::default()],
         blocks: vec![entry],
         terminated: false,
         const_values,
         const_types,
         type_subst: comp.type_args.iter().cloned().collect(),
         impl_type: None,
-        drain_iters: vec![HashMap::new()],
+        drain_iters: vec![FastMap::default()],
         loops: Vec::new(),
         temp_guards: Vec::new(),
         scope_guards: vec![Vec::new()],
@@ -11250,7 +11240,7 @@ fn compile_action_named(
     if let Some(m) = shared.model.module_maps.get(&state.module_path) {
         crate::types::set_name_map(m.clone());
     } else {
-        crate::types::set_name_map(HashMap::new());
+        crate::types::set_name_map(std::rc::Rc::new(FastMap::default()));
     }
     state.bind(
         "self".to_string(),
