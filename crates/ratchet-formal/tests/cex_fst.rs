@@ -6,7 +6,7 @@
 use ratchet_formal::smt::{Expr, Sort};
 use ratchet_formal::sv::{run_tool, tool_gate};
 use ratchet_formal::ts::{TransitionSystem, Var};
-use ratchet_formal::solver_gate;
+use ratchet_formal::{solver_gate, CexFstQuery};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -244,4 +244,119 @@ fn cex_from_bmc_solver_witness() {
     // Replay agrees with every assignment the solver made.
     let mismatches = ts.counterexample_replay_mismatches(&model, &trace);
     assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn cex_fst_auto_naming_in_dir() {
+    let ts = counter_ts();
+    let model = hand_model();
+    let bad = Expr::eq(Expr::bv_var("count", 8), Expr::bv(3, 8));
+    // Nested directory that does not exist yet: created.
+    let dir = tmpdir("autoname").join("nested").join("cex");
+    let (path, trace) = ts
+        .write_counterexample_fst_in_dir(&dir, "counter.inc", &model, 4, Some(&bad))
+        .expect("write auto-named fst");
+    // <component>_<contract>_<class>_cycle<cycle>.fst, dots
+    // in the contract name sanitized.
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        "counter_counter_inc_count_limit_cycle3.fst"
+    );
+    assert_eq!(trace.violation_cycle, Some(3));
+    assert_eq!(trace.violation_class(), "count_limit");
+    assert_eq!(
+        trace.auto_file_name("counter.inc"),
+        "counter_counter_inc_count_limit_cycle3.fst"
+    );
+    assert!(!std::fs::read(&path).expect("fst bytes").is_empty());
+    // Differential: replay agrees with the solver model.
+    assert!(ts.counterexample_replay_mismatches(&model, &trace).is_empty());
+
+    // Collision: same query again takes _2, never overwrites.
+    let before = std::fs::read(&path).expect("fst bytes");
+    let (path2, _) = ts
+        .write_counterexample_fst_in_dir(&dir, "counter.inc", &model, 4, Some(&bad))
+        .expect("write colliding fst");
+    assert_eq!(
+        path2.file_name().unwrap().to_str().unwrap(),
+        "counter_counter_inc_count_limit_cycle3_2.fst"
+    );
+    assert_eq!(std::fs::read(&path).expect("fst bytes"), before);
+}
+
+#[test]
+fn cex_fst_batch_multi_contract() {
+    // Two contracts failing on the same component, plus a
+    // duplicate of the first: three files, distinct names.
+    let mut ts = counter_ts();
+    let count = Expr::bv_var("count", 8);
+    ts.obligations
+        .push(("count_parity".into(), Expr::eq(count, Expr::bv(2, 8))));
+    let model = hand_model();
+    let bad_limit = Expr::eq(Expr::bv_var("count", 8), Expr::bv(3, 8));
+    let bad_parity = Expr::eq(Expr::bv_var("count", 8), Expr::bv(2, 8));
+    let dir = tmpdir("batch");
+    let queries = [
+        CexFstQuery {
+            contract: "counter.limit",
+            model: &model,
+            depth: 4,
+            bad: Some(&bad_limit),
+        },
+        CexFstQuery {
+            contract: "counter.parity",
+            model: &model,
+            depth: 4,
+            bad: Some(&bad_parity),
+        },
+        CexFstQuery {
+            contract: "counter.limit",
+            model: &model,
+            depth: 4,
+            bad: Some(&bad_limit),
+        },
+    ];
+    let out = ts
+        .write_counterexamples_fst_in_dir(&dir, &queries)
+        .expect("write batch");
+    let names: Vec<&str> = out
+        .iter()
+        .map(|(p, _)| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    // Class segment lists every class violated at the first
+    // violating cycle: at cycle 2 only count_parity fires;
+    // at cycle 3 only count_limit.
+    assert_eq!(
+        names,
+        [
+            "counter_counter_limit_count_limit_cycle3.fst",
+            "counter_counter_parity_count_parity_cycle2.fst",
+            "counter_counter_limit_count_limit_cycle3_2.fst",
+        ]
+    );
+    for (path, trace) in &out {
+        assert!(path.exists(), "{path:?}");
+        assert!(!std::fs::read(path).expect("fst bytes").is_empty());
+        assert!(ts.counterexample_replay_mismatches(&model, trace).is_empty());
+    }
+    assert_eq!(out[0].1.violation_cycle, Some(3));
+    assert_eq!(out[1].1.violation_cycle, Some(2));
+}
+
+#[test]
+fn cex_fst_auto_name_no_violation_and_sanitize() {
+    // Replay that never fires still names deterministically;
+    // hostile contract characters sanitize to underscores.
+    let ts = counter_ts();
+    let mut model = BTreeMap::new();
+    model.insert("inc@0".into(), 0u128);
+    let dir = tmpdir("noviol");
+    let (path, trace) = ts
+        .write_counterexample_fst_in_dir(&dir, "weird/name: x", &model, 2, None)
+        .expect("write fst");
+    assert_eq!(trace.violation_cycle, None);
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        "counter_weird_name__x_no_violation_cycle_none.fst"
+    );
 }

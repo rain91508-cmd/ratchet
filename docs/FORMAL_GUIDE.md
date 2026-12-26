@@ -229,8 +229,10 @@ A SAT verdict's solver model replays concretely into an FST
 waveform for WHAT/GTKWave instead of raw assignments:
 
 ```rust
-let trace = ts.write_counterexample_fst(&model, depth, Some(&bad), "cex.fst")?;
+let (path, trace) = ts.write_counterexample_fst_in_dir(
+    "cex_out", "counter.inc", &model, depth, Some(&bad))?;
 assert_eq!(trace.violation_cycle, Some(3));
+// path == cex_out/counter_counter_inc_count_limit_cycle3.fst
 ```
 
 Replay starts from the model's cycle-0 boundary state when
@@ -247,6 +249,20 @@ obligation class to fire when `bad` is `None`),
 per-obligation-class flags, and a `legal` flag for stimulus
 legality. The final row is the boundary state after the
 last tick with inputs/outputs held.
+
+The caller chooses only the directory (created if
+missing); the file is auto-named
+`<component>_<contract>_<class>_cycle<cycle>.fst`, where
+class is the obligation class(es) violated at the first
+violating cycle and every segment is sanitized to
+`[A-Za-z0-9_]`. An existing file is never overwritten —
+collisions take `_2`, `_3`, ... suffixes. For several
+failing contracts at once,
+`write_counterexamples_fst_in_dir(dir, &[CexFstQuery { .. }, ..])`
+writes one auto-named file per query, in order, with the
+same collision rule inside the batch.
+`write_counterexample_fst(model, depth, bad, path)` remains
+for an exact caller-chosen file name.
 `counterexample_replay_mismatches` checks every assignment
 the solver actually made against the replay; a mismatch
 means the model is not a trace of this system (wrong depth

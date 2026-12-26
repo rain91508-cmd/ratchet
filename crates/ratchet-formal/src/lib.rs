@@ -51,5 +51,5 @@ pub use schedule::{
     ScheduleInvarianceReport, ScheduleMiterResult, ScheduleReplay,
     ScheduleVerdict,
 };
-pub use cex::{CexSignal, CexTrace};
+pub use cex::{CexFstQuery, CexSignal, CexTrace};
 pub use ts::{SlicedProof, TransitionSystem};

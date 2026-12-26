@@ -16,6 +16,14 @@
 //! and a `legal` flag ride along so the viewer shows *which*
 //! obligation fired and whether the tick was legal stimulus.
 //!
+//! Callers who only want to choose an output directory use
+//! [`TransitionSystem::write_counterexample_fst_in_dir`] (one
+//! query) or [`TransitionSystem::write_counterexamples_fst_in_dir`]
+//! (a batch, e.g. one query per failing contract). Files are
+//! auto-named `<component>_<contract>_<class>_cycle<cycle>.fst`;
+//! an existing file is never overwritten — collisions take a
+//! `_2`, `_3`, ... suffix before the extension.
+//!
 //! The final row (cycle = depth) is the boundary state after
 //! the last tick; inputs/outputs/leaves hold their last-cycle
 //! values there (waveform hold convention), and `violation`
@@ -24,7 +32,7 @@
 use crate::smt::{Expr, Sort};
 use crate::ts::TransitionSystem;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One waveform signal: hierarchy path (last segment is the
 /// variable name) and width in bits.
@@ -61,6 +69,43 @@ pub struct CexTrace {
 impl CexTrace {
     pub fn depth(&self) -> usize {
         self.cycles.len().saturating_sub(1)
+    }
+
+    /// Obligation class segment for the auto file name: the
+    /// classes violated at the first violating cycle, joined
+    /// with `_` (`bad` when an explicit bad expression fired
+    /// without an obligation class, `no_violation` when the
+    /// replay never fired).
+    pub fn violation_class(&self) -> String {
+        match self.violation_cycle {
+            Some(t) if !self.violated[t].is_empty() => self.violated[t]
+                .iter()
+                .map(|c| sanitize(c))
+                .collect::<Vec<_>>()
+                .join("_"),
+            Some(_) => "bad".to_string(),
+            None => "no_violation".to_string(),
+        }
+    }
+
+    /// Auto file name for this trace under `contract`:
+    /// `<component>_<contract>_<class>_cycle<cycle>.fst`
+    /// (`cycle_none` when the replay never fired). Every
+    /// segment is sanitized to `[A-Za-z0-9_]`, so contract
+    /// names like `BypassQueueCL.enq` become
+    /// `BypassQueueCL_enq`.
+    pub fn auto_file_name(&self, contract: &str) -> String {
+        let cycle = match self.violation_cycle {
+            Some(t) => format!("cycle{t}"),
+            None => "cycle_none".to_string(),
+        };
+        format!(
+            "{}_{}_{}_{}.fst",
+            sanitize(&self.name),
+            sanitize(contract),
+            self.violation_class(),
+            cycle
+        )
     }
 
     pub fn signal_index(&self, dotted: &str) -> Option<usize> {
@@ -222,6 +267,32 @@ fn sort_width(sort: Sort, values: &[u128]) -> u32 {
             }
         }
     }
+}
+
+/// One counterexample query for the batch auto-naming API:
+/// the contract (or property/check) name that failed, its
+/// solver model, the unroll depth, and the optional explicit
+/// bad expression. One query produces one FST file.
+pub struct CexFstQuery<'a> {
+    pub contract: &'a str,
+    pub model: &'a BTreeMap<String, u128>,
+    pub depth: usize,
+    pub bad: Option<&'a Expr>,
+}
+
+/// First non-existing path in `dir` for `file_name`: the name
+/// itself, else `<stem>_2.fst`, `<stem>_3.fst`, ... Existing
+/// files (earlier runs, earlier queries in a batch) are
+/// never overwritten.
+fn collision_free_path(dir: &Path, file_name: &str) -> PathBuf {
+    let stem = file_name.strip_suffix(".fst").unwrap_or(file_name);
+    let mut candidate = dir.join(file_name);
+    let mut n = 2;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem}_{n}.fst"));
+        n += 1;
+    }
+    candidate
 }
 
 impl TransitionSystem {
@@ -403,6 +474,53 @@ impl TransitionSystem {
         let trace = self.counterexample_trace(model, depth, bad);
         trace.write_fst(path)?;
         Ok(trace)
+    }
+
+    /// Replay `model` and write it as an FST waveform into
+    /// directory `dir` under an auto-generated name,
+    /// `<component>_<contract>_<class>_cycle<cycle>.fst`
+    /// (see [`CexTrace::auto_file_name`]). The directory is
+    /// created if missing; an existing file of the same name
+    /// is never overwritten (collisions take `_2`, `_3`, ...
+    /// suffixes). Returns the path written and the trace.
+    pub fn write_counterexample_fst_in_dir(
+        &self,
+        dir: impl AsRef<Path>,
+        contract: &str,
+        model: &BTreeMap<String, u128>,
+        depth: usize,
+        bad: Option<&Expr>,
+    ) -> std::io::Result<(PathBuf, CexTrace)> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let trace = self.counterexample_trace(model, depth, bad);
+        let path = collision_free_path(dir, &trace.auto_file_name(contract));
+        trace.write_fst(&path)?;
+        Ok((path, trace))
+    }
+
+    /// Batch form for multiple failing contracts/checks:
+    /// one auto-named FST per query in directory `dir`
+    /// (created if missing), in query order. Queries whose
+    /// auto names collide — same component, contract, class,
+    /// and cycle — take `_2`, `_3`, ... suffixes rather than
+    /// overwriting each other or earlier runs. Returns the
+    /// `(path, trace)` pairs in query order.
+    pub fn write_counterexamples_fst_in_dir(
+        &self,
+        dir: impl AsRef<Path>,
+        queries: &[CexFstQuery<'_>],
+    ) -> std::io::Result<Vec<(PathBuf, CexTrace)>> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let mut out = Vec::with_capacity(queries.len());
+        for q in queries {
+            let trace = self.counterexample_trace(q.model, q.depth, q.bad);
+            let path = collision_free_path(dir, &trace.auto_file_name(q.contract));
+            trace.write_fst(&path)?;
+            out.push((path, trace));
+        }
+        Ok(out)
     }
 
     /// Differential replay check: every boundary-state and

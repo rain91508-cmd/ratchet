@@ -115,9 +115,13 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir)?;
-    let cex_path = dir.join("cex.fst");
-    let trace = ts.write_counterexample_fst(&model, depth, Some(&bad), &cex_path)?;
+    let (path, trace) =
+        ts.write_counterexample_fst_in_dir(&dir, "counter.inc", &model, depth, Some(&bad))?;
     assert_eq!(trace.violation_cycle, Some(3));
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        "counter_counter_inc_count_limit_cycle3.fst"
+    );
     assert!(ts.counterexample_replay_mismatches(&model, &trace).is_empty());
     Ok(())
 }
