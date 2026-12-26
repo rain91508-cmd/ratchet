@@ -130,8 +130,8 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
 #[test]
 fn guide_probe_layers_example() {
     // Guide "Probe layers": stripped fields are listed in
-    // `encoded.probe_layers`, never silently dropped, and no
-    // probe name reaches a property leaf.
+    // `encoded.probe_layers`, never silently dropped, and a
+    // read probe reaches assertions as a derived leaf.
     const SRC: &str = r#"
 use ratchet::{cl_component, cl_impl, Next, Probe};
 #[cl_component]
@@ -163,5 +163,6 @@ impl CounterCL {
         assert!(!p.rw);
     }
     assert_eq!(encoded.probe_layers.len(), 1);
-    assert!(encoded.ts.leaves.keys().all(|k| !k.contains("probe")));
+    assert_eq!(encoded.probe_leaves, vec!["count_probe"]);
+    assert!(encoded.ts.leaves.contains_key("count_probe"));
 }

@@ -39,7 +39,9 @@
 //! caller's gate. Anything outside the subset is a named
 //! error, never a silent skip.
 
-use crate::contract::{lower_contract_expr, Contract, ContractCensus};
+use crate::contract::{
+    lower_contract_expr, lower_probe_expr, Contract, ContractCensus,
+};
 use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
 use crate::ts::{Env, TransitionSystem, Var};
@@ -2288,7 +2290,7 @@ fn infer_subst(
 
 // ---------- component parse ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum FieldKind {
     State { ty: Ty, poison: bool },
     Pending { payload: Ty, vis: Option<Vis>, family: Option<usize> },
@@ -2299,13 +2301,16 @@ enum FieldKind {
     Plain { ty: Option<Ty> },
     /// Probe field (probe layers): observation only, excluded
     /// from the transition system — no state variable, no
-    /// schedule touch, no property leaf. Referencing it in a
-    /// body/property is a named refusal (checked code may not
-    /// read probes; the macro/driver layers reject it first).
-    /// An `rw` probe (force/release Q7) is excluded likewise:
-    /// force is a testbench action, not modeled as an input;
-    /// proofs are stated under no-force (named exclusion).
-    Probe { ty: Ty, rw: bool, layer: String },
+    /// schedule touch, no obligation. A read probe's
+    /// `expr = ...` additionally becomes a derived property
+    /// leaf (probe-in-assertion): contracts/SVA/evaluator may
+    /// read it, design code still may not (named refusal;
+    /// the macro/driver layers reject it first). An `rw`
+    /// probe (force/release Q7) has no derived leaf: force
+    /// is a testbench action, not modeled as an input;
+    /// proofs are stated under no-force (named exclusion),
+    /// and reading it in a contract/assertion refuses by name.
+    Probe { ty: Ty, rw: bool, layer: String, expr: Option<syn::Expr> },
     /// Ghost field (Tier 2 ghost state): formal-only history
     /// state. Encoded as extra boundary-state leaves with
     /// init from its default and updates only through
@@ -2446,13 +2451,23 @@ pub struct Encoded {
     /// Probe layers stripped from the formal encoding:
     /// every `#[probe(layer = "...")]` field by name, layer,
     /// and rw flag. Probes contribute no state/input/output/
-    /// obligation/property leaf (strip-asserted in tests:
-    /// the transition system is identical to the same
-    /// component without probes, modulo this ledger and the
-    /// shape vocabulary). The layer name is the identity SV
-    /// emission policy (`ProbePolicy`) keys on; formal
-    /// discharge is always under strip + no-force.
+    /// obligation (strip-asserted in tests: the transition
+    /// system is identical to the same component without
+    /// probes, modulo this ledger, the shape vocabulary, and
+    /// read-probe derived leaves in `probe_leaves`). The
+    /// layer name is the identity SV emission policy
+    /// (`ProbePolicy`) keys on; formal discharge is always
+    /// under strip + no-force.
     pub probe_layers: Vec<ProbeLayer>,
+    /// Read-probe derived property leaves (probe-in-
+    /// assertion): leaf names in `ts.leaves` whose expression
+    /// is the probe `expr = ...` over boundary state (the
+    /// settled state at the cycle boundary; runtime trace
+    /// rows present the same snapshot). Native SVA/monitor
+    /// binding expands the expression inline over the bound
+    /// state leaves — the probe itself is not emitted to SV.
+    /// `rw` probes never appear here.
+    pub probe_leaves: Vec<String>,
     /// Tier 2 totality attribution: per-action fault
     /// predicates (every obligation class raised while
     /// lowering that action, including inlined helpers and
@@ -3429,6 +3444,7 @@ fn parse_field(
     let mut uninit = false;
     let mut probe_rw = false;
     let mut probe_layer: Option<String> = None;
+    let mut probe_expr: Option<syn::Expr> = None;
     for a in &f.attrs {
         match attr_name(a).as_str() {
             "state" => {
@@ -3500,6 +3516,45 @@ fn parse_field(
                                 probe_layer = Some(
                                     text.trim_matches('"').to_string(),
                                 );
+                            }
+                        }
+                    }
+                    // expr = ... / target = ... : top-level
+                    // comma split (the expression may contain
+                    // commas inside groups); the segment after
+                    // `expr =`/`target =` parses as syn::Expr.
+                    let mut segs: Vec<Vec<proc_macro2::TokenTree>> =
+                        vec![Vec::new()];
+                    for t in &toks {
+                        if matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')
+                        {
+                            segs.push(Vec::new());
+                        } else {
+                            segs.last_mut().unwrap().push(t.clone());
+                        }
+                    }
+                    for seg in &segs {
+                        if seg.len() > 2 {
+                            if let (
+                                proc_macro2::TokenTree::Ident(i),
+                                proc_macro2::TokenTree::Punct(eq),
+                            ) = (&seg[0], &seg[1])
+                            {
+                                if (i == "expr" || i == "target")
+                                    && eq.as_char() == '='
+                                {
+                                    let rhs: proc_macro2::TokenStream =
+                                        seg[2..].iter().cloned().collect();
+                                    probe_expr = Some(
+                                        syn::parse2::<syn::Expr>(rhs).map_err(
+                                            |e| {
+                                                format!(
+                                                    "field {name} probe expr: {e}"
+                                                )
+                                            },
+                                        )?,
+                                    );
+                                }
                             }
                         }
                     }
@@ -3583,10 +3638,16 @@ fn parse_field(
                     "field {name}: probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; probe layers Q9; named refusal)"
                 ));
             }
+            if !probe_rw && probe_expr.is_none() {
+                return err(format!(
+                    "field {name}: read #[probe] requires expr = ... (computed probe; named refusal)"
+                ));
+            }
             FieldKind::Probe {
                 ty: resolve_ty(inner, cfg, subst, world)?,
                 rw: probe_rw,
                 layer,
+                expr: probe_expr,
             }
         }
         _ => {
@@ -13436,6 +13497,94 @@ fn leaf_spec_signed(ty: &Ty) -> Vec<(String, Sort, bool)> {
 
 /// Boundary-state leaf census for contract lowering,
 /// mirroring the state-variable construction in encode().
+/// Rewrite `self.<field>` in a probe expression to the
+/// flattened hierarchy field name (`self.<inst>__<field>`)
+/// when the probe field itself carries an instance prefix.
+fn rewrite_probe_self(comp: &Component, probe_name: &str, e: &syn::Expr) -> syn::Expr {
+    let Some((inst, _)) = probe_name.split_once("__") else {
+        return e.clone();
+    };
+    if !comp.instances.iter().any(|i| i == inst) {
+        return e.clone();
+    }
+    fn walk(
+        toks: proc_macro2::TokenStream,
+        inst: &str,
+        fields: &[Field],
+    ) -> proc_macro2::TokenStream {
+        let v: Vec<proc_macro2::TokenTree> = toks.into_iter().collect();
+        let mut out: Vec<proc_macro2::TokenTree> = Vec::new();
+        let mut i = 0;
+        while i < v.len() {
+            if i + 2 < v.len() {
+                if let (
+                    proc_macro2::TokenTree::Ident(a),
+                    proc_macro2::TokenTree::Punct(dot),
+                    proc_macro2::TokenTree::Ident(b),
+                ) = (&v[i], &v[i + 1], &v[i + 2])
+                {
+                    let flat = format!("{inst}__{b}");
+                    if a == "self"
+                        && dot.as_char() == '.'
+                        && fields.iter().any(|x| x.name == flat)
+                    {
+                        out.push(v[i].clone());
+                        out.push(v[i + 1].clone());
+                        out.push(proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(&flat, b.span()),
+                        ));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            match &v[i] {
+                proc_macro2::TokenTree::Group(g) => {
+                    out.push(proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            walk(g.stream(), inst, fields),
+                        ),
+                    ));
+                }
+                t => out.push(t.clone()),
+            }
+            i += 1;
+        }
+        out.into_iter().collect()
+    }
+    let toks = walk(
+        quote::ToTokens::to_token_stream(e),
+        inst,
+        &comp.fields,
+    );
+    syn::parse2::<syn::Expr>(toks).unwrap_or_else(|_| e.clone())
+}
+
+/// Coerce a lowered probe value to the probe type's scalar
+/// sort (width resize / Int literal), refusing sort changes
+/// that would silently reinterpret the value.
+fn coerce_probe_sort(e: Expr, sort: Sort, signed: bool, name: &str) -> EncResult<Expr> {
+    if e.sort() == sort {
+        return Ok(e);
+    }
+    match (e.sort(), sort) {
+        (Sort::Bv(w), Sort::Bv(t)) if w < t => {
+            Ok(if signed { e.sext(t) } else { e.zext(t) })
+        }
+        (Sort::Bv(_), Sort::Bv(t)) => Ok(Expr::Extract(Box::new(e), t - 1, 0)),
+        (Sort::Bv(_), Sort::Int) => match e {
+            Expr::Bv(v, _) => Ok(Expr::int(v as i64 as i128)),
+            _ => err(format!(
+                "probe {name}: BV expression for Int-sorted probe type (named refusal)"
+            )),
+        },
+        (a, b) => err(format!(
+            "probe {name}: expression sort {a:?} does not match probe type sort {b:?} (named refusal)"
+        )),
+    }
+}
+
 fn contract_census(
     comp: &Component,
     cfg: &EncodeConfig,
@@ -13547,7 +13696,36 @@ fn contract_census(
                     census.state.insert(leaf, (sort, signed));
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
+            FieldKind::Plain { .. } => {
+                // Config-specialized plain fields are consts
+                // in probe/contract expressions (`self.base`).
+                if let Some(v) = cfg
+                    .config_values
+                    .get(&f.name)
+                    .and_then(|t| t.trim().parse::<i64>().ok())
+                {
+                    census.consts.insert(f.name.clone(), v);
+                }
+            }
+            FieldKind::Probe { ty, rw, expr, .. } => {
+                if *rw {
+                    census.rw_probes.insert(f.name.clone());
+                } else if let Some(expr) = expr {
+                    // Derived leaf: scalar probe types only;
+                    // composite refuses by name at leaf build.
+                    let leaves = leaf_spec_signed(ty);
+                    if leaves.len() == 1 && leaves[0].0.is_empty() {
+                        census
+                            .state
+                            .insert(f.name.clone(), (leaves[0].1, leaves[0].2));
+                        census.probes.insert(
+                            f.name.clone(),
+                            rewrite_probe_self(comp, &f.name, expr),
+                        );
+                    }
+                }
+            }
+            FieldKind::Caller { .. } => {}
         }
     }
     census
@@ -13583,15 +13761,68 @@ fn build_contracts(
             }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let (requires, mut spec_defs, mut specs_used, requires_div_guards) =
+        let (mut requires, mut spec_defs, mut specs_used, mut requires_div_guards) =
             match &m.requires {
                 Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
                 None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
             };
-        let (ensures, ens_defs, ens_used, ensures_div_guards) = match &m.ensures {
-            Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-            None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
-        };
+        let (mut ensures, ens_defs, ens_used, mut ensures_div_guards) =
+            match &m.ensures {
+                Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
+                None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
+            };
+        // Probe-in-assertion: substitute derived probe
+        // variables with the probe expression lowered at
+        // that phase (probe-of-probe iterates to fixpoint).
+        for _ in 0..=census.probes.len() {
+            let mut changed = false;
+            for (name, pexpr) in &census.probes {
+                for phase in ["pre:", "post:"] {
+                    let var = format!("{phase}{name}");
+                    let mut fv = std::collections::BTreeMap::new();
+                    requires.free_vars(&mut fv);
+                    let in_req = fv.contains_key(&var);
+                    let mut fv = std::collections::BTreeMap::new();
+                    ensures.free_vars(&mut fv);
+                    let in_ens = fv.contains_key(&var);
+                    if !in_req && !in_ens {
+                        continue;
+                    }
+                    let (val, defs, used, guards) = lower_probe_expr(
+                        pexpr,
+                        &census,
+                        phase,
+                        &format!("{ctx} probe {name}"),
+                    )?;
+                    let (sort, signed) = census.state[name];
+                    let val = coerce_probe_sort(val, sort, signed, name)?;
+                    let map: std::collections::BTreeMap<String, Expr> =
+                        [(var, val)].into_iter().collect();
+                    if in_req {
+                        requires = requires.subst(&map);
+                        requires_div_guards.extend(guards.iter().cloned());
+                    }
+                    if in_ens {
+                        ensures = ensures.subst(&map);
+                        ensures_div_guards.extend(guards);
+                    }
+                    for d in defs {
+                        if !spec_defs.iter().any(|x| x.name == d.name) {
+                            spec_defs.push(d);
+                        }
+                    }
+                    for n in used {
+                        if !specs_used.contains(&n) {
+                            specs_used.push(n);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         for d in ens_defs {
             if !spec_defs.iter().any(|x| x.name == d.name) {
                 spec_defs.push(d);
@@ -15218,6 +15449,63 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     for (n, e) in &ts.outputs {
         ts.leaves.insert(n.clone(), e.clone());
     }
+    // Probe-in-assertion derived leaves: read probe expr
+    // over boundary state. Composite probe types refuse by
+    // name; rw probes get no leaf.
+    let mut probe_leaves: Vec<String> = Vec::new();
+    {
+        let census = match comp.methods.first() {
+            Some(m) => contract_census(&comp, cfg, m),
+            None => ContractCensus::default(),
+        };
+        for f in &comp.fields {
+            if let FieldKind::Probe { ty, rw, expr, .. } = &f.kind {
+                if *rw {
+                    continue;
+                }
+                let leaves = leaf_spec_signed(ty);
+                if leaves.len() != 1 || !leaves[0].0.is_empty() {
+                    return err(format!(
+                        "probe {}: composite probe type has no scalar derived leaf (named refusal; assert on its fields)",
+                        f.name
+                    ));
+                }
+                let expr = expr.as_ref().ok_or_else(|| {
+                    format!("probe {}: read probe without expr", f.name)
+                })?;
+                let rewritten = rewrite_probe_self(&comp, &f.name, expr);
+                let (val, _defs, _used, _guards) = lower_probe_expr(
+                    &rewritten,
+                    &census,
+                    "pre:",
+                    &format!("{}.probe {}", cfg.component, f.name),
+                )?;
+                // Probe-of-probe: substitute derived leaves
+                // already inserted (declaration order).
+                let mut val = val;
+                for other in &probe_leaves {
+                    let map: std::collections::BTreeMap<String, Expr> = [(
+                        format!("pre:{other}"),
+                        ts.leaves[other].clone(),
+                    )]
+                    .into_iter()
+                    .collect();
+                    val = val.subst(&map);
+                }
+                let val = val.rename(&|n| {
+                    n.strip_prefix("pre:").unwrap_or(n).to_string()
+                });
+                let val =
+                    coerce_probe_sort(val, leaves[0].1, leaves[0].2, &f.name)?;
+                ts.leaves.insert(f.name.clone(), val);
+                probe_leaves.push(f.name.clone());
+            }
+        }
+        if !probe_leaves.is_empty() {
+            ts.shapes.push("probe-leaf".to_string());
+            ts.shapes.sort();
+        }
+    }
 
     let mut caller_sites = lower.caller_site_records.clone();
     scanner_derivation.body_sites = lower.body_sites.clone();
@@ -15264,6 +15552,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+    let mut probe_leaves = probe_leaves;
+    if !comp.instances.is_empty() {
+        for leaf in &mut probe_leaves {
+            for inst in &comp.instances {
+                *leaf = leaf.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
     let mut probe_layers: Vec<ProbeLayer> = Vec::new();
     for f in &comp.fields {
         if let FieldKind::Probe { layer, rw, .. } = &f.kind {
@@ -15294,6 +15590,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         schedule_dag,
         ghost_leaves,
         probe_layers,
+        probe_leaves,
         action_faults: action_fault_records,
         action_programs,
         scanner: scanner_derivation,

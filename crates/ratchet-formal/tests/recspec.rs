@@ -39,6 +39,7 @@ fn census(specs: SpecRegistry) -> ContractCensus {
         slot_fields: Vec::new(),
         ghost_leaves: Vec::new(),
         specs,
+        ..Default::default()
     }
 }
 

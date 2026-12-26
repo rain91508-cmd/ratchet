@@ -289,26 +289,41 @@ or stale encoding) and the waveform would mislead.
 ## Probe layers
 
 `#[probe(layer = "debug", expr = ...)]` fields are
-observation only. Formal encoding strips every probe layer:
-no state/input/output/obligation/property leaf, and the
-transition system is identical to the same component without
-probes (strip-asserted differentially; the shape ledger
-records `probe-field`/`probe-rw` plus `probe-layer:<layer>`).
-The stripped fields are listed, not silently dropped:
+observation only for design code: formal encoding strips
+every probe layer from the transition system (no
+state/input/output/obligation; strip-asserted
+differentially; the shape ledger records
+`probe-field`/`probe-rw` plus `probe-layer:<layer>`). The
+stripped fields are listed, not silently dropped:
 
 ```rust
 for p in &encoded.probe_layers {
     // p.field, p.layer, p.rw
 }
-assert!(encoded.ts.leaves.keys().all(|k| !k.contains("probe")));
 ```
+
+A **read probe can be read in assertions** (probe-in-
+assertion): its `expr = ...` becomes a derived property
+leaf over boundary state (the settled state at the cycle
+boundary; runtime trace rows present the same snapshot),
+listed in `encoded.probe_leaves`. Contracts read it as
+`self.<probe>` (pre) / `post(self.<probe>)`, SVA and the
+concrete evaluator read the leaf by name, and native
+SVA/monitor binding expands the expression inline over
+the bound state leaves — the probe itself is not emitted
+to SV, so no probe signal needs to exist there. The probe
+expression must be in the contract fragment (state leaves,
+config consts, arithmetic incl. `wrapping_add/sub/mul`,
+specs); composite probe types refuse by name. An `rw`
+probe has no derived leaf: force/release is a testbench
+action, proofs are stated under strip + no-force, and
+reading an `rw` probe in a contract/assertion refuses by
+name. Reading or forcing any probe in checked design code
+still refuses by name.
 
 Layer names are flat identifiers
 (`[A-Za-z0-9_-]+`); a missing or non-flat layer refuses by
-name at encode time, matching the derive layer. Reading or
-forcing a probe in checked code refuses by name. An `rw`
-probe's force/release is a testbench action: proofs are
-stated under strip + no-force (named exclusion). SV emission
+name at encode time, matching the derive layer. SV emission
 policy is per layer (`ProbePolicy::Strip` default,
 byte-identical SV; `Ports`/`Bind` observe), keyed on the
 same layer name this ledger records.

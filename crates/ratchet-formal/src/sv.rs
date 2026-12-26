@@ -82,6 +82,10 @@ pub enum BoundClass {
     CalleeRet,
     CallerOk,
     CallerRet,
+    /// Read-probe derived leaf: expression expanded inline
+    /// over bound boundary-state leaves (the probe itself
+    /// is not emitted to SV).
+    ProbeDerived,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,6 +549,12 @@ pub fn bind_leaf(
     leaf: &str,
 ) -> Result<BoundLeaf, String> {
     let ts = &enc.ts;
+    // rw probe: no derived leaf, refuse by name.
+    if enc.probe_layers.iter().any(|p| p.rw && p.field == leaf) {
+        return Err(format!(
+            "rw probe `{leaf}` has no derived leaf (force/release is a testbench action): it cannot be read in an assertion/contract (refused by name; read probes only)"
+        ));
+    }
     let leaf_expr = ts.leaves.get(leaf).ok_or_else(|| {
         format!(
             "property leaf `{leaf}` is not in the census of {} (refused by name)",
@@ -559,6 +569,57 @@ pub fn bind_leaf(
         return Err(format!(
             "ghost leaf `{leaf}` has no SV binding (Tier 2 ghost state): ghost state is formal-only history, excluded from SV emission/monitor/refinement (refused by name)"
         ));
+    }
+    // Read-probe derived leaf: expand the probe expression
+    // inline over its boundary-state leaves. Each variable
+    // binds Registered (end-of-ONCE version), so the
+    // registered probe leaf at cycle t is the expression
+    // over boundary state at t; init evaluates it at the
+    // encoder init state.
+    if enc.probe_leaves.iter().any(|p| p == leaf) {
+        let width = sort_width(sort).ok_or_else(|| {
+            format!("probe leaf `{leaf}`: Int-sorted probe type has no SV width (refused by name)")
+        })?;
+        let mut fv = std::collections::BTreeMap::new();
+        leaf_expr.free_vars(&mut fv);
+        let mut bound: std::collections::BTreeMap<String, BoundLeaf> =
+            std::collections::BTreeMap::new();
+        for var in fv.keys() {
+            let b = bind_leaf(enc, signals, ports, var)?;
+            if b.timing != Timing::Registered {
+                return Err(format!(
+                    "probe leaf `{leaf}`: variable `{var}` binds combinationally, not boundary state (refused by name; probe expression over state only for SV expansion)"
+                ));
+            }
+            bound.insert(var.clone(), b);
+        }
+        let (expr, w) = expr_to_sv(
+            leaf_expr,
+            &|name, _sort| {
+                bound
+                    .get(name)
+                    .map(|b| (b.expr.clone(), b.width))
+                    .ok_or_else(|| {
+                        format!("probe leaf `{leaf}`: unbound variable `{name}`")
+                    })
+            },
+            Some(width),
+        )?;
+        let init_env: std::collections::BTreeMap<String, u128> = ts
+            .init
+            .iter()
+            .map(|(n, e)| (n.clone(), e.eval(&std::collections::BTreeMap::new())))
+            .collect();
+        return Ok(BoundLeaf {
+            leaf: leaf.to_string(),
+            class: BoundClass::ProbeDerived,
+            sort,
+            width,
+            timing: Timing::Registered,
+            expr: width_adjust(&expr, w, width),
+            init: leaf_expr.eval(&init_env),
+            uninit: false,
+        });
     }
     // Boundary-state leaf: version-signal table.
     if let Some(sig) = signals.iter().find(|s| s.leaf == leaf) {

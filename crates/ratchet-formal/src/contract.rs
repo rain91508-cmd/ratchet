@@ -1562,7 +1562,7 @@ pub fn caller_discharge_bad_proof(
 /// Leaf census for contract-expression lowering, built by
 /// the encoder from the component specialization. Signedness
 /// rides along because comparisons are sign-aware.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ContractCensus {
     /// Argument name -> (suffix, sort, signed) leaves.
     pub args: BTreeMap<String, Vec<(String, Sort, bool)>>,
@@ -1580,6 +1580,18 @@ pub struct ContractCensus {
     /// Tier 1 `#[spec]` predicate helpers visible at this
     /// contract site, expanded during lowering.
     pub specs: SpecRegistry,
+    /// Read-probe derived leaves (probe-in-assertion):
+    /// probe field name -> its `expr = ...` source. The
+    /// probe name is in `state` (scalar leaf); contract
+    /// lowering substitutes `pre:`/`post:` probe variables
+    /// with the expression lowered at that phase, so a
+    /// contract may read `self.<probe>` / `post(self.<probe>)`
+    /// while design code still may not.
+    pub probes: BTreeMap<String, syn::Expr>,
+    /// `rw` probe field names: force/release is a testbench
+    /// action, never a derived leaf; reading one in a
+    /// contract refuses by name.
+    pub rw_probes: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -1705,6 +1717,36 @@ pub fn lower_contract_expr(
             out.expr.sort()
         ));
     }
+    Ok((out.expr, state.defs, state.used, state.obligations))
+}
+
+/// Lower a probe `expr = ...` value at one phase
+/// (`pre:`/`post:` self leaves) in the contract fragment.
+/// Used to substitute derived probe leaves; the result is
+/// a value expression, not required bool. Argument/ret
+/// leaves are cleared: a probe expression reads `self`
+/// state and consts only.
+pub fn lower_probe_expr(
+    e: &syn::Expr,
+    census: &ContractCensus,
+    phase: &str,
+    ctx: &str,
+) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>), String> {
+    let mut census = census.clone();
+    census.args.clear();
+    census.ret.clear();
+    census.family_param = None;
+    let mut state = LowerState::default();
+    collect_guards(e, &census, false, ctx, Some(phase), &BTreeMap::new(), &mut state);
+    let out = lower_expr(
+        e,
+        &census,
+        false,
+        ctx,
+        Some(phase),
+        &BTreeMap::new(),
+        &mut state,
+    )?;
     Ok((out.expr, state.defs, state.used, state.obligations))
 }
 
@@ -2047,6 +2089,22 @@ fn lower_expr(
         syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase, env),
         syn::Expr::MethodCall(mc) => {
             let mname = mc.method.to_string();
+            // wrapping_add/sub/mul: BV arithmetic already
+            // wraps; no overflow obligation (probe exprs
+            // commonly spell these).
+            if matches!(mname.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul")
+                && mc.args.len() == 1
+            {
+                let l = lower_expr(&mc.receiver, census, allow_ok, ctx, phase, env, state)?;
+                let r = lower_expr(&mc.args[0], census, allow_ok, ctx, phase, env, state)?;
+                let signed = l.signed || r.signed;
+                let expr = match mname.as_str() {
+                    "wrapping_add" => Expr::add(l.expr, r.expr),
+                    "wrapping_sub" => Expr::sub(l.expr, r.expr),
+                    _ => Expr::mul(l.expr, r.expr),
+                };
+                return Ok(Lowered { expr, signed });
+            }
             // self.<slot>.valid() / consumed(), self.<batch>.len()
             if let Some((field, elem)) = self_field_place(&mc.receiver, census, env) {
                 let phase = phase.unwrap_or("pre:");
@@ -2473,6 +2531,11 @@ fn state_leaf(
     phase: &str,
     ctx: &str,
 ) -> Result<Lowered, String> {
+    if census.rw_probes.contains(leaf) {
+        return Err(format!(
+            "{ctx}: `self.{leaf}` is an rw probe (force/release): it has no derived leaf and cannot be read in a contract/assertion (named refusal; read probes only)"
+        ));
+    }
     // Family placeholder leaves (req[idx].valid) validate
     // against element 0's census entry.
     let census_leaf = leaf.replace("[idx]", "[0]");
@@ -2628,6 +2691,16 @@ fn lower_place(
             let leaf = suffix.trim_start_matches('.').to_string();
             if leaf.is_empty() {
                 return Err(format!("{ctx}: bare `self` in contract (named refusal)"));
+            }
+            // Config-specialized plain field (`self.base`):
+            // a const in probe/contract expressions.
+            if let Some(v) = census.consts.get(&leaf) {
+                if !census.state.contains_key(&leaf) {
+                    return Ok(Lowered {
+                        expr: Expr::bv(*v as u128, 64),
+                        signed: *v < 0,
+                    });
+                }
             }
             state_leaf(census, &leaf, phase.unwrap_or("pre:"), ctx)
         }
