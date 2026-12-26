@@ -311,8 +311,16 @@ listed in `encoded.probe_leaves`. Contracts read it as
 concrete evaluator read the leaf by name, and native
 SVA/monitor binding expands the expression inline over
 the bound state leaves — the probe itself is not emitted
-to SV, so no probe signal needs to exist there. The probe
-expression must be in the contract fragment (state leaves,
+to SV, so no probe signal needs to exist there. In a
+hierarchy, a subcomponent contract still spells it
+`self.<probe>` / `post(self.<probe>)`; census resolution
+maps it to the flattened instance probe, whose boundary
+leaf is `<instance>.<probe>` (probe-of-probe included).
+Plain config fields read by the probe expression resolve
+the same way as in transition-system lowering: an exact
+flattened config value (`leaf__base`) wins over the shared
+unqualified value (`base`).
+The probe expression must be in the contract fragment (state leaves,
 config consts, arithmetic incl. `wrapping_add/sub/mul`,
 specs); composite probe types refuse by name. An `rw`
 probe has no derived leaf: force/release is a testbench
