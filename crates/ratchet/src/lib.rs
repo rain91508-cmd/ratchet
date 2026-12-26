@@ -15,7 +15,7 @@
 
 pub use ratchet_macros::{
     assert_prop, assume_prop, axiom, cl_component, cl_impl, cl_interface, cl_pure, cover_prop,
-    ensures, ghost, invariant, latency, never_panics, requires, spec, sva, total, ClTrace,
+    ensures, ghost, invariant, latency, loop_invariant, never_panics, requires, spec, sva, total, ClTrace,
 };
 
 mod bits;

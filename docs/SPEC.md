@@ -1,5 +1,11 @@
-# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.31)
+# Ratchet — CL Modeling in Rust: Syntax & Semantics Spec (Draft v0.32)
 
+v0.32 (2026-12-26): per-loop invariant
+`loop_invariant!(pred);` (section 12): leading statement
+of a loop body, formal-only (expands to nothing); entry
++ preservation obligations discharged pair-required as
+their own contract leg; transition not strengthened.
+Additive.
 v0.31 (2026-12-25): termination variant
 `#[total(variant = <expr>)]` (§12): per-iteration
 decrease + bounded-below obligation for data-dependent

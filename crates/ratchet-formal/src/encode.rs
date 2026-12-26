@@ -6855,6 +6855,114 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+
+    /// Leading `loop_invariant!(pred);` statements of a loop
+    /// body: returns predicates and the body with them
+    /// stripped. A loop_invariant anywhere else reaches
+    /// macro_expr and refuses by name.
+    fn loop_invariant_preds(
+        body: &syn::Block,
+    ) -> (Vec<syn::Expr>, syn::Block) {
+        let mut preds = Vec::new();
+        let mut stmts = Vec::new();
+        let mut leading = true;
+        for stmt in &body.stmts {
+            let mac = match stmt {
+                syn::Stmt::Macro(m) => Some(&m.mac),
+                syn::Stmt::Expr(syn::Expr::Macro(m), _) => Some(&m.mac),
+                _ => None,
+            };
+            let is_inv = mac.is_some_and(|mac| {
+                mac.path.segments.last().is_some_and(|s| s.ident == "loop_invariant")
+            });
+            if leading && is_inv {
+                if let Ok(e) = syn::parse2::<syn::Expr>(mac.unwrap().tokens.clone()) {
+                    preds.push(e);
+                } else {
+                    // Keep malformed form for named refusal below.
+                    preds.push(syn::parse_quote!(loop_invariant_malformed));
+                }
+            } else {
+                leading = false;
+                stmts.push(stmt.clone());
+            }
+        }
+        (preds, syn::Block { brace_token: body.brace_token, stmts })
+    }
+
+    fn eval_loop_invariant(
+        &mut self,
+        pred: &syn::Expr,
+        cond: &Expr,
+    ) -> EncResult<Expr> {
+        if matches!(pred, syn::Expr::Path(p) if p.path.is_ident("loop_invariant_malformed")) {
+            return err("loop_invariant!(..) argument does not parse as a bool predicate (named refusal)".to_string());
+        }
+        let saved = self.suppress_obligations;
+        self.suppress_obligations = true;
+        let v = self.expr(pred, cond);
+        self.suppress_obligations = saved;
+        let v = v.map_err(|e| format!(
+            "loop_invariant!({}) does not evaluate in this loop's environment: {e} (named refusal)",
+            quote::ToTokens::to_token_stream(pred)))?;
+        match v.ty {
+            Ty::Bool => Ok(v.expr()),
+            other => err(format!(
+                "loop_invariant!({}) must be bool, got {} (named refusal)",
+                quote::ToTokens::to_token_stream(pred), other.describe())),
+        }
+    }
+
+    /// Entry (first iteration) + preservation obligations
+    /// for leading loop invariants. `before` evaluated at
+    /// loop head; call after body lowering for preservation.
+    fn loop_invariant_entry(
+        &mut self,
+        preds: &[syn::Expr],
+        iter_cond: &Expr,
+        first: bool,
+    ) -> EncResult<Vec<Expr>> {
+        let mut befores = Vec::new();
+        for pred in preds {
+            let before = self.eval_loop_invariant(pred, iter_cond)?;
+            if first {
+                self.shape("loop-invariant");
+                self.oblig("loop-invariant", iter_cond, before.clone().not());
+            }
+            befores.push(before);
+        }
+        Ok(befores)
+    }
+
+    fn loop_invariant_preserve(
+        &mut self,
+        preds: &[syn::Expr],
+        befores: &[Expr],
+        iter_cond: &Expr,
+    ) -> EncResult<()> {
+        if preds.is_empty() { return Ok(()); }
+        let (brk, _) = self.loop_flags.last().cloned()
+            .unwrap_or((Expr::Bool(false), Expr::Bool(false)));
+        for (pred, before) in preds.iter().zip(befores) {
+            let after = self.eval_loop_invariant(pred, iter_cond)?;
+            let violation = Expr::and(vec![
+                before.clone(), brk.clone().not(),
+                self.returned.clone().not(), after.not(),
+            ]);
+            self.shape("loop-invariant");
+            self.oblig("loop-invariant", iter_cond, violation);
+        }
+        Ok(())
+    }
+
+    fn record_loop_invariants(&mut self, preds: &[syn::Expr], what: &str) {
+        for pred in preds {
+            self.record_loop(format!(
+                "invariant: {what} loop_invariant!({}) (entry + preservation obligation)",
+                quote::ToTokens::to_token_stream(pred)));
+        }
+    }
+
     fn field(&self, name: &str) -> EncResult<&'a Field> {
         self.comp
             .fields
@@ -9715,6 +9823,10 @@ impl<'a> Lower<'a> {
             // obligations (overflow/div-zero) ride the usual
             // classes, since the simulator evaluates the same
             // expression concretely.
+            "loop_invariant" => err(
+                "loop_invariant!(..) is only legal as a leading statement of a loop body (named refusal)"
+                    .to_string(),
+            ),
             "ghost" => {
                 self.shape("ghost-update");
                 let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
@@ -12722,6 +12834,8 @@ impl<'a> Lower<'a> {
 
     fn while_stmt(&mut self, w: &syn::ExprWhile, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&w.body);
+        let mut inv_first = true;
         let counter_bound = self.counter_loop_bound(w, cond);
         if counter_bound.is_some() {
             self.shape("counter-loop-bound");
@@ -12784,7 +12898,10 @@ impl<'a> Lower<'a> {
                         } else {
                             self.eval_variant(&eff)?
                         };
-                    self.block_value(&w.body, &eff)?;
+                    let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+                    inv_first = false;
+                    self.block_value(&inv_body, &eff)?;
+                    self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
                     if let Some(before) = variant_before {
                         variant_used = true;
                         self.variant_obligation(before, &eff)?;
@@ -12862,7 +12979,10 @@ impl<'a> Lower<'a> {
                         } else {
                             self.eval_variant(&iter_cond)?
                         };
-                    self.block_value(&w.body, &iter_cond)?;
+                    let inv_befores = self.loop_invariant_entry(&inv_preds, &iter_cond, inv_first)?;
+                    inv_first = false;
+                    self.block_value(&inv_body, &iter_cond)?;
+                    self.loop_invariant_preserve(&inv_preds, &inv_befores, &iter_cond)?;
                     if let Some(before) = variant_before {
                         variant_used = true;
                         self.variant_obligation(before, &iter_cond)?;
@@ -12877,6 +12997,7 @@ impl<'a> Lower<'a> {
         // bounded by construction. An unproven counter bound
         // completed above only via its loop-bound obligation
         // (or the total refusal); record it unbounded.
+        self.record_loop_invariants(&inv_preds, "while");
         let cond_text = quote::ToTokens::to_token_stream(&w.cond).to_string();
         if variant_used {
             let vtext = self
@@ -12909,6 +13030,8 @@ impl<'a> Lower<'a> {
 
     fn loop_stmt(&mut self, l: &syn::ExprLoop, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&l.body);
+        let mut inv_first = true;
         let mut variant_used = false;
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for _ in 0..256 {
@@ -12926,7 +13049,10 @@ impl<'a> Lower<'a> {
             }
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
             let variant_before = self.eval_variant(&eff)?;
-            self.block_value(&l.body, &eff)?;
+            let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+            inv_first = false;
+            self.block_value(&inv_body, &eff)?;
+            self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
             if let Some(before) = variant_before {
                 variant_used = true;
                 self.variant_obligation(before, &eff)?;
@@ -12934,6 +13060,7 @@ impl<'a> Lower<'a> {
         }
         let brk = self.loop_flags.last().unwrap().0.clone();
         self.loop_flags.pop();
+        self.record_loop_invariants(&inv_preds, "loop");
         if self.const_eval_cond(&brk, cond) != Some(true)
             && self.const_eval_cond(&self.returned.clone(), cond) != Some(true)
         {
@@ -12995,6 +13122,8 @@ impl<'a> Lower<'a> {
 
     fn for_stmt(&mut self, fl: &syn::ExprForLoop, cond: &Expr) -> EncResult<()> {
         self.shape("for-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&fl.body);
+        let mut inv_first = true;
         // Range form: for i in a..b / a..=b with concrete or
         // concrete-local bounds.
         if let syn::Expr::Range(r) = &*fl.expr {
@@ -13051,9 +13180,20 @@ impl<'a> Lower<'a> {
                 );
                 self.bind_pattern(&fl.pat, v, &eff, &LocalOrigin::FixedU64)?;
                 self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-                self.block_value(&fl.body, &eff)?;
+                let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+                inv_first = false;
+                self.block_value(&inv_body, &eff)?;
+                // Preservation is at the next head: rebind
+                // the range variable to i+1 before checking.
+                let nv = Val::scalar(
+                    Ty::Int { width: 64, signed: false, bits: false },
+                    Expr::bv((i + 1) as u128, 64),
+                );
+                self.bind_pattern(&fl.pat, nv, &eff, &LocalOrigin::FixedU64)?;
+                self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
             }
             self.loop_flags.pop();
+            self.record_loop_invariants(&inv_preds, "for");
             return Ok(());
         }
         // Iterator form over a lowered array/drain value:
@@ -13071,6 +13211,9 @@ impl<'a> Lower<'a> {
         };
         if cap > 256 {
             return err("for loop unroll bound exceeded (named refusal)");
+        }
+        if !inv_preds.is_empty() {
+            return err("loop_invariant! in iterator for loop outside formal subset (next-element head not modeled; named refusal)".to_string());
         }
         let len_expr = v.leaves.get(".len").cloned();
         self.record_loop(format!(
@@ -13125,9 +13268,13 @@ impl<'a> Lower<'a> {
             };
             self.bind_pattern(&fl.pat, elem, &eff, &origin)?;
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-            self.block_value(&fl.body, &eff)?;
+            let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+            inv_first = false;
+            self.block_value(&inv_body, &eff)?;
+            self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
         }
         self.loop_flags.pop();
+        self.record_loop_invariants(&inv_preds, "for");
         Ok(())
     }
 
