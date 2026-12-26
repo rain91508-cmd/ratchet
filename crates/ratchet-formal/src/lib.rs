@@ -28,7 +28,7 @@ pub mod vcgen;
 
 pub use contract::Contract;
 pub use encode::{
-    encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, MethodSummary,
+    encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, ProbeLayer, MethodSummary,
     ScheduleAction, ScheduleDag, CensusField, ScanAction, ScanExprAst, ScanHelper,
     ScanMethod, ScanStmtAst, ScanSummary, ScanTouch, ScannerDerivation, RawAttr, RawExpr, RawFieldDecl,
     RawGenericArg, RawHelperBody, RawMethodBody, RawToken, RawType, TyRes,

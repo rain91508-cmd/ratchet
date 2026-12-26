@@ -125,3 +125,43 @@ fn guide_counterexample_fst_example() -> std::io::Result<()> {
     assert!(ts.counterexample_replay_mismatches(&model, &trace).is_empty());
     Ok(())
 }
+
+
+#[test]
+fn guide_probe_layers_example() {
+    // Guide "Probe layers": stripped fields are listed in
+    // `encoded.probe_layers`, never silently dropped, and no
+    // probe name reaches a property leaf.
+    const SRC: &str = r#"
+use ratchet::{cl_component, cl_impl, Next, Probe};
+#[cl_component]
+pub struct CounterCL {
+    #[state(default = 0)]
+    pub count: u64,
+    #[next]
+    pub count_next: Next<u64>,
+    #[probe(layer = "debug", expr = self.count)]
+    pub count_probe: Probe<u64>,
+}
+impl CounterCL {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl CounterCL {
+    #[once]
+    pub fn step(&mut self) { self.count_next.set(self.count + 1); }
+}
+"#;
+    let encoded = ratchet_formal::encode(
+        &[SRC],
+        &ratchet_formal::EncodeConfig::new("CounterCL"),
+    )
+    .expect("encode probe example");
+    for p in &encoded.probe_layers {
+        assert_eq!(p.field, "count_probe");
+        assert_eq!(p.layer, "debug");
+        assert!(!p.rw);
+    }
+    assert_eq!(encoded.probe_layers.len(), 1);
+    assert!(encoded.ts.leaves.keys().all(|k| !k.contains("probe")));
+}

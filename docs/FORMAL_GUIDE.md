@@ -273,6 +273,33 @@ the solver actually made against the replay; a mismatch
 means the model is not a trace of this system (wrong depth
 or stale encoding) and the waveform would mislead.
 
+## Probe layers
+
+`#[probe(layer = "debug", expr = ...)]` fields are
+observation only. Formal encoding strips every probe layer:
+no state/input/output/obligation/property leaf, and the
+transition system is identical to the same component without
+probes (strip-asserted differentially; the shape ledger
+records `probe-field`/`probe-rw` plus `probe-layer:<layer>`).
+The stripped fields are listed, not silently dropped:
+
+```rust
+for p in &encoded.probe_layers {
+    // p.field, p.layer, p.rw
+}
+assert!(encoded.ts.leaves.keys().all(|k| !k.contains("probe")));
+```
+
+Layer names are flat identifiers
+(`[A-Za-z0-9_-]+`); a missing or non-flat layer refuses by
+name at encode time, matching the derive layer. Reading or
+forcing a probe in checked code refuses by name. An `rw`
+probe's force/release is a testbench action: proofs are
+stated under strip + no-force (named exclusion). SV emission
+policy is per layer (`ProbePolicy::Strip` default,
+byte-identical SV; `Ports`/`Bind` observe), keyed on the
+same layer name this ledger records.
+
 ## Refusals
 
 Out-of-fragment is refused **by name**, never silently
