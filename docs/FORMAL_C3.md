@@ -1516,10 +1516,14 @@ mutant, bitwuzla unless noted):
 No FAIL divergence remains. ExecuteCL/MultiplierCL
 cones are solver-bound at both depths (64-bit
 multiply/CLMUL and execute datapath); SeqPlruCL/
-SetAssocLruCL remain DUT-text elaboration-bound
-(3.0 MB / 5.4 MB DUT, 4.68 MB / 8.30 MB miter;
-SV-emitter size is the separable follow-up, parallel
-stream); TopPipelineCL contains ExecuteCL and needs
+SetAssocLruCL were DUT-text elaboration-bound
+(3.0 MB / 5.4 MB DUT, 4.68 MB / 8.30 MB miter);
+re-measured on the merged SV-emitter-size tree
+(DUT 1.05 MB / 1.33 MB, miter 2.75 MB / 4.20 MB)
+prove-4/BMC-6 still Unknown bitwuzla+boolector,
+SetAssocLruCL mutant now FAILs 48.0 s, SeqPlruCL
+mutant still inconclusive -- now solver/frontend
+bound at cap, not text-size bound; TopPipelineCL contains ExecuteCL and needs
 a boundary invariant or the Execute cone to close.
 The unknowns harness `emit_dut` now mirrors the
 hierarchy-top emit (fetch all-Halt imem literal) so
