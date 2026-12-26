@@ -1645,3 +1645,50 @@ z3-only 4, bitwuzla-only 1 (TopPipelineCL),
 harness-only 1, miter-refused 0, SV-emission-refused
 0, encode-refused 0; total 60. Original tables
 unrewritten.
+
+## Addendum 2026-12-26 (LRU invariant preservation pair)
+
+The SeqPlruCL/SetAssocLruCL strengthened-invariant
+preservation legs left cvc5-Unknown in the previous
+addendum now discharge pair-required. Decomposition:
+preservation in fact holds unconditionally under the
+caller precondition (input set/way indices in range,
+the env the safety legs use), so the new
+`prove_step_sliced_unconditional` slice -- goal cone
+only, neither `obligations_bad` nor the legality
+constraints as roots or assertions -- is sound for
+preservation (dropping assumptions strengthens the
+query; safety remains the separate C1 legs) and cuts
+the slice from 3,125 / 7,203 assignments to
+1,920 / 2,682-2,690 on state clauses and single
+digits elsewhere. cvc5 remains Unknown at the 20 s
+sliced cap on the state-clause helper cone, sliced
+and boundary-case-split alike (z3 UNSAT ~1.2 s /
+~3-4.8 s); under the any-two-engines ruling the
+counted pair is z3 + bitwuzla via
+`prove_step_sliced_unconditional_with_config`
+(bitwuzla 0.35 s / 0.78-0.92 s per state clause).
+Gate `unknowns_c3_unknown5_invariant_gate`
+(env-gated `RATCHET_FORMAL_UNK5_INV=1`): all
+SeqPlruCL (9) and SetAssocLruCL (26, transitive
+clauses flattened) invariant clauses UNSAT both
+engines at cap; init and planted-false-conjunct
+controls unchanged. Differential
+`unknowns_lru_preservation_unconditional_differential`:
+conditional and unconditional forms agree UNSAT on a
+clause both discharge (3,046 vs 3 assignments), and
+a planted false goal is SAT under the unconditional
+form, so dropping the fault/legality cones does not
+vacuously discharge. `SlicedProof::summary` now names
+the actual engines instead of hardcoding z3/cvc5.
+
+No C3 verdict or count change: the miter legs for
+SeqPlruCL/SetAssocLruCL remain Unknown at the 60 s
+cap, so counts stand at proven 47, Unknown 4,
+prove-only 3, z3-only 4, bitwuzla-only 1,
+harness-only 1, refused 0/0/0; total 60. What
+changed is the invariant the miter asserts is now
+itself preservation-proven pair-required for both
+LRU wrappers, as it already was for ExecuteCL,
+MultiplierCL, and TopPipelineCL. Original tables
+unrewritten.

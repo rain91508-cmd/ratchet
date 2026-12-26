@@ -15,7 +15,9 @@
 use ratchet_formal::corpus::*;
 use ratchet_formal::smt::Expr;
 use ratchet_formal::sv::{emit_config_for, run_tool_env, tool_gate};
-use ratchet_formal::{solver_gate, Encoded, SlicedProof};
+use ratchet_formal::{
+    solver_gate, Encoded, EngineConfig, EngineKind, SlicedProof, SolverConfig,
+};
 use ratchet_sv::{emit, emit_design, DesignConfig, PortGroup, SourceFile, VersionSignal};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -3103,7 +3105,26 @@ fn unknowns_c3_unknown5_invariant_gate() {
                 Expr::bv_var("issue_arg0.op.tag", 8),
                 Expr::bv(8, 8),
             )],
+            // LRU preservation is discharged without the
+            // no-fault assumption (below), so the caller
+            // precondition the safety legs use -- input
+            // set/way indices in range -- is explicit env.
+            "SeqPlruCL" | "SetAssocLruCL" => lru_bounds(name).1,
             _ => Vec::new(),
+        };
+        // LRU pair: z3 + bitwuzla (any two independent
+        // engines). cvc5 is Unknown at the 20 s cap on
+        // the state-clause helper cone even sliced and
+        // case-split; bitwuzla discharges each clause in
+        // well under a second. Timeout stays the env cap.
+        let lru_cfg = {
+            let mut cfg = SolverConfig::from_env()
+                .unwrap_or_else(|e| panic!("solver configuration: {e}"));
+            cfg.engines = vec![
+                EngineConfig::new(EngineKind::Z3),
+                EngineConfig::new(EngineKind::Bitwuzla),
+            ];
+            cfg
         };
         if std::env::var_os("RATCHET_FORMAL_UNK5_INV").is_none() {
             println!("{name} invariant preservation skip (set RATCHET_FORMAL_UNK5_INV=1)");
@@ -3117,13 +3138,40 @@ fn unknowns_c3_unknown5_invariant_gate() {
             Expr::And(cs) => cs.clone(),
             other => vec![other.clone()],
         };
+        let clause_filter = std::env::var("RATCHET_FORMAL_UNK5_INV_CLAUSES").ok();
         for (i, clause) in clauses.iter().enumerate() {
-            let p = enc.ts.prove_step_sliced(
-                &BTreeMap::new(),
-                &[inv_of(&enc), inv.clone()],
-                &env,
-                std::slice::from_ref(clause),
-            );
+            if let Some(f) = &clause_filter {
+                if !f.split(',').any(|x| x == i.to_string()) {
+                    continue;
+                }
+            }
+            // LRU: the conditional query's slice is the
+            // obligations cone (3,125 / 7,203 assignments;
+            // state clauses z3 UNSAT, cvc5 Unknown at the
+            // 20 s cap, SetAssoc transitive Unknown both).
+            // Preservation in fact holds unconditionally
+            // under the caller precondition, so the
+            // goal-cone-only unconditional slice is the
+            // decomposition that discharges pair-required
+            // (z3+bitwuzla; cvc5 Unknown at cap on the
+            // helper cone, sliced and case-split alike);
+            // safety stays with the C1 legs.
+            let p = if matches!(name, "SeqPlruCL" | "SetAssocLruCL") {
+                enc.ts.prove_step_sliced_unconditional_with_config(
+                    &BTreeMap::new(),
+                    &[inv_of(&enc), inv.clone()],
+                    &env,
+                    std::slice::from_ref(clause),
+                    &lru_cfg,
+                )
+            } else {
+                enc.ts.prove_step_sliced(
+                    &BTreeMap::new(),
+                    &[inv_of(&enc), inv.clone()],
+                    &env,
+                    std::slice::from_ref(clause),
+                )
+            };
             if std::env::var_os("RATCHET_FORMAL_UNK5_INV_PROBE").is_some() {
                 println!("{name} clause {i}: {}", p.summary());
             } else {
@@ -3147,6 +3195,59 @@ fn unknowns_c3_unknown5_invariant_gate() {
         .map(|(n, e)| (n.clone(), e.eval(&BTreeMap::new())))
         .collect();
     assert_eq!(bad.eval(&init), 0, "planted invariant must fail init");
+}
+
+/// Differential gate for the unconditional slice:
+/// on a clause both forms discharge (SeqPlruCL pending
+/// not-consumed) verdicts agree pair-required and the
+/// goal-cone slice is strictly smaller; a planted false
+/// goal is SAT under the unconditional form, so dropping
+/// the fault/legality cones does not vacuously discharge.
+#[test]
+fn unknowns_lru_preservation_unconditional_differential() {
+    if !solver_gate("unknowns_lru_preservation_unconditional_differential") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("SeqPlruCL");
+    let inv = seq_plru_invariant();
+    let env = lru_bounds("SeqPlruCL").1;
+    let clauses: Vec<Expr> = match &inv {
+        Expr::And(cs) => cs.clone(),
+        other => vec![other.clone()],
+    };
+    let clause = &clauses[5];
+    let cond = enc.ts.prove_step_sliced(
+        &BTreeMap::new(),
+        &[inv_of(&enc), inv.clone()],
+        &env,
+        std::slice::from_ref(clause),
+    );
+    let uncond = enc.ts.prove_step_sliced_unconditional(
+        &BTreeMap::new(),
+        &[inv_of(&enc), inv.clone()],
+        &env,
+        std::slice::from_ref(clause),
+    );
+    assert_unsat("SeqPlruCL clause5 conditional", &cond);
+    assert_unsat("SeqPlruCL clause5 unconditional", &uncond);
+    assert!(
+        uncond.assignments < cond.assignments,
+        "goal-cone slice {} must be below fault-cone slice {}",
+        uncond.assignments,
+        cond.assignments
+    );
+    // Planted false goal with a small cone: a pending
+    // slot presented this tick is never consumed at the
+    // next boundary, so this goal is false on every tick.
+    let false_goal = Expr::bool_var("access_req.consumed");
+    let p = enc.ts.prove_step_sliced_unconditional(
+        &BTreeMap::new(),
+        &[inv_of(&enc), inv.clone()],
+        &env,
+        std::slice::from_ref(&false_goal),
+    );
+    assert_sat("SeqPlruCL planted false goal unconditional", &p);
 }
 
 /// Unknown-5 decomposition (2026-12-25): ExecuteCL,
