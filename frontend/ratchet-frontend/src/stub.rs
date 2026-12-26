@@ -3370,7 +3370,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
             }
             "hashmap_new" => {
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::FastMap::default()); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::default()); }}\n}}\n\n"
                 ));
             }
             "vec_len_data" => {
@@ -3625,7 +3625,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 1;
+const STUB_SIGNATURE_VERSION: u64 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -3805,12 +3805,30 @@ fn hash_item_for_stub(
         h.write_str(seg);
     }
     h.write_u64(0x9e37);
-    if model.pure_paths.contains(path) {
-        // Pure modules are expanded and patched as a
-        // whole; hash in full (conservative).
-        hash_tokens_of(h, item, scratch);
-        return;
-    }
+    // With lazy bodies, fn bodies in items are blank;
+    // hash the recorded body hash instead of the blank
+    // block wherever the body is not replaced in the stub.
+    let body_hash = |h: &mut crate::hash::FastHasher,
+                     sig: &syn::Signature,
+                     block: &syn::Block,
+                     scratch: &mut String| {
+        let pos = sig.ident.span().start();
+        match model
+            .body_hashes
+            .get(&(sig.ident.to_string(), pos.line, pos.column))
+        {
+            Some(entries) => {
+                // Hash all candidates: conservative when a
+                // name+position is shared across containers.
+                let mut hashes: Vec<u64> = entries.iter().map(|(_, hash)| *hash).collect();
+                hashes.sort_unstable();
+                for hash in hashes {
+                    h.write_u64(hash);
+                }
+            }
+            None => hash_tokens_of(h, block, scratch),
+        }
+    };
     match item {
         syn::Item::Impl(imp) => {
             for a in &imp.attrs {
@@ -3830,15 +3848,64 @@ fn hash_item_for_stub(
                         }
                         hash_tokens_of(h, &f.vis, scratch);
                         hash_tokens_of(h, &f.sig, scratch);
-                        if body_replaced_in_stub(item, imp, f, model, cg) {
+                        if body_replaced_in_stub(item, imp, f, model, cg)
+                            && !model.pure_paths.contains(path)
+                        {
                             h.write_u64(0xb0d1);
                         } else {
-                            hash_tokens_of(h, &f.block, scratch);
+                            body_hash(h, &f.sig, &f.block, scratch);
                         }
                     }
                     other => hash_tokens_of(h, other, scratch),
                 }
             }
+        }
+        syn::Item::Fn(f) => {
+            for a in &f.attrs {
+                hash_tokens_of(h, a, scratch);
+            }
+            hash_tokens_of(h, &f.vis, scratch);
+            hash_tokens_of(h, &f.sig, scratch);
+            body_hash(h, &f.sig, &f.block, scratch);
+        }
+        syn::Item::Trait(t) => {
+            for a in &t.attrs {
+                hash_tokens_of(h, a, scratch);
+            }
+            hash_tokens_of(h, &t.vis, scratch);
+            h.write_str(&t.ident.to_string());
+            hash_tokens_of(h, &t.generics, scratch);
+            for ti in &t.items {
+                match ti {
+                    syn::TraitItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_of(h, a, scratch);
+                        }
+                        hash_tokens_of(h, &f.sig, scratch);
+                        match &f.default {
+                            Some(b) => body_hash(h, &f.sig, b, scratch),
+                            None => h.write_u64(0),
+                        }
+                    }
+                    other => hash_tokens_of(h, other, scratch),
+                }
+            }
+        }
+        syn::Item::Mod(m) => {
+            // Inline mods are normally recursed into
+            // module_items; an unrecursed mod item here may
+            // contain blanked bodies, so hash its structure
+            // plus every recorded body hash in its span is
+            // not available: fall back to full token hash
+            // plus source-hash sensitivity via item count
+            // is unsafe. Instead hash tokens and mark with
+            // a volatile component when lazy.
+            // Inline mods are recursed into module_items
+            // by collect, so a Mod item here has no content
+            // (or is cfg-test/unresolved); token hash is
+            // exact either way.
+            let _ = m;
+            hash_tokens_of(h, item, scratch);
         }
         other => hash_tokens_of(h, other, scratch),
     }
@@ -3958,10 +4025,20 @@ fn emit_crate_with(
         }
         return Ok(());
     }
-    let model = if tree {
-        crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
+    let cache_dir_early = out_dir.join(".ratchet-cache");
+    let _ = std::fs::create_dir_all(&cache_dir_early);
+    let model = crate::model::parse_model_cached(model_paths, tree, tb_mode, &cache_dir_early)?;
+    let model = if model.body_lookup_failed {
+        if timing {
+            eprintln!("timing parse cache: ambiguous body lookup, full reparse");
+        }
+        if tree {
+            crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
+        } else {
+            crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
+        }
     } else {
-        crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
+        model
     };
     if timing {
         eprintln!("timing parse: {:.3}s", t0.elapsed().as_secs_f64());
@@ -4018,7 +4095,21 @@ fn emit_crate_with(
             std::fs::read_to_string(&stub_cache)
                 .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
         } else {
-            let stub = emit_stub(&model, &layouts, &cg, &cache_dir)?;
+            // Header-only model: stub rendering needs real
+            // fallback bodies and derive expansion inputs,
+            // so re-parse fully for the render. This is the
+            // signature-miss path, already dominated by the
+            // stub render itself.
+            let stub = if model.lazy_bodies {
+                let full = if tree {
+                    crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
+                } else {
+                    crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
+                };
+                emit_stub(&full, &layouts, &cg, &cache_dir)?
+            } else {
+                emit_stub(&model, &layouts, &cg, &cache_dir)?
+            };
             std::fs::write(&stub_cache, &stub)
                 .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
             stub

@@ -9900,7 +9900,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-const CACHE_VERSION: &str = "8";
+const CACHE_VERSION: &str = "9";
 
 
 
@@ -10116,6 +10116,27 @@ fn cache_store_failure(index: &mut CacheIndex, cache_dir: &Path, key: &str, err:
     index.dirty = true;
 }
 
+/// Body fingerprint for cache keys: the fragment hash
+/// when lazy, else token hash of the real body. Both are
+/// the same token-hash definition.
+fn body_hash(info: &Option<crate::model::BodyInfo>, body: &syn::Block) -> u64 {
+    match info {
+        Some(info) => info.hash,
+        None => crate::parse_cache::body_token_hash(body),
+    }
+}
+
+fn materialized_action(action: &ActionDef) -> Result<std::borrow::Cow<'_, ActionDef>, String> {
+    match &action.body_info {
+        Some(info) if action.body.stmts.is_empty() => {
+            let mut a = action.clone();
+            a.body = info.materialize()?;
+            Ok(std::borrow::Cow::Owned(a))
+        }
+        _ => Ok(std::borrow::Cow::Borrowed(action)),
+    }
+}
+
 fn plain_method_cache_key(
     pm: &PlainMethodDef,
     ctx: u64,
@@ -10134,8 +10155,7 @@ fn plain_method_cache_key(
     for (n, t) in &pm.args {
         let _ = write!(s, "{}:{},", n, t.key());
     }
-    let body = &pm.body;
-    let _ = write!(s, "|{}", quote::quote!(#body).to_string());
+    let _ = write!(s, "|{:016x}", body_hash(&pm.body_info, &pm.body));
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
@@ -10228,8 +10248,7 @@ fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String
     for (n, t) in &action.args {
         let _ = write!(s, "{}:{},", n, t.key());
     }
-    let body = &action.body;
-    let _ = write!(s, "|{}", quote::quote!(#body).to_string());
+    let _ = write!(s, "|{:016x}", body_hash(&action.body_info, &action.body));
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
 
@@ -10335,7 +10354,8 @@ fn compile_one_action(
         plain_call_shims: BTreeMap::new(),
         closure_counter: 0,
     };
-    compile_action(&mut module, &mut shared, comp, action, fctx)
+    let action_owned = materialized_action(action)?;
+    compile_action(&mut module, &mut shared, comp, &action_owned, fctx)
         .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp.name, action.name))?;
     let product = module.finish();
     let bytes = product.emit().map_err(|e| format!("emit object: {e}"))?;
@@ -10397,7 +10417,7 @@ fn helper_cache_key(
         let _ = write!(s, "{}:{}={},", n, t.key(), v);
     }
     if let Some(body) = &h.body {
-        let _ = write!(s, "|{}", quote::quote!(#body));
+        let _ = write!(s, "|{:016x}", body_hash(&h.body_info, body));
     }
     format!("{:016x}", crate::hash::fast_hash_str(&s))
 }
@@ -10561,6 +10581,17 @@ fn compile_one_helper(
     next_assert: i32,
     next_oob: i32,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
+    // Materialize lazy body on cache miss.
+    let helper_owned;
+    let helper = match (&helper.body_info, &helper.body) {
+        (Some(info), Some(body)) if body.stmts.is_empty() => {
+            let mut h = helper.clone();
+            h.body = Some(info.materialize()?);
+            helper_owned = h;
+            &helper_owned
+        }
+        _ => helper,
+    };
     let mut fctx = FunctionBuilderContext::new();
     let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
         .map_err(|e| format!("object builder: {e}"))?;
@@ -10682,7 +10713,11 @@ fn compile_one_plain_method(
         self_kind: pm.self_kind,
         args: pm.args.clone(),
         ret: pm.ret.clone(),
-        body: pm.body.clone(),
+        body: match &pm.body_info {
+            Some(info) if pm.body.stmts.is_empty() => info.materialize()?,
+            _ => pm.body.clone(),
+        },
+        body_info: pm.body_info.clone(),
         vis: pm.vis.clone(),
         sig: pm.sig.clone(),
         line: pm.line,

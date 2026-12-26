@@ -3,6 +3,7 @@ mod codegen;
 mod hash;
 mod layouts;
 mod model;
+mod parse_cache;
 mod stub;
 mod types;
 

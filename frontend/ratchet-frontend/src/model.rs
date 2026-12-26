@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
 use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use crate::hash::{FastMap, FastSet};
+pub use crate::parse_cache::{BodyInfo, BodyKey};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -85,6 +86,10 @@ pub struct ActionDef {
     pub args: Vec<(String, Ty)>,
     pub ret: Ty,
     pub body: syn::Block,
+    /// Lazy body (header/body split): when present, `body`
+    /// may be an empty placeholder and the real body is
+    /// materialized from here on codegen cache miss.
+    pub body_info: Option<BodyInfo>,
     pub vis: syn::Visibility,
     pub sig: syn::Signature,
     pub line: usize,
@@ -117,6 +122,7 @@ pub struct PlainMethodDef {
     pub args: Vec<(String, Ty)>,
     pub ret: Ty,
     pub body: syn::Block,
+    pub body_info: Option<BodyInfo>,
     pub vis: syn::Visibility,
     pub sig: syn::Signature,
     pub line: usize,
@@ -133,6 +139,7 @@ pub struct HelperDef {
     pub generic_order: Vec<(bool, String)>,
     pub const_param_types: Vec<(String, Ty)>,
     pub body: Option<syn::Block>,
+    pub body_info: Option<BodyInfo>,
     pub line: usize,
     pub col: usize,
     pub is_pure: bool,
@@ -218,6 +225,15 @@ pub struct Model {
     pub plain_methods: BTreeMap<(String, String), PlainMethodDef>,
     pub assoc_consts: BTreeMap<(String, String), (Ty, syn::Expr)>,
     pub skipped: Vec<String>,
+    /// Body hashes by fn identity, for stub signature
+    /// (header items have blank bodies).
+    pub body_hashes: FastMap<BodyKey, Vec<(String, u64)>>,
+    /// True when module_items are header-only (fn bodies
+    /// blanked); stub rendering then needs a full re-parse.
+    pub lazy_bodies: bool,
+    /// A lazy body lookup was ambiguous; caller should
+    /// re-parse without the fragment cache.
+    pub body_lookup_failed: bool,
     pub source_hash: u64,
     pub source_files: Vec<(String, u64)>,
 }
@@ -1020,6 +1036,61 @@ fn ty_refs_missing(ty: &Ty, supported: &FastSet<String>) -> bool {
 }
 
 
+/// Header/body parse-cache state threaded through collect.
+struct CollectCtx {
+    cache_dir: Option<PathBuf>,
+    bodies: FastMap<BodyKey, Vec<crate::parse_cache::BodyEntry>>,
+    lazy_bodies: bool,
+    ambiguous: bool,
+    lookup_failed: bool,
+    hits: usize,
+    misses: usize,
+}
+
+impl CollectCtx {
+    fn register(&mut self, frag: crate::parse_cache::FileFragment) {
+        for (key, entry) in frag.bodies {
+            let entries = self.bodies.entry(key).or_default();
+            if entries
+                .iter()
+                .any(|e| e.container == entry.container && e.info.hash != entry.info.hash)
+            {
+                self.ambiguous = true;
+            }
+            if !entries
+                .iter()
+                .any(|e| e.container == entry.container && e.info.hash == entry.info.hash)
+            {
+                entries.push(entry);
+            }
+        }
+    }
+    fn lookup(
+        &mut self,
+        container: &str,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<BodyInfo> {
+        let entries = self.bodies.get(&(name.to_string(), line, col))?;
+        let mut matching = entries.iter().filter(|e| e.container == container);
+        if let Some(e) = matching.next() {
+            if matching.next().is_none() {
+                return Some(e.info.clone());
+            }
+            self.lookup_failed = true;
+            return None;
+        }
+        if entries.len() == 1 {
+            return Some(entries[0].info.clone());
+        }
+        // Multiple bodies share name+position and none
+        // matches the container: ambiguous.
+        self.lookup_failed = true;
+        None
+    }
+}
+
 fn collect_items(
     path: &Path,
     recurse_mods: bool,
@@ -1030,6 +1101,7 @@ fn collect_items(
     pure_paths: &mut FastSet<Vec<String>>,
     source_hash: &mut crate::hash::FastHasher,
     source_files: &mut Vec<(String, u64)>,
+    ctx: &mut CollectCtx,
 ) -> Result<(), String> {
     let canon = path
         .canonicalize()
@@ -1044,7 +1116,43 @@ fn collect_items(
     source_files.push((canon.to_string_lossy().to_string(), file_hash));
     source_hash.write_bytes(canon.to_string_lossy().as_bytes());
     source_hash.write_bytes(src.as_bytes());
-    let file = syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    // Header/body split: on a fragment hit, syn-parse only
+    // the header source (fn bodies blanked, positions
+    // preserved) and register lazy bodies. On a miss,
+    // full-parse and build/validate/store the fragment.
+    let mut header_items: Option<Vec<syn::Item>> = None;
+    if crate::parse_cache::cache_enabled() {
+        if let Some(dir) = &ctx.cache_dir {
+            if let Some(frag) = crate::parse_cache::load_fragment(dir, &canon, file_hash) {
+                if let Ok(file) = syn::parse_file(&frag.header_src) {
+                    ctx.register(frag);
+                    ctx.lazy_bodies = true;
+                    ctx.hits += 1;
+                    header_items = Some(file.items);
+                }
+            }
+        }
+    }
+    let items = match header_items {
+        Some(items) => items,
+        None => {
+            let file =
+                syn::parse_file(&src).map_err(|e| format!("parse {}: {e}", path.display()))?;
+            if crate::parse_cache::cache_enabled() && ctx.cache_dir.is_some() {
+                if let Some(frag) = crate::parse_cache::build_fragment(
+                    ctx.cache_dir.as_deref(),
+                    &canon,
+                    &src,
+                    file_hash,
+                    &file.items,
+                ) {
+                    ctx.register(frag);
+                    ctx.misses += 1;
+                }
+            }
+            file.items
+        }
+    };
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mod_dir = if stem == "lib" || stem == "main" || stem == "mod" {
@@ -1053,7 +1161,7 @@ fn collect_items(
         parent.join(stem)
     };
     collect_mod_items(
-        file.items,
+        items,
         recurse_mods,
         seen,
         prefix,
@@ -1064,6 +1172,7 @@ fn collect_items(
         pure_paths,
         source_hash,
         source_files,
+        ctx,
     )
 }
 
@@ -1079,6 +1188,7 @@ fn collect_mod_items(
     pure_paths: &mut FastSet<Vec<String>>,
     source_hash: &mut crate::hash::FastHasher,
     source_files: &mut Vec<(String, u64)>,
+    ctx: &mut CollectCtx,
 ) -> Result<(), String> {
     for item in items {
         match item {
@@ -1094,7 +1204,7 @@ fn collect_mod_items(
                         pure_paths.insert(child.clone());
                     }
                     let child_dir = mod_dir.join(&name);
-                    collect_mod_items(sub_items, recurse_mods, seen, &child, &child_dir, out, out_files, file_id, pure_paths, source_hash, source_files)?;
+                    collect_mod_items(sub_items, recurse_mods, seen, &child, &child_dir, out, out_files, file_id, pure_paths, source_hash, source_files, ctx)?;
                 } else if recurse_mods {
                     let cand1 = mod_dir.join(format!("{name}.rs"));
                     let cand2 = mod_dir.join(&name).join("mod.rs");
@@ -1106,7 +1216,7 @@ fn collect_mod_items(
                         None
                     };
                     if let Some(t) = target {
-                        collect_items(&t, recurse_mods, seen, &child, out, out_files, pure_paths, source_hash, source_files)?;
+                        collect_items(&t, recurse_mods, seen, &child, out, out_files, pure_paths, source_hash, source_files, ctx)?;
                     } else {
                         out.push((prefix.to_vec(), syn::Item::Mod(m)));
                     out_files.push(file_id);
@@ -1141,25 +1251,36 @@ fn collect_mod_items(
 }
 
 pub fn parse_model(paths: &[&Path]) -> Result<Model, String> {
-    parse_model_inner(paths, false, false)
+    parse_model_inner(paths, false, false, None)
 }
 
 pub fn parse_model_tree(paths: &[&Path]) -> Result<Model, String> {
-    parse_model_inner(paths, true, false)
+    parse_model_inner(paths, true, false, None)
 }
 
 pub fn parse_model_with_plain_methods(
     paths: &[&Path],
     compile_plain_methods: bool,
 ) -> Result<Model, String> {
-    parse_model_inner(paths, false, compile_plain_methods)
+    parse_model_inner(paths, false, compile_plain_methods, None)
 }
 
 pub fn parse_model_tree_with_plain_methods(
     paths: &[&Path],
     compile_plain_methods: bool,
 ) -> Result<Model, String> {
-    parse_model_inner(paths, true, compile_plain_methods)
+    parse_model_inner(paths, true, compile_plain_methods, None)
+}
+
+/// Parse with the header/body fragment cache in
+/// `cache_dir` (see parse_cache.rs).
+pub fn parse_model_cached(
+    paths: &[&Path],
+    tree: bool,
+    compile_plain_methods: bool,
+    cache_dir: &Path,
+) -> Result<Model, String> {
+    parse_model_inner(paths, tree, compile_plain_methods, Some(cache_dir))
 }
 
 fn collect_struct_insts_ty(ty: &Ty, out: &mut Vec<(String, Vec<Ty>, Vec<ArrayLen>)>) {
@@ -1329,14 +1450,33 @@ fn specialize_generic_structs(
             consts: const_vals,
             vals: BTreeSet::new(),
         };
+        // With lazy bodies, the exact generic-const expr
+        // texts were recorded at fragment build time;
+        // evaluate those instead of visiting blank bodies.
+        let mut turbo_exprs: Vec<String> = Vec::new();
         for h in helper_fns.values() {
-            if let Some(b) = &h.body {
-                syn::visit::Visit::visit_block(&mut collector, b);
+            match &h.body_info {
+                Some(info) => turbo_exprs.extend(info.turbo.iter().cloned()),
+                None => {
+                    if let Some(b) = &h.body {
+                        syn::visit::Visit::visit_block(&mut collector, b);
+                    }
+                }
             }
         }
         for c in components.values() {
             for a in &c.actions {
-                syn::visit::Visit::visit_block(&mut collector, &a.body);
+                match &a.body_info {
+                    Some(info) => turbo_exprs.extend(info.turbo.iter().cloned()),
+                    None => syn::visit::Visit::visit_block(&mut collector, &a.body),
+                }
+            }
+        }
+        for text in &turbo_exprs {
+            if let Ok(e) = syn::parse_str::<syn::Expr>(text) {
+                if let Ok(v) = eval_const_int(&e, const_vals) {
+                    collector.vals.insert(v);
+                }
             }
         }
         concrete_consts.extend(collector.vals.into_iter().filter(|v| *v >= 1 && *v <= 512));
@@ -1633,6 +1773,7 @@ fn specialize_plain_methods(
                     args,
                     ret,
                     body: pm.body.clone(),
+                    body_info: pm.body_info.clone(),
                     vis: pm.vis.clone(),
                     sig: pm.sig.clone(),
                     line: pm.line,
@@ -1746,22 +1887,71 @@ fn parse_model_inner(
     paths: &[&Path],
     recurse_mods: bool,
     compile_plain_methods: bool,
+    cache_dir: Option<&Path>,
 ) -> Result<Model, String> {
     crate::types::set_allow_opaque(compile_plain_methods);
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t_collect = std::time::Instant::now();
-    let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
-    let mut item_files: Vec<u32> = Vec::new();
-    let mut pure_paths: FastSet<Vec<String>> = FastSet::default();
-    let mut seen: FastSet<PathBuf> = FastSet::default();
-    let mut source_hash = crate::hash::FastHasher::new();
-    let mut source_files: Vec<(String, u64)> = Vec::new();
-    for p in paths {
-        collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut item_files, &mut pure_paths, &mut source_hash, &mut source_files)?;
-    }
+    // Collect, with header/body fragment cache when a cache
+    // dir is given. Duplicate fn identity (name+position)
+    // with different bodies makes lazy lookup ambiguous:
+    // redo the collect with full parses (honest fallback).
+    let collect_all = |cache_dir: Option<&Path>| -> Result<
+        (
+            Vec<(Vec<String>, syn::Item)>,
+            Vec<u32>,
+            FastSet<Vec<String>>,
+            crate::hash::FastHasher,
+            Vec<(String, u64)>,
+            CollectCtx,
+        ),
+        String,
+    > {
+        let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
+        let mut item_files: Vec<u32> = Vec::new();
+        let mut pure_paths: FastSet<Vec<String>> = FastSet::default();
+        let mut seen: FastSet<PathBuf> = FastSet::default();
+        let mut source_hash = crate::hash::FastHasher::new();
+        let mut source_files: Vec<(String, u64)> = Vec::new();
+        let mut ctx = CollectCtx {
+            cache_dir: cache_dir.map(|d| d.to_path_buf()),
+            bodies: FastMap::default(),
+            lazy_bodies: false,
+            ambiguous: false,
+            lookup_failed: false,
+            hits: 0,
+            misses: 0,
+        };
+        for p in paths {
+            collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut item_files, &mut pure_paths, &mut source_hash, &mut source_files, &mut ctx)?;
+        }
+        Ok((module_items, item_files, pure_paths, source_hash, source_files, ctx))
+    };
+    let (module_items, item_files, pure_paths, source_hash, source_files, mut ctx) =
+        collect_all(cache_dir)?;
+    let (module_items, item_files, pure_paths, source_hash, source_files, ctx) =
+        if ctx.ambiguous && ctx.lazy_bodies {
+            if timing {
+                eprintln!("timing parse cache: ambiguous fn identity, full reparse");
+            }
+            collect_all(None)?
+        } else {
+            if ctx.ambiguous {
+                // Full bodies present; just don't trust lookup.
+                ctx.bodies.clear();
+            }
+            (module_items, item_files, pure_paths, source_hash, source_files, ctx)
+        };
+    let mut body_ctx = ctx;
 
     if timing {
-        eprintln!("timing parse collect(syn): {:.3}s", t_collect.elapsed().as_secs_f64());
+        eprintln!(
+            "timing parse collect(syn): {:.3}s (fragment hits {} misses {} lazy {})",
+            t_collect.elapsed().as_secs_f64(),
+            body_ctx.hits,
+            body_ctx.misses,
+            body_ctx.lazy_bodies
+        );
     }
     let t_model = std::time::Instant::now();
     #[allow(unused_assignments)]
@@ -2533,6 +2723,7 @@ fn parse_model_inner(
                     args,
                     ret,
                     body: f.block.clone(),
+                    body_info: body_ctx.lookup(name, &f.sig.ident.to_string(), pos.line, pos.column),
                     vis: f.vis.clone(),
                     sig: f.sig.clone(),
                     line: pos.line,
@@ -2562,6 +2753,7 @@ fn parse_model_inner(
                         args: Vec::new(),
                         ret: (**inner).clone(),
                         body,
+                        body_info: None,
                         vis: syn::Visibility::Inherited,
                         sig,
                         line: pos.line,
@@ -2648,6 +2840,7 @@ fn parse_model_inner(
                                     args: Vec::new(),
                                     ret,
                                     body,
+                                    body_info: None,
                                     vis: syn::Visibility::Inherited,
                                     sig,
                                     line: pos.line,
@@ -2697,6 +2890,7 @@ fn parse_model_inner(
                         args: Vec::new(),
                         ret,
                         body,
+                        body_info: None,
                         vis: syn::Visibility::Inherited,
                         sig,
                         line: pos.line,
@@ -2790,6 +2984,7 @@ fn parse_model_inner(
                     .collect(),
                 ret: subst_ty(&a.ret, &type_map, &const_map),
                 body: a.body.clone(),
+                body_info: a.body_info.clone(),
                 vis: a.vis.clone(),
                 sig: a.sig.clone(),
                 line: a.line,
@@ -2929,6 +3124,7 @@ fn parse_model_inner(
                     args,
                     ret,
                     body: f.block.clone(),
+                    body_info: body_ctx.lookup(&cname, &f.sig.ident.to_string(), f.sig.ident.span().start().line, f.sig.ident.span().start().column),
                     vis: f.vis.clone(),
                     sig: f.sig.clone(),
                     line: f.sig.ident.span().start().line,
@@ -2998,6 +3194,7 @@ fn parse_model_inner(
                 args,
                 ret,
                 body: f.block.clone(),
+                body_info: body_ctx.lookup(&cname, &f.sig.ident.to_string(), f.sig.ident.span().start().line, f.sig.ident.span().start().column),
                 vis: f.vis.clone(),
                 sig: f.sig.clone(),
                 line: f.sig.ident.span().start().line,
@@ -3077,6 +3274,7 @@ fn parse_model_inner(
                 args,
                 ret,
                 body: f.block.clone(),
+                body_info: body_ctx.lookup(&cname, "default", f.sig.ident.span().start().line, f.sig.ident.span().start().column),
                 vis: f.vis.clone(),
                 sig: f.sig.clone(),
                 line: f.sig.ident.span().start().line,
@@ -3250,6 +3448,11 @@ fn parse_model_inner(
             } else {
                 Some((*f.block).clone())
             },
+            body_info: if module.as_deref().map(|m| m.starts_with("ratchet_stdlib")).unwrap_or(false) {
+                None
+            } else {
+                body_ctx.lookup("", &name, pos.line, pos.column)
+            },
             line: pos.line,
             col: pos.column + 1,
             is_pure,
@@ -3316,6 +3519,7 @@ fn parse_model_inner(
                 generic_order: Vec::new(),
                 const_param_types: Vec::new(),
                 body: Some(f.block.clone()),
+                body_info: body_ctx.lookup(&tname, &name, pos.line, pos.column),
                 line: pos.line,
                 col: pos.column + 1,
                 is_pure: true,
@@ -3676,6 +3880,18 @@ fn parse_model_inner(
         plain_methods,
         assoc_consts,
         skipped,
+        body_hashes: body_ctx
+            .bodies
+            .iter()
+            .map(|(k, es)| {
+                (
+                    k.clone(),
+                    es.iter().map(|e| (e.container.clone(), e.info.hash)).collect(),
+                )
+            })
+            .collect(),
+        lazy_bodies: body_ctx.lazy_bodies,
+        body_lookup_failed: body_ctx.lookup_failed,
         source_hash: source_hash.finish(),
         source_files,
     })
