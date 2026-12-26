@@ -404,6 +404,11 @@ pub struct ContractProof {
     /// decrease + bounded-below discharged. Empty when no
     /// variant loop lowered into the action.
     pub variant_legs: Vec<(String, Leg)>,
+    /// Loop-invariant legs: per action, the
+    /// `loop-invariant` entry+preservation obligations
+    /// alone. UNSAT pair-required = invariant established
+    /// and preserved. Empty when no annotated loop.
+    pub loop_invariant_legs: Vec<(String, Leg)>,
     /// Variant text from the contract, or recovered from
     /// the loop census (helper-marked variant).
     pub total_variant: Option<String>,
@@ -462,6 +467,9 @@ impl ContractProof {
     pub fn variant_proven(&self) -> bool {
         self.variant_legs.iter().all(|(_, l)| leg_unsat(l))
     }
+    pub fn loop_invariant_proven(&self) -> bool {
+        self.loop_invariant_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
     /// Fully proven with no axiom dependency. An
     /// axiom-assumed ensures is never `proven`, however
     /// the other legs (never_panics, a second proven
@@ -476,6 +484,7 @@ impl ContractProof {
                 .iter()
                 .all(|(_, l)| leg_unsat(l))
             && self.variant_proven()
+            && self.loop_invariant_proven()
             && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
     }
     /// One-line verdict naming assumption vs proof.
@@ -572,6 +581,18 @@ impl ContractProof {
                     .join("; ")
             )
         };
+        let loop_inv = if self.loop_invariant_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " loop-invariant [{}]",
+                self.loop_invariant_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
         let loops = if self.total {
             format!(
                 " total loops [{}]",
@@ -615,7 +636,7 @@ impl ContractProof {
         // Axiom listing is unconditional: every verdict
         // summary names its axiom dependencies, empty or not.
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loop_inv}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
@@ -817,8 +838,12 @@ pub fn discharge_contract_with_sites(
     // run unconditionally in the tick.
     let mut never_panics_legs = Vec::new();
     let mut variant_legs: Vec<(String, Leg)> = Vec::new();
+    let mut loop_invariant_legs: Vec<(String, Leg)> = Vec::new();
     let mut loop_census: Vec<String> = Vec::new();
-    if contract.never_panics || contract.total {
+    let has_loop_inv = records.iter().any(|r| {
+        r.faults.iter().any(|(c, _)| c == "loop-invariant")
+    });
+    if contract.never_panics || contract.total || has_loop_inv {
         // Records to discharge: one per callee summary, or
         // every once/commit action of the method.
         let leg_records: Vec<&ActionFaults> = if summaries.is_empty() {
@@ -900,24 +925,41 @@ pub fn discharge_contract_with_sites(
                     check_both(&vq),
                 ));
             }
+            let inv_bad: Vec<Expr> = rec
+                .faults
+                .iter()
+                .filter(|(c, _)| c == "loop-invariant")
+                .map(|(_, e)| e.clone())
+                .collect();
+            if !inv_bad.is_empty() {
+                let mut iq = q.clone();
+                iq.assert(ts.at_cycle(&Expr::or(inv_bad), 0));
+                loop_invariant_legs.push((
+                    format!("{} loop-invariant", rec.base),
+                    check_both(&iq),
+                ));
+            }
             // Variant obligations discharge in their own
             // leg above; never-panics keeps every other
             // fault class, loop-bound included.
             let mut bad: Vec<Expr> = rec
                 .faults
                 .iter()
-                .filter(|(c, _)| c != "termination-variant")
+                .filter(|(c, _)| c != "termination-variant" && c != "loop-invariant")
                 .map(|(_, e)| e.clone())
                 .collect();
             for site in sites {
                 bad.push(site.requires_obligation.clone().not());
+            }
+            if !(contract.never_panics || contract.total) {
+                continue;
             }
             q.assert(ts.at_cycle(&Expr::or(bad), 0));
             let mut classes: Vec<String> = Vec::new();
             for (class, _) in rec
                 .faults
                 .iter()
-                .filter(|(c, _)| c != "termination-variant")
+                .filter(|(c, _)| c != "termination-variant" && c != "loop-invariant")
             {
                 if !classes.contains(class) {
                     classes.push(class.clone());
@@ -1086,6 +1128,7 @@ pub fn discharge_contract_with_sites(
         div_guard_legs,
         never_panics_legs,
         variant_legs,
+        loop_invariant_legs,
         total_variant,
         total: contract.total,
         loop_census,

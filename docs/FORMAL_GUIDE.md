@@ -184,7 +184,20 @@ requires+invariant; `#[total]` adds bounded-loop census
 (data-dependent loops refuse); `#[total(variant = expr)]`
 adds decrease + bounded-below obligation pair-required —
 loop-bound must still discharge, a variant never licenses
-silent truncation. `#[axiom]` is opt-in, listed
+silent truncation.
+
+Loop invariants: `loop_invariant!(pred);` as a leading
+statement of a `while`/`loop`/range-`for` body (iterator-`for` refuses by name) (formal-only,
+expands to nothing in simulator/SV) emits entry +
+preservation obligations, class `loop-invariant`,
+discharged pair-required as their own contract leg;
+`proven()` requires them, census records the invariant.
+Non-leading, outside-loop, and non-bool forms refuse by
+name. The transition encoding is not strengthened by
+the predicate (no assumption cut): the invariant is a
+proved obligation and a smaller separate leg, not a
+cone cut; loop-bound still must discharge.
+`#[axiom]` is opt-in, listed
 unconditionally, never counts proven; corpus use is none,
 scan-asserted.
 

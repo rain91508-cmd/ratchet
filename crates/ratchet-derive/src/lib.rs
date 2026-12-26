@@ -685,6 +685,9 @@ const MACRO_WHITELIST: &[&str] = &[
     // Tier 2 ghost update: ghost!(self.<ghost-field> = expr);
     // the Deriver special-cases it (pure RHS, no touches).
     "ghost",
+    // loop_invariant!(pred): formal-only per-loop annotation;
+    // predicate walked for purity, records no touches.
+    "loop_invariant",
     "panic", "unreachable", "todo", "unimplemented",
     // No `format!` / `vec!`: both materialize a heap temporary
     // (String / Vec), and temporaries are fixed-size plain data
