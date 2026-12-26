@@ -1051,7 +1051,71 @@ fn unknowns_miter_slice_refusals() {
     assert!(sliced.sv.contains("assert (corr_r);"));
     // Assumptions identical: full corr_r assumed in prove.
     assert!(sliced.sv.contains("assume (corr_r)"));
-    for bad in ["corr_x", "corr_r[999]", "corr_r[abc]", "inv"] {
+    // Multi-term decomposition: hypothesis is exactly the
+    // named corr_r clauses, not full corr_r, in both the
+    // past assertion and the initstate assumption.
+    let decomp = ratchet_formal::refine::emit_miter_sliced(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "corr_r[0]+corr_r[0]+corr_io[0]",
+    )
+    .unwrap();
+    assert!(decomp.sv.contains("assert (corr_r_0);"), "{}", decomp.sv);
+    assert!(decomp.sv.contains("assert (corr_io_0);"));
+    assert!(decomp.sv.contains("assume (corr_r_0);"));
+    assert!(!decomp.sv.contains("assert (corr_r);"));
+    assert!(!decomp.sv.contains("assume (corr_r);"));
+    assert_eq!(
+        decomp.sv.matches("wire corr_r_0 =").count(),
+        1,
+        "duplicate term must define its wire once"
+    );
+    // Assume-only hypothesis term: assumed past, never
+    // asserted; output slice does not re-prove register
+    // preservation.
+    let hyp = ratchet_formal::refine::emit_miter_sliced(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "assume:corr_r[0]+corr_io[0]",
+    )
+    .unwrap();
+    assert!(hyp.sv.contains("assume (corr_r_0);"));
+    assert!(!hyp.sv.contains("assert (corr_r_0);"));
+    assert!(hyp.sv.contains("assert (corr_io_0);"));
+    assert!(!hyp.sv.contains("assert (corr_r);"));
+    let hyp2 = ratchet_formal::refine::emit_miter_sliced(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "assume:corr_rnext[0]+corr_r[0]",
+    )
+    .unwrap();
+    assert!(hyp2.sv.contains("assume (corr_rnext_0);"));
+    assert!(!hyp2.sv.contains("assert (corr_rnext_0);"));
+    assert!(hyp2.sv.contains("assert (corr_r_0);"));
+    for bad in [
+        "assume:corr_io",
+        "assume:corr_r[999]",
+        "corr_x",
+        "corr_r[999]",
+        "corr_r[abc]",
+        "inv",
+        "corr_r[0]+corr_x",
+        "corr_r[0]+",
+        "+corr_io",
+        "corr_r[0]+corr_io[999]",
+    ] {
         let err = ratchet_formal::refine::emit_miter_sliced(
             &enc,
             &dut.sv,
@@ -3129,6 +3193,59 @@ fn sby_run_slang_optfull(
     )
 }
 
+fn sby_run_slang_abc(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_abc", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangabc-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_abc(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
 /// Unknown-5 strengthened invariant gate: init satisfies
 /// each invariant and one tick preserves it sliced
 /// pair-required under the auto-invariant, legality, no
@@ -3344,6 +3461,7 @@ fn unknowns_c3_unknown5() {
             "slang" => sby_run_slang(tag, sv, top, mode, d, engine, 60),
             "fast" => sby_run_slang_fast(tag, sv, top, mode, d, engine, 60),
             "optfull" => sby_run_slang_optfull(tag, sv, top, mode, d, engine, 60),
+            "abc" => sby_run_slang_abc(tag, sv, top, mode, d, engine, 60),
             _ => sby_run(tag, sv, top, mode, d, engine, 60),
         }
     };
@@ -3387,7 +3505,15 @@ fn unknowns_c3_unknown5() {
             assert_ne!(v, "FAIL", "{name} bmc6 divergence\n{out}");
         }
         if legs.contains("mutant") {
-            let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+            // Mutant wire: `corr_io` for the full/group
+            // miter; a decomposed slice names one of its
+            // asserted clause wires instead.
+            let wire = std::env::var("RATCHET_FORMAL_UNK5_MUTANT_WIRE")
+                .unwrap_or_else(|_| "corr_io".to_string());
+            let mutated = miter.sv.replace(
+                &format!("assert ({wire});"),
+                &format!("assert (!{wire});"),
+            );
             assert_ne!(mutated, miter.sv, "{name} mutation must apply");
             let (v, t, out) = run(
                 &format!("{name}-unk5-mut"), &mutated, &miter.top,
@@ -3398,3 +3524,286 @@ fn unknowns_c3_unknown5() {
         }
     }
 }
+
+/// Decomposed-slice counted legs (2026-12-26):
+/// ExecuteCL and MultiplierCL full/group/group-slice
+/// miters are Unknown at the 60 s/engine cap under
+/// every script (lean-min, opt-fast, opt-full, full
+/// slang, abc; depth 2 and 4; bitwuzla/boolector/z3/
+/// cvc5/yices), because a group slice still asserts
+/// full `corr_r` and its cone is the full cone.
+/// Multi-term decomposed slices (`emit_miter_sliced`)
+/// split the asserted conjunction by clause with
+/// hypothesis subsets (`assume:` terms). Coverage is
+/// checked below: every `corr_r`/`corr_rnext`/
+/// `corr_io` clause is asserted in some slice, and
+/// every assumed clause is asserted in some slice, so
+/// the conjunction is the full-miter statement by
+/// simultaneous induction (see `emit_miter_sliced`).
+///
+/// ExecuteCL: all four slices prove any-two
+/// (bitwuzla+boolector, opt-full, depth 4), BMC-6
+/// PASS, negated-clause mutant FAIL -- any-two proven
+/// by decomposition. MultiplierCL: control, io,
+/// clmul, and clmulr slices prove any-two; prod_hi/
+/// prod_lo slices are Unknown on every engine/script/
+/// depth tried (64-bit multiply equivalence), BMC-6
+/// Unknown, mutant FAIL -- MultiplierCL stays Unknown
+/// with the prod clauses as the named hole.
+///
+/// Env-gated heavy: RATCHET_FORMAL_DECOMP=1, optional
+/// RATCHET_FORMAL_DECOMP_ONLY=<label> to run one slice.
+#[test]
+fn unknowns_c3_decomposed() {
+    if tool_gate("unknowns_c3_decomposed", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_DECOMP").is_none() {
+        println!("unknowns_c3_decomposed: skip (set RATCHET_FORMAL_DECOMP=1)");
+        return;
+    }
+    fn terms(group: &str, idx: &[usize], assume: bool) -> Vec<String> {
+        idx.iter()
+            .map(|i| {
+                if assume {
+                    format!("assume:{group}[{i}]")
+                } else {
+                    format!("{group}[{i}]")
+                }
+            })
+            .collect()
+    }
+    fn rng(a: usize, b: usize) -> Vec<usize> {
+        (a..=b).collect()
+    }
+    fn join(parts: Vec<Vec<String>>) -> String {
+        parts.concat().join("+")
+    }
+    // (component, label, slice, script, mutant wire,
+    // prove expected PASS any-two, BMC-6 expected PASS)
+    let slices: Vec<(&str, &str, String, &str, &str, bool, bool)> = vec![
+        (
+            "ExecuteCL",
+            "exec-datapath",
+            join(vec![
+                terms("corr_r", &rng(0, 19), true),
+                terms("corr_io", &[1, 3], false),
+                terms("corr_rnext", &rng(8, 16), false),
+            ]),
+            "optfull",
+            "corr_io_3",
+            true,
+            true,
+        ),
+        (
+            "ExecuteCL",
+            "exec-ctrl-b1",
+            join(vec![
+                terms("corr_r", &rng(0, 7), true),
+                terms("corr_r", &rng(8, 21), false),
+                terms("corr_io", &[0, 1, 2, 4, 5, 6], false),
+                terms("corr_rnext", &rng(17, 39), false),
+            ]),
+            "optfull",
+            "corr_io_0",
+            true,
+            true,
+        ),
+        (
+            "ExecuteCL",
+            "exec-ctrl-b2",
+            join(vec![
+                terms("corr_r", &rng(0, 19), true),
+                terms("corr_rnext", &rng(0, 7), false),
+            ]),
+            "optfull",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "ExecuteCL",
+            "exec-regs-rnext",
+            join(vec![
+                terms("corr_r", &rng(0, 7), false),
+                terms("corr_rnext", &rng(0, 7), true),
+                terms("corr_r", &rng(8, 19), true),
+            ]),
+            "optfull",
+            "corr_r_0",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-control",
+            join(vec![
+                terms("corr_r", &[0, 1, 2, 7, 8, 9, 10, 11], false),
+                terms("corr_rnext", &[0, 1, 2, 7, 8, 9, 10, 11, 12], false),
+            ]),
+            "optfull",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-io",
+            join(vec![
+                terms("corr_r", &rng(0, 6), true),
+                vec!["corr_io".to_string()],
+            ]),
+            "min",
+            "corr_io",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-clmul",
+            join(vec![
+                terms("corr_r", &[5], false),
+                terms("corr_r", &rng(7, 11), true),
+                terms("corr_rnext", &[5], false),
+            ]),
+            "min",
+            "corr_rnext_5",
+            true,
+            false,
+        ),
+        (
+            "MultiplierCL",
+            "mul-clmulr",
+            join(vec![
+                terms("corr_r", &[6], false),
+                terms("corr_r", &rng(7, 11), true),
+                terms("corr_rnext", &[6], false),
+            ]),
+            "min",
+            "corr_rnext_6",
+            true,
+            false,
+        ),
+        (
+            "MultiplierCL",
+            "mul-prodlo",
+            join(vec![
+                terms("corr_r", &[4], false),
+                terms("corr_r", &rng(7, 11), true),
+                terms("corr_rnext", &[4], false),
+            ]),
+            "abc",
+            "corr_rnext_4",
+            false,
+            false,
+        ),
+        (
+            "MultiplierCL",
+            "mul-prodhi",
+            join(vec![
+                terms("corr_r", &[3], false),
+                terms("corr_r", &rng(7, 11), true),
+                terms("corr_rnext", &[3], false),
+            ]),
+            "abc",
+            "corr_rnext_3",
+            false,
+            false,
+        ),
+    ];
+    // Coverage checklist: asserted clauses cover every
+    // group clause of each component (ExecuteCL corr_r
+    // 22 / corr_rnext 40 / corr_io 7; MultiplierCL
+    // corr_r 12 / corr_rnext 13 / corr_io 7 via the
+    // corr_io group term), and every assumed clause is
+    // asserted somewhere in the same component.
+    for (name, nr, nrn, nio) in [("ExecuteCL", 22, 40, 7), ("MultiplierCL", 12, 13, 7)] {
+        let mut asserted: Vec<String> = Vec::new();
+        let mut assumed: Vec<String> = Vec::new();
+        for (comp, _, slice, _, _, _, _) in &slices {
+            if *comp != name {
+                continue;
+            }
+            for term in slice.split('+') {
+                if let Some(t) = term.strip_prefix("assume:") {
+                    assumed.push(t.to_string());
+                } else if term == "corr_io" {
+                    asserted.extend(terms("corr_io", &rng(0, nio - 1), false));
+                } else {
+                    asserted.push(term.to_string());
+                }
+            }
+        }
+        for (group, n) in [("corr_r", nr), ("corr_rnext", nrn), ("corr_io", nio)] {
+            for i in 0..n {
+                let clause = format!("{group}[{i}]");
+                assert!(
+                    asserted.contains(&clause),
+                    "{name} decomposition does not assert {clause}"
+                );
+            }
+        }
+        for clause in &assumed {
+            assert!(
+                asserted.contains(clause),
+                "{name} decomposition assumes {clause} asserted nowhere"
+            );
+        }
+        println!("{name} decomposition coverage complete");
+    }
+    let only = std::env::var("RATCHET_FORMAL_DECOMP_ONLY").ok();
+    for (name, label, slice, script, mutant_wire, prove_pass, bmc_pass) in &slices {
+        if let Some(only) = &only {
+            if only != label {
+                continue;
+            }
+        }
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter_sliced(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+            slice,
+        )
+        .unwrap_or_else(|e| panic!("{label} miter: {e}"));
+        let run = |tag: &str, sv: &str, mode: &str, d: u32, engine: &str| match *script {
+            "min" => sby_run_slang_min(tag, sv, &miter.top, mode, d, engine, 60),
+            "abc" => sby_run_slang_abc(tag, sv, &miter.top, mode, d, engine, 60),
+            _ => sby_run_slang_optfull(tag, sv, &miter.top, mode, d, engine, 60),
+        };
+        for engine in ["bitwuzla", "boolector"] {
+            let (v, t, out) = run(label, &miter.sv, "prove", 4, engine);
+            println!("{label} prove4 {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_ne!(v, "FAIL", "{label} prove {engine} divergence\n{out}");
+            if *prove_pass {
+                assert_eq!(v, "PASS", "{label} prove {engine} must PASS\n{out}");
+            }
+        }
+        let (v, t, out) = run(label, &miter.sv, "bmc", 6, "bitwuzla");
+        println!("{label} bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{label} bmc6 divergence\n{out}");
+        if *bmc_pass {
+            assert_eq!(v, "PASS", "{label} bmc6 must PASS\n{out}");
+        }
+        let mutated = miter.sv.replace(
+            &format!("assert ({mutant_wire});"),
+            &format!("assert (!{mutant_wire});"),
+        );
+        assert_ne!(mutated, miter.sv, "{label} mutation must apply");
+        let (v, t, out) = run(
+            &format!("{label}-mut"),
+            &mutated,
+            "bmc",
+            6,
+            "bitwuzla",
+        );
+        println!("{label} mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "FAIL", "{label} mutant differential control\n{out}");
+    }
+}
+

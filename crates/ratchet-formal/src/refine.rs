@@ -207,6 +207,30 @@ design.sv
     )
 }
 
+/// Slang frontend with `opt -full` then ABC AIG
+/// rewriting (`abc -g AND,XOR,MUX`): structural
+/// rewriting of the DUT/reference datapath cones.
+/// Measured 2026-12-26 on the MultiplierCL prod
+/// decomposed slices: prove Unknown bitwuzla+boolector
+/// at the 60 s/engine cap, BMC-6 Unknown, negated-
+/// clause mutant FAIL -- ABC rewriting does not close
+/// 64-bit multiply equivalence at cap either, and the
+/// script is retained as a measured option for
+/// datapath cones. Assertion/assumption set unchanged
+/// (ABC is a semantics-preserving yosys transform);
+/// differential control is the negated-clause mutant
+/// under the same script.
+pub fn sby_config_slang_abc(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nproc\nmemory -nomap\nopt -full\nabc -g AND,XOR,MUX\nopt_clean\n\n[files]\ndesign.sv\n"
+    )
+}
+
 /// Miter SV spelled for the slang frontend, which does not
 /// know the yosys `$initstate` system name: the initial-state
 /// assumption gate becomes an init-1 flop cleared after the
@@ -365,6 +389,37 @@ pub fn emit_miter(
 /// counterexample by itself. Unknown slice names refuse
 /// by name. This is the C3 analogue of the SM sliced
 /// proving decomposition.
+///
+/// Multi-term decomposition: terms joined by `+`, e.g.
+/// `corr_r[7]+corr_r[8]+corr_rnext[3]`. When any
+/// `corr_r[<i>]` term is present (and no bare `corr_r`
+/// term), the induction hypothesis is exactly those
+/// `corr_r` clauses plus `auto_inv`/`inv` -- not full
+/// `corr_r` -- and the `corr_rnext`/`corr_io` terms are
+/// asserted now. This is the cone decomposition for
+/// datapath-heavy miters (ExecuteCL/MultiplierCL): a
+/// group slice still asserts full `corr_r`, so its cone
+/// is the full cone. Soundness is simultaneous
+/// induction: each decomposed slice proves its clauses
+/// from a hypothesis subset of full `corr_r`, so the
+/// conjunction of slices covering every `corr_r`,
+/// `corr_rnext`, and `corr_io` clause implies the
+/// full-miter one-step implication, and each slice
+/// basecase covers its clauses from reset. A slice
+/// whose hypothesis subset is too small FAILs
+/// spuriously (induction failure), never unsoundly.
+/// `assume:corr_r[<i>]` (or `assume:corr_r`) terms are
+/// hypothesis-only: assumed at every past cycle, never
+/// asserted, so an output slice does not re-prove
+/// datapath-register preservation. `assume:corr_rnext[<i>]`
+/// and `assume:corr_io[<i>]` are likewise assumed now,
+/// never asserted (e.g. register-preservation from a
+/// proven next-boundary correspondence slice).
+/// Composition then requires every assumed clause to be
+/// asserted as a plain term in some slice of the
+/// decomposition; an assumed clause asserted nowhere
+/// is an unproven hypothesis, and the conjunction
+/// proves nothing about it.
 pub fn emit_miter_sliced(
     enc: &Encoded,
     dut_sv: &str,
@@ -1483,6 +1538,8 @@ fn emit_miter_inner(
         ("corr_io", &io_clauses),
     ];
     let mut assert_past: Vec<String> = Vec::new();
+    let mut assume_past: Vec<String> = Vec::new();
+    let mut assume_now: Vec<String> = Vec::new();
     let mut assert_now: Vec<String> = Vec::new();
     match slice {
         None => {
@@ -1496,58 +1553,103 @@ fn emit_miter_inner(
         }
         Some(name) => {
             // Induction hypothesis in every slice (see
-            // emit_miter_sliced doc).
-            let mut resolved = false;
-            let is_corr_r_clause = name.starts_with("corr_r[");
-            if !is_corr_r_clause {
+            // emit_miter_sliced doc). Multi-term slices
+            // (`a+b+...`) with `corr_r[<i>]` terms carry
+            // exactly those clauses as hypothesis.
+            let terms: Vec<&str> = name.split('+').collect();
+            if terms.iter().any(|t| t.is_empty()) {
+                return Err(format!(
+                    "{}: miter slice `{name}` has an empty term (refused by name)",
+                    ts.name
+                ));
+            }
+            fn bare<'a>(t: &'a str) -> &'a str { t.strip_prefix("assume:").unwrap_or(t) }
+            let has_corr_r_clause = terms.iter().any(|t| bare(t).starts_with("corr_r["));
+            let has_corr_r_group = terms.iter().any(|t| bare(t) == "corr_r");
+            let assert_corr_r_group = terms.iter().any(|t| *t == "corr_r");
+            if assert_corr_r_group || (!has_corr_r_clause && !has_corr_r_group) {
                 assert_past.push("corr_r".to_string());
             }
             assert_past.push("auto_inv".to_string());
             if invariant.is_some() {
                 assert_past.push("inv".to_string());
             }
-            for (gname, clauses) in &groups {
-                if name == *gname {
-                    if *gname != "corr_r" {
-                        assert_now.push(name.to_string());
-                    }
-                    resolved = true;
-                } else if let Some(idx) = name
-                    .strip_prefix(gname)
-                    .and_then(|r| r.strip_prefix('['))
-                    .and_then(|r| r.strip_suffix(']'))
+            let mut defined: Vec<String> = Vec::new();
+            for term in &terms {
+                let assume_only = term.starts_with("assume:");
+                let term = bare(term);
+                if assume_only
+                    && !(term == "corr_r"
+                        || term.starts_with("corr_r[")
+                        || term.starts_with("corr_rnext[")
+                        || term.starts_with("corr_io["))
                 {
-                    let i: usize = idx.parse().map_err(|_| {
-                        format!(
-                            "{}: miter slice `{name}` has a non-numeric clause index (refused by name)",
-                            ts.name
-                        )
-                    })?;
-                    let clause = clauses.get(i).ok_or_else(|| {
-                        format!(
-                            "{}: miter slice `{name}` out of range, {gname} has {} clauses (refused by name)",
-                            ts.name,
-                            clauses.len()
-                        )
-                    })?;
-                    let wire = format!("{gname}_{i}");
-                    m.push_str(&format!("    wire {wire} = {clause};\n"));
-                    if *gname == "corr_r" {
-                        assert_past.push(wire);
-                    } else {
-                        assert_now.push(wire);
+                    return Err(format!(
+                        "{}: miter slice `assume:{term}` is not a clause hypothesis term (refused by name)",
+                        ts.name
+                    ));
+                }
+                let mut resolved = false;
+                for (gname, clauses) in &groups {
+                    if term == *gname {
+                        if *gname == "corr_r" && assume_only {
+                            if !assume_past.iter().any(|w| w == term) {
+                                assume_past.push(term.to_string());
+                            }
+                        } else if *gname != "corr_r" && !assert_now.iter().any(|w| w == term) {
+                            assert_now.push(term.to_string());
+                        }
+                        resolved = true;
+                    } else if let Some(idx) = term
+                        .strip_prefix(gname)
+                        .and_then(|r| r.strip_prefix('['))
+                        .and_then(|r| r.strip_suffix(']'))
+                    {
+                        let i: usize = idx.parse().map_err(|_| {
+                            format!(
+                                "{}: miter slice `{term}` has a non-numeric clause index (refused by name)",
+                                ts.name
+                            )
+                        })?;
+                        let clause = clauses.get(i).ok_or_else(|| {
+                            format!(
+                                "{}: miter slice `{term}` out of range, {gname} has {} clauses (refused by name)",
+                                ts.name,
+                                clauses.len()
+                            )
+                        })?;
+                        let wire = format!("{gname}_{i}");
+                        if !defined.contains(&wire) {
+                            m.push_str(&format!("    wire {wire} = {clause};\n"));
+                            defined.push(wire.clone());
+                        }
+                        if *gname == "corr_r" && assume_only {
+                            if !assume_past.contains(&wire) {
+                                assume_past.push(wire);
+                            }
+                        } else if assume_only {
+                            if !assume_now.contains(&wire) {
+                                assume_now.push(wire);
+                            }
+                        } else if *gname == "corr_r" {
+                            if !assert_past.contains(&wire) {
+                                assert_past.push(wire);
+                            }
+                        } else if !assert_now.contains(&wire) {
+                            assert_now.push(wire);
+                        }
+                        resolved = true;
                     }
+                }
+                if term == "auto_inv" || (term == "inv" && invariant.is_some()) {
                     resolved = true;
                 }
-            }
-            if name == "auto_inv" || (name == "inv" && invariant.is_some()) {
-                resolved = true;
-            }
-            if !resolved {
-                return Err(format!(
-                    "{}: unknown miter slice `{name}` (refused by name; groups corr_r/corr_rnext/corr_io/auto_inv/inv, clauses corr_r[i]/corr_rnext[i]/corr_io[i])",
-                    ts.name
-                ));
+                if !resolved {
+                    return Err(format!(
+                        "{}: unknown miter slice `{term}` (refused by name; groups corr_r/corr_rnext/corr_io/auto_inv/inv, clauses corr_r[i]/corr_rnext[i]/corr_io[i], multi-term a+b)",
+                        ts.name
+                    ));
+                }
             }
             notes.push(format!("sliced miter: asserting only `{name}`"));
         }
@@ -1565,9 +1667,22 @@ fn emit_miter_inner(
     m.push_str(
         "`ifdef RATCHET_FORMAL_ASSERT\n    reg past_valid = 0;\n    always @(posedge clk) past_valid <= 1;\n    always @(posedge clk) begin\n        if (!past_valid) assume (rst); else assume (!rst);\n",
     );
-    m.push_str(
-        "`ifdef RATCHET_FORMAL_PROVE\n        if ($initstate) begin\n            assume (corr_r);\n            assume (auto_inv);\n",
+    // Initstate assumption mirrors the slice hypothesis:
+    // full `corr_r` for the full/group miter, exactly the
+    // named `corr_r` clauses for a decomposed slice, so
+    // the assumption cone is the hypothesis cone.
+    let mut init_assume = String::from(
+        "`ifdef RATCHET_FORMAL_PROVE\n        if ($initstate) begin\n",
     );
+    for w in assert_past
+        .iter()
+        .chain(assume_past.iter())
+        .filter(|w| w.starts_with("corr_r"))
+    {
+        init_assume.push_str(&format!("            assume ({w});\n"));
+    }
+    init_assume.push_str("            assume (auto_inv);\n");
+    m.push_str(&init_assume);
     if invariant.is_some() {
         m.push_str("            assume (inv);\n");
     }
@@ -1576,9 +1691,15 @@ fn emit_miter_inner(
     for w in &assert_past {
         m.push_str(&format!("            assert ({w});\n"));
     }
+    for w in &assume_past {
+        m.push_str(&format!("            assume ({w});\n"));
+    }
     m.push_str(
         "        end\n        if (!rst) begin\n            assume (legal);\n            assume (packed_assume);\n            assume (!obligations_bad);\n",
     );
+    for w in &assume_now {
+        m.push_str(&format!("            assume ({w});\n"));
+    }
     for w in &assert_now {
         m.push_str(&format!("            assert ({w});\n"));
     }

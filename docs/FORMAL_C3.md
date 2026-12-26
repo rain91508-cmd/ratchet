@@ -1717,3 +1717,79 @@ z3-only 4, bitwuzla-only 0, harness-only 1,
 miter-refused 0, SV-emission-refused 0,
 encode-refused 0; total 60. Original tables
 unrewritten.
+
+## Addendum 2026-12-26 (Execute/Multiplier decomposition)
+
+ExecuteCL/MultiplierCL cone attack. Full miters and
+group slices (`corr_io`/`corr_rnext`) are Unknown at
+the 60 s/engine cap under opt-full (depth 2 and 4,
+bitwuzla+boolector; ExecuteCL depth-1 induction
+FAIL, hypothesis not 1-inductive): a group slice
+still asserts full `corr_r`, so its cone is the full
+cone. New multi-term decomposed slices in
+`emit_miter_sliced`: terms joined by `+`, hypothesis
+exactly the named `corr_r` clauses plus
+`auto_inv`/`inv`, `assume:` terms hypothesis-only
+(assumed past for `corr_r`, now for
+`corr_rnext`/`corr_io`, never asserted), initstate
+assumption mirroring the hypothesis subset.
+Soundness is simultaneous induction over a coverage
+checklist (every clause asserted in some slice,
+every assumed clause asserted in some slice),
+checked in `unknowns_c3_decomposed`
+(env-gated `RATCHET_FORMAL_DECOMP=1`); a too-small
+hypothesis FAILs spuriously, never unsoundly
+(ExecuteCL control without register hypothesis FAIL
+9.8 s). Slice refusals by name extended to empty/
+unknown/out-of-range multi-term and non-clause
+`assume:` terms; duplicate terms define one wire.
+Harness mutant wire is selectable
+(`RATCHET_FORMAL_UNK5_MUTANT_WIRE`) so each slice
+carries a negated-clause differential control. New
+script `sby_config_slang_abc` (`opt -full` + ABC
+AIG rewriting), measured on the prod slices below.
+
+**ExecuteCL any-two proven by decomposition**
+(opt-full, prove-4, 60 s/engine cap, load ~70;
+counted legs `unknowns_c3_decomposed`): datapath
+(result/regs-next slot, hypothesis registers+cur)
+bitwuzla PASS 5.2 s, boolector PASS 51.5 s, BMC-6
+PASS 7.9 s, mutant FAIL 2.8 s; control-b1
+(cur/countdown/flush/counters + control io/next)
+PASS 8.0/44.6 s, BMC-6 PASS, mutant FAIL;
+control-b2 (next-boundary registers) PASS 2.8/3.1 s,
+BMC-6 PASS, mutant FAIL; regs-rnext (register
+preservation from proven next-boundary
+correspondence, assumed) PASS 2.6/3.2 s, BMC-6 PASS,
+mutant FAIL. Coverage complete: corr_r 22,
+corr_rnext 40, corr_io 7 clauses asserted, every
+assumed clause asserted in another slice. Direct
+register-preservation slices without the rnext
+hypothesis are Unknown on every engine/script/depth
+tried; the rnext hypothesis is what closes it.
+
+**MultiplierCL stays Unknown, prod clauses the named
+hole.** Decomposed slices any-two proven: control
+(opt-full) PASS 9.1/9.2 s, BMC-6 PASS, mutant FAIL;
+io (lean-min, hypothesis datapath registers) PASS
+13.2/14.9 s, BMC-6 PASS, mutant FAIL; clmul
+(lean-min) PASS 31.2/33.7 s, BMC-6 Unknown at cap,
+mutant FAIL; clmulr (lean-min) PASS 23.1/28.7 s,
+BMC-6 Unknown, mutant FAIL. Coverage complete
+(corr_r 12, corr_rnext 13, corr_io 7). The remaining
+prod_hi/prod_lo slices (single-clause, hypothesis
+request slot) are Unknown at cap on bitwuzla,
+boolector, z3, cvc5, and yices under lean-min,
+opt-fast, opt-full, full slang, and abc scripts at
+depth 2 and 4 (depth-1 induction FAIL), BMC-6
+Unknown, mutant FAIL: 64-bit multiply equivalence
+is the wall, isolated to two clauses. No FAIL
+divergence anywhere.
+
+Coverage counts: proven 49, Unknown 3
+(MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only
+3, z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
