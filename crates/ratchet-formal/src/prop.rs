@@ -23,9 +23,20 @@
 //!     window); discharge is by ranking function
 //!     (`crate::ltl`) or native SVA emission to an external
 //!     formal tool.
-//! Refused loudly: unbounded delay ranges, goto/non-
-//! consecutive repetition, and unknown combinators are
-//! parse errors, never dropped.
+//! SVA breadth (2026-12-25): bounded goto `p[->n:bound]` /
+//! non-consecutive `p[=n:bound]` repetition (combinators
+//! `goto(p, n, bound)` / `nonconsecutive(p, n, bound)`),
+//! `intersect`, `throughout`, `within`, `first_match`.
+//! Sequence operands carry match-end sets: goto ends at
+//! the n-th occurrence, non-consecutive may end after it
+//! (before the next occurrence), intersect needs a common
+//! end, throughout holds on every cycle of a match, within
+//! contains a match, first_match keeps only the earliest
+//! end. The bound is explicit: unbounded SVA repetition
+//! has no finite monitor window and refuses by name
+//! naming the bounded spelling.
+//! Refused loudly: unbounded delay ranges/repetition and
+//! unknown combinators are parse errors, never dropped.
 //!
 //! Leaves are census-validated when a property is bound to a
 //! transition system (and at macro time by the attribute
@@ -174,6 +185,26 @@ pub enum Prop {
     /// $past(p): p at the previous cycle. Attempt cycles in
     /// BMC/monitor compilation must start at >= 1 when present.
     Past(Box<Prop>),
+    /// Bounded goto repetition `p[->count:bound]`: match
+    /// ends at the count-th cycle where p holds, within
+    /// `bound` cycles of the attempt.
+    Goto(Box<Prop>, u32, u32),
+    /// Bounded non-consecutive repetition
+    /// `p[=count:bound]`: match may end at or after the
+    /// count-th p cycle (before any further p), within
+    /// `bound` cycles.
+    NonConsecutive(Box<Prop>, u32, u32),
+    /// `a intersect b`: both sequences match from the
+    /// attempt cycle and end on a common cycle.
+    Intersect(Box<Prop>, Box<Prop>),
+    /// `e throughout seq`: boolean e holds on every cycle
+    /// of a seq match (attempt through match end).
+    Throughout(Box<Prop>, Box<Prop>),
+    /// `inner within outer`: an inner match is contained
+    /// in an outer match starting at the attempt cycle.
+    Within(Box<Prop>, Box<Prop>),
+    /// `first_match(seq)`: only the earliest-ending match.
+    FirstMatch(Box<Prop>),
 }
 
 impl Prop {
@@ -208,14 +239,20 @@ impl Prop {
             | Prop::Always(p)
             | Prop::StrongEventually(p)
             | Prop::StrongAlways(p)
-            | Prop::Past(p) => p.leaves(out),
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::FirstMatch(p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
-            | Prop::DisableIf(a, b) => {
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b) => {
                 a.leaves(out);
                 b.leaves(out);
             }
@@ -248,6 +285,125 @@ impl Prop {
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..) => None,
             Prop::Past(p) => p.window(),
+            Prop::Goto(p, _, bound) | Prop::NonConsecutive(p, _, bound) => {
+                p.window().map(|w| w + bound)
+            }
+            Prop::Intersect(a, b) => Some(a.window()?.max(b.window()?)),
+            Prop::Throughout(_, seq) => seq.window(),
+            Prop::Within(_, outer) => outer.window(),
+            Prop::FirstMatch(p) => p.window(),
+        }
+    }
+
+    /// Named refusal for malformed SVA-breadth operands:
+    /// repetition count/bound, liveness or property-form
+    /// sequence operands, temporal throughout expression.
+    pub fn breadth_error(&self) -> Option<String> {
+        fn seq_ok(p: &Prop) -> bool {
+            match p {
+                Prop::Leaf { .. } | Prop::ArithCmp { .. } => true,
+                Prop::Not(inner) => inner.window() == Some(0) && !inner.is_liveness(),
+                Prop::And(v) | Prop::Or(v) => v.iter().all(seq_ok),
+                Prop::Next(inner)
+                | Prop::Delay(_, inner)
+                | Prop::DelayRange(_, _, inner)
+                | Prop::Eventually(_, inner)
+                | Prop::Past(inner)
+                | Prop::FirstMatch(inner) => seq_ok(inner),
+                Prop::Until(a, b, _) => seq_ok(a) && seq_ok(b),
+                Prop::Goto(inner, ..) | Prop::NonConsecutive(inner, ..) => seq_ok(inner),
+                Prop::Intersect(a, b) | Prop::Within(a, b) => seq_ok(a) && seq_ok(b),
+                Prop::Throughout(e, seq) => {
+                    e.window() == Some(0) && !e.is_liveness() && seq_ok(seq)
+                }
+                _ => false,
+            }
+        }
+        match self {
+            Prop::Goto(p, count, bound) | Prop::NonConsecutive(p, count, bound) => {
+                let kind = if matches!(self, Prop::Goto(..)) {
+                    "goto [->n:bound]"
+                } else {
+                    "non-consecutive [=n:bound]"
+                };
+                if *count == 0 {
+                    return Some(format!(
+                        "{kind} repetition count 0 (named refusal; count >= 1)"
+                    ));
+                }
+                if *bound > 64 {
+                    return Some(format!(
+                        "{kind} bound {bound} exceeds the named cap 64 (refused by name)"
+                    ));
+                }
+                if *count > bound + 1 {
+                    return Some(format!(
+                        "{kind} count {count} cannot occur within bound {bound} (named refusal)"
+                    ));
+                }
+                if p.is_liveness() || p.window().is_none() || !seq_ok(p) {
+                    return Some(format!(
+                        "{kind} operand is not a bounded sequence (named refusal)"
+                    ));
+                }
+                p.breadth_error()
+            }
+            Prop::Intersect(a, b) => {
+                if !seq_ok(a) || !seq_ok(b) || a.window().is_none() || b.window().is_none() {
+                    return Some(
+                        "intersect operand is not a bounded sequence (named refusal; liveness/property forms have no match end)"
+                            .into(),
+                    );
+                }
+                a.breadth_error().or_else(|| b.breadth_error())
+            }
+            Prop::Throughout(e, seq) => {
+                if e.window() != Some(0) || e.is_liveness() {
+                    return Some(
+                        "throughout expression must be boolean (window 0; temporal throughout expression refused by name)"
+                            .into(),
+                    );
+                }
+                if !seq_ok(seq) || seq.window().is_none() {
+                    return Some(
+                        "throughout sequence is not a bounded sequence (named refusal)".into(),
+                    );
+                }
+                e.breadth_error().or_else(|| seq.breadth_error())
+            }
+            Prop::Within(a, b) => {
+                if !seq_ok(a) || !seq_ok(b) || a.window().is_none() || b.window().is_none() {
+                    return Some(
+                        "within operand is not a bounded sequence (named refusal)".into(),
+                    );
+                }
+                a.breadth_error().or_else(|| b.breadth_error())
+            }
+            Prop::FirstMatch(p) => {
+                if !seq_ok(p) || p.window().is_none() {
+                    return Some(
+                        "first_match operand is not a bounded sequence (named refusal)".into(),
+                    );
+                }
+                p.breadth_error()
+            }
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p) => p.breadth_error(),
+            Prop::And(v) | Prop::Or(v) => v.iter().find_map(|p| p.breadth_error()),
+            Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b) => a.breadth_error().or_else(|| b.breadth_error()),
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => None,
         }
     }
 
@@ -269,12 +425,18 @@ impl Prop {
             | Prop::DelayRange(_, _, p)
             | Prop::Eventually(_, p)
             | Prop::Always(p)
-            | Prop::Past(p) => p.is_liveness(),
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::FirstMatch(p) => p.is_liveness(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
             Prop::Until(a, b, _)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
-            | Prop::DisableIf(a, b) => a.is_liveness() || b.is_liveness(),
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b) => a.is_liveness() || b.is_liveness(),
         }
     }
 
@@ -452,6 +614,24 @@ impl Prop {
                 }
                 None // a held to trace end; forever unconfirmed
             }
+            Prop::Goto(..)
+            | Prop::NonConsecutive(..)
+            | Prop::Intersect(..)
+            | Prop::Throughout(..)
+            | Prop::Within(..)
+            | Prop::FirstMatch(_) => {
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                let (ends, undecided) = self.match_ends(rows, t);
+                if !ends.is_empty() {
+                    Some(true)
+                } else if undecided {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
             Prop::Always(p) => {
                 let mut undecided = false;
                 for tt in t..rows.len() {
@@ -467,6 +647,200 @@ impl Prop {
                     Some(true)
                 }
             }
+        }
+    }
+
+    /// Match-end cycles of this property read as a
+    /// sequence starting at `t`, plus an undecided flag
+    /// (a match may exist past the trace / through an
+    /// undecided operand). Boolean forms end at `t`;
+    /// `And` ends at the latest component end, `Or` at
+    /// either; goto ends at the count-th occurrence,
+    /// non-consecutive at/after it before the next.
+    pub fn match_ends(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+    ) -> (BTreeSet<usize>, bool) {
+        match self {
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => match self.eval(rows, t) {
+                Some(true) => (BTreeSet::from([t]), false),
+                Some(false) => (BTreeSet::new(), false),
+                None => (BTreeSet::new(), true),
+            },
+            Prop::Not(p) => {
+                if p.window() != Some(0) {
+                    return (BTreeSet::new(), true);
+                }
+                match self.eval(rows, t) {
+                    Some(true) => (BTreeSet::from([t]), false),
+                    Some(false) => (BTreeSet::new(), false),
+                    None => (BTreeSet::new(), true),
+                }
+            }
+            Prop::And(v) => {
+                let mut combos: BTreeSet<usize> = BTreeSet::from([t]);
+                let mut undecided = false;
+                for p in v {
+                    let (ends, und) = p.match_ends(rows, t);
+                    undecided |= und;
+                    if ends.is_empty() {
+                        return (BTreeSet::new(), undecided);
+                    }
+                    combos = combos
+                        .iter()
+                        .flat_map(|a| ends.iter().map(move |b| (*a).max(*b)))
+                        .collect();
+                }
+                (combos, undecided)
+            }
+            Prop::Or(v) => {
+                let mut ends = BTreeSet::new();
+                let mut undecided = false;
+                for p in v {
+                    let (e, und) = p.match_ends(rows, t);
+                    ends.extend(e);
+                    undecided |= und;
+                }
+                (ends, undecided)
+            }
+            Prop::Next(p) => p.match_ends(rows, t + 1),
+            Prop::Delay(n, p) => p.match_ends(rows, t + *n as usize),
+            Prop::DelayRange(m, n, p) => {
+                let mut ends = BTreeSet::new();
+                let mut undecided = false;
+                for k in *m..=*n {
+                    let (e, und) = p.match_ends(rows, t + k as usize);
+                    ends.extend(e);
+                    undecided |= und;
+                }
+                (ends, undecided)
+            }
+            Prop::Eventually(n, p) => {
+                Prop::DelayRange(0, *n, p.clone()).match_ends(rows, t)
+            }
+            Prop::Until(a, b, n) => {
+                let mut ends = BTreeSet::new();
+                let mut undecided = false;
+                for k in 0..=*n {
+                    match b.eval(rows, t + k as usize) {
+                        Some(true) => {
+                            let mut ok = true;
+                            for j in 0..k {
+                                match a.eval(rows, t + j as usize) {
+                                    Some(true) => {}
+                                    Some(false) => ok = false,
+                                    None => {
+                                        ok = false;
+                                        undecided = true;
+                                    }
+                                }
+                            }
+                            if ok {
+                                ends.insert(t + k as usize);
+                            }
+                        }
+                        None => undecided = true,
+                        Some(false) => {}
+                    }
+                }
+                (ends, undecided)
+            }
+            Prop::Past(p) => {
+                if t == 0 {
+                    (BTreeSet::new(), true)
+                } else {
+                    // A $past sequence match ends at t.
+                    let (ends, und) = p.match_ends(rows, t - 1);
+                    if ends.is_empty() {
+                        (ends, und)
+                    } else {
+                        (BTreeSet::from([t]), und)
+                    }
+                }
+            }
+            Prop::Goto(p, count, bound) | Prop::NonConsecutive(p, count, bound) => {
+                let goto = matches!(self, Prop::Goto(..));
+                let mut ends = BTreeSet::new();
+                let mut undecided = false;
+                let mut seen = 0u32;
+                let mut unknown = false;
+                for k in 0..=*bound {
+                    match p.eval(rows, t + k as usize) {
+                        Some(true) => {
+                            seen += 1;
+                            if goto && seen == *count && !unknown {
+                                ends.insert(t + k as usize);
+                            }
+                        }
+                        Some(false) => {}
+                        None => {
+                            unknown = true;
+                            undecided = true;
+                        }
+                    }
+                    if !goto && seen == *count && !unknown {
+                        ends.insert(t + k as usize);
+                    }
+                }
+                if unknown {
+                    undecided = true;
+                }
+                (ends, undecided)
+            }
+            Prop::Intersect(a, b) => {
+                let (ea, ua) = a.match_ends(rows, t);
+                let (eb, ub) = b.match_ends(rows, t);
+                let ends: BTreeSet<usize> = ea.intersection(&eb).copied().collect();
+                (ends, ua || ub)
+            }
+            Prop::Throughout(e, seq) => {
+                let (seq_ends, mut undecided) = seq.match_ends(rows, t);
+                let mut ends = BTreeSet::new();
+                for end in seq_ends {
+                    let mut ok = true;
+                    for tt in t..=end {
+                        match e.eval(rows, tt) {
+                            Some(true) => {}
+                            Some(false) => ok = false,
+                            None => {
+                                ok = false;
+                                undecided = true;
+                            }
+                        }
+                    }
+                    if ok {
+                        ends.insert(end);
+                    }
+                }
+                (ends, undecided)
+            }
+            Prop::Within(inner, outer) => {
+                let (outer_ends, mut undecided) = outer.match_ends(rows, t);
+                let mut ends = BTreeSet::new();
+                for end in outer_ends {
+                    let mut contained = false;
+                    for start in t..=end {
+                        let (inner_ends, und) = inner.match_ends(rows, start);
+                        undecided |= und && inner_ends.is_empty() && end + 1 >= rows.len();
+                        if inner_ends.iter().any(|e| *e <= end) {
+                            contained = true;
+                        }
+                    }
+                    if contained {
+                        ends.insert(end);
+                    }
+                }
+                (ends, undecided)
+            }
+            Prop::FirstMatch(p) => {
+                let (ends, und) = p.match_ends(rows, t);
+                match ends.iter().next() {
+                    Some(first) => (BTreeSet::from([*first]), und),
+                    None => (ends, und),
+                }
+            }
+            _ => (BTreeSet::new(), true),
         }
     }
 
@@ -516,6 +890,232 @@ impl Prop {
     ) -> Result<Expr, String> {
         self.validate(ts)?;
         self.compile_inner(ts, t, depth)
+    }
+
+    /// SMT expression: this sequence has a match starting
+    /// at cycle `t` and ending exactly at `t + offset`.
+    /// Expansion cap: offset/window past 128 refuses.
+    fn compile_match_end(
+        &self,
+        ts: &TransitionSystem,
+        t: usize,
+        offset: u32,
+        depth: usize,
+    ) -> Result<Expr, String> {
+        if offset > 128 {
+            return Err(format!(
+                "sequence match-end expansion offset {offset} exceeds the named cap 128 (refused by name)"
+            ));
+        }
+        Ok(match self {
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => {
+                if offset == 0 {
+                    self.compile_inner(ts, t, depth)?
+                } else {
+                    Expr::Bool(false)
+                }
+            }
+            Prop::Not(p) => {
+                if offset == 0 && p.window() == Some(0) {
+                    self.compile_inner(ts, t, depth)?
+                } else if offset == 0 {
+                    return Err(
+                        "negation of a temporal sequence as sequence operand (named refusal)"
+                            .into(),
+                    );
+                } else {
+                    Expr::Bool(false)
+                }
+            }
+            Prop::And(v) => {
+                if v.is_empty() {
+                    return Ok(if offset == 0 {
+                        Expr::Bool(true)
+                    } else {
+                        Expr::Bool(false)
+                    });
+                }
+                // Offset assignments, max == offset.
+                fn combos(
+                    v: &[Prop],
+                    offset: u32,
+                    idx: usize,
+                    cur: &mut Vec<u32>,
+                    out: &mut Vec<Vec<u32>>,
+                ) -> Result<(), String> {
+                    if out.len() > 4096 {
+                        return Err(
+                            "sequence `and` match-end expansion exceeds the named cap 4096 (refused by name)"
+                                .into(),
+                        );
+                    }
+                    if idx == v.len() {
+                        if cur.iter().max().copied().unwrap_or(0) == offset {
+                            out.push(cur.clone());
+                        }
+                        return Ok(());
+                    }
+                    let w = v[idx].window().unwrap_or(0).min(offset);
+                    for o in 0..=w {
+                        cur.push(o);
+                        combos(v, offset, idx + 1, cur, out)?;
+                        cur.pop();
+                    }
+                    Ok(())
+                }
+                let mut assignments = Vec::new();
+                combos(v, offset, 0, &mut Vec::new(), &mut assignments)?;
+                let mut terms = Vec::new();
+                for assignment in assignments {
+                    let mut conj = Vec::new();
+                    for (p, o) in v.iter().zip(assignment.iter()) {
+                        conj.push(p.compile_match_end(ts, t, *o, depth)?);
+                    }
+                    terms.push(Expr::and(conj));
+                }
+                Expr::or(terms)
+            }
+            Prop::Or(v) => Expr::or(
+                v.iter()
+                    .map(|p| p.compile_match_end(ts, t, offset, depth))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Prop::Next(p) => {
+                if offset == 0 {
+                    Expr::Bool(false)
+                } else {
+                    p.compile_match_end(ts, t + 1, offset - 1, depth)?
+                }
+            }
+            Prop::Delay(n, p) => {
+                if offset < *n {
+                    Expr::Bool(false)
+                } else {
+                    p.compile_match_end(ts, t + *n as usize, offset - n, depth)?
+                }
+            }
+            Prop::DelayRange(m, n, p) => {
+                let mut terms = Vec::new();
+                for k in *m..=*n {
+                    if offset >= k {
+                        terms.push(p.compile_match_end(
+                            ts,
+                            t + k as usize,
+                            offset - k,
+                            depth,
+                        )?);
+                    }
+                }
+                Expr::or(terms)
+            }
+            Prop::Eventually(n, p) => {
+                Prop::DelayRange(0, *n, p.clone()).compile_match_end(ts, t, offset, depth)?
+            }
+            Prop::Until(a, b, n) => {
+                if offset > *n {
+                    Expr::Bool(false)
+                } else {
+                    let mut conj = vec![b.compile_inner(ts, t + offset as usize, depth)?];
+                    for j in 0..offset {
+                        conj.push(a.compile_inner(ts, t + j as usize, depth)?);
+                    }
+                    Expr::and(conj)
+                }
+            }
+            Prop::Past(p) => {
+                if offset != 0 {
+                    Expr::Bool(false)
+                } else if t == 0 {
+                    return Err("$past at attempt cycle 0 has no history".into());
+                } else {
+                    // Match of p ending at t-1, reported at t:
+                    // p holds as a sequence from t-1 with any
+                    // end <= t-1 is the boolean form; the
+                    // breadth fragment only admits $past of a
+                    // boolean in sequence position.
+                    if p.window() == Some(0) {
+                        p.compile_inner(ts, t - 1, depth)?
+                    } else {
+                        return Err(
+                            "temporal $past as sequence operand (named refusal)".into(),
+                        );
+                    }
+                }
+            }
+            Prop::Goto(p, count, bound) => {
+                if offset > *bound {
+                    Expr::Bool(false)
+                } else {
+                    let mut sum = Expr::int(0);
+                    for j in 0..offset {
+                        let occ = p.compile_inner(ts, t + j as usize, depth)?;
+                        sum = Expr::add(
+                            sum,
+                            Expr::ite(occ, Expr::int(1), Expr::int(0)),
+                        );
+                    }
+                    Expr::and(vec![
+                        p.compile_inner(ts, t + offset as usize, depth)?,
+                        Expr::eq(sum, Expr::int(*count as i128 - 1)),
+                    ])
+                }
+            }
+            Prop::NonConsecutive(p, count, bound) => {
+                if offset > *bound {
+                    Expr::Bool(false)
+                } else {
+                    let mut sum = Expr::int(0);
+                    for j in 0..=offset {
+                        let occ = p.compile_inner(ts, t + j as usize, depth)?;
+                        sum = Expr::add(
+                            sum,
+                            Expr::ite(occ, Expr::int(1), Expr::int(0)),
+                        );
+                    }
+                    Expr::eq(sum, Expr::int(*count as i128))
+                }
+            }
+            Prop::Intersect(a, b) => Expr::and(vec![
+                a.compile_match_end(ts, t, offset, depth)?,
+                b.compile_match_end(ts, t, offset, depth)?,
+            ]),
+            Prop::Throughout(e, seq) => {
+                let mut conj = vec![seq.compile_match_end(ts, t, offset, depth)?];
+                for j in 0..=offset {
+                    conj.push(e.compile_inner(ts, t + j as usize, depth)?);
+                }
+                Expr::and(conj)
+            }
+            Prop::Within(inner, outer) => {
+                let mut contained = Vec::new();
+                for start in 0..=offset {
+                    for end in start..=offset {
+                        contained.push(inner.compile_match_end(
+                            ts,
+                            t + start as usize,
+                            end - start,
+                            depth,
+                        )?);
+                    }
+                }
+                Expr::and(vec![
+                    outer.compile_match_end(ts, t, offset, depth)?,
+                    Expr::or(contained),
+                ])
+            }
+            Prop::FirstMatch(p) => {
+                let mut conj = vec![p.compile_match_end(ts, t, offset, depth)?];
+                for j in 0..offset {
+                    conj.push(p.compile_match_end(ts, t, j, depth)?.not());
+                }
+                Expr::and(conj)
+            }
+            _ => {
+                return Err(format!(
+                    "property form {self:?} is not a bounded sequence operand (named refusal; no match end)"
+                ))
+            }
+        })
     }
 
     fn compile_inner(
@@ -749,6 +1349,29 @@ impl Prop {
                         .to_string(),
                 )
             }
+            Prop::Goto(..)
+            | Prop::NonConsecutive(..)
+            | Prop::Intersect(..)
+            | Prop::Throughout(..)
+            | Prop::Within(..)
+            | Prop::FirstMatch(_) => {
+                if let Some(e) = self.breadth_error() {
+                    return Err(e);
+                }
+                let w = self.window().ok_or_else(|| {
+                    "unbounded sequence window (refused by name)".to_string()
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                Expr::or(
+                    (0..=w)
+                        .map(|o| self.compile_match_end(ts, t, o, depth))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
             Prop::Always(p) => {
                 let w = p.window().unwrap_or(0) as usize;
                 if depth <= w {
@@ -940,6 +1563,48 @@ fn parse_prop_inner(
                 "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
                 "s_until" => Ok(Prop::StrongUntil(prop_arg(0)?, prop_arg(1)?)),
                 "weak_until" => Ok(Prop::WeakUntil(prop_arg(0)?, prop_arg(1)?)),
+                "goto" | "nonconsecutive" | "non_consecutive" => {
+                    let p = prop_arg(0)?;
+                    let count = int_arg(1)?;
+                    let bound = int_arg(2)?;
+                    let prop = if fname == "goto" {
+                        Prop::Goto(p, count, bound)
+                    } else {
+                        Prop::NonConsecutive(p, count, bound)
+                    };
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "intersect" => {
+                    let prop = Prop::Intersect(prop_arg(0)?, prop_arg(1)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "throughout" => {
+                    let prop = Prop::Throughout(prop_arg(0)?, prop_arg(1)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "within" => {
+                    let prop = Prop::Within(prop_arg(0)?, prop_arg(1)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "first_match" => {
+                    let prop = Prop::FirstMatch(prop_arg(0)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
                 "forall" | "exists" => {
                     expand_prop_quantifier(fname.as_str(), &args, specs, spec_stack, guards)
                 }
