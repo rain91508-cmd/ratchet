@@ -688,18 +688,32 @@ fn patch_component_expansion(
     Ok(quote!(#file))
 }
 
-fn layout_source(layouts: &LayoutPlan) -> String {
+/// Opaque layout table: compiled objects read fields by
+/// offset, Rust code only passes the pointer. A named-field
+/// struct with tens of thousands of fields (Nova: 30,819)
+/// costs seconds of typeck/metadata in every stub crate;
+/// the array form is layout-identical (repr(C), all usize,
+/// same field order).
+fn layout_struct_source(layouts: &LayoutPlan) -> String {
+    format!(
+        "#[repr(C)]\npub struct Layouts(pub [usize; {}]);\n\n",
+        layouts.fields.len()
+    )
+}
+
+fn layout_static_source(layouts: &LayoutPlan) -> String {
     let mut s = String::new();
-    s.push_str("#[repr(C)]\npub struct Layouts {\n");
+    s.push_str("#[no_mangle]\npub static __CL_LAYOUTS: Layouts = Layouts([\n");
     for f in &layouts.fields {
-        s.push_str(&format!("    pub {}: usize,\n", f.name));
+        s.push_str(&format!("    {},\n", f.expr));
     }
-    s.push_str("}\n\n");
-    s.push_str("pub static __CL_LAYOUTS: Layouts = Layouts {\n");
-    for f in &layouts.fields {
-        s.push_str(&format!("    {}: {},\n", f.name, f.expr));
-    }
-    s.push_str("};\n\n");
+    s.push_str("]);\n\n");
+    s
+}
+
+fn layout_source(layouts: &LayoutPlan) -> String {
+    let mut s = layout_struct_source(layouts);
+    s.push_str(&layout_static_source(layouts));
     s
 }
 
@@ -782,9 +796,18 @@ fn dispatch_traits_source(model: &Model, comps: &[String]) -> Result<String, Str
     Ok(out)
 }
 
-fn dispatch_lookup_source(model: &Model, cg: &codegen::CodegenOutput) -> Result<String, String> {
+fn dispatch_lookup_source(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    only: Option<&[String]>,
+) -> Result<String, String> {
     let mut out = String::new();
     for comp in model.components.values() {
+        if let Some(only) = only {
+            if !only.contains(&comp.name) {
+                continue;
+            }
+        }
         if !comp.is_generic {
             continue;
         }
@@ -995,7 +1018,7 @@ fn extern_decls_source(model: &Model) -> String {
             params.push("out_ptr: *mut u8".to_string());
             params.push("desc: *const Layouts".to_string());
             s.push_str(&format!(
-                "    fn __cl_{}_{}({}) -> i32;\n",
+                "    pub fn __cl_{}_{}({}) -> i32;\n",
                 comp.name,
                 action.name,
                 params.join(", ")
@@ -1034,7 +1057,7 @@ fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) 
         }
         params.push("desc: *const Layouts".to_string());
         s.push_str(&format!(
-            "    fn __cl_method_{cname}_{mname}({}) -> i32;\n",
+            "    pub fn __cl_method_{cname}_{mname}({}) -> i32;\n",
             params.join(", ")
         ));
     }
@@ -1058,7 +1081,7 @@ fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
         }
         params.push("out_ptr: *mut u8".to_string());
         params.push("desc: *const Layouts".to_string());
-        s.push_str(&format!("    fn {pure}({}) -> i32;\n", params.join(", ")));
+        s.push_str(&format!("    pub fn {pure}({}) -> i32;\n", params.join(", ")));
     }
     s.push_str("}\n\n");
     s
@@ -2877,6 +2900,127 @@ fn widen_module_vis(m: &mut syn::ItemMod) {
     }
 }
 
+/// A module's own stub text (items + dispatch traits/impls),
+/// without child modules. Cached per module; shared by the
+/// monolithic and split-crate stub layouts.
+fn module_own_text(
+    model: &Model,
+    path: &[String],
+    cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    model_hash: u64,
+    cg_hash: u64,
+    index: &ModuleIndex,
+) -> Result<String, String> {
+    let key = module_cache_key(index, path, model_hash, cg_hash, false);
+    let cache_path = module_cache_path(cache_dir, path);
+    if let Some(cached) = read_module_cache(&cache_path, key) {
+        return Ok(cached);
+    }
+    let mut own = String::new();
+    let own_idxs: &[usize] = index.items.get(path).map(|v| v.as_slice()).unwrap_or(&[]);
+    for &idx in own_idxs {
+        let item = &model.module_items[idx].1;
+        if path.is_empty() {
+            if let syn::Item::Use(u) = item {
+                let first = match &u.tree {
+                    syn::UseTree::Path(p) => p.ident.to_string(),
+                    _ => String::new(),
+                };
+                if first == "ratchet" {
+                    continue;
+                }
+                if first == "crate" {
+                    let mut leaves = Vec::new();
+                    use_tree_leaves(&u.tree, &mut leaves);
+                    let foreign: Vec<&String> = leaves
+                        .iter()
+                        .filter(|n| *n != "*" && !model_has_name(model, n))
+                        .collect();
+                    if !foreign.is_empty() {
+                        // Single-file emit of a stdlib
+                        // module: crate-root names not in
+                        // the model are foreign components
+                        // (e.g. BypassQueueCL); import
+                        // them from ratchet_stdlib.
+                        let names: Vec<&str> =
+                            foreign.iter().map(|n| n.as_str()).collect();
+                        own.push_str(&format!(
+                            "use ratchet_stdlib::{{{}}};\n\n",
+                            names.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+        if path.is_empty() {
+            emit_source_item(item, model, &mut own, cg, index)?;
+        } else {
+            let mut it = item.clone();
+            widen_item_vis(&mut it);
+            emit_source_item(&it, model, &mut own, cg, index)?;
+        }
+    }
+    let comps: &[String] = index
+        .comps_by_module
+        .get(path)
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    own.push_str(&dispatch_traits_source(model, comps)?);
+    own.push_str(&dispatch_blanket_impls_source(model, comps)?);
+    write_module_cache(&cache_path, key, &own)?;
+    Ok(own)
+}
+
+/// Expanded pure module text. `inner` returns just the
+/// module contents (split layout nests it itself);
+/// otherwise the whole `pub mod pure { ... }` item.
+fn pure_module_text(
+    model: &Model,
+    path: &[String],
+    cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    model_hash: u64,
+    cg_hash: u64,
+    index: &ModuleIndex,
+    inner: bool,
+) -> Result<String, String> {
+    let c = path.last().cloned().unwrap_or_default();
+    let key = module_cache_key(index, path, model_hash, cg_hash, true);
+    let mut cache_path = module_cache_path(cache_dir, path);
+    if inner {
+        cache_path.set_extension("inner.txt");
+    }
+    if let Some(cached) = read_module_cache(&cache_path, key) {
+        return Ok(cached);
+    }
+    let m = build_module_item(path, model, index);
+    let expanded = ratchet_derive::expand_pure(&m)
+        .map_err(|e| format!("expand_pure {c}: {e}"))?;
+    let mut em: syn::ItemMod = syn::parse2(expanded)
+        .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
+    patch_pure_module(&mut em, path, model, cg);
+    widen_module_vis(&mut em);
+    let mut text = if inner {
+        let mut t = String::new();
+        if let Some((_, items)) = &em.content {
+            for it in items {
+                push_tokens(&mut t, &it.to_token_stream());
+                t.push_str("\n\n");
+            }
+        }
+        t
+    } else {
+        let mut t = em.to_token_stream().to_string();
+        t.push_str("\n\n");
+        t
+    };
+    text.push('\n');
+    write_module_cache(&cache_path, key, &text)?;
+    Ok(text)
+}
+
 fn emit_module_tree(
     model: &Model,
     path: &[String],
@@ -2888,90 +3032,15 @@ fn emit_module_tree(
     index: &ModuleIndex,
 ) -> Result<(), String> {
     let children: Vec<String> = index.children_of(path).to_vec();
-    let key = module_cache_key(index, path, model_hash, cg_hash, false);
-    let cache_path = module_cache_path(cache_dir, path);
-    let own = if let Some(cached) = read_module_cache(&cache_path, key) {
-        cached
-    } else {
-        let mut own = String::new();
-        let own_idxs: &[usize] = index.items.get(path).map(|v| v.as_slice()).unwrap_or(&[]);
-        for &idx in own_idxs {
-            let item = &model.module_items[idx].1;
-            {
-                if path.is_empty() {
-                    if let syn::Item::Use(u) = item {
-                        let first = match &u.tree {
-                            syn::UseTree::Path(p) => p.ident.to_string(),
-                            _ => String::new(),
-                        };
-                        if first == "ratchet" {
-                            continue;
-                        }
-                        if first == "crate" {
-                            let mut leaves = Vec::new();
-                            use_tree_leaves(&u.tree, &mut leaves);
-                            let foreign: Vec<&String> = leaves
-                                .iter()
-                                .filter(|n| *n != "*" && !model_has_name(model, n))
-                                .collect();
-                            if !foreign.is_empty() {
-                                // Single-file emit of a stdlib
-                                // module: crate-root names not in
-                                // the model are foreign components
-                                // (e.g. BypassQueueCL); import
-                                // them from ratchet_stdlib.
-                                let names: Vec<&str> =
-                                    foreign.iter().map(|n| n.as_str()).collect();
-                                own.push_str(&format!(
-                                    "use ratchet_stdlib::{{{}}};\n\n",
-                                    names.join(", ")
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if path.is_empty() {
-                    emit_source_item(item, model, &mut own, cg, index)?;
-                } else {
-                    let mut it = item.clone();
-                    widen_item_vis(&mut it);
-                    emit_source_item(&it, model, &mut own, cg, index)?;
-                }
-            }
-        }
-        let comps: &[String] = index
-            .comps_by_module
-            .get(path)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
-        own.push_str(&dispatch_traits_source(model, comps)?);
-        own.push_str(&dispatch_blanket_impls_source(model, comps)?);
-        write_module_cache(&cache_path, key, &own)?;
-        own
-    };
+    let own = module_own_text(model, path, cg, cache_dir, model_hash, cg_hash, index)?;
     out.push_str(&own);
     for c in children {
         let mut cp = path.to_vec();
         cp.push(c.clone());
         if model.pure_paths.contains(&cp) {
-            let key = module_cache_key(index, &cp, model_hash, cg_hash, true);
-            let cache_path = module_cache_path(cache_dir, &cp);
-            let text = if let Some(cached) = read_module_cache(&cache_path, key) {
-                cached
-            } else {
-                let m = build_module_item(&cp, model, index);
-                let expanded = ratchet_derive::expand_pure(&m)
-                    .map_err(|e| format!("expand_pure {c}: {e}"))?;
-                let mut em: syn::ItemMod = syn::parse2(expanded)
-                    .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
-                patch_pure_module(&mut em, &cp, model, cg);
-                widen_module_vis(&mut em);
-                let mut text = em.to_token_stream().to_string();
-                text.push_str("\n\n");
-                write_module_cache(&cache_path, key, &text)?;
-                text
-            };
+            let text = pure_module_text(
+                model, &cp, cg, cache_dir, model_hash, cg_hash, index, false,
+            )?;
             out.push_str(&text);
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
@@ -3014,7 +3083,7 @@ pub fn emit_stub(
         eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
     }
     let t = Instant::now();
-    out.push_str(&dispatch_lookup_source(model, cg)?);
+    out.push_str(&dispatch_lookup_source(model, cg, None)?);
     out.push_str(&extern_decls_source(model));
     out.push_str(&plain_method_extern_decls_source(model, cg));
     out.push_str(&helper_extern_decls_source(cg));
@@ -3625,7 +3694,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 2;
+const STUB_SIGNATURE_VERSION: u64 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -3644,6 +3713,17 @@ struct StubRecord {
     /// items instead of the whole tree.
     #[serde(default)]
     files: Vec<(u64, String, usize, u64)>,
+    /// Split-crate layout was used; `generated` lists every
+    /// generated stub file (relpath, hash) and `crates` the
+    /// workspace members with their path dependencies, so a
+    /// signature hit can restore Cargo.tomls and the manifest
+    /// without re-rendering.
+    #[serde(default)]
+    split: bool,
+    #[serde(default)]
+    generated: Vec<(String, u64)>,
+    #[serde(default)]
+    crates: Vec<(String, Vec<String>)>,
 }
 
 fn hash_token_stream(
@@ -4010,6 +4090,1004 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
     emit_crate_with(model_paths, out_dir, true, true)
 }
 
+// ---- Split stub crates -------------------------------------------
+//
+// The monolithic stub is one rustc invocation over ~20 MB of
+// token soup (Nova): clean build ~260 s, and any shim-body
+// edit (e.g. O3Core::build, a plain-method fallback living in
+// its module) recompiles all of it. Splitting by module into
+// workspace crates lets cargo compile modules in parallel
+// (leaf modules mostly depend only on types/params) and
+// confines an edit to its module crate plus dependents:
+// write_if_changed keeps unchanged crate files' mtimes, so
+// cargo does not even re-fingerprint them.
+//
+// Layout:
+//   retire_m0_iface   Layouts type, extern __CL_LAYOUTS decl,
+//                     fault messages, extern decls for every
+//                     compiled action/method/helper. No deps.
+//   retire_m0_<path>  one crate per module (SCC-merged when
+//                     modules reference each other cyclically),
+//                     contents nested at their original module
+//                     path so super::/self:: keep meaning.
+//   retire_m0_root    crate-root items, if any.
+//   retire_m0_layouts the __CL_LAYOUTS static (size_of init
+//                     references every type, so it depends on
+//                     all module crates; nobody depends on it
+//                     except main, modules use the iface
+//                     extern decl).
+//   retire_m0_wrap    no_mangle wrappers/shims (depend on
+//                     the types they wrap).
+//   retire_m0         main: re-exports preserving the
+//                     monolithic crate's paths, build.rs
+//                     response-file link args, tests.
+//
+// References are rewritten textually (crate::<path> ->
+// <owning crate>::<path>, crate::__cl_* -> iface), skipping
+// string literals and comments. Dependency edges come from
+// the same scan; a reference the scan cannot place (bare
+// intermediate module, root item with no root crate) aborts
+// the split and the caller falls back to the monolith.
+
+const IFACE_CRATE: &str = "retire_m0_iface";
+const LAYOUTS_CRATE: &str = "retire_m0_layouts";
+const WRAP_CRATE: &str = "retire_m0_wrap";
+const ROOT_CRATE: &str = "retire_m0_root";
+
+pub struct SplitCrate {
+    pub name: String,
+    pub text: String,
+    pub deps: std::collections::BTreeSet<String>,
+}
+
+fn stub_header(has_plain_methods: bool) -> String {
+    let mut out = String::new();
+    out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
+    if has_plain_methods {
+        out.push_str("extern crate ratchet_abi;\n\n");
+    }
+    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out
+}
+
+fn has_plain_methods(model: &Model) -> bool {
+    model
+        .plain_methods
+        .keys()
+        .any(|(c, _)| !model.components.contains_key(c))
+}
+
+/// Module paths that get their own node: own items, pure
+/// modules, or components (dispatch impls). Root excluded.
+fn split_nodes(model: &Model, index: &ModuleIndex) -> Vec<Vec<String>> {
+    let mut nodes: Vec<Vec<String>> = Vec::new();
+    for (path, idxs) in &index.items {
+        if !path.is_empty() && !idxs.is_empty() {
+            nodes.push(path.clone());
+        }
+    }
+    for p in &model.pure_paths {
+        if !nodes.contains(p) {
+            nodes.push(p.clone());
+        }
+    }
+    for p in index.comps_by_module.keys() {
+        if !p.is_empty() && !nodes.contains(p) {
+            nodes.push(p.clone());
+        }
+    }
+    nodes.sort();
+    nodes
+}
+
+struct SplitCtx {
+    nodes: FastSet<Vec<String>>,
+    group_of: FastMap<Vec<String>, usize>,
+    group_crates: Vec<String>,
+    has_root: bool,
+}
+
+impl SplitCtx {
+    /// Longest node path that prefixes `segs`.
+    fn resolve(&self, segs: &[String]) -> Option<(Vec<String>, usize)> {
+        for l in (1..=segs.len()).rev() {
+            let p: Vec<String> = segs[..l].to_vec();
+            if self.nodes.contains(&p) {
+                return Some((p, l));
+            }
+        }
+        None
+    }
+    fn is_intermediate(&self, segs: &[String]) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.len() > segs.len() && n[..segs.len()] == segs[..])
+    }
+}
+
+/// Scan `text` outside strings/comments, calling `f` on each
+/// `crate :: seg (:: seg)*` / `super :: seg` reference.
+/// Returns rewritten text when `rewrite` is set; the callback
+/// returns the replacement (or None to keep) and may record
+/// dependencies. Err aborts the split.
+fn scan_refs(
+    text: &str,
+    mut f: impl FnMut(&str, &[String]) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    while i < b.len() {
+        let c = b[i];
+        // comments
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            let start = i;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let start = i;
+            let mut depth = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // raw string r#*"..."#*
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let start = i;
+                i = j + 1;
+                loop {
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i] == b'"'
+                        && (0..hashes).all(|k| i + 1 + k < b.len() && b[i + 1 + k] == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+                continue;
+            }
+        }
+        // string literal
+        if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // pub(crate) / pub (crate) -> pub (cross-crate access)
+        if c == b'p'
+            && text[i..].starts_with("pub")
+            && (i == 0 || !ident(b[i - 1]))
+        {
+            let rest = &text[i + 3..];
+            let trimmed = rest.trim_start_matches(' ');
+            if trimmed.starts_with("(crate)") {
+                out.push_str("pub");
+                i += 3 + (rest.len() - trimmed.len()) + "(crate)".len();
+                continue;
+            }
+        }
+        // crate:: / super:: references
+        let kw = if text[i..].starts_with("crate") && (i == 0 || !ident(b[i - 1])) {
+            Some("crate")
+        } else if text[i..].starts_with("super") && (i == 0 || !ident(b[i - 1])) {
+            Some("super")
+        } else {
+            None
+        };
+        if let Some(kw) = kw {
+            let mut j = i + kw.len();
+            // must be followed by :: (not an ident char)
+            let mut k = j;
+            while k < b.len() && b[k] == b' ' {
+                k += 1;
+            }
+            if k + 1 < b.len() && b[k] == b':' && b[k + 1] == b':' {
+                j = k + 2;
+                let mut segs: Vec<String> = Vec::new();
+                loop {
+                    while j < b.len() && b[j] == b' ' {
+                        j += 1;
+                    }
+                    let start = j;
+                    while j < b.len() && ident(b[j]) {
+                        j += 1;
+                    }
+                    if start == j {
+                        break;
+                    }
+                    segs.push(text[start..j].to_string());
+                    let mut k2 = j;
+                    while k2 < b.len() && b[k2] == b' ' {
+                        k2 += 1;
+                    }
+                    if k2 + 1 < b.len() && b[k2] == b':' && b[k2 + 1] == b':' {
+                        // peek: next must be ident (not < for turbofish)
+                        let mut k3 = k2 + 2;
+                        while k3 < b.len() && b[k3] == b' ' {
+                            k3 += 1;
+                        }
+                        if k3 < b.len() && (b[k3].is_ascii_alphabetic() || b[k3] == b'_') {
+                            j = k2 + 2;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if segs.is_empty() {
+                    // crate::{...} / super::{...} brace form:
+                    // callback with empty segs replaces kw::.
+                    let mut k3 = j;
+                    while k3 < b.len() && b[k3] == b' ' {
+                        k3 += 1;
+                    }
+                    if k3 < b.len() && b[k3] == b'{' {
+                        match f(kw, &segs)? {
+                            Some(rep) => out.push_str(&rep),
+                            None => out.push_str(&text[i..j]),
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                if !segs.is_empty() {
+                    match f(kw, &segs)? {
+                        Some(rep) => out.push_str(&rep),
+                        None => out.push_str(&text[i..j]),
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // copy one char (UTF-8 safe: advance by char len)
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    Ok(out)
+}
+
+/// Dependencies of one node's text: node paths referenced,
+/// plus whether iface symbols are used.
+fn node_deps(
+    ctx: &SplitCtx,
+    own: &[String],
+    text: &str,
+) -> Result<(FastSet<Vec<String>>, bool), String> {
+    let mut deps: FastSet<Vec<String>> = FastSet::default();
+    let mut iface = false;
+    scan_refs(text, |kw, segs| {
+        if segs.is_empty() {
+            // brace form: super::{..} = parent items,
+            // crate::{..} = root items
+            if kw == "super" {
+                if own.len() >= 2 {
+                    let parent = own[..own.len() - 1].to_vec();
+                    if ctx.nodes.contains(&parent) {
+                        deps.insert(parent);
+                    }
+                }
+            } else if ctx.has_root && !own.is_empty() {
+                deps.insert(Vec::new());
+            }
+            return Ok(None);
+        }
+        if kw == "super" {
+            if own.len() >= 2 {
+                // super::<item> where the parent module is a
+                // node (pure submodule referencing parent
+                // consts), or super::<sibling module>::...
+                let parent = own[..own.len() - 1].to_vec();
+                let mut sib = parent.clone();
+                sib.push(segs[0].clone());
+                if ctx.nodes.contains(&sib) && sib != own {
+                    deps.insert(sib);
+                } else if ctx.nodes.contains(&parent) {
+                    deps.insert(parent);
+                }
+            }
+            return Ok(None);
+        }
+        let first = segs[0].as_str();
+        if first.starts_with("__cl_")
+            || matches!(
+                first,
+                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
+            )
+        {
+            iface = true;
+            return Ok(None);
+        }
+        match ctx.resolve(segs) {
+            Some((p, _)) => {
+                if p != own {
+                    deps.insert(p);
+                }
+            }
+            None => {
+                if ctx.is_intermediate(segs) {
+                    return Err(format!(
+                        "split: bare intermediate module reference crate::{}",
+                        segs.join("::")
+                    ));
+                }
+                if ctx.has_root {
+                    if !own.is_empty() {
+                        deps.insert(Vec::new());
+                    }
+                } else {
+                    return Err(format!(
+                        "split: root reference crate::{} with no root items",
+                        segs.join("::")
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    })?;
+    Ok((deps, iface))
+}
+
+fn rewrite_refs(
+    ctx: &SplitCtx,
+    own: &[String],
+    own_group: Option<usize>,
+    text: &str,
+) -> Result<String, String> {
+    scan_refs(text, |kw, segs| {
+        if segs.is_empty() {
+            // super::{..} / crate::{..} brace form
+            if kw == "super" {
+                if own.len() >= 2 {
+                    let parent = own[..own.len() - 1].to_vec();
+                    if ctx.nodes.contains(&parent) {
+                        let g = ctx.group_of[&parent];
+                        if Some(g) != own_group {
+                            return Ok(Some(format!(
+                                "{}::{}::",
+                                ctx.group_crates[g],
+                                parent.join("::")
+                            )));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if ctx.has_root && !own.is_empty() {
+                if own_group == Some(ctx.group_of[&Vec::new()]) {
+                    return Ok(Some("crate::".to_string()));
+                }
+                return Ok(Some(format!("{}::", ctx.group_crates[ctx.group_of[&Vec::new()]])));
+            }
+            return Ok(None);
+        }
+        if kw == "super" {
+            if own.len() >= 2 {
+                let parent = own[..own.len() - 1].to_vec();
+                let mut sib = parent.clone();
+                sib.push(segs[0].clone());
+                let target = if ctx.nodes.contains(&sib) {
+                    Some(sib)
+                } else if ctx.nodes.contains(&parent) {
+                    Some(parent)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    let g = ctx.group_of[&target];
+                    if Some(g) == own_group {
+                        return Ok(None); // same crate: super:: still works
+                    }
+                    let rest = if target.len() == own.len() {
+                        &segs[1..]
+                    } else {
+                        &segs[..]
+                    };
+                    let mut rep = format!("{}::{}", ctx.group_crates[g], target.join("::"));
+                    if !rest.is_empty() {
+                        rep.push_str("::");
+                        rep.push_str(&rest.join("::"));
+                    }
+                    return Ok(Some(rep));
+                }
+            }
+            return Ok(None);
+        }
+        let first = segs[0].as_str();
+        if first.starts_with("__cl_lookup_") {
+            // Lookup fns live in the component's own module.
+            if own.is_empty() {
+                return Ok(Some(format!("crate::{}", segs.join("::"))));
+            }
+            return Ok(Some(format!(
+                "crate::{}::{}",
+                own.join("::"),
+                segs.join("::")
+            )));
+        }
+        if first.starts_with("__cl_")
+            || matches!(
+                first,
+                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
+            )
+        {
+            return Ok(Some(format!("{IFACE_CRATE}::{}", segs.join("::"))));
+        }
+        match ctx.resolve(segs) {
+            Some((p, _)) => {
+                let g = ctx.group_of[&p];
+                if Some(g) == own_group {
+                    Ok(Some(format!("crate::{}", segs.join("::"))))
+                } else {
+                    Ok(Some(format!(
+                        "{}::{}",
+                        ctx.group_crates[g],
+                        segs.join("::")
+                    )))
+                }
+            }
+            None => {
+                if ctx.has_root {
+                    if own.is_empty()
+                        || own_group == Some(ctx.group_of[&Vec::new()])
+                    {
+                        Ok(Some(format!("crate::{}", segs.join("::"))))
+                    } else {
+                        Ok(Some(format!("{}::{}", ctx.group_crates[ctx.group_of[&Vec::new()]], segs.join("::"))))
+                    }
+                } else {
+                    Err(format!(
+                        "split: root reference crate::{} with no root items",
+                        segs.join("::")
+                    ))
+                }
+            }
+        }
+    })
+}
+
+/// Child-module names referenced bare (`use gen::...`,
+/// `gen::phased::...`) in a node's text; those need
+/// re-export shims inside the node.
+fn referenced_children(text: &str, children: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for child in children {
+        if text.contains(&format!("self :: {child}"))
+            || text.contains(&format!("self::{child}"))
+        {
+            found.push(child.clone());
+            continue;
+        }
+        // word-boundary `child ::` not preceded by :: or .
+        let pat = format!("{child} ::");
+        let pat2 = format!("{child}::");
+        for p in [&pat, &pat2] {
+            let mut start = 0;
+            while let Some(pos) = text[start..].find(p.as_str()) {
+                let at = start + pos;
+                let before = text[..at].trim_end();
+                if !before.ends_with(':') && !before.ends_with('.') {
+                    if !found.contains(child) {
+                        found.push(child.clone());
+                    }
+                    break;
+                }
+                start = at + p.len();
+            }
+        }
+    }
+    found
+}
+
+fn group_crate_name(group: &[Vec<String>]) -> String {
+    if group.len() == 1 {
+        if group[0].is_empty() {
+            return ROOT_CRATE.to_string();
+        }
+        return format!("retire_m0_{}", group[0].join("_"));
+    }
+    let mut h = crate::hash::FastHasher::new();
+    for p in group {
+        h.write_str(&p.join("::"));
+    }
+    let first = group
+        .iter()
+        .find(|p| !p.is_empty())
+        .map(|p| p.join("_"))
+        .unwrap_or_else(|| "root".to_string());
+    format!("retire_m0_grp_{first}_{:08x}", h.finish() as u32)
+}
+
+/// Emit the split stub: workspace member crates plus the
+/// main crate text. Err means "cannot split safely" and the
+/// caller falls back to the monolithic stub.
+fn emit_split_crates(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+) -> Result<(Vec<SplitCrate>, String), String> {
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t = Instant::now();
+    let index = ModuleIndex::build(model);
+    let model_hash = model_shape_hash(model);
+    let cg_hash = cg_helper_hash(cg);
+    let nodes = split_nodes(model, &index);
+    if nodes.len() < 8 {
+        return Err(format!("split: only {} module nodes", nodes.len()));
+    }
+    // Own text per node (root included when it has items).
+    let mut texts: FastMap<Vec<String>, String> = FastMap::default();
+    let root_text = module_own_text(model, &[], cg, cache_dir, model_hash, cg_hash, &index)?;
+    let has_root = !root_text.trim().is_empty();
+    if has_root {
+        let mut root_text = root_text;
+        let comps: &[String] = index
+            .comps_by_module
+            .get(&Vec::new())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if !comps.is_empty() {
+            let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
+            let lookups = lookups
+                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+            root_text.push_str(&lookups);
+        }
+        texts.insert(Vec::new(), root_text);
+    }
+    for p in &nodes {
+        let mut text = if model.pure_paths.contains(p) {
+            pure_module_text(model, p, cg, cache_dir, model_hash, cg_hash, &index, true)?
+        } else {
+            module_own_text(model, p, cg, cache_dir, model_hash, cg_hash, &index)?
+        };
+        // Dispatch lookups for this module's generic comps.
+        let comps: &[String] = index
+            .comps_by_module
+            .get(p)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if !comps.is_empty() {
+            let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
+            // Bare extern names in lookup bodies -> iface.
+            let lookups = lookups
+                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+            text.push_str(&lookups);
+        }
+        texts.insert(p.clone(), text);
+    }
+    let mut ctx = SplitCtx {
+        nodes: nodes.iter().cloned().collect(),
+        group_of: FastMap::default(),
+        group_crates: Vec::new(),
+        has_root,
+    };
+    // Dependency graph + SCC merge.
+    let mut all_nodes: Vec<Vec<String>> = texts.keys().cloned().collect();
+    all_nodes.sort();
+    let mut deps: FastMap<Vec<String>, FastSet<Vec<String>>> = FastMap::default();
+    for p in &all_nodes {
+        let (mut d, _iface) = node_deps(&ctx, p, &texts[p])?;
+        // Bare child-module references become re-export
+        // shims, which are dependencies too (parent <-> pure
+        // cycles must SCC-merge, not cycle in cargo).
+        let mut child_names: Vec<String> = Vec::new();
+        for n in &ctx.nodes {
+            if n.len() > p.len() && n[..p.len()] == p[..] {
+                let c = n[p.len()].clone();
+                if !child_names.contains(&c) {
+                    child_names.push(c);
+                }
+            }
+        }
+        for child in referenced_children(&texts[p], &child_names) {
+            let mut cp = p.clone();
+            cp.push(child);
+            if ctx.nodes.contains(&cp) {
+                if cp != *p {
+                    d.insert(cp);
+                }
+            } else {
+                for n in &ctx.nodes {
+                    if n.len() > cp.len() && n[..cp.len()] == cp[..] {
+                        d.insert(n.clone());
+                    }
+                }
+            }
+        }
+        deps.insert(p.clone(), d);
+    }
+    // Tarjan (graph is small: one node per module).
+    let mut idx_of: FastMap<Vec<String>, usize> = FastMap::default();
+    let mut low: FastMap<Vec<String>, usize> = FastMap::default();
+    let mut on_stack: FastSet<Vec<String>> = FastSet::default();
+    let mut stack: Vec<Vec<String>> = Vec::new();
+    let mut groups: Vec<Vec<Vec<String>>> = Vec::new();
+    fn strong(
+        v: &[String],
+        deps: &FastMap<Vec<String>, FastSet<Vec<String>>>,
+        idx_of: &mut FastMap<Vec<String>, usize>,
+        low: &mut FastMap<Vec<String>, usize>,
+        on_stack: &mut FastSet<Vec<String>>,
+        stack: &mut Vec<Vec<String>>,
+        groups: &mut Vec<Vec<Vec<String>>>,
+        counter: &mut usize,
+    ) {
+        idx_of.insert(v.to_vec(), *counter);
+        low.insert(v.to_vec(), *counter);
+        *counter += 1;
+        stack.push(v.to_vec());
+        on_stack.insert(v.to_vec());
+        let mut nbrs: Vec<Vec<String>> = deps
+            .get(v)
+            .map(|d| d.iter().cloned().collect())
+            .unwrap_or_default();
+        nbrs.sort();
+        for w in &nbrs {
+            if !idx_of.contains_key(w) {
+                strong(w, deps, idx_of, low, on_stack, stack, groups, counter);
+                let lw = low[w];
+                let lv = low[v];
+                low.insert(v.to_vec(), lv.min(lw));
+            } else if on_stack.contains(w) {
+                let iw = idx_of[w];
+                let lv = low[v];
+                low.insert(v.to_vec(), lv.min(iw));
+            }
+        }
+        if low[v] == idx_of[v] {
+            let mut scc = Vec::new();
+            loop {
+                let w = stack.pop().unwrap();
+                on_stack.remove(&w);
+                let done = w == v;
+                scc.push(w);
+                if done {
+                    break;
+                }
+            }
+            scc.sort();
+            groups.push(scc);
+        }
+    }
+    let mut counter = 0usize;
+    for v in &all_nodes {
+        if !idx_of.contains_key(v) {
+            strong(
+                v,
+                &deps,
+                &mut idx_of,
+                &mut low,
+                &mut on_stack,
+                &mut stack,
+                &mut groups,
+                &mut counter,
+            );
+        }
+    }
+    groups.sort();
+    for (gi, g) in groups.iter().enumerate() {
+        for p in g {
+            ctx.group_of.insert(p.clone(), gi);
+        }
+        ctx.group_crates.push(group_crate_name(g));
+    }
+    if timing {
+        eprintln!(
+            "timing stub split: {} nodes, {} groups, largest {}",
+            all_nodes.len(),
+            groups.len(),
+            groups.iter().map(|g| g.len()).max().unwrap_or(0)
+        );
+    }
+    let header = stub_header(has_plain_methods(model));
+    let mut crates: Vec<SplitCrate> = Vec::new();
+    // iface
+    let mut iface_text = header.clone();
+    iface_text.push_str(&layout_struct_source(layouts));
+    iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
+    iface_text.push_str("pub const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
+    iface_text.push_str("pub const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
+    iface_text.push_str(&extern_decls_source(model));
+    iface_text.push_str(&plain_method_extern_decls_source(model, cg));
+    iface_text.push_str(&helper_extern_decls_source(cg));
+    iface_text.push_str(&fault_message_source(&cg.faults));
+    crates.push(SplitCrate {
+        name: IFACE_CRATE.to_string(),
+        text: iface_text,
+        deps: Default::default(),
+    });
+    // module groups
+    for (gi, g) in groups.iter().enumerate() {
+        let mut cdeps: std::collections::BTreeSet<String> = Default::default();
+        cdeps.insert(IFACE_CRATE.to_string());
+        for p in g {
+            for d in &deps[p] {
+                let dg = ctx.group_of[d];
+                if dg != gi {
+                    cdeps.insert(ctx.group_crates[dg].clone());
+                }
+            }
+        }
+        // Nested tree of this group's paths.
+        fn emit_tree(
+            ctx: &SplitCtx,
+            texts: &FastMap<Vec<String>, String>,
+            group: &[Vec<String>],
+            gi: usize,
+            prefix: &[String],
+            cdeps: &mut std::collections::BTreeSet<String>,
+        ) -> Result<String, String> {
+            let mut out = String::new();
+            if group.contains(&prefix.to_vec()) {
+                let raw = &texts[prefix];
+                out.push_str(&format!("use {IFACE_CRATE}::Layouts;\n"));
+                out.push_str(&rewrite_refs(ctx, prefix, Some(gi), raw)?);
+                // Child-module shims for bare child references.
+                let mut child_names: Vec<String> = Vec::new();
+                for n in &ctx.nodes {
+                    if n.len() > prefix.len() && n[..prefix.len()] == prefix[..] {
+                        let c = n[prefix.len()].clone();
+                        if !child_names.contains(&c) {
+                            child_names.push(c);
+                        }
+                    }
+                }
+                for child in referenced_children(raw, &child_names) {
+                    let mut cp = prefix.to_vec();
+                    cp.push(child.clone());
+                    if ctx.nodes.contains(&cp) && ctx.group_of[&cp] != gi {
+                        out.push_str(&format!(
+                            "pub use {}::{} as {};\n",
+                            ctx.group_crates[ctx.group_of[&cp]],
+                            cp.join("::"),
+                            child
+                        ));
+                        cdeps.insert(ctx.group_crates[ctx.group_of[&cp]].clone());
+                    } else if !ctx.nodes.contains(&cp) {
+                        // Intermediate child: nested shim mods
+                        // re-exporting descendant nodes in other
+                        // groups (gen::phased::pure style paths).
+                        fn shim_tree(
+                            ctx: &SplitCtx,
+                            prefix: &[String],
+                            gi: usize,
+                            cdeps: &mut std::collections::BTreeSet<String>,
+                        ) -> String {
+                            let mut out = String::new();
+                            if ctx.nodes.contains(prefix)
+                                && ctx.group_of[prefix] != gi
+                            {
+                                out.push_str(&format!(
+                                    "pub use {}::{}::*;\n",
+                                    ctx.group_crates[ctx.group_of[prefix]],
+                                    prefix.join("::")
+                                ));
+                                cdeps.insert(
+                                    ctx.group_crates[ctx.group_of[prefix]].clone(),
+                                );
+                            }
+                            let mut child_segs: Vec<String> = Vec::new();
+                            for n in &ctx.nodes {
+                                if n.len() > prefix.len()
+                                    && n[..prefix.len()] == prefix[..]
+                                {
+                                    let c = n[prefix.len()].clone();
+                                    if !child_segs.contains(&c) {
+                                        child_segs.push(c);
+                                    }
+                                }
+                            }
+                            child_segs.sort();
+                            for seg in child_segs {
+                                let mut cp = prefix.to_vec();
+                                cp.push(seg.clone());
+                                let inner = shim_tree(ctx, &cp, gi, cdeps);
+                                if !inner.is_empty() {
+                                    out.push_str(&format!(
+                                        "pub mod {seg} {{\n{inner}}}\n"
+                                    ));
+                                }
+                            }
+                            out
+                        }
+                        let inner = shim_tree(ctx, &cp, gi, cdeps);
+                        if !inner.is_empty() {
+                            out.push_str(&format!("pub mod {child} {{\n{inner}}}\n"));
+                        }
+                    }
+                }
+            }
+            // Children in this group, nested.
+            let mut child_segs: Vec<String> = Vec::new();
+            for p in group {
+                if p.len() > prefix.len() && p[..prefix.len()] == prefix[..] {
+                    let c = p[prefix.len()].clone();
+                    if !child_segs.contains(&c) {
+                        child_segs.push(c);
+                    }
+                }
+            }
+            child_segs.sort();
+            for seg in child_segs {
+                let mut cp = prefix.to_vec();
+                cp.push(seg.clone());
+                let inner = emit_tree(ctx, texts, group, gi, &cp, cdeps)?;
+                out.push_str(&format!("pub mod {seg} {{\n{inner}}}\n\n"));
+            }
+            Ok(out)
+        }
+        let body = emit_tree(&ctx, &texts, g, gi, &[], &mut cdeps)?;
+        crates.push(SplitCrate {
+            name: ctx.group_crates[gi].clone(),
+            text: format!("{header}{body}"),
+            deps: cdeps,
+        });
+    }
+    // layouts static crate
+    let layouts_raw = layout_static_source(layouts);
+    let (lay_deps_nodes, _) = node_deps(&ctx, &["__layouts__".to_string()], &layouts_raw)?;
+    let mut lay_deps: std::collections::BTreeSet<String> = Default::default();
+    lay_deps.insert(IFACE_CRATE.to_string());
+    for d in &lay_deps_nodes {
+        lay_deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+    }
+    // Layout exprs name root types bare (offset_of!(TopCL,
+    // ..)); glob-import root items like the wrap crate.
+    let lay_root_use = if has_root {
+        let rg = ctx.group_of[&Vec::new()];
+        lay_deps.insert(ctx.group_crates[rg].clone());
+        format!("use {}::*;\n", ctx.group_crates[rg])
+    } else {
+        String::new()
+    };
+    crates.push(SplitCrate {
+        name: LAYOUTS_CRATE.to_string(),
+        text: format!(
+            "{header}use {IFACE_CRATE}::Layouts;\n{lay_root_use}{}",
+            rewrite_refs(&ctx, &["__layouts__".to_string()], None, &layouts_raw)?
+        ),
+        deps: lay_deps,
+    });
+    // wrappers crate
+    let mut wrap_raw = String::new();
+    wrap_raw.push_str(&wrappers_source(layouts, model, cg));
+    wrap_raw.push_str(&helper_wrappers_source(model, cg));
+    wrap_raw.push_str(&plain_method_wrappers_source(model, cg));
+    wrap_raw.push_str(&cl_new_wrappers_source(model, cg));
+    wrap_raw.push_str(&sim_facade_source(model, cg));
+    wrap_raw.push_str(&plain_call_shims_source(model, cg));
+    wrap_raw.push_str(&std_shims_source(layouts, model, cg));
+    wrap_raw.push_str(&option_helpers_source(cg, model));
+    wrap_raw.push_str(&result_helpers_source(cg, model));
+    wrap_raw.push_str(&format_shims_source(cg, model));
+    wrap_raw.push_str(&struct_binop_wrappers_source(model, cg));
+    wrap_raw.push_str(&enum_make_wrappers_source(model, cg));
+    wrap_raw.push_str(&enum_from_tag_source(model));
+    wrap_raw.push_str(&copy_source());
+    let (wrap_deps_nodes, _) = node_deps(&ctx, &["__wrap__".to_string()], &wrap_raw)?;
+    let mut wrap_deps: std::collections::BTreeSet<String> = Default::default();
+    wrap_deps.insert(IFACE_CRATE.to_string());
+    for d in &wrap_deps_nodes {
+        wrap_deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+    }
+    // Enum make wrappers name root enums bare (rust_type
+    // gives no path for root types); glob-import root items.
+    let wrap_root_use = if has_root {
+        let rg = ctx.group_of[&Vec::new()];
+        wrap_deps.insert(ctx.group_crates[rg].clone());
+        format!("use {}::*;\n", ctx.group_crates[rg])
+    } else {
+        String::new()
+    };
+    crates.push(SplitCrate {
+        name: WRAP_CRATE.to_string(),
+        text: format!(
+            "{header}use {IFACE_CRATE}::Layouts;\n{wrap_root_use}{}",
+            rewrite_refs(&ctx, &["__wrap__".to_string()], None, &wrap_raw)?
+        ),
+        deps: wrap_deps,
+    });
+    // main crate: re-export tree preserving monolithic paths
+    let mut main = header.clone();
+    main.push_str(&format!(
+        "pub use {IFACE_CRATE}::{{Layouts, __cl_fault_message}};\n"
+    ));
+    main.push_str(&format!("pub use {LAYOUTS_CRATE}::__CL_LAYOUTS;\n"));
+    main.push_str(&format!("pub use {WRAP_CRATE}::*;\n"));
+    if has_root {
+        let rg = ctx.group_of[&Vec::new()];
+        main.push_str(&format!("pub use {}::*;\n", ctx.group_crates[rg]));
+    }
+    fn main_tree(
+        ctx: &SplitCtx,
+        prefix: &[String],
+    ) -> String {
+        let mut out = String::new();
+        let mut child_segs: Vec<String> = Vec::new();
+        for n in &ctx.nodes {
+            if n.len() > prefix.len() && n[..prefix.len()] == prefix[..] {
+                let c = n[prefix.len()].clone();
+                if !child_segs.contains(&c) {
+                    child_segs.push(c);
+                }
+            }
+        }
+        child_segs.sort();
+        for seg in child_segs {
+            let mut cp = prefix.to_vec();
+            cp.push(seg.clone());
+            let inner = main_tree(ctx, &cp);
+            if ctx.nodes.contains(&cp) {
+                let gc = &ctx.group_crates[ctx.group_of[&cp]];
+                if inner.is_empty() {
+                    out.push_str(&format!("pub use {gc}::{} as {seg};\n", cp.join("::")));
+                } else {
+                    out.push_str(&format!(
+                        "pub mod {seg} {{\npub use {gc}::{}::*;\n{inner}}}\n",
+                        cp.join("::")
+                    ));
+                }
+            } else {
+                out.push_str(&format!("pub mod {seg} {{\n{inner}}}\n"));
+            }
+        }
+        out
+    }
+    main.push_str(&main_tree(&ctx, &[]));
+    if timing {
+        eprintln!(
+            "timing stub split render: {:.3}s ({} crates)",
+            t.elapsed().as_secs_f64(),
+            crates.len() + 1
+        );
+    }
+    Ok((crates, main))
+}
+
 fn emit_crate_with(
     model_paths: &[&Path],
     out_dir: &Path,
@@ -4075,78 +5153,194 @@ fn emit_crate_with(
     let (sig, sig_prefix, sig_files) =
         stub_signature(&model, &layouts, &cg, &cg_json, record.as_ref());
     let lib_rs = out_dir.join("src/lib.rs");
+    let want_split = tree && std::env::var_os("RATCHET_FRONTEND_NO_SPLIT").is_none();
     let sig_hit = record.as_ref().map(|r| {
         r.sig == sig
             && std::fs::metadata(&lib_rs)
                 .map(|md| md.len() == r.stub_len)
                 .unwrap_or(false)
+            && r.generated
+                .iter()
+                .all(|(rel, h)| file_hash(&out_dir.join(rel)) == Some(*h))
     }).unwrap_or(false);
-    let (stub_hash, stub_stdlib) = if sig_hit {
+    // (main lib hash, stdlib dep needed, generated stub files,
+    // split crates with deps; empty crates = monolithic)
+    let (_stub_hash, stub_stdlib, stub_generated, split_crates): (
+        u64,
+        bool,
+        Vec<(String, u64)>,
+        Vec<(String, Vec<String>)>,
+    ) = if sig_hit {
         let r = record.as_ref().unwrap();
-        (r.stub_hash, r.stdlib)
-    } else {
-        let stub_key = format!(
-            "stub_{:016x}_{:016x}.rs",
-            model.source_hash,
-            crate::hash::fast_hash_str(&format!("3|{cg_json}"))
-        );
-        let stub_cache = cache_dir.join(&stub_key);
-        let stub = if stub_cache.exists() {
-            std::fs::read_to_string(&stub_cache)
-                .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
+        let generated = if r.generated.is_empty() {
+            vec![("src/lib.rs".to_string(), r.stub_hash)]
         } else {
-            // Header-only model: stub rendering needs real
-            // fallback bodies and derive expansion inputs,
-            // so re-parse fully for the render. This is the
-            // signature-miss path, already dominated by the
-            // stub render itself.
-            let stub = if model.lazy_bodies {
-                let full = if tree {
-                    crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
-                } else {
-                    crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
-                };
-                emit_stub(&full, &layouts, &cg, &cache_dir)?
-            } else {
-                emit_stub(&model, &layouts, &cg, &cache_dir)?
-            };
-            std::fs::write(&stub_cache, &stub)
-                .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
-            stub
+            r.generated.clone()
         };
-        if let Ok(rd) = std::fs::read_dir(&cache_dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("stub_") && name.ends_with(".rs") && name != stub_key {
-                    let _ = std::fs::remove_file(e.path());
+        (r.stub_hash, r.stdlib, generated, r.crates.clone())
+    } else {
+        // Header-only model: stub rendering needs real
+        // fallback bodies and derive expansion inputs, so
+        // re-parse fully for the render. This is the
+        // signature-miss path, already dominated by the
+        // stub render itself.
+        let full_model;
+        let render_model = if model.lazy_bodies {
+            full_model = if tree {
+                crate::model::parse_model_tree_with_plain_methods(model_paths, tb_mode)?
+            } else {
+                crate::model::parse_model_with_plain_methods(model_paths, tb_mode)?
+            };
+            &full_model
+        } else {
+            &model
+        };
+        let split_attempt = if want_split {
+            match emit_split_crates(render_model, &layouts, &cg, &cache_dir) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    if timing {
+                        eprintln!("timing stub split fallback: {e}");
+                    }
+                    None
                 }
             }
-        }
-        let stub_hash = crate::hash::fast_hash(stub.as_bytes());
-        let unchanged = record
-            .as_ref()
-            .map(|r| r.stub_hash == stub_hash && r.stub_len == stub.len() as u64)
-            .unwrap_or(false)
-            && std::fs::metadata(&lib_rs)
-                .map(|md| md.len() == stub.len() as u64)
-                .unwrap_or(false);
-        if !unchanged {
-            std::fs::write(&lib_rs, &stub)
-                .map_err(|e| format!("write {}: {e}", lib_rs.display()))?;
-        }
-        let stdlib = stub.contains("ratchet_stdlib");
-        let rec = StubRecord {
-            sig,
-            stub_hash,
-            stub_len: stub.len() as u64,
-            stdlib,
-            prefix: sig_prefix,
-            files: sig_files,
+        } else {
+            None
         };
-        if let Ok(json) = serde_json::to_string(&rec) {
-            let _ = write_if_changed(&record_path, &json);
+        if let Some((crates, main_text)) = split_attempt {
+            let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/ratchet")
+                .canonicalize()
+                .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+            let stdlib_path = ratchet_path
+                .parent()
+                .map(|p| p.join("ratchet-stdlib"))
+                .unwrap_or_else(|| ratchet_path.clone());
+            let abi_path = ratchet_path
+                .parent()
+                .map(|p| p.join("ratchet-abi"))
+                .unwrap_or_else(|| ratchet_path.clone());
+            let plain = has_plain_methods(render_model);
+            let mut generated: Vec<(String, u64)> = Vec::new();
+            let mut crate_deps: Vec<(String, Vec<String>)> = Vec::new();
+            let mut stdlib = main_text.contains("ratchet_stdlib");
+            // Remove stale crate dirs from a previous layout.
+            let crates_dir = out_dir.join("crates");
+            if let Ok(rd) = std::fs::read_dir(&crates_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !crates.iter().any(|c| c.name == name) {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+            for c in &crates {
+                let dir = crates_dir.join(&c.name);
+                std::fs::create_dir_all(dir.join("src"))
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+                // write_if_changed: unchanged module crates
+                // keep their mtime, so cargo leaves them (and
+                // their dependents' fingerprints) alone.
+                write_if_changed(&dir.join("src/lib.rs"), &c.text)?;
+                generated.push((
+                    format!("crates/{}/src/lib.rs", c.name),
+                    crate::hash::fast_hash(c.text.as_bytes()),
+                ));
+                let mut toml = format!(
+                    "[package]\nname = \"{0}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"{0}\"\npath = \"src/lib.rs\"\n\n[dependencies]\nratchet = {{ path = \"{1}\" }}\n",
+                    c.name,
+                    ratchet_path.display()
+                );
+                if plain {
+                    toml.push_str(&format!(
+                        "ratchet-abi = {{ path = \"{}\" }}\n",
+                        abi_path.display()
+                    ));
+                }
+                if c.text.contains("ratchet_stdlib") {
+                    stdlib = true;
+                    toml.push_str(&format!(
+                        "ratchet-stdlib = {{ path = \"{}\" }}\n",
+                        stdlib_path.display()
+                    ));
+                }
+                for dep in &c.deps {
+                    toml.push_str(&format!("{dep} = {{ path = \"../{dep}\" }}\n"));
+                }
+                write_if_changed(&dir.join("Cargo.toml"), &toml)?;
+                generated.push((
+                    format!("crates/{}/Cargo.toml", c.name),
+                    crate::hash::fast_hash(toml.as_bytes()),
+                ));
+                crate_deps.push((c.name.clone(), c.deps.iter().cloned().collect()));
+            }
+            write_if_changed(&lib_rs, &main_text)?;
+            let stub_hash = crate::hash::fast_hash(main_text.as_bytes());
+            generated.push(("src/lib.rs".to_string(), stub_hash));
+            let rec = StubRecord {
+                sig,
+                stub_hash,
+                stub_len: main_text.len() as u64,
+                stdlib,
+                prefix: sig_prefix,
+                files: sig_files,
+                split: true,
+                generated: generated.clone(),
+                crates: crate_deps.clone(),
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = write_if_changed(&record_path, &json);
+            }
+            (stub_hash, stdlib, generated, crate_deps)
+        } else {
+            // Monolithic stub. Remove any split layout left
+            // by a previous emit so stale crates cannot be
+            // picked up by the oracle/manifest.
+            let _ = std::fs::remove_dir_all(out_dir.join("crates"));
+            let stub_key = format!(
+                "stub_{:016x}_{:016x}.rs",
+                model.source_hash,
+                crate::hash::fast_hash_str(&format!("4|{cg_json}"))
+            );
+            let stub_cache = cache_dir.join(&stub_key);
+            let stub = if stub_cache.exists() {
+                std::fs::read_to_string(&stub_cache)
+                    .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
+            } else {
+                let stub = emit_stub(render_model, &layouts, &cg, &cache_dir)?;
+                std::fs::write(&stub_cache, &stub)
+                    .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
+                stub
+            };
+            if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("stub_") && name.ends_with(".rs") && name != stub_key {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            let stub_hash = crate::hash::fast_hash(stub.as_bytes());
+            write_if_changed(&lib_rs, &stub)?;
+            let stdlib = stub.contains("ratchet_stdlib");
+            let generated = vec![("src/lib.rs".to_string(), stub_hash)];
+            let rec = StubRecord {
+                sig,
+                stub_hash,
+                stub_len: stub.len() as u64,
+                stdlib,
+                prefix: sig_prefix,
+                files: sig_files,
+                split: false,
+                generated: generated.clone(),
+                crates: Vec::new(),
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = write_if_changed(&record_path, &json);
+            }
+            (stub_hash, stdlib, generated, Vec::new())
         }
-        (stub_hash, stdlib)
     };
     if timing {
         eprintln!("timing stub: {:.3}s (signature {})", t3.elapsed().as_secs_f64(), sig_hit);
@@ -4169,17 +5363,14 @@ fn emit_crate_with(
         .parent()
         .map(|p| p.join("ratchet-abi"))
         .unwrap_or_else(|| ratchet_path.clone());
-    let has_plain_methods = model
-        .plain_methods
-        .keys()
-        .any(|(c, _)| !model.components.contains_key(c));
-    let abi_dep = if has_plain_methods {
+    let abi_dep = if has_plain_methods(&model) {
         format!("ratchet-abi = {{ path = \"{}\" }}\n", abi_path.display())
     } else {
         String::new()
     };
-    let cargo_toml = format!(
-        r#"[package]
+    let cargo_toml = if split_crates.is_empty() {
+        format!(
+            r#"[package]
 name = "retire_m0"
 version = "0.1.0"
 edition = "2021"
@@ -4198,10 +5389,50 @@ debug = false
 ratchet = {{ path = "{}" }}
 {}{}[workspace]
 "#,
-        ratchet_path.display(),
-        stdlib_dep,
-        abi_dep
-    );
+            ratchet_path.display(),
+            stdlib_dep,
+            abi_dep
+        )
+    } else {
+        let members: Vec<String> = split_crates
+            .iter()
+            .map(|(n, _)| format!("\"crates/{n}\""))
+            .collect();
+        let mut deps = String::new();
+        for (n, _) in &split_crates {
+            deps.push_str(&format!("{n} = {{ path = \"crates/{n}\" }}\n"));
+        }
+        format!(
+            r#"[package]
+name = "retire_m0"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "retire_m0"
+path = "src/lib.rs"
+
+# Generated stub workspace: one crate per module so cargo
+# compiles modules in parallel and a shim-body edit only
+# recompiles its module crate plus dependents. No DWARF in
+# the fast path; override with CARGO_PROFILE_DEV_DEBUG.
+[workspace]
+members = [{}]
+resolver = "2"
+
+[profile.dev]
+debug = false
+
+[dependencies]
+ratchet = {{ path = "{}" }}
+{}{}{}"#,
+            members.join(", "),
+            ratchet_path.display(),
+            stdlib_dep,
+            abi_dep,
+            deps
+        )
+    };
     write_if_changed(&out_dir.join("Cargo.toml"), &cargo_toml)?;
 
     // Response-file linking: build.rs emits one stable link
@@ -4263,13 +5494,14 @@ ratchet = {{ path = "{}" }}
         tb: tb_mode,
         paths: path_strings,
         files: model.source_files.clone(),
-        generated: vec![
-            ("src/lib.rs".to_string(), stub_hash),
-            ("Cargo.toml".to_string(), crate::hash::fast_hash(cargo_toml.as_bytes())),
-            ("build.rs".to_string(), crate::hash::fast_hash(build_rs.as_bytes())),
-            ("objects.rsp".to_string(), crate::hash::fast_hash(rsp.as_bytes())),
-            ("tests/m0.rs".to_string(), crate::hash::fast_hash(tb.as_bytes())),
-        ],
+        generated: {
+            let mut g = stub_generated.clone();
+            g.push(("Cargo.toml".to_string(), crate::hash::fast_hash(cargo_toml.as_bytes())));
+            g.push(("build.rs".to_string(), crate::hash::fast_hash(build_rs.as_bytes())));
+            g.push(("objects.rsp".to_string(), crate::hash::fast_hash(rsp.as_bytes())));
+            g.push(("tests/m0.rs".to_string(), crate::hash::fast_hash(tb.as_bytes())));
+            g
+        },
         objects,
     };
     let manifest_json = serde_json::to_string(&manifest)

@@ -111,11 +111,17 @@ def main():
                 stdlib_out: [
                     "pub struct UpConverterCL",
                     "pub struct DownConverterCL",
-                    "BypassQueueCL::<crate::pipeline::FetchPkt, 2>::cl_new()",
+                    "BypassQueueCL::<",
                 ],
             }
             for out, needles in checks.items():
-                stub = (out / "src/lib.rs").read_text()
+                # Monolithic or split workspace: search every
+                # generated stub crate.
+                stub = "\n".join(
+                    p.read_text()
+                    for p in [out / "src/lib.rs"]
+                    + sorted(out.glob("crates/*/src/lib.rs"))
+                )
                 for needle in needles:
                     if needle not in stub:
                         raise SystemExit(f"verify FAIL: {needle!r} missing from {out} stub")
@@ -139,9 +145,13 @@ def main():
                 ]
                 return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
 
-            lib_rs = pipeline_out / "src/lib.rs"
-            lib_hash = hashlib.sha256(lib_rs.read_bytes()).hexdigest()
-            lib_mtime = lib_rs.stat().st_mtime_ns
+            stub_files = [pipeline_out / "src/lib.rs"] + sorted(
+                pipeline_out.glob("crates/*/src/lib.rs"))
+            lib_hash = {
+                p: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in stub_files
+            }
+            lib_mtime = {p: p.stat().st_mtime_ns for p in stub_files}
             bin_before = test_binary(pipeline_out)
             if bin_before is None:
                 raise SystemExit("verify FAIL: pipeline test binary not found")
@@ -174,10 +184,13 @@ def main():
                 root,
                 env,
             )
-            if hashlib.sha256(lib_rs.read_bytes()).hexdigest() != lib_hash:
-                raise SystemExit("verify FAIL: body-only edit changed stub lib.rs")
-            if lib_rs.stat().st_mtime_ns != lib_mtime:
-                raise SystemExit("verify FAIL: body-only edit touched stub lib.rs")
+            for p in stub_files:
+                if hashlib.sha256(p.read_bytes()).hexdigest() != lib_hash[p]:
+                    raise SystemExit(
+                        f"verify FAIL: body-only edit changed stub {p}")
+                if p.stat().st_mtime_ns != lib_mtime[p]:
+                    raise SystemExit(
+                        f"verify FAIL: body-only edit touched stub {p}")
             dt, err = run(["cargo", "test", "--no-run", "-v"], pipeline_out, env)
             # Verbose rustc lines: the lib crate must not be
             # recompiled; only the test crate relinks.

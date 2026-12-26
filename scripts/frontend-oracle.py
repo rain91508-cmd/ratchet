@@ -23,8 +23,16 @@ from pathlib import Path
 
 def digest_tree(out: Path):
     result = {}
-    stub = out / "src/lib.rs"
-    result["src/lib.rs"] = hashlib.sha256(stub.read_bytes()).hexdigest()
+    # Monolithic stub (src/lib.rs) or split workspace
+    # (crates/*/src/lib.rs + Cargo.tomls): digest every
+    # generated stub file so incremental vs clean must
+    # agree on the whole layout, not just the main crate.
+    for stub in sorted(out.glob("src/lib.rs")) + sorted(
+        out.glob("crates/*/src/lib.rs")
+    ) + sorted(out.glob("crates/*/Cargo.toml")) + [out / "Cargo.toml"]:
+        if stub.is_file():
+            result[str(stub.relative_to(out))] = hashlib.sha256(
+                stub.read_bytes()).hexdigest()
     for obj in sorted(out.glob("model_*.o")):
         result[obj.name] = hashlib.sha256(obj.read_bytes()).hexdigest()
     return result
@@ -120,7 +128,7 @@ def main():
                 diff = [k for k in keys if inc.get(k) != clean.get(k)]
                 raise SystemExit(
                     f"oracle mismatch at step {step} ({desc}): {diff}")
-            print(f"step {step}: ok ({desc}) stub={inc['src/lib.rs'][:12]} "
+            print(f"step {step}: ok ({desc}) stub={inc.get('src/lib.rs','')[:12]} "
                   f"objects={len(inc) - 1}")
     print(f"oracle: {args.steps + 1} states byte-identical (seed {args.seed})")
 
