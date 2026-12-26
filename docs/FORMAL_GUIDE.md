@@ -55,6 +55,8 @@ let props = ratchet::sva! {
     fair: assume property (@(posedge clk) always s_eventually grant);
     hold: assert property (@(posedge clk) busy s_until done);
     weak: assert property (@(posedge clk) busy until done);
+    g2: assert property (@(posedge clk) grant[->2:4]);
+    th: assert property (@(posedge clk) busy throughout grant[->2:4]);
 };
 ```
 
@@ -92,6 +94,24 @@ let sys = ratchet::sva! {
     arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
 };
 ```
+SVA breadth (bounded): goto `a[->2:4]` (match ends at the
+2nd `a` within 4 cycles), non-consecutive `a[=2:4]` (may
+end after the 2nd `a`, before a 3rd), `seq intersect seq`
+(common match end), `e throughout seq` (`e` on every match
+cycle), `inner within outer`, `first_match(seq)` (earliest
+end only). Combinators: `goto(p, n, bound)`,
+`nonconsecutive(p, n, bound)`, `intersect(a, b)`,
+`throughout(e, seq)`, `within(a, b)`, `first_match(seq)`.
+The bound is explicit — unbounded `[->n]`/`[=n]` refuse by
+name naming the bounded spelling (no finite monitor
+window); count 0, bound > 64, liveness/property-form
+sequence operands, and temporal `throughout` expressions
+also refuse by name. Evaluator match ends, SMT monitor
+compilation, and monitor RTL share the semantics; native
+SVA emission expands bounded breadth to the deciding-cycle
+`$past` formula (variable-length `intersect`, needed to
+cap a goto end idiomatically, is Verilator-unsupported,
+checked), truth-exact at attempt+window.
 
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules

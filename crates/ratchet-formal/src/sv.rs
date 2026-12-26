@@ -921,14 +921,20 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Eventually(_, p)
         | Prop::Always(p)
         | Prop::StrongEventually(p)
-        | Prop::StrongAlways(p) => past_depth(p),
+        | Prop::StrongAlways(p)
+        | Prop::Goto(p, ..)
+        | Prop::NonConsecutive(p, ..)
+        | Prop::FirstMatch(p) => past_depth(p),
         Prop::And(v) | Prop::Or(v) => v.iter().map(past_depth).max().unwrap_or(0),
         Prop::Until(a, b, _)
         | Prop::StrongUntil(a, b)
         | Prop::WeakUntil(a, b)
         | Prop::Overlap(a, b)
         | Prop::NonOverlap(a, b)
-        | Prop::DisableIf(a, b) => past_depth(a).max(past_depth(b)),
+        | Prop::DisableIf(a, b)
+        | Prop::Intersect(a, b)
+        | Prop::Throughout(a, b)
+        | Prop::Within(a, b) => past_depth(a).max(past_depth(b)),
     }
 }
 
@@ -1002,6 +1008,238 @@ pub fn emit_monitor(
             format!("hist_{name}_{}", window as i64 - d)
         }
     };
+    // Sequence match ending exactly at attempt-relative
+    // offset `end` (attempt at d=0 in the caller), as a
+    // boolean SV expression. Mirrors Prop::match_ends.
+    fn seq_end_expr(
+        prop: &Prop,
+        d: i64,
+        end: i64,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+        leaf_at: &dyn Fn(&str, i64) -> String,
+    ) -> Result<String, String> {
+        if end - d > 128 {
+            return Err(format!(
+                "monitor: sequence match-end expansion offset {} exceeds the named cap 128 (refused by name)",
+                end - d
+            ));
+        }
+        Ok(match prop {
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } => {
+                if end == d {
+                    prop_expr(prop, d, by_leaf, leaf_at)?
+                } else {
+                    "1'b0".to_string()
+                }
+            }
+            Prop::Not(p) => {
+                if end == d && p.window() == Some(0) {
+                    prop_expr(prop, d, by_leaf, leaf_at)?
+                } else if end == d {
+                    return Err(
+                        "monitor: negation of a temporal sequence as sequence operand (named refusal)"
+                            .into(),
+                    );
+                } else {
+                    "1'b0".to_string()
+                }
+            }
+            Prop::And(v) => {
+                if v.is_empty() {
+                    return Ok(if end == d { "1'b1".into() } else { "1'b0".into() });
+                }
+                fn combos(
+                    v: &[Prop],
+                    d: i64,
+                    end: i64,
+                    idx: usize,
+                    cur: &mut Vec<i64>,
+                    out: &mut Vec<Vec<i64>>,
+                ) -> Result<(), String> {
+                    if out.len() > 4096 {
+                        return Err(
+                            "monitor: sequence `and` match-end expansion exceeds the named cap 4096 (refused by name)"
+                                .into(),
+                        );
+                    }
+                    if idx == v.len() {
+                        if cur.iter().max().copied().unwrap_or(d) == end {
+                            out.push(cur.clone());
+                        }
+                        return Ok(());
+                    }
+                    let w = v[idx].window().unwrap_or(0) as i64;
+                    let hi = (d + w).min(end);
+                    for o in d..=hi {
+                        cur.push(o);
+                        combos(v, d, end, idx + 1, cur, out)?;
+                        cur.pop();
+                    }
+                    Ok(())
+                }
+                let mut assignments = Vec::new();
+                combos(v, d, end, 0, &mut Vec::new(), &mut assignments)?;
+                let mut terms = Vec::new();
+                for assignment in assignments {
+                    let mut conj = Vec::new();
+                    for (p, o) in v.iter().zip(assignment.iter()) {
+                        conj.push(seq_end_expr(p, d, *o, by_leaf, leaf_at)?);
+                    }
+                    terms.push(format!("({})", conj.join(" && ")));
+                }
+                if terms.is_empty() {
+                    "1'b0".to_string()
+                } else {
+                    format!("({})", terms.join(" || "))
+                }
+            }
+            Prop::Or(v) => {
+                if v.is_empty() {
+                    "1'b0".to_string()
+                } else {
+                    let parts: Result<Vec<_>, _> = v
+                        .iter()
+                        .map(|p| seq_end_expr(p, d, end, by_leaf, leaf_at))
+                        .collect();
+                    format!("({})", parts?.join(" || "))
+                }
+            }
+            Prop::Next(p) => {
+                if end <= d {
+                    "1'b0".to_string()
+                } else {
+                    seq_end_expr(p, d + 1, end, by_leaf, leaf_at)?
+                }
+            }
+            Prop::Delay(n, p) => {
+                if end < d + *n as i64 {
+                    "1'b0".to_string()
+                } else {
+                    seq_end_expr(p, d + *n as i64, end, by_leaf, leaf_at)?
+                }
+            }
+            Prop::DelayRange(m, n, p) => {
+                let mut terms = Vec::new();
+                for k in *m..=*n {
+                    if end >= d + k as i64 {
+                        terms.push(seq_end_expr(p, d + k as i64, end, by_leaf, leaf_at)?);
+                    }
+                }
+                if terms.is_empty() {
+                    "1'b0".to_string()
+                } else {
+                    format!("({})", terms.join(" || "))
+                }
+            }
+            Prop::Eventually(n, p) => seq_end_expr(
+                &Prop::DelayRange(0, *n, p.clone()),
+                d,
+                end,
+                by_leaf,
+                leaf_at,
+            )?,
+            Prop::Until(a, b, n) => {
+                if end < d || end > d + *n as i64 {
+                    "1'b0".to_string()
+                } else {
+                    let mut conj = vec![prop_expr(b, end, by_leaf, leaf_at)?];
+                    for j in d..end {
+                        conj.push(prop_expr(a, j, by_leaf, leaf_at)?);
+                    }
+                    format!("({})", conj.join(" && "))
+                }
+            }
+            Prop::Past(p) => {
+                if end != d {
+                    "1'b0".to_string()
+                } else if p.window() == Some(0) {
+                    prop_expr(p, d - 1, by_leaf, leaf_at)?
+                } else {
+                    return Err(
+                        "monitor: temporal $past as sequence operand (named refusal)".into(),
+                    );
+                }
+            }
+            Prop::Goto(p, count, bound) => {
+                if end < d || end > d + *bound as i64 {
+                    "1'b0".to_string()
+                } else {
+                    let mut terms = Vec::new();
+                    for j in d..end {
+                        terms.push(format!(
+                            "({} ? 32'd1 : 32'd0)",
+                            prop_expr(p, j, by_leaf, leaf_at)?
+                        ));
+                    }
+                    let sum = if terms.is_empty() {
+                        "32'd0".to_string()
+                    } else {
+                        format!("({})", terms.join(" + "))
+                    };
+                    format!(
+                        "({} && ({} == 32'd{}))",
+                        prop_expr(p, end, by_leaf, leaf_at)?,
+                        sum,
+                        count - 1
+                    )
+                }
+            }
+            Prop::NonConsecutive(p, count, bound) => {
+                if end < d || end > d + *bound as i64 {
+                    "1'b0".to_string()
+                } else {
+                    let mut terms = Vec::new();
+                    for j in d..=end {
+                        terms.push(format!(
+                            "({} ? 32'd1 : 32'd0)",
+                            prop_expr(p, j, by_leaf, leaf_at)?
+                        ));
+                    }
+                    format!("(({}) == 32'd{})", terms.join(" + "), count)
+                }
+            }
+            Prop::Intersect(a, b) => format!(
+                "({} && {})",
+                seq_end_expr(a, d, end, by_leaf, leaf_at)?,
+                seq_end_expr(b, d, end, by_leaf, leaf_at)?
+            ),
+            Prop::Throughout(e, seq) => {
+                let mut conj = vec![seq_end_expr(seq, d, end, by_leaf, leaf_at)?];
+                for j in d..=end {
+                    conj.push(prop_expr(e, j, by_leaf, leaf_at)?);
+                }
+                format!("({})", conj.join(" && "))
+            }
+            Prop::Within(inner, outer) => {
+                let mut contained = Vec::new();
+                for start in d..=end {
+                    for e in start..=end {
+                        contained.push(seq_end_expr(inner, start, e, by_leaf, leaf_at)?);
+                    }
+                }
+                format!(
+                    "({} && ({}))",
+                    seq_end_expr(outer, d, end, by_leaf, leaf_at)?,
+                    contained.join(" || ")
+                )
+            }
+            Prop::FirstMatch(p) => {
+                let mut conj = vec![seq_end_expr(p, d, end, by_leaf, leaf_at)?];
+                for j in d..end {
+                    conj.push(format!(
+                        "(!{})",
+                        seq_end_expr(p, d, j, by_leaf, leaf_at)?
+                    ));
+                }
+                format!("({})", conj.join(" && "))
+            }
+            _ => {
+                return Err(format!(
+                    "monitor: property form {prop:?} is not a bounded sequence operand (named refusal; no match end)"
+                ))
+            }
+        })
+    }
     fn prop_expr(
         prop: &Prop,
         d: i64,
@@ -1111,6 +1349,28 @@ pub fn emit_monitor(
                     SysFn::OneHot => format!("$onehot({cur})"),
                     SysFn::OneHot0 => format!("$onehot0({cur})"),
                 }
+            }
+            Prop::Goto(..)
+            | Prop::NonConsecutive(..)
+            | Prop::Intersect(..)
+            | Prop::Throughout(..)
+            | Prop::Within(..)
+            | Prop::FirstMatch(_) => {
+                if let Some(e) = prop.breadth_error() {
+                    return Err(format!("monitor: {e}"));
+                }
+                let w = prop.window().ok_or_else(|| {
+                    "monitor: unbounded sequence window (refused by name)".to_string()
+                })? as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let parts: Result<Vec<_>, _> = (0..=w)
+                    .map(|o| seq_end_expr(prop, d, d + o, by_leaf, leaf_at))
+                    .collect();
+                format!("({})", parts?.join(" || "))
             }
             Prop::Always(p) => prop_expr(p, d, by_leaf, leaf_at)?,
             Prop::StrongEventually(_)
@@ -1278,6 +1538,12 @@ pub fn emit_monitor(
 //   only; checked under Verilator, pending strong
 //   attempts fail at $finish). Window is unbounded:
 //   `NativeSva::window == u32::MAX`, `liveness == true`.
+// SVA breadth (2026-12-25): bounded goto/non-consecutive,
+// `intersect`, `throughout`, `within`, `first_match`
+// expand to the deciding-cycle $past formula (variable-
+// length `intersect`, needed to cap a goto match end, is
+// rejected by Verilator 5.055, checked; expansion is
+// truth-exact and decides at attempt+window).
 // Refused by name: nested trace-bounded `always`
 //   (top-level unwraps: a concurrent assertion already
 //   attempts every cycle),
@@ -1472,6 +1738,279 @@ fn sva_delay_range(
     }
 }
 
+/// Boolean formula at the deciding cycle (attempt+window)
+/// meaning `prop` has a sequence match starting at
+/// attempt-relative offset `d` and ending at `end`.
+/// Leaves spell through $past. Mirrors Prop::match_ends.
+fn sva_seq_end_formula(
+    prop: &Prop,
+    d: i64,
+    end: i64,
+    window: i64,
+    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    kind: PropKind,
+) -> Result<String, String> {
+    fn bool_at(
+        prop: &Prop,
+        d: i64,
+        window: i64,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    ) -> Result<Option<String>, String> {
+        if prop.window() != Some(0) {
+            return Ok(None);
+        }
+        match sva_bool_expr(prop, by_leaf)? {
+            Some(x) => {
+                let back = window - d;
+                Ok(Some(if back == 0 {
+                    x
+                } else {
+                    format!("$past({x}, {back})")
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+    fn prop_at(
+        prop: &Prop,
+        d: i64,
+        window: i64,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+        kind: PropKind,
+    ) -> Result<String, String> {
+        // Boolean/temporal prop holding at offset d, as a
+        // deciding-cycle formula. Temporal forms expand
+        // through their match ends up to their window.
+        if let Some(x) = bool_at(prop, d, window, by_leaf)? {
+            return Ok(x);
+        }
+        let w = prop.window().ok_or_else(|| {
+            "native SVA: unbounded sequence operand (refused by name)".to_string()
+        })? as i64;
+        let mut terms = Vec::new();
+        for o in 0..=w {
+            terms.push(sva_seq_end_formula(prop, d, d + o, window, by_leaf, kind)?);
+        }
+        Ok(format!("({})", terms.join(" || ")))
+    }
+    Ok(match prop {
+        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::Not(_) => {
+            if end == d {
+                match bool_at(prop, d, window, by_leaf)? {
+                    Some(x) => x,
+                    None => {
+                        return Err(
+                            "native SVA: negation of a temporal sequence as sequence operand (named refusal)"
+                                .into(),
+                        )
+                    }
+                }
+            } else {
+                "1'b0".to_string()
+            }
+        }
+        Prop::And(v) => {
+            if v.iter().all(|p| p.window() == Some(0)) {
+                if end == d {
+                    prop_at(prop, d, window, by_leaf, kind)?
+                } else {
+                    "1'b0".to_string()
+                }
+            } else {
+                fn combos(
+                    v: &[Prop],
+                    d: i64,
+                    end: i64,
+                    idx: usize,
+                    cur: &mut Vec<i64>,
+                    out: &mut Vec<Vec<i64>>,
+                ) -> Result<(), String> {
+                    if out.len() > 4096 {
+                        return Err(
+                            "native SVA: sequence `and` match-end expansion exceeds the named cap 4096 (refused by name)"
+                                .into(),
+                        );
+                    }
+                    if idx == v.len() {
+                        if cur.iter().max().copied().unwrap_or(d) == end {
+                            out.push(cur.clone());
+                        }
+                        return Ok(());
+                    }
+                    let w = v[idx].window().unwrap_or(0) as i64;
+                    for o in d..=(d + w).min(end) {
+                        cur.push(o);
+                        combos(v, d, end, idx + 1, cur, out)?;
+                        cur.pop();
+                    }
+                    Ok(())
+                }
+                let mut assignments = Vec::new();
+                combos(v, d, end, 0, &mut Vec::new(), &mut assignments)?;
+                let mut terms = Vec::new();
+                for assignment in assignments {
+                    let mut conj = Vec::new();
+                    for (p, o) in v.iter().zip(assignment.iter()) {
+                        conj.push(sva_seq_end_formula(p, d, *o, window, by_leaf, kind)?);
+                    }
+                    terms.push(format!("({})", conj.join(" && ")));
+                }
+                if terms.is_empty() {
+                    "1'b0".to_string()
+                } else {
+                    format!("({})", terms.join(" || "))
+                }
+            }
+        }
+        Prop::Or(v) => {
+            if v.is_empty() {
+                "1'b0".to_string()
+            } else {
+                let parts: Result<Vec<_>, _> = v
+                    .iter()
+                    .map(|p| sva_seq_end_formula(p, d, end, window, by_leaf, kind))
+                    .collect();
+                format!("({})", parts?.join(" || "))
+            }
+        }
+        Prop::Next(p) => {
+            if end <= d {
+                "1'b0".to_string()
+            } else {
+                sva_seq_end_formula(p, d + 1, end, window, by_leaf, kind)?
+            }
+        }
+        Prop::Delay(n, p) => {
+            if end < d + *n as i64 {
+                "1'b0".to_string()
+            } else {
+                sva_seq_end_formula(p, d + *n as i64, end, window, by_leaf, kind)?
+            }
+        }
+        Prop::DelayRange(m, n, p) => {
+            let mut terms = Vec::new();
+            for k in *m..=*n {
+                if end >= d + k as i64 {
+                    terms.push(sva_seq_end_formula(p, d + k as i64, end, window, by_leaf, kind)?);
+                }
+            }
+            if terms.is_empty() {
+                "1'b0".to_string()
+            } else {
+                format!("({})", terms.join(" || "))
+            }
+        }
+        Prop::Eventually(n, p) => sva_seq_end_formula(
+            &Prop::DelayRange(0, *n, p.clone()),
+            d,
+            end,
+            window,
+            by_leaf,
+            kind,
+        )?,
+        Prop::Until(a, b, n) => {
+            if end < d || end > d + *n as i64 {
+                "1'b0".to_string()
+            } else {
+                let mut conj = vec![prop_at(b, end, window, by_leaf, kind)?];
+                for j in d..end {
+                    conj.push(prop_at(a, j, window, by_leaf, kind)?);
+                }
+                format!("({})", conj.join(" && "))
+            }
+        }
+        Prop::Past(p) => {
+            if end != d {
+                "1'b0".to_string()
+            } else if p.window() == Some(0) {
+                prop_at(p, d - 1, window, by_leaf, kind)?
+            } else {
+                return Err(
+                    "native SVA: temporal $past as sequence operand (named refusal)".into(),
+                );
+            }
+        }
+        Prop::Goto(p, count, bound) => {
+            if end < d || end > d + *bound as i64 {
+                "1'b0".to_string()
+            } else {
+                let mut terms = Vec::new();
+                for j in d..end {
+                    terms.push(format!(
+                        "({} ? 32'd1 : 32'd0)",
+                        prop_at(p, j, window, by_leaf, kind)?
+                    ));
+                }
+                let sum = if terms.is_empty() {
+                    "32'd0".to_string()
+                } else {
+                    format!("({})", terms.join(" + "))
+                };
+                format!(
+                    "({} && ({} == 32'd{}))",
+                    prop_at(p, end, window, by_leaf, kind)?,
+                    sum,
+                    count - 1
+                )
+            }
+        }
+        Prop::NonConsecutive(p, count, bound) => {
+            if end < d || end > d + *bound as i64 {
+                "1'b0".to_string()
+            } else {
+                let mut terms = Vec::new();
+                for j in d..=end {
+                    terms.push(format!(
+                        "({} ? 32'd1 : 32'd0)",
+                        prop_at(p, j, window, by_leaf, kind)?
+                    ));
+                }
+                format!("(({}) == 32'd{})", terms.join(" + "), count)
+            }
+        }
+        Prop::Intersect(a, b) => format!(
+            "({} && {})",
+            sva_seq_end_formula(a, d, end, window, by_leaf, kind)?,
+            sva_seq_end_formula(b, d, end, window, by_leaf, kind)?
+        ),
+        Prop::Throughout(e, seq) => {
+            let mut conj = vec![sva_seq_end_formula(seq, d, end, window, by_leaf, kind)?];
+            for j in d..=end {
+                conj.push(prop_at(e, j, window, by_leaf, kind)?);
+            }
+            format!("({})", conj.join(" && "))
+        }
+        Prop::Within(inner, outer) => {
+            let mut contained = Vec::new();
+            for start in d..=end {
+                for e in start..=end {
+                    contained.push(sva_seq_end_formula(inner, start, e, window, by_leaf, kind)?);
+                }
+            }
+            format!(
+                "({} && ({}))",
+                sva_seq_end_formula(outer, d, end, window, by_leaf, kind)?,
+                contained.join(" || ")
+            )
+        }
+        Prop::FirstMatch(p) => {
+            let mut conj = vec![sva_seq_end_formula(p, d, end, window, by_leaf, kind)?];
+            for j in d..end {
+                conj.push(format!(
+                    "(!{})",
+                    sva_seq_end_formula(p, d, j, window, by_leaf, kind)?
+                ));
+            }
+            format!("({})", conj.join(" && "))
+        }
+        _ => {
+            return Err(format!(
+                "native SVA: property form {prop:?} is not a bounded sequence operand (named refusal; no match end)"
+            ))
+        }
+    })
+}
+
 fn sva_translate(
     prop: &Prop,
     by_leaf: &BTreeMap<&str, &BoundLeaf>,
@@ -1640,6 +2179,43 @@ fn sva_translate(
             let fb = sva_translate(b, by_leaf, kind)?;
             SvaForm::Prop(format!("({} until {})", fa.text(), fb.text()))
         }
+        Prop::Goto(..)
+        | Prop::NonConsecutive(..)
+        | Prop::Intersect(..)
+        | Prop::Throughout(..)
+        | Prop::Within(..)
+        | Prop::FirstMatch(_) => {
+            // Bounded breadth expands to its deciding-cycle
+            // $past formula (bounded-until precedent): the
+            // idiomatic spelling needs variable-length
+            // `intersect` to cap the match end, which
+            // Verilator rejects (checked 5.055: "intersect
+            // with this variable-length operand"), and a
+            // variable end would decide before the monitor
+            // window. The expansion is truth-exact and
+            // decides at attempt+window.
+            if let Some(e) = prop.breadth_error() {
+                return Err(format!("native SVA: {e}"));
+            }
+            let w = prop.window().ok_or_else(|| {
+                "native SVA: unbounded sequence window (refused by name)".to_string()
+            })?;
+            if w > 128 {
+                return Err(format!(
+                    "native SVA: sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                ));
+            }
+            let mut terms = Vec::new();
+            for o in 0..=w {
+                terms.push(sva_seq_end_formula(prop, 0, o as i64, w as i64, by_leaf, kind)?);
+            }
+            let formula = format!("({})", terms.join(" || "));
+            if w == 0 {
+                SvaForm::Bool(formula)
+            } else {
+                SvaForm::Prop(format!("(##{w} {formula})"))
+            }
+        }
         Prop::Always(_) => {
             return Err(
                 "native SVA: nested always refused by name (only a top-level always unwraps)"
@@ -1678,14 +2254,20 @@ pub fn emit_native_sva(
             | Prop::Eventually(_, p)
             | Prop::StrongEventually(p)
             | Prop::StrongAlways(p)
-            | Prop::Past(p) => contains_always(p),
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::FirstMatch(p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
-            | Prop::DisableIf(a, b) => contains_always(a) || contains_always(b),
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b) => contains_always(a) || contains_always(b),
         }
     }
     if contains_always(effective) {
