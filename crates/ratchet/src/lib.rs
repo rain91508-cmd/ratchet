@@ -23,6 +23,7 @@ pub mod latency;
 mod const_val;
 pub mod interface;
 pub mod design;
+pub mod diagram;
 mod probe;
 mod sim;
 mod tap;
