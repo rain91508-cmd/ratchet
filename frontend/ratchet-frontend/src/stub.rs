@@ -34,24 +34,6 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-/// Snapshot of model_*.o contents (name -> hash) in out_dir,
-/// taken before codegen so emit can tell whether any object
-/// actually changed.
-fn object_snapshot(out_dir: &Path) -> BTreeMap<String, u64> {
-    let mut out = BTreeMap::new();
-    if let Ok(rd) = std::fs::read_dir(out_dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("model_") && name.ends_with(".o") {
-                if let Some(h) = file_hash(&e.path()) {
-                    out.insert(name, h);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Quote one path for a GNU ld / LLD response file: whitespace
 /// separates entries, double quotes group, backslash escapes
 /// inside quotes.
@@ -3614,9 +3596,8 @@ fn emit_crate_with(
         .map_err(|e| format!("mkdir src: {e}"))?;
     std::fs::create_dir_all(out_dir.join("tests"))
         .map_err(|e| format!("mkdir tests: {e}"))?;
-    let objects_before = object_snapshot(out_dir);
     let t2 = Instant::now();
-    let cg = codegen::emit_object(&model, &layouts, out_dir)?;
+    let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir)?;
     if timing {
         eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
     }
@@ -3706,16 +3687,25 @@ ratchet = {{ path = "{}" }}
     // objects.rsp is rewritten only when the object list
     // changes; emit touches test sources when object contents
     // change (see touch_relink_sources).
-    let objects_after = object_snapshot(out_dir);
+    let mut object_names: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("model_") && name.ends_with(".o") {
+                object_names.push(name);
+            }
+        }
+    }
+    object_names.sort();
     let out_abs = out_dir
         .canonicalize()
         .unwrap_or_else(|_| out_dir.to_path_buf());
-    let rsp: String = objects_after
-        .keys()
+    let rsp: String = object_names
+        .iter()
         .map(|name| rsp_quote(&out_abs.join(name)))
         .collect::<Vec<_>>()
         .join("\n")
-        + if objects_after.is_empty() { "" } else { "\n" };
+        + if object_names.is_empty() { "" } else { "\n" };
     write_if_changed(&out_dir.join("objects.rsp"), &rsp)?;
     let build_rs = r#"fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -3725,7 +3715,7 @@ ratchet = {{ path = "{}" }}
 }
 "#;
     write_if_changed(&out_dir.join("build.rs"), build_rs)?;
-    if objects_after != objects_before {
+    if objects_changed {
         touch_relink_sources(out_dir);
     }
 

@@ -1737,6 +1737,8 @@ fn parse_model_inner(
     compile_plain_methods: bool,
 ) -> Result<Model, String> {
     crate::types::set_allow_opaque(compile_plain_methods);
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t_collect = std::time::Instant::now();
     let mut module_items: Vec<(Vec<String>, syn::Item)> = Vec::new();
     let mut pure_paths: HashSet<Vec<String>> = HashSet::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -1746,6 +1748,10 @@ fn parse_model_inner(
         collect_items(p, recurse_mods, &mut seen, &[], &mut module_items, &mut pure_paths, &mut source_hash, &mut source_files)?;
     }
 
+    if timing {
+        eprintln!("timing parse collect(syn): {:.3}s", t_collect.elapsed().as_secs_f64());
+    }
+    let t_model = std::time::Instant::now();
     let mut struct_items: Vec<(Vec<String>, syn::ItemStruct)> = Vec::new();
     let mut enum_items: Vec<(Vec<String>, syn::ItemEnum)> = Vec::new();
     let mut const_items: Vec<(Vec<String>, syn::ItemConst)> = Vec::new();
@@ -3595,6 +3601,9 @@ fn parse_model_inner(
         }
     }
 
+    if timing {
+        eprintln!("timing parse model-build: {:.3}s", t_model.elapsed().as_secs_f64());
+    }
     Ok(Model {
         structs,
         enums,

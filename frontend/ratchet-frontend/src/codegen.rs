@@ -9913,6 +9913,242 @@ fn fnv1a(s: &str) -> u64 {
     h
 }
 
+
+/// Per-function object cache. Failures are cached too:
+/// a function that cannot lower would otherwise be retried
+/// on every emit (Nova: ~383 helpers, ~7s of warm emit).
+/// The key covers body, signature and the model context
+/// hash, so a cached failure is exact; infrastructure
+/// errors (object builder/emit) are not cached.
+///
+/// An aggregate index (meta_index.json) mirrors the
+/// per-key cache files so a warm emit reads one index
+/// instead of ~3 files per function, and records which
+/// key produced each object file so unchanged objects
+/// already in place are not re-read. Per-key files remain
+/// the fallback when the index is missing or stale.
+#[derive(Clone, Serialize, Deserialize)]
+struct CacheEntry {
+    part: Option<CodegenOutput>,
+    err: Option<String>,
+    size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheIndexFile {
+    version: String,
+    parts: BTreeMap<String, CacheEntry>,
+    objects: BTreeMap<String, (String, u64)>,
+}
+
+struct CacheIndex {
+    parts: BTreeMap<String, CacheEntry>,
+    objects: BTreeMap<String, (String, u64)>,
+    dirty: bool,
+}
+
+impl CacheIndex {
+    fn load(cache_dir: &Path) -> CacheIndex {
+        let path = cache_dir.join("meta_index.json");
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(f) = serde_json::from_str::<CacheIndexFile>(&text) {
+                if f.version == CACHE_VERSION {
+                    return CacheIndex {
+                        parts: f.parts,
+                        objects: f.objects,
+                        dirty: false,
+                    };
+                }
+            }
+        }
+        CacheIndex {
+            parts: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            dirty: false,
+        }
+    }
+
+    fn save(&mut self, cache_dir: &Path, expected: &HashSet<String>) {
+        self.objects.retain(|name, _| {
+            let keep = expected.contains(name);
+            if !keep {
+                self.dirty = true;
+            }
+            keep
+        });
+        if !self.dirty {
+            return;
+        }
+        let f = CacheIndexFile {
+            version: CACHE_VERSION.to_string(),
+            parts: self.parts.clone(),
+            objects: self.objects.clone(),
+        };
+        if let Ok(text) = serde_json::to_string(&f) {
+            let tmp = cache_dir.join("meta_index.json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, cache_dir.join("meta_index.json"));
+            }
+        }
+    }
+}
+
+enum CacheLoad {
+    /// Object bytes to write if different from out file.
+    Hit(Vec<u8>, CodegenOutput),
+    /// Object already in place in out_dir, unchanged.
+    InPlace(CodegenOutput),
+    Failed(String),
+    Miss,
+}
+
+fn cache_load(
+    index: &mut CacheIndex,
+    cache_dir: &Path,
+    out_dir: &Path,
+    key: &str,
+    fname: &str,
+) -> Result<CacheLoad, String> {
+    if let Some(entry) = index.parts.get(key).cloned() {
+        if let Some(err) = entry.err {
+            return Ok(CacheLoad::Failed(err));
+        }
+        let part = entry.part.expect("cache entry part or err");
+        let in_place = index
+            .objects
+            .get(fname)
+            .map(|(k, size)| {
+                k == key
+                    && *size == entry.size
+                    && std::fs::metadata(out_dir.join(fname))
+                        .map(|md| md.len() == entry.size)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if in_place {
+            return Ok(CacheLoad::InPlace(part));
+        }
+        let obj_cache = cache_dir.join(format!("{key}.o"));
+        if let Ok(bytes) = std::fs::read(&obj_cache) {
+            index
+                .objects
+                .insert(fname.to_string(), (key.to_string(), entry.size));
+            index.dirty = true;
+            return Ok(CacheLoad::Hit(bytes, part));
+        }
+        // Index without its object file: fall through to
+        // per-key files / recompile.
+        index.parts.remove(key);
+        index.dirty = true;
+    }
+    let meta_cache = cache_dir.join(format!("{key}.json"));
+    if let Ok(meta) = std::fs::read_to_string(&meta_cache) {
+        let obj_cache = cache_dir.join(format!("{key}.o"));
+        let bytes = std::fs::read(&obj_cache)
+            .map_err(|e| format!("read cache {}: {e}", obj_cache.display()))?;
+        let part: CodegenOutput = serde_json::from_str(&meta)
+            .map_err(|e| format!("parse cache meta {}: {e}", meta_cache.display()))?;
+        index.parts.insert(
+            key.to_string(),
+            CacheEntry {
+                part: Some(part.clone()),
+                err: None,
+                size: bytes.len() as u64,
+            },
+        );
+        index
+            .objects
+            .insert(fname.to_string(), (key.to_string(), bytes.len() as u64));
+        index.dirty = true;
+        return Ok(CacheLoad::Hit(bytes, part));
+    }
+    let err_cache = cache_dir.join(format!("{key}.err"));
+    if let Ok(msg) = std::fs::read_to_string(&err_cache) {
+        index.parts.insert(
+            key.to_string(),
+            CacheEntry {
+                part: None,
+                err: Some(msg.clone()),
+                size: 0,
+            },
+        );
+        index.dirty = true;
+        return Ok(CacheLoad::Failed(msg));
+    }
+    Ok(CacheLoad::Miss)
+}
+
+fn cache_store(
+    index: &mut CacheIndex,
+    cache_dir: &Path,
+    key: &str,
+    fname: &str,
+    bytes: &[u8],
+    part: &CodegenOutput,
+) -> Result<(), String> {
+    let obj_cache = cache_dir.join(format!("{key}.o"));
+    std::fs::write(&obj_cache, bytes)
+        .map_err(|e| format!("write cache {}: {e}", obj_cache.display()))?;
+    let meta = serde_json::to_string(part)
+        .map_err(|e| format!("serialize cache meta: {e}"))?;
+    let meta_cache = cache_dir.join(format!("{key}.json"));
+    std::fs::write(&meta_cache, meta)
+        .map_err(|e| format!("write cache meta {}: {e}", meta_cache.display()))?;
+    let _ = std::fs::remove_file(cache_dir.join(format!("{key}.err")));
+    index.parts.insert(
+        key.to_string(),
+        CacheEntry {
+            part: Some(part.clone()),
+            err: None,
+            size: bytes.len() as u64,
+        },
+    );
+    index
+        .objects
+        .insert(fname.to_string(), (key.to_string(), bytes.len() as u64));
+    index.dirty = true;
+    Ok(())
+}
+
+fn cache_store_failure(index: &mut CacheIndex, cache_dir: &Path, key: &str, err: &str) {
+    if err.contains("object builder") || err.contains("emit object") {
+        return;
+    }
+    let _ = std::fs::write(cache_dir.join(format!("{key}.err")), err);
+    index.parts.insert(
+        key.to_string(),
+        CacheEntry {
+            part: None,
+            err: Some(err.to_string()),
+            size: 0,
+        },
+    );
+    index.dirty = true;
+}
+
+fn plain_method_cache_key(
+    pm: &PlainMethodDef,
+    ctx: u64,
+    next_assert: i32,
+    next_oob: i32,
+) -> String {
+    use std::fmt::Write as _;
+    // Fault-code counters are part of the key: cached fault
+    // codes in the part are only valid for the counter state
+    // they were allocated under.
+    let mut s = format!(
+        "plain|{}|{}|{}|{}|{:?}|{}|{}|{}|",
+        CACHE_VERSION, ctx, pm.comp, pm.name, pm.self_kind,
+        pm.ret.key(), next_assert, next_oob
+    );
+    for (n, t) in &pm.args {
+        let _ = write!(s, "{}:{},", n, t.key());
+    }
+    let body = &pm.body;
+    let _ = write!(s, "|{}", quote::quote!(#body).to_string());
+    format!("{:016x}", fnv1a(&s))
+}
+
 fn context_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
     let mut s = String::new();
@@ -10523,11 +10759,13 @@ fn compile_one_plain_method(
     Ok((bytes, out))
 }
 
+/// Returns the codegen output and whether any object file
+/// in out_dir was written or removed (for relink touching).
 pub fn emit_object(
     model: &Model,
     layouts: &LayoutPlan,
     out_dir: &Path,
-) -> Result<CodegenOutput, String> {
+) -> Result<(CodegenOutput, bool), String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("opt_level", "none")
@@ -10540,9 +10778,14 @@ pub fn emit_object(
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| format!("isa finish: {e}"))?;
 
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t_cg = std::time::Instant::now();
     let cache_dir = out_dir.join(".ratchet-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
+    let mut index = CacheIndex::load(&cache_dir);
     let ctx = context_hash(model);
+    if timing { eprintln!("timing codegen ctx-hash: {:.3}s", t_cg.elapsed().as_secs_f64()); }
+    let t_sec = std::time::Instant::now();
     let mut global = CodegenOutput {
         faults: Vec::new(),
         bits_widths: BTreeSet::new(),
@@ -10569,6 +10812,7 @@ pub fn emit_object(
     let mut next_oob = 2000;
     let mut fctx = FunctionBuilderContext::new();
     let mut expected_objects: HashSet<String> = HashSet::new();
+    let mut objects_changed = false;
 
     let skip_component_actions = std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some();
     for comp in model.components.values() {
@@ -10580,17 +10824,20 @@ pub fn emit_object(
                 eprintln!("action compile: {}::{}", comp.name, action.name);
             }
             let key = action_cache_key(comp, action, ctx);
-            let obj_cache = cache_dir.join(format!("{key}.o"));
-            let meta_cache = cache_dir.join(format!("{key}.json"));
-            let (bytes, part) = if obj_cache.exists() && meta_cache.exists() {
-                let bytes = std::fs::read(&obj_cache)
-                    .map_err(|e| format!("read cache {}: {e}", obj_cache.display()))?;
-                let meta = std::fs::read_to_string(&meta_cache)
-                    .map_err(|e| format!("read cache meta {}: {e}", meta_cache.display()))?;
-                let part: CodegenOutput = serde_json::from_str(&meta)
-                    .map_err(|e| format!("parse cache meta {}: {e}", meta_cache.display()))?;
-                (bytes, part)
-            } else {
+            let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
+            let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &fname)? {
+                CacheLoad::Hit(bytes, part) => (Some(bytes), part),
+                CacheLoad::InPlace(part) => (None, part),
+                CacheLoad::Failed(e) => {
+                    if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
+                        eprintln!("action fallback: {}::{}: {e}", comp.name, action.name);
+                    }
+                    global
+                        .fallback_actions
+                        .insert(format!("{}::{}", comp.name, action.name));
+                    continue;
+                }
+                CacheLoad::Miss => {
                     let mut attempt_stack = STACK_SIZE;
                     let compiled = loop {
                         set_stack_size(attempt_stack);
@@ -10609,6 +10856,7 @@ pub fn emit_object(
                     let (bytes, part) = match compiled {
                     Ok(v) => v,
                     Err(e) => {
+                        cache_store_failure(&mut index, &cache_dir, &key, &e);
                         if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
                             eprintln!("action fallback: {}::{}: {e}", comp.name, action.name);
                         }
@@ -10619,26 +10867,26 @@ pub fn emit_object(
                         continue;
                     }
                 };
-                std::fs::write(&obj_cache, &bytes)
-                    .map_err(|e| format!("write cache {}: {e}", obj_cache.display()))?;
-                let meta = serde_json::to_string(&part)
-                    .map_err(|e| format!("serialize cache meta: {e}"))?;
-                std::fs::write(&meta_cache, meta)
-                    .map_err(|e| format!("write cache meta {}: {e}", meta_cache.display()))?;
-                (bytes, part)
+                cache_store(&mut index, &cache_dir, &key, &fname, &bytes, &part)?;
+                (Some(bytes), part)
+                }
             };
             bump_counters(&mut next_assert, &mut next_oob, &part.faults);
             merge_output(&mut global, part);
-            let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
             expected_objects.insert(fname.clone());
-            let out_path = out_dir.join(fname);
-            let unchanged = std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
-            if !unchanged {
-                std::fs::write(&out_path, &bytes)
-                    .map_err(|e| format!("write object: {e}"))?;
+            if let Some(bytes) = &bytes {
+                let out_path = out_dir.join(&fname);
+                let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
+                if !unchanged {
+                    objects_changed = true;
+                    std::fs::write(&out_path, bytes)
+                        .map_err(|e| format!("write object: {e}"))?;
+                }
             }
         }
     }
+    if timing { eprintln!("timing codegen actions: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+    let t_sec = std::time::Instant::now();
     for ((cname, mname), pm) in &model.plain_methods {
         if let Some(comp) = model.components.get(cname) {
             if comp.is_generic {
@@ -10648,6 +10896,19 @@ pub fn emit_object(
         if std::env::var_os("RATCHET_FRONTEND_TB_TRACE").is_some() {
             eprintln!("tb compile: {cname}::{mname}");
         }
+        let key = plain_method_cache_key(pm, ctx, next_assert, next_oob);
+        let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
+        let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &fname)? {
+            CacheLoad::Hit(bytes, part) => (Some(bytes), part),
+            CacheLoad::InPlace(part) => (None, part),
+            CacheLoad::Failed(e) => {
+                if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
+                    eprintln!("tb fallback: {cname}::{mname}: {e}");
+                }
+                global.fallback_plain_methods.insert(format!("{cname}::{mname}"));
+                continue;
+            }
+            CacheLoad::Miss => {
         let mut attempt_stack = STACK_SIZE;
         let compiled = loop {
             set_stack_size(attempt_stack);
@@ -10666,6 +10927,7 @@ pub fn emit_object(
         let (bytes, part) = match compiled {
             Ok(v) => v,
             Err(e) => {
+                cache_store_failure(&mut index, &cache_dir, &key, &e);
                 if std::env::var_os("RATCHET_FRONTEND_TB_WARN").is_some() {
                     eprintln!("tb fallback: {cname}::{mname}: {e}");
                 }
@@ -10674,18 +10936,26 @@ pub fn emit_object(
                 continue;
             }
         };
+        cache_store(&mut index, &cache_dir, &key, &fname, &bytes, &part)?;
+        (Some(bytes), part)
+            }
+        };
         bump_counters(&mut next_assert, &mut next_oob, &part.faults);
         merge_output(&mut global, part);
-        let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
         expected_objects.insert(fname.clone());
-        let out_path = out_dir.join(fname);
-        let unchanged = std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
-        if !unchanged {
-            std::fs::write(&out_path, &bytes)
-                .map_err(|e| format!("write object: {e}"))?;
+        if let Some(bytes) = &bytes {
+            let out_path = out_dir.join(&fname);
+            let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
+            if !unchanged {
+                objects_changed = true;
+                std::fs::write(&out_path, bytes)
+                    .map_err(|e| format!("write object: {e}"))?;
+            }
         }
     }
 
+    if timing { eprintln!("timing codegen plain-methods: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+    let t_sec = std::time::Instant::now();
     let skip_helpers = std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some();
     let mut all_helpers: Vec<&HelperDef> = Vec::new();
     for v in model.helper_overloads.values() {
@@ -10721,17 +10991,17 @@ pub fn emit_object(
         }
         let fname = pure_fn_name(&wrapper);
         let key = helper_cache_key(ctx, h, &h.args, &h.ret, &[], &[]);
-        let obj_cache = cache_dir.join(format!("{key}.o"));
-        let meta_cache = cache_dir.join(format!("{key}.json"));
-        let (bytes, part) = if obj_cache.exists() && meta_cache.exists() {
-            let bytes = std::fs::read(&obj_cache)
-                .map_err(|e| format!("read cache {}: {e}", obj_cache.display()))?;
-            let meta = std::fs::read_to_string(&meta_cache)
-                .map_err(|e| format!("read cache meta {}: {e}", meta_cache.display()))?;
-            let part: CodegenOutput = serde_json::from_str(&meta)
-                .map_err(|e| format!("parse cache meta {}: {e}", meta_cache.display()))?;
-            (bytes, part)
-        } else {
+        let obj_name = format!("model_helper_{}.o", safe_name(&wrapper));
+        let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => (Some(bytes), part),
+            CacheLoad::InPlace(part) => (None, part),
+            CacheLoad::Failed(e) => {
+                if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
+                    eprintln!("helper fallback: {e}");
+                }
+                continue;
+            }
+            CacheLoad::Miss => {
             let (bytes, part) = match compile_one_helper(
                 &isa,
                 model,
@@ -10748,6 +11018,7 @@ pub fn emit_object(
             ) {
                 Ok(v) => v,
                 Err(e) => {
+                    cache_store_failure(&mut index, &cache_dir, &key, &e);
                     if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
                         eprintln!("helper fallback: {e}");
                     }
@@ -10755,25 +11026,25 @@ pub fn emit_object(
                     continue;
                 }
             };
-            std::fs::write(&obj_cache, &bytes)
-                .map_err(|e| format!("write cache {}: {e}", obj_cache.display()))?;
-            let meta = serde_json::to_string(&part)
-                .map_err(|e| format!("serialize cache meta: {e}"))?;
-            std::fs::write(&meta_cache, meta)
-                .map_err(|e| format!("write cache meta {}: {e}", meta_cache.display()))?;
-            (bytes, part)
+            cache_store(&mut index, &cache_dir, &key, &obj_name, &bytes, &part)?;
+            (Some(bytes), part)
+            }
         };
         bump_counters(&mut next_assert, &mut next_oob, &part.faults);
         merge_output(&mut global, part);
         global.compiled_helpers.insert(wrapper.clone(), h.args.len());
-        let obj_name = format!("model_helper_{}.o", safe_name(&wrapper));
         expected_objects.insert(obj_name.clone());
-        let out_path = out_dir.join(obj_name);
-        let unchanged = std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
-        if !unchanged {
-            std::fs::write(&out_path, &bytes).map_err(|e| format!("write object: {e}"))?;
+        if let Some(bytes) = &bytes {
+            let out_path = out_dir.join(&obj_name);
+            let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
+            if !unchanged {
+                objects_changed = true;
+                std::fs::write(&out_path, bytes).map_err(|e| format!("write object: {e}"))?;
+            }
         }
     }
+    if timing { eprintln!("timing codegen helpers: {:.3}s", t_sec.elapsed().as_secs_f64()); }
+    let t_sec = std::time::Instant::now();
     let mut inst_idx = 0usize;
     while !skip_helpers && inst_idx < global.helper_instances.len() {
         let inst = global.helper_instances[inst_idx].clone();
@@ -10807,17 +11078,17 @@ pub fn emit_object(
             .map(|(n, t, _)| (n.clone(), t.clone()))
             .collect();
         let key = helper_cache_key(ctx, h, &inst.args, &inst.ret, &inst.type_args, &inst.const_args);
-        let obj_cache = cache_dir.join(format!("{key}.o"));
-        let meta_cache = cache_dir.join(format!("{key}.json"));
-        let (bytes, part) = if obj_cache.exists() && meta_cache.exists() {
-            let bytes = std::fs::read(&obj_cache)
-                .map_err(|e| format!("read cache {}: {e}", obj_cache.display()))?;
-            let meta = std::fs::read_to_string(&meta_cache)
-                .map_err(|e| format!("read cache meta {}: {e}", meta_cache.display()))?;
-            let part: CodegenOutput = serde_json::from_str(&meta)
-                .map_err(|e| format!("parse cache meta {}: {e}", meta_cache.display()))?;
-            (bytes, part)
-        } else {
+        let obj_name = format!("model_helper_{}.o", safe_name(&inst.wrapper_name));
+        let (bytes, part) = match cache_load(&mut index, &cache_dir, out_dir, &key, &obj_name)? {
+            CacheLoad::Hit(bytes, part) => (Some(bytes), part),
+            CacheLoad::InPlace(part) => (None, part),
+            CacheLoad::Failed(e) => {
+                if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
+                    eprintln!("helper instance fallback: {e}");
+                }
+                continue;
+            }
+            CacheLoad::Miss => {
             let (bytes, part) = match compile_one_helper(
                 &isa,
                 model,
@@ -10834,6 +11105,7 @@ pub fn emit_object(
             ) {
                 Ok(v) => v,
                 Err(e) => {
+                    cache_store_failure(&mut index, &cache_dir, &key, &e);
                     if std::env::var_os("RATCHET_FRONTEND_DEBUG").is_some() {
                         eprintln!("helper instance fallback: {e}");
                     }
@@ -10841,36 +11113,38 @@ pub fn emit_object(
                     continue;
                 }
             };
-            std::fs::write(&obj_cache, &bytes)
-                .map_err(|e| format!("write cache {}: {e}", obj_cache.display()))?;
-            let meta = serde_json::to_string(&part)
-                .map_err(|e| format!("serialize cache meta: {e}"))?;
-            std::fs::write(&meta_cache, meta)
-                .map_err(|e| format!("write cache meta {}: {e}", meta_cache.display()))?;
-            (bytes, part)
+            cache_store(&mut index, &cache_dir, &key, &obj_name, &bytes, &part)?;
+            (Some(bytes), part)
+            }
         };
         bump_counters(&mut next_assert, &mut next_oob, &part.faults);
         merge_output(&mut global, part);
         global
             .compiled_helpers
             .insert(inst.wrapper_name.clone(), inst.args.len());
-        let obj_name = format!("model_helper_{}.o", safe_name(&inst.wrapper_name));
         expected_objects.insert(obj_name.clone());
-        let out_path = out_dir.join(obj_name);
-        let unchanged = std::fs::read(&out_path).map(|old| old == bytes).unwrap_or(false);
-        if !unchanged {
-            std::fs::write(&out_path, &bytes).map_err(|e| format!("write object: {e}"))?;
+        if let Some(bytes) = &bytes {
+            let out_path = out_dir.join(&obj_name);
+            let unchanged = std::fs::read(&out_path).map(|old| &old == bytes).unwrap_or(false);
+            if !unchanged {
+                objects_changed = true;
+                std::fs::write(&out_path, bytes).map_err(|e| format!("write object: {e}"))?;
+            }
         }
     }
+    if timing { eprintln!("timing codegen helper-instances: {:.3}s", t_sec.elapsed().as_secs_f64()); }
     if let Ok(rd) = std::fs::read_dir(out_dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("model_") && name.ends_with(".o") && !expected_objects.contains(&name) {
-                let _ = std::fs::remove_file(e.path());
+                if std::fs::remove_file(e.path()).is_ok() {
+                    objects_changed = true;
+                }
             }
         }
     }
-    Ok(global)
+    index.save(&cache_dir, &expected_objects);
+    Ok((global, objects_changed))
 }
 
 fn compile_action(
