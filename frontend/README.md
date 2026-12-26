@@ -81,6 +81,12 @@ test binary.
   module and arity, and widens private module items needed by root wrappers.
   The full `ratchet-stdlib` tree emits, compiles, and passes its generated
   tests.
+- Response-file linking: `objects.rsp` lists absolute object paths and
+  generated `build.rs` emits one stable `-Wl,@objects.rsp` link arg with
+  `rerun-if-changed=build.rs` only. A body-only edit (stub byte-identical,
+  one object changed) touches `tests/**/*.rs` so cargo relinks the test
+  binary without recompiling the stub lib crate. GNU ld / LLD response
+  files; MSVC `-Wl,` form is not supported.
 - Incremental per-function cache: each action object and its stub metadata are
   cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
   action body; unchanged actions are not recompiled and unchanged object files

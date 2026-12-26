@@ -5,6 +5,7 @@ Runs the release frontend on the full stdlib tree and the canonical
 pipeline model, measuring clean and warm (cache-hit) emit times.
 """
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -58,7 +59,9 @@ def main():
     env["RATCHET_FRONTEND_TIMING"] = "1"
     results = {}
 
-    with tempfile.TemporaryDirectory(prefix="ratchet-frontend-bench-") as tmp:
+    # Workspace-local temp: /tmp is a small tmpfs on some hosts
+    # and fills during stub linking.
+    with tempfile.TemporaryDirectory(prefix=".ratchet-frontend-bench-", dir=root) as tmp:
         tmp = Path(tmp)
         stdlib_out = tmp / "stdlib"
         stdlib_cmd = [
@@ -120,6 +123,94 @@ def main():
                     raise SystemExit(f"verify FAIL: unapplied generic Self return in {out} stub")
                 dt, _ = run(["cargo", "test", "-q"], out, env)
                 print(f"verify {out.name}: stub definitions ok, cargo test ok ({dt:.3f}s)")
+
+            # Response-file relink gate: a body-only model edit
+            # must leave the stub byte-identical, change one
+            # object, and relink the test binary without
+            # recompiling the stub lib crate.
+            def test_binary(out):
+                # Cargo layout varies by version: deps/ or
+                # build/<pkg>/<hash>/out/.
+                cands = [
+                    p
+                    for pat in ("target/debug/deps/m0-*", "target/debug/build/*/*/out/m0-*")
+                    for p in out.glob(pat)
+                    if p.is_file() and p.suffix == ""
+                ]
+                return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
+
+            lib_rs = pipeline_out / "src/lib.rs"
+            lib_hash = hashlib.sha256(lib_rs.read_bytes()).hexdigest()
+            lib_mtime = lib_rs.stat().st_mtime_ns
+            bin_before = test_binary(pipeline_out)
+            if bin_before is None:
+                raise SystemExit("verify FAIL: pipeline test binary not found")
+            bin_mtime = bin_before.stat().st_mtime_ns
+            rsp = (pipeline_out / "objects.rsp").read_text().splitlines()
+            if not rsp or not all(Path(line.strip('\"')).is_absolute() for line in rsp):
+                raise SystemExit("verify FAIL: objects.rsp missing or non-absolute")
+            build_rs = (pipeline_out / "build.rs").read_text()
+            if "rerun-if-changed={}" in build_rs or "objects.rsp" not in build_rs:
+                raise SystemExit("verify FAIL: build.rs is not response-file based")
+
+            model_copy = tmp / "pipeline_body_edit.rs"
+            src = (root / "crates/ratchet-stdlib/src/pipeline.rs").read_text()
+            edited = src.replace(
+                "self.stall_cycles_next.set(self.stall_cycles + 1);",
+                "self.stall_cycles_next.set(self.stall_cycles + 2);",
+                1,
+            )
+            if edited == src:
+                raise SystemExit("verify FAIL: body-edit anchor not found in pipeline.rs")
+            model_copy.write_text(edited)
+            run(
+                [
+                    str(binary),
+                    "emit",
+                    str(model_copy),
+                    str(pipeline_out),
+                    str(root / "frontend/ratchet-frontend/fixtures/m1_helpers.rs"),
+                ],
+                root,
+                env,
+            )
+            if hashlib.sha256(lib_rs.read_bytes()).hexdigest() != lib_hash:
+                raise SystemExit("verify FAIL: body-only edit changed stub lib.rs")
+            if lib_rs.stat().st_mtime_ns != lib_mtime:
+                raise SystemExit("verify FAIL: body-only edit touched stub lib.rs")
+            dt, err = run(["cargo", "test", "--no-run", "-v"], pipeline_out, env)
+            # Verbose rustc lines: the lib crate must not be
+            # recompiled; only the test crate relinks.
+            lib_rustc = [
+                line
+                for line in err.splitlines()
+                if "rustc" in line and "src/lib.rs" in line and "--crate-type lib" in line
+            ]
+            if lib_rustc:
+                raise SystemExit("verify FAIL: stub lib crate recompiled on body-only edit")
+            bin_after = test_binary(pipeline_out)
+            if bin_after is None or bin_after.stat().st_mtime_ns <= bin_mtime:
+                raise SystemExit("verify FAIL: test binary not relinked on body-only edit")
+            # The edited body changes stall semantics, so
+            # revert and re-emit before the final test run
+            # (a second object-change relink).
+            model_copy.write_text(src)
+            run(
+                [
+                    str(binary),
+                    "emit",
+                    str(model_copy),
+                    str(pipeline_out),
+                    str(root / "frontend/ratchet-frontend/fixtures/m1_helpers.rs"),
+                ],
+                root,
+                env,
+            )
+            dt, _ = run(["cargo", "test", "-q"], pipeline_out, env)
+            print(
+                "verify relink: body-only edit relinked test binary "
+                f"without stub recompile, cargo test ok ({dt:.3f}s)"
+            )
 
     if args.check:
         limits = {

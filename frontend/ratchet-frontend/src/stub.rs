@@ -34,7 +34,70 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
-const MANIFEST_VERSION: u32 = 2;
+/// Snapshot of model_*.o contents (name -> hash) in out_dir,
+/// taken before codegen so emit can tell whether any object
+/// actually changed.
+fn object_snapshot(out_dir: &Path) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("model_") && name.ends_with(".o") {
+                if let Some(h) = file_hash(&e.path()) {
+                    out.insert(name, h);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Quote one path for a GNU ld / LLD response file: whitespace
+/// separates entries, double quotes group, backslash escapes
+/// inside quotes.
+fn rsp_quote(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Touch every tests/**/*.rs (and src/main.rs / examples/*.rs
+/// if present) so cargo relinks final binaries against changed
+/// objects without recompiling the stub lib crate. Touching
+/// src/lib.rs would recompile the whole stub, defeating the
+/// response file; a lib-only crate has no final binary to
+/// relink, and the next bin/test/example link picks the
+/// objects up through the stable link arg.
+fn touch_relink_sources(out_dir: &Path) {
+    fn touch(path: &Path) {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+    fn walk(dir: &Path) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p);
+                } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+                    touch(&p);
+                }
+            }
+        }
+    }
+    walk(&out_dir.join("tests"));
+    walk(&out_dir.join("examples"));
+    let main_rs = out_dir.join("src/main.rs");
+    if main_rs.exists() {
+        touch(&main_rs);
+    }
+}
+
+const MANIFEST_VERSION: u32 = 3;
 const STUB_MODULE_CACHE_VERSION: &str = "2";
 
 fn model_shape_hash(model: &Model) -> u64 {
@@ -3275,6 +3338,7 @@ fn emit_crate_with(
         .map_err(|e| format!("mkdir src: {e}"))?;
     std::fs::create_dir_all(out_dir.join("tests"))
         .map_err(|e| format!("mkdir tests: {e}"))?;
+    let objects_before = object_snapshot(out_dir);
     let t2 = Instant::now();
     let cg = codegen::emit_object(&model, &layouts, out_dir)?;
     if timing {
@@ -3359,21 +3423,35 @@ ratchet = {{ path = "{}" }}
     );
     write_if_changed(&out_dir.join("Cargo.toml"), &cargo_toml)?;
 
+    // Response-file linking: build.rs emits one stable link
+    // arg and never reruns on object changes, so a body-only
+    // edit (stub byte-identical, one .o changed) relinks the
+    // test binary instead of recompiling the stub crate.
+    // objects.rsp is rewritten only when the object list
+    // changes; emit touches test sources when object contents
+    // change (see touch_relink_sources).
+    let objects_after = object_snapshot(out_dir);
+    let out_abs = out_dir
+        .canonicalize()
+        .unwrap_or_else(|_| out_dir.to_path_buf());
+    let rsp: String = objects_after
+        .keys()
+        .map(|name| rsp_quote(&out_abs.join(name)))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if objects_after.is_empty() { "" } else { "\n" };
+    write_if_changed(&out_dir.join("objects.rsp"), &rsp)?;
     let build_rs = r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let dir = std::path::Path::new(&manifest_dir);
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let p = entry.unwrap().path();
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with("model_") && name.ends_with(".o") {
-                println!("cargo:rerun-if-changed={}", p.display());
-                println!("cargo:rustc-link-arg={}", p.display());
-            }
-        }
-    }
+    let rsp = std::path::Path::new(&manifest_dir).join("objects.rsp");
+    println!("cargo:rustc-link-arg=-Wl,@{}", rsp.display());
 }
 "#;
     write_if_changed(&out_dir.join("build.rs"), build_rs)?;
+    if objects_after != objects_before {
+        touch_relink_sources(out_dir);
+    }
 
     let tb = tests_source(&model);
     write_if_changed(&out_dir.join("tests/m0.rs"), &tb)?;
@@ -3399,6 +3477,7 @@ ratchet = {{ path = "{}" }}
             ("src/lib.rs".to_string(), hash_bytes(stub.as_bytes())),
             ("Cargo.toml".to_string(), hash_bytes(cargo_toml.as_bytes())),
             ("build.rs".to_string(), hash_bytes(build_rs.as_bytes())),
+            ("objects.rsp".to_string(), hash_bytes(rsp.as_bytes())),
             ("tests/m0.rs".to_string(), hash_bytes(tb.as_bytes())),
         ],
         objects,
