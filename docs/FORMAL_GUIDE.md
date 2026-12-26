@@ -113,6 +113,42 @@ SVA emission expands bounded breadth to the deciding-cycle
 cap a goto end idiomatically, is Verilator-unsupported,
 checked), truth-exact at attempt+window.
 
+SVA tail: `$isunknown(x)` (any bit X/Z, IEEE 1800) and
+sequence `.triggered` (true in the cycle a match ends,
+matches attempted every cycle; IEEE 1800 16.13.6).
+`$isunknown` boundary, named: the property model is
+2-state (Bool/BV/Int leaves, no X/Z, no per-cycle
+validity leaf), so the evaluator and SMT compilation
+are constant-false and `!$isunknown(x)` is vacuous on
+those routes; monitor RTL and native SVA spell
+`$isunknown(x)` natively, live only in a 4-state tool
+(Verilator folds X/Z to 2-state, checked, so it cannot
+witness X). Combinator `isunknown(x)`; non-leaf
+arguments refuse by name. `.triggered` spellings:
+`handshake.triggered` (named sequence), `(a ##1
+b).triggered`, `a[->2:4].triggered`,
+`first_match(seq).triggered`, combinator
+`triggered(seq)`. Attempts before cycle `window(seq)`
+are undecided (pre-trace match starts may end there);
+SMT compilation refuses them by name and
+monitor/native disable them via past depth
+`window(seq)` plus inner history. Native emission
+expands `.triggered` to the boolean `$past` formula
+over match starts (`.triggered` spelling is
+Verilator-unsupported, checked), deciding at the
+attempt cycle. Liveness/unbounded `.triggered`
+operands and `.matched` refuse by name.
+
+```rust
+let tail = ratchet::sva! {
+    census(req, grant, count, busy);
+    sequence handshake; req ##1 grant; endsequence
+    done: cover property (@(posedge clk) handshake.triggered);
+    known: assert property (@(posedge clk) !$isunknown(count));
+    arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+};
+```
+
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules
 + `bind` (preferred external-tool form, opt-in, DUT text

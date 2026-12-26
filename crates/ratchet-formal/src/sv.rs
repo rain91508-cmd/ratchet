@@ -975,6 +975,10 @@ fn past_depth(prop: &Prop) -> u32 {
             }
         }
         Prop::Past(p) => 1 + past_depth(p),
+        // .triggered inspects match starts up to
+        // window(seq) cycles back, plus the sequence's
+        // own history at the earliest start.
+        Prop::Triggered(p) => p.window().unwrap_or(0) + past_depth(p),
         Prop::Not(p)
         | Prop::Next(p)
         | Prop::Delay(_, p)
@@ -1042,6 +1046,9 @@ pub fn emit_monitor(
     bindings: &[BoundLeaf],
 ) -> Result<Monitor, String> {
     let prop = &named.prop;
+    if let Some(e) = prop.breadth_error() {
+        return Err(format!("monitor: {e}"));
+    }
     let window = monitor_window(prop)?;
     let past = past_depth(prop);
     let hist = window + past;
@@ -1284,6 +1291,13 @@ pub fn emit_monitor(
                     contained.join(" || ")
                 )
             }
+            Prop::SysFn(..) | Prop::Triggered(_) => {
+                if end == d {
+                    prop_expr(prop, d, by_leaf, leaf_at)?
+                } else {
+                    "1'b0".to_string()
+                }
+            }
             Prop::FirstMatch(p) => {
                 let mut conj = vec![seq_end_expr(p, d, end, by_leaf, leaf_at)?];
                 for j in d..end {
@@ -1409,6 +1423,12 @@ pub fn emit_monitor(
                     }
                     SysFn::OneHot => format!("$onehot({cur})"),
                     SysFn::OneHot0 => format!("$onehot0({cur})"),
+                    // Spelled natively: a 4-state simulator
+                    // sees X/Z at the leaf boundary; the
+                    // 2-state evaluator/SMT value is false
+                    // (named boundary). Verilator folds X
+                    // to 2-state (checked 5.055).
+                    SysFn::IsUnknown => format!("$isunknown({cur})"),
                 }
             }
             Prop::Goto(..)
@@ -1430,6 +1450,25 @@ pub fn emit_monitor(
                 }
                 let parts: Result<Vec<_>, _> = (0..=w)
                     .map(|o| seq_end_expr(prop, d, d + o, by_leaf, leaf_at))
+                    .collect();
+                format!("({})", parts?.join(" || "))
+            }
+            Prop::Triggered(seq) => {
+                if let Some(e) = prop.breadth_error() {
+                    return Err(format!("monitor: {e}"));
+                }
+                let w = seq.window().unwrap() as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: .triggered sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                // True at d iff a match starting at
+                // d-k (k <= window) ends at d. Attempts
+                // before cycle past are invalid, so no
+                // pre-trace start is ever consulted.
+                let parts: Result<Vec<_>, _> = (0..=w)
+                    .map(|k| seq_end_expr(seq, d - k, d, by_leaf, leaf_at))
                     .collect();
                 format!("({})", parts?.join(" || "))
             }
@@ -1605,6 +1644,16 @@ pub fn emit_monitor(
 // length `intersect`, needed to cap a goto match end, is
 // rejected by Verilator 5.055, checked; expansion is
 // truth-exact and decides at attempt+window).
+// SVA tail (2026-12-26): `$isunknown(leaf)` spells
+// natively (live only in a 4-state tool; the 2-state
+// evaluator/SMT value is constant-false, and Verilator
+// folds X to 2-state, checked 5.055). `seq.triggered`
+// expands to the boolean $past formula over match
+// starts (named/inline `.triggered` is rejected by
+// Verilator 5.055, checked); attempts before cycle
+// `past` (= window(seq) + inner history) are disabled
+// by the history guard, matching the evaluator's
+// undecided. `.matched` refuses by name at parse.
 // Refused by name: nested trace-bounded `always`
 //   (top-level unwraps: a concurrent assertion already
 //   attempts every cycle),
@@ -2054,6 +2103,42 @@ fn sva_seq_end_formula(
                 contained.join(" || ")
             )
         }
+        Prop::SysFn(..) => {
+            if end == d {
+                match bool_at(prop, d, window, by_leaf)? {
+                    Some(x) => x,
+                    None => {
+                        return Err(
+                            "native SVA: system function as sequence operand (named refusal)"
+                                .into(),
+                        )
+                    }
+                }
+            } else {
+                "1'b0".to_string()
+            }
+        }
+        Prop::Triggered(seq) => {
+            if end != d {
+                "1'b0".to_string()
+            } else {
+                if let Some(e) = prop.breadth_error() {
+                    return Err(format!("native SVA: {e}"));
+                }
+                let w = seq.window().unwrap() as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "native SVA: .triggered sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let parts: Result<Vec<_>, _> = (0..=w)
+                    .map(|k| {
+                        sva_seq_end_formula(seq, d - k, d, window, by_leaf, kind)
+                    })
+                    .collect();
+                format!("({})", parts?.join(" || "))
+            }
+        }
         Prop::FirstMatch(p) => {
             let mut conj = vec![sva_seq_end_formula(p, d, end, window, by_leaf, kind)?];
             for j in d..end {
@@ -2277,6 +2362,15 @@ fn sva_translate(
                 SvaForm::Prop(format!("(##{w} {formula})"))
             }
         }
+        Prop::Triggered(_) => {
+            // Boolean $past formula at the attempt cycle
+            // (window 0); the history guard disables
+            // attempts before cycle past. Named/inline
+            // `.triggered` spelling is Verilator-
+            // unsupported (checked 5.055).
+            let formula = sva_seq_end_formula(prop, 0, 0, 0, by_leaf, kind)?;
+            SvaForm::Bool(formula)
+        }
         Prop::Always(_) => {
             return Err(
                 "native SVA: nested always refused by name (only a top-level always unwraps)"
@@ -2318,7 +2412,8 @@ pub fn emit_native_sva(
             | Prop::Past(p)
             | Prop::Goto(p, ..)
             | Prop::NonConsecutive(p, ..)
-            | Prop::FirstMatch(p) => contains_always(p),
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
@@ -2330,6 +2425,9 @@ pub fn emit_native_sva(
             | Prop::Throughout(a, b)
             | Prop::Within(a, b) => contains_always(a) || contains_always(b),
         }
+    }
+    if let Some(e) = effective.breadth_error() {
+        return Err(format!("native SVA: {e}"));
     }
     if contains_always(effective) {
         return Err(

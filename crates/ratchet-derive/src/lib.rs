@@ -10419,11 +10419,32 @@ impl SvaParser {
             let fm = quote!(
                 ::ratchet_formal::prop::Prop::FirstMatch(Box::new(#inner))
             );
+            let fm = self.maybe_triggered(fm)?;
             return self.maybe_repetition(fm);
         }
         self.primary()
     }
     fn primary(&mut self) -> syn::Result<TokenStream2> {
+        // Named-sequence `.triggered` / `.matched`:
+        // intercept before the arithmetic scan and the
+        // field-path leaf reading (`handshake.triggered`
+        // is the sequence method, not a field leaf).
+        if let Some(proc_macro2::TokenTree::Ident(id)) = self.peek() {
+            let name = id.to_string();
+            if self.sequences.contains_key(&name)
+                && matches!(self.toks.get(self.pos + 1),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '.')
+                && matches!(self.toks.get(self.pos + 2),
+                    Some(proc_macro2::TokenTree::Ident(m))
+                        if m.to_string() == "triggered"
+                            || m.to_string() == "matched")
+            {
+                self.pos += 1;
+                let seq = self.sequences.get(&name).cloned().unwrap();
+                let trig = self.maybe_triggered(seq)?;
+                return self.maybe_repetition(trig);
+            }
+        }
         // Tier 2 arithmetic comparison predicate (value
         // specs, ghost/state leaf arithmetic, guarded
         // division). $system functions, quantification, and
@@ -10531,6 +10552,9 @@ impl SvaParser {
                 "onehot" => Some(quote!(::ratchet_formal::prop::SysFn::OneHot)),
                 "onehot0" => {
                     Some(quote!(::ratchet_formal::prop::SysFn::OneHot0))
+                }
+                "isunknown" => {
+                    Some(quote!(::ratchet_formal::prop::SysFn::IsUnknown))
                 }
                 _ => None,
             };
@@ -10640,7 +10664,11 @@ impl SvaParser {
                     );
                     return self.maybe_repetition(base);
                 }
-                if fname == "onehot" || fname == "onehot0" || fname == "countones" {
+                if fname == "onehot"
+                    || fname == "onehot0"
+                    || fname == "countones"
+                    || fname == "isunknown"
+                {
                     return Err(self.refused(&format!(
                         "${fname} of a non-leaf expression (sampled-value bit functions take a census leaf)"
                     )));
@@ -10699,7 +10727,9 @@ impl SvaParser {
             sub.specs = self.specs.clone();
             sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
-            return self.maybe_repetition(inner);
+            let inner = self.maybe_triggered(inner)?;
+            let inner = self.maybe_repetition(inner)?;
+            return self.maybe_triggered(inner);
         }
         // integer literal comparison: constant fold (bound
         // variable substituted by a literal in forall/exists)
@@ -11554,6 +11584,38 @@ impl SvaParser {
         };
         self.maybe_repetition(combined)
     }
+    /// `seq.triggered` postfix (IEEE 1800 16.13.6):
+    /// boolean, true in the cycle a match ends. Applies
+    /// to a named sequence reference, a parenthesized
+    /// sequence, first_match(..), and a repetition
+    /// result. `.matched` is outside the fragment and
+    /// refuses by name.
+    fn maybe_triggered(
+        &mut self,
+        base: TokenStream2,
+    ) -> syn::Result<TokenStream2> {
+        if self.peek_punct('.')
+            && matches!(self.toks.get(self.pos + 1),
+                Some(proc_macro2::TokenTree::Ident(id))
+                    if id.to_string() == "triggered"
+                        || id.to_string() == "matched")
+        {
+            self.pos += 1;
+            let method = match self.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => unreachable!(),
+            };
+            if method == "matched" {
+                return Err(self.refused(
+                    ".matched (outside the supported fragment; use .triggered)",
+                ));
+            }
+            return Ok(quote!(
+                ::ratchet_formal::prop::Prop::Triggered(Box::new(#base))
+            ));
+        }
+        Ok(base)
+    }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
     /// Bounded goto `[->n:bound]` / non-consecutive
     /// `[=n:bound]` (2026-12-25). `[*]` and unbounded
@@ -11573,7 +11635,7 @@ impl SvaParser {
             };
             // re-dispatch on bracket contents with a sentinel
             let inner = sub.maybe_repetition_inner(base)?;
-            return Ok(inner);
+            return self.maybe_triggered(inner);
         }
         Ok(base)
     }

@@ -38,6 +38,18 @@ fn guide_sysfn_examples() {
 }
 
 #[test]
+fn guide_tail_examples() {
+    let tail = ratchet::sva! {
+        census(req, grant, count, busy);
+        sequence handshake; req ##1 grant; endsequence
+        done: cover property (@(posedge clk) handshake.triggered);
+        known: assert property (@(posedge clk) !$isunknown(count));
+        arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+    };
+    assert_eq!(tail.len(), 3);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

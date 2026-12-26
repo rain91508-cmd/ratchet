@@ -43,6 +43,23 @@
 //! end. The bound is explicit: unbounded SVA repetition
 //! has no finite monitor window and refuses by name
 //! naming the bounded spelling.
+//! SVA tail (2026-12-26): `$isunknown(leaf)` (combinator
+//! `isunknown(leaf)`) and sequence `.triggered`
+//! (combinator `triggered(seq)`, IEEE 1800 16.13.6: true
+//! in the cycle a match of the bounded sequence ends,
+//! matches attempted every cycle). The prop model is
+//! 2-state (Bool/BV/Int leaves, no X/Z, no per-cycle
+//! validity leaf), so `$isunknown` is constant-false in
+//! the evaluator and SMT compilation -- named boundary:
+//! `!$isunknown(x)` is vacuous on those routes and live
+//! only where the monitor/native SVA spelling reaches a
+//! 4-state tool (Verilator folds X to 2-state, checked
+//! 5.055, so it cannot witness X either). `.triggered`
+//! attempts before cycle `window(seq)` are undecided
+//! (pre-trace match starts), SMT compilation refuses
+//! them by name; liveness/unbounded operands refuse by
+//! name (no match end). `.matched` is not in the
+//! fragment and refuses by name.
 //! Refused loudly: unbounded delay ranges/repetition and
 //! unknown combinators are parse errors, never dropped.
 //!
@@ -166,7 +183,11 @@ impl PropExpr {
 /// previous cycle, `$stable`/`$changed` the full value,
 /// `$onehot`/`$onehot0` the current bit population.
 /// `$countones` is the arithmetic form
-/// (`PropExpr::CountOnes`).
+/// (`PropExpr::CountOnes`). `$isunknown` is true iff any
+/// bit is X/Z (IEEE 1800); the 2-state prop model has
+/// no X/Z, so it is constant-false in evaluator/SMT
+/// (named boundary, see module doc) and spelled
+/// natively in monitor/native SVA for 4-state tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysFn {
     Rose,
@@ -175,6 +196,7 @@ pub enum SysFn {
     Changed,
     OneHot,
     OneHot0,
+    IsUnknown,
 }
 
 impl SysFn {
@@ -187,6 +209,7 @@ impl SysFn {
             SysFn::Changed => "$changed",
             SysFn::OneHot => "$onehot",
             SysFn::OneHot0 => "$onehot0",
+            SysFn::IsUnknown => "$isunknown",
         }
     }
     /// History functions need the previous cycle: attempt
@@ -268,6 +291,12 @@ pub enum Prop {
     Within(Box<Prop>, Box<Prop>),
     /// `first_match(seq)`: only the earliest-ending match.
     FirstMatch(Box<Prop>),
+    /// `seq.triggered` (IEEE 1800 16.13.6): boolean, true
+    /// at cycle t iff a match of the bounded sequence
+    /// (attempted every cycle) ends at t. Attempts before
+    /// cycle `window(seq)` are undecided (pre-trace match
+    /// starts may end there).
+    Triggered(Box<Prop>),
 }
 
 impl Prop {
@@ -295,6 +324,12 @@ impl Prop {
     }
     pub fn onehot0(name: &str) -> Prop {
         Prop::SysFn(SysFn::OneHot0, name.into())
+    }
+    pub fn isunknown(name: &str) -> Prop {
+        Prop::SysFn(SysFn::IsUnknown, name.into())
+    }
+    pub fn triggered(seq: Prop) -> Prop {
+        Prop::Triggered(Box::new(seq))
     }
     pub fn cmp(name: &str, op: &'static str, value: i128) -> Prop {
         Prop::Leaf {
@@ -326,7 +361,8 @@ impl Prop {
             | Prop::Past(p)
             | Prop::Goto(p, ..)
             | Prop::NonConsecutive(p, ..)
-            | Prop::FirstMatch(p) => p.leaves(out),
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
@@ -376,6 +412,9 @@ impl Prop {
             Prop::Throughout(_, seq) => seq.window(),
             Prop::Within(_, outer) => outer.window(),
             Prop::FirstMatch(p) => p.window(),
+            // Boolean at the attempt cycle; the history it
+            // inspects is accounted by past depth, not window.
+            Prop::Triggered(_) => Some(0),
         }
     }
 
@@ -393,7 +432,8 @@ impl Prop {
                 | Prop::DelayRange(_, _, inner)
                 | Prop::Eventually(_, inner)
                 | Prop::Past(inner)
-                | Prop::FirstMatch(inner) => seq_ok(inner),
+                | Prop::FirstMatch(inner)
+                | Prop::Triggered(inner) => seq_ok(inner),
                 Prop::Until(a, b, _) => seq_ok(a) && seq_ok(b),
                 Prop::Goto(inner, ..) | Prop::NonConsecutive(inner, ..) => seq_ok(inner),
                 Prop::Intersect(a, b) | Prop::Within(a, b) => seq_ok(a) && seq_ok(b),
@@ -471,6 +511,15 @@ impl Prop {
                 }
                 p.breadth_error()
             }
+            Prop::Triggered(p) => {
+                if p.is_liveness() || !seq_ok(p) || p.window().is_none() {
+                    return Some(
+                        ".triggered operand is not a bounded sequence (named refusal; liveness/unbounded operands have no match end)"
+                            .into(),
+                    );
+                }
+                p.breadth_error()
+            }
             Prop::Not(p)
             | Prop::Next(p)
             | Prop::Delay(_, p)
@@ -512,7 +561,8 @@ impl Prop {
             | Prop::Past(p)
             | Prop::Goto(p, ..)
             | Prop::NonConsecutive(p, ..)
-            | Prop::FirstMatch(p) => p.is_liveness(),
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p) => p.is_liveness(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
             Prop::Until(a, b, _)
             | Prop::Overlap(a, b)
@@ -646,6 +696,10 @@ impl Prop {
             Prop::SysFn(kind, name) => {
                 let cur = *rows.get(t)?.get(name)?;
                 Some(match kind {
+                    // 2-state model: no X/Z bits (named
+                    // boundary; monitor/native spell
+                    // $isunknown for 4-state tools).
+                    SysFn::IsUnknown => false,
                     SysFn::OneHot => cur.count_ones() == 1,
                     SysFn::OneHot0 => cur.count_ones() <= 1,
                     SysFn::Rose | SysFn::Fell | SysFn::Stable | SysFn::Changed => {
@@ -731,6 +785,29 @@ impl Prop {
                 if !ends.is_empty() {
                     Some(true)
                 } else if undecided {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            Prop::Triggered(seq) => {
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                let w = seq.window().unwrap() as usize;
+                let mut undecided = t < w;
+                for start in t.saturating_sub(w)..=t {
+                    // Exact end-at-t decision: a sequence
+                    // that may still end after t does not
+                    // make .triggered at t undecided (the
+                    // monitor decides at t).
+                    match seq.match_end_decided(rows, start, t) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => undecided = true,
+                    }
+                }
+                if undecided {
                     None
                 } else {
                     Some(false)
@@ -937,6 +1014,11 @@ impl Prop {
                 }
                 (ends, undecided)
             }
+            Prop::SysFn(..) | Prop::Triggered(_) => match self.eval(rows, t) {
+                Some(true) => (BTreeSet::from([t]), false),
+                Some(false) => (BTreeSet::new(), false),
+                None => (BTreeSet::new(), true),
+            },
             Prop::FirstMatch(p) => {
                 let (ends, und) = p.match_ends(rows, t);
                 match ends.iter().next() {
@@ -945,6 +1027,260 @@ impl Prop {
                 }
             }
             _ => (BTreeSet::new(), true),
+        }
+    }
+
+    /// Three-valued exact match-end decision: Some(true)
+    /// iff a match starting at `start` definitely ends
+    /// at `end`, Some(false) iff it definitely does not,
+    /// None if an operand at a cycle <= end is
+    /// undecided. Mirrors `compile_match_end`; used by
+    /// `.triggered`, whose verdict at t must not be
+    /// undecided merely because a match may end after t.
+    fn match_end_decided(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        start: usize,
+        end: usize,
+    ) -> Option<bool> {
+        fn and3(v: &[Option<bool>]) -> Option<bool> {
+            let mut und = false;
+            for x in v {
+                match x {
+                    Some(false) => return Some(false),
+                    None => und = true,
+                    Some(true) => {}
+                }
+            }
+            if und {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        fn or3(v: &[Option<bool>]) -> Option<bool> {
+            let mut und = false;
+            for x in v {
+                match x {
+                    Some(true) => return Some(true),
+                    None => und = true,
+                    Some(false) => {}
+                }
+            }
+            if und {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        // Count of p true on [lo, hi) equals target?
+        fn count_eq(
+            p: &Prop,
+            rows: &[BTreeMap<String, u128>],
+            lo: usize,
+            hi: usize,
+            target: u32,
+        ) -> Option<bool> {
+            let mut known = 0u32;
+            let mut unknown = 0u32;
+            for j in lo..hi {
+                match p.eval(rows, j) {
+                    Some(true) => known += 1,
+                    Some(false) => {}
+                    None => unknown += 1,
+                }
+            }
+            if unknown == 0 {
+                Some(known == target)
+            } else if target < known || target > known + unknown {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        match self {
+            Prop::Leaf { .. }
+            | Prop::ArithCmp { .. }
+            | Prop::SysFn(..)
+            | Prop::Triggered(_) => {
+                if end == start {
+                    self.eval(rows, start)
+                } else {
+                    Some(false)
+                }
+            }
+            Prop::Not(p) => {
+                if end != start {
+                    Some(false)
+                } else if p.window() == Some(0) {
+                    self.eval(rows, start)
+                } else {
+                    None
+                }
+            }
+            Prop::And(v) => {
+                if v.is_empty() {
+                    return Some(end == start);
+                }
+                if end < start {
+                    return Some(false);
+                }
+                // Offset assignments with max == end-start.
+                fn combos(
+                    v: &[Prop],
+                    span: usize,
+                    idx: usize,
+                    cur: &mut Vec<usize>,
+                    out: &mut Vec<Vec<usize>>,
+                ) -> bool {
+                    if out.len() > 4096 {
+                        return false;
+                    }
+                    if idx == v.len() {
+                        if cur.iter().max().copied().unwrap_or(0) == span {
+                            out.push(cur.clone());
+                        }
+                        return true;
+                    }
+                    let w = v[idx].window().unwrap_or(0) as usize;
+                    for o in 0..=w.min(span) {
+                        cur.push(o);
+                        if !combos(v, span, idx + 1, cur, out) {
+                            return false;
+                        }
+                        cur.pop();
+                    }
+                    true
+                }
+                let mut assignments = Vec::new();
+                if !combos(v, end - start, 0, &mut Vec::new(), &mut assignments) {
+                    return None;
+                }
+                let terms: Vec<Option<bool>> = assignments
+                    .iter()
+                    .map(|assignment| {
+                        and3(
+                            &v.iter()
+                                .zip(assignment.iter())
+                                .map(|(p, o)| {
+                                    p.match_end_decided(rows, start, start + o)
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                or3(&terms)
+            }
+            Prop::Or(v) => or3(
+                &v.iter()
+                    .map(|p| p.match_end_decided(rows, start, end))
+                    .collect::<Vec<_>>(),
+            ),
+            Prop::Next(p) => {
+                if end <= start {
+                    Some(false)
+                } else {
+                    p.match_end_decided(rows, start + 1, end)
+                }
+            }
+            Prop::Delay(n, p) => {
+                if end < start + *n as usize {
+                    Some(false)
+                } else {
+                    p.match_end_decided(rows, start + *n as usize, end)
+                }
+            }
+            Prop::DelayRange(m, n, p) => or3(
+                &(*m..=*n)
+                    .map(|k| p.match_end_decided(rows, start + k as usize, end))
+                    .collect::<Vec<_>>(),
+            ),
+            Prop::Eventually(n, p) => {
+                Prop::DelayRange(0, *n, p.clone())
+                    .match_end_decided(rows, start, end)
+            }
+            Prop::Until(a, b, n) => {
+                if end < start || end > start + *n as usize {
+                    Some(false)
+                } else {
+                    let mut terms = vec![b.eval(rows, end)];
+                    for j in start..end {
+                        terms.push(a.eval(rows, j));
+                    }
+                    and3(&terms)
+                }
+            }
+            Prop::Past(p) => {
+                if end != start {
+                    Some(false)
+                } else if start == 0 {
+                    None
+                } else if p.window() == Some(0) {
+                    p.eval(rows, start - 1)
+                } else {
+                    None
+                }
+            }
+            Prop::Goto(p, count, bound) => {
+                if end < start || end > start + *bound as usize {
+                    Some(false)
+                } else {
+                    and3(&[
+                        p.eval(rows, end),
+                        count_eq(p, rows, start, end, count - 1),
+                    ])
+                }
+            }
+            Prop::NonConsecutive(p, count, bound) => {
+                if end < start || end > start + *bound as usize {
+                    Some(false)
+                } else {
+                    count_eq(p, rows, start, end + 1, *count)
+                }
+            }
+            Prop::Intersect(a, b) => and3(&[
+                a.match_end_decided(rows, start, end),
+                b.match_end_decided(rows, start, end),
+            ]),
+            Prop::Throughout(e, seq) => {
+                let mut terms = vec![seq.match_end_decided(rows, start, end)];
+                if end >= start {
+                    for j in start..=end {
+                        terms.push(e.eval(rows, j));
+                    }
+                }
+                and3(&terms)
+            }
+            Prop::Within(inner, outer) => {
+                let mut contained = Vec::new();
+                if end >= start {
+                    for s0 in start..=end {
+                        for e0 in s0..=end {
+                            contained
+                                .push(inner.match_end_decided(rows, s0, e0));
+                        }
+                    }
+                }
+                and3(&[
+                    outer.match_end_decided(rows, start, end),
+                    or3(&contained),
+                ])
+            }
+            Prop::FirstMatch(p) => {
+                let here = p.match_end_decided(rows, start, end);
+                if here == Some(false) {
+                    return Some(false);
+                }
+                let earlier: Vec<Option<bool>> = (start..end)
+                    .map(|j| p.match_end_decided(rows, start, j))
+                    .collect();
+                match or3(&earlier) {
+                    Some(true) => Some(false),
+                    Some(false) => here,
+                    None => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1206,6 +1542,13 @@ impl Prop {
                     outer.compile_match_end(ts, t, offset, depth)?,
                     Expr::or(contained),
                 ])
+            }
+            Prop::SysFn(..) | Prop::Triggered(_) => {
+                if offset == 0 {
+                    self.compile_inner(ts, t, depth)?
+                } else {
+                    Expr::Bool(false)
+                }
             }
             Prop::FirstMatch(p) => {
                 let mut conj = vec![p.compile_match_end(ts, t, offset, depth)?];
@@ -1504,6 +1847,9 @@ impl Prop {
                     }
                 };
                 match kind {
+                    // 2-state SMT sorts have no X/Z:
+                    // constant false (named boundary).
+                    SysFn::IsUnknown => Expr::Bool(false),
                     SysFn::OneHot | SysFn::OneHot0 => match cur.sort() {
                         crate::smt::Sort::Bool => {
                             if *kind == SysFn::OneHot {
@@ -1590,6 +1936,27 @@ impl Prop {
                         .collect::<Result<_, _>>()?,
                 )
             }
+            Prop::Triggered(seq) => {
+                if let Some(e) = self.breadth_error() {
+                    return Err(e);
+                }
+                let w = seq.window().unwrap() as usize;
+                if w > 128 {
+                    return Err(format!(
+                        ".triggered sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                if t < w {
+                    return Err(format!(
+                        ".triggered at attempt cycle {t} before sequence window {w} has pre-trace match starts (named refusal; attempts start at cycle {w})"
+                    ));
+                }
+                Expr::or(
+                    (0..=w)
+                        .map(|k| seq.compile_match_end(ts, t - k, k as u32, depth))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
             Prop::Always(p) => {
                 let w = p.window().unwrap_or(0) as usize;
                 if depth <= w {
@@ -1650,6 +2017,33 @@ fn parse_prop_inner(
             let id = p.path.segments.last().unwrap().ident.to_string();
             Ok(Prop::leaf(&id))
         }
+        syn::Expr::Field(f)
+            if matches!(&f.member, syn::Member::Named(id)
+                if id.to_string() == "triggered" || id.to_string() == "matched")
+                && matches!(&*f.base, syn::Expr::Call(_) | syn::Expr::Paren(_)) =>
+        {
+            // seq-expr.triggered on the combinator
+            // surface (call/paren base; a bare
+            // `name.triggered` stays a field leaf path,
+            // use triggered(name) there). .matched
+            // refuses by name.
+            let member = match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                _ => unreachable!(),
+            };
+            if member == "matched" {
+                return Err(
+                    ".matched is outside the supported fragment (named refusal; use .triggered)"
+                        .to_string(),
+                );
+            }
+            let seq = parse_prop_inner(&f.base, specs, spec_stack, guards)?;
+            let prop = Prop::Triggered(Box::new(seq));
+            match prop.breadth_error() {
+                Some(e) => Err(e),
+                None => Ok(prop),
+            }
+        }
         syn::Expr::Field(_) | syn::Expr::Index(_) => {
             // self.count / count.valid / req[0].valid style
             // leaf names: join path (Tier 2 family leaves;
@@ -1680,6 +2074,28 @@ fn parse_prop_inner(
             let name = path_of(e).ok_or("leaf path form")?;
             let name = name.strip_prefix("self.").unwrap_or(&name).to_string();
             Ok(Prop::leaf(&name))
+        }
+        syn::Expr::MethodCall(mc) => {
+            // seq.triggered (IEEE 1800 16.13.6); .matched
+            // is outside the fragment.
+            match mc.method.to_string().as_str() {
+                "triggered" if mc.args.is_empty() => {
+                    let seq =
+                        parse_prop_inner(&mc.receiver, specs, spec_stack, guards)?;
+                    let prop = Prop::Triggered(Box::new(seq));
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "matched" => Err(
+                    ".matched is outside the supported fragment (named refusal; use .triggered)"
+                        .to_string(),
+                ),
+                other => Err(format!(
+                    "method `.{other}` in property outside fragment (named refusal)"
+                )),
+            }
         }
         syn::Expr::Unary(u) => {
             let inner = parse_prop_inner(&u.expr, specs, spec_stack, guards)?;
@@ -1781,7 +2197,8 @@ fn parse_prop_inner(
                 "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
                 "s_until" => Ok(Prop::StrongUntil(prop_arg(0)?, prop_arg(1)?)),
                 "weak_until" => Ok(Prop::WeakUntil(prop_arg(0)?, prop_arg(1)?)),
-                "rose" | "fell" | "stable" | "changed" | "onehot" | "onehot0" => {
+                "rose" | "fell" | "stable" | "changed" | "onehot" | "onehot0"
+                | "isunknown" => {
                     if args.len() != 1 {
                         return Err(format!(
                             "{fname}(leaf) takes 1 argument, got {} (named refusal)",
@@ -1799,7 +2216,8 @@ fn parse_prop_inner(
                         "stable" => SysFn::Stable,
                         "changed" => SysFn::Changed,
                         "onehot" => SysFn::OneHot,
-                        _ => SysFn::OneHot0,
+                        "onehot0" => SysFn::OneHot0,
+                        _ => SysFn::IsUnknown,
                     };
                     Ok(Prop::SysFn(kind, leaf))
                 }
@@ -1833,6 +2251,19 @@ fn parse_prop_inner(
                 }
                 "within" => {
                     let prop = Prop::Within(prop_arg(0)?, prop_arg(1)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "triggered" => {
+                    if args.len() != 1 {
+                        return Err(format!(
+                            "triggered(seq) takes 1 argument, got {} (named refusal)",
+                            args.len()
+                        ));
+                    }
+                    let prop = Prop::Triggered(prop_arg(0)?);
                     match prop.breadth_error() {
                         Some(e) => Err(e),
                         None => Ok(prop),
