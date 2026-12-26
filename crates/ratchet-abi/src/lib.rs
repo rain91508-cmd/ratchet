@@ -784,6 +784,24 @@ pub unsafe extern "C" fn ratchet_comp_borrow_mut(
 
 #[no_mangle]
 pub unsafe extern "C" fn ratchet_comp_borrow_typed(handle: *const u8) -> *mut RatchetGuard {
+    ratchet_comp_borrow_typed_aligned(handle, 8)
+}
+
+/// Typed borrow for a component whose alignment is `align`.
+///
+/// `CompHandle<T>` is `{ sim: u64, id: usize, rc: Rc<RefCell<T>> }`,
+/// so the `Rc` pointer is at offset 16. That pointer addresses the
+/// `RcInner` allocation: strong/weak counters, then the
+/// `RefCell<T>` (padded to `T`'s alignment), whose value follows
+/// the borrow flag. Value offset is
+/// `align_up(16, align) + max(8, align)` (24 for align <= 8, 32
+/// for align 16). The unaligned entry point assumed 24 and
+/// returned a pointer 8 bytes early for align-16 components.
+#[no_mangle]
+pub unsafe extern "C" fn ratchet_comp_borrow_typed_aligned(
+    handle: *const u8,
+    align: usize,
+) -> *mut RatchetGuard {
     if handle.is_null() {
         return ptr::null_mut();
     }
@@ -791,13 +809,23 @@ pub unsafe extern "C" fn ratchet_comp_borrow_typed(handle: *const u8) -> *mut Ra
     if rc_ptr.is_null() {
         return ptr::null_mut();
     }
-    let data = rc_ptr.add(24) as *mut u8;
+    let align = align.max(1);
+    let offset = ((16 + align - 1) & !(align - 1)) + align.max(8);
+    let data = rc_ptr.add(offset) as *mut u8;
     Box::into_raw(Box::new(RatchetGuard { inner: Guard::Raw(data) }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn ratchet_comp_borrow_mut_typed(handle: *const u8) -> *mut RatchetGuard {
     ratchet_comp_borrow_typed(handle)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ratchet_comp_borrow_mut_typed_aligned(
+    handle: *const u8,
+    align: usize,
+) -> *mut RatchetGuard {
+    ratchet_comp_borrow_typed_aligned(handle, align)
 }
 
 #[no_mangle]
@@ -1057,6 +1085,29 @@ mod tests {
     #[repr(C)]
     struct Tiny {
         value: u64,
+    }
+
+    #[test]
+    fn typed_borrow_aligned_points_at_value() {
+        #[repr(align(16))]
+        struct Aligned {
+            value: u64,
+            caller: u64,
+        }
+        assert_eq!(std::mem::align_of::<Aligned>(), 16);
+        let rc = std::rc::Rc::new(std::cell::RefCell::new(Aligned { value: 41, caller: 7 }));
+        // Fabricate a CompHandle<T> byte layout: sim, id, rc.
+        // Stored Rc pointer addresses the RcInner allocation,
+        // 16 bytes before the RefCell for align 16.
+        let handle: [usize; 3] = [0, 0, std::rc::Rc::as_ptr(&rc) as usize - 16];
+        unsafe {
+            let guard = ratchet_comp_borrow_typed_aligned(handle.as_ptr() as *const u8, 16);
+            let p = ratchet_guard_ptr(guard) as *const Aligned;
+            assert_eq!(p, (*rc).as_ptr());
+            assert_eq!((*p).value, 41);
+            assert_eq!((*p).caller, 7);
+            ratchet_guard_free(guard);
+        }
     }
 
     extern "C" fn tiny_reset(inst: *mut u8) {

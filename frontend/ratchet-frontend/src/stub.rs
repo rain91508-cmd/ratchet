@@ -3332,7 +3332,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                     let Ty::Vec(elem) = ty else { continue };
                     let et = rust_type(elem, &model.structs);
                     s.push_str(&format!(
-                        "#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).len() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).as_ptr() as i64 }}\n}}\n\n"
+                        "#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).len() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).as_ptr() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_clear(ptr: *mut u8) {{\n    unsafe {{ (*(ptr as *mut {rty})).clear(); }}\n}}\n\n"
                     ));
                     let _ = et;
                 }

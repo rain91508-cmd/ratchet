@@ -292,6 +292,16 @@ pub fn resolve_const_arg(
     consts: &HashMap<String, i128>,
     const_params: &HashSet<String>,
 ) -> Result<ArrayLen, String> {
+    // A const parameter shadows a same-named global const
+    // (e.g. MemIQCL's IQ_SIZE vs params::IQ_SIZE = 64).
+    if let syn::Expr::Path(p) = expr {
+        if p.path.segments.len() == 1 {
+            let n = p.path.segments[0].ident.to_string();
+            if const_params.contains(&n) {
+                return Ok(ArrayLen::Param(n));
+            }
+        }
+    }
     match eval_const_int(expr, consts) {
         Ok(v) => {
             if v < 0 {
@@ -844,6 +854,15 @@ pub fn resolve_type_with_generics(
         }
         syn::Type::Array(arr) => {
             let elem = resolve_type_with_generics(&arr.elem, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
+            // Const parameter shadows same-named global const.
+            if let syn::Expr::Path(p) = &arr.len {
+                if p.path.segments.len() == 1 {
+                    let n = p.path.segments[0].ident.to_string();
+                    if const_params.contains(&n) {
+                        return Ok(Ty::Array(Box::new(elem), ArrayLen::Param(n)));
+                    }
+                }
+            }
             let len = match eval_const_int(&arr.len, consts) {
                 Ok(v) => {
                     if v < 0 {

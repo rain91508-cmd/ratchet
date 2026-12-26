@@ -445,6 +445,15 @@ impl LayoutPlan {
                     );
                     for (i, e) in es.iter().enumerate() {
                         let ety = rust_type(e, &model.structs);
+                        // rustc may reorder tuple fields; record the
+                        // real offset instead of assuming declaration
+                        // order.
+                        push(
+                            format!("{prefix}.f{i}.off"),
+                            format!("std::mem::offset_of!({rty}, {i})"),
+                            &mut fields,
+                            &mut index,
+                        );
                         push(
                             format!("{prefix}.f{i}.size"),
                             format!("std::mem::size_of::<{ety}>()"),
