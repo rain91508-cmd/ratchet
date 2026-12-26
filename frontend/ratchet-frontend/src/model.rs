@@ -930,7 +930,11 @@ pub fn subst_ty(
 
 fn ty_refs_missing(ty: &Ty, supported: &HashSet<String>) -> bool {
     match ty {
-        Ty::Struct(n) | Ty::CompHandle(n) => !supported.contains(n),
+        Ty::Struct(n) => !supported.contains(n),
+        // CompHandle is opaque (name only); a composite struct
+        // holding handles to skipped/foreign components is
+        // still a valid layout/codegen target.
+        Ty::CompHandle(_) => false,
         Ty::StructInst(n, ts, _) => {
             !supported.contains(n) || ts.iter().any(|t| ty_refs_missing(t, supported))
         }
@@ -1205,6 +1209,7 @@ fn specialize_generic_structs(
     structs: &mut BTreeMap<String, StructDef>,
     components: &mut BTreeMap<String, ComponentDef>,
     helper_fns: &mut BTreeMap<String, HelperDef>,
+    plain_methods: &mut BTreeMap<(String, String), PlainMethodDef>,
     instantiations: &mut Vec<Instantiation>,
     const_vals: &HashMap<String, i128>,
 ) {
@@ -1236,6 +1241,15 @@ fn specialize_generic_structs(
             collect_struct_insts_ty(t, &mut work);
         }
         collect_struct_insts_ty(&h.ret, &mut work);
+    }
+    // Plain (TB) methods can reference generic composite structs
+    // (e.g. Nova IEW<1,16,16>); without this their mangled name
+    // is referenced in layouts/wrappers but no StructDef exists.
+    for pm in plain_methods.values() {
+        for (_, t) in &pm.args {
+            collect_struct_insts_ty(t, &mut work);
+        }
+        collect_struct_insts_ty(&pm.ret, &mut work);
     }
     let mut concrete_consts: BTreeSet<i128> = const_vals
         .values()
@@ -1407,6 +1421,12 @@ fn specialize_generic_structs(
             *t = rewrite_ty_struct_insts(t, &snapshot);
         }
     }
+    for pm in plain_methods.values_mut() {
+        for (_, t) in &mut pm.args {
+            *t = rewrite_ty_struct_insts(t, &snapshot);
+        }
+        pm.ret = rewrite_ty_struct_insts(&pm.ret, &snapshot);
+    }
 }
 
 
@@ -1416,8 +1436,10 @@ fn specialize_generic_structs(
 /// generics) instead of `*mut BypassQueueCL<FetchPkt, 2>`.
 fn rewrite_self_ty(ty: &Ty, original: &str, mangled: &str) -> Ty {
     match ty {
-        Ty::Struct(n) if n == original => Ty::Struct(mangled.to_string()),
-        Ty::CompHandle(n) if n == original => Ty::CompHandle(mangled.to_string()),
+        Ty::Struct(n) if n == original || n == "Self" => Ty::Struct(mangled.to_string()),
+        Ty::CompHandle(n) if n == original || n == "Self" => {
+            Ty::CompHandle(mangled.to_string())
+        }
         Ty::Array(e, l) => Ty::Array(Box::new(rewrite_self_ty(e, original, mangled)), l.clone()),
         Ty::Slice(e) => Ty::Slice(Box::new(rewrite_self_ty(e, original, mangled))),
         Ty::Vec(e) => Ty::Vec(Box::new(rewrite_self_ty(e, original, mangled))),
@@ -1472,7 +1494,7 @@ fn rewrite_self_ty(ty: &Ty, original: &str, mangled: &str) -> Ty {
 }
 
 fn specialize_plain_methods(
-    structs: &BTreeMap<String, StructDef>,
+    _structs: &BTreeMap<String, StructDef>,
     components: &BTreeMap<String, ComponentDef>,
     instantiations: &[Instantiation],
     plain_methods: &mut BTreeMap<(String, String), PlainMethodDef>,
@@ -1510,10 +1532,7 @@ fn specialize_plain_methods(
                     (
                         n.clone(),
                         rewrite_self_ty(
-                            &rewrite_ty_struct_insts(
-                                &subst_ty(t, &type_map, &const_map),
-                                structs,
-                            ),
+                            &subst_ty(t, &type_map, &const_map),
                             &inst.comp_name,
                             &inst.mangled,
                         ),
@@ -1521,7 +1540,7 @@ fn specialize_plain_methods(
                 })
                 .collect();
             let ret = rewrite_self_ty(
-                &rewrite_ty_struct_insts(&subst_ty(&pm.ret, &type_map, &const_map), structs),
+                &subst_ty(&pm.ret, &type_map, &const_map),
                 &inst.comp_name,
                 &inst.mangled,
             );
@@ -3164,14 +3183,19 @@ fn parse_model_inner(
         }
     }
 
+    // Plain methods first: specialization substitutes concrete
+    // args into generic composite struct types (IEW<NT,..> ->
+    // IEW<1,16,16>); generic-struct specialization then creates
+    // their StructDefs and rewrites to mangled names.
+    specialize_plain_methods(&structs, &components, &instantiations, &mut plain_methods);
     specialize_generic_structs(
         &mut structs,
         &mut components,
         &mut helper_fns,
+        &mut plain_methods,
         &mut instantiations,
         &const_vals,
     );
-    specialize_plain_methods(&structs, &components, &instantiations, &mut plain_methods);
 
     Ok(Model {
         structs,
