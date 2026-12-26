@@ -1684,11 +1684,36 @@ the actual engines instead of hardcoding z3/cvc5.
 
 No C3 verdict or count change: the miter legs for
 SeqPlruCL/SetAssocLruCL remain Unknown at the 60 s
-cap, so counts stand at proven 47, Unknown 4,
-prove-only 3, z3-only 4, bitwuzla-only 1,
-harness-only 1, refused 0/0/0; total 60. What
+cap, so counts stand as in the TopPipelineCL
+addendum below: proven 48, Unknown 4, prove-only 3,
+z3-only 4, bitwuzla-only 0, harness-only 1,
+refused 0/0/0; total 60. What
 changed is the invariant the miter asserts is now
 itself preservation-proven pair-required for both
 LRU wrappers, as it already was for ExecuteCL,
 MultiplierCL, and TopPipelineCL. Original tables
+unrewritten.
+
+## Addendum 2026-12-26 (TopPipelineCL second engine)
+
+TopPipelineCL second-engine attack: group slices
+(corr_io/corr_rnext/inv/auto_inv/corr_r) boolector
+Unknown at cap under `opt -fast` (hypothesis retained,
+cone does not shrink); depth-2 boolector/yices/z3/cvc5
+Unknown; abc pdr and aiger suprove timeout. Frontend
+is not the wall (read_slang + opt -fast 4.7 s). New
+script `sby_config_slang_optfull` (`opt -full`, no
+`prep`): prep transforms hurt this cone, opt -full
+alone shrinks it enough. Counted legs (prove-4,
+60 s/engine cap, strengthened invariant, harness
+`unknowns_c3_unknown5` script=optfull, load ~70):
+boolector PASS 55.7 s, bitwuzla PASS 46.9 s, BMC-6
+boolector PASS 23.6 s, negated-corr_io mutant FAIL
+18.2 s. TopPipelineCL is any-two proven.
+
+Coverage counts: proven 48, Unknown 4 (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only 3,
+z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
 unrewritten.

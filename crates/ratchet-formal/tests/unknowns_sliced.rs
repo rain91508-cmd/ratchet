@@ -3076,6 +3076,59 @@ fn sby_run_slang_fast(
     )
 }
 
+fn sby_run_slang_optfull(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_optfull", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangoptfull-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_optfull(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
 /// Unknown-5 strengthened invariant gate: init satisfies
 /// each invariant and one tick preserves it sliced
 /// pair-required under the auto-invariant, legality, no
@@ -3290,6 +3343,7 @@ fn unknowns_c3_unknown5() {
             "min" => sby_run_slang_min(tag, sv, top, mode, d, engine, 60),
             "slang" => sby_run_slang(tag, sv, top, mode, d, engine, 60),
             "fast" => sby_run_slang_fast(tag, sv, top, mode, d, engine, 60),
+            "optfull" => sby_run_slang_optfull(tag, sv, top, mode, d, engine, 60),
             _ => sby_run(tag, sv, top, mode, d, engine, 60),
         }
     };
