@@ -4,6 +4,7 @@
 //! SVA-style assertion surface with concrete evaluator and
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
+pub mod cex;
 pub mod compose_gate;
 pub mod contract;
 pub mod corpus;
@@ -50,4 +51,5 @@ pub use schedule::{
     ScheduleInvarianceReport, ScheduleMiterResult, ScheduleReplay,
     ScheduleVerdict,
 };
+pub use cex::{CexSignal, CexTrace};
 pub use ts::{SlicedProof, TransitionSystem};

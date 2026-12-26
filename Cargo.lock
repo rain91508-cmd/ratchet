@@ -229,6 +229,7 @@ dependencies = [
 name = "ratchet-formal"
 version = "0.1.0"
 dependencies = [
+ "fst-writer",
  "proc-macro2",
  "quote",
  "ratchet",

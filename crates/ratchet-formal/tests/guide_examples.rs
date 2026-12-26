@@ -4,6 +4,8 @@
 
 use ratchet_formal::coverage::{Bin, Covergroup, Coverpoint, Cross};
 use ratchet_formal::crg::{RandVar, Randomizer};
+use ratchet_formal::smt::{Expr, Sort};
+use ratchet_formal::ts::{TransitionSystem, Var};
 use ratchet_formal::{solver_gate, SolverConfig};
 use std::collections::BTreeMap;
 
@@ -77,4 +79,45 @@ fn guide_solver_config_example() {
     .collect();
     let cfg = SolverConfig::from_env_map(&|k| map.get(k).cloned()).expect("config");
     assert_eq!(cfg.engine_names(), "bitwuzla, z3");
+}
+
+#[test]
+fn guide_counterexample_fst_example() -> std::io::Result<()> {
+    // Counter reaching 3 at cycle 3 under inc@0..2.
+    let count = Expr::bv_var("count", 8);
+    let ts = TransitionSystem {
+        name: "counter".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Bv(8) }],
+        inputs: vec![Var { name: "inc".into(), sort: Sort::Bool }],
+        init: vec![("count".into(), Expr::bv(0, 8))],
+        next_state: vec![(
+            "count".into(),
+            Expr::ite(
+                Expr::bool_var("inc"),
+                Expr::add(count.clone(), Expr::bv(1, 8)),
+                count.clone(),
+            ),
+        )],
+        obligations: vec![(
+            "count_limit".into(),
+            Expr::eq(count.clone(), Expr::bv(3, 8)),
+        )],
+        ..Default::default()
+    };
+    let bad = Expr::eq(count, Expr::bv(3, 8));
+    let depth = 4;
+    let mut model = BTreeMap::new();
+    for t in 0..3 {
+        model.insert(format!("inc@{t}"), 1u128);
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "ratchet-guide-cex-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let cex_path = dir.join("cex.fst");
+    let trace = ts.write_counterexample_fst(&model, depth, Some(&bad), &cex_path)?;
+    assert_eq!(trace.violation_cycle, Some(3));
+    assert!(ts.counterexample_replay_mismatches(&model, &trace).is_empty());
+    Ok(())
 }

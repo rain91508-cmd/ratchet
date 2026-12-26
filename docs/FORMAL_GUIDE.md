@@ -223,6 +223,35 @@ Illegal bins are checked before ignore bins; overlapping
 regular bins and duplicate labels/values refuse by name.
 Cover-directed campaigns close bins by construction.
 
+## Counterexample waveforms (FST)
+
+A SAT verdict's solver model replays concretely into an FST
+waveform for WHAT/GTKWave instead of raw assignments:
+
+```rust
+let trace = ts.write_counterexample_fst(&model, depth, Some(&bad), "cex.fst")?;
+assert_eq!(trace.violation_cycle, Some(3));
+```
+
+Replay starts from the model's cycle-0 boundary state when
+present (induction-step models), else the encoded init (BMC
+models), and drives witness inputs through the transition
+system, so state/inputs/outputs/leaves are the values the
+system itself computes. Signals sit under the component
+scope in `state`/`inputs`/`outputs`/`leaves`/`obligations`
+subscopes, with `clk` toggling at half-cycle times (1 ns
+timescale, posedge at odd times, same convention as the
+simulator trace), a `violation` marker asserted for the
+whole first violating cycle (the given `bad`, or the first
+obligation class to fire when `bad` is `None`),
+per-obligation-class flags, and a `legal` flag for stimulus
+legality. The final row is the boundary state after the
+last tick with inputs/outputs held.
+`counterexample_replay_mismatches` checks every assignment
+the solver actually made against the replay; a mismatch
+means the model is not a trace of this system (wrong depth
+or stale encoding) and the waveform would mislead.
+
 ## Refusals
 
 Out-of-fragment is refused **by name**, never silently
