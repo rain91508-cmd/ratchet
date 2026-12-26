@@ -2305,7 +2305,7 @@ enum FieldKind {
     /// An `rw` probe (force/release Q7) is excluded likewise:
     /// force is a testbench action, not modeled as an input;
     /// proofs are stated under no-force (named exclusion).
-    Probe { ty: Ty, rw: bool },
+    Probe { ty: Ty, rw: bool, layer: String },
     /// Ghost field (Tier 2 ghost state): formal-only history
     /// state. Encoded as extra boundary-state leaves with
     /// init from its default and updates only through
@@ -2413,6 +2413,14 @@ struct Component {
     renames: Vec<RawRename>,
 }
 
+/// One stripped probe field (see `Encoded::probe_layers`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeLayer {
+    pub field: String,
+    pub layer: String,
+    pub rw: bool,
+}
+
 pub struct Encoded {
     pub ts: TransitionSystem,
     pub invariant: Option<Prop>,
@@ -2435,6 +2443,16 @@ pub struct Encoded {
     /// Refinement/monitor binding excludes/refuses these by
     /// name; they are never design-observable.
     pub ghost_leaves: Vec<String>,
+    /// Probe layers stripped from the formal encoding:
+    /// every `#[probe(layer = "...")]` field by name, layer,
+    /// and rw flag. Probes contribute no state/input/output/
+    /// obligation/property leaf (strip-asserted in tests:
+    /// the transition system is identical to the same
+    /// component without probes, modulo this ledger and the
+    /// shape vocabulary). The layer name is the identity SV
+    /// emission policy (`ProbePolicy`) keys on; formal
+    /// discharge is always under strip + no-force.
+    pub probe_layers: Vec<ProbeLayer>,
     /// Tier 2 totality attribution: per-action fault
     /// predicates (every obligation class raised while
     /// lowering that action, including inlined helpers and
@@ -3410,6 +3428,7 @@ fn parse_field(
     let mut default = None;
     let mut uninit = false;
     let mut probe_rw = false;
+    let mut probe_layer: Option<String> = None;
     for a in &f.attrs {
         match attr_name(a).as_str() {
             "state" => {
@@ -3465,6 +3484,25 @@ fn parse_field(
                     probe_rw = l.tokens.clone().into_iter().any(|t| {
                         matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "rw")
                     });
+                    // layer = "..." : flat layer name (Q9),
+                    // the identity SV policy keys on.
+                    let toks: Vec<_> =
+                        l.tokens.clone().into_iter().collect();
+                    for w in toks.windows(3) {
+                        if let (
+                            proc_macro2::TokenTree::Ident(i),
+                            proc_macro2::TokenTree::Punct(eq),
+                            proc_macro2::TokenTree::Literal(lit),
+                        ) = (&w[0], &w[1], &w[2])
+                        {
+                            if i == "layer" && eq.as_char() == '=' {
+                                let text = lit.to_string();
+                                probe_layer = Some(
+                                    text.trim_matches('"').to_string(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3531,9 +3569,24 @@ fn parse_field(
                 return err(format!("field {name}: expected Probe<T>, got {outer}"));
             }
             let inner = tys.first().ok_or("Probe without type argument")?;
+            let layer = probe_layer.ok_or_else(|| {
+                format!(
+                    "field {name}: #[probe] requires layer = \"...\" (flat layer name, probe layers Q9; named refusal)"
+                )
+            })?;
+            if layer.is_empty()
+                || !layer.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+                })
+            {
+                return err(format!(
+                    "field {name}: probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; probe layers Q9; named refusal)"
+                ));
+            }
             FieldKind::Probe {
                 ty: resolve_ty(inner, cfg, subst, world)?,
                 rw: probe_rw,
+                layer,
             }
         }
         _ => {
@@ -14973,6 +15026,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Ghost { .. } => "ghost-field",
         };
         lower.shapes.insert(shape.to_string());
+        if let FieldKind::Probe { layer, .. } = &f.kind {
+            lower
+                .shapes
+                .insert(format!("probe-layer:{layer}"));
+        }
     }
     if !contracts.is_empty() {
         lower.shapes.insert("contract".to_string());
@@ -15059,6 +15117,24 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+    let mut probe_layers: Vec<ProbeLayer> = Vec::new();
+    for f in &comp.fields {
+        if let FieldKind::Probe { layer, rw, .. } = &f.kind {
+            probe_layers.push(ProbeLayer {
+                field: f.name.clone(),
+                layer: layer.clone(),
+                rw: *rw,
+            });
+        }
+    }
+    if !comp.instances.is_empty() {
+        for pl in &mut probe_layers {
+            for inst in &comp.instances {
+                pl.field =
+                    pl.field.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
     Ok(Encoded {
         ts,
         invariant: comp.invariant,
@@ -15070,6 +15146,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         methods: method_summaries,
         schedule_dag,
         ghost_leaves,
+        probe_layers,
         action_faults: action_fault_records,
         action_programs,
         scanner: scanner_derivation,
