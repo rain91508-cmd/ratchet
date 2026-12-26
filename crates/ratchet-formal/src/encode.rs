@@ -2538,6 +2538,16 @@ pub struct ActionFaults {
     /// encode time by name, so a total action's census is
     /// all-bounded by construction.
     pub loops: Vec<String>,
+    /// Loop-invariant assumption-cut head facts raised in
+    /// this action: `iter_cond => invariant` per annotated
+    /// loop iteration. These are NOT obligations and never
+    /// enter `ts.obligations` (C1/C3 discharge stays
+    /// uncut). Contract discharge may assert them as
+    /// assumptions in ensures / never-panics / variant
+    /// legs only after this action's `loop-invariant`
+    /// entry+preservation leg proves pair-required; an
+    /// unproven invariant assumes nothing.
+    pub loop_inv_cuts: Vec<Expr>,
 }
 
 /// One textual caller-field site (per family element when
@@ -6377,6 +6387,7 @@ struct Lower<'a> {
     action_faults: BTreeMap<String, Vec<(String, Expr)>>,
     action_call_constraints: BTreeMap<String, Vec<Expr>>,
     action_loops: BTreeMap<String, Vec<String>>,
+    action_loop_inv_cuts: BTreeMap<String, Vec<Expr>>,
     /// `#[total]` methods whose bodies are currently
     /// lowering (the action itself, plus any bound callee
     /// or variant-marked helper inlined into it): an
@@ -7052,6 +7063,24 @@ impl<'a> Lower<'a> {
         let mut befores = Vec::new();
         for pred in preds {
             let before = self.eval_loop_invariant(pred, iter_cond)?;
+            // Assumption-cut head fact for this iteration.
+            // Recorded per action, assumed nowhere in the
+            // encoding itself: contract discharge asserts it
+            // only after the entry+preservation leg below
+            // proves pair-required (see ActionFaults).
+            if !self.fault_action.is_empty() && !self.suppress_obligations {
+                let cut = Expr::implies(iter_cond.clone(), before.clone());
+                if !matches!(cut, Expr::Bool(true)) {
+                    self.shape("loop-invariant-cut");
+                    let cuts = self
+                        .action_loop_inv_cuts
+                        .entry(self.fault_action.clone())
+                        .or_default();
+                    if !cuts.contains(&cut) {
+                        cuts.push(cut);
+                    }
+                }
+            }
             if first {
                 self.shape("loop-invariant");
                 self.oblig("loop-invariant", iter_cond, before.clone().not());
@@ -7085,7 +7114,7 @@ impl<'a> Lower<'a> {
     fn record_loop_invariants(&mut self, preds: &[syn::Expr], what: &str) {
         for pred in preds {
             self.record_loop(format!(
-                "invariant: {what} loop_invariant!({}) (entry + preservation obligation)",
+                "invariant: {what} loop_invariant!({}) (entry + preservation obligation; assumption cut gated on proof)",
                 quote::ToTokens::to_token_stream(pred)));
         }
     }
@@ -11144,6 +11173,7 @@ impl<'a> Lower<'a> {
                     action_faults: BTreeMap::new(),
                     action_call_constraints: BTreeMap::new(),
                     action_loops: BTreeMap::new(),
+                    action_loop_inv_cuts: BTreeMap::new(),
                     total_context: Vec::new(),
                     body_sites: Vec::new(),
                     helper_sites: Vec::new(),
@@ -14027,6 +14057,9 @@ fn rename_hierarchy(
         for e in &mut rec.call_constraints {
             *e = re(e);
         }
+        for e in &mut rec.loop_inv_cuts {
+            *e = re(e);
+        }
     }
     for prog in action_programs.iter_mut() {
         prog.display = rn(&prog.display);
@@ -14277,6 +14310,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         action_faults: BTreeMap::new(),
         action_call_constraints: BTreeMap::new(),
         action_loops: BTreeMap::new(),
+        action_loop_inv_cuts: BTreeMap::new(),
         total_context: Vec::new(),
         body_sites: Vec::new(),
         helper_sites: Vec::new(),
@@ -15107,6 +15141,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 .remove(&fault_key)
                 .unwrap_or_default(),
             loops: lower.action_loops.remove(&fault_key).unwrap_or_default(),
+            loop_inv_cuts: lower
+                .action_loop_inv_cuts
+                .remove(&fault_key)
+                .unwrap_or_default(),
         });
     }
     lower.prefix = String::new();
@@ -15211,6 +15249,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         .unwrap_or_default(),
                     loops: lower
                         .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loop_inv_cuts: lower
+                        .action_loop_inv_cuts
                         .remove(&fault_key)
                         .unwrap_or_default(),
                 });
@@ -15363,6 +15405,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         .unwrap_or_default(),
                     loops: lower
                         .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loop_inv_cuts: lower
+                        .action_loop_inv_cuts
                         .remove(&fault_key)
                         .unwrap_or_default(),
                 });
