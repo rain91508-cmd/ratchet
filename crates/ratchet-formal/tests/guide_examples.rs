@@ -4,6 +4,8 @@
 
 use ratchet_formal::coverage::{Bin, Covergroup, Coverpoint, Cross};
 use ratchet_formal::crg::{RandVar, Randomizer};
+use ratchet_formal::smt::{Expr, Sort};
+use ratchet_formal::ts::{TransitionSystem, Var};
 use ratchet_formal::{solver_gate, SolverConfig};
 use std::collections::BTreeMap;
 
@@ -17,9 +19,34 @@ fn guide_sva_and_ltl_examples() {
         fair: assume property (@(posedge clk) always s_eventually grant);
         hold: assert property (@(posedge clk) busy s_until done);
         weak: assert property (@(posedge clk) busy until done);
+        g2: assert property (@(posedge clk) grant[->2:4]);
+        th: assert property (@(posedge clk) busy throughout grant[->2:4]);
     };
-    assert_eq!(props.len(), 6);
+    assert_eq!(props.len(), 8);
     assert!(props[2].prop.is_liveness());
+}
+
+#[test]
+fn guide_sysfn_examples() {
+    let sys = ratchet::sva! {
+        census(req, grant, count, busy);
+        edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
+        quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
+        arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+    };
+    assert_eq!(sys.len(), 3);
+}
+
+#[test]
+fn guide_tail_examples() {
+    let tail = ratchet::sva! {
+        census(req, grant, count, busy);
+        sequence handshake; req ##1 grant; endsequence
+        done: cover property (@(posedge clk) handshake.triggered);
+        known: assert property (@(posedge clk) !$isunknown(count));
+        arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+    };
+    assert_eq!(tail.len(), 3);
 }
 
 #[test]
@@ -64,4 +91,90 @@ fn guide_solver_config_example() {
     .collect();
     let cfg = SolverConfig::from_env_map(&|k| map.get(k).cloned()).expect("config");
     assert_eq!(cfg.engine_names(), "bitwuzla, z3");
+}
+
+#[test]
+fn guide_counterexample_fst_example() -> std::io::Result<()> {
+    // Counter reaching 3 at cycle 3 under inc@0..2.
+    let count = Expr::bv_var("count", 8);
+    let ts = TransitionSystem {
+        name: "counter".into(),
+        state: vec![Var { name: "count".into(), sort: Sort::Bv(8) }],
+        inputs: vec![Var { name: "inc".into(), sort: Sort::Bool }],
+        init: vec![("count".into(), Expr::bv(0, 8))],
+        next_state: vec![(
+            "count".into(),
+            Expr::ite(
+                Expr::bool_var("inc"),
+                Expr::add(count.clone(), Expr::bv(1, 8)),
+                count.clone(),
+            ),
+        )],
+        obligations: vec![(
+            "count_limit".into(),
+            Expr::eq(count.clone(), Expr::bv(3, 8)),
+        )],
+        ..Default::default()
+    };
+    let bad = Expr::eq(count, Expr::bv(3, 8));
+    let depth = 4;
+    let mut model = BTreeMap::new();
+    for t in 0..3 {
+        model.insert(format!("inc@{t}"), 1u128);
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "ratchet-guide-cex-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let (path, trace) =
+        ts.write_counterexample_fst_in_dir(&dir, "counter.inc", &model, depth, Some(&bad))?;
+    assert_eq!(trace.violation_cycle, Some(3));
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        "counter_counter_inc_count_limit_cycle3.fst"
+    );
+    assert!(ts.counterexample_replay_mismatches(&model, &trace).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn guide_probe_layers_example() {
+    // Guide "Probe layers": stripped fields are listed in
+    // `encoded.probe_layers`, never silently dropped, and a
+    // read probe reaches assertions as a derived leaf.
+    const SRC: &str = r#"
+use ratchet::{cl_component, cl_impl, Next, Probe};
+#[cl_component]
+pub struct CounterCL {
+    #[state(default = 0)]
+    pub count: u64,
+    #[next]
+    pub count_next: Next<u64>,
+    #[probe(layer = "debug", expr = self.count)]
+    pub count_probe: Probe<u64>,
+}
+impl CounterCL {
+    pub fn construct() -> Self { Self::cl_new() }
+}
+#[cl_impl]
+impl CounterCL {
+    #[once]
+    pub fn step(&mut self) { self.count_next.set(self.count + 1); }
+}
+"#;
+    let encoded = ratchet_formal::encode(
+        &[SRC],
+        &ratchet_formal::EncodeConfig::new("CounterCL"),
+    )
+    .expect("encode probe example");
+    for p in &encoded.probe_layers {
+        assert_eq!(p.field, "count_probe");
+        assert_eq!(p.layer, "debug");
+        assert!(!p.rw);
+    }
+    assert_eq!(encoded.probe_layers.len(), 1);
+    assert_eq!(encoded.probe_leaves, vec!["count_probe"]);
+    assert!(encoded.ts.leaves.contains_key("count_probe"));
 }

@@ -9,7 +9,7 @@
 //! RATCHET_FORMAL_REQUIRE_TOOLS=1).
 
 use ratchet_formal::corpus::*;
-use ratchet_formal::prop::{NamedProp, Prop, PropExpr, PropKind};
+use ratchet_formal::prop::{NamedProp, Prop, PropExpr, PropKind, SysFn};
 use ratchet_formal::smt::Sort;
 use ratchet_formal::sv::{
     append_native_sva, bind_prop, emit_config_for, emit_monitor, emit_native_sva,
@@ -413,6 +413,82 @@ fn native_sva_monitor_differential() {
                 [1, 0, 0, 0],
                 [0, 1, 0, 0],
                 [0, 0, 0, 0],
+            ],
+        },
+        Case {
+            // $stable(count) full value: 2->3 fails at
+            // attempt 1 (nonzero-ness stable is not enough).
+            named: named(
+                PropKind::Assert,
+                "stable_count",
+                Prop::SysFn(SysFn::Stable, "count".into()),
+            ),
+            rows: vec![
+                [0, 0, 0, 2],
+                [0, 0, 0, 3],
+                [0, 0, 0, 3],
+                [0, 0, 0, 3],
+                [0, 0, 0, 3],
+            ],
+        },
+        Case {
+            // $rose(a) gated by b: b at cycle 2 without
+            // a rising fails; b at cycle 4 with rise passes.
+            named: named(
+                PropKind::Assert,
+                "rose_gated",
+                Prop::Overlap(
+                    Box::new(leaf("b")),
+                    Box::new(Prop::SysFn(SysFn::Rose, "a".into())),
+                ),
+            ),
+            rows: vec![
+                [0, 0, 0, 0],
+                [1, 0, 0, 0],
+                [1, 1, 0, 0],
+                [0, 0, 0, 0],
+                [1, 1, 0, 0],
+                [1, 0, 0, 0],
+            ],
+        },
+        Case {
+            // $onehot(count) + $countones(count) <= 1:
+            // count=3 and count=0 fail onehot, count=3
+            // also fails countones.
+            named: named(
+                PropKind::Assert,
+                "onehot_count",
+                Prop::And(vec![
+                    Prop::SysFn(SysFn::OneHot, "count".into()),
+                    Prop::ArithCmp {
+                        lhs: PropExpr::CountOnes("count".into()),
+                        op: "<=",
+                        rhs: PropExpr::Const(1),
+                    },
+                ]),
+            ),
+            rows: vec![
+                [0, 0, 0, 1],
+                [0, 0, 0, 2],
+                [0, 0, 0, 3],
+                [0, 0, 0, 0],
+                [0, 0, 0, 4],
+                [0, 0, 0, 4],
+            ],
+        },
+        Case {
+            // $changed(count) cover: hits when count moves.
+            named: named(
+                PropKind::Cover,
+                "changed_count",
+                Prop::SysFn(SysFn::Changed, "count".into()),
+            ),
+            rows: vec![
+                [0, 0, 0, 1],
+                [0, 0, 0, 1],
+                [0, 0, 0, 2],
+                [0, 0, 0, 2],
+                [0, 0, 0, 5],
             ],
         },
     ];

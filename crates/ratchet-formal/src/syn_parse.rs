@@ -10,6 +10,7 @@
 //! surface as a named divergence.
 
 use std::collections::BTreeMap;
+use syn::parse::Parser;
 
 fn last_segment(path: &syn::Path) -> String {
     path.segments
@@ -734,5 +735,506 @@ impl Walker {
             }
             _ => self.bump("Other"),
         }
+    }
+}
+
+/// Independent re-derivation of the encoder transcription
+/// detail strings (see encode::transcription_details),
+/// coded directly from syn nodes here so the two
+/// implementations compare node by node over corpus sources.
+pub fn expected_transcription_details(
+    src: &str,
+) -> Result<Vec<String>, String> {
+    let file: syn::File =
+        syn::parse_str(src).map_err(|e| format!("syn parse: {e}"))?;
+    struct V {
+        out: Vec<String>,
+    }
+    impl syn::visit::Visit<'_> for V {
+        fn visit_expr(&mut self, e: &syn::Expr) {
+            self.out.push(format!(
+                "expr:{}|deriv:{}",
+                expr_detail(e),
+                deriv_detail(e)
+            ));
+            syn::visit::visit_expr(self, e);
+        }
+        fn visit_type(&mut self, t: &syn::Type) {
+            self.out.push(format!("type:{}", type_detail(t)));
+            syn::visit::visit_type(self, t);
+        }
+        fn visit_pat(&mut self, p: &syn::Pat) {
+            self.out.push(format!(
+                "pat:{}|detail:{}",
+                pat_detail(p),
+                pat_shape_detail(p)
+            ));
+            syn::visit::visit_pat(self, p);
+        }
+    }
+    let mut v = V { out: Vec::new() };
+    syn::visit::Visit::visit_file(&mut v, &file);
+    Ok(v.out)
+}
+
+fn segs(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn member_detail(m: &syn::Member) -> (String, bool) {
+    match m {
+        syn::Member::Named(id) => (id.to_string(), true),
+        syn::Member::Unnamed(i) => (i.index.to_string(), false),
+    }
+}
+
+fn binop_detail(op: &syn::BinOp) -> &'static str {
+    use syn::BinOp::*;
+    match op {
+        Add(_) => "Add",
+        Sub(_) => "Sub",
+        Mul(_) => "Mul",
+        Div(_) => "Div",
+        Rem(_) => "Rem",
+        And(_) => "And",
+        Or(_) => "Or",
+        BitXor(_) => "BitXor",
+        BitAnd(_) => "BitAnd",
+        BitOr(_) => "BitOr",
+        Shl(_) => "Shl",
+        Shr(_) => "Shr",
+        Eq(_) => "Eq",
+        Lt(_) => "Lt",
+        Le(_) => "Le",
+        Ne(_) => "Ne",
+        Ge(_) => "Ge",
+        Gt(_) => "Gt",
+        AddAssign(_) => "AddAssign",
+        SubAssign(_) => "SubAssign",
+        MulAssign(_) => "MulAssign",
+        DivAssign(_) => "DivAssign",
+        RemAssign(_) => "RemAssign",
+        BitXorAssign(_) => "BitXorAssign",
+        BitAndAssign(_) => "BitAndAssign",
+        BitOrAssign(_) => "BitOrAssign",
+        ShlAssign(_) => "ShlAssign",
+        ShrAssign(_) => "ShrAssign",
+        _ => "Other",
+    }
+}
+
+fn unop_detail(op: &syn::UnOp) -> &'static str {
+    match op {
+        syn::UnOp::Deref(_) => "Deref",
+        syn::UnOp::Not(_) => "Not",
+        syn::UnOp::Neg(_) => "Neg",
+        _ => "Other",
+    }
+}
+
+fn macro_outcome_detail(mac: &syn::Macro) -> String {
+    if syn::parse2::<syn::Expr>(mac.tokens.clone()).is_ok() {
+        "MacroSingle".into()
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        format!("MacroList:{}", list.len())
+    } else {
+        "MacroNone".into()
+    }
+}
+
+fn expr_detail(e: &syn::Expr) -> String {
+    use syn::Expr as E;
+    match e {
+        E::MethodCall(mc) => {
+            format!("MethodCall:{}:{}", mc.method, mc.args.len())
+        }
+        E::Call(c) => format!("Call:{}", c.args.len()),
+        E::Field(f) => {
+            let (m, named) = member_detail(&f.member);
+            format!("Field:{m}:{named}")
+        }
+        E::Index(_) => "Index".into(),
+        E::Assign(_) => "Assign".into(),
+        E::Binary(b) => format!("Binary:{}", binop_detail(&b.op)),
+        E::If(i) => format!("If:{}", i.else_branch.is_some()),
+        E::Match(m) => format!("Match:{}", m.arms.len()),
+        E::While(_) => "While".into(),
+        E::ForLoop(_) => "ForLoop".into(),
+        E::Loop(_) => "Loop".into(),
+        E::Block(_) => "Block".into(),
+        E::Paren(_) => "Paren".into(),
+        E::Group(_) => "Group".into(),
+        E::Unary(u) => format!("Unary:{}", unop_detail(&u.op)),
+        E::Cast(_) => "Cast".into(),
+        E::Reference(_) => "Reference".into(),
+        E::Return(r) => format!("Return:{}", r.expr.is_some()),
+        E::Tuple(t) => format!("Tuple:{}", t.elems.len()),
+        E::Array(a) => format!("Array:{}", a.elems.len()),
+        E::Repeat(_) => "Repeat".into(),
+        E::Struct(s) => {
+            format!("Struct:{}:{}", s.fields.len(), s.rest.is_some())
+        }
+        E::Range(r) => format!(
+            "Range:{}:{}",
+            r.start.is_some(),
+            r.end.is_some()
+        ),
+        E::Let(_) => "Let".into(),
+        E::Macro(m) => format!(
+            "Macro:{}:{}",
+            last_segment(&m.mac.path),
+            macro_outcome_detail(&m.mac)
+        ),
+        E::Path(p) => {
+            format!("Path:{}:{}", segs(&p.path), p.qself.is_some())
+        }
+        E::Lit(l) => {
+            let kind = match &l.lit {
+                syn::Lit::Int(_) => "int",
+                syn::Lit::Bool(_) => "bool",
+                syn::Lit::Float(_) => "float",
+                syn::Lit::Str(_) => "str",
+                syn::Lit::Char(_) => "char",
+                syn::Lit::Byte(_) => "byte",
+                syn::Lit::ByteStr(_) => "byte-str",
+                syn::Lit::CStr(_) => "c-str",
+                syn::Lit::Verbatim(_) => "verbatim",
+                _ => "other",
+            };
+            format!(
+                "Lit:{kind}:{}",
+                quote::ToTokens::to_token_stream(&l.lit)
+            )
+        }
+        other => format!(
+            "Other:{}",
+            match other {
+                E::Async(_) => "async",
+                E::Await(_) => "await",
+                E::Break(_) => "break",
+                E::Closure(_) => "closure",
+                E::Const(_) => "const",
+                E::Continue(_) => "continue",
+                E::Infer(_) => "infer",
+                E::RawAddr(_) => "raw-addr",
+                E::Try(_) => "try",
+                E::TryBlock(_) => "try-block",
+                E::Unsafe(_) => "unsafe",
+                E::Verbatim(_) => "verbatim",
+                E::Yield(_) => "yield",
+                _ => "other",
+            }
+        ),
+    }
+}
+
+fn deriv_detail(e: &syn::Expr) -> String {
+    use syn::Expr as E;
+    match e {
+        E::Lit(l) => {
+            let (kind, text) = match &l.lit {
+                syn::Lit::Int(i) => ("int", i.to_string()),
+                syn::Lit::Bool(b) => (
+                    "bool",
+                    if b.value { "true" } else { "false" }.into(),
+                ),
+                syn::Lit::Float(f) => ("float", f.to_string()),
+                syn::Lit::Str(v) => ("str", v.value()),
+                syn::Lit::Char(c) => ("char", c.value().to_string()),
+                _ => ("other", String::new()),
+            };
+            format!("Lit:{kind}:{text}")
+        }
+        E::Path(p) => {
+            let seg = p.path.segments.iter().collect::<Vec<_>>();
+            let bits = seg.len() >= 2
+                && seg[seg.len() - 2].ident == "Bits"
+                && match &seg[seg.len() - 2].arguments {
+                    syn::PathArguments::AngleBracketed(ab) => {
+                        ab.args.iter().any(|a| {
+                            matches!(
+                                a,
+                                syn::GenericArgument::Const(_)
+                                    | syn::GenericArgument::Type(_)
+                            )
+                        })
+                    }
+                    _ => false,
+                };
+            format!("Path:{}:{bits}", segs(&p.path))
+        }
+        E::Field(f) => {
+            let (m, named) = member_detail(&f.member);
+            format!("Field:{m}:{named}")
+        }
+        E::MethodCall(mc) => {
+            let turbo = mc
+                .turbofish
+                .as_ref()
+                .map(|t| {
+                    t.args
+                        .iter()
+                        .filter(|a| {
+                            matches!(
+                                a,
+                                syn::GenericArgument::Const(_)
+                                    | syn::GenericArgument::Type(_)
+                            )
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            format!("MethodCall:{}:{turbo}", mc.method)
+        }
+        E::Call(c) => {
+            let turbo = match &*c.func {
+                E::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|seg| match &seg.arguments {
+                        syn::PathArguments::AngleBracketed(ab) => {
+                            Some(
+                                ab.args
+                                    .iter()
+                                    .filter(|a| {
+                                        matches!(
+                                            a,
+                                            syn::GenericArgument::Const(_)
+                                                | syn::GenericArgument::Type(_)
+                                        )
+                                    })
+                                    .count(),
+                            )
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            format!("Call:{turbo}")
+        }
+        E::Index(_) => "Index".into(),
+        E::Binary(b) => {
+            if matches!(
+                b.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::DivAssign(_)
+                    | syn::BinOp::RemAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ) {
+                "Assign".into()
+            } else {
+                format!("Binary:{}", binop_detail(&b.op))
+            }
+        }
+        E::Unary(u) => format!("Unary:{}", unop_detail(&u.op)),
+        E::Cast(c) => format!("Cast:{}", type_detail(&c.ty)),
+        E::Reference(_) => "Reference".into(),
+        E::Paren(_) => "Paren".into(),
+        E::Group(_) => "Group".into(),
+        E::Tuple(_) => "Tuple".into(),
+        E::Array(_) => "Array".into(),
+        E::Repeat(_) => "Repeat".into(),
+        E::Struct(s) => format!(
+            "Struct:Path:{}:{}:{}",
+            segs(&s.path),
+            match s.path.segments.last().map(|seg| &seg.arguments) {
+                Some(syn::PathArguments::AngleBracketed(ab)) => ab
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        syn::GenericArgument::Type(_) => "type",
+                        syn::GenericArgument::Const(_) => "const",
+                        _ => "other",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            },
+            s.rest.is_some()
+        ),
+        E::Range(r) => format!(
+            "Range:{}:{}",
+            r.start.is_some(),
+            r.end.is_some()
+        ),
+        E::If(i) => format!("If:{}", i.else_branch.is_some()),
+        E::Match(_) => "Match".into(),
+        E::Block(_) => "Block".into(),
+        E::Macro(m) => {
+            let outcome =
+                if syn::parse2::<syn::Expr>(m.mac.tokens.clone())
+                    .is_ok()
+                {
+                    "MacroSingle"
+                } else if syn::punctuated::Punctuated::<
+                    syn::Expr,
+                    syn::Token![,],
+                >::parse_terminated
+                .parse2(m.mac.tokens.clone())
+                .is_ok()
+                {
+                    "MacroList"
+                } else {
+                    "MacroNone"
+                };
+            format!("Macro:{}:{outcome}", last_segment(&m.mac.path))
+        }
+        E::Return(_) => "Return".into(),
+        E::Let(_) => "Let".into(),
+        E::While(_) => "While".into(),
+        E::ForLoop(_) => "ForLoop".into(),
+        E::Loop(_) => "Loop".into(),
+        E::Assign(_) => "Assign".into(),
+        other => format!(
+            "Other:{}",
+            match other {
+                E::Async(_) => "async",
+                E::Await(_) => "await",
+                E::Break(_) => "break",
+                E::Closure(_) => "closure",
+                E::Const(_) => "const",
+                E::Continue(_) => "continue",
+                E::Infer(_) => "infer",
+                E::Try(_) => "try",
+                E::TryBlock(_) => "try-block",
+                E::Unsafe(_) => "unsafe",
+                E::Verbatim(_) => "verbatim",
+                E::Yield(_) => "yield",
+                _ => "other",
+            }
+        ),
+    }
+}
+
+fn type_detail(t: &syn::Type) -> String {
+    use syn::Type as T;
+    match t {
+        T::Path(p) => {
+            let args = match p
+                .path
+                .segments
+                .last()
+                .map(|seg| &seg.arguments)
+            {
+                Some(syn::PathArguments::AngleBracketed(ab)) => ab
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        syn::GenericArgument::Type(_) => "type",
+                        syn::GenericArgument::Const(_) => "const",
+                        _ => "other",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            };
+            format!("Path:{}:{args}", segs(&p.path))
+        }
+        T::Array(_) => "Array".into(),
+        T::Tuple(t) => format!("Tuple:{}", t.elems.len()),
+        T::Reference(_) => "Reference".into(),
+        T::Paren(_) => "Paren".into(),
+        T::Group(_) => "Group".into(),
+        other => format!(
+            "Other:{}",
+            match other {
+                T::BareFn(_) => "bare-fn",
+                T::ImplTrait(_) => "impl-trait",
+                T::Infer(_) => "infer",
+                T::Macro(_) => "macro",
+                T::Never(_) => "never",
+                T::Ptr(_) => "ptr",
+                T::Slice(_) => "slice",
+                T::TraitObject(_) => "trait-object",
+                T::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+        ),
+    }
+}
+
+fn pat_detail(p: &syn::Pat) -> String {
+    use syn::Pat as P;
+    match p {
+        P::Ident(pi) => format!("PatIdent:{}", pi.ident),
+        P::Path(pp) => format!("PatPath:{}", segs(&pp.path)),
+        P::TupleStruct(ts) => {
+            format!("PatTupleStruct:{}", segs(&ts.path))
+        }
+        P::Struct(st) => format!("PatStruct:{}", segs(&st.path)),
+        P::Wild(_) => "PatWild".into(),
+        P::Or(_) => "PatOr".into(),
+        other => format!(
+            "PatOther:{}",
+            match other {
+                P::Const(_) => "const",
+                P::Lit(_) => "lit",
+                P::Macro(_) => "macro",
+                P::Range(_) => "range",
+                P::Reference(_) => "reference",
+                P::Rest(_) => "rest",
+                P::Slice(_) => "slice",
+                P::Tuple(_) => "tuple",
+                P::Type(_) => "type",
+                P::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+        ),
+    }
+}
+
+fn pat_shape_detail(p: &syn::Pat) -> String {
+    use syn::Pat as P;
+    match p {
+        P::Ident(pi) => format!("Ident:{}", pi.ident),
+        P::Wild(_) => "Wild".into(),
+        P::Tuple(t) => format!("Tuple:{}", t.elems.len()),
+        P::TupleStruct(ts) => format!(
+            "TupleStruct:{}:{}",
+            segs(&ts.path),
+            ts.elems.len()
+        ),
+        P::Struct(st) => format!(
+            "Struct:{}:{}",
+            segs(&st.path),
+            st.fields
+                .iter()
+                .map(|f| member_detail(&f.member).0)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        P::Or(o) => format!("Or:{}", o.cases.len()),
+        P::Paren(_) => "Paren".into(),
+        P::Reference(_) => "Reference".into(),
+        P::Type(_) => "Type".into(),
+        other => format!(
+            "Other:{}",
+            match other {
+                P::Const(_) => "const",
+                P::Lit(_) => "lit",
+                P::Macro(_) => "macro",
+                P::Path(_) => "path",
+                P::Range(_) => "range",
+                P::Rest(_) => "rest",
+                P::Slice(_) => "slice",
+                P::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+        ),
     }
 }

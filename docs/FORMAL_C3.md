@@ -1465,3 +1465,129 @@ SetAssocLruCL, TopPipelineCL), prove-only 3, z3-only
 4, harness-only 1, miter-refused 0,
 SV-emission-refused 0, encode-refused 0; total 60.
 Original tables unrewritten.
+## Unknown-5 decomposition addendum (2026-12-25)
+
+Attack on the remaining five Unknowns (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL,
+TopPipelineCL) under the lean slang script
+(`sby_config_slang_min`) and the obligation-simplified
+miter, any two independent engines at the original
+60 s/engine cap, harness `unknowns_c3_unknown5`
+(env-gated `RATCHET_FORMAL_UNK5=1`, targets/engines/
+depth/script/slice selectable; mutant = negated
+`corr_io` BMC-6).
+
+**Defect found and fixed: compound-operand SExt
+spelling.** MultiplierCL BMC-6 FAILed in 8.4 s
+(`corr_io` slice; corr_r/corr_rnext/auto_inv slices
+Unknown) under every script (lean slang, slang,
+flattened-opt). Counterexample: `Mulw` result --
+DUT sign-extends the low 32 product bits, the
+reference zero-extended. Root cause in
+`expr_to_sv`: SExt of a compound operand (a slice)
+replicated the shift-and-mask sign form
+`((s >> 31) & 1'b1)`, which is 32 bits wide in SV,
+so the replication made a 1024-bit concat whose
+truncation zero-filled the extension. The replicated
+form is now the 1-bit comparison
+`(((s >> hi) & 1'b1) == 1'b1)`, with a unit
+regression (`sext_compound_operand_replicates_one_bit`).
+Census: corpus `.sext` sites are MultiplierCL
+(slice, XLEN=64, exposed), SerDivCL (slice,
+WIDTH=32 corpus point, extension is a no-op),
+Booth/Saturating (simple-name operand, spelling
+already exact). No other counted verdict's reference
+spelling changes; C1/C2/C4/CRG read the AST, never
+the spelling. The FAIL was masked before by solver
+Unknown at cap, the same masking class as the
+signed-division spelling defect.
+
+**Verdicts after the fix** (prove-4 / BMC-6 /
+mutant, bitwuzla unless noted):
+
+| component | prove | BMC-6 | mutant |
+|---|---|---|---|
+| ExecuteCL | Unknown bitwuzla+boolector (depth 2 and 4) | Unknown | FAIL 1.7 s |
+| MultiplierCL | Unknown bitwuzla+boolector (depth 2 and 4) | Unknown | FAIL 7.8 s |
+| SeqPlruCL | Unknown | Unknown | Unknown (inconclusive) |
+| SetAssocLruCL | Unknown | Unknown | Unknown (inconclusive) |
+| TopPipelineCL | Unknown bitwuzla+boolector depth 4; depth-2 induction FAIL 32.2 s (history/invariant gap, BMC base passes) | PASS 12.0 s | FAIL 11.5 s |
+
+No FAIL divergence remains. ExecuteCL/MultiplierCL
+cones are solver-bound at both depths (64-bit
+multiply/CLMUL and execute datapath); SeqPlruCL/
+SetAssocLruCL were DUT-text elaboration-bound
+(3.0 MB / 5.4 MB DUT, 4.68 MB / 8.30 MB miter);
+re-measured on the merged SV-emitter-size tree
+(DUT 1.05 MB / 1.33 MB, miter 2.75 MB / 4.20 MB)
+prove-4/BMC-6 still Unknown bitwuzla+boolector,
+SetAssocLruCL mutant now FAILs 48.0 s, SeqPlruCL
+mutant still inconclusive -- now solver/frontend
+bound at cap, not text-size bound; TopPipelineCL contains ExecuteCL and needs
+a boundary invariant or the Execute cone to close.
+The unknowns harness `emit_dut` now mirrors the
+hierarchy-top emit (fetch all-Halt imem literal) so
+TopPipelineCL builds there.
+
+Coverage counts unchanged: proven 47, Unknown 5
+(ExecuteCL, MultiplierCL, SeqPlruCL, SetAssocLruCL,
+TopPipelineCL), prove-only 3, z3-only 4,
+harness-only 1, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+
+## Addendum 2026-12-25 (SV-emitter size)
+
+The separable follow-up named above landed in the SV
+emitter (`crates/ratchet-sv/src/lower.rs`), no formal
+encoder or harness change:
+
+- Sound-constant propagation: branch-local constants fold
+  inside their branch and merge out soundly (a constant
+  assigned under a guard never leaks past it); helper
+  parameters bound to sound-constant arguments, loop
+  counters in plain (no break/continue/return) unrolled
+  loops, and constant helper return values propagate as
+  literals. Done/brk/cont guards are omitted when no
+  return/break/continue has actually been lowered yet
+  (e.g. a constant-pruned early return), so constants flow
+  through the common guard shape.
+- Both-operands-constant binary/wrapping arithmetic folds
+  to a literal; a fold that would fault in CL (plain
+  overflow, div/rem by zero or MIN/-1, shift amount out
+  of range) is refused and the fault assertion is emitted
+  as before. Constant-index bounds assertions fold as
+  before, now reached via substituted literals.
+- Pure-helper CSE: identical calls at guard depth 0
+  within one inline invocation reuse the first call's
+  result var (both execute whenever the invocation does,
+  so its fault-assert temps execute under the same
+  conditions); constant-argument calls with a literal
+  result and no added assert temps or cost sites cache
+  per phase across invocations. Argument values are
+  pinned by local assignment epochs in the key.
+- Dead-temp elimination at assembly: emitter
+  temps/locals/flags no emitted line reads lose decl,
+  phase defaults, and simple assign lines, iterated to a
+  fixpoint. Assert temps are kept (sampling block reads
+  them); partial bit-select assigns count as reads.
+
+DUT SV size at corpus specializations, before -> after:
+
+| component | bytes before | bytes after | lines after |
+|---|---|---|---|
+| SeqPlruCL | 2,972,607 | 1,044,341 | 26,519 |
+| SetAssocLruCL | 5,417,359 | 1,315,103 | 34,451 |
+| PseudoLruCL | 1,314,502 | 382,734 | 10,301 |
+| TrueLruCL | 1,304,387 | 165,925 | 4,641 |
+| MultiplierCL | 426,030 | 254,926 | 4,985 |
+
+DUT-only elaboration (`read_slang`, hierarchy, flatten,
+`proc -noopt`, `memory -nomap`, `opt_clean`): SeqPlruCL
+39 s (was >60 s for the DUT text alone), SetAssocLruCL
+12 s. No verdict or count change in this addendum:
+SeqPlruCL and SetAssocLruCL stay Unknown until a counted
+miter leg runs at the original cap; that attack is the
+separate Unknown-5 stream. Counts unchanged: proven 47,
+Unknown 5, prove-only 3, z3-only 4, harness-only 1,
+miter-refused 0, SV-emission-refused 0; total 60.
+Original tables unrewritten.

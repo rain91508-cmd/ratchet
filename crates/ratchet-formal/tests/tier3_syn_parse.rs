@@ -434,3 +434,42 @@ impl S {
     assert_ne!(syn_expr_preorder(&paren).unwrap(), rustc_pre);
     println!("syn-parse precedence fixture exact; mutation controls detected");
 }
+
+
+/// Syn shape transcription differential: the encoder raw /
+/// derivation transcription detail of every expression, type,
+/// and pattern node in the corpus sources, against an
+/// independent re-derivation coded directly from syn nodes
+/// in syn_parse. A transcription variant/name/operator/
+/// literal/macro-outcome change on either side diverges by
+/// node. Mutation control: a single altered detail entry is
+/// detected.
+#[test]
+fn tier3_syn_transcription_differential() {
+    use ratchet_formal::syn_parse::expected_transcription_details;
+    use ratchet_formal::transcription_details;
+    let mut total = 0usize;
+    for name in FILES {
+        let src = source(name);
+        let got = transcription_details(&src).unwrap();
+        let want = expected_transcription_details(&src).unwrap();
+        assert_eq!(got.len(), want.len(), "{name}: node count");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "{name}: transcription node {i}");
+        }
+        total += got.len();
+    }
+    println!(
+        "syn transcription: {total} expr/type/pat nodes over \
+         {} files, 0 divergences",
+        FILES.len()
+    );
+    // Mutation control.
+    let src = "fn f(x: u8) -> u8 { let Some(y) = Some(x + 1) \
+               else { return 0 }; y }";
+    let got = transcription_details(src).unwrap();
+    let mut want = expected_transcription_details(src).unwrap();
+    assert_eq!(got, want);
+    want[0] = "expr:Mutated".into();
+    assert_ne!(got, want, "mutation must be detected");
+}

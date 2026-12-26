@@ -39,7 +39,9 @@
 //! caller's gate. Anything outside the subset is a named
 //! error, never a silent skip.
 
-use crate::contract::{lower_contract_expr, Contract, ContractCensus};
+use crate::contract::{
+    lower_contract_expr, lower_probe_expr, Contract, ContractCensus,
+};
 use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
 use crate::ts::{Env, TransitionSystem, Var};
@@ -404,6 +406,9 @@ pub struct ScannerDerivation {
     /// `all_helpers` arg names from these raw inputs, so
     /// signature shape transcription is checked, not trusted.
     pub raw_helper_sigs: Vec<RawHelperSig>,
+    /// Deduplicated local-binding events referenced by the
+    /// body/helper sites' snapshot provenance (by `seq`).
+    pub local_events: Vec<LocalEvent>,
 }
 
 /// Resolved value type, transcribed from the encoder `Ty`
@@ -444,6 +449,10 @@ pub struct RawEnumDef {
     pub name: String,
     pub params: Vec<(String, String)>,
     pub variants: Vec<(String, Vec<RawType>)>,
+    /// Named variant field names aligned with `variants`
+    /// payloads (`None` for tuple/unit payloads): pattern
+    /// bind projection re-derives from these.
+    pub variant_fields: Vec<Vec<Option<String>>>,
     pub type_defaults: Vec<Option<RawType>>,
     pub const_defaults: Vec<Option<RawExpr>>,
 }
@@ -778,6 +787,12 @@ pub struct BodyTySite {
     /// Local-variable type snapshot at the site (unmangled
     /// names): the environment value-type derivations read.
     pub locals: Vec<(String, TyRes)>,
+    /// Mangling prefix the snapshot was taken under, and the
+    /// dependency-closed local-binding events that produced
+    /// it: the Lean mirror replays the events (each origin
+    /// recomputed) and re-derives the snapshot exactly.
+    pub locals_prefix: String,
+    pub locals_provenance: Vec<usize>,
 }
 
 /// One helper-call argument as lowering classified it:
@@ -813,6 +828,10 @@ pub struct HelperTySite {
     pub coerce_resolved: Vec<Option<Option<TyRes>>>,
     /// Local-variable type snapshot at the call site.
     pub locals: Vec<(String, TyRes)>,
+    /// Snapshot prefix + dependency-closed binding events
+    /// (see `BodyTySite::locals_provenance`).
+    pub locals_prefix: String,
+    pub locals_provenance: Vec<usize>,
 }
 
 /// One raw helper signature input as transcribed from syn:
@@ -837,6 +856,96 @@ pub struct RawHelperSig {
     pub const_params: Vec<String>,
     pub inputs: Vec<RawHelperInput>,
     pub ret: Option<RawType>,
+}
+
+/// Detailed pattern shape for pattern-bind type projection:
+/// exactly the distinctions `pattern_match` / `bind_pattern`
+/// make when deriving a bound local's type from the
+/// scrutinee type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawPat {
+    Ident(String),
+    Wild,
+    Tuple(Vec<RawPat>),
+    TupleStruct { segments: Vec<String>, elems: Vec<RawPat> },
+    Struct { segments: Vec<String>, fields: Vec<(String, RawPat)> },
+    Or(Vec<RawPat>),
+    Paren(Box<RawPat>),
+    Reference(Box<RawPat>),
+    Type(Box<RawPat>),
+    Other(String),
+}
+
+/// How one local binding's type was derived. The Lean mirror
+/// recomputes the type from the origin inputs (declared type
+/// shape, value derivation tree, pattern projection against
+/// the scrutinee derivation, parameter coercion, previous
+/// binding) against the replayed snapshot at `deriv_prefix`;
+/// `Recorded` is the named fallback for a binding shape with
+/// no origin yet (counted in the scanner gate; the corpus
+/// must carry none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalOrigin {
+    FixedU64,
+    Declared {
+        ty: RawType,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Value {
+        deriv: ValueTyDeriv,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Pattern {
+        scrut: ValueTyDeriv,
+        pat: RawPat,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    IterElem {
+        deriv: ValueTyDeriv,
+        pat: RawPat,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Param {
+        arg: Option<ValueTyDeriv>,
+        param: Option<RawType>,
+        coerce: bool,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Previous,
+    PreviousKey(String),
+    ArrayUpgrade {
+        deriv: ValueTyDeriv,
+        len: usize,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Recorded,
+}
+
+/// One local-type binding event during lowering: a write to
+/// `local_tys[key]` (and, for a helper alias bind, the
+/// simultaneous `aliases[alias_key] = key`). A site's
+/// provenance is the dependency closure of the events that
+/// determine its snapshot entries, in sequence order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalEvent {
+    pub seq: usize,
+    pub prefix: String,
+    pub name: String,
+    pub key: String,
+    pub ty: TyRes,
+    pub origin: LocalOrigin,
+    pub alias_key: Option<String>,
 }
 
 /// Value-type derivation tree for one lowered expression
@@ -1501,7 +1610,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         (v.ident.to_string(), ts)
                     })
                     .collect();
-                let variant_fields = e
+                let variant_fields: Vec<Vec<Option<String>>> = e
                     .variants
                     .iter()
                     .map(|v| match &v.fields {
@@ -1540,6 +1649,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                             (v.ident.to_string(), ts)
                         })
                         .collect(),
+                    variant_fields: variant_fields.clone(),
                     type_defaults: td
                         .iter()
                         .map(|d| d.as_ref().map(raw_type))
@@ -2180,7 +2290,7 @@ fn infer_subst(
 
 // ---------- component parse ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum FieldKind {
     State { ty: Ty, poison: bool },
     Pending { payload: Ty, vis: Option<Vis>, family: Option<usize> },
@@ -2191,13 +2301,16 @@ enum FieldKind {
     Plain { ty: Option<Ty> },
     /// Probe field (probe layers): observation only, excluded
     /// from the transition system — no state variable, no
-    /// schedule touch, no property leaf. Referencing it in a
-    /// body/property is a named refusal (checked code may not
-    /// read probes; the macro/driver layers reject it first).
-    /// An `rw` probe (force/release Q7) is excluded likewise:
-    /// force is a testbench action, not modeled as an input;
-    /// proofs are stated under no-force (named exclusion).
-    Probe { ty: Ty, rw: bool },
+    /// schedule touch, no obligation. A read probe's
+    /// `expr = ...` additionally becomes a derived property
+    /// leaf (probe-in-assertion): contracts/SVA/evaluator may
+    /// read it, design code still may not (named refusal;
+    /// the macro/driver layers reject it first). An `rw`
+    /// probe (force/release Q7) has no derived leaf: force
+    /// is a testbench action, not modeled as an input;
+    /// proofs are stated under no-force (named exclusion),
+    /// and reading it in a contract/assertion refuses by name.
+    Probe { ty: Ty, rw: bool, layer: String, expr: Option<syn::Expr> },
     /// Ghost field (Tier 2 ghost state): formal-only history
     /// state. Encoded as extra boundary-state leaves with
     /// init from its default and updates only through
@@ -2305,6 +2418,14 @@ struct Component {
     renames: Vec<RawRename>,
 }
 
+/// One stripped probe field (see `Encoded::probe_layers`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeLayer {
+    pub field: String,
+    pub layer: String,
+    pub rw: bool,
+}
+
 pub struct Encoded {
     pub ts: TransitionSystem,
     pub invariant: Option<Prop>,
@@ -2327,6 +2448,26 @@ pub struct Encoded {
     /// Refinement/monitor binding excludes/refuses these by
     /// name; they are never design-observable.
     pub ghost_leaves: Vec<String>,
+    /// Probe layers stripped from the formal encoding:
+    /// every `#[probe(layer = "...")]` field by name, layer,
+    /// and rw flag. Probes contribute no state/input/output/
+    /// obligation (strip-asserted in tests: the transition
+    /// system is identical to the same component without
+    /// probes, modulo this ledger, the shape vocabulary, and
+    /// read-probe derived leaves in `probe_leaves`). The
+    /// layer name is the identity SV emission policy
+    /// (`ProbePolicy`) keys on; formal discharge is always
+    /// under strip + no-force.
+    pub probe_layers: Vec<ProbeLayer>,
+    /// Read-probe derived property leaves (probe-in-
+    /// assertion): leaf names in `ts.leaves` whose expression
+    /// is the probe `expr = ...` over boundary state (the
+    /// settled state at the cycle boundary; runtime trace
+    /// rows present the same snapshot). Native SVA/monitor
+    /// binding expands the expression inline over the bound
+    /// state leaves — the probe itself is not emitted to SV.
+    /// `rw` probes never appear here.
+    pub probe_leaves: Vec<String>,
     /// Tier 2 totality attribution: per-action fault
     /// predicates (every obligation class raised while
     /// lowering that action, including inlined helpers and
@@ -2397,6 +2538,16 @@ pub struct ActionFaults {
     /// encode time by name, so a total action's census is
     /// all-bounded by construction.
     pub loops: Vec<String>,
+    /// Loop-invariant assumption-cut head facts raised in
+    /// this action: `iter_cond => invariant` per annotated
+    /// loop iteration. These are NOT obligations and never
+    /// enter `ts.obligations` (C1/C3 discharge stays
+    /// uncut). Contract discharge may assert them as
+    /// assumptions in ensures / never-panics / variant
+    /// legs only after this action's `loop-invariant`
+    /// entry+preservation leg proves pair-required; an
+    /// unproven invariant assumes nothing.
+    pub loop_inv_cuts: Vec<Expr>,
 }
 
 /// One textual caller-field site (per family element when
@@ -2556,7 +2707,7 @@ fn parse_component(
                     let mut fs = Vec::new();
                     if let syn::Fields::Named(named) = &s.fields {
                         for f in &named.named {
-                            fs.push(parse_field(f, cfg, &subst, &world)?);
+                            fs.push(parse_field(f, cfg, &subst, &world, None)?);
                         }
                     } else {
                         return err("component must have named fields");
@@ -2944,7 +3095,7 @@ fn parse_hierarchy(
     let mut instances: Vec<(String, syn::Type)> = Vec::new();
     let mut top_raw_fields: Vec<RawFieldDecl> = Vec::new();
     for f in &named.named {
-        top_raw_fields.push(raw_field_decl(f, cfg, &Subst::default()));
+        top_raw_fields.push(raw_field_decl(f, cfg, &Subst::default(), None));
         let name = f.ident.as_ref().unwrap().to_string();
         if ty_text(&f.ty).contains("CompHandle") {
             let (outer, tys, _) = generic_parts(&f.ty)
@@ -2960,7 +3111,7 @@ fn parse_hierarchy(
                 .clone();
             instances.push((name, inner));
         } else {
-            fields.push(parse_field(f, cfg, &Subst::default(), world)?);
+            fields.push(parse_field(f, cfg, &Subst::default(), world, None)?);
         }
     }
     // Top methods (once blocks, plain construct).
@@ -2998,7 +3149,9 @@ fn parse_hierarchy(
                     "subcomponent {inst} field {fname}: nested hierarchy (named refusal; one flattening level in C2)"
                 ));
             }
-            let mut field = parse_field(f, cfg, &subst, world)?;
+            let config_alias = format!("{inst}__{fname}");
+            let mut field =
+                parse_field(f, cfg, &subst, world, Some(&config_alias))?;
             rename.insert(fname.clone(), format!("{inst}__{fname}"));
             field.name = format!("{inst}__{fname}");
             field.raw.name = field.name.clone();
@@ -3294,14 +3447,17 @@ fn parse_field(
     cfg: &EncodeConfig,
     subst: &Subst,
     world: &World,
+    config_alias: Option<&str>,
 ) -> EncResult<Field> {
     let name = f.ident.as_ref().unwrap().to_string();
-    let raw = raw_field_decl(f, cfg, subst);
+    let raw = raw_field_decl(f, cfg, subst, config_alias);
     let mut class = "plain";
     let mut vis = None;
     let mut default = None;
     let mut uninit = false;
     let mut probe_rw = false;
+    let mut probe_layer: Option<String> = None;
+    let mut probe_expr: Option<syn::Expr> = None;
     for a in &f.attrs {
         match attr_name(a).as_str() {
             "state" => {
@@ -3357,6 +3513,64 @@ fn parse_field(
                     probe_rw = l.tokens.clone().into_iter().any(|t| {
                         matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "rw")
                     });
+                    // layer = "..." : flat layer name (Q9),
+                    // the identity SV policy keys on.
+                    let toks: Vec<_> =
+                        l.tokens.clone().into_iter().collect();
+                    for w in toks.windows(3) {
+                        if let (
+                            proc_macro2::TokenTree::Ident(i),
+                            proc_macro2::TokenTree::Punct(eq),
+                            proc_macro2::TokenTree::Literal(lit),
+                        ) = (&w[0], &w[1], &w[2])
+                        {
+                            if i == "layer" && eq.as_char() == '=' {
+                                let text = lit.to_string();
+                                probe_layer = Some(
+                                    text.trim_matches('"').to_string(),
+                                );
+                            }
+                        }
+                    }
+                    // expr = ... / target = ... : top-level
+                    // comma split (the expression may contain
+                    // commas inside groups); the segment after
+                    // `expr =`/`target =` parses as syn::Expr.
+                    let mut segs: Vec<Vec<proc_macro2::TokenTree>> =
+                        vec![Vec::new()];
+                    for t in &toks {
+                        if matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')
+                        {
+                            segs.push(Vec::new());
+                        } else {
+                            segs.last_mut().unwrap().push(t.clone());
+                        }
+                    }
+                    for seg in &segs {
+                        if seg.len() > 2 {
+                            if let (
+                                proc_macro2::TokenTree::Ident(i),
+                                proc_macro2::TokenTree::Punct(eq),
+                            ) = (&seg[0], &seg[1])
+                            {
+                                if (i == "expr" || i == "target")
+                                    && eq.as_char() == '='
+                                {
+                                    let rhs: proc_macro2::TokenStream =
+                                        seg[2..].iter().cloned().collect();
+                                    probe_expr = Some(
+                                        syn::parse2::<syn::Expr>(rhs).map_err(
+                                            |e| {
+                                                format!(
+                                                    "field {name} probe expr: {e}"
+                                                )
+                                            },
+                                        )?,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -3423,9 +3637,30 @@ fn parse_field(
                 return err(format!("field {name}: expected Probe<T>, got {outer}"));
             }
             let inner = tys.first().ok_or("Probe without type argument")?;
+            let layer = probe_layer.ok_or_else(|| {
+                format!(
+                    "field {name}: #[probe] requires layer = \"...\" (flat layer name, probe layers Q9; named refusal)"
+                )
+            })?;
+            if layer.is_empty()
+                || !layer.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+                })
+            {
+                return err(format!(
+                    "field {name}: probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; probe layers Q9; named refusal)"
+                ));
+            }
+            if !probe_rw && probe_expr.is_none() {
+                return err(format!(
+                    "field {name}: read #[probe] requires expr = ... (computed probe; named refusal)"
+                ));
+            }
             FieldKind::Probe {
                 ty: resolve_ty(inner, cfg, subst, world)?,
                 rw: probe_rw,
+                layer,
+                expr: probe_expr,
             }
         }
         _ => {
@@ -3437,7 +3672,10 @@ fn parse_field(
                     "field {name}: subcomponent handle (hierarchy/composition is C2; named refusal)"
                 ));
             }
-            if cfg.config_values.contains_key(&name) {
+            if cfg.config_values.contains_key(&name)
+                || config_alias
+                    .is_some_and(|alias| cfg.config_values.contains_key(alias))
+            {
                 FieldKind::Plain {
                     ty: Some(resolve_ty(&f.ty, cfg, subst, world)?),
                 }
@@ -4940,10 +5178,17 @@ fn raw_field_decl(
     f: &syn::Field,
     cfg: &EncodeConfig,
     subst: &Subst,
+    config_alias: Option<&str>,
 ) -> RawFieldDecl {
     let name = f.ident.as_ref().unwrap().to_string();
     RawFieldDecl {
-        config_value: cfg.config_values.contains_key(&name),
+        // A hierarchy plain field may be specialized by its
+        // flattened instance name (`leaf__base`) as well as
+        // the shared unqualified name (`base`); either makes
+        // the raw declaration config-specialized.
+        config_value: cfg.config_values.contains_key(&name)
+            || config_alias
+                .is_some_and(|alias| cfg.config_values.contains_key(alias)),
         field_len: cfg.field_lens.get(&name).copied(),
         subst_consts: subst
             .consts
@@ -5024,6 +5269,71 @@ fn raw_pat(pat: &syn::Pat) -> RawExpr {
                 syn::Pat::Slice(_) => "slice",
                 syn::Pat::Tuple(_) => "tuple",
                 syn::Pat::Type(_) => "type",
+                syn::Pat::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+/// Detailed pattern transcription for bind projection.
+fn raw_pat_detail(pat: &syn::Pat) -> RawPat {
+    let segs = |path: &syn::Path| {
+        path.segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect::<Vec<String>>()
+    };
+    match pat {
+        syn::Pat::Ident(pi) => RawPat::Ident(pi.ident.to_string()),
+        syn::Pat::Wild(_) => RawPat::Wild,
+        syn::Pat::Tuple(t) => {
+            RawPat::Tuple(t.elems.iter().map(raw_pat_detail).collect())
+        }
+        syn::Pat::TupleStruct(ts) => RawPat::TupleStruct {
+            segments: segs(&ts.path),
+            elems: ts.elems.iter().map(raw_pat_detail).collect(),
+        },
+        syn::Pat::Struct(st) => RawPat::Struct {
+            segments: segs(&st.path),
+            fields: st
+                .fields
+                .iter()
+                .map(|f| {
+                    (
+                        match &f.member {
+                            syn::Member::Named(id) => id.to_string(),
+                            syn::Member::Unnamed(i) => {
+                                i.index.to_string()
+                            }
+                        },
+                        raw_pat_detail(&f.pat),
+                    )
+                })
+                .collect(),
+        },
+        syn::Pat::Or(o) => {
+            RawPat::Or(o.cases.iter().map(raw_pat_detail).collect())
+        }
+        syn::Pat::Paren(p) => {
+            RawPat::Paren(Box::new(raw_pat_detail(&p.pat)))
+        }
+        syn::Pat::Reference(r) => {
+            RawPat::Reference(Box::new(raw_pat_detail(&r.pat)))
+        }
+        syn::Pat::Type(t) => {
+            RawPat::Type(Box::new(raw_pat_detail(&t.pat)))
+        }
+        other => RawPat::Other(
+            match other {
+                syn::Pat::Const(_) => "const",
+                syn::Pat::Lit(_) => "lit",
+                syn::Pat::Macro(_) => "macro",
+                syn::Pat::Path(_) => "path",
+                syn::Pat::Range(_) => "range",
+                syn::Pat::Rest(_) => "rest",
+                syn::Pat::Slice(_) => "slice",
                 syn::Pat::Verbatim(_) => "verbatim",
                 _ => "other",
             }
@@ -6077,6 +6387,7 @@ struct Lower<'a> {
     action_faults: BTreeMap<String, Vec<(String, Expr)>>,
     action_call_constraints: BTreeMap<String, Vec<Expr>>,
     action_loops: BTreeMap<String, Vec<String>>,
+    action_loop_inv_cuts: BTreeMap<String, Vec<Expr>>,
     /// `#[total]` methods whose bodies are currently
     /// lowering (the action itself, plus any bound callee
     /// or variant-marked helper inlined into it): an
@@ -6089,6 +6400,12 @@ struct Lower<'a> {
     /// Lean re-derivation (deduplicated on record).
     body_sites: Vec<BodyTySite>,
     helper_sites: Vec<HelperTySite>,
+    /// Append-only local-binding event log (snapshot
+    /// provenance; sites carry the dependency closure).
+    local_events: Vec<LocalEvent>,
+    /// RHS derivation of the assignment currently lowering
+    /// (array-element type upgrade origin).
+    assign_deriv: Option<(ValueTyDeriv, String, Subst)>,
 }
 
 impl<'a> Lower<'a> {
@@ -6141,6 +6458,284 @@ impl<'a> Lower<'a> {
         out
     }
 
+    fn record_local_event(
+        &mut self,
+        name: &str,
+        key: String,
+        ty: &Ty,
+        origin: LocalOrigin,
+        alias_key: Option<String>,
+    ) {
+        let seq = self.local_events.len();
+        self.local_events.push(LocalEvent {
+            seq,
+            prefix: self.prefix.clone(),
+            name: name.to_string(),
+            key,
+            ty: ty_res(ty),
+            origin,
+            alias_key,
+        });
+    }
+
+    fn value_origin(&self, e: &syn::Expr) -> LocalOrigin {
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&self.subst);
+        LocalOrigin::Value {
+            deriv: value_deriv(e),
+            deriv_prefix: self.prefix.clone(),
+            subst_types,
+            subst_consts,
+        }
+    }
+
+    fn pattern_origin(
+        &self,
+        scrut: &syn::Expr,
+        pat: &syn::Pat,
+    ) -> LocalOrigin {
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&self.subst);
+        LocalOrigin::Pattern {
+            scrut: value_deriv(scrut),
+            pat: raw_pat_detail(pat),
+            deriv_prefix: self.prefix.clone(),
+            subst_types,
+            subst_consts,
+        }
+    }
+
+    fn declared_origin(&self, ty: &RawType) -> LocalOrigin {
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&self.subst);
+        LocalOrigin::Declared {
+            ty: ty.clone(),
+            subst_types,
+            subst_consts,
+        }
+    }
+
+    /// Dependency-closed provenance for the current snapshot:
+    /// the determining binding event of every snapshot entry
+    /// (alias override included), plus recursively the events
+    /// determining every local an origin derivation reads.
+    /// Selection is by last write before the site; an origin
+    /// whose recomputed type disagrees with the snapshot
+    /// entry fails the Lean replay, so a mis-selected event
+    /// cannot silently mint a snapshot type.
+    fn locals_provenance(
+        &self,
+        snapshot: &[(String, TyRes)],
+    ) -> Vec<usize> {
+        fn deriv_refs(d: &ValueTyDeriv, out: &mut Vec<String>) {
+            use ValueTyDeriv as D;
+            match d {
+                D::Path { segments, .. } => {
+                    if segments.len() == 1 {
+                        out.push(segments[0].clone());
+                    }
+                }
+                D::Field { base, .. } => deriv_refs(base, out),
+                D::MethodCall { receiver, args, .. } => {
+                    deriv_refs(receiver, out);
+                    deriv_refs(args, out);
+                }
+                D::Call { func, args, .. } => {
+                    deriv_refs(func, out);
+                    deriv_refs(args, out);
+                }
+                D::Index { base, index } => {
+                    deriv_refs(base, out);
+                    deriv_refs(index, out);
+                }
+                D::Binary { left, right, .. } => {
+                    deriv_refs(left, out);
+                    deriv_refs(right, out);
+                }
+                D::Unary { expr, .. }
+                | D::Cast { expr, .. }
+                | D::Reference(expr)
+                | D::Paren(expr)
+                | D::Group(expr)
+                | D::Tuple(expr)
+                | D::Array(expr)
+                | D::Block(expr)
+                | D::StmtExpr(expr)
+                | D::Let(expr)
+                | D::MacroSingle(expr)
+                | D::MacroList(expr) => deriv_refs(expr, out),
+                D::Repeat { expr, .. } => deriv_refs(expr, out),
+                D::Struct { fields, rest, .. } => {
+                    deriv_refs(fields, out);
+                    if let Some(r) = rest {
+                        deriv_refs(r, out);
+                    }
+                }
+                D::StructField { expr, .. } => {
+                    deriv_refs(expr, out)
+                }
+                D::Range { start, end } => {
+                    if let Some(e) = start {
+                        deriv_refs(e, out);
+                    }
+                    if let Some(e) = end {
+                        deriv_refs(e, out);
+                    }
+                }
+                D::If { then_block, else_branch } => {
+                    deriv_refs(then_block, out);
+                    if let Some(e) = else_branch {
+                        deriv_refs(e, out);
+                    }
+                }
+                D::Match { arms } => deriv_refs(arms, out),
+                D::Arm { body } => deriv_refs(body, out),
+                D::StmtMacro { outcome, .. }
+                | D::Macro { outcome, .. } => {
+                    deriv_refs(outcome, out)
+                }
+                D::Cons(h, t) => {
+                    deriv_refs(h, out);
+                    deriv_refs(t, out);
+                }
+                _ => {}
+            }
+        }
+        // Last event writing local_tys[key] before `before`.
+        let last_write = |key: &str, before: usize| {
+            self.local_events[..before]
+                .iter()
+                .rev()
+                .find(|e| e.key == key)
+                .map(|e| e.seq)
+        };
+        // Last alias event binding aliases[alias_key].
+        let last_alias = |alias_key: &str, before: usize| {
+            self.local_events[..before]
+                .iter()
+                .rev()
+                .find(|e| e.alias_key.as_deref() == Some(alias_key))
+                .map(|e| e.seq)
+        };
+        let mut selected: std::collections::BTreeSet<usize> =
+            std::collections::BTreeSet::new();
+        // Worklist of (prefix, name, before): snapshot entry
+        // determination at a point in the log.
+        let mut work: Vec<(String, String, usize)> = snapshot
+            .iter()
+            .map(|(n, _)| {
+                (self.prefix.clone(), n.clone(), self.local_events.len())
+            })
+            .collect();
+        let mut seen: std::collections::BTreeSet<(String, String, usize)> =
+            std::collections::BTreeSet::new();
+        while let Some((prefix, name, before)) = work.pop() {
+            if !seen.insert((prefix.clone(), name.clone(), before)) {
+                continue;
+            }
+            let key = format!("{prefix}{name}");
+            let mut deps: Vec<usize> = Vec::new();
+            if let Some(seq) = last_write(&key, before) {
+                deps.push(seq);
+            }
+            if let Some(seq) = last_alias(&key, before) {
+                // Alias override reads the target's current
+                // type: the alias event is itself the last
+                // write to the target only if nothing wrote
+                // the target since.
+                let target = self.local_events[seq].key.clone();
+                deps.push(seq);
+                if let Some(tseq) = last_write(&target, before) {
+                    deps.push(tseq);
+                }
+            }
+            for seq in deps {
+                if !selected.insert(seq) {
+                    continue;
+                }
+                let ev = &self.local_events[seq];
+                let mut refs: Vec<(String, String)> = Vec::new();
+                match &ev.origin {
+                    LocalOrigin::Value { deriv, deriv_prefix, .. }
+                    | LocalOrigin::ArrayUpgrade {
+                        deriv,
+                        deriv_prefix,
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        deriv_refs(deriv, &mut names);
+                        refs.extend(
+                            names
+                                .into_iter()
+                                .map(|n| (deriv_prefix.clone(), n)),
+                        );
+                    }
+                    LocalOrigin::Pattern {
+                        scrut,
+                        deriv_prefix,
+                        ..
+                    }
+                    | LocalOrigin::IterElem {
+                        deriv: scrut,
+                        deriv_prefix,
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        deriv_refs(scrut, &mut names);
+                        refs.extend(
+                            names
+                                .into_iter()
+                                .map(|n| (deriv_prefix.clone(), n)),
+                        );
+                    }
+                    LocalOrigin::Param {
+                        arg: Some(deriv),
+                        deriv_prefix,
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        deriv_refs(deriv, &mut names);
+                        refs.extend(
+                            names
+                                .into_iter()
+                                .map(|n| (deriv_prefix.clone(), n)),
+                        );
+                    }
+                    LocalOrigin::Previous => {
+                        if let Some(pseq) =
+                            last_write(&ev.key.clone(), seq)
+                        {
+                            // Re-queue through the entry path:
+                            // the previous write determines the
+                            // same key under its own prefix.
+                            let pev = &self.local_events[pseq];
+                            work.push((
+                                pev.prefix.clone(),
+                                pev.name.clone(),
+                                seq,
+                            ));
+                        }
+                    }
+                    LocalOrigin::PreviousKey(k) => {
+                        if let Some(pseq) = last_write(k, seq) {
+                            let pev = &self.local_events[pseq];
+                            work.push((
+                                pev.prefix.clone(),
+                                pev.name.clone(),
+                                seq,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                for (p, n) in refs {
+                    work.push((p, n, seq));
+                }
+            }
+        }
+        selected.into_iter().collect()
+    }
+
     fn record_body_site(
         &mut self,
         kind: &str,
@@ -6150,6 +6745,7 @@ impl<'a> Lower<'a> {
         infer: Option<BodyInfer>,
     ) {
         let (subst_types, subst_consts) = Self::subst_snapshot(subst);
+        let locals = self.locals_snapshot();
         let site = BodyTySite {
             kind: kind.into(),
             ty: raw_type(ty),
@@ -6157,15 +6753,36 @@ impl<'a> Lower<'a> {
             subst_consts,
             resolved: resolved.map(ty_res),
             infer,
-            locals: self.locals_snapshot(),
+            locals_provenance: self.locals_provenance(&locals),
+            locals_prefix: self.prefix.clone(),
+            locals,
         };
-        if !self.body_sites.contains(&site) {
+        if !self.body_sites.iter().any(|s| {
+            s.kind == site.kind
+                && s.ty == site.ty
+                && s.subst_types == site.subst_types
+                && s.subst_consts == site.subst_consts
+                && s.resolved == site.resolved
+                && s.infer == site.infer
+                && s.locals == site.locals
+        }) {
             self.body_sites.push(site);
         }
     }
 
     fn record_helper_site(&mut self, site: HelperTySite) {
-        if !self.helper_sites.contains(&site) {
+        if !self.helper_sites.iter().any(|s| {
+            s.name == site.name
+                && s.params == site.params
+                && s.ret == site.ret
+                && s.args == site.args
+                && s.turbo_consts == site.turbo_consts
+                && s.subst_types == site.subst_types
+                && s.subst_consts == site.subst_consts
+                && s.ret_resolved == site.ret_resolved
+                && s.coerce_resolved == site.coerce_resolved
+                && s.locals == site.locals
+        }) {
             self.helper_sites.push(site);
         }
     }
@@ -6376,6 +6993,132 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+
+    /// Leading `loop_invariant!(pred);` statements of a loop
+    /// body: returns predicates and the body with them
+    /// stripped. A loop_invariant anywhere else reaches
+    /// macro_expr and refuses by name.
+    fn loop_invariant_preds(
+        body: &syn::Block,
+    ) -> (Vec<syn::Expr>, syn::Block) {
+        let mut preds = Vec::new();
+        let mut stmts = Vec::new();
+        let mut leading = true;
+        for stmt in &body.stmts {
+            let mac = match stmt {
+                syn::Stmt::Macro(m) => Some(&m.mac),
+                syn::Stmt::Expr(syn::Expr::Macro(m), _) => Some(&m.mac),
+                _ => None,
+            };
+            let is_inv = mac.is_some_and(|mac| {
+                mac.path.segments.last().is_some_and(|s| s.ident == "loop_invariant")
+            });
+            if leading && is_inv {
+                if let Ok(e) = syn::parse2::<syn::Expr>(mac.unwrap().tokens.clone()) {
+                    preds.push(e);
+                } else {
+                    // Keep malformed form for named refusal below.
+                    preds.push(syn::parse_quote!(loop_invariant_malformed));
+                }
+            } else {
+                leading = false;
+                stmts.push(stmt.clone());
+            }
+        }
+        (preds, syn::Block { brace_token: body.brace_token, stmts })
+    }
+
+    fn eval_loop_invariant(
+        &mut self,
+        pred: &syn::Expr,
+        cond: &Expr,
+    ) -> EncResult<Expr> {
+        if matches!(pred, syn::Expr::Path(p) if p.path.is_ident("loop_invariant_malformed")) {
+            return err("loop_invariant!(..) argument does not parse as a bool predicate (named refusal)".to_string());
+        }
+        let saved = self.suppress_obligations;
+        self.suppress_obligations = true;
+        let v = self.expr(pred, cond);
+        self.suppress_obligations = saved;
+        let v = v.map_err(|e| format!(
+            "loop_invariant!({}) does not evaluate in this loop's environment: {e} (named refusal)",
+            quote::ToTokens::to_token_stream(pred)))?;
+        match v.ty {
+            Ty::Bool => Ok(v.expr()),
+            other => err(format!(
+                "loop_invariant!({}) must be bool, got {} (named refusal)",
+                quote::ToTokens::to_token_stream(pred), other.describe())),
+        }
+    }
+
+    /// Entry (first iteration) + preservation obligations
+    /// for leading loop invariants. `before` evaluated at
+    /// loop head; call after body lowering for preservation.
+    fn loop_invariant_entry(
+        &mut self,
+        preds: &[syn::Expr],
+        iter_cond: &Expr,
+        first: bool,
+    ) -> EncResult<Vec<Expr>> {
+        let mut befores = Vec::new();
+        for pred in preds {
+            let before = self.eval_loop_invariant(pred, iter_cond)?;
+            // Assumption-cut head fact for this iteration.
+            // Recorded per action, assumed nowhere in the
+            // encoding itself: contract discharge asserts it
+            // only after the entry+preservation leg below
+            // proves pair-required (see ActionFaults).
+            if !self.fault_action.is_empty() && !self.suppress_obligations {
+                let cut = Expr::implies(iter_cond.clone(), before.clone());
+                if !matches!(cut, Expr::Bool(true)) {
+                    self.shape("loop-invariant-cut");
+                    let cuts = self
+                        .action_loop_inv_cuts
+                        .entry(self.fault_action.clone())
+                        .or_default();
+                    if !cuts.contains(&cut) {
+                        cuts.push(cut);
+                    }
+                }
+            }
+            if first {
+                self.shape("loop-invariant");
+                self.oblig("loop-invariant", iter_cond, before.clone().not());
+            }
+            befores.push(before);
+        }
+        Ok(befores)
+    }
+
+    fn loop_invariant_preserve(
+        &mut self,
+        preds: &[syn::Expr],
+        befores: &[Expr],
+        iter_cond: &Expr,
+    ) -> EncResult<()> {
+        if preds.is_empty() { return Ok(()); }
+        let (brk, _) = self.loop_flags.last().cloned()
+            .unwrap_or((Expr::Bool(false), Expr::Bool(false)));
+        for (pred, before) in preds.iter().zip(befores) {
+            let after = self.eval_loop_invariant(pred, iter_cond)?;
+            let violation = Expr::and(vec![
+                before.clone(), brk.clone().not(),
+                self.returned.clone().not(), after.not(),
+            ]);
+            self.shape("loop-invariant");
+            self.oblig("loop-invariant", iter_cond, violation);
+        }
+        Ok(())
+    }
+
+    fn record_loop_invariants(&mut self, preds: &[syn::Expr], what: &str) {
+        for pred in preds {
+            self.record_loop(format!(
+                "invariant: {what} loop_invariant!({}) (entry + preservation obligation; assumption cut gated on proof)",
+                quote::ToTokens::to_token_stream(pred)));
+        }
+    }
+
     fn field(&self, name: &str) -> EncResult<&'a Field> {
         self.comp
             .fields
@@ -6423,8 +7166,21 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn define_local(&mut self, name: &str, val: Val, cond: &Expr) {
+    fn define_local_origin(
+        &mut self,
+        name: &str,
+        val: Val,
+        cond: &Expr,
+        origin: LocalOrigin,
+    ) {
         let mangled = self.mangle(name);
+        self.record_local_event(
+            name,
+            mangled.clone(),
+            &val.ty,
+            origin,
+            None,
+        );
         self.local_tys.insert(mangled.clone(), val.ty.clone());
         self.set_concrete(&mangled, &val, cond);
         self.write_leaves(&mangled, &val, cond);
@@ -7090,7 +7846,7 @@ impl<'a> Lower<'a> {
                 Expr::bv(elem.unwrap_or(0) as u128, 64),
             );
             self.params.insert(self.mangle(fp));
-            self.define_local(fp, v, cond);
+            self.define_local_origin(fp, v, cond, LocalOrigin::FixedU64);
         }
         let result = (|| -> EncResult<Val> {
             let legality = self.callee_legality(&m, elem)?;
@@ -7122,7 +7878,19 @@ impl<'a> Lower<'a> {
                     };
                     if let (Some((name, _)), Some(v)) = (m.args.first(), arg) {
                         self.params.insert(self.mangle(name));
-                        self.define_local(name, v, &exec_cond);
+                        let raw = m.sig_arg_tys
+                            .get(usize::from(m.family_param.is_some()))
+                            .cloned();
+                        let origin = match &raw {
+                            Some(t) => self.declared_origin(t),
+                            None => LocalOrigin::Recorded,
+                        };
+                        self.define_local_origin(
+                            name,
+                            v,
+                            &exec_cond,
+                            origin,
+                        );
                     }
                     self.returned = Expr::Bool(false);
                     self.ret_ty = m.ret.clone();
@@ -9211,6 +9979,10 @@ impl<'a> Lower<'a> {
             // obligations (overflow/div-zero) ride the usual
             // classes, since the simulator evaluates the same
             // expression concretely.
+            "loop_invariant" => err(
+                "loop_invariant!(..) is only legal as a leading statement of a loop body (named refusal)"
+                    .to_string(),
+            ),
             "ghost" => {
                 self.shape("ghost-update");
                 let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
@@ -9586,8 +10358,14 @@ impl<'a> Lower<'a> {
                 remaining.clone(),
                 pc.clone(),
             ]);
+            let origin = self.pattern_origin(&m.expr, &arm.pat);
             for (name, v) in binds {
-                self.define_local(&name, v, &arm_cond);
+                self.define_local_origin(
+                    &name,
+                    v,
+                    &arm_cond,
+                    origin.clone(),
+                );
             }
             let mut effective = pc.clone();
             if let Some((_, guard)) = &arm.guard {
@@ -9623,8 +10401,14 @@ impl<'a> Lower<'a> {
         let v = self.expr(&l.expr, cond)?;
         let (pc, binds) = self.pattern_match(&l.pat, &v)?;
         let then_cond = Expr::and(vec![cond.clone(), pc.clone()]);
+        let origin = self.pattern_origin(&l.expr, &l.pat);
         for (name, bv) in binds {
-            self.define_local(&name, bv, &then_cond);
+            self.define_local_origin(
+                &name,
+                bv,
+                &then_cond,
+                origin.clone(),
+            );
         }
         let then_v = self.block_value(&i.then_branch, &then_cond)?;
         let else_v = match &i.else_branch {
@@ -10389,9 +11173,12 @@ impl<'a> Lower<'a> {
                     action_faults: BTreeMap::new(),
                     action_call_constraints: BTreeMap::new(),
                     action_loops: BTreeMap::new(),
+                    action_loop_inv_cuts: BTreeMap::new(),
                     total_context: Vec::new(),
                     body_sites: Vec::new(),
                     helper_sites: Vec::new(),
+                    local_events: Vec::new(),
+                    assign_deriv: None,
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -10610,7 +11397,15 @@ impl<'a> Lower<'a> {
                 if let Some(fdef) = self.world.find_fn(other).cloned() {
                     let arg_exprs: Vec<syn::Expr> =
                         mc.args.iter().cloned().collect();
-                    return self.call_helper(&fdef, &arg_exprs, Some(base), cond, None);
+                    let self_origin = self.value_origin(&mc.receiver);
+                    return self.call_helper(
+                        &fdef,
+                        &arg_exprs,
+                        Some(base),
+                        Some(self_origin),
+                        cond,
+                        None,
+                    );
                 }
                 err(format!(
                     "method call {other} on {} outside formal subset (named refusal)",
@@ -10765,7 +11560,7 @@ impl<'a> Lower<'a> {
         }
         // Free helper (pure::f or f).
         if let Some(fdef) = self.world.find_fn(&last).cloned() {
-            return self.call_helper(&fdef, &arg_exprs, None, cond, turbo);
+            return self.call_helper(&fdef, &arg_exprs, None, None, cond, turbo);
         }
         err(format!(
             "call to {last} outside formal subset (named refusal)"
@@ -10783,7 +11578,9 @@ impl<'a> Lower<'a> {
             return err("helper inlining depth exceeded (recursive helper outside formal subset)");
         }
         let mut arg_vals = Vec::new();
+        let mut arg_origins = Vec::new();
         for a in arg_exprs {
+            arg_origins.push(self.value_origin(a));
             arg_vals.push(self.expr(a, cond)?);
         }
         self.call_counter += 1;
@@ -10792,9 +11589,11 @@ impl<'a> Lower<'a> {
         let saved_ret = self.ret_val.take();
         let saved_ret_ty = self.ret_ty.clone();
         self.prefix = format!("__h{}_", self.call_counter);
-        for ((name, _), v) in m.args.iter().zip(arg_vals) {
+        for (((name, _), v), origin) in
+            m.args.iter().zip(arg_vals).zip(arg_origins)
+        {
             self.params.insert(self.mangle(name));
-            self.define_local(name, v, cond);
+            self.define_local_origin(name, v, cond, origin);
         }
         self.returned = Expr::Bool(false);
         self.ret_ty = m.ret.clone();
@@ -10834,6 +11633,7 @@ impl<'a> Lower<'a> {
         fdef: &FnDef,
         arg_exprs: &[syn::Expr],
         self_val: Option<Val>,
+        self_origin: Option<LocalOrigin>,
         cond: &Expr,
         turbo: Option<Vec<i64>>,
     ) -> EncResult<Val> {
@@ -10843,8 +11643,8 @@ impl<'a> Lower<'a> {
         }
         // Evaluate args; &mut place args become aliases.
         enum ArgBind {
-            Val(Val),
-            Alias(String, Ty),
+            Val(Val, ValueTyDeriv),
+            Alias(String, Ty, LocalOrigin),
         }
         let mut binds: Vec<ArgBind> = Vec::new();
         let mut arg_kinds: Vec<HelperArg> = Vec::new();
@@ -10879,7 +11679,17 @@ impl<'a> Lower<'a> {
                         resolved.as_ref().map(ty_res),
                     ));
                     let ty = resolved.unwrap_or(Ty::Unit);
-                    binds.push(ArgBind::Alias(prefix, ty));
+                    let (subst_types, subst_consts) =
+                        Self::subst_snapshot(&subst);
+                    let origin = LocalOrigin::Param {
+                        arg: None,
+                        param: param_ty.as_ref().map(raw_type),
+                        coerce: false,
+                        deriv_prefix: self.prefix.clone(),
+                        subst_types,
+                        subst_consts,
+                    };
+                    binds.push(ArgBind::Alias(prefix, ty, origin));
                     continue;
                 }
                 if let syn::Expr::Path(p) = place_expr {
@@ -10891,7 +11701,14 @@ impl<'a> Lower<'a> {
                             .cloned()
                             .unwrap_or(Ty::Unit);
                         arg_kinds.push(HelperArg::LocalAlias);
-                        binds.push(ArgBind::Alias(self.mangle(&id), ty));
+                        let origin = LocalOrigin::PreviousKey(
+                            self.mangle(&id),
+                        );
+                        binds.push(ArgBind::Alias(
+                            self.mangle(&id),
+                            ty,
+                            origin,
+                        ));
                         continue;
                     }
                 }
@@ -10901,7 +11718,7 @@ impl<'a> Lower<'a> {
                 infer_subst(pt, &v.ty, self.cfg, &mut subst, self.world);
             }
             arg_kinds.push(HelperArg::Val(ty_res(&v.ty), value_deriv(a)));
-            binds.push(ArgBind::Val(v));
+            binds.push(ArgBind::Val(v, value_deriv(a)));
         }
         if let Some(sv) = &self_val {
             // Method-style helper: first param is self by value
@@ -10919,7 +11736,7 @@ impl<'a> Lower<'a> {
             .iter()
             .enumerate()
             .map(|(i, b)| match (b, fdef.args.get(i)) {
-                (ArgBind::Val(_), Some((_, pt))) => Some(
+                (ArgBind::Val(..), Some((_, pt))) => Some(
                     resolve_ty(pt, self.cfg, &subst, self.world)
                         .ok()
                         .map(|t| ty_res(&t)),
@@ -10929,6 +11746,9 @@ impl<'a> Lower<'a> {
             .collect();
         let (subst_types, subst_consts) =
             Self::subst_snapshot(&ambient);
+        let locals = self.locals_snapshot();
+        let locals_provenance = self.locals_provenance(&locals);
+        let locals_prefix = self.prefix.clone();
         self.record_helper_site(HelperTySite {
             name: fdef.name.clone(),
             params: fdef.args.iter().map(|(_, t)| raw_type(t)).collect(),
@@ -10939,7 +11759,9 @@ impl<'a> Lower<'a> {
             subst_consts,
             ret_resolved: ret_res.as_ref().ok().map(ty_res),
             coerce_resolved,
-            locals: self.locals_snapshot(),
+            locals,
+            locals_prefix,
+            locals_provenance,
         });
         let ret_ty = ret_res?;
         self.call_counter += 1;
@@ -10951,7 +11773,12 @@ impl<'a> Lower<'a> {
         self.prefix = format!("__h{}_", self.call_counter);
         self.subst = subst;
         if let Some(sv) = self_val {
-            self.define_local("self", sv, cond);
+            self.define_local_origin(
+                "self",
+                sv,
+                cond,
+                self_origin.unwrap_or(LocalOrigin::Recorded),
+            );
         }
         for (i, bind) in binds.into_iter().enumerate() {
             let pname = fdef
@@ -10960,7 +11787,7 @@ impl<'a> Lower<'a> {
                 .map(|(n, _)| n.clone())
                 .unwrap_or_else(|| format!("arg{i}"));
             match bind {
-                ArgBind::Val(v) => {
+                ArgBind::Val(v, deriv) => {
                     // Coerce scalar args to parameter width.
                     let v = if let Some((_, pt)) = fdef.args.get(i) {
                         if let Ok(pty) =
@@ -10989,10 +11816,30 @@ impl<'a> Lower<'a> {
                         v
                     };
                     self.params.insert(self.mangle(&pname));
-                    self.define_local(&pname, v, cond);
+                    let (subst_types, subst_consts) =
+                        Self::subst_snapshot(&self.subst);
+                    let origin = LocalOrigin::Param {
+                        arg: Some(deriv),
+                        param: fdef
+                            .args
+                            .get(i)
+                            .map(|(_, t)| raw_type(t)),
+                        coerce: true,
+                        deriv_prefix: saved_prefix.clone(),
+                        subst_types,
+                        subst_consts,
+                    };
+                    self.define_local_origin(&pname, v, cond, origin);
                 }
-                ArgBind::Alias(prefix, ty) => {
+                ArgBind::Alias(prefix, ty, origin) => {
                     let mangled = self.mangle(&pname);
+                    self.record_local_event(
+                        &pname,
+                        prefix.clone(),
+                        &ty,
+                        origin,
+                        Some(mangled.clone()),
+                    );
                     self.aliases.insert(mangled.clone(), prefix.clone());
                     self.local_tys.insert(prefix, ty);
                 }
@@ -11096,12 +11943,48 @@ impl<'a> Lower<'a> {
                     let else_cond = Expr::and(vec![cond.clone(), pc.clone().not()]);
                     self.expr(diverge, &else_cond)?;
                     let then_cond = Expr::and(vec![cond.clone(), pc]);
+                    let origin =
+                        self.pattern_origin(&init.expr, &local.pat);
                     for (name, bv) in binds {
-                        self.define_local(&name, bv, &then_cond);
+                        self.define_local_origin(
+                            &name,
+                            bv,
+                            &then_cond,
+                            origin.clone(),
+                        );
                     }
                     return Ok(Val::unit());
                 }
+                // Origin captured before lowering the init:
+                // helper inlining mutates the ambient
+                // substitution, and the snapshot must carry
+                // the substitution the value was lowered
+                // under. A type-ascribed tuple/struct pattern
+                // is a pattern bind, not a value bind.
+                fn pat_inner(pat: &syn::Pat) -> &syn::Pat {
+                    match pat {
+                        syn::Pat::Type(t) => pat_inner(&t.pat),
+                        syn::Pat::Paren(p) => pat_inner(&p.pat),
+                        syn::Pat::Reference(r) => pat_inner(&r.pat),
+                        other => other,
+                    }
+                }
+                let pre_origin = if matches!(
+                    pat_inner(&local.pat),
+                    syn::Pat::Ident(_) | syn::Pat::Wild(_)
+                ) {
+                    self.value_origin(&init.expr)
+                } else {
+                    self.pattern_origin(&init.expr, &local.pat)
+                };
+                let pre_declared = match &local.pat {
+                    syn::Pat::Type(t) => {
+                        Some(self.declared_origin(&raw_type(&t.ty)))
+                    }
+                    _ => None,
+                };
                 let mut v = self.expr(&init.expr, cond)?;
+                let mut ascription_coerced = false;
                 // Type ascription coercion.
                 if let syn::Pat::Type(t) = &local.pat {
                     let pty_res =
@@ -11116,6 +11999,7 @@ impl<'a> Lower<'a> {
                     if let Ok(pty) = pty_res {
                         if let Some(sort) = pty.scalar_sort() {
                             if v.ty.scalar_sort().is_some() {
+                                ascription_coerced = true;
                                 v = Val::scalar(
                                     pty,
                                     coerce_signed(v.expr(), v.ty.is_signed(), sort),
@@ -11131,12 +12015,18 @@ impl<'a> Lower<'a> {
                                 );
                                 let zero = Val::zero((**inner).clone());
                                 zero.with_prefix(".value", &mut leaves);
+                                ascription_coerced = true;
                                 v = Val { ty: pty, leaves };
                             }
                         }
                     }
                 }
-                self.bind_pattern(&local.pat, v, cond)?;
+                let origin = if ascription_coerced {
+                    pre_declared.unwrap_or(LocalOrigin::Recorded)
+                } else {
+                    pre_origin
+                };
+                self.bind_pattern(&local.pat, v, cond, &origin)?;
                 Ok(Val::unit())
             }
             syn::Stmt::Expr(e, semi) => {
@@ -11165,23 +12055,40 @@ impl<'a> Lower<'a> {
         pat: &syn::Pat,
         val: Val,
         cond: &Expr,
+        origin: &LocalOrigin,
     ) -> EncResult<()> {
         match pat {
             syn::Pat::Ident(p) => {
-                self.define_local(&p.ident.to_string(), val, cond);
+                self.define_local_origin(
+                    &p.ident.to_string(),
+                    val,
+                    cond,
+                    origin.clone(),
+                );
                 Ok(())
             }
             syn::Pat::Wild(_) => Ok(()),
-            syn::Pat::Type(t) => self.bind_pattern(&t.pat, val, cond),
+            syn::Pat::Type(t) => {
+                self.bind_pattern(&t.pat, val, cond, origin)
+            }
             syn::Pat::Tuple(_) | syn::Pat::Struct(_) | syn::Pat::TupleStruct(_) => {
                 let (_, binds) = self.pattern_match(pat, &val)?;
                 for (name, v) in binds {
-                    self.define_local(&name, v, cond);
+                    self.define_local_origin(
+                        &name,
+                        v,
+                        cond,
+                        origin.clone(),
+                    );
                 }
                 Ok(())
             }
-            syn::Pat::Paren(p) => self.bind_pattern(&p.pat, val, cond),
-            syn::Pat::Reference(r) => self.bind_pattern(&r.pat, val, cond),
+            syn::Pat::Paren(p) => {
+                self.bind_pattern(&p.pat, val, cond, origin)
+            }
+            syn::Pat::Reference(r) => {
+                self.bind_pattern(&r.pat, val, cond, origin)
+            }
             other => err(format!(
                 "let pattern outside formal subset: {}",
                 quote::ToTokens::to_token_stream(other)
@@ -11196,8 +12103,15 @@ impl<'a> Lower<'a> {
         op: Option<&syn::BinOp>,
         cond: &Expr,
     ) -> EncResult<()> {
+        self.assign_deriv = Some((
+            value_deriv(right),
+            self.prefix.clone(),
+            self.subst.clone(),
+        ));
         let rhs = self.expr(right, cond)?;
-        self.assign_val(left, rhs, op, cond)
+        let out = self.assign_val(left, rhs, op, cond);
+        self.assign_deriv = None;
+        out
     }
 
     fn assign_val(
@@ -11433,6 +12347,31 @@ impl<'a> Lower<'a> {
                         && (elem_ty == Ty::Unit
                             || matches!(&elem_ty, Ty::Option(inner) if **inner == Ty::Unit))
                     {
+                        let origin = match &self.assign_deriv {
+                            Some((deriv, deriv_prefix, subst)) => {
+                                let (subst_types, subst_consts) =
+                                    Self::subst_snapshot(subst);
+                                LocalOrigin::ArrayUpgrade {
+                                    deriv: deriv.clone(),
+                                    len,
+                                    deriv_prefix: deriv_prefix.clone(),
+                                    subst_types,
+                                    subst_consts,
+                                }
+                            }
+                            None => LocalOrigin::Recorded,
+                        };
+                        let ev_name = prefix
+                            .strip_prefix(&self.prefix.clone())
+                            .unwrap_or(&prefix)
+                            .to_string();
+                        self.record_local_event(
+                            &ev_name,
+                            prefix.clone(),
+                            &Ty::Array(Box::new(v.ty.clone()), len),
+                            origin,
+                            None,
+                        );
                         self.local_tys.insert(
                             prefix.clone(),
                             Ty::Array(Box::new(v.ty.clone()), len),
@@ -11523,6 +12462,13 @@ impl<'a> Lower<'a> {
                         .collect();
                     v = Val { ty: cur_ty, leaves };
                 }
+                self.record_local_event(
+                    &name,
+                    mangled.clone(),
+                    &v.ty,
+                    LocalOrigin::Previous,
+                    None,
+                );
                 self.local_tys.insert(mangled.clone(), v.ty.clone());
                 self.set_concrete(&mangled, &v, cond);
                 self.write_leaves(&mangled, &v, cond);
@@ -12045,6 +12991,8 @@ impl<'a> Lower<'a> {
 
     fn while_stmt(&mut self, w: &syn::ExprWhile, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&w.body);
+        let mut inv_first = true;
         let counter_bound = self.counter_loop_bound(w, cond);
         if counter_bound.is_some() {
             self.shape("counter-loop-bound");
@@ -12076,20 +13024,29 @@ impl<'a> Lower<'a> {
             if matches!(eff, Expr::Bool(false)) {
                 break;
             }
-            let (loop_cond, binds) = if let syn::Expr::Let(l) = &*w.cond {
-                let v = self.expr(&l.expr, &eff)?;
-                let (pc, binds) = self.pattern_match(&l.pat, &v)?;
-                (pc, binds)
-            } else {
-                let c = self.expr(&w.cond, &eff)?;
-                (c.expr(), Vec::new())
-            };
+            let (loop_cond, binds, bind_origin) =
+                if let syn::Expr::Let(l) = &*w.cond {
+                    let v = self.expr(&l.expr, &eff)?;
+                    let (pc, binds) =
+                        self.pattern_match(&l.pat, &v)?;
+                    let origin =
+                        self.pattern_origin(&l.expr, &l.pat);
+                    (pc, binds, origin)
+                } else {
+                    let c = self.expr(&w.cond, &eff)?;
+                    (c.expr(), Vec::new(), LocalOrigin::Recorded)
+                };
             match self.const_eval_cond(&loop_cond, cond) {
                 Some(false) => break,
                 Some(true) => {
                     total_iters += 1;
                     for (name, v) in binds {
-                        self.define_local(&name, v, &eff);
+                        self.define_local_origin(
+                            &name,
+                            v,
+                            &eff,
+                            bind_origin.clone(),
+                        );
                     }
                     self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
                     let variant_before =
@@ -12098,7 +13055,10 @@ impl<'a> Lower<'a> {
                         } else {
                             self.eval_variant(&eff)?
                         };
-                    self.block_value(&w.body, &eff)?;
+                    let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+                    inv_first = false;
+                    self.block_value(&inv_body, &eff)?;
+                    self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
                     if let Some(before) = variant_before {
                         variant_used = true;
                         self.variant_obligation(before, &eff)?;
@@ -12162,7 +13122,12 @@ impl<'a> Lower<'a> {
                     total_iters += 1;
                     let iter_cond = Expr::and(vec![eff, loop_cond]);
                     for (name, v) in binds {
-                        self.define_local(&name, v, &iter_cond);
+                        self.define_local_origin(
+                            &name,
+                            v,
+                            &iter_cond,
+                            bind_origin.clone(),
+                        );
                     }
                     self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
                     let variant_before =
@@ -12171,7 +13136,10 @@ impl<'a> Lower<'a> {
                         } else {
                             self.eval_variant(&iter_cond)?
                         };
-                    self.block_value(&w.body, &iter_cond)?;
+                    let inv_befores = self.loop_invariant_entry(&inv_preds, &iter_cond, inv_first)?;
+                    inv_first = false;
+                    self.block_value(&inv_body, &iter_cond)?;
+                    self.loop_invariant_preserve(&inv_preds, &inv_befores, &iter_cond)?;
                     if let Some(before) = variant_before {
                         variant_used = true;
                         self.variant_obligation(before, &iter_cond)?;
@@ -12186,6 +13154,7 @@ impl<'a> Lower<'a> {
         // bounded by construction. An unproven counter bound
         // completed above only via its loop-bound obligation
         // (or the total refusal); record it unbounded.
+        self.record_loop_invariants(&inv_preds, "while");
         let cond_text = quote::ToTokens::to_token_stream(&w.cond).to_string();
         if variant_used {
             let vtext = self
@@ -12218,6 +13187,8 @@ impl<'a> Lower<'a> {
 
     fn loop_stmt(&mut self, l: &syn::ExprLoop, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&l.body);
+        let mut inv_first = true;
         let mut variant_used = false;
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for _ in 0..256 {
@@ -12235,7 +13206,10 @@ impl<'a> Lower<'a> {
             }
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
             let variant_before = self.eval_variant(&eff)?;
-            self.block_value(&l.body, &eff)?;
+            let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+            inv_first = false;
+            self.block_value(&inv_body, &eff)?;
+            self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
             if let Some(before) = variant_before {
                 variant_used = true;
                 self.variant_obligation(before, &eff)?;
@@ -12243,6 +13217,7 @@ impl<'a> Lower<'a> {
         }
         let brk = self.loop_flags.last().unwrap().0.clone();
         self.loop_flags.pop();
+        self.record_loop_invariants(&inv_preds, "loop");
         if self.const_eval_cond(&brk, cond) != Some(true)
             && self.const_eval_cond(&self.returned.clone(), cond) != Some(true)
         {
@@ -12304,6 +13279,8 @@ impl<'a> Lower<'a> {
 
     fn for_stmt(&mut self, fl: &syn::ExprForLoop, cond: &Expr) -> EncResult<()> {
         self.shape("for-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&fl.body);
+        let mut inv_first = true;
         // Range form: for i in a..b / a..=b with concrete or
         // concrete-local bounds.
         if let syn::Expr::Range(r) = &*fl.expr {
@@ -12358,11 +13335,22 @@ impl<'a> Lower<'a> {
                     Ty::Int { width: 64, signed: false, bits: false },
                     Expr::bv(i as u128, 64),
                 );
-                self.bind_pattern(&fl.pat, v, &eff)?;
+                self.bind_pattern(&fl.pat, v, &eff, &LocalOrigin::FixedU64)?;
                 self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-                self.block_value(&fl.body, &eff)?;
+                let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+                inv_first = false;
+                self.block_value(&inv_body, &eff)?;
+                // Preservation is at the next head: rebind
+                // the range variable to i+1 before checking.
+                let nv = Val::scalar(
+                    Ty::Int { width: 64, signed: false, bits: false },
+                    Expr::bv((i + 1) as u128, 64),
+                );
+                self.bind_pattern(&fl.pat, nv, &eff, &LocalOrigin::FixedU64)?;
+                self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
             }
             self.loop_flags.pop();
+            self.record_loop_invariants(&inv_preds, "for");
             return Ok(());
         }
         // Iterator form over a lowered array/drain value:
@@ -12380,6 +13368,9 @@ impl<'a> Lower<'a> {
         };
         if cap > 256 {
             return err("for loop unroll bound exceeded (named refusal)");
+        }
+        if !inv_preds.is_empty() {
+            return err("loop_invariant! in iterator for loop outside formal subset (next-element head not modeled; named refusal)".to_string());
         }
         let len_expr = v.leaves.get(".len").cloned();
         self.record_loop(format!(
@@ -12423,11 +13414,24 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
             let elem = Val { ty: elem_ty.clone(), leaves };
-            self.bind_pattern(&fl.pat, elem, &eff)?;
+            let (subst_types, subst_consts) =
+                Self::subst_snapshot(&self.subst);
+            let origin = LocalOrigin::IterElem {
+                deriv: value_deriv(&fl.expr),
+                pat: raw_pat_detail(&fl.pat),
+                deriv_prefix: self.prefix.clone(),
+                subst_types,
+                subst_consts,
+            };
+            self.bind_pattern(&fl.pat, elem, &eff, &origin)?;
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-            self.block_value(&fl.body, &eff)?;
+            let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+            inv_first = false;
+            self.block_value(&inv_body, &eff)?;
+            self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
         }
         self.loop_flags.pop();
+        self.record_loop_invariants(&inv_preds, "for");
         Ok(())
     }
 
@@ -12536,6 +13540,94 @@ fn leaf_spec_signed(ty: &Ty) -> Vec<(String, Sort, bool)> {
 
 /// Boundary-state leaf census for contract lowering,
 /// mirroring the state-variable construction in encode().
+/// Rewrite `self.<field>` in a probe expression to the
+/// flattened hierarchy field name (`self.<inst>__<field>`)
+/// when the probe field itself carries an instance prefix.
+fn rewrite_probe_self(comp: &Component, probe_name: &str, e: &syn::Expr) -> syn::Expr {
+    let Some((inst, _)) = probe_name.split_once("__") else {
+        return e.clone();
+    };
+    if !comp.instances.iter().any(|i| i == inst) {
+        return e.clone();
+    }
+    fn walk(
+        toks: proc_macro2::TokenStream,
+        inst: &str,
+        fields: &[Field],
+    ) -> proc_macro2::TokenStream {
+        let v: Vec<proc_macro2::TokenTree> = toks.into_iter().collect();
+        let mut out: Vec<proc_macro2::TokenTree> = Vec::new();
+        let mut i = 0;
+        while i < v.len() {
+            if i + 2 < v.len() {
+                if let (
+                    proc_macro2::TokenTree::Ident(a),
+                    proc_macro2::TokenTree::Punct(dot),
+                    proc_macro2::TokenTree::Ident(b),
+                ) = (&v[i], &v[i + 1], &v[i + 2])
+                {
+                    let flat = format!("{inst}__{b}");
+                    if a == "self"
+                        && dot.as_char() == '.'
+                        && fields.iter().any(|x| x.name == flat)
+                    {
+                        out.push(v[i].clone());
+                        out.push(v[i + 1].clone());
+                        out.push(proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(&flat, b.span()),
+                        ));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            match &v[i] {
+                proc_macro2::TokenTree::Group(g) => {
+                    out.push(proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            walk(g.stream(), inst, fields),
+                        ),
+                    ));
+                }
+                t => out.push(t.clone()),
+            }
+            i += 1;
+        }
+        out.into_iter().collect()
+    }
+    let toks = walk(
+        quote::ToTokens::to_token_stream(e),
+        inst,
+        &comp.fields,
+    );
+    syn::parse2::<syn::Expr>(toks).unwrap_or_else(|_| e.clone())
+}
+
+/// Coerce a lowered probe value to the probe type's scalar
+/// sort (width resize / Int literal), refusing sort changes
+/// that would silently reinterpret the value.
+fn coerce_probe_sort(e: Expr, sort: Sort, signed: bool, name: &str) -> EncResult<Expr> {
+    if e.sort() == sort {
+        return Ok(e);
+    }
+    match (e.sort(), sort) {
+        (Sort::Bv(w), Sort::Bv(t)) if w < t => {
+            Ok(if signed { e.sext(t) } else { e.zext(t) })
+        }
+        (Sort::Bv(_), Sort::Bv(t)) => Ok(Expr::Extract(Box::new(e), t - 1, 0)),
+        (Sort::Bv(_), Sort::Int) => match e {
+            Expr::Bv(v, _) => Ok(Expr::int(v as i64 as i128)),
+            _ => err(format!(
+                "probe {name}: BV expression for Int-sorted probe type (named refusal)"
+            )),
+        },
+        (a, b) => err(format!(
+            "probe {name}: expression sort {a:?} does not match probe type sort {b:?} (named refusal)"
+        )),
+    }
+}
+
 fn contract_census(
     comp: &Component,
     cfg: &EncodeConfig,
@@ -12647,7 +13739,48 @@ fn contract_census(
                     census.state.insert(leaf, (sort, signed));
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
+            FieldKind::Plain { .. } => {
+                // Config-specialized plain fields are consts
+                // in probe/contract expressions (`self.base`).
+                // In a hierarchy the field name is flattened
+                // (`leaf__base`): an exact flattened config
+                // value wins, else the shared unqualified
+                // value applies — the same resolution the
+                // transition-system lowering uses, so a
+                // subcomponent probe/contract reading
+                // `self.base` resolves in the census.
+                let text = cfg.config_values.get(&f.name).or_else(|| {
+                    comp.instances.iter().find_map(|inst| {
+                        f.name
+                            .strip_prefix(&format!("{inst}__"))
+                            .and_then(|rest| cfg.config_values.get(rest))
+                    })
+                });
+                if let Some(v) =
+                    text.and_then(|t| t.trim().parse::<i64>().ok())
+                {
+                    census.consts.insert(f.name.clone(), v);
+                }
+            }
+            FieldKind::Probe { ty, rw, expr, .. } => {
+                if *rw {
+                    census.rw_probes.insert(f.name.clone());
+                } else if let Some(expr) = expr {
+                    // Derived leaf: scalar probe types only;
+                    // composite refuses by name at leaf build.
+                    let leaves = leaf_spec_signed(ty);
+                    if leaves.len() == 1 && leaves[0].0.is_empty() {
+                        census
+                            .state
+                            .insert(f.name.clone(), (leaves[0].1, leaves[0].2));
+                        census.probes.insert(
+                            f.name.clone(),
+                            rewrite_probe_self(comp, &f.name, expr),
+                        );
+                    }
+                }
+            }
+            FieldKind::Caller { .. } => {}
         }
     }
     census
@@ -12683,15 +13816,68 @@ fn build_contracts(
             }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let (requires, mut spec_defs, mut specs_used, requires_div_guards) =
+        let (mut requires, mut spec_defs, mut specs_used, mut requires_div_guards) =
             match &m.requires {
                 Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
                 None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
             };
-        let (ensures, ens_defs, ens_used, ensures_div_guards) = match &m.ensures {
-            Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-            None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
-        };
+        let (mut ensures, ens_defs, ens_used, mut ensures_div_guards) =
+            match &m.ensures {
+                Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
+                None => (Expr::Bool(true), Vec::new(), Vec::new(), Vec::new()),
+            };
+        // Probe-in-assertion: substitute derived probe
+        // variables with the probe expression lowered at
+        // that phase (probe-of-probe iterates to fixpoint).
+        for _ in 0..=census.probes.len() {
+            let mut changed = false;
+            for (name, pexpr) in &census.probes {
+                for phase in ["pre:", "post:"] {
+                    let var = format!("{phase}{name}");
+                    let mut fv = std::collections::BTreeMap::new();
+                    requires.free_vars(&mut fv);
+                    let in_req = fv.contains_key(&var);
+                    let mut fv = std::collections::BTreeMap::new();
+                    ensures.free_vars(&mut fv);
+                    let in_ens = fv.contains_key(&var);
+                    if !in_req && !in_ens {
+                        continue;
+                    }
+                    let (val, defs, used, guards) = lower_probe_expr(
+                        pexpr,
+                        &census,
+                        phase,
+                        &format!("{ctx} probe {name}"),
+                    )?;
+                    let (sort, signed) = census.state[name];
+                    let val = coerce_probe_sort(val, sort, signed, name)?;
+                    let map: std::collections::BTreeMap<String, Expr> =
+                        [(var, val)].into_iter().collect();
+                    if in_req {
+                        requires = requires.subst(&map);
+                        requires_div_guards.extend(guards.iter().cloned());
+                    }
+                    if in_ens {
+                        ensures = ensures.subst(&map);
+                        ensures_div_guards.extend(guards);
+                    }
+                    for d in defs {
+                        if !spec_defs.iter().any(|x| x.name == d.name) {
+                            spec_defs.push(d);
+                        }
+                    }
+                    for n in used {
+                        if !specs_used.contains(&n) {
+                            specs_used.push(n);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         for d in ens_defs {
             if !spec_defs.iter().any(|x| x.name == d.name) {
                 spec_defs.push(d);
@@ -12869,6 +14055,9 @@ fn rename_hierarchy(
             *e = re(e);
         }
         for e in &mut rec.call_constraints {
+            *e = re(e);
+        }
+        for e in &mut rec.loop_inv_cuts {
             *e = re(e);
         }
     }
@@ -13121,9 +14310,12 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         action_faults: BTreeMap::new(),
         action_call_constraints: BTreeMap::new(),
         action_loops: BTreeMap::new(),
+        action_loop_inv_cuts: BTreeMap::new(),
         total_context: Vec::new(),
         body_sites: Vec::new(),
         helper_sites: Vec::new(),
+        local_events: Vec::new(),
+        assign_deriv: None,
     };
 
     // Plain config fields: specialized from config values;
@@ -13827,6 +15019,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             body_sites: Vec::new(),
             helper_sites: Vec::new(),
             raw_helper_sigs: world.raw_fns.clone(),
+            local_events: Vec::new(),
         }
     };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
@@ -13948,6 +15141,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 .remove(&fault_key)
                 .unwrap_or_default(),
             loops: lower.action_loops.remove(&fault_key).unwrap_or_default(),
+            loop_inv_cuts: lower
+                .action_loop_inv_cuts
+                .remove(&fault_key)
+                .unwrap_or_default(),
         });
     }
     lower.prefix = String::new();
@@ -14054,6 +15251,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         .action_loops
                         .remove(&fault_key)
                         .unwrap_or_default(),
+                    loop_inv_cuts: lower
+                        .action_loop_inv_cuts
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
                 });
             }
             MethodKind::Callee => {
@@ -14081,7 +15282,12 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         Expr::bv(a.family_idx.unwrap_or(0) as u128, 64),
                     );
                     lower.params.insert(lower.mangle(fp));
-                    lower.define_local(fp, v, &called);
+                    lower.define_local_origin(
+                        fp,
+                        v,
+                        &called,
+                        LocalOrigin::FixedU64,
+                    );
                 }
                 let legality = lower.callee_legality(&m, a.family_idx)?;
                 if !legality.is_empty() {
@@ -14118,12 +15324,24 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         leaves.insert(suffix, v);
                     }
                     arg_inputs.push((name.clone(), input_leaves));
+                    let raw = m
+                        .sig_arg_tys
+                        .get(
+                            usize::from(m.family_param.is_some())
+                                + arg_i,
+                        )
+                        .cloned();
                     arg_i += 1;
                     lower.params.insert(lower.mangle(name));
-                    lower.define_local(
+                    let origin = match &raw {
+                        Some(t) => lower.declared_origin(t),
+                        None => LocalOrigin::Recorded,
+                    };
+                    lower.define_local_origin(
                         name,
                         Val { ty: ty.clone(), leaves },
                         &called,
+                        origin,
                     );
                 }
                 let tail = lower.block_value(&m.block, &called)?;
@@ -14187,6 +15405,10 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         .unwrap_or_default(),
                     loops: lower
                         .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loop_inv_cuts: lower
+                        .action_loop_inv_cuts
                         .remove(&fault_key)
                         .unwrap_or_default(),
                 });
@@ -14253,6 +15475,11 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Ghost { .. } => "ghost-field",
         };
         lower.shapes.insert(shape.to_string());
+        if let FieldKind::Probe { layer, .. } = &f.kind {
+            lower
+                .shapes
+                .insert(format!("probe-layer:{layer}"));
+        }
     }
     if !contracts.is_empty() {
         lower.shapes.insert("contract".to_string());
@@ -14293,10 +15520,81 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     for (n, e) in &ts.outputs {
         ts.leaves.insert(n.clone(), e.clone());
     }
+    // Probe-in-assertion derived leaves: read probe expr
+    // over boundary state. Composite probe types refuse by
+    // name; rw probes get no leaf.
+    let mut probe_leaves: Vec<String> = Vec::new();
+    {
+        let census = match comp.methods.first() {
+            Some(m) => contract_census(&comp, cfg, m),
+            None => ContractCensus::default(),
+        };
+        for f in &comp.fields {
+            if let FieldKind::Probe { ty, rw, expr, .. } = &f.kind {
+                if *rw {
+                    continue;
+                }
+                let leaves = leaf_spec_signed(ty);
+                if leaves.len() != 1 || !leaves[0].0.is_empty() {
+                    return err(format!(
+                        "probe {}: composite probe type has no scalar derived leaf (named refusal; assert on its fields)",
+                        f.name
+                    ));
+                }
+                let expr = expr.as_ref().ok_or_else(|| {
+                    format!("probe {}: read probe without expr", f.name)
+                })?;
+                let rewritten = rewrite_probe_self(&comp, &f.name, expr);
+                let (val, _defs, _used, _guards) = lower_probe_expr(
+                    &rewritten,
+                    &census,
+                    "pre:",
+                    &format!("{}.probe {}", cfg.component, f.name),
+                )?;
+                // Probe-of-probe: substitute derived leaves
+                // already inserted (declaration order).
+                let mut val = val;
+                for other in &probe_leaves {
+                    let map: std::collections::BTreeMap<String, Expr> = [(
+                        format!("pre:{other}"),
+                        ts.leaves[other].clone(),
+                    )]
+                    .into_iter()
+                    .collect();
+                    val = val.subst(&map);
+                }
+                let val = val.rename(&|n| {
+                    n.strip_prefix("pre:").unwrap_or(n).to_string()
+                });
+                let val =
+                    coerce_probe_sort(val, leaves[0].1, leaves[0].2, &f.name)?;
+                ts.leaves.insert(f.name.clone(), val);
+                probe_leaves.push(f.name.clone());
+            }
+        }
+        if !probe_leaves.is_empty() {
+            ts.shapes.push("probe-leaf".to_string());
+            ts.shapes.sort();
+        }
+    }
 
     let mut caller_sites = lower.caller_site_records.clone();
     scanner_derivation.body_sites = lower.body_sites.clone();
     scanner_derivation.helper_sites = lower.helper_sites.clone();
+    {
+        let mut seqs: std::collections::BTreeSet<usize> =
+            std::collections::BTreeSet::new();
+        for site in &scanner_derivation.body_sites {
+            seqs.extend(site.locals_provenance.iter().copied());
+        }
+        for site in &scanner_derivation.helper_sites {
+            seqs.extend(site.locals_provenance.iter().copied());
+        }
+        scanner_derivation.local_events = seqs
+            .into_iter()
+            .map(|seq| lower.local_events[seq].clone())
+            .collect();
+    }
     drop(lower);
     let mut contracts = contracts;
     let mut schedule_dag = schedule_dag;
@@ -14325,6 +15623,32 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
+    let mut probe_leaves = probe_leaves;
+    if !comp.instances.is_empty() {
+        for leaf in &mut probe_leaves {
+            for inst in &comp.instances {
+                *leaf = leaf.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
+    let mut probe_layers: Vec<ProbeLayer> = Vec::new();
+    for f in &comp.fields {
+        if let FieldKind::Probe { layer, rw, .. } = &f.kind {
+            probe_layers.push(ProbeLayer {
+                field: f.name.clone(),
+                layer: layer.clone(),
+                rw: *rw,
+            });
+        }
+    }
+    if !comp.instances.is_empty() {
+        for pl in &mut probe_layers {
+            for inst in &comp.instances {
+                pl.field =
+                    pl.field.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
     Ok(Encoded {
         ts,
         invariant: comp.invariant,
@@ -14336,9 +15660,246 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         methods: method_summaries,
         schedule_dag,
         ghost_leaves,
+        probe_layers,
+        probe_leaves,
         action_faults: action_fault_records,
         action_programs,
         scanner: scanner_derivation,
     })
 }
 
+/// Syn-transcription differential surface: for every
+/// expression / type / pattern node in a source file (syn
+/// visit order), the detail string of its raw transcription
+/// and value-derivation kind. The syn_parse module re-derives
+/// the same strings independently from the syn nodes; the
+/// suite compares them over the corpus sources, so a
+/// transcription change that alters a variant, name,
+/// operator, literal, or macro outcome without updating the
+/// independent derivation fails by name.
+pub fn transcription_details(src: &str) -> Result<Vec<String>, String> {
+    let file: syn::File =
+        syn::parse_str(src).map_err(|e| format!("syn parse: {e}"))?;
+    struct V {
+        out: Vec<String>,
+    }
+    impl syn::visit::Visit<'_> for V {
+        fn visit_expr(&mut self, e: &syn::Expr) {
+            self.out.push(format!(
+                "expr:{}|deriv:{}",
+                raw_expr_detail(&raw_expr(e)),
+                deriv_detail(&value_deriv(e))
+            ));
+            syn::visit::visit_expr(self, e);
+        }
+        fn visit_type(&mut self, t: &syn::Type) {
+            self.out
+                .push(format!("type:{}", raw_type_detail(&raw_type(t))));
+            syn::visit::visit_type(self, t);
+        }
+        fn visit_pat(&mut self, p: &syn::Pat) {
+            self.out.push(format!(
+                "pat:{}|detail:{}",
+                raw_expr_detail(&raw_pat(p)),
+                raw_pat_detail_str(&raw_pat_detail(p))
+            ));
+            syn::visit::visit_pat(self, p);
+        }
+    }
+    let mut v = V { out: Vec::new() };
+    syn::visit::Visit::visit_file(&mut v, &file);
+    Ok(v.out)
+}
+
+fn raw_expr_detail(r: &RawExpr) -> String {
+    use RawExpr as R;
+    match r {
+        R::MethodCall { method, args, .. } => {
+            format!("MethodCall:{method}:{}", args.len())
+        }
+        R::Call { args, .. } => format!("Call:{}", args.len()),
+        R::Field { member, named, .. } => {
+            format!("Field:{member}:{named}")
+        }
+        R::Index { .. } => "Index".into(),
+        R::Assign { .. } => "Assign".into(),
+        R::Binary { op, .. } => format!("Binary:{op}"),
+        R::If { else_branch, .. } => {
+            format!("If:{}", else_branch.is_some())
+        }
+        R::Match { arms, .. } => format!("Match:{}", arms.len()),
+        R::Arm { guard, .. } => format!("Arm:{}", guard.is_some()),
+        R::PatIdent(n) => format!("PatIdent:{n}"),
+        R::PatPath(s) => format!("PatPath:{}", s.join("::")),
+        R::PatTupleStruct(s) => {
+            format!("PatTupleStruct:{}", s.join("::"))
+        }
+        R::PatStruct(s) => format!("PatStruct:{}", s.join("::")),
+        R::PatWild => "PatWild".into(),
+        R::PatOr => "PatOr".into(),
+        R::PatOther(k) => format!("PatOther:{k}"),
+        R::While { .. } => "While".into(),
+        R::ForLoop { .. } => "ForLoop".into(),
+        R::Loop(_) => "Loop".into(),
+        R::Block(_) => "Block".into(),
+        R::Paren(_) => "Paren".into(),
+        R::Group(_) => "Group".into(),
+        R::Unary { op, .. } => format!("Unary:{op}"),
+        R::Cast(_) => "Cast".into(),
+        R::Reference(_) => "Reference".into(),
+        R::Return(e) => format!("Return:{}", e.is_some()),
+        R::Tuple(es) => format!("Tuple:{}", es.len()),
+        R::Array(es) => format!("Array:{}", es.len()),
+        R::Repeat { .. } => "Repeat".into(),
+        R::Struct { fields, rest } => {
+            format!("Struct:{}:{}", fields.len(), rest.is_some())
+        }
+        R::StructField { name, .. } => {
+            format!("StructField:{}", name.as_deref().unwrap_or("-"))
+        }
+        R::Range { start, end } => {
+            format!("Range:{}:{}", start.is_some(), end.is_some())
+        }
+        R::Let(_) => "Let".into(),
+        R::Macro { name, outcome } => {
+            format!("Macro:{name}:{}", raw_expr_detail(outcome))
+        }
+        R::MacroSingle(_) => "MacroSingle".into(),
+        R::MacroList(es) => format!("MacroList:{}", es.len()),
+        R::MacroNone => "MacroNone".into(),
+        R::Path { segments, qself } => {
+            format!("Path:{}:{qself}", segments.join("::"))
+        }
+        R::Lit { kind, text } => format!("Lit:{kind}:{text}"),
+        R::Other(k) => format!("Other:{k}"),
+        R::StmtLocal { init, diverge } => format!(
+            "StmtLocal:{}:{}",
+            init.is_some(),
+            diverge.is_some()
+        ),
+        R::StmtExpr(_) => "StmtExpr".into(),
+        R::StmtMacro { name, outcome } => {
+            format!("StmtMacro:{name}:{}", raw_expr_detail(outcome))
+        }
+        R::StmtOther(k) => format!("StmtOther:{k}"),
+    }
+}
+
+fn raw_type_detail(t: &RawType) -> String {
+    match t {
+        RawType::Path { segments, args } => format!(
+            "Path:{}:{}",
+            segments.join("::"),
+            args.iter()
+                .map(|a| match a {
+                    RawGenericArg::Type(_) => "type",
+                    RawGenericArg::Const(_) => "const",
+                    RawGenericArg::Other(_) => "other",
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        RawType::Array { .. } => "Array".into(),
+        RawType::Tuple(es) => format!("Tuple:{}", es.len()),
+        RawType::Reference(_) => "Reference".into(),
+        RawType::Paren(_) => "Paren".into(),
+        RawType::Group(_) => "Group".into(),
+        RawType::Other(k) => format!("Other:{k}"),
+    }
+}
+
+fn raw_pat_detail_str(p: &RawPat) -> String {
+    match p {
+        RawPat::Ident(n) => format!("Ident:{n}"),
+        RawPat::Wild => "Wild".into(),
+        RawPat::Tuple(es) => format!("Tuple:{}", es.len()),
+        RawPat::TupleStruct { segments, elems } => format!(
+            "TupleStruct:{}:{}",
+            segments.join("::"),
+            elems.len()
+        ),
+        RawPat::Struct { segments, fields } => format!(
+            "Struct:{}:{}",
+            segments.join("::"),
+            fields
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        RawPat::Or(cs) => format!("Or:{}", cs.len()),
+        RawPat::Paren(_) => "Paren".into(),
+        RawPat::Reference(_) => "Reference".into(),
+        RawPat::Type(_) => "Type".into(),
+        RawPat::Other(k) => format!("Other:{k}"),
+    }
+}
+
+fn deriv_detail(d: &ValueTyDeriv) -> String {
+    use ValueTyDeriv as D;
+    match d {
+        D::Lit { kind, text } => format!("Lit:{kind}:{text}"),
+        D::Path { segments, bits_width } => format!(
+            "Path:{}:{}",
+            segments.join("::"),
+            bits_width.is_some()
+        ),
+        D::Field { member, named, .. } => {
+            format!("Field:{member}:{named}")
+        }
+        D::MethodCall { method, turbo, .. } => {
+            format!("MethodCall:{method}:{}", turbo.len())
+        }
+        D::Call { turbo, .. } => format!("Call:{}", turbo.len()),
+        D::Index { .. } => "Index".into(),
+        D::Binary { op, .. } => format!("Binary:{op}"),
+        D::Unary { op, .. } => format!("Unary:{op}"),
+        D::Cast { ty, .. } => {
+            format!("Cast:{}", raw_type_detail(ty))
+        }
+        D::Reference(_) => "Reference".into(),
+        D::Paren(_) => "Paren".into(),
+        D::Group(_) => "Group".into(),
+        D::Tuple(_) => "Tuple".into(),
+        D::Array(_) => "Array".into(),
+        D::Repeat { .. } => "Repeat".into(),
+        D::Struct { ty, rest, .. } => format!(
+            "Struct:{}:{}",
+            raw_type_detail(ty),
+            rest.is_some()
+        ),
+        D::StructField { name, .. } => {
+            format!("StructField:{}", name.as_deref().unwrap_or("-"))
+        }
+        D::Range { start, end } => {
+            format!("Range:{}:{}", start.is_some(), end.is_some())
+        }
+        D::If { else_branch, .. } => {
+            format!("If:{}", else_branch.is_some())
+        }
+        D::Match { .. } => "Match".into(),
+        D::Arm { .. } => "Arm".into(),
+        D::Block(_) => "Block".into(),
+        D::StmtExpr(_) => "StmtExpr".into(),
+        D::StmtLocal => "StmtLocal".into(),
+        D::StmtMacro { name, outcome } => {
+            format!("StmtMacro:{name}:{}", deriv_detail(outcome))
+        }
+        D::StmtOther(k) => format!("StmtOther:{k}"),
+        D::Macro { name, outcome } => {
+            format!("Macro:{name}:{}", deriv_detail(outcome))
+        }
+        D::MacroSingle(_) => "MacroSingle".into(),
+        D::MacroList(_) => "MacroList".into(),
+        D::MacroNone => "MacroNone".into(),
+        D::Return => "Return".into(),
+        D::Let(_) => "Let".into(),
+        D::While => "While".into(),
+        D::ForLoop => "ForLoop".into(),
+        D::Loop => "Loop".into(),
+        D::Assign => "Assign".into(),
+        D::Other(k) => format!("Other:{k}"),
+        D::Cons(..) => "Cons".into(),
+        D::Nil => "Nil".into(),
+    }
+}

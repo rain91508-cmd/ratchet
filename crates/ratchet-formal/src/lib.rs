@@ -4,6 +4,7 @@
 //! SVA-style assertion surface with concrete evaluator and
 //! monitor compilation. See docs/FORMAL_C1.md and docs/FORMAL_C1_LEDGER.md.
 
+pub mod cex;
 pub mod compose_gate;
 pub mod contract;
 pub mod corpus;
@@ -27,13 +28,14 @@ pub mod vcgen;
 
 pub use contract::Contract;
 pub use encode::{
-    encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, MethodSummary,
+    encode, ActionFaults, ActionProgram, CallerSite, EncodeConfig, Encoded, ProbeLayer, MethodSummary,
     ScheduleAction, ScheduleDag, CensusField, ScanAction, ScanExprAst, ScanHelper,
     ScanMethod, ScanStmtAst, ScanSummary, ScanTouch, ScannerDerivation, RawAttr, RawExpr, RawFieldDecl,
     RawGenericArg, RawHelperBody, RawMethodBody, RawToken, RawType, TyRes,
     RawStructDef, RawEnumDef, RawInterfaceDef, RawHierarchy, RawConstructStmt,
     RawRename, BodyInfer, BodyTySite, HelperArg, HelperTySite,
-    RawHelperSig, RawHelperInput, ValueTyDeriv,
+    RawHelperSig, RawHelperInput, ValueTyDeriv, RawPat, LocalOrigin, LocalEvent,
+    transcription_details,
 };
 pub use prop::Prop;
 pub use smt::{
@@ -49,4 +51,5 @@ pub use schedule::{
     ScheduleInvarianceReport, ScheduleMiterResult, ScheduleReplay,
     ScheduleVerdict,
 };
+pub use cex::{CexFstQuery, CexSignal, CexTrace};
 pub use ts::{SlicedProof, TransitionSystem};

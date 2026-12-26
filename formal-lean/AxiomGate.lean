@@ -151,6 +151,7 @@ import RatchetFormalLean
 #print axioms RatchetFormalLean.Scanner.method_sig_resolution
 #print axioms RatchetFormalLean.Scanner.hierarchy_bind_derivation
 #print axioms RatchetFormalLean.Scanner.rename_tokens_decisions
+#print axioms RatchetFormalLean.Scanner.local_snapshot_decisions
 #print axioms RatchetFormalLean.Scanner.body_site_decisions
 #print axioms RatchetFormalLean.Scanner.helper_site_decisions
 #print axioms RatchetFormalLean.Scanner.checkDag_no_observable_unordered

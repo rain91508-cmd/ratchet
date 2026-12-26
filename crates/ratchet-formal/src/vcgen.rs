@@ -763,7 +763,7 @@ pub fn spec_def_to_lean(
 ) -> Result<String, String> {
     if def.recursive {
         return Err(format!(
-            "vcgen: recursive spec `{}` has no generated Lean definition (named refusal; reference a hand-written Lean definition via lean_spec(..), SMT side discharges via define-fun-rec)",
+            "vcgen: recursive spec `{}` has no generated Lean definition (named refusal; reference a hand-written Lean definition via lean_spec(..), SMT side discharges via define-fun-rec/define-funs-rec)",
             def.name
         ));
     }

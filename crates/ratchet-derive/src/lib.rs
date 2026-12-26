@@ -685,6 +685,9 @@ const MACRO_WHITELIST: &[&str] = &[
     // Tier 2 ghost update: ghost!(self.<ghost-field> = expr);
     // the Deriver special-cases it (pure RHS, no touches).
     "ghost",
+    // loop_invariant!(pred): formal-only per-loop annotation;
+    // predicate walked for purity, records no touches.
+    "loop_invariant",
     "panic", "unreachable", "todo", "unimplemented",
     // No `format!` / `vec!`: both materialize a heap temporary
     // (String / Vec), and temporaries are fixed-size plain data
@@ -10086,9 +10089,13 @@ pub fn expand_formal_attr_item(
 // surface; it is checked against the component's single tick and
 // anything else is a hard error. Leaf census is declared with a
 // `census(a, b, ...);` statement and validated at macro time:
-// unknown leaf = compile error naming the leaf. Refused loudly,
-// naming the construct: unbounded `##[m:$]`, goto/non-consecutive
-// repetition `[->n]`/`[=n]`, strong/weak until, multi-clock.
+// unknown leaf = compile error naming the leaf. SVA breadth
+// (2026-12-25): bounded goto `p[->n:bound]`, non-consecutive
+// `p[=n:bound]`, `a intersect b`, `e throughout seq`,
+// `a within b`, `first_match(seq)`. Refused loudly, naming
+// the construct: unbounded `##[m:$]` and unbounded
+// repetition `[->n]`/`[=n]` (bounded spelling named),
+// multi-clock.
 
 struct SvaParser {
     toks: Vec<proc_macro2::TokenTree>,
@@ -10201,7 +10208,25 @@ impl SvaParser {
     // `busy until done` (weak), prefix `s_eventually p`
     // and `always p` (unbounded G) in unary().
     fn prop(&mut self) -> syn::Result<TokenStream2> {
-        let lhs = self.seq_expr()?;
+        let mut lhs = self.seq_expr()?;
+        // SVA breadth infix: intersect / throughout / within.
+        loop {
+            let ctor = if self.eat_ident("intersect") {
+                "Intersect"
+            } else if self.eat_ident("throughout") {
+                "Throughout"
+            } else if self.eat_ident("within") {
+                "Within"
+            } else {
+                break;
+            };
+            let rhs = self.seq_expr()?;
+            let ctor = syn::Ident::new(ctor, proc_macro2::Span::call_site());
+            lhs = quote!(::ratchet_formal::prop::Prop::#ctor(
+                Box::new(#lhs),
+                Box::new(#rhs)
+            ));
+        }
         if self.peek_ident("s_until") || self.peek_ident("until") {
             let strong = self.eat_ident("s_until");
             if !strong {
@@ -10381,9 +10406,45 @@ impl SvaParser {
                 ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
             ));
         }
+        if self.eat_ident("first_match") {
+            let mut sub = self.group()?;
+            sub.census = self.census.clone();
+            sub.sequences = self.sequences.clone();
+            sub.specs = self.specs.clone();
+            sub.spec_stack = self.spec_stack.clone();
+            let inner = sub.prop()?;
+            if sub.peek().is_some() {
+                return Err(self.err("trailing tokens in first_match(..) (named refusal)".into()));
+            }
+            let fm = quote!(
+                ::ratchet_formal::prop::Prop::FirstMatch(Box::new(#inner))
+            );
+            let fm = self.maybe_triggered(fm)?;
+            return self.maybe_repetition(fm);
+        }
         self.primary()
     }
     fn primary(&mut self) -> syn::Result<TokenStream2> {
+        // Named-sequence `.triggered` / `.matched`:
+        // intercept before the arithmetic scan and the
+        // field-path leaf reading (`handshake.triggered`
+        // is the sequence method, not a field leaf).
+        if let Some(proc_macro2::TokenTree::Ident(id)) = self.peek() {
+            let name = id.to_string();
+            if self.sequences.contains_key(&name)
+                && matches!(self.toks.get(self.pos + 1),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '.')
+                && matches!(self.toks.get(self.pos + 2),
+                    Some(proc_macro2::TokenTree::Ident(m))
+                        if m.to_string() == "triggered"
+                            || m.to_string() == "matched")
+            {
+                self.pos += 1;
+                let seq = self.sequences.get(&name).cloned().unwrap();
+                let trig = self.maybe_triggered(seq)?;
+                return self.maybe_repetition(trig);
+            }
+        }
         // Tier 2 arithmetic comparison predicate (value
         // specs, ghost/state leaf arithmetic, guarded
         // division). $system functions, quantification, and
@@ -10396,7 +10457,7 @@ impl SvaParser {
             };
             let skip = matches!(
                 first_ident.as_deref(),
-                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually" | "always")
+                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually" | "always" | "first_match" | "intersect" | "throughout" | "within")
             );
             if !skip {
                 if let Some(end) = self.scan_arith() {
@@ -10424,7 +10485,13 @@ impl SvaParser {
                 }
             }
         }
-        // $past/$rose/$fell/$stable
+        // Sampled-value system functions:
+        // $past(p), $rose/$fell/$stable/$changed(leaf),
+        // $onehot/$onehot0(leaf), $countones(leaf) cmp rhs.
+        // A leaf argument lowers to the exact SysFn node
+        // (full-value $stable, LSB $rose/$fell); a boolean
+        // -expression argument to $rose/$fell/$stable/
+        // $changed keeps the historical boolean desugaring.
         if self.eat_punct('$') {
             let fname = match self.next() {
                 Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
@@ -10435,6 +10502,180 @@ impl SvaParser {
             sub.sequences = self.sequences.clone();
             sub.specs = self.specs.clone();
             sub.spec_stack = self.spec_stack.clone();
+            // Pure leaf path? ident (.ident | [lit])*
+            fn leaf_path_toks(
+                toks: &[proc_macro2::TokenTree],
+            ) -> Option<(String, String)> {
+                let root = match toks.first() {
+                    Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                    _ => return None,
+                };
+                let mut leaf = root.clone();
+                let mut i = 1;
+                while i < toks.len() {
+                    match &toks[i] {
+                        proc_macro2::TokenTree::Punct(p) if p.as_char() == '.' => {
+                            match toks.get(i + 1) {
+                                Some(proc_macro2::TokenTree::Ident(id)) => {
+                                    leaf = format!("{leaf}.{}", id);
+                                    i += 2;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        proc_macro2::TokenTree::Group(g)
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Bracket =>
+                        {
+                            let inner: Vec<_> =
+                                g.stream().into_iter().collect();
+                            match inner.as_slice() {
+                                [proc_macro2::TokenTree::Literal(l)] => {
+                                    leaf = format!("{leaf}[{l}]");
+                                    i += 1;
+                                }
+                                _ => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Some((leaf, root))
+            }
+            let sysfn_kind = match fname.as_str() {
+                "rose" => Some(quote!(::ratchet_formal::prop::SysFn::Rose)),
+                "fell" => Some(quote!(::ratchet_formal::prop::SysFn::Fell)),
+                "stable" => Some(quote!(::ratchet_formal::prop::SysFn::Stable)),
+                "changed" => {
+                    Some(quote!(::ratchet_formal::prop::SysFn::Changed))
+                }
+                "onehot" => Some(quote!(::ratchet_formal::prop::SysFn::OneHot)),
+                "onehot0" => {
+                    Some(quote!(::ratchet_formal::prop::SysFn::OneHot0))
+                }
+                "isunknown" => {
+                    Some(quote!(::ratchet_formal::prop::SysFn::IsUnknown))
+                }
+                _ => None,
+            };
+            if sysfn_kind.is_some() || fname == "countones" {
+                if let Some((leaf, root)) = leaf_path_toks(&sub.toks) {
+                    if !self.census.is_empty() && !self.census.contains(&root) {
+                        return Err(self.err(format!(
+                            "sva!: leaf `{root}` is not in the declared census ({}) — unknown leaf",
+                            self.census.join(", ")
+                        )));
+                    }
+                    if let Some(kind) = sysfn_kind {
+                        let base = quote!(
+                            ::ratchet_formal::prop::Prop::SysFn(#kind, #leaf.to_string())
+                        );
+                        return self.maybe_repetition(base);
+                    }
+                    // $countones(leaf) [cmp (literal | leaf)]
+                    let op = if self.peek_punct('=') || self.peek_punct('!')
+                        || self.peek_punct('<') || self.peek_punct('>')
+                    {
+                        let first = match self.next() {
+                            Some(proc_macro2::TokenTree::Punct(p)) => p.as_char(),
+                            _ => unreachable!(),
+                        };
+                        let eq = self.eat_punct('=');
+                        match (first, eq) {
+                            ('=', true) => "==",
+                            ('!', true) => "!=",
+                            ('<', true) => "<=",
+                            ('<', false) => "<",
+                            ('>', true) => ">=",
+                            ('>', false) => ">",
+                            _ => {
+                                return Err(self.err(
+                                    "expected comparison after $countones(..) in sva! DSL"
+                                        .into(),
+                                ))
+                            }
+                        }
+                    } else {
+                        "!="
+                    };
+                    let rhs = if matches!(
+                        self.peek(),
+                        Some(proc_macro2::TokenTree::Literal(_))
+                    ) || self.peek_punct('-')
+                    {
+                        let v = self.int_lit()?;
+                        quote!(::ratchet_formal::prop::PropExpr::Const(#v))
+                    } else if matches!(
+                        self.peek(),
+                        Some(proc_macro2::TokenTree::Ident(_))
+                    ) {
+                        // Leaf-path RHS: consume ident (.ident|[lit])*
+                        let start = self.pos;
+                        self.pos += 1;
+                        loop {
+                            if self.peek_punct('.')
+                                && matches!(
+                                    self.toks.get(self.pos + 1),
+                                    Some(proc_macro2::TokenTree::Ident(_))
+                                )
+                            {
+                                self.pos += 2;
+                            } else if matches!(
+                                self.peek(),
+                                Some(proc_macro2::TokenTree::Group(g))
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Bracket
+                            ) {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let (leaf, root) =
+                            leaf_path_toks(&self.toks[start..self.pos])
+                                .ok_or_else(|| {
+                                    self.err(
+                                        "bad leaf path after $countones comparison in sva! DSL"
+                                            .into(),
+                                    )
+                                })?;
+                        if !self.census.is_empty()
+                            && !self.census.contains(&root)
+                        {
+                            return Err(self.err(format!(
+                                "sva!: leaf `{root}` is not in the declared census ({}) — unknown leaf",
+                                self.census.join(", ")
+                            )));
+                        }
+                        quote!(::ratchet_formal::prop::PropExpr::Leaf(
+                            #leaf.to_string()
+                        ))
+                    } else {
+                        quote!(::ratchet_formal::prop::PropExpr::Const(0))
+                    };
+                    let base = quote!(
+                        ::ratchet_formal::prop::Prop::ArithCmp {
+                            lhs: ::ratchet_formal::prop::PropExpr::CountOnes(
+                                #leaf.to_string()
+                            ),
+                            op: #op,
+                            rhs: #rhs,
+                        }
+                    );
+                    return self.maybe_repetition(base);
+                }
+                if fname == "onehot"
+                    || fname == "onehot0"
+                    || fname == "countones"
+                    || fname == "isunknown"
+                {
+                    return Err(self.refused(&format!(
+                        "${fname} of a non-leaf expression (sampled-value bit functions take a census leaf)"
+                    )));
+                }
+                // $rose/$fell/$stable/$changed of a boolean
+                // expression: historical desugaring below.
+            }
             let inner = sub.prop()?;
             return Ok(match fname.as_str() {
                 "past" => quote!(::ratchet_formal::prop::Prop::Past(Box::new(#inner))),
@@ -10460,6 +10701,18 @@ impl SvaParser {
                         )),
                     ]),
                 ])),
+                "changed" => quote!(::ratchet_formal::prop::Prop::Or(vec![
+                    ::ratchet_formal::prop::Prop::And(vec![
+                        #inner.clone(),
+                        ::ratchet_formal::prop::Prop::Not(Box::new(
+                            ::ratchet_formal::prop::Prop::Past(Box::new(#inner.clone())),
+                        )),
+                    ]),
+                    ::ratchet_formal::prop::Prop::And(vec![
+                        ::ratchet_formal::prop::Prop::Not(Box::new(#inner.clone())),
+                        ::ratchet_formal::prop::Prop::Past(Box::new(#inner)),
+                    ]),
+                ])),
                 other => {
                     return Err(self.refused(&format!("${other}")));
                 }
@@ -10474,7 +10727,9 @@ impl SvaParser {
             sub.specs = self.specs.clone();
             sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
-            return self.maybe_repetition(inner);
+            let inner = self.maybe_triggered(inner)?;
+            let inner = self.maybe_repetition(inner)?;
+            return self.maybe_triggered(inner);
         }
         // integer literal comparison: constant fold (bound
         // variable substituted by a literal in forall/exists)
@@ -11329,8 +11584,42 @@ impl SvaParser {
         };
         self.maybe_repetition(combined)
     }
+    /// `seq.triggered` postfix (IEEE 1800 16.13.6):
+    /// boolean, true in the cycle a match ends. Applies
+    /// to a named sequence reference, a parenthesized
+    /// sequence, first_match(..), and a repetition
+    /// result. `.matched` is outside the fragment and
+    /// refuses by name.
+    fn maybe_triggered(
+        &mut self,
+        base: TokenStream2,
+    ) -> syn::Result<TokenStream2> {
+        if self.peek_punct('.')
+            && matches!(self.toks.get(self.pos + 1),
+                Some(proc_macro2::TokenTree::Ident(id))
+                    if id.to_string() == "triggered"
+                        || id.to_string() == "matched")
+        {
+            self.pos += 1;
+            let method = match self.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => unreachable!(),
+            };
+            if method == "matched" {
+                return Err(self.refused(
+                    ".matched (outside the supported fragment; use .triggered)",
+                ));
+            }
+            return Ok(quote!(
+                ::ratchet_formal::prop::Prop::Triggered(Box::new(#base))
+            ));
+        }
+        Ok(base)
+    }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
-    /// `[*]` unbounded and `[->n]`/`[=n]` goto are refused.
+    /// Bounded goto `[->n:bound]` / non-consecutive
+    /// `[=n:bound]` (2026-12-25). `[*]` and unbounded
+    /// `[->n]`/`[=n]` are refused naming the bounded form.
     fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
         if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
             let mut sub = match self.next() {
@@ -11346,7 +11635,7 @@ impl SvaParser {
             };
             // re-dispatch on bracket contents with a sentinel
             let inner = sub.maybe_repetition_inner(base)?;
-            return Ok(inner);
+            return self.maybe_triggered(inner);
         }
         Ok(base)
     }
@@ -11375,10 +11664,48 @@ impl SvaParser {
             }
             return Ok(quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*])));
         }
-        if self.peek_punct('-') || self.peek_punct('=') {
-            return Err(self.refused("[->n]/[=n] goto/non-consecutive repetition"));
+        // Bounded goto [->n:bound] / non-consecutive [=n:bound].
+        let goto = if self.eat_punct('-') {
+            if !self.eat_punct('>') {
+                return Err(self.err("expected [->n:bound] goto repetition in sva! DSL".into()));
+            }
+            Some(true)
+        } else if self.eat_punct('=') {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(goto) = goto {
+            let (spelling, ctor) = if goto {
+                ("[->n:bound]", "Goto")
+            } else {
+                ("[=n:bound]", "NonConsecutive")
+            };
+            let n = self.int_lit()?;
+            if !self.eat_punct(':') {
+                return Err(self.refused(&format!(
+                    "unbounded {} repetition (use bounded {spelling})",
+                    if goto { "[->n] goto" } else { "[=n] non-consecutive" }
+                )));
+            }
+            let bound = self.int_lit()?;
+            if self.peek().is_some() {
+                return Err(self.err(format!("trailing tokens in {spelling} repetition")));
+            }
+            if n <= 0 || bound < 0 || bound > 64 || n > bound + 1 {
+                return Err(self.err(format!(
+                    "bad {spelling} repetition: count {n} bound {bound} (count >= 1, bound <= 64, count <= bound+1; named refusal)"
+                )));
+            }
+            let (n, bound) = (n as u32, bound as u32);
+            let ctor = syn::Ident::new(ctor, proc_macro2::Span::call_site());
+            return Ok(quote!(::ratchet_formal::prop::Prop::#ctor(
+                Box::new(#base),
+                #n,
+                #bound
+            )));
         }
-        Err(self.err("expected [*n] repetition in sva! DSL".into()))
+        Err(self.err("expected [*n], [->n:bound], or [=n:bound] repetition in sva! DSL".into()))
     }
 }
 

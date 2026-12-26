@@ -55,15 +55,99 @@ let props = ratchet::sva! {
     fair: assume property (@(posedge clk) always s_eventually grant);
     hold: assert property (@(posedge clk) busy s_until done);
     weak: assert property (@(posedge clk) busy until done);
+    g2: assert property (@(posedge clk) grant[->2:4]);
+    th: assert property (@(posedge clk) busy throughout grant[->2:4]);
 };
 ```
 
 Bounded fragment: `|->` overlapping, `|=>` non-overlapping,
-`##n`, `##[lo:hi]`, sequences, `[*n]`, `$rose/$fell/$past`,
-`disable iff`, bounded until/eventually, in-block
+`##n`, `##[lo:hi]`, sequences, `[*n]`, `$past`,
+sampled-value system functions (below), `disable iff`,
+bounded until/eventually, in-block
 `spec name(params) = <prop>;` declarations, bounded
 `forall(i, lo..hi, pred)` unrolled. Assert = bad stays 0,
 cover = SAT hit, assume = per-cycle legality.
+
+Sampled-value system functions over a census leaf, exact
+IEEE 1800 semantics: `$rose(x)`/`$fell(x)` test the leaf's
+least significant bit against the previous cycle,
+`$stable(x)`/`$changed(x)` the full value (so
+`$stable(count)` fails on `2 -> 3`, where nonzero-ness is
+stable), `$onehot(x)`/`$onehot0(x)` exactly/at most one bit
+set, and `$countones(x)` as an arithmetic term in a
+comparison. History functions (`$rose`/`$fell`/`$stable`/
+`$changed`) are undecided at attempt cycle 0, like `$past`;
+bit functions decide immediately. Combinator forms
+`rose(x)`, `stable(x)`, `onehot(x)`, `countones(x) <= 1`
+lower to the identical AST. A boolean-expression argument
+to `$rose`/`$fell`/`$stable`/`$changed` keeps the boolean
+desugaring; bit functions refuse non-leaf arguments by
+name, and `$onehot`/`$countones` on an Int-sorted leaf
+refuse in SMT compilation (no width; Bool/BV leaves are
+exact in evaluator, SMT, monitor, and native SVA).
+
+```rust
+let sys = ratchet::sva! {
+    census(req, grant, count, busy);
+    edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
+    quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
+    arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+};
+```
+SVA breadth (bounded): goto `a[->2:4]` (match ends at the
+2nd `a` within 4 cycles), non-consecutive `a[=2:4]` (may
+end after the 2nd `a`, before a 3rd), `seq intersect seq`
+(common match end), `e throughout seq` (`e` on every match
+cycle), `inner within outer`, `first_match(seq)` (earliest
+end only). Combinators: `goto(p, n, bound)`,
+`nonconsecutive(p, n, bound)`, `intersect(a, b)`,
+`throughout(e, seq)`, `within(a, b)`, `first_match(seq)`.
+The bound is explicit — unbounded `[->n]`/`[=n]` refuse by
+name naming the bounded spelling (no finite monitor
+window); count 0, bound > 64, liveness/property-form
+sequence operands, and temporal `throughout` expressions
+also refuse by name. Evaluator match ends, SMT monitor
+compilation, and monitor RTL share the semantics; native
+SVA emission expands bounded breadth to the deciding-cycle
+`$past` formula (variable-length `intersect`, needed to
+cap a goto end idiomatically, is Verilator-unsupported,
+checked), truth-exact at attempt+window.
+
+SVA tail: `$isunknown(x)` (any bit X/Z, IEEE 1800) and
+sequence `.triggered` (true in the cycle a match ends,
+matches attempted every cycle; IEEE 1800 16.13.6).
+`$isunknown` boundary, named: the property model is
+2-state (Bool/BV/Int leaves, no X/Z, no per-cycle
+validity leaf), so the evaluator and SMT compilation
+are constant-false and `!$isunknown(x)` is vacuous on
+those routes; monitor RTL and native SVA spell
+`$isunknown(x)` natively, live only in a 4-state tool
+(Verilator folds X/Z to 2-state, checked, so it cannot
+witness X). Combinator `isunknown(x)`; non-leaf
+arguments refuse by name. `.triggered` spellings:
+`handshake.triggered` (named sequence), `(a ##1
+b).triggered`, `a[->2:4].triggered`,
+`first_match(seq).triggered`, combinator
+`triggered(seq)`. Attempts before cycle `window(seq)`
+are undecided (pre-trace match starts may end there);
+SMT compilation refuses them by name and
+monitor/native disable them via past depth
+`window(seq)` plus inner history. Native emission
+expands `.triggered` to the boolean `$past` formula
+over match starts (`.triggered` spelling is
+Verilator-unsupported, checked), deciding at the
+attempt cycle. Liveness/unbounded `.triggered`
+operands and `.matched` refuse by name.
+
+```rust
+let tail = ratchet::sva! {
+    census(req, grant, count, busy);
+    sequence handshake; req ##1 grant; endsequence
+    done: cover property (@(posedge clk) handshake.triggered);
+    known: assert property (@(posedge clk) !$isunknown(count));
+    arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+};
+```
 
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules
@@ -114,8 +198,13 @@ ensures-non-trivial + requires-violable legs.
 
 Specs: `#[spec]` predicate/value helpers (closed specs emit
 SMT `define-fun`, captured-leaf specs expand);
-`#[spec(recursive)]` emits `define-fun-rec` (mutual
-recursion and captured-leaf recursive specs refuse);
+`#[spec(recursive)]` emits `define-fun-rec`, and a
+mutually recursive group of closed recursive specs emits
+one `define-funs-rec` (every cycle member must be marked
+recursive; captured-leaf recursive specs and division
+obligations inside a mutual group refuse; engines that
+accept define-fun-rec but not the mutual form are
+capability-probed and refuse by name);
 bounded `forall(i, 0..N, pred)` unrolls (cap 1024);
 unbounded `forall(i, u32, pred)` / `exists(i, u32, pred)`
 lower to real SMT quantifiers (`ALL` logic,
@@ -131,7 +220,27 @@ requires+invariant; `#[total]` adds bounded-loop census
 (data-dependent loops refuse); `#[total(variant = expr)]`
 adds decrease + bounded-below obligation pair-required —
 loop-bound must still discharge, a variant never licenses
-silent truncation. `#[axiom]` is opt-in, listed
+silent truncation.
+
+Loop invariants: `loop_invariant!(pred);` as a leading
+statement of a `while`/`loop`/range-`for` body (iterator-`for` refuses by name) (formal-only,
+expands to nothing in simulator/SV) emits entry +
+preservation obligations, class `loop-invariant`,
+discharged pair-required as their own contract leg;
+`proven()` requires them, census records the invariant.
+Non-leading, outside-loop, and non-bool forms refuse by
+name. Assumption cut: entry+preservation legs discharge
+first, pair-required; only then are the per-iteration
+head facts (`iter_cond => pred`) asserted as assumptions
+in the ensures / div-guard / never-panics / variant legs
+(summary names `loop-invariant-cut`). An unproven
+invariant assumes nothing. The transition encoding and
+`ts.obligations` stay uncut, so C1/C3 discharge is
+unchanged; loop-bound still must discharge. Ensures /
+div-guard cuts additionally require no caller sites, so a
+cut proved using a site contract never imports that
+dependency into the ensures leg.
+`#[axiom]` is opt-in, listed
 unconditionally, never counts proven; corpus use is none,
 scan-asserted.
 
@@ -175,11 +284,107 @@ Illegal bins are checked before ignore bins; overlapping
 regular bins and duplicate labels/values refuse by name.
 Cover-directed campaigns close bins by construction.
 
+## Counterexample waveforms (FST)
+
+A SAT verdict's solver model replays concretely into an FST
+waveform for WHAT/GTKWave instead of raw assignments:
+
+```rust
+let (path, trace) = ts.write_counterexample_fst_in_dir(
+    "cex_out", "counter.inc", &model, depth, Some(&bad))?;
+assert_eq!(trace.violation_cycle, Some(3));
+// path == cex_out/counter_counter_inc_count_limit_cycle3.fst
+```
+
+Replay starts from the model's cycle-0 boundary state when
+present (induction-step models), else the encoded init (BMC
+models), and drives witness inputs through the transition
+system, so state/inputs/outputs/leaves are the values the
+system itself computes. Signals sit under the component
+scope in `state`/`inputs`/`outputs`/`leaves`/`obligations`
+subscopes, with `clk` toggling at half-cycle times (1 ns
+timescale, posedge at odd times, same convention as the
+simulator trace), a `violation` marker asserted for the
+whole first violating cycle (the given `bad`, or the first
+obligation class to fire when `bad` is `None`),
+per-obligation-class flags, and a `legal` flag for stimulus
+legality. The final row is the boundary state after the
+last tick with inputs/outputs held.
+
+The caller chooses only the directory (created if
+missing); the file is auto-named
+`<component>_<contract>_<class>_cycle<cycle>.fst`, where
+class is the obligation class(es) violated at the first
+violating cycle and every segment is sanitized to
+`[A-Za-z0-9_]`. An existing file is never overwritten —
+collisions take `_2`, `_3`, ... suffixes. For several
+failing contracts at once,
+`write_counterexamples_fst_in_dir(dir, &[CexFstQuery { .. }, ..])`
+writes one auto-named file per query, in order, with the
+same collision rule inside the batch.
+`write_counterexample_fst(model, depth, bad, path)` remains
+for an exact caller-chosen file name.
+`counterexample_replay_mismatches` checks every assignment
+the solver actually made against the replay; a mismatch
+means the model is not a trace of this system (wrong depth
+or stale encoding) and the waveform would mislead.
+
+## Probe layers
+
+`#[probe(layer = "debug", expr = ...)]` fields are
+observation only for design code: formal encoding strips
+every probe layer from the transition system (no
+state/input/output/obligation; strip-asserted
+differentially; the shape ledger records
+`probe-field`/`probe-rw` plus `probe-layer:<layer>`). The
+stripped fields are listed, not silently dropped:
+
+```rust
+for p in &encoded.probe_layers {
+    // p.field, p.layer, p.rw
+}
+```
+
+A **read probe can be read in assertions** (probe-in-
+assertion): its `expr = ...` becomes a derived property
+leaf over boundary state (the settled state at the cycle
+boundary; runtime trace rows present the same snapshot),
+listed in `encoded.probe_leaves`. Contracts read it as
+`self.<probe>` (pre) / `post(self.<probe>)`, SVA and the
+concrete evaluator read the leaf by name, and native
+SVA/monitor binding expands the expression inline over
+the bound state leaves — the probe itself is not emitted
+to SV, so no probe signal needs to exist there. In a
+hierarchy, a subcomponent contract still spells it
+`self.<probe>` / `post(self.<probe>)`; census resolution
+maps it to the flattened instance probe, whose boundary
+leaf is `<instance>.<probe>` (probe-of-probe included).
+Plain config fields read by the probe expression resolve
+the same way as in transition-system lowering: an exact
+flattened config value (`leaf__base`) wins over the shared
+unqualified value (`base`).
+The probe expression must be in the contract fragment (state leaves,
+config consts, arithmetic incl. `wrapping_add/sub/mul`,
+specs); composite probe types refuse by name. An `rw`
+probe has no derived leaf: force/release is a testbench
+action, proofs are stated under strip + no-force, and
+reading an `rw` probe in a contract/assertion refuses by
+name. Reading or forcing any probe in checked design code
+still refuses by name.
+
+Layer names are flat identifiers
+(`[A-Za-z0-9_-]+`); a missing or non-flat layer refuses by
+name at encode time, matching the derive layer. SV emission
+policy is per layer (`ProbePolicy::Strip` default,
+byte-identical SV; `Ports`/`Bind` observe), keyed on the
+same layer name this ledger records.
+
 ## Refusals
 
 Out-of-fragment is refused **by name**, never silently
 approximated: unbound leaf, division obligation escaping a
-binder, shadowing, mutual recursion, nested-temporal forms
+binder, shadowing, non-recursive cycle member,
+nested-temporal forms
 outside the monitor fragment, liveness to monitor/SMT,
 quantifier to SV emission, duplicate engine, incapable
 engine for the query fragment, oversized randc domain,

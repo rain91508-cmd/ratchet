@@ -2172,11 +2172,35 @@ pub struct Env {
     pub locals: HashMap<String, Local>,
     pub aliases: HashMap<String, Alias>,
     pub const_locals: HashMap<String, i128>,
+    /// Names in `const_locals` whose value is sound for
+    /// substitution/folding at this program point: bound
+    /// unconditionally (cond_depth == 0) from a sound-constant
+    /// initializer, or a helper parameter bound to a sound
+    /// constant argument. `const_locals` alone also carries
+    /// branch-local bindings used only for unroll-bound
+    /// derivation, which must never fold a read.
+    pub const_sound: HashSet<String>,
+    /// Data-dependent guard nesting (if/match branch,
+    /// short-circuit RHS, guarded loop iteration, post-return
+    /// guard). Constant bindings made under a guard are not
+    /// sound after it.
+    pub cond_depth: usize,
+    /// Saved (const_locals, const_sound) at each conditional
+    /// scope entry; merged on exit so branch-local constants
+    /// fold inside the branch but never leak past it, and an
+    /// outer constant assigned in a branch is invalidated.
+    pub const_stack: Vec<(HashMap<String, i128>, HashSet<String>)>,
     /// Upper bounds on locals from early-return guards
     /// (`if i > 64 { return .. }` bounds i <= 64 afterwards),
     /// for while-unroll bound derivation only.
     pub upper_bounds: HashMap<String, i128>,
     pub return_var: Option<(String, Ty)>,
+    /// Constant return tracking: None = no return seen,
+    /// Some(None) = non-constant/differing return,
+    /// Some(Some(v)) = every return so far is sound const v.
+    pub return_const: Option<Option<i128>>,
+    /// Unique id of the enclosing action/helper invocation.
+    pub inline_id: u64,
     pub done_flag: Option<String>,
     /// (break flag, continue flag) per enclosing loop.
     pub loop_flags: Vec<(String, String)>,
@@ -2191,12 +2215,20 @@ pub struct Env {
 
 impl Env {
     pub fn new(body_id: &str, action: &str, subst: Subst) -> Env {
+        static NEXT_INLINE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let inline_id = NEXT_INLINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Env {
             locals: HashMap::new(),
             aliases: HashMap::new(),
             const_locals: HashMap::new(),
+            const_sound: HashSet::new(),
+            cond_depth: 0,
+            const_stack: Vec::new(),
             upper_bounds: HashMap::new(),
             return_var: None,
+            return_const: None,
+            inline_id,
             done_flag: None,
             loop_flags: Vec::new(),
             body_id: body_id.to_string(),
@@ -2205,6 +2237,23 @@ impl Env {
             assert_gate: None,
             subst,
             self_type: None,
+        }
+    }
+
+    pub fn push_const_scope(&mut self) {
+        self.cond_depth += 1;
+        self.const_stack
+            .push((self.const_locals.clone(), self.const_sound.clone()));
+    }
+
+    pub fn pop_const_scope(&mut self) {
+        self.cond_depth -= 1;
+        if let Some((saved_locals, saved_sound)) = self.const_stack.pop() {
+            self.const_locals
+                .retain(|k, v| saved_locals.get(k) == Some(v));
+            self.const_sound.retain(|k| {
+                saved_sound.contains(k) && self.const_locals.contains_key(k)
+            });
         }
     }
 }
@@ -2300,6 +2349,17 @@ pub struct Emitter<'w> {
     /// assembly; drives the `obs_*` ports when exposed.
     pub signals: Vec<VersionSignal>,
     pub probe_ports: Vec<crate::ProbePort>,
+    /// done/brk/cont flag temps actually assigned 1 so far in
+    /// emission order. A guard on a flag not in this set is
+    /// constant-true at its program point (the only assignments
+    /// are the default 0 and break/continue/return sites, none
+    /// lowered yet — e.g. a const-pruned early return), so the
+    /// guard is omitted and constants flow through.
+    pub flags_may_set: HashSet<String>,
+    /// Pure-helper CSE caches (see inline_fn).
+    pub cse_cache: HashMap<String, Value>,
+    pub const_cse_cache: HashMap<String, Value>,
+    pub local_epoch: HashMap<String, u64>,
 }
 
 pub fn is_simple_expr(e: &str) -> bool {
@@ -3370,6 +3430,7 @@ impl<'w> Emitter<'w> {
             }
             Expr::Break(_) => {
                 if let Some((brk, _)) = env.loop_flags.last().cloned() {
+                    self.flags_may_set.insert(brk.clone());
                     self.line(format!("{brk} = 1'b1;"));
                 } else {
                     return err("break outside a loop in synth action");
@@ -3378,6 +3439,7 @@ impl<'w> Emitter<'w> {
             }
             Expr::Continue(_) => {
                 if let Some((_, cont)) = env.loop_flags.last().cloned() {
+                    self.flags_may_set.insert(cont.clone());
                     self.line(format!("{cont} = 1'b1;"));
                 } else {
                     return err("continue outside a loop in synth action");
@@ -3473,6 +3535,23 @@ impl<'w> Emitter<'w> {
         if segs.len() == 1 {
             let name = &segs[0];
             if let Some(local) = env.locals.get(name).cloned() {
+                // Sound-constant local: substitute the literal.
+                // This is what lets bounds assertions, branch
+                // conditions, and index selects fold in helper
+                // loop unrolls (mask/plru/lru walks).
+                if env.const_sound.contains(name) {
+                    if let Some(v) = env.const_locals.get(name).copied() {
+                        if local.ty == Ty::Bool {
+                            return Ok(Value::bool_lit(v != 0));
+                        }
+                        if local.ty.is_int_like() {
+                            return Ok(Value::new(
+                                int_literal(v, local.ty.width()),
+                                local.ty,
+                            ));
+                        }
+                    }
+                }
                 return Ok(Value::new(local.sv, local.ty));
             }
             if let Some(alias) = env.aliases.get(name).cloned() {
@@ -4091,6 +4170,100 @@ impl<'w> Emitter<'w> {
         ))
     }
 
+    /// Both-operands-constant fold for binary ops. Returns
+    /// None when either operand is not a literal or the
+    /// operation would fault in CL (plain overflow, div/rem
+    /// by zero or MIN/-1, shift amount out of range): the
+    /// unfolder path then emits the fault assertion, so a
+    /// fold never hides a fault.
+    fn fold_const_binary(&self, op: BinOp, lhs: &Value, rhs: &Value) -> Option<Value> {
+        let ty = &lhs.ty;
+        if !(ty.is_int_like() || *ty == Ty::Bool) {
+            return None;
+        }
+        let w = ty.width().max(1);
+        if w >= 127 {
+            return None;
+        }
+        let lc = const_of_expr(&lhs.expr)?;
+        let rc = const_of_expr(&rhs.expr)?;
+        let signed = ty.is_signed();
+        let interp = |v: i128, w: u32, signed: bool| -> i128 {
+            if signed && v >= (1i128 << (w - 1)) {
+                v - (1i128 << w)
+            } else {
+                v
+            }
+        };
+        let l = interp(lc, w, signed);
+        let (min, max) = if signed {
+            (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
+        } else {
+            (0, (1i128 << w) - 1)
+        };
+        let lit = |v: i128| Value::new(int_literal(v, w), ty.clone());
+        match op {
+            BinOp::Eq(_) => Some(Value::bool_lit(lc == rc)),
+            BinOp::Ne(_) => Some(Value::bool_lit(lc != rc)),
+            BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) => {
+                let r = interp(rc, w, signed);
+                Some(Value::bool_lit(match op {
+                    BinOp::Lt(_) => l < r,
+                    BinOp::Le(_) => l <= r,
+                    BinOp::Gt(_) => l > r,
+                    _ => l >= r,
+                }))
+            }
+            BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) => {
+                let r = interp(rc, w, signed);
+                let v = match op {
+                    BinOp::Add(_) => l.checked_add(r)?,
+                    BinOp::Sub(_) => l.checked_sub(r)?,
+                    _ => l.checked_mul(r)?,
+                };
+                if matches!(ty, Ty::Bits { .. }) {
+                    // Bits arithmetic wraps by definition.
+                    Some(lit(v))
+                } else if v < min || v > max {
+                    None
+                } else {
+                    Some(lit(v))
+                }
+            }
+            BinOp::Div(_) | BinOp::Rem(_) => {
+                let r = interp(rc, w, signed);
+                if r == 0 || (l == min && r == -1) {
+                    return None;
+                }
+                Some(lit(if matches!(op, BinOp::Div(_)) {
+                    l / r
+                } else {
+                    l % r
+                }))
+            }
+            BinOp::BitAnd(_) => Some(lit(lc & rc)),
+            BinOp::BitOr(_) => Some(lit(lc | rc)),
+            BinOp::BitXor(_) => Some(lit(lc ^ rc)),
+            BinOp::Shl(_) | BinOp::Shr(_) => {
+                // Shift amount is the rhs in its own type.
+                let rw = rhs.ty.width().max(1);
+                let amt = interp(rc, rw, rhs.ty.is_signed());
+                if amt < 0 || amt >= w as i128 {
+                    return None;
+                }
+                let amt = amt as u32;
+                if matches!(op, BinOp::Shl(_)) {
+                    Some(lit(lc << amt))
+                } else if signed {
+                    Some(lit(l >> amt))
+                } else {
+                    Some(lit(lc >> amt))
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn lower_binary(
         &mut self,
         b: &syn::ExprBinary,
@@ -4110,7 +4283,9 @@ impl<'w> Emitter<'w> {
                 };
                 self.line(format!("if ({cond}) begin"));
                 self.indent += 1;
+                env.push_const_scope();
                 let rhs = self.lower_expr(&b.right, env, Some(&Ty::Bool))?;
+                env.pop_const_scope();
                 let rhs = self.coerce(rhs, &Ty::Bool)?;
                 self.line(format!("{} = {};", result.expr, rhs.expr));
                 self.indent -= 1;
@@ -4200,6 +4375,19 @@ impl<'w> Emitter<'w> {
             BinOp::Ge(_) => ">=",
             _ => return err("unsupported binary operator in synth action"),
         };
+        if let Some(v) = self.fold_const_binary(b.op, &lhs, &rhs) {
+            if matches!(b.op, BinOp::Div(_) | BinOp::Rem(_)) {
+                self.record_divmod(env, b, &lhs, &rhs);
+            }
+            self.shape(if is_compare {
+                "comparison"
+            } else if is_shift {
+                "shift"
+            } else {
+                "arithmetic"
+            });
+            return Ok(v);
+        }
         if is_compare {
             if lhs.ty != rhs.ty {
                 return err(format!(
@@ -4419,8 +4607,10 @@ impl<'w> Emitter<'w> {
     /// trailing state).
     fn assign_result(&mut self, result: &str, value: &str, env: &Env) {
         match &env.done_flag {
-            Some(done) => self.line(format!("if (!{done}) {result} = {value};")),
-            None => self.line(format!("{result} = {value};")),
+            Some(done) if self.flags_may_set.contains(done) => {
+                self.line(format!("if (!{done}) {result} = {value};"))
+            }
+            _ => self.line(format!("{result} = {value};")),
         }
     }
 
@@ -4439,9 +4629,11 @@ impl<'w> Emitter<'w> {
             let result = self.temp(&result_ty, None);
             self.line(format!("if ({cond}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             self.bind_pattern(&let_e.pat, &scrut, env)?;
             let v = self.lower_block_value(&i.then_branch, env, expected)?;
+            env.pop_const_scope();
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
                 self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4451,7 +4643,9 @@ impl<'w> Emitter<'w> {
             if let Some((_, els)) = &i.else_branch {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 let v = self.lower_expr(els, env, expected)?;
+                env.pop_const_scope();
                 if result_ty.width() > 0 {
                     let v = self.coerce(v, &result_ty)?;
                     self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4466,7 +4660,7 @@ impl<'w> Emitter<'w> {
         // width comparison): lower only the taken branch, so a
         // dead branch's unlowerable loop/helper never blocks
         // emission (`if DADDA { dadda_target(..) } else { .. }`).
-        if let Some(cv) = self.eval_const(&i.cond, env) {
+        if let Some(cv) = self.eval_const_sound(&i.cond, env) {
             self.shape("if-expr");
             if cv != 0 {
                 return self.lower_block_value(&i.then_branch, env, expected);
@@ -4502,8 +4696,10 @@ impl<'w> Emitter<'w> {
         let result = self.temp(&result_ty, None);
         self.line(format!("if ({}) begin", cond.expr));
         self.indent += 1;
+        env.push_const_scope();
         let saved = env.locals.clone();
         let v = self.lower_block_value(&i.then_branch, env, branch_expected.as_ref())?;
+        env.pop_const_scope();
         if result_ty.width() > 0 {
             let v = self.coerce(v, &result_ty)?;
             self.line(format!("{} = {};", result.expr, v.expr));
@@ -4513,7 +4709,9 @@ impl<'w> Emitter<'w> {
         if let Some((_, els)) = &i.else_branch {
             self.line("end else begin");
             self.indent += 1;
+            env.push_const_scope();
             let v = self.lower_expr(els, env, branch_expected.as_ref())?;
+            env.pop_const_scope();
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
                 self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4563,9 +4761,11 @@ impl<'w> Emitter<'w> {
                 self.line(format!("end else if ({cond}) begin"));
             }
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             self.bind_pattern(&arm.pat, &scrut, env)?;
             let v = self.lower_expr(&arm.body, env, arm_expected.as_ref())?;
+            env.pop_const_scope();
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
                 self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4755,12 +4955,14 @@ impl<'w> Emitter<'w> {
             Pat::Wild(_) | Pat::Lit(_) | Pat::Path(_) => Ok(()),
             Pat::Ident(id) => {
                 let name = id.ident.to_string();
+                *self.local_epoch.entry(name.clone()).or_insert(0) += 1;
                 if name != "_" {
                     let sv = self.new_var(&name, &scrut.ty);
                     if scrut.width() > 0 {
                         self.line(format!("{sv} = {};", scrut.expr));
                     }
                     env.const_locals.remove(&name);
+                    env.const_sound.remove(&name);
                     env.upper_bounds.remove(&name);
                     env.locals.insert(
                         name,
@@ -5004,6 +5206,12 @@ impl<'w> Emitter<'w> {
     }
 
     pub fn lower_return(&mut self, expr: Option<&Expr>, env: &mut Env) -> Result<(), EmitError> {
+        let rc = expr.and_then(|e| self.eval_const_sound(e, env));
+        env.return_const = Some(match (env.return_const, rc) {
+            (None, v) => v,
+            (Some(Some(a)), Some(b)) if a == b => Some(a),
+            _ => None,
+        });
         if let Some((var, ty)) = env.return_var.clone() {
             if ty.width() > 0 {
                 if let Some(e) = expr {
@@ -5018,6 +5226,7 @@ impl<'w> Emitter<'w> {
             let _ = self.lower_expr(e, env, None)?;
         }
         if let Some(done) = env.done_flag.clone() {
+            self.flags_may_set.insert(done.clone());
             self.line(format!("{done} = 1'b1;"));
         }
         self.shape("early-return");
@@ -7609,8 +7818,15 @@ impl<'w> Emitter<'w> {
         }
         let saved_locals = env.locals.clone();
         let saved_consts = env.const_locals.clone();
+        let saved_sound = env.const_sound.clone();
+        let saved_depth = env.cond_depth;
+        let saved_stack = env.const_stack.clone();
+        env.cond_depth = 0;
+        env.const_stack.clear();
         let saved_loops = env.loop_flags.clone();
         let saved_return = env.return_var.clone();
+        let saved_return_const = env.return_const;
+        env.return_const = None;
         let saved_done = env.done_flag.clone();
         for (name, local) in &ctx.move_copies {
             env.locals.insert(name.clone(), local.clone());
@@ -7690,15 +7906,21 @@ impl<'w> Emitter<'w> {
         })();
         env.locals = saved_locals;
         env.const_locals = saved_consts;
+        env.const_sound = saved_sound;
+        env.cond_depth = saved_depth;
+        env.const_stack = saved_stack;
         // A captured local the closure assigned is no longer an
         // elaboration constant for later unroll bounds.
         for name in &ctx.assigned_roots {
             if !ctx.move_copies.contains_key(name) {
                 env.const_locals.remove(name);
+                env.const_sound.remove(name);
+                *self.local_epoch.entry(name.clone()).or_insert(0) += 1;
             }
         }
         env.loop_flags = saved_loops;
         env.return_var = saved_return;
+        env.return_const = saved_return_const;
         env.done_flag = saved_done;
         result
     }
@@ -8770,6 +8992,22 @@ impl<'w> Emitter<'w> {
                     "width" => Ok(Value::new(int_literal(w as i128, 32), Ty::Usize)),
                     "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                         let rhs = self.lower_expr(&args[0], env, Some(&base_m.ty))?;
+                        if let (Some(l), Some(r)) =
+                            (const_of_expr(&base_m.expr), const_of_expr(&rhs.expr))
+                        {
+                            let v = match method {
+                                "wrapping_add" => l.checked_add(r),
+                                "wrapping_sub" => l.checked_sub(r),
+                                _ => l.checked_mul(r),
+                            };
+                            if let Some(v) = v {
+                                self.shape("bits-arithmetic");
+                                return Ok(Value::new(
+                                    int_literal(v, base_m.width()),
+                                    base_m.ty.clone(),
+                                ));
+                            }
+                        }
                         let op = match method {
                             "wrapping_add" => "+",
                             "wrapping_sub" => "-",
@@ -8806,6 +9044,41 @@ impl<'w> Emitter<'w> {
                     | "wrapping_rem" => {
                         let rhs = self.lower_expr(&args[0], env, Some(&ty))?;
                         let rhs = self.coerce(rhs, &ty)?;
+                        if w < 127 {
+                            if let (Some(l), Some(r)) =
+                                (const_of_expr(&base.expr), const_of_expr(&rhs.expr))
+                            {
+                            let interp = |v: i128| -> i128 {
+                                if signed && v >= (1i128 << (w - 1)) {
+                                    v - (1i128 << w)
+                                } else {
+                                    v
+                                }
+                            };
+                            let (l, r) = (interp(l), interp(r));
+                            let v = match method {
+                                "wrapping_add" => l.checked_add(r),
+                                "wrapping_sub" => l.checked_sub(r),
+                                "wrapping_mul" => l.checked_mul(r),
+                                "wrapping_div" if r != 0 => Some(l / r),
+                                "wrapping_rem" if r != 0 => Some(l % r),
+                                _ => None,
+                            };
+                            if let Some(v) = v {
+                                if method == "wrapping_div" || method == "wrapping_rem" {
+                                    self.record_divmod_source(
+                                        env,
+                                        method == "wrapping_div",
+                                        w,
+                                        true,
+                                        format!("{method}({})", args[0].to_token_stream()),
+                                    );
+                                }
+                                self.shape("wrapping-arithmetic");
+                                return Ok(Value::new(int_literal(v, w), ty.clone()));
+                            }
+                            }
+                        }
                         let op = match method {
                             "wrapping_add" => "+",
                             "wrapping_sub" => "-",
@@ -9962,14 +10235,147 @@ impl<'w> Emitter<'w> {
                 f.qual
             ));
         }
-        self.inline_stack.push(key);
+        // Pure-helper CSE. Key: phase/action/invocation/guard
+        // depth + qual + argument shapes with local epochs +
+        // subst + turbofish seed. Only simple argument shapes
+        // qualify, so argument values are pinned by the key.
+        // A hit reuses the first call's result var; its
+        // fault-assert temps execute under the same invocation
+        // and guard depth, i.e. whenever this call executes.
         let seed = self.turbofish_seed(&f.sig, path, env);
+        let arg_keys: Option<Vec<String>> =
+            args.iter().map(|a| self.cse_arg_key(a, env)).collect();
+        // Guard depth 0 only: at depth > 0 two calls can sit
+        // under different guard conditions (short-circuit
+        // RHS, match arms, branches), so the first call's
+        // result var may never have been assigned when the
+        // second executes. At depth 0 within one invocation
+        // every call executes whenever the invocation does.
+        let cse_key = if env.cond_depth == 0 {
+            arg_keys.as_ref().map(|aks| {
+                format!(
+                    "{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    self.phase,
+                    env.action,
+                    env.inline_id,
+                    f.qual,
+                    aks.join(","),
+                    env.subst.consts,
+                    env.subst
+                        .types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.describe()))
+                        .collect::<Vec<_>>(),
+                    seed.consts,
+                    seed.types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.describe()))
+                        .collect::<Vec<_>>(),
+                    expected.map(|t| t.describe()),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(k) = &cse_key {
+            if let Some(v) = self.cse_cache.get(k).cloned() {
+                self.shape("pure-helper-inline");
+                return Ok(v);
+            }
+        }
+        // Const-arg calls whose lowering added no assert temps
+        // or cost sites cache per phase across invocations.
+        let const_args: Option<Vec<i128>> =
+            args.iter().map(|a| self.eval_const_sound(a, env)).collect();
+        let const_key = const_args.as_ref().map(|cas| {
+            format!(
+                "{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                self.phase,
+                f.qual,
+                cas,
+                env.subst.consts,
+                env.subst
+                    .types
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.describe()))
+                    .collect::<Vec<_>>(),
+                seed.consts,
+                seed.types
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.describe()))
+                    .collect::<Vec<_>>(),
+                expected.map(|t| t.describe()),
+            )
+        });
+        if let Some(k) = &const_key {
+            if let Some(v) = self.const_cse_cache.get(k).cloned() {
+                self.shape("pure-helper-inline");
+                return Ok(v);
+            }
+        }
+        let asserts_before = self.assert_temps.len() + self.reset_assert_temps.len();
+        let cost_before = self.cost.len();
+        self.inline_stack.push(key);
         let r = self.inline_body(
             &f.sig, &f.block, None, args, env, expected, &f.qual, None, seed,
         );
         self.inline_stack.pop();
         self.shape("pure-helper-inline");
+        if let Ok(v) = &r {
+            if let Some(k) = cse_key {
+                self.cse_cache.insert(k, v.clone());
+            }
+            if let Some(k) = const_key {
+                // Literal results only: a result var assigned
+                // under one guard may hold its default when a
+                // later call under another guard reuses it.
+                if const_of_expr(&v.expr).is_some()
+                    && self.assert_temps.len() + self.reset_assert_temps.len() == asserts_before
+                    && self.cost.len() == cost_before
+                {
+                    self.const_cse_cache.insert(k, v.clone());
+                }
+            }
+        }
         r
+    }
+
+    fn cse_arg_key(&self, e: &Expr, env: &Env) -> Option<String> {
+        match e {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                if env.locals.contains_key(&name) {
+                    Some(format!(
+                        "{name}@{}",
+                        self.local_epoch.get(&name).copied().unwrap_or(0)
+                    ))
+                } else if let Some(v) = env.subst.consts.get(&name) {
+                    Some(format!("const:{name}={v}"))
+                } else {
+                    None
+                }
+            }
+            Expr::Lit(_) => Some(e.to_token_stream().to_string()),
+            Expr::Paren(p) => self.cse_arg_key(&p.expr, env),
+            Expr::Group(g) => self.cse_arg_key(&g.expr, env),
+            Expr::Cast(c) => Some(format!(
+                "({} as {})",
+                self.cse_arg_key(&c.expr, env)?,
+                c.ty.to_token_stream()
+            )),
+            Expr::Unary(u) => Some(format!(
+                "({}{})",
+                u.op.to_token_stream(),
+                self.cse_arg_key(&u.expr, env)?
+            )),
+            Expr::Binary(b) => Some(format!(
+                "({}{}{})",
+                self.cse_arg_key(&b.left, env)?,
+                b.op.to_token_stream(),
+                self.cse_arg_key(&b.right, env)?
+            )),
+            _ => None,
+        }
     }
 
     fn inline_method(
@@ -10048,7 +10454,7 @@ impl<'w> Emitter<'w> {
         // Evaluate arguments in caller env first (except &mut
         // aliases, which bind by reference).
         enum Bound {
-            Value(String, Value, Ty, Option<i128>, Option<i128>),
+            Value(String, Value, Ty, Option<i128>, Option<i128>, bool),
             Alias(String, Alias, Option<(String, Local)>),
         }
         let mut bound: Vec<Bound> = Vec::new();
@@ -10095,6 +10501,7 @@ impl<'w> Emitter<'w> {
                     }
                     None
                 });
+                let sound_arg = self.eval_const_sound(arg, env).is_some();
                 let upper_arg = self.expr_upper_bound(arg, env, 0);
                 let v = self.lower_expr(arg, env, None)?;
                 unify_type(pty, &v.ty, &mut subst, self);
@@ -10108,6 +10515,7 @@ impl<'w> Emitter<'w> {
                     resolved,
                     const_arg,
                     upper_arg,
+                    sound_arg,
                 ));
             }
         }
@@ -10129,8 +10537,13 @@ impl<'w> Emitter<'w> {
         let saved_locals = env.locals.clone();
         let saved_aliases = env.aliases.clone();
         let saved_consts = env.const_locals.clone();
+        let saved_sound = env.const_sound.clone();
+        let saved_depth = env.cond_depth;
+        let saved_stack = env.const_stack.clone();
         let saved_upper = env.upper_bounds.clone();
         let saved_return = env.return_var.clone();
+        let saved_return_const = env.return_const;
+        let saved_inline_id = env.inline_id;
         let saved_done = env.done_flag.clone();
         let saved_loops = env.loop_flags.clone();
         let saved_body = env.body_id.clone();
@@ -10139,6 +10552,9 @@ impl<'w> Emitter<'w> {
         env.locals.clear();
         env.aliases.clear();
         env.const_locals.clear();
+        env.const_sound.clear();
+        env.cond_depth = 0;
+        env.const_stack.clear();
         env.upper_bounds.clear();
         env.loop_flags.clear();
         env.body_id = body_id.to_string();
@@ -10162,16 +10578,23 @@ impl<'w> Emitter<'w> {
             }
             // Component plain method: `self` stays the component.
         }
+        let mut alias_locals: Vec<String> = Vec::new();
         for b in bound {
             match b {
-                Bound::Value(pname, v, resolved, const_arg, upper_arg) => {
+                Bound::Value(pname, v, resolved, const_arg, upper_arg, sound_arg) => {
                     let v = self.coerce(v.clone(), &resolved).unwrap_or(v);
                     let sv = self.new_var(&pname, &resolved);
                     if resolved.width() > 0 {
                         self.line(format!("{sv} = {};", v.expr));
                     }
                     if let Some(cv) = const_arg {
-                        env.const_locals.insert(pname.clone(), cv);
+                        env.const_locals.insert(
+                            pname.clone(),
+                            Self::norm_const(cv, &resolved),
+                        );
+                        if sound_arg {
+                            env.const_sound.insert(pname.clone());
+                        }
                     }
                     if let Some(ub) = upper_arg {
                         env.upper_bounds.insert(pname.clone(), ub);
@@ -10184,6 +10607,7 @@ impl<'w> Emitter<'w> {
                     // env (locals are otherwise cleared) so
                     // reads/writes land on the same SV var.
                     if let Some((name, local)) = caller_local {
+                        alias_locals.push(name.clone());
                         env.locals.entry(name).or_insert(local);
                     }
                     env.aliases.insert(pname, alias);
@@ -10193,6 +10617,12 @@ impl<'w> Emitter<'w> {
         }
         let ret_var = self.new_var("ret", &ret_ty);
         let done = self.flag("done");
+        env.return_const = None;
+        env.inline_id = {
+            static NEXT_HELPER_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1 << 40);
+            NEXT_HELPER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
         env.return_var = Some((ret_var.clone(), ret_ty.clone()));
         env.done_flag = Some(done.clone());
         let result = (|| -> Result<Value, EmitError> {
@@ -10212,13 +10642,25 @@ impl<'w> Emitter<'w> {
                         self.indent -= 1;
                         self.line("end");
                     } else if ret_ty.width() > 0 {
-                        self.line(format!("if (!{done}) begin"));
-                        self.indent += 1;
-                        let v = self.lower_expr(e, env, Some(&ret_ty))?;
-                        let v = self.coerce(v, &ret_ty)?;
-                        self.line(format!("if (!{done}) {ret_var} = {};", v.expr));
-                        self.indent -= 1;
-                        self.line("end");
+                        let tc = self.eval_const_sound(e, env);
+                        env.return_const = Some(match (env.return_const, tc) {
+                            (None, v) => v,
+                            (Some(Some(a)), Some(b)) if a == b => Some(a),
+                            _ => None,
+                        });
+                        if self.flags_may_set.contains(&done) {
+                            self.line(format!("if (!{done}) begin"));
+                            self.indent += 1;
+                            let v = self.lower_expr(e, env, Some(&ret_ty))?;
+                            let v = self.coerce(v, &ret_ty)?;
+                            self.line(format!("if (!{done}) {ret_var} = {};", v.expr));
+                            self.indent -= 1;
+                            self.line("end");
+                        } else {
+                            let v = self.lower_expr(e, env, Some(&ret_ty))?;
+                            let v = self.coerce(v, &ret_ty)?;
+                            self.line(format!("{ret_var} = {};", v.expr));
+                        }
                     } else {
                         self.line(format!("if (!{done}) begin"));
                         self.indent += 1;
@@ -10228,13 +10670,31 @@ impl<'w> Emitter<'w> {
                     }
                 }
             }
-            Ok(Value::new(ret_var.clone(), ret_ty.clone()))
+            match env.return_const {
+                Some(Some(v)) if ret_ty.width() > 0 => Ok(Value::new(
+                    int_literal(Self::norm_const(v, &ret_ty), ret_ty.width()),
+                    ret_ty.clone(),
+                )),
+                _ => Ok(Value::new(ret_var.clone(), ret_ty.clone())),
+            }
         })();
         env.locals = saved_locals;
         env.aliases = saved_aliases;
         env.const_locals = saved_consts;
+        env.const_sound = saved_sound;
+        env.cond_depth = saved_depth;
+        env.const_stack = saved_stack;
+        // A &mut local alias may have been assigned inside the
+        // helper; its caller constant no longer holds.
+        for name in &alias_locals {
+            env.const_locals.remove(name);
+            env.const_sound.remove(name);
+            *self.local_epoch.entry(name.clone()).or_insert(0) += 1;
+        }
         env.upper_bounds = saved_upper;
         env.return_var = saved_return;
+        env.return_const = saved_return_const;
+        env.inline_id = saved_inline_id;
         env.done_flag = saved_done;
         env.loop_flags = saved_loops;
         env.body_id = saved_body;
@@ -10701,6 +11161,53 @@ impl<'w> Emitter<'w> {
             }
             _ => None,
         };
+        // Sound-constant assignment tracking: a plain local
+        // assigned a sound-constant value (or compound-updated
+        // from a sound constant by a sound constant) stays
+        // foldable. Under a data guard the binding is
+        // branch-local: pop_const_scope invalidates it if the
+        // guard may not have executed.
+        let assign_const: Option<(String, i128)> = match left {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                if env.locals.contains_key(&name) {
+                    let v = match compound {
+                        None => self.eval_const_sound(right, env),
+                        Some(op) => {
+                            let old = if env.const_sound.contains(&name) {
+                                env.const_locals.get(&name).copied()
+                            } else {
+                                None
+                            };
+                            match (old, self.eval_const_sound(right, env)) {
+                                (Some(o), Some(r)) => match op {
+                                    BinOp::Add(_) => o.checked_add(r),
+                                    BinOp::Sub(_) => o.checked_sub(r),
+                                    BinOp::Mul(_) => o.checked_mul(r),
+                                    BinOp::Div(_) => o.checked_div(r),
+                                    BinOp::Rem(_) => o.checked_rem(r),
+                                    BinOp::BitAnd(_) => Some(o & r),
+                                    BinOp::BitOr(_) => Some(o | r),
+                                    BinOp::BitXor(_) => Some(o ^ r),
+                                    BinOp::Shl(_) => u32::try_from(r)
+                                        .ok()
+                                        .and_then(|r| o.checked_shl(r)),
+                                    BinOp::Shr(_) => u32::try_from(r)
+                                        .ok()
+                                        .and_then(|r| o.checked_shr(r)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
+                    };
+                    v.map(|v| (name, v))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let value = if let Some(op) = compound {
             let cur = self.lower_expr(left, env, None)?;
             let rhs = self.lower_expr(right, env, Some(&cur.ty))?;
@@ -10728,6 +11235,13 @@ impl<'w> Emitter<'w> {
             }
         };
         self.assign_place(left, value, env)?;
+        if let Some((name, cv)) = assign_const {
+            if let Some(ty) = env.locals.get(&name).map(|l| l.ty.clone()) {
+                env.const_locals
+                    .insert(name.clone(), Self::norm_const(cv, &ty));
+                env.const_sound.insert(name);
+            }
+        }
         if let Some((name, ub)) = assign_upper {
             env.upper_bounds.insert(name, ub);
         }
@@ -10914,7 +11428,9 @@ impl<'w> Emitter<'w> {
                         self.line(format!("{} = {};", local.sv, v.expr));
                     }
                     env.const_locals.remove(&name);
+                    env.const_sound.remove(&name);
                     env.upper_bounds.remove(&name);
+                    *self.local_epoch.entry(name).or_insert(0) += 1;
                     return Ok(());
                 }
                 if let Some(alias) = env.aliases.get(&name).cloned() {
@@ -11068,6 +11584,8 @@ impl<'w> Emitter<'w> {
                 if local.ty.width() > 0 {
                     self.line(format!("{} = {};", local.sv, v.expr));
                 }
+                env.const_locals.remove(name);
+                env.const_sound.remove(name);
                 Ok(())
             }
             Alias::Field(field, idx) => {
@@ -11434,7 +11952,9 @@ impl<'w> Emitter<'w> {
                         } else {
                             self.line(format!("if ({}) begin", guards.join(" && ")));
                             self.indent += 1;
+                            env.push_const_scope();
                             let _ = self.lower_expr(e, env, None)?;
+                            env.pop_const_scope();
                             self.indent -= 1;
                             self.line("end");
                         }
@@ -11479,7 +11999,9 @@ impl<'w> Emitter<'w> {
                     let result = self.temp(&result_ty, None);
                     self.line(format!("if ({}) begin", guards.join(" && ")));
                     self.indent += 1;
+                    env.push_const_scope();
                     let v = self.lower_expr(e, env, expected)?;
+                    env.pop_const_scope();
                     if result_ty.width() > 0 {
                         let v = self.coerce(v, &result_ty)?;
                         self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -11513,22 +12035,26 @@ impl<'w> Emitter<'w> {
         } else {
             self.line(format!("if ({}) begin", guards.join(" && ")));
             self.indent += 1;
+            env.push_const_scope();
             self.lower_stmt(stmt, env)?;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
         if stmt_may_return(stmt) {
             if let Some(done) = &env.done_flag {
-                guards.push(format!("(!{done})"));
+                if self.flags_may_set.contains(done) {
+                    guards.push(format!("(!{done})"));
+                }
             }
         }
         let (may_brk, may_cont) = stmt_may_break_continue(stmt);
         if may_brk || may_cont {
             if let Some((brk, cont)) = env.loop_flags.last().cloned() {
-                if may_brk {
+                if may_brk && self.flags_may_set.contains(&brk) {
                     guards.push(format!("(!{brk})"));
                 }
-                if may_cont {
+                if may_cont && self.flags_may_set.contains(&cont) {
                     guards.push(format!("(!{cont})"));
                 }
             }
@@ -11570,6 +12096,7 @@ impl<'w> Emitter<'w> {
                             return err("let-else in synth action is a named P1 hole");
                         }
                         let const_val = self.eval_const(&init.expr, env);
+                        let sound_val = self.eval_const_sound(&init.expr, env);
                         let inferred = match &ann_ty {
                             Some(_) => None,
                             None => self.infer_ty(&init.expr, env),
@@ -11621,6 +12148,27 @@ impl<'w> Emitter<'w> {
                         self.bind_pattern(&pat, &v, env)?;
                         if let (Pat::Ident(id), Some(cv)) = (&pat, const_val) {
                             env.const_locals.insert(id.ident.to_string(), cv);
+                        }
+                        if let Pat::Ident(id) = &pat {
+                            let name = id.ident.to_string();
+                            match sound_val {
+                                Some(cv) => {
+                                    let ty = env
+                                        .locals
+                                        .get(&name)
+                                        .map(|l| l.ty.clone());
+                                    if let Some(ty) = ty {
+                                        env.const_locals.insert(
+                                            name.clone(),
+                                            Self::norm_const(cv, &ty),
+                                        );
+                                    }
+                                    env.const_sound.insert(name);
+                                }
+                                _ => {
+                                    env.const_sound.remove(&name);
+                                }
+                            }
                         }
                         if let (Pat::Ident(id), Some(ub)) = (&pat, upper_val) {
                             env.upper_bounds.insert(id.ident.to_string(), ub);
@@ -11686,22 +12234,26 @@ impl<'w> Emitter<'w> {
             let cond = self.pattern_cond(&let_e.pat, &scrut, env)?;
             self.line(format!("if ({cond}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             self.bind_pattern(&let_e.pat, &scrut, env)?;
             self.lower_block_stmts(&i.then_branch, env)?;
             env.locals = saved;
+            env.pop_const_scope();
             self.indent -= 1;
             if let Some((_, els)) = &i.else_branch {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 self.lower_expr_stmt(els, env)?;
+                env.pop_const_scope();
                 self.indent -= 1;
             }
             self.line("end");
             self.shape("if-let");
             return Ok(());
         }
-        if let Some(cv) = self.eval_const(&i.cond, env) {
+        if let Some(cv) = self.eval_const_sound(&i.cond, env) {
             self.shape("if-stmt");
             if cv != 0 {
                 let saved = env.locals.clone();
@@ -11716,21 +12268,27 @@ impl<'w> Emitter<'w> {
         let cond = self.coerce(cond, &Ty::Bool)?;
         self.line(format!("if ({}) begin", cond.expr));
         self.indent += 1;
+        env.push_const_scope();
         let saved = env.locals.clone();
         self.lower_block_stmts(&i.then_branch, env)?;
         env.locals = saved;
+        env.pop_const_scope();
         self.indent -= 1;
         if let Some((_, els)) = &i.else_branch {
             if let Expr::If(inner) = &**els {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 self.lower_if_stmt(inner, env)?;
+                env.pop_const_scope();
                 self.indent -= 1;
                 self.line("end");
             } else {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 self.lower_expr_stmt(els, env)?;
+                env.pop_const_scope();
                 self.indent -= 1;
                 self.line("end");
             }
@@ -11965,6 +12523,18 @@ impl<'w> Emitter<'w> {
         self.expr_upper_bound(trailing?, &env2, depth + 1)
     }
 
+    /// Body with no break/continue/return: its unrolled
+    /// iterations execute unconditionally (the brk/done guards
+    /// are constant-false), so sound constants flow through
+    /// iterations and a sound-constant while condition can
+    /// stop the unroll.
+    fn plain_loop_body(block: &syn::Block) -> bool {
+        block.stmts.iter().all(|stmt| {
+            !stmt_may_return(stmt)
+                && stmt_may_break_continue(stmt) == (false, false)
+        })
+    }
+
     fn lower_loop(&mut self, l: &syn::ExprLoop, env: &mut Env) -> Result<(), EmitError> {
         let bound = self.loop_bound(l, env).ok_or_else(|| {
             EmitError(
@@ -11976,17 +12546,28 @@ impl<'w> Emitter<'w> {
         let cont = self.flag("cont");
         env.loop_flags.push((brk.clone(), cont.clone()));
         let saved_locals = env.locals.clone();
+        let plain = Self::plain_loop_body(&l.body);
         for _ in 0..bound {
-            self.line(format!("{cont} = 1'b0;"));
+            if !plain {
+                self.line(format!("{cont} = 1'b0;"));
+            }
+            if plain {
+                let iter_saved = env.locals.clone();
+                self.lower_block_stmts(&l.body, env)?;
+                env.locals = iter_saved;
+                continue;
+            }
             let done_guard = match &env.done_flag {
                 Some(d) => format!(" && (!{d})"),
                 None => String::new(),
             };
             self.line(format!("if (!{brk}{done_guard}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let iter_saved = env.locals.clone();
             self.lower_block_stmts(&l.body, env)?;
             env.locals = iter_saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -12179,15 +12760,31 @@ impl<'w> Emitter<'w> {
         let cont = self.flag("cont");
         env.loop_flags.push((brk.clone(), cont.clone()));
         let saved_locals = env.locals.clone();
+        let plain = Self::plain_loop_body(&w.body);
         for _ in 0..bound {
-            self.line(format!("{cont} = 1'b0;"));
+            if !plain {
+                self.line(format!("{cont} = 1'b0;"));
+            }
+            if plain {
+                if let Some(cv) = self.eval_const_sound(&w.cond, env) {
+                    if cv == 0 {
+                        break;
+                    }
+                    let iter_saved = env.locals.clone();
+                    self.lower_block_stmts(&w.body, env)?;
+                    env.locals = iter_saved;
+                    continue;
+                }
+            }
             let cond = self.lower_expr(&w.cond, env, Some(&Ty::Bool))?;
             let cond = self.coerce(cond, &Ty::Bool)?;
             self.line(format!("if (!{brk} && ({})) begin", cond.expr));
             self.indent += 1;
+            env.push_const_scope();
             let iter_saved = env.locals.clone();
             self.lower_block_stmts(&w.body, env)?;
             env.locals = iter_saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -12205,19 +12802,34 @@ impl<'w> Emitter<'w> {
     /// early-return upper bounds are not constants, but a const
     /// local's value is (`let n = K; while i < n`, `let v = c`).
     pub fn eval_const(&self, e: &Expr, env: &Env) -> Option<i128> {
+        self.eval_const_inner(e, env, false)
+    }
+
+    /// Sound-constant evaluation: like `eval_const`, but a
+    /// local only counts when its binding is in `const_sound`.
+    /// This is the only form allowed to fold reads, prune
+    /// branches, or stop a loop unroll.
+    pub fn eval_const_sound(&self, e: &Expr, env: &Env) -> Option<i128> {
+        self.eval_const_inner(e, env, true)
+    }
+
+    fn eval_const_inner(&self, e: &Expr, env: &Env, sound_only: bool) -> Option<i128> {
         match e {
             Expr::Path(p) if p.path.segments.len() == 1 => {
                 let name = p.path.segments[0].ident.to_string();
                 if let Some(v) = env.const_locals.get(&name) {
-                    return Some(*v);
+                    if !sound_only || env.const_sound.contains(&name) {
+                        return Some(*v);
+                    }
+                    return None;
                 }
                 self.resolver.const_eval(e, &env.subst)
             }
-            Expr::Paren(p) => self.eval_const(&p.expr, env),
-            Expr::Group(g) => self.eval_const(&g.expr, env),
-            Expr::Cast(c) => self.eval_const(&c.expr, env),
+            Expr::Paren(p) => self.eval_const_inner(&p.expr, env, sound_only),
+            Expr::Group(g) => self.eval_const_inner(&g.expr, env, sound_only),
+            Expr::Cast(c) => self.eval_const_inner(&c.expr, env, sound_only),
             Expr::Unary(u) => {
-                let v = self.eval_const(&u.expr, env)?;
+                let v = self.eval_const_inner(&u.expr, env, sound_only)?;
                 match u.op {
                     UnOp::Neg(_) => v.checked_neg(),
                     // Bool `!` is logical: `!true` const-folded
@@ -12251,8 +12863,8 @@ impl<'w> Emitter<'w> {
                 }
             }
             Expr::Binary(b) => {
-                let l = self.eval_const(&b.left, env)?;
-                let r = self.eval_const(&b.right, env)?;
+                let l = self.eval_const_inner(&b.left, env, sound_only)?;
+                let r = self.eval_const_inner(&b.right, env, sound_only)?;
                 match b.op {
                     BinOp::Add(_) => l.checked_add(r),
                     BinOp::Sub(_) => l.checked_sub(r),
@@ -12276,11 +12888,11 @@ impl<'w> Emitter<'w> {
                 }
             }
             Expr::MethodCall(mc) => {
-                let recv = self.eval_const(&mc.receiver, env)?;
+                let recv = self.eval_const_inner(&mc.receiver, env, sound_only)?;
                 let arg = mc
                     .args
                     .first()
-                    .and_then(|a| self.eval_const(a, env));
+                    .and_then(|a| self.eval_const_inner(a, env, sound_only));
                 match (mc.method.to_string().as_str(), arg) {
                     ("wrapping_shl", Some(a)) => {
                         u32::try_from(a).ok().and_then(|a| recv.checked_shl(a))
@@ -12300,6 +12912,21 @@ impl<'w> Emitter<'w> {
                 }
             }
             _ => self.resolver.const_eval(e, &env.subst),
+        }
+    }
+
+    /// Wrap a constant to a local's type width/signedness, as
+    /// the SV assignment truncates it.
+    pub fn norm_const(v: i128, ty: &Ty) -> i128 {
+        let w = ty.width();
+        if w == 0 || w >= 128 {
+            return v;
+        }
+        let masked = (v as u128) & ((1u128 << w) - 1);
+        if ty.is_signed() && masked >= (1u128 << (w - 1)) {
+            masked as i128 - (1i128 << w)
+        } else {
+            masked as i128
         }
     }
 
@@ -13319,17 +13946,33 @@ impl<'w> Emitter<'w> {
             let brk = self.flag("brk");
             let cont = self.flag("cont");
             env.loop_flags.push((brk.clone(), cont.clone()));
+            let plain = Self::plain_loop_body(&fl.body);
             for i in 0..count {
-                self.line(format!("{cont} = 1'b0;"));
-                self.line(format!("if (!{brk}) begin"));
-                self.indent += 1;
+                if !plain {
+                    self.line(format!("{cont} = 1'b0;"));
+                }
+                if !plain {
+                    self.line(format!("if (!{brk}) begin"));
+                    self.indent += 1;
+                    env.push_const_scope();
+                }
                 let saved = env.locals.clone();
                 let v = Value::new(int_literal(start + i, 32), Ty::Usize);
                 self.bind_pattern(&fl.pat, &v, env)?;
+                if let Pat::Ident(id) = &*fl.pat {
+                    let name = id.ident.to_string();
+                    env.const_locals.insert(name.clone(), start + i);
+                    if plain {
+                        env.const_sound.insert(name);
+                    }
+                }
                 self.lower_block_stmts(&fl.body, env)?;
                 env.locals = saved;
-                self.indent -= 1;
-                self.line("end");
+                if !plain {
+                    env.pop_const_scope();
+                    self.indent -= 1;
+                    self.line("end");
+                }
             }
             env.loop_flags.pop();
             self.shape("for-range-unroll");
@@ -13431,6 +14074,7 @@ impl<'w> Emitter<'w> {
             self.line(format!("{cont} = 1'b0;"));
             self.line(format!("if (!{brk}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             let idx = Value::new(int_literal(i as i128, 32), Ty::Usize);
             let sel = self.elem_select(&base.expr, &idx, elem, len);
@@ -13439,6 +14083,7 @@ impl<'w> Emitter<'w> {
             self.bind_pattern(&fl.pat, &v, env)?;
             self.lower_block_stmts(&fl.body, env)?;
             env.locals = saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -13489,6 +14134,7 @@ impl<'w> Emitter<'w> {
                 int_literal(i as i128, cw)
             ));
             self.indent += 1;
+            env.push_const_scope();
             self.line(format!(
                 "{consumed} = ({consumed} + {});",
                 int_literal(1, cw + 1)
@@ -13506,6 +14152,7 @@ impl<'w> Emitter<'w> {
             self.bind_pattern(&fl.pat, &v, env)?;
             self.lower_block_stmts(&fl.body, env)?;
             env.locals = saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -13626,8 +14273,13 @@ impl<'w> Emitter<'w> {
             locals: env.locals.clone(),
             aliases: env.aliases.clone(),
             const_locals: env.const_locals.clone(),
+            const_sound: env.const_sound.clone(),
+            cond_depth: env.cond_depth,
+            const_stack: env.const_stack.clone(),
             upper_bounds: env.upper_bounds.clone(),
             return_var: env.return_var.clone(),
+            return_const: None,
+            inline_id: env.inline_id,
             done_flag: env.done_flag.clone(),
             loop_flags: env.loop_flags.clone(),
             body_id: env.body_id.clone(),
@@ -16154,6 +16806,88 @@ impl<'w> Emitter<'w> {
         reset_lines: &[String],
         cost: &CostReport,
     ) -> Result<String, EmitError> {
+        // Dead-temp elimination: emitter temps/locals/flags
+        // (names ending _<counter>) that no emitted line reads
+        // — sound-constant locals whose reads substituted to
+        // literals, ret vars of constant-returning helpers,
+        // never-set done/brk/cont flags, temps feeding only
+        // dead assigns — lose their decl, phase defaults, and
+        // simple assign lines, iterated to a fixpoint. Assert
+        // temps (a_*) are kept: the sampling block reads them.
+        // State/version/port signals never end in _<digits>
+        // and are not candidates; partial (bit-select) assigns
+        // count as reads, so a var written that way stays.
+        let mut once_lines: Vec<String> = once_lines.to_vec();
+        let mut commit_lines: Vec<String> = commit_lines.to_vec();
+        let mut reset_lines: Vec<String> = reset_lines.to_vec();
+        {
+            let is_candidate = |name: &str| -> bool {
+                !name.starts_with("a_")
+                    && name
+                        .rsplit('_')
+                        .next()
+                        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                    && name.contains('_')
+            };
+            let simple_assign_lhs = |line: &str| -> Option<String> {
+                let t = line.trim();
+                let (lhs, _) = t.split_once(" = ")?;
+                let lhs = lhs.rsplit(' ').next()?;
+                if lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    Some(lhs.to_string())
+                } else {
+                    None
+                }
+            };
+            loop {
+                let mut reads: HashMap<String, usize> = HashMap::new();
+                let scan = |line: &str, reads: &mut HashMap<String, usize>| {
+                    let lhs = simple_assign_lhs(line);
+                    let mut lhs_skipped = false;
+                    for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                        if tok.is_empty() {
+                            continue;
+                        }
+                        if !lhs_skipped && lhs.as_deref() == Some(tok) {
+                            lhs_skipped = true;
+                            continue;
+                        }
+                        if is_candidate(tok) {
+                            *reads.entry(tok.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                };
+                for line in once_lines.iter().chain(&commit_lines).chain(&reset_lines) {
+                    scan(line, &mut reads);
+                }
+                let dead: HashSet<String> = self
+                    .decls
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| is_candidate(n) && reads.get(n).copied().unwrap_or(0) == 0)
+                    .collect();
+                if dead.is_empty() {
+                    break;
+                }
+                self.shape("dead-temp-elimination");
+                let keep_line = |line: &String| -> bool {
+                    match simple_assign_lhs(line) {
+                        Some(lhs) => !dead.contains(&lhs),
+                        None => true,
+                    }
+                };
+                once_lines.retain(keep_line);
+                commit_lines.retain(keep_line);
+                reset_lines.retain(keep_line);
+                self.once_defaults.retain(keep_line);
+                self.commit_defaults.retain(keep_line);
+                self.reset_defaults.retain(keep_line);
+                self.decls.retain(|(n, _)| !dead.contains(n));
+            }
+        }
+        let once_lines = &once_lines;
+        let commit_lines = &commit_lines;
+        let reset_lines = &reset_lines;
         let mut out = String::new();
         out.push_str(&format!(
             "// Generated by ratchet-sv from component {}.\n",
@@ -16852,6 +17586,10 @@ fn emit_component_pass(
         inline_stack: Vec::new(),
         signals: Vec::new(),
         probe_ports: Vec::new(),
+        flags_may_set: HashSet::new(),
+        cse_cache: HashMap::new(),
+        const_cse_cache: HashMap::new(),
+        local_epoch: HashMap::new(),
     };
     emitter.shape("async-reset");
     emitter.shape("schedule-versioned-signals");

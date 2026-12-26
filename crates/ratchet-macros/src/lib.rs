@@ -193,6 +193,18 @@ pub fn ghost(input: TokenStream) -> TokenStream {
     input
 }
 
+/// Per-loop invariant: `loop_invariant!(<bool pred>);` as a
+/// leading statement of a loop body. Formal-only annotation:
+/// expands to nothing for simulator/SV; the formal encoder
+/// reads it from source text and emits entry + preservation
+/// obligations (class `loop-invariant`), discharged
+/// pair-required. Outside a loop body head it refuses by
+/// name in the formal encoder.
+#[proc_macro]
+pub fn loop_invariant(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+
 /// Latency unit annotation: only meaningful inside
 /// `#[cl_impl]` (the derive expander strips and transforms
 /// it there). Outside, it is a named misuse — a latency

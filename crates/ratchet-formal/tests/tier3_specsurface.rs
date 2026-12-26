@@ -66,6 +66,7 @@ fn empty_census() -> ContractCensus {
         slot_fields: Vec::new(),
         ghost_leaves: Vec::new(),
         specs: SpecRegistry::default(),
+        ..Default::default()
     }
 }
 

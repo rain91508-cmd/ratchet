@@ -404,6 +404,19 @@ pub struct ContractProof {
     /// decrease + bounded-below discharged. Empty when no
     /// variant loop lowered into the action.
     pub variant_legs: Vec<(String, Leg)>,
+    /// Loop-invariant legs: per action, the
+    /// `loop-invariant` entry+preservation obligations
+    /// alone. UNSAT pair-required = invariant established
+    /// and preserved. Empty when no annotated loop.
+    pub loop_invariant_legs: Vec<(String, Leg)>,
+    /// Assumption cut applied: loop-invariant head facts
+    /// (`iter_cond => invariant`) were asserted as
+    /// assumptions in ensures / div-guard / never-panics /
+    /// variant legs. Only ever true when the corresponding
+    /// entry+preservation leg proved pair-required first;
+    /// an unproven invariant assumes nothing, and the
+    /// summary names the cut whenever it was applied.
+    pub loop_invariant_cut_applied: bool,
     /// Variant text from the contract, or recovered from
     /// the loop census (helper-marked variant).
     pub total_variant: Option<String>,
@@ -462,6 +475,9 @@ impl ContractProof {
     pub fn variant_proven(&self) -> bool {
         self.variant_legs.iter().all(|(_, l)| leg_unsat(l))
     }
+    pub fn loop_invariant_proven(&self) -> bool {
+        self.loop_invariant_legs.iter().all(|(_, l)| leg_unsat(l))
+    }
     /// Fully proven with no axiom dependency. An
     /// axiom-assumed ensures is never `proven`, however
     /// the other legs (never_panics, a second proven
@@ -476,6 +492,7 @@ impl ContractProof {
                 .iter()
                 .all(|(_, l)| leg_unsat(l))
             && self.variant_proven()
+            && self.loop_invariant_proven()
             && self.div_guard_legs.iter().all(|(_, l)| leg_unsat(l))
     }
     /// One-line verdict naming assumption vs proof.
@@ -572,6 +589,23 @@ impl ContractProof {
                     .join("; ")
             )
         };
+        let loop_inv = if self.loop_invariant_legs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " loop-invariant [{}]",
+                self.loop_invariant_legs
+                    .iter()
+                    .map(|(n, l)| format!("{n} {}", leg_summary(l)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        let loop_cut = if self.loop_invariant_cut_applied {
+            " loop-invariant-cut"
+        } else {
+            ""
+        };
         let loops = if self.total {
             format!(
                 " total loops [{}]",
@@ -615,7 +649,7 @@ impl ContractProof {
         // Axiom listing is unconditional: every verdict
         // summary names its axiom dependencies, empty or not.
         format!(
-            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
+            "ensures [{}] cover {} violable {} nontrivial {}{specs}{guards}{never}{variant}{loop_inv}{loop_cut}{loops}{assumed} axioms [{}]{contracts_used}{not_run}{residue}{np_assumed}",
             legs.join("; "),
             leg_summary(&self.cover),
             leg_summary(&self.requires_violable),
@@ -729,6 +763,108 @@ pub fn discharge_contract_with_sites(
     };
     let mut not_run: Vec<String> = Vec::new();
     let ensures_assumed = contract.axiom.is_some();
+    // Loop-invariant legs first (assumption cut): entry +
+    // preservation discharge pair-required BEFORE any head
+    // fact is assumed anywhere. Only bases whose leg
+    // proves UNSAT may assert their `iter_cond =>
+    // invariant` cuts in the ensures / div-guard /
+    // never-panics / variant legs below; an unproven
+    // invariant assumes nothing. The leg context here is
+    // the never-panics context (own call legality
+    // excluded, site ensures assumed); the ensures /
+    // div-guard legs additionally require no sites, so a
+    // cut proved using a site contract never imports that
+    // dependency into the ensures leg.
+    let has_loop_inv = records.iter().any(|r| {
+        r.faults.iter().any(|(c, _)| c == "loop-invariant")
+    });
+    let mut loop_invariant_legs: Vec<(String, Leg)> = Vec::new();
+    let mut loop_census: Vec<String> = Vec::new();
+    let mut leg_records: Vec<&ActionFaults> = Vec::new();
+    let mut cut_proven_bases: Vec<String> = Vec::new();
+    let mut loop_invariant_cut_applied = false;
+    if contract.never_panics || contract.total || has_loop_inv {
+        leg_records = if summaries.is_empty() {
+            records.clone()
+        } else {
+            let mut v = Vec::new();
+            for summary in &summaries {
+                let rec = records
+                    .iter()
+                    .find(|r| r.base == summary.base)
+                    .ok_or_else(|| {
+                        format!(
+                            "contract {}: no action fault record for `{}` in encoding of {} (named refusal)",
+                            contract.name(),
+                            summary.base,
+                            enc.ts.name
+                        )
+                    })?;
+                v.push(*rec);
+            }
+            v
+        };
+        for rec in &leg_records {
+            for l in &rec.loops {
+                if contract.total && l.starts_with("unbounded:") {
+                    return Err(format!(
+                        "contract {}: #[total] body contains {l}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)",
+                        contract.name()
+                    ));
+                }
+                if !loop_census.contains(l) {
+                    loop_census.push(l.clone());
+                }
+            }
+        }
+        for rec in &leg_records {
+            let inv_bad: Vec<Expr> = rec
+                .faults
+                .iter()
+                .filter(|(c, _)| c == "loop-invariant")
+                .map(|(_, e)| e.clone())
+                .collect();
+            if inv_bad.is_empty() {
+                continue;
+            }
+            let mut q = Query::new();
+            q.define_all(&contract.spec_defs);
+            for site in sites {
+                q.define_all(&site.spec_defs);
+            }
+            unroll_tick_excluding(ts, &mut q, &rec.call_constraints);
+            inv_at(&mut q, 0);
+            if let Some(summary) = summaries.iter().find(|m| m.base == rec.base) {
+                let subst = callee_subst(summary, contract)?;
+                q.assert(Expr::bool_var(format!("{}@0", summary.called_input)));
+                for other in &enc.methods {
+                    if other.called_input != summary.called_input {
+                        q.assert(
+                            Expr::bool_var(format!("{}@0", other.called_input)).not(),
+                        );
+                    }
+                }
+                if contract.has_contract_predicate {
+                    q.assert(ts.at_cycle(&contract.requires.subst(&subst), 0));
+                    for g in &contract.requires_div_guards {
+                        q.assert(ts.at_cycle(&g.subst(&subst), 0));
+                    }
+                }
+            }
+            for site in sites {
+                q.assert(ts.at_cycle(&site.ensures_assumption, 0));
+            }
+            q.assert(ts.at_cycle(&Expr::or(inv_bad), 0));
+            let leg = check_both(&q);
+            if leg_unsat(&leg) && !rec.loop_inv_cuts.is_empty() {
+                cut_proven_bases.push(rec.base.clone());
+            }
+            loop_invariant_legs.push((
+                format!("{} loop-invariant", rec.base),
+                leg,
+            ));
+        }
+    }
     // Ensures legs: discharged, unless this is an axiom
     // contract (assumed, named not-run) or an action-only
     // totality marker (no predicate).
@@ -761,6 +897,14 @@ pub fn discharge_contract_with_sites(
             // by the caller at the site (or named residue).
             for g in &contract.requires_div_guards {
                 q.assert(ts.at_cycle(&g.subst(&subst), 0));
+            }
+            if sites.is_empty() && cut_proven_bases.contains(&summary.base) {
+                if let Some(rec) = records.iter().find(|r| r.base == summary.base) {
+                    for cut in &rec.loop_inv_cuts {
+                        q.assert(ts.at_cycle(cut, 0));
+                        loop_invariant_cut_applied = true;
+                    }
+                }
             }
             q.assert(ts.at_cycle(&contract.ensures.subst(&subst), 0).not());
             ensures_legs.push((summary.base.clone(), check_both(&q)));
@@ -798,6 +942,14 @@ pub fn discharge_contract_with_sites(
                 for rg in &contract.requires_div_guards {
                     q.assert(ts.at_cycle(&rg.subst(&subst), 0));
                 }
+                if sites.is_empty() && cut_proven_bases.contains(&summary.base) {
+                    if let Some(rec) = records.iter().find(|r| r.base == summary.base) {
+                        for cut in &rec.loop_inv_cuts {
+                            q.assert(ts.at_cycle(cut, 0));
+                            loop_invariant_cut_applied = true;
+                        }
+                    }
+                }
                 q.assert(ts.at_cycle(&g.subst(&subst), 0).not());
                 div_guard_legs.push((
                     format!("{} guard{gi} {g}", summary.base),
@@ -817,43 +969,7 @@ pub fn discharge_contract_with_sites(
     // run unconditionally in the tick.
     let mut never_panics_legs = Vec::new();
     let mut variant_legs: Vec<(String, Leg)> = Vec::new();
-    let mut loop_census: Vec<String> = Vec::new();
-    if contract.never_panics || contract.total {
-        // Records to discharge: one per callee summary, or
-        // every once/commit action of the method.
-        let leg_records: Vec<&ActionFaults> = if summaries.is_empty() {
-            records.clone()
-        } else {
-            let mut v = Vec::new();
-            for summary in &summaries {
-                let rec = records
-                    .iter()
-                    .find(|r| r.base == summary.base)
-                    .ok_or_else(|| {
-                        format!(
-                            "contract {}: no action fault record for `{}` in encoding of {} (named refusal)",
-                            contract.name(),
-                            summary.base,
-                            enc.ts.name
-                        )
-                    })?;
-                v.push(*rec);
-            }
-            v
-        };
-        for rec in &leg_records {
-            for l in &rec.loops {
-                if contract.total && l.starts_with("unbounded:") {
-                    return Err(format!(
-                        "contract {}: #[total] body contains {l}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total] is not a general termination prover; named refusal)",
-                        contract.name()
-                    ));
-                }
-                if !loop_census.contains(l) {
-                    loop_census.push(l.clone());
-                }
-            }
-        }
+    if contract.never_panics || contract.total || has_loop_inv {
         for rec in &leg_records {
             let mut q = Query::new();
             q.define_all(&contract.spec_defs);
@@ -882,6 +998,15 @@ pub fn discharge_contract_with_sites(
             for site in sites {
                 q.assert(ts.at_cycle(&site.ensures_assumption, 0));
             }
+            // Assumption cut: head facts asserted only
+            // because this action's entry+preservation leg
+            // already proved pair-required above.
+            if cut_proven_bases.contains(&rec.base) {
+                for cut in &rec.loop_inv_cuts {
+                    q.assert(ts.at_cycle(cut, 0));
+                    loop_invariant_cut_applied = true;
+                }
+            }
             // Termination-variant leg: same context, the
             // variant obligations alone, so the verdict
             // names decrease/bounded-below separately from
@@ -906,18 +1031,21 @@ pub fn discharge_contract_with_sites(
             let mut bad: Vec<Expr> = rec
                 .faults
                 .iter()
-                .filter(|(c, _)| c != "termination-variant")
+                .filter(|(c, _)| c != "termination-variant" && c != "loop-invariant")
                 .map(|(_, e)| e.clone())
                 .collect();
             for site in sites {
                 bad.push(site.requires_obligation.clone().not());
+            }
+            if !(contract.never_panics || contract.total) {
+                continue;
             }
             q.assert(ts.at_cycle(&Expr::or(bad), 0));
             let mut classes: Vec<String> = Vec::new();
             for (class, _) in rec
                 .faults
                 .iter()
-                .filter(|(c, _)| c != "termination-variant")
+                .filter(|(c, _)| c != "termination-variant" && c != "loop-invariant")
             {
                 if !classes.contains(class) {
                     classes.push(class.clone());
@@ -1086,6 +1214,8 @@ pub fn discharge_contract_with_sites(
         div_guard_legs,
         never_panics_legs,
         variant_legs,
+        loop_invariant_legs,
+        loop_invariant_cut_applied,
         total_variant,
         total: contract.total,
         loop_census,
@@ -1519,7 +1649,7 @@ pub fn caller_discharge_bad_proof(
 /// Leaf census for contract-expression lowering, built by
 /// the encoder from the component specialization. Signedness
 /// rides along because comparisons are sign-aware.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ContractCensus {
     /// Argument name -> (suffix, sort, signed) leaves.
     pub args: BTreeMap<String, Vec<(String, Sort, bool)>>,
@@ -1537,6 +1667,18 @@ pub struct ContractCensus {
     /// Tier 1 `#[spec]` predicate helpers visible at this
     /// contract site, expanded during lowering.
     pub specs: SpecRegistry,
+    /// Read-probe derived leaves (probe-in-assertion):
+    /// probe field name -> its `expr = ...` source. The
+    /// probe name is in `state` (scalar leaf); contract
+    /// lowering substitutes `pre:`/`post:` probe variables
+    /// with the expression lowered at that phase, so a
+    /// contract may read `self.<probe>` / `post(self.<probe>)`
+    /// while design code still may not.
+    pub probes: BTreeMap<String, syn::Expr>,
+    /// `rw` probe field names: force/release is a testbench
+    /// action, never a derived leaf; reading one in a
+    /// contract refuses by name.
+    pub rw_probes: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -1590,6 +1732,14 @@ struct LowerState {
     /// (spec name, self placeholder, return sort) for each
     /// `#[spec(recursive)]` body currently lowering.
     rec_self: Vec<(String, String, Sort)>,
+    /// Mutually recursive group currently lowering (member
+    /// source names): a call to any member is a placeholder
+    /// application, rewritten to the group-mangled name
+    /// once every member body has lowered.
+    rec_group: Vec<String>,
+    /// Completed mutually recursive group members:
+    /// source name -> group-mangled definition name.
+    rec_done: BTreeMap<String, String>,
 }
 
 impl LowerState {
@@ -1654,6 +1804,36 @@ pub fn lower_contract_expr(
             out.expr.sort()
         ));
     }
+    Ok((out.expr, state.defs, state.used, state.obligations))
+}
+
+/// Lower a probe `expr = ...` value at one phase
+/// (`pre:`/`post:` self leaves) in the contract fragment.
+/// Used to substitute derived probe leaves; the result is
+/// a value expression, not required bool. Argument/ret
+/// leaves are cleared: a probe expression reads `self`
+/// state and consts only.
+pub fn lower_probe_expr(
+    e: &syn::Expr,
+    census: &ContractCensus,
+    phase: &str,
+    ctx: &str,
+) -> Result<(Expr, Vec<FunDef>, Vec<String>, Vec<Expr>), String> {
+    let mut census = census.clone();
+    census.args.clear();
+    census.ret.clear();
+    census.family_param = None;
+    let mut state = LowerState::default();
+    collect_guards(e, &census, false, ctx, Some(phase), &BTreeMap::new(), &mut state);
+    let out = lower_expr(
+        e,
+        &census,
+        false,
+        ctx,
+        Some(phase),
+        &BTreeMap::new(),
+        &mut state,
+    )?;
     Ok((out.expr, state.defs, state.used, state.obligations))
 }
 
@@ -1996,6 +2176,22 @@ fn lower_expr(
         syn::Expr::Field(_) | syn::Expr::Index(_) => lower_place(e, census, allow_ok, ctx, phase, env),
         syn::Expr::MethodCall(mc) => {
             let mname = mc.method.to_string();
+            // wrapping_add/sub/mul: BV arithmetic already
+            // wraps; no overflow obligation (probe exprs
+            // commonly spell these).
+            if matches!(mname.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul")
+                && mc.args.len() == 1
+            {
+                let l = lower_expr(&mc.receiver, census, allow_ok, ctx, phase, env, state)?;
+                let r = lower_expr(&mc.args[0], census, allow_ok, ctx, phase, env, state)?;
+                let signed = l.signed || r.signed;
+                let expr = match mname.as_str() {
+                    "wrapping_add" => Expr::add(l.expr, r.expr),
+                    "wrapping_sub" => Expr::sub(l.expr, r.expr),
+                    _ => Expr::mul(l.expr, r.expr),
+                };
+                return Ok(Lowered { expr, signed });
+            }
             // self.<slot>.valid() / consumed(), self.<batch>.len()
             if let Some((field, elem)) = self_field_place(&mc.receiver, census, env) {
                 let phase = phase.unwrap_or("pre:");
@@ -2422,6 +2618,11 @@ fn state_leaf(
     phase: &str,
     ctx: &str,
 ) -> Result<Lowered, String> {
+    if census.rw_probes.contains(leaf) {
+        return Err(format!(
+            "{ctx}: `self.{leaf}` is an rw probe (force/release): it has no derived leaf and cannot be read in a contract/assertion (named refusal; read probes only)"
+        ));
+    }
     // Family placeholder leaves (req[idx].valid) validate
     // against element 0's census entry.
     let census_leaf = leaf.replace("[idx]", "[0]");
@@ -2577,6 +2778,16 @@ fn lower_place(
             let leaf = suffix.trim_start_matches('.').to_string();
             if leaf.is_empty() {
                 return Err(format!("{ctx}: bare `self` in contract (named refusal)"));
+            }
+            // Config-specialized plain field (`self.base`):
+            // a const in probe/contract expressions.
+            if let Some(v) = census.consts.get(&leaf) {
+                if !census.state.contains_key(&leaf) {
+                    return Ok(Lowered {
+                        expr: Expr::bv(*v as u128, 64),
+                        signed: *v < 0,
+                    });
+                }
             }
             state_leaf(census, &leaf, phase.unwrap_or("pre:"), ctx)
         }
@@ -2932,6 +3143,217 @@ fn retain_unguarded(obligations: Vec<Expr>, guards: &[Expr]) -> Vec<Expr> {
 /// depth overflow refuse by name in both forms; a body
 /// capturing a method argument by name refuses by name.
 #[allow(clippy::too_many_arguments)]
+
+/// Mutually recursive group containing `fname`: the SCC
+/// (size > 1) of recursive specs reachable from it, in
+/// canonical name order; empty when `fname` is not in a
+/// mutual cycle (self-recursion / acyclic recursive calls
+/// keep the define-fun-rec path).
+fn mutual_group(census: &ContractCensus, fname: &str) -> Vec<String> {
+    let edges = |name: &str| -> Vec<String> {
+        let Some(def) = census.specs.get(name) else {
+            return Vec::new();
+        };
+        let mut roots = Vec::new();
+        expr_roots(&def.body, &mut roots);
+        roots
+            .into_iter()
+            .filter(|r| {
+                !def.params.iter().any(|(n, _)| n == r)
+                    && census.specs.get(r).is_some_and(|d| d.recursive)
+            })
+            .collect()
+    };
+    let reach = |from: &str| -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut stack = vec![from.to_string()];
+        while let Some(u) = stack.pop() {
+            if seen.contains(&u) {
+                continue;
+            }
+            seen.push(u.clone());
+            stack.extend(edges(&u));
+        }
+        seen
+    };
+    let forward = reach(fname);
+    let mut group: Vec<String> = forward
+        .into_iter()
+        .filter(|n| n != fname && reach(n).iter().any(|m| m == fname))
+        .collect();
+    if group.is_empty() {
+        return Vec::new();
+    }
+    group.push(fname.to_string());
+    group.sort();
+    group.dedup();
+    group
+}
+
+/// Lower a mutually recursive spec group as one formal
+/// object: every member body lowers over its parameter
+/// variables with intra-group calls as placeholder
+/// applications, group identity is one hash over all
+/// placeholder-form bodies, placeholders rewrite to the
+/// group-mangled names, and the query emits the group as
+/// `define-funs-rec`. Closed recursive members only;
+/// division obligations inside a group refuse by name
+/// (their guard would need substitution through every
+/// recursive unfold, not just the entry call).
+#[allow(clippy::too_many_arguments)]
+fn lower_mutual_group(
+    fname: &str,
+    group: &[String],
+    arg_exprs: Vec<Expr>,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    let def = census.specs.get(fname).expect("group member checked");
+    if let Some(mangled) = state.rec_done.get(fname).cloned() {
+        return Ok(Lowered {
+            expr: Expr::App(mangled, arg_exprs, def.ret.sort()),
+            signed: def.ret.signed(),
+        });
+    }
+    if arg_exprs.iter().any(|a| a.sort() == Sort::Int) {
+        return Err(format!(
+            "{ctx}: mutually recursive spec `{fname}` bound to an Int-sorted leaf (group parameters keep declared sorts; named refusal)"
+        ));
+    }
+    for member in group {
+        let mdef = census.specs.get(member).expect("group member");
+        let mut roots = Vec::new();
+        expr_roots(&mdef.body, &mut roots);
+        for root in &roots {
+            let is_param = mdef.params.iter().any(|(n, _)| n == root);
+            if !is_param && census.args.contains_key(root) {
+                return Err(format!(
+                    "{ctx}: spec `{member}` captures method argument `{root}` by name (pass it as a parameter; named refusal)"
+                ));
+            }
+        }
+        let closed = roots.iter().all(|root| {
+            mdef.params.iter().any(|(n, _)| n == root)
+                || census.specs.get(root).is_some()
+                || census.consts.contains_key(root)
+        });
+        if !closed {
+            return Err(format!(
+                "{ctx}: mutually recursive spec `{member}` captures call-site leaves (closed specs only; named refusal)"
+            ));
+        }
+    }
+    let outer_guards = state.guards.clone();
+    let oblig_snapshot = state.obligations.len();
+    let outer_group = std::mem::replace(&mut state.rec_group, group.to_vec());
+    for member in group {
+        let mdef = census.specs.get(member).expect("group member");
+        state.rec_self.push((
+            member.clone(),
+            format!("spec__{member}__self"),
+            mdef.ret.sort(),
+        ));
+    }
+    let mut lowered: Vec<(String, Vec<(String, Sort)>, Expr)> = Vec::new();
+    let mut result: Result<(), String> = Ok(());
+    for member in group {
+        let mdef = census.specs.get(member).expect("group member");
+        let params: Vec<(String, Sort)> = mdef
+            .params
+            .iter()
+            .map(|(n, ty)| (n.clone(), ty.sort()))
+            .collect();
+        let body_env: BTreeMap<String, Lowered> = mdef
+            .params
+            .iter()
+            .map(|(pname, pty)| {
+                (
+                    pname.clone(),
+                    Lowered {
+                        expr: Expr::var(pname.clone(), pty.sort()),
+                        signed: pty.signed(),
+                    },
+                )
+            })
+            .collect();
+        let body_ctx = format!("{ctx} (in spec `{member}`)");
+        collect_guards(&mdef.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+        state.stack.push(member.clone());
+        let out = lower_expr(
+            &mdef.body,
+            census,
+            allow_ok,
+            &body_ctx,
+            phase,
+            &body_env,
+            state,
+        );
+        state.stack.pop();
+        state.guards = outer_guards.clone();
+        match out.and_then(|o| check_spec_body_sort(&body_ctx, mdef, o)) {
+            Ok(out) => {
+                let mut free = BTreeMap::new();
+                out.expr.free_vars(&mut free);
+                if let Some(name) = free.keys().find(|n| !params.iter().any(|(pn, _)| pn == *n)) {
+                    result = Err(format!(
+                        "{body_ctx}: closed spec body references free leaf `{name}` (named refusal)"
+                    ));
+                    break;
+                }
+                lowered.push((member.clone(), params, out.expr));
+            }
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    for _ in group {
+        state.rec_self.pop();
+    }
+    state.rec_group = outer_group;
+    state.guards = outer_guards;
+    result?;
+    if state.obligations.len() > oblig_snapshot {
+        state.obligations.truncate(oblig_snapshot);
+        return Err(format!(
+            "{ctx}: division obligation inside mutually recursive spec group {group:?} (named refusal; guard the denominator syntactically in every member body)"
+        ));
+    }
+    let members: Vec<(&str, &[(String, Sort)], &Expr)> = lowered
+        .iter()
+        .map(|(name, params, body)| (name.as_str(), params.as_slice(), body))
+        .collect();
+    let hash = FunDef::group_hash(&members);
+    for (name, params, body) in &lowered {
+        let mut body = body.clone();
+        for member in group {
+            body = crate::spec::rewrite_app_name(
+                &body,
+                &format!("spec__{member}__self"),
+                &format!("spec__{member}__{hash}"),
+            );
+        }
+        state.register(FunDef {
+            name: format!("spec__{name}__{hash}"),
+            params: params.clone(),
+            body,
+            recursive: true,
+        });
+        state
+            .rec_done
+            .insert(name.clone(), format!("spec__{name}__{hash}"));
+        state.note_used(name);
+    }
+    Ok(Lowered {
+        expr: Expr::App(format!("spec__{fname}__{hash}"), arg_exprs, def.ret.sort()),
+        signed: def.ret.signed(),
+    })
+}
+
 fn lower_spec_call(
     fname: &str,
     c: &syn::ExprCall,
@@ -2943,11 +3365,15 @@ fn lower_spec_call(
     state: &mut LowerState,
 ) -> Result<Lowered, String> {
     let def = census.specs.get(fname).expect("spec checked by caller");
-    // Self-call inside a #[spec(recursive)] body: a named
-    // application of the definition being lowered
-    // (placeholder rewritten to the mangled name at
-    // registration). Mutual recursion still refuses.
-    if state.stack.last().is_some_and(|n| n == fname) && def.recursive {
+    // Self-call inside a #[spec(recursive)] body, or a call
+    // to any member of the mutually recursive group
+    // currently lowering: a named application of the
+    // definition being lowered (placeholder rewritten to
+    // the mangled / group-mangled name at registration).
+    if def.recursive
+        && (state.stack.last().is_some_and(|n| n == fname)
+            || state.rec_group.iter().any(|n| n == fname))
+    {
         if let Some((_, placeholder, ret_sort)) =
             state.rec_self.iter().rev().find(|(n, _, _)| n == fname).cloned()
         {
@@ -2971,7 +3397,7 @@ fn lower_spec_call(
     }
     if state.stack.iter().any(|n| n == fname) {
         return Err(format!(
-            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; mutual recursion refused by name, self-recursion needs #[spec(recursive)])",
+            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; recursion needs #[spec(recursive)] on every cycle member, closed specs only; named refusal)",
             state.stack.join(" -> ")
         ));
     }
@@ -3020,6 +3446,21 @@ fn lower_spec_call(
         return Err(format!(
             "{ctx}: recursive spec `{fname}` captures call-site leaves (closed specs only; named refusal)"
         ));
+    }
+    if def.recursive {
+        let group = mutual_group(census, fname);
+        if group.len() > 1 {
+            return lower_mutual_group(
+                fname,
+                &group,
+                arg_exprs,
+                census,
+                allow_ok,
+                ctx,
+                phase,
+                state,
+            );
+        }
     }
     let body_ctx = format!("{ctx} (in spec `{fname}`)");
     if closed {
