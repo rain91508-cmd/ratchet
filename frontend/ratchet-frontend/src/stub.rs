@@ -79,7 +79,7 @@ fn touch_relink_sources(out_dir: &Path) {
     }
 }
 
-const MANIFEST_VERSION: u32 = 4;
+const MANIFEST_VERSION: u32 = 7;
 const STUB_MODULE_CACHE_VERSION: &str = "4";
 
 fn model_shape_hash(model: &Model) -> u64 {
@@ -3060,7 +3060,7 @@ pub fn emit_stub(
     let mut out = String::with_capacity(
         (model.module_items.len() * 4096).clamp(1 << 16, 32 << 20),
     );
-    out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
+    out.push_str("#![allow(unexpected_cfgs, non_snake_case, non_camel_case_types, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, unused_braces, unreachable_code, unreachable_patterns, redundant_semicolons, non_upper_case_globals, clippy::all)]\n\n");
     let has_plain_methods = model
         .plain_methods
         .keys()
@@ -3694,7 +3694,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 3;
+const STUB_SIGNATURE_VERSION: u64 = 6;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -4002,6 +4002,14 @@ fn stub_signature(
     let t_sig = Instant::now();
     let mut h = crate::hash::FastHasher::new();
     h.write_u64(STUB_SIGNATURE_VERSION);
+    // Header text is part of every generated crate; hashing
+    // it makes allow-list/header edits invalidate the stub
+    // instead of silently keeping the old render.
+    h.write_u64(crate::hash::fast_hash(
+        stub_header(has_plain_methods(model)).as_bytes(),
+    ));
+    h.write_u64(SPLIT_RENDER_CACHE_VERSION);
+    h.write_u64(SPLIT_CHUNK_TARGET as u64);
     h.write_u64(model_shape_hash(model));
     for f in &layouts.fields {
         h.write_str(&f.name);
@@ -4142,7 +4150,7 @@ pub struct SplitCrate {
 
 fn stub_header(has_plain_methods: bool) -> String {
     let mut out = String::new();
-    out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
+    out.push_str("#![allow(unexpected_cfgs, non_snake_case, non_camel_case_types, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, unused_braces, unreachable_code, unreachable_patterns, redundant_semicolons, non_upper_case_globals, clippy::all)]\n\n");
     if has_plain_methods {
         out.push_str("extern crate ratchet_abi;\n\n");
     }
@@ -4639,6 +4647,230 @@ fn group_crate_name(group: &[Vec<String>]) -> String {
     format!("retire_m0_grp_{first}_{:08x}", h.finish() as u32)
 }
 
+
+/// Target size for layout/wrap chunk crates. The monolithic
+/// layouts static (2.5 MB on Nova, deps on ~50 module
+/// crates) and wrap crate (2.2 MB, 5k wrappers) were serial
+/// tails: any module edit recompiled both whole. Contiguous
+/// chunks (wrappers/layout fields are already ordered by
+/// module/type locality) confine a shim edit to the chunk(s)
+/// referencing the edited module, compiled in parallel.
+const SPLIT_CHUNK_TARGET: usize = 256 * 1024;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 1;
+
+/// Split generated source into top-level items. Generated
+/// wrap text is fn items with attributes; the lexer handles
+/// strings/raw strings/comments/char literals and nested
+/// delimiters. An item ends at a depth-0 `}` or `;`.
+fn split_top_level_items(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let mut d = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' { d += 1; i += 2; }
+                else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    d -= 1; i += 2;
+                    if d == 0 { break; }
+                } else { i += 1; }
+            }
+            continue;
+        }
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' { hashes += 1; j += 1; }
+            if j < b.len() && b[j] == b'"' {
+                i = j + 1;
+                while i < b.len() {
+                    if b[i] == b'"' && (0..hashes).all(|k| i + 1 + k < b.len() && b[i + 1 + k] == b'#') {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if c == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' { i += 2; continue; }
+                if b[i] == b'"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'\'' {
+            // Char literal vs lifetime: '\'' or 'x' forms.
+            if i + 1 < b.len() && b[i + 1] == b'\\' {
+                i += 2;
+                while i < b.len() && b[i] != b'\'' { i += 1; }
+                i = (i + 1).min(b.len());
+                continue;
+            }
+            if i + 2 < b.len() && b[i + 2] == b'\'' && b[i + 1] != b'\'' {
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'{' | b'(' | b'[' => { depth += 1; saw_open = true; i += 1; }
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 && c == b'}' && saw_open {
+                    // Item may continue with `else`/`where` in
+                    // generated code it does not; but a
+                    // following `;` belongs to the item.
+                    let mut j = i;
+                    while j < b.len() && (b[j] == b' ' || b[j] == b'\n' || b[j] == b'\t' || b[j] == b'\r') { j += 1; }
+                    if j < b.len() && b[j] == b';' {
+                        i = j + 1;
+                    }
+                    let item = text[start..i].trim();
+                    if !item.is_empty() {
+                        items.push(format!("{item}\n\n"));
+                    }
+                    start = i;
+                    saw_open = false;
+                }
+            }
+            b';' if depth == 0 => {
+                i += 1;
+                let item = text[start..i].trim();
+                if !item.is_empty() {
+                    items.push(format!("{item}\n\n"));
+                }
+                start = i;
+                saw_open = false;
+            }
+            _ => { i += 1; }
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        items.push(format!("{tail}\n\n"));
+    }
+    items
+}
+
+/// Group contiguous items into chunks of at least `target`
+/// bytes (last chunk may be smaller; a single oversized
+/// item forms its own chunk).
+fn chunk_contiguous(items: &[String], target: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for it in items {
+        if !cur.is_empty() && cur.len() + it.len() > target {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(it);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Per-crate split-render cache: final crate text + deps,
+/// keyed by everything the render consumed. A shim edit
+/// re-renders only the edited module's group and the
+/// layout/wrap chunks referencing it; every other crate
+/// text is read back instead of re-scanned/rewritten.
+fn split_crate_cache_read(
+    cache_dir: &Path,
+    name: &str,
+    key: u64,
+) -> Option<(String, std::collections::BTreeSet<String>)> {
+    let path = cache_dir.join("split_crates").join(format!("{name}.txt"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.splitn(3, '\n');
+    if lines.next()? != format!("// key {key:016x}") {
+        return None;
+    }
+    let deps_line = lines.next()?;
+    let deps = deps_line
+        .strip_prefix("// deps ")?
+        .split(',')
+        .filter(|d| !d.is_empty())
+        .map(|d| d.to_string())
+        .collect();
+    Some((lines.next()?.to_string(), deps))
+}
+
+fn split_crate_cache_write(
+    cache_dir: &Path,
+    name: &str,
+    key: u64,
+    text: &str,
+    deps: &std::collections::BTreeSet<String>,
+) {
+    let dir = cache_dir.join("split_crates");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let content = format!(
+            "// key {key:016x}\n// deps {}\n{text}",
+            deps.iter().cloned().collect::<Vec<_>>().join(",")
+        );
+        let _ = write_if_changed(&dir.join(format!("{name}.txt")), &content);
+    }
+}
+
+fn split_hash(parts: &[u64]) -> u64 {
+    let mut h = crate::hash::FastHasher::new();
+    h.write_u64(SPLIT_RENDER_CACHE_VERSION);
+    for part in parts {
+        h.write_u64(*part);
+    }
+    h.finish()
+}
+
+
+/// Dependency signature of a generated fragment: sorted
+/// module-group crates its `crate::` references resolve to.
+/// Chunking by signature (instead of contiguous ranges)
+/// concentrates each module's layout fields / wrappers into
+/// few chunks, so a shim edit recompiles only those.
+fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
+    let mut groups: Vec<String> = Vec::new();
+    let _ = scan_refs(text, |kw, segs| {
+        if kw == "crate" && !segs.is_empty() {
+            let first = segs[0].as_str();
+            if !first.starts_with("__cl_")
+                && !matches!(first, "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message")
+            {
+                if let Some((path, _)) = ctx.resolve(segs) {
+                    let g = ctx.group_crates[ctx.group_of[&path]].clone();
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                } else if ctx.has_root {
+                    let g = ctx.group_crates[ctx.group_of[&Vec::new()]].clone();
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    });
+    groups.sort();
+    groups.join(",")
+}
+
 /// Emit the split stub: workspace member crates plus the
 /// main crate text. Err means "cannot split safely" and the
 /// caller falls back to the monolithic stub.
@@ -4647,6 +4879,7 @@ fn emit_split_crates(
     layouts: &LayoutPlan,
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
+    render_key: u64,
 ) -> Result<(Vec<SplitCrate>, String), String> {
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t = Instant::now();
@@ -4699,6 +4932,33 @@ fn emit_split_crates(
         }
         texts.insert(p.clone(), text);
     }
+    if timing {
+        eprintln!("timing stub split texts: {:.3}s", t.elapsed().as_secs_f64());
+    }
+    let t_deps = Instant::now();
+    let text_hashes: FastMap<Vec<String>, u64> = texts
+        .iter()
+        .map(|(p, t)| (p.clone(), crate::hash::fast_hash(t.as_bytes())))
+        .collect();
+    let mut nodes_sorted = nodes.clone();
+    nodes_sorted.sort();
+    let nodes_hash = {
+        let mut h = crate::hash::FastHasher::new();
+        for n in &nodes_sorted {
+            h.write_str(&n.join("::"));
+        }
+        h.write_u64(has_root as u64);
+        h.finish()
+    };
+    // Node dependency cache: deps are a pure function of the
+    // node text + node set; a shim edit rescans one node.
+    let deps_cache_path = cache_dir.join("split_deps.json");
+    let mut deps_cache: std::collections::HashMap<String, Vec<String>> =
+        std::fs::read_to_string(&deps_cache_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+    let mut deps_cache_dirty = false;
     let mut ctx = SplitCtx {
         nodes: nodes.iter().cloned().collect(),
         group_of: FastMap::default(),
@@ -4710,6 +4970,30 @@ fn emit_split_crates(
     all_nodes.sort();
     let mut deps: FastMap<Vec<String>, FastSet<Vec<String>>> = FastMap::default();
     for p in &all_nodes {
+        let deps_key = format!(
+            "{:016x}",
+            split_hash(&[
+                text_hashes[p],
+                nodes_hash,
+                crate::hash::fast_hash_str(&p.join("::")),
+            ])
+        );
+        if let Some(cached) = deps_cache.get(&deps_key) {
+            deps.insert(
+                p.clone(),
+                cached
+                    .iter()
+                    .map(|d| {
+                        if d.is_empty() {
+                            Vec::new()
+                        } else {
+                            d.split("::").map(|x| x.to_string()).collect()
+                        }
+                    })
+                    .collect(),
+            );
+            continue;
+        }
         let (mut d, _iface) = node_deps(&ctx, p, &texts[p])?;
         // Bare child-module references become re-export
         // shims, which are dependencies too (parent <-> pure
@@ -4738,7 +5022,19 @@ fn emit_split_crates(
                 }
             }
         }
+        let mut dep_list: Vec<String> = d.iter().map(|x| x.join("::")).collect();
+        dep_list.sort();
+        deps_cache.insert(deps_key, dep_list);
+        deps_cache_dirty = true;
         deps.insert(p.clone(), d);
+    }
+    if deps_cache_dirty {
+        if let Ok(json) = serde_json::to_string(&deps_cache) {
+            let _ = write_if_changed(&deps_cache_path, &json);
+        }
+    }
+    if timing {
+        eprintln!("timing stub split deps: {:.3}s", t_deps.elapsed().as_secs_f64());
     }
     // Tarjan (graph is small: one node per module).
     let mut idx_of: FastMap<Vec<String>, usize> = FastMap::default();
@@ -4824,8 +5120,22 @@ fn emit_split_crates(
         );
     }
     let header = stub_header(has_plain_methods(model));
+    let header_hash = crate::hash::fast_hash(header.as_bytes());
+    let mapping_hash = {
+        let mut h = crate::hash::FastHasher::new();
+        for c in &ctx.group_crates {
+            h.write_str(c);
+        }
+        h.write_u64(nodes_hash);
+        h.finish()
+    };
+    let t_groups = Instant::now();
     let mut crates: Vec<SplitCrate> = Vec::new();
-    // iface
+    // iface (render-cached: inputs are the signature prefix)
+    let iface_key = split_hash(&[render_key, header_hash, layouts.fields.len() as u64]);
+    if let Some((text, deps)) = split_crate_cache_read(cache_dir, IFACE_CRATE, iface_key) {
+        crates.push(SplitCrate { name: IFACE_CRATE.to_string(), text, deps });
+    } else {
     let mut iface_text = header.clone();
     iface_text.push_str(&layout_struct_source(layouts));
     iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
@@ -4835,13 +5145,33 @@ fn emit_split_crates(
     iface_text.push_str(&plain_method_extern_decls_source(model, cg));
     iface_text.push_str(&helper_extern_decls_source(cg));
     iface_text.push_str(&fault_message_source(&cg.faults));
+    split_crate_cache_write(cache_dir, IFACE_CRATE, iface_key, &iface_text, &Default::default());
     crates.push(SplitCrate {
         name: IFACE_CRATE.to_string(),
         text: iface_text,
         deps: Default::default(),
     });
+    }
     // module groups
     for (gi, g) in groups.iter().enumerate() {
+        let group_key = {
+            let mut parts = vec![mapping_hash, header_hash];
+            for p in g {
+                parts.push(crate::hash::fast_hash_str(&p.join("::")));
+                parts.push(text_hashes[p]);
+            }
+            split_hash(&parts)
+        };
+        if let Some((text, deps)) =
+            split_crate_cache_read(cache_dir, &ctx.group_crates[gi], group_key)
+        {
+            crates.push(SplitCrate {
+                name: ctx.group_crates[gi].clone(),
+                text,
+                deps,
+            });
+            continue;
+        }
         let mut cdeps: std::collections::BTreeSet<String> = Default::default();
         cdeps.insert(IFACE_CRATE.to_string());
         for p in g {
@@ -4961,38 +5291,172 @@ fn emit_split_crates(
             Ok(out)
         }
         let body = emit_tree(&ctx, &texts, g, gi, &[], &mut cdeps)?;
+        let text = format!("{header}{body}");
+        split_crate_cache_write(cache_dir, &ctx.group_crates[gi], group_key, &text, &cdeps);
         crates.push(SplitCrate {
             name: ctx.group_crates[gi].clone(),
-            text: format!("{header}{body}"),
+            text,
             deps: cdeps,
         });
     }
-    // layouts static crate
-    let layouts_raw = layout_static_source(layouts);
-    let (lay_deps_nodes, _) = node_deps(&ctx, &["__layouts__".to_string()], &layouts_raw)?;
-    let mut lay_deps: std::collections::BTreeSet<String> = Default::default();
-    lay_deps.insert(IFACE_CRATE.to_string());
-    for d in &lay_deps_nodes {
-        lay_deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+    if timing {
+        eprintln!("timing stub split groups: {:.3}s", t_groups.elapsed().as_secs_f64());
     }
-    // Layout exprs name root types bare (offset_of!(TopCL,
-    // ..)); glob-import root items like the wrap crate.
-    let lay_root_use = if has_root {
-        let rg = ctx.group_of[&Vec::new()];
-        lay_deps.insert(ctx.group_crates[rg].clone());
-        format!("use {}::*;\n", ctx.group_crates[rg])
+    // Layouts: contiguous field chunks + tiny assembly
+    // crate. Each chunk depends only on the module crates
+    // its exprs reference, so a shim edit recompiles the
+    // chunk(s) naming the edited module plus the assembly
+    // (const loop, no type refs), in parallel.
+    let t_layouts = Instant::now();
+    let root_crate = if has_root {
+        Some(ctx.group_crates[ctx.group_of[&Vec::new()]].clone())
     } else {
-        String::new()
+        None
     };
-    crates.push(SplitCrate {
-        name: LAYOUTS_CRATE.to_string(),
-        text: format!(
-            "{header}use {IFACE_CRATE}::Layouts;\n{lay_root_use}{}",
-            rewrite_refs(&ctx, &["__layouts__".to_string()], None, &layouts_raw)?
-        ),
-        deps: lay_deps,
-    });
-    // wrappers crate
+    let layout_total: usize = layouts.fields.iter().map(|f| f.expr.len() + 6).sum();
+    if layout_total < SPLIT_CHUNK_TARGET * 2 {
+        let layouts_raw = layout_static_source(layouts);
+        let key = split_hash(&[
+            crate::hash::fast_hash(layouts_raw.as_bytes()),
+            mapping_hash,
+            header_hash,
+        ]);
+        if let Some((text, deps)) = split_crate_cache_read(cache_dir, LAYOUTS_CRATE, key) {
+            crates.push(SplitCrate { name: LAYOUTS_CRATE.to_string(), text, deps });
+        } else {
+            let (lay_deps_nodes, _) =
+                node_deps(&ctx, &["__layouts__".to_string()], &layouts_raw)?;
+            let mut lay_deps: std::collections::BTreeSet<String> = Default::default();
+            lay_deps.insert(IFACE_CRATE.to_string());
+            for d in &lay_deps_nodes {
+                lay_deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let lay_root_use = match &root_crate {
+                Some(rc) => {
+                    lay_deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{lay_root_use}{}",
+                rewrite_refs(&ctx, &["__layouts__".to_string()], None, &layouts_raw)?
+            );
+            split_crate_cache_write(cache_dir, LAYOUTS_CRATE, key, &text, &lay_deps);
+            crates.push(SplitCrate {
+                name: LAYOUTS_CRATE.to_string(),
+                text,
+                deps: lay_deps,
+            });
+        }
+    } else {
+        // Group fields by dependency signature, then chunk
+        // signature groups by expr bytes. Chunk values are
+        // in grouped order; an index array maps each value
+        // back to its layout slot in the assembly crate.
+        let mut by_sig: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, f) in layouts.fields.iter().enumerate() {
+            by_sig.entry(ref_signature(&ctx, &f.expr)).or_default().push(i);
+        }
+        let mut ranges: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut bytes = 0usize;
+        for (_sig, idxs) in by_sig {
+            for i in idxs {
+                bytes += layouts.fields[i].expr.len() + 16;
+                cur.push(i);
+                if bytes >= SPLIT_CHUNK_TARGET {
+                    ranges.push(std::mem::take(&mut cur));
+                    bytes = 0;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            ranges.push(cur);
+        }
+        let mut assembly_deps: std::collections::BTreeSet<String> = Default::default();
+        assembly_deps.insert(IFACE_CRATE.to_string());
+        let mut assembly = format!("{header}use {IFACE_CRATE}::Layouts;\n");
+        for (ci, idxs) in ranges.iter().enumerate() {
+            let name = format!("{LAYOUTS_CRATE}_{ci}");
+            assembly_deps.insert(name.clone());
+            assembly.push_str(&format!(
+                "use {name}::{{__CL_LAYOUTS_CHUNK_{ci}, __CL_LAYOUTS_IDX_{ci}}};\n"
+            ));
+            let mut raw = format!(
+                "pub const __CL_LAYOUTS_CHUNK_{ci}: [usize; {}] = [\n",
+                idxs.len()
+            );
+            for &i in idxs {
+                raw.push_str(&format!("    {},\n", layouts.fields[i].expr));
+            }
+            raw.push_str("];\n");
+            raw.push_str(&format!(
+                "pub const __CL_LAYOUTS_IDX_{ci}: [usize; {}] = [",
+                idxs.len()
+            ));
+            for &i in idxs {
+                raw.push_str(&format!("{i},"));
+            }
+            raw.push_str("];\n\n");
+            let key = split_hash(&[
+                crate::hash::fast_hash(raw.as_bytes()),
+                mapping_hash,
+                header_hash,
+            ]);
+            if let Some((text, deps)) = split_crate_cache_read(cache_dir, &name, key) {
+                crates.push(SplitCrate { name, text, deps });
+                continue;
+            }
+            let (dep_nodes, _) = node_deps(&ctx, &["__layouts__".to_string()], &raw)?;
+            let mut deps: std::collections::BTreeSet<String> = Default::default();
+            deps.insert(IFACE_CRATE.to_string());
+            for d in &dep_nodes {
+                deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let root_use = match &root_crate {
+                Some(rc) => {
+                    deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
+                rewrite_refs(&ctx, &["__layouts__".to_string()], None, &raw)?
+            );
+            split_crate_cache_write(cache_dir, &name, key, &text, &deps);
+            crates.push(SplitCrate { name, text, deps });
+        }
+        assembly.push_str(&format!(
+            "const fn __cl_build_layouts() -> [usize; {}] {{\n    let mut out = [0usize; {}];\n",
+            layouts.fields.len(),
+            layouts.fields.len()
+        ));
+        for (ci, idxs) in ranges.iter().enumerate() {
+            assembly.push_str(&format!(
+                "    {{ let mut i = 0; while i < {} {{ out[__CL_LAYOUTS_IDX_{ci}[i]] = __CL_LAYOUTS_CHUNK_{ci}[i]; i += 1; }} }}\n",
+                idxs.len()
+            ));
+        }
+        assembly.push_str("    out\n}\n");
+        assembly.push_str(
+            "#[no_mangle]\npub static __CL_LAYOUTS: Layouts = Layouts(__cl_build_layouts());\n",
+        );
+        crates.push(SplitCrate {
+            name: LAYOUTS_CRATE.to_string(),
+            text: assembly,
+            deps: assembly_deps,
+        });
+    }
+    if timing {
+        eprintln!("timing stub split layouts: {:.3}s", t_layouts.elapsed().as_secs_f64());
+    }
+    // Wrappers: contiguous item chunks (see layouts). Non-fn
+    // items (types/impls/consts other wrappers may name
+    // bare) go to a base chunk every fn chunk glob-imports.
+    let t_wrap = Instant::now();
     let mut wrap_raw = String::new();
     wrap_raw.push_str(&wrappers_source(layouts, model, cg));
     wrap_raw.push_str(&helper_wrappers_source(model, cg));
@@ -5008,36 +5472,131 @@ fn emit_split_crates(
     wrap_raw.push_str(&enum_make_wrappers_source(model, cg));
     wrap_raw.push_str(&enum_from_tag_source(model));
     wrap_raw.push_str(&copy_source());
-    let (wrap_deps_nodes, _) = node_deps(&ctx, &["__wrap__".to_string()], &wrap_raw)?;
-    let mut wrap_deps: std::collections::BTreeSet<String> = Default::default();
-    wrap_deps.insert(IFACE_CRATE.to_string());
-    for d in &wrap_deps_nodes {
-        wrap_deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
-    }
-    // Enum make wrappers name root enums bare (rust_type
-    // gives no path for root types); glob-import root items.
-    let wrap_root_use = if has_root {
-        let rg = ctx.group_of[&Vec::new()];
-        wrap_deps.insert(ctx.group_crates[rg].clone());
-        format!("use {}::*;\n", ctx.group_crates[rg])
+    let mut wrap_crate_names: Vec<String> = Vec::new();
+    if wrap_raw.len() < SPLIT_CHUNK_TARGET * 2 {
+        wrap_crate_names.push(WRAP_CRATE.to_string());
+        let key = split_hash(&[
+            crate::hash::fast_hash(wrap_raw.as_bytes()),
+            mapping_hash,
+            header_hash,
+        ]);
+        if let Some((text, deps)) = split_crate_cache_read(cache_dir, WRAP_CRATE, key) {
+            crates.push(SplitCrate { name: WRAP_CRATE.to_string(), text, deps });
+        } else {
+            let (dep_nodes, _) = node_deps(&ctx, &["__wrap__".to_string()], &wrap_raw)?;
+            let mut deps: std::collections::BTreeSet<String> = Default::default();
+            deps.insert(IFACE_CRATE.to_string());
+            for d in &dep_nodes {
+                deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let root_use = match &root_crate {
+                Some(rc) => {
+                    deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
+                rewrite_refs(&ctx, &["__wrap__".to_string()], None, &wrap_raw)?
+            );
+            split_crate_cache_write(cache_dir, WRAP_CRATE, key, &text, &deps);
+            crates.push(SplitCrate {
+                name: WRAP_CRATE.to_string(),
+                text,
+                deps,
+            });
+        }
     } else {
-        String::new()
-    };
-    crates.push(SplitCrate {
-        name: WRAP_CRATE.to_string(),
-        text: format!(
-            "{header}use {IFACE_CRATE}::Layouts;\n{wrap_root_use}{}",
-            rewrite_refs(&ctx, &["__wrap__".to_string()], None, &wrap_raw)?
-        ),
-        deps: wrap_deps,
-    });
+        let items = split_top_level_items(&wrap_raw);
+        let is_fn_item = |it: &str| {
+            let mut t = it.trim_start();
+            while t.starts_with('#') {
+                match t.find('\n') {
+                    Some(n) => t = t[n + 1..].trim_start(),
+                    None => break,
+                }
+            }
+            t.starts_with("pub extern \"C\" fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("fn ")
+                || t.starts_with("pub unsafe fn ")
+                || t.starts_with("unsafe fn ")
+        };
+        let base_items: Vec<String> = items.iter().filter(|it| !is_fn_item(it)).cloned().collect();
+        let fn_items: Vec<String> = items.into_iter().filter(|it| is_fn_item(it)).collect();
+        let has_base = !base_items.is_empty();
+        let base_name = format!("{WRAP_CRATE}_base");
+        let mut chunks: Vec<(String, String, bool)> = Vec::new();
+        if has_base {
+            chunks.push((base_name.clone(), base_items.concat(), false));
+        }
+        // Group fn items by dependency signature, then chunk
+        // signature groups by bytes (see layouts).
+        let mut by_sig: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for it in fn_items {
+            by_sig.entry(ref_signature(&ctx, &it)).or_default().push(it);
+        }
+        let mut grouped: Vec<String> = Vec::new();
+        for (_sig, items) in by_sig {
+            grouped.extend(items);
+        }
+        for (ci, chunk) in chunk_contiguous(&grouped, SPLIT_CHUNK_TARGET)
+            .into_iter()
+            .enumerate()
+        {
+            chunks.push((format!("{WRAP_CRATE}_{ci}"), chunk, has_base));
+        }
+        for (name, raw, use_base) in chunks {
+            wrap_crate_names.push(name.clone());
+            let key = split_hash(&[
+                crate::hash::fast_hash(raw.as_bytes()),
+                mapping_hash,
+                header_hash,
+                use_base as u64,
+            ]);
+            if let Some((text, deps)) = split_crate_cache_read(cache_dir, &name, key) {
+                crates.push(SplitCrate { name, text, deps });
+                continue;
+            }
+            let (dep_nodes, _) = node_deps(&ctx, &["__wrap__".to_string()], &raw)?;
+            let mut deps: std::collections::BTreeSet<String> = Default::default();
+            deps.insert(IFACE_CRATE.to_string());
+            for d in &dep_nodes {
+                deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let mut root_use = match &root_crate {
+                Some(rc) => {
+                    deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            if use_base {
+                deps.insert(base_name.clone());
+                root_use.push_str(&format!("use {base_name}::*;\n"));
+            }
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
+                rewrite_refs(&ctx, &["__wrap__".to_string()], None, &raw)?
+            );
+            split_crate_cache_write(cache_dir, &name, key, &text, &deps);
+            crates.push(SplitCrate { name, text, deps });
+        }
+    }
+    if timing {
+        eprintln!("timing stub split wrap: {:.3}s", t_wrap.elapsed().as_secs_f64());
+    }
     // main crate: re-export tree preserving monolithic paths
     let mut main = header.clone();
     main.push_str(&format!(
         "pub use {IFACE_CRATE}::{{Layouts, __cl_fault_message}};\n"
     ));
     main.push_str(&format!("pub use {LAYOUTS_CRATE}::__CL_LAYOUTS;\n"));
-    main.push_str(&format!("pub use {WRAP_CRATE}::*;\n"));
+    for name in &wrap_crate_names {
+        main.push_str(&format!("pub use {name}::*;\n"));
+    }
     if has_root {
         let rg = ctx.group_of[&Vec::new()];
         main.push_str(&format!("pub use {}::*;\n", ctx.group_crates[rg]));
@@ -5196,7 +5755,7 @@ fn emit_crate_with(
             &model
         };
         let split_attempt = if want_split {
-            match emit_split_crates(render_model, &layouts, &cg, &cache_dir) {
+            match emit_split_crates(render_model, &layouts, &cg, &cache_dir, sig_prefix) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     if timing {
