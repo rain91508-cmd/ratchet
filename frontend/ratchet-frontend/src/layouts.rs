@@ -77,12 +77,26 @@ impl LayoutPlan {
         let mut types: BTreeMap<String, Ty> = BTreeMap::new();
         let mut order: BTreeSet<String> = BTreeSet::new();
 
-        fn add_ty(ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
+        fn add_ty(model: &Model, ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
+            // Unspecialized generic struct (no defaults) has no
+            // concrete layout; skip it and containers of it.
+            fn has_unspecialized_generic(model: &Model, ty: &Ty) -> bool {
+                match ty {
+                    Ty::Struct(n) => model.structs.get(n).map(|sd| sd.is_generic && !all_generic_params_have_defaults(&sd.generics)).unwrap_or(false),
+                    Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) | Ty::Slice(e) => has_unspecialized_generic(model, e),
+                    Ty::HashMap(k, v) | Ty::Result(k, v) | Ty::Caller(k, v) | Ty::LatencyCaller(k, v) => has_unspecialized_generic(model, k) || has_unspecialized_generic(model, v),
+                    Ty::Tuple(es) => es.iter().any(|e| has_unspecialized_generic(model, e)),
+                    _ => false,
+                }
+            }
+            if has_unspecialized_generic(model, ty) {
+                return;
+            }
             if ty_has_param(ty) {
                 return;
             }
             if let Ty::Ref(inner) | Ty::RefMut(inner) | Ty::Slice(inner) = ty {
-                add_ty(inner, types, order);
+                add_ty(model, inner, types, order);
                 return;
             }
             let key = ty.key();
@@ -93,31 +107,31 @@ impl LayoutPlan {
                 types.insert(key.clone(), ty.clone());
             }
             match ty {
-                Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) => add_ty(model, e, types, order),
                 Ty::HashMap(k, v) => {
-                    add_ty(k, types, order);
-                    add_ty(v, types, order);
+                    add_ty(model, k, types, order);
+                    add_ty(model, v, types, order);
                 }
                 Ty::Result(o, e) => {
-                    add_ty(o, types, order);
-                    add_ty(e, types, order);
+                    add_ty(model, o, types, order);
+                    add_ty(model, e, types, order);
                 }
                 Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
                     for t in ts {
-                        add_ty(t, types, order);
+                        add_ty(model, t, types, order);
                     }
                 }
                 Ty::Tuple(es) => {
                     for e in es {
-                        add_ty(e, types, order);
+                        add_ty(model, e, types, order);
                     }
                 }
                 Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
-                    add_ty(e, types, order)
+                    add_ty(model, e, types, order)
                 }
                 Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
-                    add_ty(a, types, order);
-                    add_ty(r, types, order);
+                    add_ty(model, a, types, order);
+                    add_ty(model, r, types, order);
                 }
                 _ => {}
             }
@@ -135,9 +149,9 @@ impl LayoutPlan {
                 continue;
             }
             let ty = Ty::Struct(sd.name.clone());
-            add_ty(&ty, &mut types, &mut order);
+            add_ty(model, &ty, &mut types, &mut order);
             for f in &sd.fields {
-                add_ty(&f.ty, &mut types, &mut order);
+                add_ty(model, &f.ty, &mut types, &mut order);
             }
         }
         for ed in model.enums.values() {
@@ -145,7 +159,7 @@ impl LayoutPlan {
                 continue;
             }
             let ty = Ty::Enum(ed.name.clone());
-            add_ty(&ty, &mut types, &mut order);
+            add_ty(model, &ty, &mut types, &mut order);
         }
         for c in model.components.values() {
             if c.is_generic {
@@ -153,9 +167,9 @@ impl LayoutPlan {
             }
             for a in &c.actions {
                 for (_, t) in &a.args {
-                    add_ty(t, &mut types, &mut order);
+                    add_ty(model, t, &mut types, &mut order);
                 }
-                add_ty(&a.ret, &mut types, &mut order);
+                add_ty(model, &a.ret, &mut types, &mut order);
             }
         }
         for h in model.helper_fns.values() {
@@ -163,18 +177,24 @@ impl LayoutPlan {
                 continue;
             }
             for (_, t) in &h.args {
-                add_ty(t, &mut types, &mut order);
+                add_ty(model, t, &mut types, &mut order);
             }
-            add_ty(&h.ret, &mut types, &mut order);
+            add_ty(model, &h.ret, &mut types, &mut order);
+        }
+        for pm in model.plain_methods.values() {
+            for (_, t) in &pm.args {
+                add_ty(model, t, &mut types, &mut order);
+            }
+            add_ty(model, &pm.ret, &mut types, &mut order);
         }
         // Option<T> is used for Caller::try_call results and local
         // variables; include it for every type in the model plus ().
         let snapshot: Vec<Ty> = types.values().cloned().collect();
         for ty in snapshot {
-            add_ty(&Ty::Option(Box::new(ty.clone())), &mut types, &mut order);
-            add_ty(&Ty::Option(Box::new(Ty::Ref(Box::new(ty)))), &mut types, &mut order);
+            add_ty(model, &Ty::Option(Box::new(ty.clone())), &mut types, &mut order);
+            add_ty(model, &Ty::Option(Box::new(Ty::Ref(Box::new(ty)))), &mut types, &mut order);
         }
-        add_ty(&Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
+        add_ty(model, &Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
 
         let mut fields: Vec<LayoutField> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();

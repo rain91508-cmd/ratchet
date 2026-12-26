@@ -2973,8 +2973,13 @@ pub fn emit_stub(
     out.push_str(&wrappers_source(layouts, model, cg));
     out.push_str(&helper_wrappers_source(model, cg));
     out.push_str(&plain_method_wrappers_source(model, cg));
+    out.push_str(&cl_new_wrappers_source(model, cg));
+    out.push_str(&sim_facade_source(model, cg));
+    out.push_str(&plain_call_shims_source(model, cg));
     out.push_str(&std_shims_source(layouts, model, cg));
     out.push_str(&option_helpers_source(cg, model));
+    out.push_str(&result_helpers_source(cg, model));
+    out.push_str(&format_shims_source(cg, model));
     out.push_str(&struct_binop_wrappers_source(model, cg));
     out.push_str(&enum_make_wrappers_source(model, cg));
     out.push_str(&enum_from_tag_source(model));
@@ -3014,8 +3019,27 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
         }
         params.push("out: *mut u8".to_string());
         let _ = key;
+        let ename = match ty {
+            Ty::Enum(n) | Ty::EnumInst(n, _) => Some(n.as_str()),
+            _ => None,
+        };
+        let named = ename
+            .and_then(|n| model.enums.get(n))
+            .map(|ed| ed.variant_named.get(variant).copied().unwrap_or(false))
+            .unwrap_or(false);
+        let field_names: Vec<String> = ename
+            .and_then(|n| model.enums.get(n))
+            .and_then(|ed| ed.variant_field_names.get(variant).cloned())
+            .unwrap_or_default();
         let ctor = if fields.is_empty() {
             format!("{eexpr}::{variant}")
+        } else if named {
+            let named_args: Vec<String> = field_names
+                .iter()
+                .zip(args.iter())
+                .map(|(n, a)| format!("{n}: {a}"))
+                .collect();
+            format!("{eexpr}::{variant} {{ {} }}", named_args.join(", "))
         } else {
             format!("{eexpr}::{variant}({})", args.join(", "))
         };
@@ -3031,8 +3055,27 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
         let eexpr = enum_expr_path(ty, model);
         let _ = key;
         let binders: Vec<String> = (0..fields.len()).map(|i| format!("f{i}")).collect();
+        let ename = match ty {
+            Ty::Enum(n) | Ty::EnumInst(n, _) => Some(n.as_str()),
+            _ => None,
+        };
+        let named = ename
+            .and_then(|n| model.enums.get(n))
+            .map(|ed| ed.variant_named.get(variant).copied().unwrap_or(false))
+            .unwrap_or(false);
+        let field_names: Vec<String> = ename
+            .and_then(|n| model.enums.get(n))
+            .and_then(|ed| ed.variant_field_names.get(variant).cloned())
+            .unwrap_or_default();
         let pat = if fields.is_empty() {
             format!("{eexpr}::{variant}")
+        } else if named {
+            let named_binders: Vec<String> = field_names
+                .iter()
+                .zip(binders.iter())
+                .map(|(n, b)| format!("{n}: {b}"))
+                .collect();
+            format!("{eexpr}::{variant} {{ {} }}", named_binders.join(", "))
         } else {
             format!("{eexpr}::{variant}({})", binders.join(", "))
         };
@@ -3133,11 +3176,138 @@ fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     s
 }
 
+fn cl_new_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    // Shim for derive-generated `cl_new(plain fields...) -> Self`:
+    // frontend-compiled construct bodies call this; the classified
+    // field defaults stay in the derive expansion.
+    let mut s = String::new();
+    for cname in &cg.cl_new_comps {
+        let Some(comp) = model.components.get(cname) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        let plain: Vec<_> = comp
+            .fields
+            .iter()
+            .filter(|f| f.class == crate::model::FieldClass::Plain)
+            .collect();
+        let mut params = Vec::new();
+        let mut lets = Vec::new();
+        let mut call_args = Vec::new();
+        for (i, fd) in plain.iter().enumerate() {
+            let rt = rust_type(&fd.ty, &model.structs);
+            params.push(format!("arg{i}: *const u8"));
+            lets.push(format!(
+                "let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"
+            ));
+            call_args.push(format!("a{i}"));
+        }
+        params.push("out: *mut u8".to_string());
+        params.push("_desc: *const u8".to_string());
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_cl_new_{cname}({}) {{\n    {}\n    let r = {}::cl_new({});\n    unsafe {{ std::ptr::write(out as *mut {cty}, r); }}\n}}\n\n",
+            params.join(", "),
+            lets.join("\n    "),
+            expr_type_path(&cty),
+            call_args.join(", ")
+        ));
+    }
+    s
+}
+
+
+fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    // Exact-instantiation associated-function shims, e.g.
+    // O3Core::<1, 32, 16, 16>::build. Body stays in rustc;
+    // generic arguments were validated at the call site.
+    let mut s = String::new();
+    for (fname, shim) in &cg.plain_call_shims {
+        let mut params = vec!["self_ptr: *mut u8".to_string()];
+        let mut lets = vec!["let _ = self_ptr;".to_string()];
+        let mut call_args = Vec::new();
+        for (i, ty) in shim.args.iter().enumerate() {
+            match ty {
+                Ty::Ref(inner) => {
+                    let rt = rust_type(inner.as_ref(), &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
+                }
+                Ty::RefMut(inner) => {
+                    let rt = rust_type(inner.as_ref(), &model.structs);
+                    params.push(format!("arg{i}: *mut u8"));
+                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
+                }
+                _ => {
+                    let rt = rust_type(ty, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!(
+                        "let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"
+                    ));
+                }
+            }
+            call_args.push(format!("a{i}"));
+        }
+        let is_unit = matches!(shim.ret, Ty::Unit);
+        if !is_unit {
+            params.push("out: *mut u8".to_string());
+        }
+        params.push("_desc: *const u8".to_string());
+        let call = format!("{}({})", shim.call_expr, call_args.join(", "));
+        let body = if is_unit {
+            format!("    {call};")
+        } else {
+            let rt = rust_type(&shim.ret, &model.structs);
+            format!("    let r = {call};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {fname}({}) {{\n{}\n{}\n}}\n\n",
+            params.join(", "),
+            lets.join("\n    "),
+            body
+        ));
+    }
+    s
+}
+
+fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    for cname in &cg.sim_add_named {
+        let Some(comp) = model.components.get(cname) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
+        ));
+    }
+    for (name, (caller_ty, comp_name, ref_expr)) in &cg.bind_shims {
+        let Some(comp) = model.components.get(comp_name) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        let caller_rty = rust_type(caller_ty, &model.structs);
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n    }}\n}}\n\n"
+        ));
+    }
+    s
+}
+
 fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
-    for req in &cg.std_shims {
+    for (req, ty) in &cg.std_shims {
         let Some((kind, key)) = req.split_once(':') else { continue };
-        let Some(ty) = layouts.types.get(key) else { continue };
         if ty_has_param(ty) {
             continue;
         }
@@ -3155,6 +3325,55 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                     "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::new()); }}\n}}\n\n"
                 ));
             }
+            "vec_len_data" => {
+                // Layouts source already emits these for types in
+                // the layout plan; only emit for local-only Vecs.
+                if !layouts.types.contains_key(key) {
+                    let Ty::Vec(elem) = ty else { continue };
+                    let et = rust_type(elem, &model.structs);
+                    s.push_str(&format!(
+                        "#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).len() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).as_ptr() as i64 }}\n}}\n\n"
+                    ));
+                    let _ = et;
+                }
+            }
+            "sim_declare_external" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_declare_external_{key}(sim: *mut u8, caller: *const u8) {{\n    unsafe {{ (*(sim as *mut Sim)).declare_external(&*(caller as *const {rty})); }}\n}}\n\n"
+                ));
+            }
+            "sim_elaborate" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_elaborate_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(sim as *mut Sim)).elaborate().map_err(|e| e.to_string())); }}\n}}\n\n"
+                ));
+            }
+            "sim_trace_finish" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_trace_finish_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(sim as *mut Sim)).trace_finish()); }}\n}}\n\n"
+                ));
+            }
+            "vec_remove" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_remove_{key}(vec: *mut u8, idx: *const u8, out: *mut u8) {{\n    unsafe {{ let v = (*(vec as *mut {rty})).remove(*(idx as *const usize)); std::ptr::write(out as *mut {et}, v); }}\n}}\n\n"
+                ));
+            }
+            "clone" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_clone_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(src as *const {rty})).clone()); }}\n}}\n\n"
+                ));
+            }
+            "string_from_str" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_string_from_str_{key}(fat: *const u8, out: *mut u8) {{\n    unsafe {{ let s = *(fat as *const &str); std::ptr::write(out as *mut String, s.to_string()); }}\n}}\n\n"
+                ));
+            }
+            "caller_unbound" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_caller_unbound_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, <{rty}>::unbound()); }}\n}}\n\n"
+                ));
+            }
             "vec_new" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::vec::Vec::new()); }}\n}}\n\n"
@@ -3169,7 +3388,7 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                 let Ty::Vec(elem) = ty else { continue };
                 let erty = rust_type(elem, &model.structs);
                 s.push_str(&format!(
-                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_push_{key}(vec: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vec as *mut {rty})).push(*(elem as *const {erty})); }}\n}}\n\n"
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_push_{key}(vec: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vec as *mut {rty})).push(std::ptr::read(elem as *const {erty})); }}\n}}\n\n"
                 ));
             }
             "vecdeque_push_back" | "vecdeque_push_front" => {
@@ -3246,6 +3465,11 @@ fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_opt_or_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.or(y)); }}\n}}\n\n"
         ));
+        if elem.is_scalar() {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_eq_{key}(a: *const u8, b: *const u8) -> i32 {{\n    unsafe {{ if *(a as *const {opt_ty}) == *(b as *const {opt_ty}) {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+            ));
+        }
         if matches!(elem, Ty::Unit) {
             s.push_str(&format!(
                 "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, _default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); std::ptr::write(out as *mut (), x.unwrap_or(())); }}\n}}\n\n"
@@ -3255,6 +3479,58 @@ fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
                 "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); let d = std::ptr::read(default as *const {erty}); std::ptr::write(out as *mut {erty}, x.unwrap_or(d)); }}\n}}\n\n"
             ));
         }
+    }
+    s
+}
+
+fn result_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
+    let mut s = String::new();
+    for (key, ty) in &cg.result_helpers {
+        let Ty::Result(ok, err) = ty else { continue };
+        let rty = rust_type(ty, &model.structs);
+        let okty = rust_type(ok, &model.structs);
+        let errty = rust_type(err, &model.structs);
+        // Unit payloads have no readable value; construct directly.
+        let ok_read = if matches!(**ok, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {okty})") };
+        let err_read = if matches!(**err, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {errty})") };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_ok_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, Ok({ok_read})); }}\n}}\n\n"
+        ));
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_err_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, Err({err_read})); }}\n}}\n\n"
+        ));
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_is_ok_{key}(res: *const u8) -> i32 {{\n    unsafe {{ if (*(res as *const {rty})).is_ok() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+        ));
+        if !matches!(**ok, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_ok_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let Ok(v) = r {{ std::ptr::write(out as *mut {okty}, v); }} }}\n}}\n\n"
+            ));
+        }
+        if !matches!(**err, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_err_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let Err(v) = r {{ std::ptr::write(out as *mut {errty}, v); }} }}\n}}\n\n"
+            ));
+        }
+    }
+    s
+}
+
+fn format_shims_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
+    let mut s = String::new();
+    for (name, (fmt, arg_tys)) in &cg.format_shims {
+        let params: Vec<String> = arg_tys.iter().enumerate().map(|(i, _)| format!("a{i}: *const u8")).collect();
+        let args: Vec<String> = arg_tys.iter().enumerate().map(|(i, t)| {
+            let rty = rust_type(t, &model.structs);
+            format!("*(a{i} as *const {rty})")
+        }).collect();
+        let mut all_params = params;
+        all_params.push("out: *mut u8".to_string());
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {name}({}) {{\n    unsafe {{ std::ptr::write(out as *mut String, format!({fmt:?}{})); }}\n}}\n\n",
+            all_params.join(", "),
+            if args.is_empty() { String::new() } else { format!(", {}", args.join(", ")) }
+        ));
     }
     s
 }

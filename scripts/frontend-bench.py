@@ -111,7 +111,7 @@ def main():
                 stdlib_out: [
                     "pub struct UpConverterCL",
                     "pub struct DownConverterCL",
-                    "BypassQueueCL::<crate::pipeline::FetchPkt, 2>::construct()",
+                    "BypassQueueCL::<crate::pipeline::FetchPkt, 2>::cl_new()",
                 ],
             }
             for out, needles in checks.items():

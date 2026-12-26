@@ -46,6 +46,7 @@ pub struct EnumDef {
     pub variants: Vec<String>,
     pub variant_fields: BTreeMap<String, Vec<Ty>>,
     pub variant_named: BTreeMap<String, bool>,
+    pub variant_field_names: BTreeMap<String, Vec<String>>,
     pub rust_path: String,
     pub is_generic: bool,
     pub type_params: Vec<String>,
@@ -156,6 +157,31 @@ pub struct Instantiation {
     pub mangled: String,
 }
 
+/// A type alias definition with its defining module, so alias
+/// instantiations can be expanded with exact generic arguments
+/// instead of relying on coincidentally matching defaults.
+/// `ambiguous` is set when the same alias name is defined in
+/// more than one module; expansion then refuses (honest fallback).
+#[derive(Clone, Debug)]
+pub struct AliasDef {
+    pub name: String,
+    pub module_path: Vec<String>,
+    pub rust_path: String,
+    pub target_name: String,
+    pub params: Vec<(bool, String)>,
+    pub ambiguous: bool,
+}
+
+/// A concrete instantiation of a generic (non-component) struct,
+/// recorded during specialization with exact generic arguments.
+#[derive(Clone, Debug)]
+pub struct StructInstantiation {
+    pub base: String,
+    pub mangled: String,
+    pub type_args: Vec<Ty>,
+    pub const_args: Vec<i128>,
+}
+
 pub struct Model {
     pub structs: BTreeMap<String, StructDef>,
     pub enums: BTreeMap<String, EnumDef>,
@@ -177,6 +203,9 @@ pub struct Model {
     pub pure_paths: HashSet<Vec<String>>,
     pub generic_structs: BTreeMap<String, GenericStructInfo>,
     pub type_aliases: HashMap<String, String>,
+    pub alias_defs: BTreeMap<String, AliasDef>,
+    pub generic_plain_methods: BTreeMap<(String, String), PlainMethodDef>,
+    pub struct_instantiations: Vec<StructInstantiation>,
     pub spec_fns: Vec<syn::ItemFn>,
     pub interface_traits: Vec<syn::ItemTrait>,
     pub plain_traits: Vec<syn::ItemTrait>,
@@ -395,7 +424,7 @@ fn parse_ret(
     }
 }
 
-fn ty_has_param(ty: &Ty) -> bool {
+pub fn ty_has_param(ty: &Ty) -> bool {
     match ty {
         Ty::Param(_) => true,
         Ty::Array(e, len) => ty_has_param(e) || matches!(len, ArrayLen::Param(_)),
@@ -424,6 +453,7 @@ struct InstCollector<'a> {
     struct_names: &'a HashSet<String>,
     enum_names: &'a HashSet<String>,
     generic_structs: &'a BTreeMap<String, GenericStructInfo>,
+    alias_defs: &'a BTreeMap<String, AliasDef>,
     instantiations: Vec<Instantiation>,
     seen: HashSet<String>,
     visited: HashSet<String>,
@@ -607,6 +637,23 @@ impl<'a> InstCollector<'a> {
         const_env: &HashMap<String, i128>,
         current_type_params: &HashSet<String>,
     ) {
+        // Expand type aliases first: CompHandle<IntCluster<NT>>
+        // is CompHandle<IntIQCL<...>> with exact arguments.
+        if let syn::Type::Path(tp0) = inner {
+            if let Some(seg0) = tp0.path.segments.last() {
+                let aname = seg0.ident.to_string();
+                if let Some(ad) = self.alias_defs.get(&aname) {
+                    if ad.ambiguous {
+                        return;
+                    }
+                    if let Some(expanded) = crate::types::expand_alias_type(inner, 0) {
+                        self.visit_comp_handle(&expanded, path, type_env, const_env, current_type_params);
+                        return;
+                    }
+                    return;
+                }
+            }
+        }
         let syn::Type::Path(tp) = inner else {
             return;
         };
@@ -698,6 +745,18 @@ impl<'a> InstCollector<'a> {
                     return;
                 };
                 let name = seg.ident.to_string();
+                if name != "CompHandle" {
+                    if let Some(ad) = self.alias_defs.get(&name) {
+                        if ad.ambiguous {
+                            return;
+                        }
+                        if let Some(expanded) = crate::types::expand_alias_type(ty, 0) {
+                            self.visit_type(&expanded, path, type_env, const_env, current_type_params);
+                            return;
+                        }
+                        return;
+                    }
+                }
                 if name == "CompHandle" {
                     if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
                         for a in &ab.args {
@@ -789,6 +848,7 @@ fn collect_generic_instantiations(
     enum_names: &HashSet<String>,
     generic_structs: &BTreeMap<String, GenericStructInfo>,
     components: &BTreeMap<String, ComponentDef>,
+    alias_defs: &BTreeMap<String, AliasDef>,
 ) -> Vec<Instantiation> {
     let mut structs: HashMap<String, (&Vec<String>, &syn::ItemStruct)> = HashMap::new();
     for (path, s) in struct_items {
@@ -806,6 +866,7 @@ fn collect_generic_instantiations(
         struct_names,
         enum_names,
         generic_structs,
+        alias_defs,
         instantiations: Vec::new(),
         seen: HashSet::new(),
         visited: HashSet::new(),
@@ -1212,6 +1273,7 @@ fn specialize_generic_structs(
     plain_methods: &mut BTreeMap<(String, String), PlainMethodDef>,
     instantiations: &mut Vec<Instantiation>,
     const_vals: &HashMap<String, i128>,
+    struct_instantiations: &mut Vec<StructInstantiation>,
 ) {
     let mut work: Vec<(String, Vec<Ty>, Vec<ArrayLen>)> = Vec::new();
     for sd in structs.values() {
@@ -1372,6 +1434,18 @@ fn specialize_generic_structs(
         } else {
             rust_name.clone()
         };
+        struct_instantiations.push(StructInstantiation {
+            base: name.clone(),
+            mangled: mangled.clone(),
+            type_args: ts.clone(),
+            const_args: cs
+                .iter()
+                .map(|c| match c {
+                    ArrayLen::Const(v) => *v as i128,
+                    ArrayLen::Param(_) => 0,
+                })
+                .collect(),
+        });
         structs.insert(
             mangled.clone(),
             StructDef {
@@ -1761,6 +1835,53 @@ fn parse_model_inner(
         }
     }
 
+    let mut alias_defs: BTreeMap<String, AliasDef> = BTreeMap::new();
+    for (path, t) in &type_items {
+        let name = t.ident.to_string();
+        let target_name = match &*t.ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let params: Vec<(bool, String)> = t
+            .generics
+            .params
+            .iter()
+            .filter_map(|p| match p {
+                syn::GenericParam::Type(tp) => Some((false, tp.ident.to_string())),
+                syn::GenericParam::Const(cp) => Some((true, cp.ident.to_string())),
+                _ => None,
+            })
+            .collect();
+        let rust_path = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("crate::{}::{}", path.join("::"), name)
+        };
+        match alias_defs.get_mut(&name) {
+            Some(existing) => {
+                existing.ambiguous = true;
+            }
+            None => {
+                alias_defs.insert(
+                    name.clone(),
+                    AliasDef {
+                        name,
+                        module_path: path.clone(),
+                        rust_path,
+                        target_name,
+                        params,
+                        ambiguous: false,
+                    },
+                );
+            }
+        }
+    }
+
     // Module-aware name resolution: qualify struct/enum names that are
     // defined in more than one module, and map each module's local names
     // (definitions + `use` imports) to those unique keys.
@@ -2014,6 +2135,7 @@ fn parse_model_inner(
         let mut variants = Vec::new();
         let mut variant_fields: BTreeMap<String, Vec<Ty>> = BTreeMap::new();
         let mut variant_named: BTreeMap<String, bool> = BTreeMap::new();
+        let mut variant_field_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut ok = true;
         for v in &e.variants {
             let vname = v.ident.to_string();
@@ -2024,6 +2146,10 @@ fn parse_model_inner(
                 syn::Fields::Unnamed(fs) => fs.unnamed.iter().collect(),
                 syn::Fields::Named(fs) => fs.named.iter().collect(),
             };
+            let field_names: Vec<String> = field_iter
+                .iter()
+                .map(|f| f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default())
+                .collect();
             for f in field_iter {
                 match resolve_type_with_generics(
                     &f.ty,
@@ -2047,6 +2173,7 @@ fn parse_model_inner(
             }
             variants.push(vname.clone());
             variant_fields.insert(vname.clone(), fields);
+            variant_field_names.insert(vname.clone(), field_names);
             variant_named.insert(vname, named);
         }
         if ok {
@@ -2062,6 +2189,7 @@ fn parse_model_inner(
                     variants,
                     variant_fields,
                     variant_named,
+                    variant_field_names,
                     rust_path,
                     is_generic,
                     type_params: type_params.clone(),
@@ -2586,6 +2714,7 @@ fn parse_model_inner(
         &enum_names,
         &generic_structs,
         &components,
+        &alias_defs,
     );
 
     // Create specialized component definitions for each instantiation.
@@ -2777,6 +2906,7 @@ fn parse_model_inner(
         }
     }
 
+    let mut generic_plain_methods: BTreeMap<(String, String), PlainMethodDef> = BTreeMap::new();
     if compile_plain_methods {
     for imp in &inherent_impls {
         let Some(cname) = type_name(&imp.self_ty) else {
@@ -2788,9 +2918,7 @@ fn parse_model_inner(
         let Some(sd) = structs.get(&cname) else {
             continue;
         };
-        if sd.is_generic {
-            continue;
-        }
+        let sd_generic = sd.is_generic;
         if let Some(p) = item_paths.get(&cname) {
             set_module_map(&module_maps, p);
         }
@@ -2831,9 +2959,9 @@ fn parse_model_inner(
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            plain_methods.entry((cname.clone(), mname.clone())).or_insert(PlainMethodDef {
+            let def = PlainMethodDef {
                 comp: cname.clone(),
-                name: mname,
+                name: mname.clone(),
                 self_kind,
                 args,
                 ret,
@@ -2842,7 +2970,15 @@ fn parse_model_inner(
                 sig: f.sig.clone(),
                 line: f.sig.ident.span().start().line,
                 col: f.sig.ident.span().start().column,
-            });
+            };
+            if sd_generic {
+                // Generic composite struct (e.g. O3Core): not
+                // frontend-compiled per instantiation; associated
+                // calls resolve to an exact-instantiation shim.
+                generic_plain_methods.entry((cname.clone(), mname)).or_insert(def);
+            } else {
+                plain_methods.entry((cname.clone(), mname)).or_insert(def);
+            }
         }
     }
     for imp in &trait_impls {
@@ -3188,6 +3324,7 @@ fn parse_model_inner(
     // IEW<1,16,16>); generic-struct specialization then creates
     // their StructDefs and rewrites to mangled names.
     specialize_plain_methods(&structs, &components, &instantiations, &mut plain_methods);
+    let mut struct_instantiations: Vec<StructInstantiation> = Vec::new();
     specialize_generic_structs(
         &mut structs,
         &mut components,
@@ -3195,7 +3332,268 @@ fn parse_model_inner(
         &mut plain_methods,
         &mut instantiations,
         &const_vals,
+        &mut struct_instantiations,
     );
+
+
+    // Rewrite CompHandle<Alias<..>> / CompHandle<Generic<..>>
+    // field types on specialized owners to the exact mangled
+    // instantiation. Ty::CompHandle keeps only a name, so
+    // without this the cl_new shim for e.g. IQCL__1 would render
+    // CompHandle<IntCluster> (alias, no arguments) instead of
+    // CompHandle<IntIQCL<24, 0, 4, false, 1>>. Resolution uses
+    // the original field type, expands the alias, evaluates
+    // generic arguments against the owner's exact const/type
+    // arguments, and requires a matching collected
+    // instantiation; otherwise the field is left unchanged.
+    {
+        // (base struct name, field name) -> original syn type
+        let mut field_syn: HashMap<(String, String), syn::Type> = HashMap::new();
+        for (path, item) in &struct_items {
+            let key = def_keys
+                .get(&(path.clone(), item.ident.to_string()))
+                .cloned()
+                .unwrap_or_else(|| item.ident.to_string());
+            for f in &item.fields {
+                if let Some(id) = &f.ident {
+                    field_syn.insert((key.clone(), id.to_string()), f.ty.clone());
+                }
+            }
+        }
+        let resolve_handle = |syn_ty: &syn::Type,
+                              const_env: &HashMap<String, i128>,
+                              type_env: &HashMap<String, Ty>|
+         -> Option<String> {
+            let syn::Type::Path(tp) = syn_ty else { return None };
+            let seg = tp.path.segments.last()?;
+            if seg.ident != "CompHandle" {
+                return None;
+            }
+            let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+                return None;
+            };
+            let inner = ab.args.iter().find_map(|a| match a {
+                syn::GenericArgument::Type(t) => Some(t.clone()),
+                _ => None,
+            })?;
+            // Expand alias (refuse ambiguous aliases).
+            let inner_name = match &inner {
+                syn::Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default(),
+                _ => return None,
+            };
+            let expanded = if let Some(ad) = alias_defs.get(&inner_name) {
+                if ad.ambiguous {
+                    return None;
+                }
+                crate::types::expand_alias_type(&inner, 0)?
+            } else {
+                inner
+            };
+            let syn::Type::Path(tp) = &expanded else { return None };
+            let tseg = tp.path.segments.last()?;
+            let tname = tseg.ident.to_string();
+            let comp = components.get(&tname)?;
+            if !comp.is_generic {
+                return None;
+            }
+            // Evaluate generic arguments exactly.
+            let provided: Vec<&syn::GenericArgument> = match &tseg.arguments {
+                syn::PathArguments::None => Vec::new(),
+                syn::PathArguments::AngleBracketed(ab) => ab.args.iter().collect(),
+                _ => return None,
+            };
+            let params: Vec<&syn::GenericParam> = comp.generics.params.iter().collect();
+            if provided.len() > params.len() {
+                return None;
+            }
+            let mut consts = const_vals.clone();
+            for (k, v) in const_env {
+                consts.insert(k.clone(), *v);
+            }
+            let mut type_args: Vec<Ty> = Vec::new();
+            let mut const_args: Vec<i128> = Vec::new();
+            for (i, param) in params.iter().enumerate() {
+                match param {
+                    syn::GenericParam::Type(tpar) => {
+                        let ty = match provided.get(i) {
+                            Some(syn::GenericArgument::Type(t)) => {
+                                let resolved = resolve_type_with_generics(
+                                    t,
+                                    &consts,
+                                    &supported_struct_names,
+                                    &enum_names,
+                                    None,
+                                    &type_env.keys().cloned().collect(),
+                                    &const_env.keys().cloned().collect(),
+                                    &generic_structs,
+                                )
+                                .ok()?;
+                                subst_ty(&resolved, type_env, const_env)
+                            }
+                            Some(_) => return None,
+                            None => {
+                                let d = tpar.default.as_ref()?;
+                                resolve_type_with_generics(
+                                    d,
+                                    &consts,
+                                    &supported_struct_names,
+                                    &enum_names,
+                                    None,
+                                    &HashSet::new(),
+                                    &HashSet::new(),
+                                    &generic_structs,
+                                )
+                                .ok()?
+                            }
+                        };
+                        if ty_has_param(&ty) {
+                            return None;
+                        }
+                        type_args.push(ty);
+                    }
+                    syn::GenericParam::Const(cpar) => {
+                        let v = match provided.get(i) {
+                            Some(syn::GenericArgument::Const(e)) => {
+                                eval_const_int(e, &consts).ok()?
+                            }
+                            Some(syn::GenericArgument::Type(syn::Type::Path(p)))
+                                if p.qself.is_none() && p.path.segments.len() == 1 =>
+                            {
+                                let n = p.path.segments[0].ident.to_string();
+                                *consts.get(&n)?
+                            }
+                            Some(_) => return None,
+                            None => eval_const_int(cpar.default.as_ref()?, &consts).ok()?,
+                        };
+                        const_args.push(v);
+                    }
+                    _ => return None,
+                }
+            }
+            let matches: Vec<&Instantiation> = instantiations
+                .iter()
+                .filter(|inst| {
+                    inst.comp_name == tname
+                        && inst.type_args == type_args
+                        && inst.const_args.iter().map(|(_, _, v)| *v).collect::<Vec<_>>()
+                            == const_args
+                })
+                .collect();
+            match matches.as_slice() {
+                [one] => Some(one.mangled.clone()),
+                _ => None,
+            }
+        };
+        // Specialized components.
+        let comp_owners: Vec<(String, String, HashMap<String, i128>, HashMap<String, Ty>)> =
+            components
+                .values()
+                .filter(|c| !c.is_generic)
+                .filter_map(|c| {
+                    let inst = instantiations.iter().find(|i| i.mangled == c.name)?;
+                    Some((
+                        c.name.clone(),
+                        inst.comp_name.clone(),
+                        c.const_args.iter().map(|(n, _, v)| (n.clone(), *v)).collect(),
+                        c.type_args.iter().cloned().collect(),
+                    ))
+                })
+                .collect();
+        let comp_rewrites: Vec<(String, Vec<(String, String)>)> = comp_owners
+            .iter()
+            .map(|(owner, base, const_env, type_env)| {
+                let rewrites: Vec<(String, String)> = components
+                .get(owner)
+                .map(|c| {
+                    c.fields
+                        .iter()
+                        .filter(|f| matches!(f.ty, Ty::CompHandle(_)))
+                        .filter_map(|f| {
+                            let syn_ty = field_syn.get(&(base.clone(), f.name.clone()))?;
+                            let mangled = resolve_handle(syn_ty, const_env, type_env)?;
+                            Some((f.name.clone(), mangled))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+                (owner.clone(), rewrites)
+            })
+            .collect();
+        // Specialized generic structs.
+        let struct_owners: Vec<(String, String, HashMap<String, i128>, HashMap<String, Ty>)> =
+            struct_instantiations
+                .iter()
+                .filter_map(|si| {
+                    let base_sd = structs.get(&si.base)?;
+                    Some((
+                        si.mangled.clone(),
+                        si.base.clone(),
+                        base_sd
+                            .const_params
+                            .iter()
+                            .cloned()
+                            .zip(si.const_args.iter().copied())
+                            .collect(),
+                        base_sd
+                            .type_params
+                            .iter()
+                            .cloned()
+                            .zip(si.type_args.iter().cloned())
+                            .collect(),
+                    ))
+                })
+                .collect();
+        let struct_rewrites: Vec<(String, Vec<(String, String)>)> = struct_owners
+            .iter()
+            .map(|(owner, base, const_env, type_env)| {
+                let rewrites: Vec<(String, String)> = structs
+                .get(owner)
+                .map(|sd| {
+                    sd.fields
+                        .iter()
+                        .filter(|f| matches!(f.ty, Ty::CompHandle(_)))
+                        .filter_map(|f| {
+                            let syn_ty = field_syn.get(&(base.clone(), f.name.clone()))?;
+                            let mangled = resolve_handle(syn_ty, const_env, type_env)?;
+                            Some((f.name.clone(), mangled))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+                (owner.clone(), rewrites)
+            })
+            .collect();
+        for (owner, rewrites) in &comp_rewrites {
+            if let Some(c) = components.get_mut(owner) {
+                for f in &mut c.fields {
+                    if let Some((_, mangled)) = rewrites.iter().find(|(n, _)| n == &f.name) {
+                        f.ty = Ty::CompHandle(mangled.clone());
+                    }
+                }
+            }
+            if let Some(sd) = structs.get_mut(owner) {
+                for f in &mut sd.fields {
+                    if let Some((_, mangled)) = rewrites.iter().find(|(n, _)| n == &f.name) {
+                        f.ty = Ty::CompHandle(mangled.clone());
+                    }
+                }
+            }
+        }
+        for (owner, rewrites) in &struct_rewrites {
+            if let Some(sd) = structs.get_mut(owner) {
+                for f in &mut sd.fields {
+                    if let Some((_, mangled)) = rewrites.iter().find(|(n, _)| n == &f.name) {
+                        f.ty = Ty::CompHandle(mangled.clone());
+                    }
+                }
+            }
+        }
+    }
 
     Ok(Model {
         structs,
@@ -3227,6 +3625,9 @@ fn parse_model_inner(
         pure_paths,
         generic_structs,
         type_aliases,
+        alias_defs,
+        generic_plain_methods,
+        struct_instantiations,
         spec_fns,
         interface_traits,
         plain_traits,

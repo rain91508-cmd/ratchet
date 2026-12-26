@@ -392,7 +392,7 @@ impl syn::visit_mut::VisitMut for AliasSubst {
     }
 }
 
-fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
+pub fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
     if depth > 32 {
         return None;
     }
