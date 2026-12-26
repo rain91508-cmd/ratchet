@@ -2012,11 +2012,17 @@ pub fn expr_to_sv(
                     // Compound operand: sign bit by
                     // shift-and-mask (part-select on a
                     // compound form is illegal), replicated
-                    // over the operand. Value-exact: the
-                    // replicated bit is bit wa-1 of s.
+                    // over the operand. The replicated form
+                    // must be 1-bit: the shift-and-mask
+                    // is wa bits wide in SV, so replicating
+                    // it made a rep*wa-bit concat whose
+                    // truncation zero-filled the extension
+                    // (MultiplierCL Mulw result, found by
+                    // the Unknown-5 attack). The comparison
+                    // form is 1-bit and value-exact.
                     Ok((
                         format!(
-                            "{{{{{} {{(({s} >> {}) & 1'b1)}}}}, {s}}}",
+                            "{{{{{} {{((({s} >> {}) & 1'b1) == 1'b1)}}}}, {s}}}",
                             w - wa,
                             lit((wa - 1) as u128, 32)
                         ),
@@ -2371,6 +2377,28 @@ mod packed_tests {
             packed_leaf_expr("t", "ret", &slices, 8, ".tag", 8).unwrap(),
             "8'd0"
         );
+    }
+
+    #[test]
+    fn sext_compound_operand_replicates_one_bit() {
+        // Regression (Unknown-5 attack): SExt of a slice
+        // (compound operand) replicated the wa-bit
+        // shift-and-mask form, so the concat truncated and
+        // zero-filled (MultiplierCL Mulw result). The
+        // replicated form must be the 1-bit comparison.
+        let e = Expr::SExt(
+            Box::new(Expr::Extract(
+                Box::new(Expr::bv_var("x", 64)),
+                31,
+                0,
+            )),
+            64,
+        );
+        let vars = |n: &str, _s: Sort| Ok((n.to_string(), 64));
+        let (sv, w) = expr_to_sv(&e, &vars, None).unwrap();
+        assert_eq!(w, 64);
+        assert!(sv.contains("== 1"), "{sv}");
+        assert!(sv.starts_with("{{32 {"), "{sv}");
     }
 
 #[test]

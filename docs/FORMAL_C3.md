@@ -1465,3 +1465,69 @@ SetAssocLruCL, TopPipelineCL), prove-only 3, z3-only
 4, harness-only 1, miter-refused 0,
 SV-emission-refused 0, encode-refused 0; total 60.
 Original tables unrewritten.
+## Unknown-5 decomposition addendum (2026-12-25)
+
+Attack on the remaining five Unknowns (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL,
+TopPipelineCL) under the lean slang script
+(`sby_config_slang_min`) and the obligation-simplified
+miter, any two independent engines at the original
+60 s/engine cap, harness `unknowns_c3_unknown5`
+(env-gated `RATCHET_FORMAL_UNK5=1`, targets/engines/
+depth/script/slice selectable; mutant = negated
+`corr_io` BMC-6).
+
+**Defect found and fixed: compound-operand SExt
+spelling.** MultiplierCL BMC-6 FAILed in 8.4 s
+(`corr_io` slice; corr_r/corr_rnext/auto_inv slices
+Unknown) under every script (lean slang, slang,
+flattened-opt). Counterexample: `Mulw` result --
+DUT sign-extends the low 32 product bits, the
+reference zero-extended. Root cause in
+`expr_to_sv`: SExt of a compound operand (a slice)
+replicated the shift-and-mask sign form
+`((s >> 31) & 1'b1)`, which is 32 bits wide in SV,
+so the replication made a 1024-bit concat whose
+truncation zero-filled the extension. The replicated
+form is now the 1-bit comparison
+`(((s >> hi) & 1'b1) == 1'b1)`, with a unit
+regression (`sext_compound_operand_replicates_one_bit`).
+Census: corpus `.sext` sites are MultiplierCL
+(slice, XLEN=64, exposed), SerDivCL (slice,
+WIDTH=32 corpus point, extension is a no-op),
+Booth/Saturating (simple-name operand, spelling
+already exact). No other counted verdict's reference
+spelling changes; C1/C2/C4/CRG read the AST, never
+the spelling. The FAIL was masked before by solver
+Unknown at cap, the same masking class as the
+signed-division spelling defect.
+
+**Verdicts after the fix** (prove-4 / BMC-6 /
+mutant, bitwuzla unless noted):
+
+| component | prove | BMC-6 | mutant |
+|---|---|---|---|
+| ExecuteCL | Unknown bitwuzla+boolector (depth 2 and 4) | Unknown | FAIL 1.7 s |
+| MultiplierCL | Unknown bitwuzla+boolector (depth 2 and 4) | Unknown | FAIL 7.8 s |
+| SeqPlruCL | Unknown | Unknown | Unknown (inconclusive) |
+| SetAssocLruCL | Unknown | Unknown | Unknown (inconclusive) |
+| TopPipelineCL | Unknown bitwuzla+boolector depth 4; depth-2 induction FAIL 32.2 s (history/invariant gap, BMC base passes) | PASS 12.0 s | FAIL 11.5 s |
+
+No FAIL divergence remains. ExecuteCL/MultiplierCL
+cones are solver-bound at both depths (64-bit
+multiply/CLMUL and execute datapath); SeqPlruCL/
+SetAssocLruCL remain DUT-text elaboration-bound
+(3.0 MB / 5.4 MB DUT, 4.68 MB / 8.30 MB miter;
+SV-emitter size is the separable follow-up, parallel
+stream); TopPipelineCL contains ExecuteCL and needs
+a boundary invariant or the Execute cone to close.
+The unknowns harness `emit_dut` now mirrors the
+hierarchy-top emit (fetch all-Halt imem literal) so
+TopPipelineCL builds there.
+
+Coverage counts unchanged: proven 47, Unknown 5
+(ExecuteCL, MultiplierCL, SeqPlruCL, SetAssocLruCL,
+TopPipelineCL), prove-only 3, z3-only 4,
+harness-only 1, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+Original tables unrewritten.

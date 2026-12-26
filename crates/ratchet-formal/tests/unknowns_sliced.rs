@@ -16,7 +16,7 @@ use ratchet_formal::corpus::*;
 use ratchet_formal::smt::Expr;
 use ratchet_formal::sv::{emit_config_for, run_tool_env, tool_gate};
 use ratchet_formal::{solver_gate, Encoded, SlicedProof};
-use ratchet_sv::{emit, PortGroup, SourceFile, VersionSignal};
+use ratchet_sv::{emit, emit_design, DesignConfig, PortGroup, SourceFile, VersionSignal};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -299,6 +299,23 @@ struct Dut {
     signals: Vec<VersionSignal>,
 }
 
+fn all_halt_imem_literal() -> String {
+    // Mirrors tests/c3.rs: Instr 123 bits MSB-first,
+    // Halt tag 6, [Instr; 16] element 0 at LSB.
+    let mut acc = vec![0u8; (1968 + 7) / 8];
+    for i in 0..16u32 {
+        let bit = i * 123 + 120;
+        for b in 0..3u32 {
+            if (6u32 >> b) & 1 == 1 {
+                let at = bit + b;
+                acc[(at / 8) as usize] |= 1 << (at % 8);
+            }
+        }
+    }
+    let hex: String = acc.iter().rev().map(|b| format!("{b:02x}")).collect();
+    format!("1968'h{hex}")
+}
+
 fn emit_dut(name: &str) -> Dut {
     let (_, entry) = corpus_enc(name);
     let sources: Vec<SourceFile> = stdlib_sources(entry.file)
@@ -307,6 +324,25 @@ fn emit_dut(name: &str) -> Dut {
         .map(|(i, t)| SourceFile::new(&format!("src{i}.rs"), t))
         .collect();
     let cfg = corpus_config(name);
+    if name == "TopPipelineCL" {
+        // Hierarchy top (mirrors tests/c3.rs emit_dut):
+        // fetch imem is the corpus all-Halt literal.
+        let mut design = DesignConfig::new(name).expose_versions();
+        design.top = emit_config_for(&cfg);
+        let design = design.instance(
+            "fetch",
+            ratchet_sv::EmitConfig::new("FetchCL")
+                .config_value("imem", &all_halt_imem_literal()),
+        );
+        let e = emit_design(&sources, &design)
+            .unwrap_or_else(|err| panic!("emit_design {name}: {err}"));
+        return Dut {
+            sv: e.sv,
+            module: e.top_module,
+            ports: e.ports,
+            signals: e.signals,
+        };
+    }
     let e = emit(&sources, &emit_config_for(&cfg).expose_versions())
         .unwrap_or_else(|err| panic!("emit {name}: {err}"));
     Dut {
@@ -2634,4 +2670,98 @@ fn sby_run_slang_min(
         run.elapsed,
         format!("{}\n{}", run.stdout, run.stderr),
     )
+}
+
+/// Unknown-5 decomposition (2026-12-25): ExecuteCL,
+/// MultiplierCL, SeqPlruCL, SetAssocLruCL,
+/// TopPipelineCL under the lean slang script
+/// (`sby_config_slang_min`, the LRU frontend fix) and
+/// the obligation-simplified miter, any two independent
+/// engines at the original 60 s/engine cap. Selectable
+/// targets/engines/depth/script/slice for probing;
+/// counted legs asserted per component once measured.
+/// Mutant = negated `corr_io` BMC-6 differential control.
+#[test]
+fn unknowns_c3_unknown5() {
+    if tool_gate("unknowns_c3_unknown5", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_UNK5").is_none() {
+        println!("unknowns_c3_unknown5: skip (set RATCHET_FORMAL_UNK5=1)");
+        return;
+    }
+    let targets = std::env::var("RATCHET_FORMAL_UNK5_TARGETS").unwrap_or_else(|_| {
+        "ExecuteCL,MultiplierCL,SeqPlruCL,SetAssocLruCL,TopPipelineCL".to_string()
+    });
+    let engines: Vec<String> = std::env::var("RATCHET_FORMAL_UNK5_ENGINES")
+        .unwrap_or_else(|_| "bitwuzla,boolector".to_string())
+        .split(',')
+        .map(|e| e.to_string())
+        .collect();
+    let depth: u32 = std::env::var("RATCHET_FORMAL_UNK5_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let script = std::env::var("RATCHET_FORMAL_UNK5_SCRIPT")
+        .unwrap_or_else(|_| "min".to_string());
+    let slice = std::env::var("RATCHET_FORMAL_UNK5_SLICE").ok();
+    let legs = std::env::var("RATCHET_FORMAL_UNK5_LEGS")
+        .unwrap_or_else(|_| "prove,bmc,mutant".to_string());
+    let run = |tag: &str, sv: &str, top: &str, mode: &str, d: u32, engine: &str| {
+        match script.as_str() {
+            "min" => sby_run_slang_min(tag, sv, top, mode, d, engine, 60),
+            "slang" => sby_run_slang(tag, sv, top, mode, d, engine, 60),
+            _ => sby_run(tag, sv, top, mode, d, engine, 60),
+        }
+    };
+    for name in targets.split(',') {
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = match &slice {
+            Some(s) => ratchet_formal::refine::emit_miter_sliced(
+                &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals,
+                inv.as_ref(), s,
+            ),
+            None => ratchet_formal::refine::emit_miter(
+                &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals,
+                inv.as_ref(),
+            ),
+        }
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        println!(
+            "{name} unk5 dut {} B miter {} B script {script} depth {depth} slice {:?}",
+            dut.sv.len(),
+            miter.sv.len(),
+            slice
+        );
+        if legs.contains("prove") {
+            for engine in &engines {
+                let (v, t, out) = run(
+                    &format!("{name}-unk5"), &miter.sv, &miter.top,
+                    "prove", depth, engine,
+                );
+                println!("{name} unk5 prove{depth} {engine} {v} {:.1}s", t.as_secs_f64());
+                assert_ne!(v, "FAIL", "{name} prove {engine} divergence\n{out}");
+            }
+        }
+        if legs.contains("bmc") {
+            let (v, t, out) = run(
+                &format!("{name}-unk5"), &miter.sv, &miter.top,
+                "bmc", 6, &engines[0],
+            );
+            println!("{name} unk5 bmc6 {} {v} {:.1}s", engines[0], t.as_secs_f64());
+            assert_ne!(v, "FAIL", "{name} bmc6 divergence\n{out}");
+        }
+        if legs.contains("mutant") {
+            let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+            assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+            let (v, t, out) = run(
+                &format!("{name}-unk5-mut"), &mutated, &miter.top,
+                "bmc", 6, &engines[0],
+            );
+            println!("{name} unk5 mutated bmc6 {} {v} {:.1}s", engines[0], t.as_secs_f64());
+            assert_ne!(v, "PASS", "mutated {name} masked\n{out}");
+        }
+    }
 }
