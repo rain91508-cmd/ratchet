@@ -162,8 +162,13 @@ ensures-non-trivial + requires-violable legs.
 
 Specs: `#[spec]` predicate/value helpers (closed specs emit
 SMT `define-fun`, captured-leaf specs expand);
-`#[spec(recursive)]` emits `define-fun-rec` (mutual
-recursion and captured-leaf recursive specs refuse);
+`#[spec(recursive)]` emits `define-fun-rec`, and a
+mutually recursive group of closed recursive specs emits
+one `define-funs-rec` (every cycle member must be marked
+recursive; captured-leaf recursive specs and division
+obligations inside a mutual group refuse; engines that
+accept define-fun-rec but not the mutual form are
+capability-probed and refuse by name);
 bounded `forall(i, 0..N, pred)` unrolls (cap 1024);
 unbounded `forall(i, u32, pred)` / `exists(i, u32, pred)`
 lower to real SMT quantifiers (`ALL` logic,
@@ -272,7 +277,8 @@ or stale encoding) and the waveform would mislead.
 
 Out-of-fragment is refused **by name**, never silently
 approximated: unbound leaf, division obligation escaping a
-binder, shadowing, mutual recursion, nested-temporal forms
+binder, shadowing, non-recursive cycle member,
+nested-temporal forms
 outside the monitor fragment, liveness to monitor/SMT,
 quantifier to SV emission, duplicate engine, incapable
 engine for the query fragment, oversized randc domain,

@@ -27,8 +27,10 @@
 //! `self.` / `ok` / `ret` / `old(..)` / `post(..)` leaves in
 //! the spec body bind at the call site (hygiene rule,
 //! fixture-tested). A spec body may not capture a method
-//! argument by name — pass it as a parameter. Recursion
-//! (direct or mutual) refuses by name; expansion depth is
+//! argument by name — pass it as a parameter. Recursion in
+//! the expansion form refuses by name (closed recursive
+//! specs discharge via define-fun-rec / define-funs-rec);
+//! expansion depth is
 //! capped. After expansion the existing fragment validation
 //! runs unchanged, so an out-of-fragment body (division,
 //! non-spec calls, dynamic index) refuses at the use site
@@ -96,9 +98,10 @@ impl SpecParamTy {
 #[derive(Clone)]
 pub struct SpecDef {
     pub name: String,
-    /// `#[spec(recursive)]`: self-recursive spec, lowered
-    /// as a `define-fun-rec` formal object. Closed specs
-    /// only; mutual recursion refuses by name.
+    /// `#[spec(recursive)]`: recursive spec, lowered as a
+    /// `define-fun-rec` formal object (a mutually recursive
+    /// group of closed recursive specs lowers as one
+    /// `define-funs-rec`). Closed specs only.
     pub recursive: bool,
     pub params: Vec<(String, SpecParamTy)>,
     /// Return type: Bool for predicate specs, Int for value
@@ -318,6 +321,22 @@ pub fn expr_roots(e: &syn::Expr, out: &mut Vec<String>) {
         syn::Expr::Paren(p) => expr_roots(&p.expr, out),
         syn::Expr::Group(g) => expr_roots(&g.expr, out),
         syn::Expr::Cast(c) => expr_roots(&c.expr, out),
+        syn::Expr::Block(b) => {
+            for stmt in &b.block.stmts {
+                if let syn::Stmt::Expr(e, _) = stmt {
+                    expr_roots(e, out);
+                }
+            }
+        }
+        syn::Expr::Match(m) => {
+            expr_roots(&m.expr, out);
+            for arm in &m.arms {
+                if let Some((_, guard)) = &arm.guard {
+                    expr_roots(guard, out);
+                }
+                expr_roots(&arm.body, out);
+            }
+        }
         syn::Expr::If(i) => {
             expr_roots(&i.cond, out);
             for stmt in &i.then_branch.stmts {
@@ -523,7 +542,7 @@ impl SpecPredicate {
     pub fn expand(&self, args: Vec<Expr>) -> Result<Expr, String> {
         if self.recursive {
             return Err(format!(
-                "spec `{}` is recursive: no finite expansion form (named refusal; define-fun-rec discharge only)",
+                "spec `{}` is recursive: no finite expansion form (named refusal; define-fun-rec/define-funs-rec discharge only)",
                 self.name
             ));
         }
@@ -535,6 +554,109 @@ impl SpecPredicate {
             .zip(args)
             .collect();
         Ok(self.body.subst(&subst))
+    }
+
+    /// Mutually recursive group definitions: every member
+    /// must be `new_recursive`, bodies apply group members
+    /// through their `self_call` placeholders
+    /// (`spec__<name>__self`). Returns one `FunDef` per
+    /// member, in input order, emitted by the query as a
+    /// single `define-funs-rec`. Group identity is one
+    /// hash over all placeholder-form bodies (canonical
+    /// name order), so changing any member renames all.
+    /// Refuses by name: non-recursive member, duplicate
+    /// member name, placeholder application of a spec
+    /// outside the group.
+    pub fn fun_defs_group(specs: &[SpecPredicate]) -> Result<Vec<FunDef>, String> {
+        let mut names: Vec<&str> = Vec::new();
+        for s in specs {
+            if !s.recursive {
+                return Err(format!(
+                    "spec `{}` is not recursive: mutually recursive group members must all be recursive (named refusal)",
+                    s.name
+                ));
+            }
+            if names.contains(&s.name.as_str()) {
+                return Err(format!(
+                    "mutually recursive group has duplicate spec `{}` (named refusal)",
+                    s.name
+                ));
+            }
+            names.push(&s.name);
+        }
+        for s in specs {
+            let mut apps = Vec::new();
+            s.body.app_names(&mut apps);
+            for app in &apps {
+                if let Some(member) = app
+                    .strip_prefix("spec__")
+                    .and_then(|r| r.strip_suffix("__self"))
+                {
+                    if !specs.iter().any(|o| o.name == member) {
+                        return Err(format!(
+                            "spec `{}` applies `{member}`, which is not in the mutually recursive group (named refusal)",
+                            s.name
+                        ));
+                    }
+                }
+            }
+        }
+        let params_of = |s: &SpecPredicate| -> Vec<(String, Sort)> {
+            s.params.iter().map(|(n, sort, _)| (n.clone(), *sort)).collect()
+        };
+        let mut canonical: Vec<&SpecPredicate> = specs.iter().collect();
+        canonical.sort_by(|a, b| a.name.cmp(&b.name));
+        let member_params: Vec<Vec<(String, Sort)>> =
+            canonical.iter().map(|s| params_of(s)).collect();
+        let members: Vec<(&str, &[(String, Sort)], &Expr)> = canonical
+            .iter()
+            .zip(member_params.iter())
+            .map(|(s, params)| (s.name.as_str(), params.as_slice(), &s.body))
+            .collect();
+        let hash = FunDef::group_hash(&members);
+        let mangled = |name: &str| format!("spec__{name}__{hash}");
+        Ok(specs
+            .iter()
+            .map(|s| {
+                let mut body = s.body.clone();
+                for o in specs {
+                    body = rewrite_app_name(
+                        &body,
+                        &format!("spec__{}__self", o.name),
+                        &mangled(&o.name),
+                    );
+                }
+                FunDef {
+                    name: mangled(&s.name),
+                    params: params_of(s),
+                    body,
+                    recursive: true,
+                }
+            })
+            .collect())
+    }
+
+    /// Application of this spec as a member of a mutually
+    /// recursive group (see `fun_defs_group`): the named
+    /// application carries the group-mangled name. Register
+    /// `fun_defs_group(specs)` on the query alongside it.
+    pub fn group_call(
+        &self,
+        specs: &[SpecPredicate],
+        args: Vec<Expr>,
+    ) -> Result<Expr, String> {
+        self.check_args(&args)?;
+        let defs = Self::fun_defs_group(specs)?;
+        let idx = specs
+            .iter()
+            .position(|s| s.name == self.name)
+            .ok_or_else(|| {
+                format!(
+                    "spec `{}` is not in the mutually recursive group (named refusal)",
+                    self.name
+                )
+            })?;
+        Ok(Expr::App(defs[idx].name.clone(), args, self.body.sort()))
     }
 }
 

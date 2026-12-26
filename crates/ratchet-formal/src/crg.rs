@@ -870,6 +870,7 @@ impl Randomizer {
                 lia: declared.values().any(|s| *s == Sort::Int),
                 bv: declared.values().any(|s| matches!(s, Sort::Bv(_))),
                 quantified: false,
+                mutual_rec: false,
             };
             let caps = config.probe();
             let chosen = config

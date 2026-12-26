@@ -164,7 +164,7 @@ fn gate_s_bitwuzla_bv_verdicts_and_lia_capability_refusal() {
         "bitwuzla unexpectedly supports QF_LIA; update the ledger"
     );
     let e = single
-        .validate(QueryNeeds { lia: true, bv: false, quantified: false })
+        .validate(QueryNeeds { lia: true, bv: false, quantified: false, mutual_rec: false })
         .unwrap_err();
     assert!(e.contains("bitwuzla"), "{e}");
     assert!(e.contains("QF_LIA"), "{e}");

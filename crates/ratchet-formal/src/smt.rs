@@ -77,9 +77,11 @@ pub struct FunDef {
     pub name: String,
     pub params: Vec<(String, Sort)>,
     pub body: Expr,
-    /// Self-recursive definition: emitted `define-fun-rec`,
-    /// the body may apply `name` to itself. Mutual recursion
-    /// is refused by name at query emission.
+    /// Recursive definition: a self-recursive definition is
+    /// emitted `define-fun-rec`; a mutually recursive group
+    /// (a cycle of definitions, every member recursive) is
+    /// emitted as one `define-funs-rec`. A cycle containing a
+    /// non-recursive member refuses by name at emission.
     pub recursive: bool,
 }
 
@@ -97,6 +99,69 @@ impl FunDef {
         }
         format!("spec__{source}__{h:016x}")
     }
+
+    /// Group identity hash for a mutually recursive spec
+    /// group: FNV-1a over every member's (source name,
+    /// params, placeholder-form body) in the given order
+    /// (callers pass a canonical order). Every member's
+    /// mangled name carries this hash, so the group is one
+    /// identity: changing any member renames all of them.
+    pub fn group_hash(members: &[(&str, &[(String, Sort)], &Expr)]) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (source, params, body) in members {
+            let text = format!("{source}{params:?}{body:?}");
+            for b in text.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        format!("{h:016x}")
+    }
+}
+
+/// Strongly connected components of the definition
+/// dependency graph (edges = applications in bodies),
+/// each component in definition order. Reachability-based;
+/// definition counts are small.
+pub fn def_sccs(defs: &[FunDef]) -> Vec<Vec<usize>> {
+    let n = defs.len();
+    let deps: Vec<Vec<usize>> = defs
+        .iter()
+        .map(|d| {
+            let mut names = Vec::new();
+            d.body.app_names(&mut names);
+            names
+                .iter()
+                .filter_map(|name| defs.iter().position(|o| &o.name == name))
+                .collect()
+        })
+        .collect();
+    let mut reach = vec![vec![false; n]; n];
+    for i in 0..n {
+        let mut stack = vec![i];
+        while let Some(u) = stack.pop() {
+            if reach[i][u] {
+                continue;
+            }
+            reach[i][u] = true;
+            stack.extend(deps[u].iter().copied());
+        }
+    }
+    let mut assigned = vec![false; n];
+    let mut sccs = Vec::new();
+    for i in 0..n {
+        if assigned[i] {
+            continue;
+        }
+        let comp: Vec<usize> = (0..n)
+            .filter(|&j| reach[i][j] && reach[j][i])
+            .collect();
+        for &j in &comp {
+            assigned[j] = true;
+        }
+        sccs.push(comp);
+    }
+    sccs
 }
 
 /// Capture-avoiding substitution under a quantifier binder:
@@ -804,7 +869,7 @@ impl Expr {
                     .unwrap_or_else(|| panic!("expand_apps: no definition for `{name}`"));
                 assert!(
                     !def.recursive,
-                    "expand_apps: recursive spec `{name}` has no finite expansion (named refusal; discharge via define-fun-rec)"
+                    "expand_apps: recursive spec `{name}` has no finite expansion (named refusal; discharge via define-fun-rec/define-funs-rec)"
                 );
                 assert_eq!(
                     def.params.len(),
@@ -1328,6 +1393,14 @@ impl Query {
         }
         self.defs.push(def);
     }
+    /// True when the definitions contain a mutually
+    /// recursive group (an SCC of size > 1), emitted as
+    /// `define-funs-rec`; capability-probed per engine
+    /// (some engines accept define-fun-rec but not the
+    /// mutual form).
+    pub fn has_mutual_recursion(&self) -> bool {
+        def_sccs(&self.defs).iter().any(|c| c.len() > 1)
+    }
     pub fn define_all(&mut self, defs: &[FunDef]) {
         for d in defs {
             self.define(d.clone());
@@ -1489,62 +1562,110 @@ impl Query {
                 }
             }
         }
-        // define-fun in dependency order (a body may apply
-        // specs defined earlier in the list; lowering registers
-        // nested definitions before their users, and the sort
-        // below makes any registration order safe). Cycles are
-        // refused at lowering; a cycle here is an encoder bug.
-        let mut ordered: Vec<&FunDef> = Vec::new();
-        let mut pending: Vec<&FunDef> = self.defs.iter().collect();
-        while !pending.is_empty() {
-            let before = pending.len();
-            pending.retain(|d| {
-                let mut deps = Vec::new();
-                d.body.app_names(&mut deps);
-                if deps.iter().all(|n| {
-                    ordered.iter().any(|o| &o.name == n)
-                        || (d.recursive && n == &d.name)
-                })
-                {
-                    ordered.push(d);
-                    false
-                } else {
-                    true
+        // Definitions in dependency order over SCCs: an
+        // acyclic definition is `define-fun` (or
+        // `define-fun-rec` when recursive), a mutually
+        // recursive SCC is one `define-funs-rec` (signatures
+        // first, then bodies). A cycle containing a
+        // non-recursive member refuses by name: mutual
+        // recursion needs every member marked recursive.
+        let sccs = def_sccs(&self.defs);
+        let comp_of = |idx: usize| sccs.iter().position(|c| c.contains(&idx)).unwrap();
+        let mut emitted = vec![false; sccs.len()];
+        let mut remaining = sccs.len();
+        while remaining > 0 {
+            let mut progressed = false;
+            for (ci, comp) in sccs.iter().enumerate() {
+                if emitted[ci] {
+                    continue;
                 }
-            });
-            assert!(
-                pending.len() < before,
-                "query: cyclic/mutually-recursive spec definitions {:?} (mutual recursion refused by name; only self-recursive define-fun-rec is in fragment)",
-                pending.iter().map(|d| &d.name).collect::<Vec<_>>()
-            );
-        }
-        for d in ordered {
-            let params: Vec<String> = d
-                .params
-                .iter()
-                .map(|(pname, sort)| {
-                    let sort_s = match sort {
+                let ready = comp.iter().all(|&idx| {
+                    let mut names = Vec::new();
+                    self.defs[idx].body.app_names(&mut names);
+                    names.iter().all(|name| {
+                        let dep = self
+                            .defs
+                            .iter()
+                            .position(|o| &o.name == name)
+                            .expect("missing definition asserted above");
+                        comp_of(dep) == ci || emitted[comp_of(dep)]
+                    })
+                });
+                if !ready {
+                    continue;
+                }
+                let cyclic = comp.len() > 1
+                    || comp.iter().any(|&idx| {
+                        let mut names = Vec::new();
+                        self.defs[idx].body.app_names(&mut names);
+                        names.iter().any(|n| n == &self.defs[idx].name)
+                    });
+                if cyclic {
+                    for &idx in comp {
+                        assert!(
+                            self.defs[idx].recursive,
+                            "query: cyclic spec definitions {:?} include non-recursive `{}` (mutual recursion requires #[spec(recursive)] on every cycle member; named refusal)",
+                            comp.iter().map(|&i| &self.defs[i].name).collect::<Vec<_>>(),
+                            self.defs[idx].name
+                        );
+                    }
+                }
+                let sig = |d: &FunDef| -> (String, String) {
+                    let params: Vec<String> = d
+                        .params
+                        .iter()
+                        .map(|(pname, sort)| {
+                            let sort_s = match sort {
+                                Sort::Bool => "Bool".to_string(),
+                                Sort::Bv(w) => format!("(_ BitVec {w})"),
+                                Sort::Int => "Int".to_string(),
+                            };
+                            format!("({} {sort_s})", smt_name(pname))
+                        })
+                        .collect();
+                    let ret_s = match d.body.sort() {
                         Sort::Bool => "Bool".to_string(),
                         Sort::Bv(w) => format!("(_ BitVec {w})"),
                         Sort::Int => "Int".to_string(),
                     };
-                    format!("({} {sort_s})", smt_name(pname))
-                })
-                .collect();
-            // Return sort is the body sort: Bool for a
-            // predicate spec, BV/Int for a Tier 2 value spec.
-            let ret_s = match d.body.sort() {
-                Sort::Bool => "Bool".to_string(),
-                Sort::Bv(w) => format!("(_ BitVec {w})"),
-                Sort::Int => "Int".to_string(),
-            };
-            s.push_str(&format!(
-                "({} {} ({}) {ret_s} {})\n",
-                if d.recursive { "define-fun-rec" } else { "define-fun" },
-                smt_name(&d.name),
-                params.join(" "),
-                d.body.to_smt()
-            ));
+                    (params.join(" "), ret_s)
+                };
+                if comp.len() > 1 {
+                    let sigs: Vec<String> = comp
+                        .iter()
+                        .map(|&idx| {
+                            let d = &self.defs[idx];
+                            let (params, ret_s) = sig(d);
+                            format!("({} ({params}) {ret_s})", smt_name(&d.name))
+                        })
+                        .collect();
+                    let bodies: Vec<String> = comp
+                        .iter()
+                        .map(|&idx| self.defs[idx].body.to_smt())
+                        .collect();
+                    s.push_str(&format!(
+                        "(define-funs-rec ({}) ({}))\n",
+                        sigs.join(" "),
+                        bodies.join(" ")
+                    ));
+                } else {
+                    let d = &self.defs[comp[0]];
+                    let (params, ret_s) = sig(d);
+                    s.push_str(&format!(
+                        "({} {} ({params}) {ret_s} {})\n",
+                        if d.recursive { "define-fun-rec" } else { "define-fun" },
+                        smt_name(&d.name),
+                        d.body.to_smt()
+                    ));
+                }
+                emitted[ci] = true;
+                remaining -= 1;
+                progressed = true;
+            }
+            assert!(
+                progressed,
+                "query: cyclic spec definitions cannot be ordered (encoder bug)"
+            );
         }
         for a in &self.asserts {
             s.push_str("(assert ");

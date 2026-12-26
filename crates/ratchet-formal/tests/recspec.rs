@@ -4,15 +4,20 @@
 //!   in contracts lowers to a real SMT quantifier (non-QF
 //!   `ALL` logic, capability-probed); bounded form unchanged.
 //! - `#[spec(recursive)]` closed spec lowers to
-//!   `define-fun-rec`; self-call is a named application.
+//!   `define-fun-rec`; a mutually recursive group of
+//!   closed recursive specs lowers to one
+//!   `define-funs-rec`; intra-group calls are named
+//!   applications.
 //! - Differential: quantified predicate vs its bounded
 //!   unrolling agree on the bounded domain (xor UNSAT pair);
 //!   recursive sum vs closed form pair-required.
 //! - Mutation controls: weakened quantifier body and
 //!   mutated recursive step are SAT (caught).
 //! - Refusals by name: shadowing, division obligation
-//!   escaping the binder, mutual recursion, captured-leaf
-//!   recursive spec, unknown #[spec(..)] argument,
+//!   escaping the binder, non-recursive cycle member,
+//!   captured-leaf (mutually) recursive spec, division
+//!   obligation inside a mutual group, unknown
+//!   #[spec(..)] argument,
 //!   property-surface unbounded quantifier, expansion of a
 //!   recursive spec, SV emission of a quantifier.
 
@@ -218,13 +223,27 @@ fn recspec_refusals_by_name() {
         syn::parse_str("#[spec(bogus)] pub fn f(n: u32) -> bool { n > 0 }").unwrap();
     let e = parse_specs(&[file]).unwrap_err();
     assert!(e.contains("unknown #[spec"), "{e}");
-    // Mutual recursion refuses.
+    // Non-recursive cycle member refuses by name.
     let specs = specs_from(
-        "#[spec(recursive)] pub fn a(n: u32) -> bool { b(n) } \
-         #[spec(recursive)] pub fn b(n: u32) -> bool { a(n) }",
+        "#[spec(recursive)] pub fn a(n: u32) -> bool { if n == 0 { true } else { b(n - 1) } } \
+         #[spec] pub fn b(n: u32) -> bool { a(n) }",
     );
     let e = lower("a(1)", specs).unwrap_err();
-    assert!(e.contains("recursive") || e.contains("mutual"), "{e}");
+    assert!(e.contains("recursive"), "{e}");
+    // Captured-leaf mutual member refuses by name.
+    let specs = specs_from(
+        "#[spec(recursive)] pub fn a(n: u32) -> bool { if n == 0 { true } else { b(n - 1) } } \
+         #[spec(recursive)] pub fn b(n: u32) -> bool { ok && a(n) }",
+    );
+    let e = lower("a(1)", specs).unwrap_err();
+    assert!(e.contains("captures"), "{e}");
+    // Division obligation inside a mutual group refuses.
+    let specs = specs_from(
+        "#[spec(recursive)] pub fn a(n: u32) -> bool { if n == 0 { true } else { b(n - 1) } } \
+         #[spec(recursive)] pub fn b(n: u32) -> bool { 10 / n > 0 && a(n - 1) }",
+    );
+    let e = lower("a(4)", specs).unwrap_err();
+    assert!(e.contains("division obligation"), "{e}");
     // Captured-leaf recursive spec refuses.
     let specs = specs_from(
         "#[spec(recursive)] pub fn c(n: u32) -> bool { ok && c(n) }",
@@ -267,4 +286,90 @@ fn vcgen_quantifier_emission() {
     let cfg = ratchet_formal::vcgen::VcConfig::new("test_vc", "");
     let lean = ratchet_formal::vcgen::expr_to_lean(&pred, &cfg).unwrap();
     assert!(lean.contains("\u{2200} (i : BitVec 32)"), "{lean}");
+}
+
+const EVEN_ODD: &str = "#[spec(recursive)] pub fn is_even(n: u32) -> bool { \
+    if n == 0 { true } else { is_odd(n - 1) } } \
+    #[spec(recursive)] pub fn is_odd(n: u32) -> bool { \
+    if n == 0 { false } else { is_even(n - 1) } }";
+
+#[test]
+fn mutual_recursive_specs_define_funs_rec() {
+    if !solver_gate("mutual_recursive_specs_define_funs_rec") {
+        return;
+    }
+    let (pred, defs) = lower("is_even(4) && is_odd(5)", specs_from(EVEN_ODD))
+        .expect("lower mutual spec calls");
+    assert_eq!(defs.len(), 2, "one definition per group member");
+    assert!(defs.iter().all(|d| d.recursive));
+    let suffix = |n: &str| n.rsplit("__").next().unwrap().to_string();
+    assert_eq!(suffix(&defs[0].name), suffix(&defs[1].name));
+    let mut q = Query::new();
+    q.define_all(&defs);
+    assert!(q.has_mutual_recursion());
+    q.assert(pred.not());
+    let text = q.to_smtlib();
+    assert!(text.contains("define-funs-rec"), "{text}");
+    assert_unsat(&q, "mutual is_even(4) && is_odd(5)");
+    // Differential vs parity closed form, symbolic bound.
+    let (pred, defs) = lower(
+        "forall(n, u32, n > 8 || \
+         (is_even(n) == (n % 2 == 0) && is_odd(n) == (n % 2 == 1)))",
+        specs_from(EVEN_ODD),
+    )
+    .expect("lower quantified mutual specs");
+    let mut q = Query::new();
+    q.define_all(&defs);
+    q.assert(pred.not());
+    assert_unsat(&q, "mutual parity differential");
+    // Mutation: is_even(5) false; asserting it UNSAT.
+    let (pred, defs) = lower("is_even(5)", specs_from(EVEN_ODD)).unwrap();
+    let mut q = Query::new();
+    q.define_all(&defs);
+    q.assert(pred);
+    assert_unsat(&q, "mutated mutual value caught");
+    // Second entry point reuses group definitions.
+    let (pred, defs) = lower("is_odd(3) && is_even(2)", specs_from(EVEN_ODD)).unwrap();
+    assert_eq!(defs.len(), 2);
+    let mut q = Query::new();
+    q.define_all(&defs);
+    q.assert(pred.not());
+    assert_unsat(&q, "mutual group second entry");
+}
+
+#[test]
+fn mutual_recursive_combinator_group() {
+    if !solver_gate("mutual_recursive_combinator_group") {
+        return;
+    }
+    let params = vec![("n".to_string(), Sort::Bv(32), false)];
+    let n = Expr::bv_var("n", 32);
+    let dec = Expr::sub(n.clone(), Expr::bv(1, 32));
+    let is_zero = Expr::eq(n, Expr::bv(0, 32));
+    let even_ph = SpecPredicate::new_recursive("is_even", params.clone(), Expr::Bool(true)).unwrap();
+    let odd_ph = SpecPredicate::new_recursive("is_odd", params.clone(), Expr::Bool(false)).unwrap();
+    let even = SpecPredicate::new_recursive(
+        "is_even",
+        params.clone(),
+        Expr::ite(is_zero.clone(), Expr::Bool(true), odd_ph.self_call(vec![dec.clone()]).unwrap()),
+    )
+    .unwrap();
+    let odd = SpecPredicate::new_recursive(
+        "is_odd",
+        params,
+        Expr::ite(is_zero, Expr::Bool(false), even_ph.self_call(vec![dec]).unwrap()),
+    )
+    .unwrap();
+    let specs = vec![even.clone(), odd];
+    let defs = SpecPredicate::fun_defs_group(&specs).unwrap();
+    let mut q = Query::new();
+    q.define_all(&defs);
+    q.assert(even.group_call(&specs, vec![Expr::bv(6, 32)]).unwrap().not());
+    assert!(q.to_smtlib().contains("define-funs-rec"), "{}", q.to_smtlib());
+    assert_unsat(&q, "combinator mutual is_even(6)");
+    let plain = SpecPredicate::new("plain", vec![], Expr::Bool(true)).unwrap();
+    let e = SpecPredicate::fun_defs_group(&[even.clone(), plain]).unwrap_err();
+    assert!(e.contains("not recursive"), "{e}");
+    let e = SpecPredicate::fun_defs_group(&[even]).unwrap_err();
+    assert!(e.contains("not in the mutually recursive group"), "{e}");
 }

@@ -189,6 +189,10 @@ pub struct QueryNeeds {
     /// Unbounded quantifiers or recursive definitions:
     /// non-QF logic (ALL), capability-probed per engine.
     pub quantified: bool,
+    /// Mutually recursive definitions (`define-funs-rec`):
+    /// some engines accept define-fun-rec but refuse the
+    /// mutual form, so this is probed separately.
+    pub mutual_rec: bool,
 }
 
 impl QueryNeeds {
@@ -204,6 +208,7 @@ impl QueryNeeds {
                 || q.defs
                     .iter()
                     .any(|d| d.recursive || d.body.has_quantifier()),
+            mutual_rec: q.has_mutual_recursion(),
         }
     }
     /// Needs for an SMT-LIB logic name (translator queries
@@ -212,12 +217,12 @@ impl QueryNeeds {
     /// named refusal, never a guess.
     pub fn from_logic_name(logic: &str) -> Result<QueryNeeds, String> {
         match logic {
-            "QF_BV" => Ok(QueryNeeds { lia: false, bv: true, quantified: false }),
-            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds { lia: true, bv: false, quantified: false }),
+            "QF_BV" => Ok(QueryNeeds { lia: false, bv: true, quantified: false, mutual_rec: false }),
+            "QF_LIA" | "QF_NIA" => Ok(QueryNeeds { lia: true, bv: false, quantified: false, mutual_rec: false }),
             "QF_AUFBVLIA" | "QF_AUFBVNIA" => {
-                Ok(QueryNeeds { lia: true, bv: true, quantified: false })
+                Ok(QueryNeeds { lia: true, bv: true, quantified: false, mutual_rec: false })
             }
-            "ALL" => Ok(QueryNeeds { lia: true, bv: true, quantified: true }),
+            "ALL" => Ok(QueryNeeds { lia: true, bv: true, quantified: true, mutual_rec: false }),
             other => Err(format!(
                 "unknown SMT logic `{other}` (named refusal)"
             )),
@@ -235,6 +240,9 @@ impl QueryNeeds {
         }
     }
     fn describe(self) -> String {
+        if self.mutual_rec {
+            return "mutually recursive (define-funs-rec, ALL)".into();
+        }
         if self.quantified {
             return "quantified/recursive (ALL)".into();
         }
@@ -258,11 +266,15 @@ pub struct EngineCapabilities {
     pub qf_lia: bool,
     pub mixed: bool,
     pub quantified: bool,
+    pub mutual_rec: bool,
     pub detail: String,
 }
 
 impl EngineCapabilities {
     pub fn supports(&self, needs: QueryNeeds) -> bool {
+        if needs.mutual_rec {
+            return self.mutual_rec;
+        }
         if needs.quantified {
             return self.quantified;
         }
@@ -509,6 +521,7 @@ impl SolverConfig {
                 qf_lia: false,
                 mixed: false,
                 quantified: false,
+                mutual_rec: false,
                 detail: format!(
                     "{} not found (set {} or PATH)",
                     e.kind.name(),
@@ -544,10 +557,11 @@ impl SolverConfig {
             }
             true
         };
-        let qf_bv = run(QueryNeeds { lia: false, bv: true, quantified: false });
-        let qf_lia = run(QueryNeeds { lia: true, bv: false, quantified: false });
-        let mixed = run(QueryNeeds { lia: true, bv: true, quantified: false });
-        let quantified = run(QueryNeeds { lia: false, bv: false, quantified: true });
+        let qf_bv = run(QueryNeeds { lia: false, bv: true, quantified: false, mutual_rec: false });
+        let qf_lia = run(QueryNeeds { lia: true, bv: false, quantified: false, mutual_rec: false });
+        let mixed = run(QueryNeeds { lia: true, bv: true, quantified: false, mutual_rec: false });
+        let quantified = run(QueryNeeds { lia: false, bv: false, quantified: true, mutual_rec: false });
+        let mutual_rec = run(QueryNeeds { lia: false, bv: false, quantified: true, mutual_rec: true });
         EngineCapabilities {
             kind: e.kind,
             program: e.program.clone(),
@@ -556,6 +570,7 @@ impl SolverConfig {
             qf_lia,
             mixed,
             quantified,
+            mutual_rec,
             detail,
         }
     }
@@ -713,6 +728,52 @@ fn representative_queries(needs: QueryNeeds) -> Vec<(Query, bool)> {
         sat.assert(Expr::ugt(y.clone(), Expr::int(3)));
         unsat.assert(Expr::ugt(y.clone(), Expr::int(3)));
         unsat.assert(Expr::ult(y, Expr::int(2)));
+    }
+    if needs.mutual_rec {
+        // define-funs-rec probe: mutually recursive
+        // even/odd over BV8, through the same Query emission
+        // as real discharge. Both legs are UNSAT-form: cvc5
+        // proves UNSAT through recursive definitions but
+        // returns Unknown on SAT (no model search through
+        // define-funs-rec), and contract discharge asserts
+        // the negation, so UNSAT legs are the capability
+        // that matters.
+        let n = Expr::bv_var("n", 8);
+        let dec = Expr::sub(n.clone(), Expr::bv(1, 8));
+        let is_zero = Expr::eq(n.clone(), Expr::bv(0, 8));
+        let even = crate::smt::FunDef {
+            name: "probe_is_even".into(),
+            params: vec![("n".into(), Sort::Bv(8))],
+            body: Expr::ite(
+                is_zero.clone(),
+                Expr::Bool(true),
+                Expr::App("probe_is_odd".into(), vec![dec.clone()], Sort::Bool),
+            ),
+            recursive: true,
+        };
+        let odd = crate::smt::FunDef {
+            name: "probe_is_odd".into(),
+            params: vec![("n".into(), Sort::Bv(8))],
+            body: Expr::ite(
+                is_zero,
+                Expr::Bool(false),
+                Expr::App("probe_is_even".into(), vec![dec], Sort::Bool),
+            ),
+            recursive: true,
+        };
+        sat.define(even.clone());
+        sat.define(odd.clone());
+        sat.assert(Expr::App(
+            "probe_is_odd".into(),
+            vec![Expr::bv(4, 8)],
+            Sort::Bool,
+        ));
+        unsat.define(even);
+        unsat.define(odd);
+        unsat.assert(
+            Expr::App("probe_is_even".into(), vec![Expr::bv(4, 8)], Sort::Bool).not(),
+        );
+        return vec![(sat, false), (unsat, false)];
     }
     if needs.quantified {
         let j = Expr::int_var("probe_j");

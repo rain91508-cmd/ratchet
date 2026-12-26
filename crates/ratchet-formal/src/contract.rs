@@ -1590,6 +1590,14 @@ struct LowerState {
     /// (spec name, self placeholder, return sort) for each
     /// `#[spec(recursive)]` body currently lowering.
     rec_self: Vec<(String, String, Sort)>,
+    /// Mutually recursive group currently lowering (member
+    /// source names): a call to any member is a placeholder
+    /// application, rewritten to the group-mangled name
+    /// once every member body has lowered.
+    rec_group: Vec<String>,
+    /// Completed mutually recursive group members:
+    /// source name -> group-mangled definition name.
+    rec_done: BTreeMap<String, String>,
 }
 
 impl LowerState {
@@ -2932,6 +2940,217 @@ fn retain_unguarded(obligations: Vec<Expr>, guards: &[Expr]) -> Vec<Expr> {
 /// depth overflow refuse by name in both forms; a body
 /// capturing a method argument by name refuses by name.
 #[allow(clippy::too_many_arguments)]
+
+/// Mutually recursive group containing `fname`: the SCC
+/// (size > 1) of recursive specs reachable from it, in
+/// canonical name order; empty when `fname` is not in a
+/// mutual cycle (self-recursion / acyclic recursive calls
+/// keep the define-fun-rec path).
+fn mutual_group(census: &ContractCensus, fname: &str) -> Vec<String> {
+    let edges = |name: &str| -> Vec<String> {
+        let Some(def) = census.specs.get(name) else {
+            return Vec::new();
+        };
+        let mut roots = Vec::new();
+        expr_roots(&def.body, &mut roots);
+        roots
+            .into_iter()
+            .filter(|r| {
+                !def.params.iter().any(|(n, _)| n == r)
+                    && census.specs.get(r).is_some_and(|d| d.recursive)
+            })
+            .collect()
+    };
+    let reach = |from: &str| -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut stack = vec![from.to_string()];
+        while let Some(u) = stack.pop() {
+            if seen.contains(&u) {
+                continue;
+            }
+            seen.push(u.clone());
+            stack.extend(edges(&u));
+        }
+        seen
+    };
+    let forward = reach(fname);
+    let mut group: Vec<String> = forward
+        .into_iter()
+        .filter(|n| n != fname && reach(n).iter().any(|m| m == fname))
+        .collect();
+    if group.is_empty() {
+        return Vec::new();
+    }
+    group.push(fname.to_string());
+    group.sort();
+    group.dedup();
+    group
+}
+
+/// Lower a mutually recursive spec group as one formal
+/// object: every member body lowers over its parameter
+/// variables with intra-group calls as placeholder
+/// applications, group identity is one hash over all
+/// placeholder-form bodies, placeholders rewrite to the
+/// group-mangled names, and the query emits the group as
+/// `define-funs-rec`. Closed recursive members only;
+/// division obligations inside a group refuse by name
+/// (their guard would need substitution through every
+/// recursive unfold, not just the entry call).
+#[allow(clippy::too_many_arguments)]
+fn lower_mutual_group(
+    fname: &str,
+    group: &[String],
+    arg_exprs: Vec<Expr>,
+    census: &ContractCensus,
+    allow_ok: bool,
+    ctx: &str,
+    phase: Option<&str>,
+    state: &mut LowerState,
+) -> Result<Lowered, String> {
+    let def = census.specs.get(fname).expect("group member checked");
+    if let Some(mangled) = state.rec_done.get(fname).cloned() {
+        return Ok(Lowered {
+            expr: Expr::App(mangled, arg_exprs, def.ret.sort()),
+            signed: def.ret.signed(),
+        });
+    }
+    if arg_exprs.iter().any(|a| a.sort() == Sort::Int) {
+        return Err(format!(
+            "{ctx}: mutually recursive spec `{fname}` bound to an Int-sorted leaf (group parameters keep declared sorts; named refusal)"
+        ));
+    }
+    for member in group {
+        let mdef = census.specs.get(member).expect("group member");
+        let mut roots = Vec::new();
+        expr_roots(&mdef.body, &mut roots);
+        for root in &roots {
+            let is_param = mdef.params.iter().any(|(n, _)| n == root);
+            if !is_param && census.args.contains_key(root) {
+                return Err(format!(
+                    "{ctx}: spec `{member}` captures method argument `{root}` by name (pass it as a parameter; named refusal)"
+                ));
+            }
+        }
+        let closed = roots.iter().all(|root| {
+            mdef.params.iter().any(|(n, _)| n == root)
+                || census.specs.get(root).is_some()
+                || census.consts.contains_key(root)
+        });
+        if !closed {
+            return Err(format!(
+                "{ctx}: mutually recursive spec `{member}` captures call-site leaves (closed specs only; named refusal)"
+            ));
+        }
+    }
+    let outer_guards = state.guards.clone();
+    let oblig_snapshot = state.obligations.len();
+    let outer_group = std::mem::replace(&mut state.rec_group, group.to_vec());
+    for member in group {
+        let mdef = census.specs.get(member).expect("group member");
+        state.rec_self.push((
+            member.clone(),
+            format!("spec__{member}__self"),
+            mdef.ret.sort(),
+        ));
+    }
+    let mut lowered: Vec<(String, Vec<(String, Sort)>, Expr)> = Vec::new();
+    let mut result: Result<(), String> = Ok(());
+    for member in group {
+        let mdef = census.specs.get(member).expect("group member");
+        let params: Vec<(String, Sort)> = mdef
+            .params
+            .iter()
+            .map(|(n, ty)| (n.clone(), ty.sort()))
+            .collect();
+        let body_env: BTreeMap<String, Lowered> = mdef
+            .params
+            .iter()
+            .map(|(pname, pty)| {
+                (
+                    pname.clone(),
+                    Lowered {
+                        expr: Expr::var(pname.clone(), pty.sort()),
+                        signed: pty.signed(),
+                    },
+                )
+            })
+            .collect();
+        let body_ctx = format!("{ctx} (in spec `{member}`)");
+        collect_guards(&mdef.body, census, allow_ok, &body_ctx, phase, &body_env, state);
+        state.stack.push(member.clone());
+        let out = lower_expr(
+            &mdef.body,
+            census,
+            allow_ok,
+            &body_ctx,
+            phase,
+            &body_env,
+            state,
+        );
+        state.stack.pop();
+        state.guards = outer_guards.clone();
+        match out.and_then(|o| check_spec_body_sort(&body_ctx, mdef, o)) {
+            Ok(out) => {
+                let mut free = BTreeMap::new();
+                out.expr.free_vars(&mut free);
+                if let Some(name) = free.keys().find(|n| !params.iter().any(|(pn, _)| pn == *n)) {
+                    result = Err(format!(
+                        "{body_ctx}: closed spec body references free leaf `{name}` (named refusal)"
+                    ));
+                    break;
+                }
+                lowered.push((member.clone(), params, out.expr));
+            }
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    for _ in group {
+        state.rec_self.pop();
+    }
+    state.rec_group = outer_group;
+    state.guards = outer_guards;
+    result?;
+    if state.obligations.len() > oblig_snapshot {
+        state.obligations.truncate(oblig_snapshot);
+        return Err(format!(
+            "{ctx}: division obligation inside mutually recursive spec group {group:?} (named refusal; guard the denominator syntactically in every member body)"
+        ));
+    }
+    let members: Vec<(&str, &[(String, Sort)], &Expr)> = lowered
+        .iter()
+        .map(|(name, params, body)| (name.as_str(), params.as_slice(), body))
+        .collect();
+    let hash = FunDef::group_hash(&members);
+    for (name, params, body) in &lowered {
+        let mut body = body.clone();
+        for member in group {
+            body = crate::spec::rewrite_app_name(
+                &body,
+                &format!("spec__{member}__self"),
+                &format!("spec__{member}__{hash}"),
+            );
+        }
+        state.register(FunDef {
+            name: format!("spec__{name}__{hash}"),
+            params: params.clone(),
+            body,
+            recursive: true,
+        });
+        state
+            .rec_done
+            .insert(name.clone(), format!("spec__{name}__{hash}"));
+        state.note_used(name);
+    }
+    Ok(Lowered {
+        expr: Expr::App(format!("spec__{fname}__{hash}"), arg_exprs, def.ret.sort()),
+        signed: def.ret.signed(),
+    })
+}
+
 fn lower_spec_call(
     fname: &str,
     c: &syn::ExprCall,
@@ -2943,11 +3162,15 @@ fn lower_spec_call(
     state: &mut LowerState,
 ) -> Result<Lowered, String> {
     let def = census.specs.get(fname).expect("spec checked by caller");
-    // Self-call inside a #[spec(recursive)] body: a named
-    // application of the definition being lowered
-    // (placeholder rewritten to the mangled name at
-    // registration). Mutual recursion still refuses.
-    if state.stack.last().is_some_and(|n| n == fname) && def.recursive {
+    // Self-call inside a #[spec(recursive)] body, or a call
+    // to any member of the mutually recursive group
+    // currently lowering: a named application of the
+    // definition being lowered (placeholder rewritten to
+    // the mangled / group-mangled name at registration).
+    if def.recursive
+        && (state.stack.last().is_some_and(|n| n == fname)
+            || state.rec_group.iter().any(|n| n == fname))
+    {
         if let Some((_, placeholder, ret_sort)) =
             state.rec_self.iter().rev().find(|(n, _, _)| n == fname).cloned()
         {
@@ -2971,7 +3194,7 @@ fn lower_spec_call(
     }
     if state.stack.iter().any(|n| n == fname) {
         return Err(format!(
-            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; mutual recursion refused by name, self-recursion needs #[spec(recursive)])",
+            "{ctx}: recursive spec `{fname}` (expansion cycle {} -> {fname}; recursion needs #[spec(recursive)] on every cycle member, closed specs only; named refusal)",
             state.stack.join(" -> ")
         ));
     }
@@ -3020,6 +3243,21 @@ fn lower_spec_call(
         return Err(format!(
             "{ctx}: recursive spec `{fname}` captures call-site leaves (closed specs only; named refusal)"
         ));
+    }
+    if def.recursive {
+        let group = mutual_group(census, fname);
+        if group.len() > 1 {
+            return lower_mutual_group(
+                fname,
+                &group,
+                arg_exprs,
+                census,
+                allow_ok,
+                ctx,
+                phase,
+                state,
+            );
+        }
     }
     let body_ctx = format!("{ctx} (in spec `{fname}`)");
     if closed {
