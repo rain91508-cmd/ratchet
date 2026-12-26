@@ -10092,10 +10092,12 @@ pub fn expand_formal_attr_item(
 // unknown leaf = compile error naming the leaf. SVA breadth
 // (2026-12-25): bounded goto `p[->n:bound]`, non-consecutive
 // `p[=n:bound]`, `a intersect b`, `e throughout seq`,
-// `a within b`, `first_match(seq)`. Refused loudly, naming
+// `a within b`, `first_match(seq)`. Unbounded goto
+// `p[->n]` / `p[->n:$]` (2026-12-26) is liveness
+// (Prop::GotoUnbounded). Refused loudly, naming
 // the construct: unbounded `##[m:$]` and unbounded
-// repetition `[->n]`/`[=n]` (bounded spelling named),
-// multi-clock.
+// non-consecutive repetition `[=n]`/`[=n:$]` (bounded
+// spelling named), multi-clock.
 
 struct SvaParser {
     toks: Vec<proc_macro2::TokenTree>,
@@ -11618,8 +11620,10 @@ impl SvaParser {
     }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
     /// Bounded goto `[->n:bound]` / non-consecutive
-    /// `[=n:bound]` (2026-12-25). `[*]` and unbounded
-    /// `[->n]`/`[=n]` are refused naming the bounded form.
+    /// `[=n:bound]` (2026-12-25); unbounded goto
+    /// `[->n]` / `[->n:$]` (2026-12-26, liveness).
+    /// `[*]` and unbounded non-consecutive `[=n]` /
+    /// `[=n:$]` are refused naming the bounded form.
     fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
         if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
             let mut sub = match self.next() {
@@ -11664,10 +11668,14 @@ impl SvaParser {
             }
             return Ok(quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*])));
         }
-        // Bounded goto [->n:bound] / non-consecutive [=n:bound].
+        // Bounded goto [->n:bound] / non-consecutive
+        // [=n:bound]; unbounded goto [->n] / [->n:$].
         let goto = if self.eat_punct('-') {
             if !self.eat_punct('>') {
-                return Err(self.err("expected [->n:bound] goto repetition in sva! DSL".into()));
+                return Err(self.err(
+                    "expected [->n], [->n:$], or [->n:bound] goto repetition in sva! DSL"
+                        .into(),
+                ));
             }
             Some(true)
         } else if self.eat_punct('=') {
@@ -11676,36 +11684,59 @@ impl SvaParser {
             None
         };
         if let Some(goto) = goto {
-            let (spelling, ctor) = if goto {
-                ("[->n:bound]", "Goto")
-            } else {
-                ("[=n:bound]", "NonConsecutive")
-            };
             let n = self.int_lit()?;
-            if !self.eat_punct(':') {
-                return Err(self.refused(&format!(
-                    "unbounded {} repetition (use bounded {spelling})",
-                    if goto { "[->n] goto" } else { "[=n] non-consecutive" }
+            // Unbounded form: no colon, or `:$`. The
+            // bounded form returns from inside.
+            if self.eat_punct(':') && !self.eat_punct('$') {
+                let bound = self.int_lit()?;
+                if self.peek().is_some() {
+                    let spelling = if goto { "[->n:bound]" } else { "[=n:bound]" };
+                    return Err(
+                        self.err(format!("trailing tokens in {spelling} repetition"))
+                    );
+                }
+                if n <= 0 || bound < 0 || bound > 64 || n > bound + 1 {
+                    let spelling = if goto { "[->n:bound]" } else { "[=n:bound]" };
+                    return Err(self.err(format!(
+                        "bad {spelling} repetition: count {n} bound {bound} (count >= 1, bound <= 64, count <= bound+1; named refusal)"
+                    )));
+                }
+                let (n, bound) = (n as u32, bound as u32);
+                let ctor = syn::Ident::new(
+                    if goto { "Goto" } else { "NonConsecutive" },
+                    proc_macro2::Span::call_site(),
+                );
+                return Ok(quote!(::ratchet_formal::prop::Prop::#ctor(
+                    Box::new(#base),
+                    #n,
+                    #bound
                 )));
             }
-            let bound = self.int_lit()?;
             if self.peek().is_some() {
-                return Err(self.err(format!("trailing tokens in {spelling} repetition")));
+                return Err(self.err(
+                    "trailing tokens in unbounded repetition (named refusal)".into(),
+                ));
             }
-            if n <= 0 || bound < 0 || bound > 64 || n > bound + 1 {
+            if !goto {
+                return Err(self.refused(
+                    "unbounded [=n] non-consecutive repetition (use bounded [=n:bound]; unbounded goto [->n] is the liveness form)",
+                ));
+            }
+            if n <= 0 || n > 64 {
                 return Err(self.err(format!(
-                    "bad {spelling} repetition: count {n} bound {bound} (count >= 1, bound <= 64, count <= bound+1; named refusal)"
+                    "bad [->n] unbounded goto repetition: count {n} (count >= 1, exceeds the named cap 64; named refusal)"
                 )));
             }
-            let (n, bound) = (n as u32, bound as u32);
-            let ctor = syn::Ident::new(ctor, proc_macro2::Span::call_site());
-            return Ok(quote!(::ratchet_formal::prop::Prop::#ctor(
+            let n = n as u32;
+            return Ok(quote!(::ratchet_formal::prop::Prop::GotoUnbounded(
                 Box::new(#base),
-                #n,
-                #bound
+                #n
             )));
         }
-        Err(self.err("expected [*n], [->n:bound], or [=n:bound] repetition in sva! DSL".into()))
+        Err(self.err(
+            "expected [*n], [->n], [->n:$], [->n:bound], or [=n:bound] repetition in sva! DSL"
+                .into(),
+        ))
     }
 }
 

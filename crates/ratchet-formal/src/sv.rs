@@ -988,6 +988,7 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::StrongEventually(p)
         | Prop::StrongAlways(p)
         | Prop::Goto(p, ..)
+        | Prop::GotoUnbounded(p, ..)
         | Prop::NonConsecutive(p, ..)
         | Prop::FirstMatch(p) => past_depth(p),
         Prop::And(v) | Prop::Or(v) => v.iter().map(past_depth).max().unwrap_or(0),
@@ -1012,7 +1013,7 @@ fn monitor_window(prop: &Prop) -> Result<u32, String> {
     match prop {
         Prop::Always(p) => monitor_window(p),
         _ if prop.is_liveness() => Err(
-            "liveness property (s_eventually/s_always/s_until/weak_until) has no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+            "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
                 .to_string(),
         ),
         _ => prop
@@ -1252,6 +1253,34 @@ pub fn emit_monitor(
                     )
                 }
             }
+            Prop::GotoUnbounded(p, count) => {
+                // Fixed end is finite (see prop.rs
+                // compile_match_end); the monitor as a
+                // whole still refuses unbounded goto via
+                // monitor_window (no deciding cycle).
+                if end < d {
+                    "1'b0".to_string()
+                } else {
+                    let mut terms = Vec::new();
+                    for j in d..end {
+                        terms.push(format!(
+                            "({} ? 32'd1 : 32'd0)",
+                            prop_expr(p, j, by_leaf, leaf_at)?
+                        ));
+                    }
+                    let sum = if terms.is_empty() {
+                        "32'd0".to_string()
+                    } else {
+                        format!("({})", terms.join(" + "))
+                    };
+                    format!(
+                        "({} && ({} == 32'd{}))",
+                        prop_expr(p, end, by_leaf, leaf_at)?,
+                        sum,
+                        count - 1
+                    )
+                }
+            }
             Prop::NonConsecutive(p, count, bound) => {
                 if end < d || end > d + *bound as i64 {
                     "1'b0".to_string()
@@ -1430,6 +1459,12 @@ pub fn emit_monitor(
                     // to 2-state (checked 5.055).
                     SysFn::IsUnknown => format!("$isunknown({cur})"),
                 }
+            }
+            Prop::GotoUnbounded(..) => {
+                return Err(
+                    "monitor: unbounded goto [->n] is liveness with no finite window (refused by name; native SVA emission or ranking discharge prove_goto_ranked in crate::ltl)"
+                        .to_string(),
+                )
             }
             Prop::Goto(..)
             | Prop::NonConsecutive(..)
@@ -1638,6 +1673,14 @@ pub fn emit_monitor(
 //   only; checked under Verilator, pending strong
 //   attempts fail at $finish). Window is unbounded:
 //   `NativeSva::window == u32::MAX`, `liveness == true`.
+// Unbounded goto (2026-12-26): `p[->n]` spells natively
+// as a sequence (boolean operand only, SVA goto
+// repetition form; a temporal operand refuses by name).
+// Liveness: window u32::MAX. A pending attempt does
+// not fail at $finish -- an SVA sequence property is
+// weak (checked Verilator 5.055), matching the
+// evaluator's undecided/never-false; the ranking
+// discharge proves the stronger match-ends statement.
 // SVA breadth (2026-12-25): bounded goto/non-consecutive,
 // `intersect`, `throughout`, `within`, `first_match`
 // expand to the deciding-cycle $past formula (variable-
@@ -2064,6 +2107,30 @@ fn sva_seq_end_formula(
                 )
             }
         }
+        Prop::GotoUnbounded(p, count) => {
+            if end < d {
+                "1'b0".to_string()
+            } else {
+                let mut terms = Vec::new();
+                for j in d..end {
+                    terms.push(format!(
+                        "({} ? 32'd1 : 32'd0)",
+                        prop_at(p, j, window, by_leaf, kind)?
+                    ));
+                }
+                let sum = if terms.is_empty() {
+                    "32'd0".to_string()
+                } else {
+                    format!("({})", terms.join(" + "))
+                };
+                format!(
+                    "({} && ({} == 32'd{}))",
+                    prop_at(p, end, window, by_leaf, kind)?,
+                    sum,
+                    count - 1
+                )
+            }
+        }
         Prop::NonConsecutive(p, count, bound) => {
             if end < d || end > d + *bound as i64 {
                 "1'b0".to_string()
@@ -2325,6 +2392,25 @@ fn sva_translate(
             let fb = sva_translate(b, by_leaf, kind)?;
             SvaForm::Prop(format!("({} until {})", fa.text(), fb.text()))
         }
+        Prop::GotoUnbounded(p, count) => {
+            if let Some(e) = prop.breadth_error() {
+                return Err(format!("native SVA: {e}"));
+            }
+            // Native spelling: SVA goto repetition takes
+            // a boolean expression operand. A temporal
+            // operand (evaluated per cycle by the
+            // concrete evaluator) has no exact native
+            // goto form and refuses by name.
+            match sva_bool_expr(p, by_leaf)? {
+                Some(x) => SvaForm::Seq(format!("({x} [->{count}])")),
+                None => {
+                    return Err(
+                        "native SVA: unbounded goto [->n] operand is not a boolean expression (named refusal; SVA goto repetition takes a boolean operand -- bound it as [->n:bound] for the deciding-cycle expansion)"
+                            .to_string(),
+                    )
+                }
+            }
+        }
         Prop::Goto(..)
         | Prop::NonConsecutive(..)
         | Prop::Intersect(..)
@@ -2411,6 +2497,7 @@ pub fn emit_native_sva(
             | Prop::StrongAlways(p)
             | Prop::Past(p)
             | Prop::Goto(p, ..)
+            | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutive(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p) => contains_always(p),

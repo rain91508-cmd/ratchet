@@ -56,6 +56,7 @@ let props = ratchet::sva! {
     hold: assert property (@(posedge clk) busy s_until done);
     weak: assert property (@(posedge clk) busy until done);
     g2: assert property (@(posedge clk) grant[->2:4]);
+    g3: assert property (@(posedge clk) req |-> grant[->2]);
     th: assert property (@(posedge clk) busy throughout grant[->2:4]);
 };
 ```
@@ -102,16 +103,32 @@ cycle), `inner within outer`, `first_match(seq)` (earliest
 end only). Combinators: `goto(p, n, bound)`,
 `nonconsecutive(p, n, bound)`, `intersect(a, b)`,
 `throughout(e, seq)`, `within(a, b)`, `first_match(seq)`.
-The bound is explicit — unbounded `[->n]`/`[=n]` refuse by
-name naming the bounded spelling (no finite monitor
-window); count 0, bound > 64, liveness/property-form
-sequence operands, and temporal `throughout` expressions
-also refuse by name. Evaluator match ends, SMT monitor
-compilation, and monitor RTL share the semantics; native
-SVA emission expands bounded breadth to the deciding-cycle
-`$past` formula (variable-length `intersect`, needed to
-cap a goto end idiomatically, is Verilator-unsupported,
+Count 0, bound > 64, liveness/property-form sequence
+operands, and temporal `throughout` expressions refuse by
+name. Evaluator match ends, SMT monitor compilation, and
+monitor RTL share the semantics; native SVA emission
+expands bounded breadth to the deciding-cycle `$past`
+formula (variable-length `intersect`, needed to cap a
+goto end idiomatically, is Verilator-unsupported,
 checked), truth-exact at attempt+window.
+
+Unbounded goto `a[->2]` / `a[->2:$]` (combinator
+`goto_unbounded(p, n)`) is liveness: the match ends at
+the n-th `a` whenever it comes. The evaluator is
+three-valued (true once the n-th occurrence is seen,
+undecided before, never false finitely); monitor RTL
+and SMT compilation refuse by name (no finite window),
+discharge is ranking (`prove_goto_ranked`, below) or
+native SVA, which spells `[->n]` natively over a boolean
+operand (a temporal operand refuses by name there; a
+pending attempt does not fail at `$finish` — an SVA
+sequence property is weak, matching the evaluator,
+while the ranking discharge proves the match ends).
+Unbounded non-consecutive `[=n]`/`[=n:$]` still refuses
+by name naming the bounded spelling, as do
+`intersect`/`throughout`/`within`/`first_match`/
+`.triggered` over an unbounded-goto operand (they need
+a bounded match end).
 
 SVA tail: `$isunknown(x)` (any bit X/Z, IEEE 1800) and
 sequence `.triggered` (true in the cycle a match ends,
@@ -169,8 +186,13 @@ obligation is undecided, never pass; `G F p` never passes
 finitely. Monitor RTL and SMT compilation refuse liveness
 by name, naming discharge routes: ranking proof
 (`prove_eventually_ranked`, `prove_strong_until_ranked`,
-`prove_weak_until`; one-tick obligations pair-required,
-fairness assumptions named in the verdict) or external
+`prove_weak_until`, `prove_goto_ranked` for unbounded
+goto `occurrence[->count]` — occurrence eventually from
+every invariant state, invariant preserved, induction
+over occurrences, rank a per-occurrence countdown that
+may reset on occurrence ticks; one-tick obligations
+pair-required, fairness assumptions named in the
+verdict) or external
 formal tool via native SVA. No Büchi product / general LTL
 model checking.
 
