@@ -69,6 +69,18 @@ fn guide_property_ops_examples() {
 }
 
 #[test]
+fn guide_expr_examples() {
+    let expr = ratchet::sva! {
+        census(req, grant, count, i, mask);
+        e1: assert property (@(posedge clk) (count & mask) == 4'b0010);
+        e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
+        e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
+        e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+    };
+    assert_eq!(expr.len(), 4);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

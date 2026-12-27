@@ -9359,8 +9359,13 @@ fn method_trace_meta_tokens(
 /// const-zero divisors refuse by name at macro time; the
 /// formal property parser enforces the identical rule.
 fn check_sva_division_guards(text: &str) -> Result<(), String> {
-    let expr: Expr = syn::parse_str(text)
-        .map_err(|e| format!("sva!: arithmetic predicate parse: {e} (named refusal)"))?;
+    // SV expression forms (bitwise/ternary/select/sized
+    // literal) do not syn-parse; the runtime expression
+    // parser refuses unguarded division by name there.
+    let expr: Expr = match syn::parse_str(text) {
+        Ok(expr) => expr,
+        Err(_) => return Ok(()),
+    };
     fn text_of(e: &Expr) -> String {
         e.to_token_stream().to_string()
     }
@@ -10264,7 +10269,7 @@ impl SvaParser {
             return Some(e);
         }
         let construct = match (self.punct_at(0), self.punct_at(1)) {
-            (Some('?'), _) => "ternary ?: operator (use (c -> p) && (!c -> q))",
+            (Some('?'), _) => "ternary ?: here (expression position only; a sequence/property operand spells if (c) p else q)",
             (Some(','), _) => {
                 "sequence match item (seq, x = expr) / local-variable capture"
             }
@@ -10274,13 +10279,13 @@ impl SvaParser {
             (Some('#'), Some('-')) => "#-# followed-by operator (use |-> with ## delay)",
             (Some('#'), Some('=')) => "#=# followed-by operator (use |=>)",
             (Some('&'), Some('&')) | (Some('|'), Some('|')) => return None,
-            (Some('&'), _) => "bitwise/reduction & operator (use && for boolean and)",
+            (Some('&'), _) => "bitwise & here (expression position only; sequence/property conjunction spells and / &&)",
             (Some('|'), Some('-')) | (Some('|'), Some('=')) => return None,
-            (Some('|'), _) => "bitwise/reduction | operator (use || for boolean or)",
-            (Some('^'), _) => "bitwise/reduction ^ operator",
-            (Some('~'), _) => "bitwise ~ operator (use ! for boolean not)",
-            (Some('<'), Some('<')) => "shift << operator",
-            (Some('>'), Some('>')) => "shift >> operator",
+            (Some('|'), _) => "bitwise | here (expression position only; sequence/property disjunction spells or / ||)",
+            (Some('^'), _) => "bitwise ^ here (expression position only)",
+            (Some('~'), _) => "bitwise ~ here (expression position only; boolean not spells ! / not)",
+            (Some('<'), Some('<')) => "shift << here (expression position only)",
+            (Some('>'), Some('>')) => "shift >> here (expression position only)",
             (Some('='), Some('=')) => {
                 "case/wildcard equality === / ==? (4-state; use ==)"
             }
@@ -10288,7 +10293,7 @@ impl SvaParser {
                 "case/wildcard inequality !== / !=? (4-state; use !=)"
             }
             (Some('\''), _) => {
-                "sized/unsized based literal or cast (use decimal literals)"
+                "sized/unsized based literal or cast here (expression position only; casts spell (x as u8))"
             }
             (Some('.'), _) => {
                 let method = match self.toks.get(self.pos + 1) {
@@ -10325,13 +10330,11 @@ impl SvaParser {
             self.peek().map(|t| t.to_string())
         ))
     }
-    /// Comparison-position refusal: shift / case /
-    /// wildcard operators where a comparison was expected
-    /// (`count << 1`, `count === 1`, `count ==? 1`).
+    /// Comparison-position refusal: case / wildcard
+    /// equality where a comparison was expected
+    /// (`count === 1`, `count ==? 1`).
     fn cmp_refusal(&self) -> Option<Error> {
         let construct = match (self.punct_at(0), self.punct_at(1), self.punct_at(2)) {
-            (Some('<'), Some('<'), _) => "shift << operator",
-            (Some('>'), Some('>'), _) => "shift >> operator",
             (Some('='), Some('='), Some('=')) => {
                 "case equality === operator (4-state; use ==)"
             }
@@ -10627,10 +10630,17 @@ impl SvaParser {
         if !self.census.is_empty() {
             let mut prev_dot = false;
             let mut prev_as = false;
+            let mut prev_quote = false;
             for t in toks {
                 match t {
                     proc_macro2::TokenTree::Ident(id) => {
                         let name = id.to_string();
+                        if prev_quote {
+                            prev_quote = false;
+                            prev_dot = false;
+                            prev_as = false;
+                            continue;
+                        }
                         if !prev_dot
                             && !prev_as
                             && name != "as"
@@ -10649,11 +10659,13 @@ impl SvaParser {
                     }
                     proc_macro2::TokenTree::Punct(punct) => {
                         prev_dot = punct.as_char() == '.';
+                        prev_quote = punct.as_char() == '\'';
                         prev_as = false;
                     }
                     _ => {
                         prev_dot = false;
                         prev_as = false;
+                        prev_quote = false;
                     }
                 }
             }
@@ -10738,10 +10750,24 @@ impl SvaParser {
                 }
                 continue;
             }
-            // Item values up to the top-level ':'.
+            // Item values up to the top-level ':' (a
+            // ternary ?: in a value consumes its own ':').
             let mut item_toks: Vec<proc_macro2::TokenTree> = Vec::new();
+            let mut ternary_depth = 0usize;
             loop {
                 match self.peek() {
+                    Some(proc_macro2::TokenTree::Punct(punct))
+                        if punct.as_char() == '?' =>
+                    {
+                        ternary_depth += 1;
+                        item_toks.push(self.next().unwrap());
+                    }
+                    Some(proc_macro2::TokenTree::Punct(punct))
+                        if punct.as_char() == ':' && ternary_depth > 0 =>
+                    {
+                        ternary_depth -= 1;
+                        item_toks.push(self.next().unwrap());
+                    }
                     Some(proc_macro2::TokenTree::Punct(punct))
                         if punct.as_char() == ':' =>
                     {
@@ -11071,10 +11097,23 @@ impl SvaParser {
             let fm = self.maybe_triggered(fm)?;
             return self.maybe_repetition(fm);
         }
+        // Expression-prefix operators (bitwise ~,
+        // reduction & | ^ ~& ~| ~^, sized/unsized based
+        // literal) are arithmetic-predicate primaries.
+        if matches!(
+            self.peek(),
+            Some(proc_macro2::TokenTree::Punct(punct))
+                if matches!(punct.as_char(), '~' | '^' | '\'')
+        ) || (self.peek_punct('&') && self.punct_at(1) != Some('&'))
+            || (self.peek_punct('|')
+                && !matches!(self.punct_at(1), Some('|') | Some('-') | Some('=')))
+        {
+            return self.primary();
+        }
         // Named refusals for every other IEEE prefix
         // construct: not/nexttime/eventually/abort family/
         // if/case/nested disable/local declarations, and
-        // bitwise/reduction/clocking/concat spellings.
+        // clocking/concat spellings.
         if let Some(e) = self.construct_refusal() {
             // `,` and `.` are not prefix constructs; they
             // fall through to primary's named error.
@@ -11730,6 +11769,63 @@ impl SvaParser {
                 _ => false,
             })
         }
+        // SV expression breadth inside a parenthesized
+        // group: `(count & mask) == 1`, `(req ? a : b)`.
+        // A group carrying temporal syntax (`##`, sequence
+        // operators) is a sequence, not an expression.
+        fn group_has_expr(g: &proc_macro2::Group) -> bool {
+            let mut has = false;
+            let toks: Vec<_> = g.stream().into_iter().collect();
+            // Shift operators inside the group.
+            if toks.windows(2).any(|w| {
+                matches!(
+                    (&w[0], &w[1]),
+                    (
+                        proc_macro2::TokenTree::Punct(a),
+                        proc_macro2::TokenTree::Punct(b)
+                    ) if a.as_char() == b.as_char()
+                        && matches!(a.as_char(), '<' | '>')
+                )
+            }) {
+                has = true;
+            }
+            for t in toks {
+                match t {
+                    proc_macro2::TokenTree::Punct(p) => match p.as_char() {
+                        '#' | '@' => return false,
+                        '~' | '?' | '^' | '\'' | '+' | '*' | '/' | '%' => {
+                            has = true
+                        }
+                        '&' | '|' => has = true,
+                        _ => {}
+                    },
+                    proc_macro2::TokenTree::Ident(id) => {
+                        if matches!(
+                            id.to_string().as_str(),
+                            "intersect"
+                                | "throughout"
+                                | "within"
+                                | "until"
+                                | "s_until"
+                                | "until_with"
+                                | "s_until_with"
+                                | "s_eventually"
+                                | "always"
+                                | "first_match"
+                        ) {
+                            return false;
+                        }
+                    }
+                    proc_macro2::TokenTree::Group(inner) => {
+                        if group_has_expr(&inner) {
+                            has = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            has
+        }
         let mut spec_cmp = false;
         if let Some(proc_macro2::TokenTree::Ident(id)) = self.toks.get(self.pos) {
             if self.specs.contains_key(&id.to_string())
@@ -11738,7 +11834,11 @@ impl SvaParser {
                         if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
             {
                 if let Some(c) = punct_at(&self.toks, self.pos + 2) {
-                    if matches!(c, '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%') {
+                    if matches!(
+                        c,
+                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%'
+                            | '&' | '|' | '^' | '?'
+                    ) {
                         spec_cmp = true;
                     }
                 }
@@ -11777,7 +11877,29 @@ impl SvaParser {
                     | proc_macro2::TokenTree::Group(_)
             )
         };
+        fn group_temporal(g: &proc_macro2::Group) -> bool {
+            g.stream().into_iter().any(|t| match t {
+                proc_macro2::TokenTree::Punct(p) => {
+                    matches!(p.as_char(), '#' | '@')
+                }
+                proc_macro2::TokenTree::Ident(id) => matches!(
+                    id.to_string().as_str(),
+                    "intersect"
+                        | "throughout"
+                        | "within"
+                        | "until"
+                        | "s_until"
+                        | "until_with"
+                        | "s_until_with"
+                        | "s_eventually"
+                        | "always"
+                        | "first_match"
+                ),
+                _ => false,
+            })
+        }
         let mut has_div = false;
+        let mut has_ternary = false;
         let mut cmp_nonlit = false;
         let mut bool_boundary: Option<usize> = None;
         while i < self.toks.len() {
@@ -11787,12 +11909,43 @@ impl SvaParser {
             match &self.toks[i] {
                 proc_macro2::TokenTree::Group(g) => {
                     if g.delimiter() == proc_macro2::Delimiter::Bracket {
-                        let first = g.stream().into_iter().next();
-                        if matches!(&first, Some(proc_macro2::TokenTree::Punct(p))
-                            if matches!(p.as_char(), '*' | '-' | '='))
+                        let inner: Vec<_> =
+                            g.stream().into_iter().collect();
+                        let first = inner.first();
+                        if matches!(first, Some(proc_macro2::TokenTree::Punct(p))
+                            if matches!(p.as_char(), '*' | '-' | '=' | '+'))
                         {
+                            // Repetition bracket: the
+                            // predicate ends before it.
                             break;
                         }
+                        // Select bracket: colon form,
+                        // variable index, or a bracket on a
+                        // parenthesized/literal base. A lone
+                        // const index on a leaf is the
+                        // family index, not a select.
+                        let has_colon = inner.iter().any(|t| {
+                            matches!(t, proc_macro2::TokenTree::Punct(p)
+                                if p.as_char() == ':')
+                        });
+                        let const_index = inner.len() == 1
+                            && matches!(
+                                inner.first(),
+                                Some(proc_macro2::TokenTree::Literal(_))
+                            );
+                        let prev_is_group = i > self.pos
+                            && matches!(
+                                &self.toks[i - 1],
+                                proc_macro2::TokenTree::Group(_)
+                            );
+                        if has_colon || !const_index || prev_is_group {
+                            has_arith = true;
+                        }
+                    } else if g.delimiter()
+                        == proc_macro2::Delimiter::Parenthesis
+                        && group_has_expr(g)
+                    {
+                        has_arith = true;
                     }
                     if group_has_div(g) {
                         has_div = true;
@@ -11802,6 +11955,20 @@ impl SvaParser {
                 }
                 proc_macro2::TokenTree::Punct(p) => {
                     let c = p.as_char();
+                    // Bitwise operator after a temporal
+                    // group is sequence position, not
+                    // expression position: end the scan so
+                    // the trailing check refuses by name.
+                    if matches!(c, '&' | '|' | '^')
+                        && i > self.pos
+                        && matches!(
+                            &self.toks[i - 1],
+                            proc_macro2::TokenTree::Group(g)
+                                if group_temporal(g)
+                        )
+                    {
+                        break;
+                    }
                     match c {
                         ';' | '#' | ',' | '@' => break,
                         '|' => {
@@ -11810,8 +11977,16 @@ impl SvaParser {
                                     bool_boundary = Some(i);
                                 }
                                 i += 2;
-                            } else {
+                            } else if matches!(
+                                punct_at(&self.toks, i + 1),
+                                Some('-') | Some('=')
+                            ) {
+                                // |-> / |=> end the predicate.
                                 break;
+                            } else {
+                                // Bitwise/reduction |.
+                                has_arith = true;
+                                i += 1;
                             }
                         }
                         '&' => {
@@ -11821,7 +11996,8 @@ impl SvaParser {
                                 }
                                 i += 2;
                             } else {
-                                break;
+                                has_arith = true;
+                                i += 1;
                             }
                         }
                         '-' if punct_at(&self.toks, i + 1) == Some('>') => break,
@@ -11838,7 +12014,47 @@ impl SvaParser {
                             }
                             i += 1;
                         }
-                        '=' | '!' | '<' | '>' => {
+                        '~' | '^' | '\'' => {
+                            has_arith = true;
+                            i += 1;
+                        }
+                        '?' => {
+                            has_arith = true;
+                            has_ternary = true;
+                            i += 1;
+                        }
+                        '<' | '>' => {
+                            if punct_at(&self.toks, i + 1) == Some(c) {
+                                // Shift << >> <<< >>>.
+                                has_arith = true;
+                                i += 2;
+                                if punct_at(&self.toks, i) == Some(c) {
+                                    i += 1;
+                                }
+                            } else {
+                                let mut j = i + 1;
+                                if punct_at(&self.toks, j) == Some('=') {
+                                    j += 1;
+                                }
+                                match self.toks.get(j) {
+                                    Some(proc_macro2::TokenTree::Ident(_))
+                                    | Some(proc_macro2::TokenTree::Group(_)) => {
+                                        cmp_nonlit = true;
+                                    }
+                                    Some(proc_macro2::TokenTree::Punct(q))
+                                        if matches!(
+                                            q.as_char(),
+                                            '-' | '~' | '&' | '|' | '^' | '\''
+                                        ) =>
+                                    {
+                                        cmp_nonlit = true;
+                                    }
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                        }
+                        '=' | '!' => {
                             let mut j = i + 1;
                             if punct_at(&self.toks, j) == Some('=') {
                                 j += 1;
@@ -11849,11 +12065,10 @@ impl SvaParser {
                                     cmp_nonlit = true;
                                 }
                                 Some(proc_macro2::TokenTree::Punct(q))
-                                    if q.as_char() == '-'
-                                        && matches!(
-                                            self.toks.get(j + 1),
-                                            Some(proc_macro2::TokenTree::Ident(_))
-                                        ) =>
+                                    if matches!(
+                                        q.as_char(),
+                                        '-' | '~' | '&' | '|' | '^' | '\''
+                                    ) =>
                                 {
                                     cmp_nonlit = true;
                                 }
@@ -11870,7 +12085,9 @@ impl SvaParser {
         if !has_arith && !cmp_nonlit && !spec_cmp {
             return None;
         }
-        if has_div {
+        if has_div || has_ternary {
+            // Division guards and ternary branches may
+            // carry && / || inside the predicate.
             Some(i)
         } else {
             Some(bool_boundary.unwrap_or(i))
@@ -12035,10 +12252,12 @@ impl SvaParser {
     /// arithmetic is unsigned unless a cast spells
     /// signedness, e.g. `(x as i32) / 2`).
     /// Token-level named refusals inside a collected
-    /// arithmetic predicate: SV expression breadth the
-    /// Rust-shaped predicate parser would otherwise accept
-    /// silently (bitwise/shift/ternary/concat) or reject
-    /// generically, plus function calls and selects.
+    /// arithmetic predicate: constructs outside the
+    /// expression fragment (concat, case/wildcard
+    /// equality, function calls, system functions,
+    /// malformed sized literals) refuse by name at macro
+    /// time; bitwise/shift/ternary/select/sized-literal
+    /// forms are in the fragment (2026-12-27).
     fn check_arith_tokens(
         &self,
         toks: &[proc_macro2::TokenTree],
@@ -12048,10 +12267,18 @@ impl SvaParser {
             _ => None,
         };
         let mut prev_dot = false;
+        let mut prev_quote = false;
         for (i, t) in toks.iter().enumerate() {
             match t {
                 proc_macro2::TokenTree::Ident(id) => {
                     let name = id.to_string();
+                    // Based-literal specifier (b1010, hff,
+                    // sb1111) after a quote is not a leaf.
+                    if prev_quote {
+                        prev_quote = false;
+                        prev_dot = false;
+                        continue;
+                    }
                     if !prev_dot {
                         if let Some(e) = self.keyword_refusal(&name) {
                             return Err(e);
@@ -12078,66 +12305,83 @@ impl SvaParser {
                                 "concatenation/replication/streaming {..} expression",
                             ));
                         }
-                        proc_macro2::Delimiter::Bracket => {
-                            let inner: Vec<_> =
-                                g.stream().into_iter().collect();
-                            let first_punct = match inner.first() {
-                                Some(proc_macro2::TokenTree::Punct(punct)) => {
-                                    Some(punct.as_char())
-                                }
-                                _ => None,
-                            };
-                            // Repetition brackets are handled
-                            // outside the collected predicate.
-                            if !matches!(first_punct, Some('*' | '-' | '=' | '+'))
-                            {
-                                let has_colon = inner.iter().any(|x| {
-                                    matches!(x, proc_macro2::TokenTree::Punct(punct)
-                                        if punct.as_char() == ':')
-                                });
-                                if has_colon {
-                                    return Err(self.refused(
-                                        "part/indexed part select x[hi:lo] / x[i +: w]",
-                                    ));
-                                }
-                                if inner.len() != 1
-                                    || !matches!(inner.first(),
-                                        Some(proc_macro2::TokenTree::Literal(_)))
-                                {
-                                    return Err(self.refused(
-                                        "variable/constant-expression index x[i] (const family index a[0] only)",
-                                    ));
-                                }
-                            }
-                        }
+                        // Bracket groups are selects or the
+                        // const family index; the expression
+                        // parser validates their form.
+                        proc_macro2::Delimiter::Bracket => {}
                         _ => {}
                     }
                     let inner: Vec<_> = g.stream().into_iter().collect();
                     self.check_arith_tokens(&inner)?;
                     prev_dot = false;
+                    prev_quote = false;
                 }
                 proc_macro2::TokenTree::Punct(punct) => {
                     let c = punct.as_char();
-                    let construct = match (c, punct_at(i + 1), punct_at(i + 2)) {
-                        ('?', _, _) => Some(
-                            "ternary ?: operator (use (c -> p) && (!c -> q))",
-                        ),
-                        ('&', Some('&'), _) => None,
-                        ('&', _, _) if punct_at(i.wrapping_sub(1)) == Some('&') && i > 0 => None,
-                        ('&', _, _) => Some(
-                            "bitwise/reduction & operator (use && for boolean and)",
-                        ),
-                        ('|', Some('|'), _) => None,
-                        ('|', _, _) if punct_at(i.wrapping_sub(1)) == Some('|') && i > 0 => None,
-                        ('|', _, _) => Some(
-                            "bitwise/reduction | operator (use || for boolean or)",
-                        ),
-                        ('^', _, _) => Some("bitwise/reduction ^ operator"),
-                        ('~', _, _) => {
-                            Some("bitwise ~ operator (use ! for boolean not)")
+                    if c == '\'' {
+                        // Sized/unsized based literal:
+                        // validate form at macro time so a
+                        // malformed literal refuses by name
+                        // here, not as a runtime panic.
+                        let width_ok = match toks.get(i.wrapping_sub(1)) {
+                            Some(proc_macro2::TokenTree::Literal(l))
+                                if i > 0 =>
+                            {
+                                match l.to_string().parse::<i128>() {
+                                    Ok(w) => (1..=128).contains(&w),
+                                    Err(_) => true,
+                                }
+                            }
+                            _ => true,
+                        };
+                        if !width_ok {
+                            return Err(self.refused(
+                                "sized based literal width outside 1..=128",
+                            ));
                         }
-                        ('<', Some('<'), _) => Some("shift << operator"),
-                        ('>', Some('>'), _) => Some("shift >> operator"),
+                        match toks.get(i + 1) {
+                            Some(proc_macro2::TokenTree::Ident(id)) => {
+                                let spec = id.to_string();
+                                let body = spec
+                                    .strip_prefix('s')
+                                    .or_else(|| spec.strip_prefix('S'))
+                                    .unwrap_or(&spec);
+                                let mut chars = body.chars();
+                                let base = chars.next();
+                                let digits: String = chars.collect();
+                                if !matches!(
+                                    base,
+                                    Some('b' | 'B' | 'o' | 'O' | 'd' | 'D' | 'h' | 'H')
+                                ) || digits.is_empty()
+                                {
+                                    return Err(self.refused(
+                                        "based literal or cast (use a sized based literal like 4'b1010; casts spell (x as u8))",
+                                    ));
+                                }
+                                if digits.chars().any(|ch| {
+                                    matches!(ch, 'x' | 'X' | 'z' | 'Z' | '?')
+                                }) {
+                                    return Err(self.refused(
+                                        "sized based literal with x/z digits (4-state)",
+                                    ));
+                                }
+                            }
+                            Some(proc_macro2::TokenTree::Literal(_)) => {
+                                return Err(self.refused(
+                                    "unbased unsized literal '0/'1 (width is context-filled in IEEE; spell a sized literal)",
+                                ));
+                            }
+                            _ => {
+                                return Err(self.refused(
+                                    "based literal or cast (use a sized based literal like 4'b1010; casts spell (x as u8))",
+                                ));
+                            }
+                        }
+                        prev_quote = true;
+                        prev_dot = false;
+                        continue;
+                    }
+                    let construct = match (c, punct_at(i + 1), punct_at(i + 2)) {
                         ('=', Some('='), Some('=')) => Some(
                             "case equality === operator (4-state; use ==)",
                         ),
@@ -12149,9 +12393,6 @@ impl SvaParser {
                         ),
                         ('!', Some('='), Some('?')) => Some(
                             "wildcard inequality !=? operator (4-state; use !=)",
-                        ),
-                        ('\'', _, _) => Some(
-                            "sized/unsized based literal or cast (use decimal literals)",
                         ),
                         ('@', _, _) => Some(
                             "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only)",
@@ -12165,6 +12406,7 @@ impl SvaParser {
                         return Err(self.refused(construct));
                     }
                     prev_dot = c == '.';
+                    prev_quote = false;
                 }
                 proc_macro2::TokenTree::Literal(l) => {
                     let text = l.to_string();
@@ -12172,6 +12414,7 @@ impl SvaParser {
                         return Err(self.refused("string literal"));
                     }
                     prev_dot = false;
+                    prev_quote = false;
                 }
             }
         }
@@ -12193,10 +12436,17 @@ impl SvaParser {
             ) -> Option<String> {
                 let mut prev_dot = false;
                 let mut prev_as = false;
+                let mut prev_quote = false;
                 for t in toks {
                     match t {
                         proc_macro2::TokenTree::Ident(id) => {
                             let name = id.to_string();
+                            if prev_quote {
+                                prev_quote = false;
+                                prev_dot = false;
+                                prev_as = false;
+                                continue;
+                            }
                             if !prev_dot
                                 && !prev_as
                                 && name != "as"
@@ -12220,11 +12470,13 @@ impl SvaParser {
                         }
                         proc_macro2::TokenTree::Punct(punct) => {
                             prev_dot = punct.as_char() == '.';
+                            prev_quote = punct.as_char() == '\'';
                             prev_as = false;
                         }
                         _ => {
                             prev_dot = false;
                             prev_as = false;
+                            prev_quote = false;
                         }
                     }
                 }

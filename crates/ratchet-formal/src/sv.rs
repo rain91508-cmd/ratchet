@@ -926,8 +926,127 @@ fn arith_cmp_expr(
                 Ok((format!("(-{x})"), w, signed))
             }
             PropExpr::Typed(inner, signed, w) => {
-                let (x, _, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)))?;
-                Ok((x, *w, *signed))
+                let (x, xw, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)))?;
+                let text = if xw != *w {
+                    format!("{w}'({x})")
+                } else {
+                    x
+                };
+                Ok((text, *w, *signed))
+            }
+            PropExpr::SizedConst(v, w, signed) => {
+                let mask = if *w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                let text = if *signed {
+                    format!("{w}'sh{:x}", (*v as u128) & mask)
+                } else {
+                    lit(*v as u128, *w)
+                };
+                Ok((text, *w, *signed))
+            }
+            PropExpr::BitNot(inner) => {
+                let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx)?;
+                let text = match ctx {
+                    Some((_, cw)) if cw != w => format!("{cw}'(~{x})"),
+                    _ => format!("(~{x})"),
+                };
+                Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
+            }
+            PropExpr::Reduce(op, inner) => {
+                let (x, _, _) = arith(inner, by_leaf, leaf_expr, None)?;
+                Ok((format!("({op}{x})"), 1, false))
+            }
+            PropExpr::Ternary(c, a, b) => {
+                fn bool_text(
+                    prop: &Prop,
+                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                    leaf_expr: &dyn Fn(&str) -> Result<String, String>,
+                ) -> Result<String, String> {
+                    Ok(match prop {
+                        Prop::Leaf { name, op, value } => {
+                            let bound = by_leaf.get(name.as_str()).ok_or_else(|| {
+                                format!(
+                                    "leaf `{name}` has no binding (refused by name)"
+                                )
+                            })?;
+                            leaf_cmp_expr(
+                                op,
+                                *value,
+                                &format!("({})", leaf_expr(name)?),
+                                bound.width,
+                            )?
+                        }
+                        Prop::ArithCmp { lhs, op, rhs } => {
+                            arith_cmp_expr(lhs, op, rhs, by_leaf, leaf_expr)?
+                        }
+                        Prop::Not(p) => {
+                            format!("(!{})", bool_text(p, by_leaf, leaf_expr)?)
+                        }
+                        Prop::And(v) => {
+                            let parts: Result<Vec<_>, _> = v
+                                .iter()
+                                .map(|p| bool_text(p, by_leaf, leaf_expr))
+                                .collect();
+                            format!("({})", parts?.join(" && "))
+                        }
+                        Prop::Or(v) => {
+                            let parts: Result<Vec<_>, _> = v
+                                .iter()
+                                .map(|p| bool_text(p, by_leaf, leaf_expr))
+                                .collect();
+                            format!("({})", parts?.join(" || "))
+                        }
+                        Prop::Implies(a, b) => format!(
+                            "(!{} || {})",
+                            bool_text(a, by_leaf, leaf_expr)?,
+                            bool_text(b, by_leaf, leaf_expr)?
+                        ),
+                        Prop::Iff(a, b) => format!(
+                            "({} == {})",
+                            bool_text(a, by_leaf, leaf_expr)?,
+                            bool_text(b, by_leaf, leaf_expr)?
+                        ),
+                        _ => {
+                            return Err(
+                                "ternary ?: condition is not a boolean expression (named refusal; temporal/liveness/sampled-value condition)"
+                                    .to_string(),
+                            )
+                        }
+                    })
+                }
+                let cond = bool_text(c, by_leaf, leaf_expr)?;
+                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx)?;
+                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx)?;
+                Ok((
+                    format!("({cond} ? {x} : {y})"),
+                    wx.max(wy),
+                    sx && sy,
+                ))
+            }
+            PropExpr::Select(base, lo, width) => {
+                if *width == 0 || *width > 128 {
+                    return Err(format!(
+                        "select width {width} outside 1..=128 (named refusal)"
+                    ));
+                }
+                let (x, _, _) = arith(base, by_leaf, leaf_expr, None)?;
+                let (lo_text, _, _) = arith(lo, by_leaf, leaf_expr, None)?;
+                let mask = if *width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << width) - 1
+                };
+                Ok((
+                    format!(
+                        "((($signed({lo_text}) < 0) ? ($unsigned({x}) << $unsigned(-({lo_text}))) : ($unsigned({x}) >> $unsigned({lo_text}))) & {})",
+                        lit(mask, *width)
+                    ),
+                    *width,
+                    false,
+                ))
             }
             PropExpr::Bin(bop, a, b) => {
                 let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx)?;
@@ -938,7 +1057,18 @@ fn arith_cmp_expr(
                 } else {
                     (x, y)
                 };
-                Ok((format!("({x} {bop} {y})"), wx.max(wy), signed))
+                // Mathematical arithmetic, matching the
+                // SMT compiler: resize operands to 128
+                // (or the cast width) so leaf-width
+                // truncation never leaks into the result.
+                let target = ctx
+                    .map(|(_, w)| w)
+                    .unwrap_or(128)
+                    .max(wx)
+                    .max(wy);
+                let x = format!("{target}'({x})");
+                let y = format!("{target}'({y})");
+                Ok((format!("({x} {bop} {y})"), target, signed))
             }
         }
     }
@@ -2581,10 +2711,40 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
             sva_check_no_division(a)?;
             sva_check_no_division(b)
         }
-        PropExpr::Neg(inner) | PropExpr::Typed(inner, ..) => {
-            sva_check_no_division(inner)
+        PropExpr::Neg(inner)
+        | PropExpr::Typed(inner, ..)
+        | PropExpr::BitNot(inner)
+        | PropExpr::Reduce(_, inner) => sva_check_no_division(inner),
+        PropExpr::Ternary(c, a, b) => {
+            fn cond_div(p: &Prop) -> Result<(), String> {
+                match p {
+                    Prop::ArithCmp { lhs, rhs, .. } => {
+                        sva_check_no_division(lhs)?;
+                        sva_check_no_division(rhs)
+                    }
+                    Prop::Not(p) => cond_div(p),
+                    Prop::And(v) | Prop::Or(v) => {
+                        v.iter().try_for_each(cond_div)
+                    }
+                    Prop::Implies(a, b) | Prop::Iff(a, b) => {
+                        cond_div(a)?;
+                        cond_div(b)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            cond_div(c)?;
+            sva_check_no_division(a)?;
+            sva_check_no_division(b)
         }
-        PropExpr::Leaf(_) | PropExpr::Const(_) | PropExpr::CountOnes(_) => Ok(()),
+        PropExpr::Select(base, lo, _) => {
+            sva_check_no_division(base)?;
+            sva_check_no_division(lo)
+        }
+        PropExpr::Leaf(_)
+        | PropExpr::Const(_)
+        | PropExpr::SizedConst(..)
+        | PropExpr::CountOnes(_) => Ok(()),
     }
 }
 
@@ -3251,6 +3411,74 @@ fn sva_translate(
                     PropExpr::Typed(x, _, _) => expr_text(x)?,
                     PropExpr::CountOnes(name) => {
                         format!("$countones(leaf_{})", sanitize(name))
+                    }
+                    PropExpr::SizedConst(v, w, signed) => {
+                        let mask = if *w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        if *signed {
+                            format!("{w}'sh{:x}", (*v as u128) & mask)
+                        } else {
+                            format!("{w}'h{:x}", (*v as u128) & mask)
+                        }
+                    }
+                    PropExpr::BitNot(x) => format!("(~{})", expr_text(x)?),
+                    PropExpr::Reduce(op, x) => {
+                        format!("({op}{})", expr_text(x)?)
+                    }
+                    PropExpr::Ternary(c, a, b) => {
+                        fn cond_text(p: &Prop) -> Result<String, String> {
+                            Ok(match p {
+                                Prop::Leaf { name, op, value } => format!(
+                                    "(leaf_{} {op} {value})",
+                                    sanitize(name)
+                                ),
+                                Prop::ArithCmp { lhs, op, rhs } => format!(
+                                    "({} {op} {})",
+                                    expr_text(lhs)?,
+                                    expr_text(rhs)?
+                                ),
+                                Prop::Not(p) => {
+                                    format!("(!{})", cond_text(p)?)
+                                }
+                                Prop::And(v) => {
+                                    let parts: Result<Vec<_>, _> =
+                                        v.iter().map(cond_text).collect();
+                                    format!("({})", parts?.join(" && "))
+                                }
+                                Prop::Or(v) => {
+                                    let parts: Result<Vec<_>, _> =
+                                        v.iter().map(cond_text).collect();
+                                    format!("({})", parts?.join(" || "))
+                                }
+                                _ => {
+                                    return Err(
+                                        "native SVA: ternary ?: condition in property case expression is not boolean (named refusal)"
+                                            .to_string(),
+                                    )
+                                }
+                            })
+                        }
+                        format!(
+                            "({} ? {} : {})",
+                            cond_text(c)?,
+                            expr_text(a)?,
+                            expr_text(b)?
+                        )
+                    }
+                    PropExpr::Select(base, lo, width) => {
+                        let mask = if *width >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << width) - 1
+                        };
+                        format!(
+                            "((($signed({lo}) < 0) ? ($unsigned({base}) << $unsigned(-({lo}))) : ($unsigned({base}) >> $unsigned({lo}))) & {width}'h{mask:x})",
+                            base = expr_text(base)?,
+                            lo = expr_text(lo)?
+                        )
                     }
                     PropExpr::Bin(op, a, b) => {
                         if matches!(*op, "/" | "%") {
