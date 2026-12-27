@@ -115,13 +115,13 @@ fn tail_evaluator_exact_semantics() {
     assert_eq!(trig_goto.eval(&rows, 4), Some(false));
 
     // Non-consecutive end set is wider: a[=2 within 4] from
-    // start 0 may end at 4 (after the 2nd a at 3, before
-    // the 3rd at 6), so .triggered fires at 4 where the
-    // goto form does not. Mutation control for
-    // first-end-only semantics.
+    // start 0 ends at 4 (after the 2nd a at 3, never on
+    // its cycle; IEEE), so .triggered fires at 4 where
+    // the goto form does not, and not at 3. Mutation
+    // control for first-end-only semantics.
     let trig_noncons =
         Prop::triggered(Prop::NonConsecutive(Box::new(leaf("a")), 2, 4));
-    assert_eq!(trig_noncons.eval(&rows, 3), Some(true));
+    assert_eq!(trig_noncons.eval(&rows, 3), None, "no end at 3; pre-trace starts undecided");
     assert_eq!(trig_noncons.eval(&rows, 4), Some(true));
     assert_eq!(trig_goto.eval(&rows, 4), Some(false));
 
@@ -217,10 +217,12 @@ fn tail_surfaces_and_refusals() {
     assert_eq!(props.len(), 5);
     assert_eq!(
         props[0].prop,
-        Prop::triggered(Prop::And(vec![
-            leaf("a"),
-            Prop::Delay(2, Box::new(leaf("b"))),
-        ]))
+        Prop::triggered(Prop::Concat(
+            Box::new(leaf("a")),
+            2,
+            Some(2),
+            Box::new(leaf("b")),
+        ))
     );
     assert!(matches!(
         &props[1].prop,
@@ -228,10 +230,12 @@ fn tail_surfaces_and_refusals() {
     ));
     assert_eq!(
         props[2].prop,
-        Prop::triggered(Prop::And(vec![
-            leaf("a"),
-            Prop::Delay(1, Box::new(leaf("b"))),
-        ]))
+        Prop::triggered(Prop::Concat(
+            Box::new(leaf("a")),
+            1,
+            Some(1),
+            Box::new(leaf("b")),
+        ))
     );
     assert_eq!(
         props[3].prop,
