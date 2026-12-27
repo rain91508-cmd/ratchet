@@ -593,7 +593,7 @@ impl<'a> InstCollector<'a> {
                             {
                                 let name = tp.path.segments[0].ident.to_string();
                                 let consts = self.merged_consts(const_env);
-                                *consts.get(&name)?
+                                *consts.get(&crate::types::resolve_name(&name)).or_else(|| consts.get(&name))?
                             }
                             _ => return None,
                         }
@@ -1822,13 +1822,14 @@ fn collect_use_names(
     current: &[String],
     def_keys: &FastMap<(Vec<String>, String), String>,
     module_defs: &FastMap<Vec<String>, FastMap<String, String>>,
+    imports: &FastMap<Vec<String>, FastMap<String, String>>,
     out: &mut FastMap<String, String>,
 ) {
     match tree {
         syn::UseTree::Path(p) => {
             let mut next = prefix.to_vec();
             next.push(p.ident.to_string());
-            collect_use_names(&p.tree, &next, current, def_keys, module_defs, out);
+            collect_use_names(&p.tree, &next, current, def_keys, module_defs, imports, out);
         }
         syn::UseTree::Name(n) => {
             let mut full = prefix.to_vec();
@@ -1836,10 +1837,15 @@ fn collect_use_names(
             if let Some((module, name)) = resolve_use_module(&full, current) {
                 if let Some(key) = def_keys.get(&(module.clone(), name.clone())) {
                     out.insert(name, key.clone());
-                } else if let Some(defs) = module_defs.get(&module) {
-                    if let Some(key) = defs.get(&name) {
-                        out.insert(name, key.clone());
-                    }
+                } else if let Some(key) = module_defs
+                    .get(&module)
+                    .and_then(|defs| defs.get(&name))
+                    .or_else(|| imports.get(&module).and_then(|m| m.get(&name)))
+                {
+                    // Direct definition, or re-export through the
+                    // target module's own imports (`use super::X`
+                    // where X was imported by the parent).
+                    out.insert(name, key.clone());
                 }
             }
         }
@@ -1849,25 +1855,54 @@ fn collect_use_names(
             if let Some((module, name)) = resolve_use_module(&full, current) {
                 if let Some(key) = def_keys.get(&(module.clone(), name.clone())) {
                     out.insert(r.rename.to_string(), key.clone());
-                } else if let Some(defs) = module_defs.get(&module) {
-                    if let Some(key) = defs.get(&name) {
-                        out.insert(r.rename.to_string(), key.clone());
-                    }
+                } else if let Some(key) = module_defs
+                    .get(&module)
+                    .and_then(|defs| defs.get(&name))
+                    .or_else(|| imports.get(&module).and_then(|m| m.get(&name)))
+                {
+                    out.insert(r.rename.to_string(), key.clone());
                 }
             }
         }
         syn::UseTree::Glob(_) => {
-            if let Some((module, _)) = resolve_use_module(prefix, current) {
+            // `prefix` is the module path itself (not module +
+            // name), so resolve it directly: strip crate, or
+            // anchor self/super at the current module.
+            let module: Option<Vec<String>> = match prefix.first().map(|s| s.as_str()) {
+                Some("crate") => Some(prefix[1..].to_vec()),
+                Some("self") => {
+                    let mut m = current.to_vec();
+                    m.extend(prefix[1..].iter().cloned());
+                    Some(m)
+                }
+                Some("super") => {
+                    let mut m = current.to_vec();
+                    let mut i = 0;
+                    while prefix.get(i).map(|s| s.as_str()) == Some("super") {
+                        m.pop();
+                        i += 1;
+                    }
+                    m.extend(prefix[i..].iter().cloned());
+                    Some(m)
+                }
+                _ => None,
+            };
+            if let Some(module) = module {
                 if let Some(defs) = module_defs.get(&module) {
                     for (k, v) in defs {
                         out.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(re) = imports.get(&module) {
+                    for (k, v) in re {
+                        out.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
             }
         }
         syn::UseTree::Group(g) => {
             for t in &g.items {
-                collect_use_names(t, prefix, current, def_keys, module_defs, out);
+                collect_use_names(t, prefix, current, def_keys, module_defs, imports, out);
             }
         }
     }
@@ -2141,7 +2176,7 @@ fn parse_model_inner(
     for (path, item) in &module_items {
         if let syn::Item::Use(u) = item {
             let mut out = FastMap::default();
-            collect_use_names(&u.tree, &[], path, &def_keys, &module_defs, &mut out);
+            collect_use_names(&u.tree, &[], path, &def_keys, &module_defs, &FastMap::default(), &mut out);
             let entry = module_imports.entry(path.clone()).or_default();
             for (k, v) in out {
                 entry.insert(k, v);
@@ -2220,21 +2255,89 @@ fn parse_model_inner(
     }
 
     let mut consts: BTreeMap<String, ConstDef> = BTreeMap::new();
-    let mut const_vals: FastMap<String, i128> = FastMap::default();
+    // Evaluate each const definition separately: the same name
+    // can be defined in several modules with different values
+    // (Nova `AMO_OP_ADD` is 0 in cl::types, 1 in
+    // cl::lsq_v2::store_unit), and a bare-name value map
+    // silently conflates them. Env per definition: qualified
+    // keys for every valued def, bare names for defs in the
+    // same module and for unambiguous names.
+    let mut const_counts: FastMap<String, usize> = FastMap::default();
+    for (_, c) in &const_items {
+        *const_counts.entry(c.ident.to_string()).or_default() += 1;
+    }
+    let qualified_key = |path: &[String], name: &str| -> String {
+        if path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{}", path.join("::"), name)
+        }
+    };
+    let mut const_def_vals: FastMap<(Vec<String>, String), i128> = FastMap::default();
     for _ in 0..const_items.len().max(1) {
         let mut changed = false;
-        for (_, c) in &const_items {
+        for (path, c) in &const_items {
             let name = c.ident.to_string();
-            if const_vals.contains_key(&name) {
+            if const_def_vals.contains_key(&(path.clone(), name.clone())) {
                 continue;
             }
-            if let Ok(v) = eval_const_int(&c.expr, &const_vals) {
-                const_vals.insert(name.clone(), v);
+            let mut env: FastMap<String, i128> = FastMap::default();
+            // Bare names whose valued defs all agree (identical
+            // duplicates imported from another module).
+            let mut bare_agree: FastMap<String, Option<i128>> = FastMap::default();
+            for ((_, n), v) in &const_def_vals {
+                match bare_agree.get(n) {
+                    None => {
+                        bare_agree.insert(n.clone(), Some(*v));
+                    }
+                    Some(Some(prev)) if *prev != *v => {
+                        bare_agree.insert(n.clone(), None);
+                    }
+                    _ => {}
+                }
+            }
+            for ((p, n), v) in &const_def_vals {
+                env.insert(qualified_key(p, n), *v);
+                if p == path
+                    || const_counts.get(n).copied().unwrap_or(0) <= 1
+                    || bare_agree.get(n).copied().flatten() == Some(*v)
+                {
+                    env.insert(n.clone(), *v);
+                }
+            }
+            set_module_map(&module_maps, path);
+            if let Ok(v) = eval_const_int(&c.expr, &env) {
+                const_def_vals.insert((path.clone(), name), v);
                 changed = true;
             }
         }
         if !changed {
             break;
+        }
+    }
+    // Value map for later type resolution: qualified keys for
+    // every def, bare names only when unambiguous (or all
+    // defs agree). Bare references resolve through the
+    // module name map to the qualified key.
+    let mut const_vals: FastMap<String, i128> = FastMap::default();
+    {
+        let mut bare_vals: FastMap<String, Option<i128>> = FastMap::default();
+        for ((path, name), v) in &const_def_vals {
+            const_vals.insert(qualified_key(path, name), *v);
+            match bare_vals.get(name) {
+                None => {
+                    bare_vals.insert(name.clone(), Some(*v));
+                }
+                Some(Some(prev)) if *prev != *v => {
+                    bare_vals.insert(name.clone(), None);
+                }
+                _ => {}
+            }
+        }
+        for (name, v) in bare_vals {
+            if let Some(v) = v {
+                const_vals.insert(name, v);
+            }
         }
     }
     let mut const_defs: Vec<(Vec<String>, String, ConstDef)> = Vec::new();
@@ -2252,29 +2355,42 @@ fn parse_model_inner(
             &generic_structs,
         )
         .unwrap_or(Ty::Unknown);
-        let value = const_vals.get(&name).copied().unwrap_or(0);
+        let value = const_def_vals
+            .get(&(path.clone(), name.clone()))
+            .copied()
+            .unwrap_or(0);
         const_defs.push((path.clone(), name.clone(), ConstDef { name: name.clone(), ty: ty.clone(), value }));
         consts.insert(name.clone(), ConstDef { name, ty, value });
     }
 
-    // Qualify duplicate non-scalar consts (e.g. two `TRANSLATE_REQ_EMPTY`
-    // values with different struct types) so each module gets its own
-    // wrapper and type.
-    let mut const_counts: FastMap<String, usize> = FastMap::default();
-    for (_, c) in &const_items {
-        *const_counts.entry(c.ident.to_string()).or_default() += 1;
-    }
-    let mut const_non_scalar: FastSet<String> = FastSet::default();
-    for (_, name, cd) in &const_defs {
-        if !cd.ty.is_scalar() {
-            const_non_scalar.insert(name.clone());
+    // Qualify duplicate consts that differ (non-scalar values
+    // with different types, e.g. two `TRANSLATE_REQ_EMPTY`, or
+    // scalar values/types that disagree, e.g. `AMO_OP_ADD`)
+    // so each module gets its own key; identical duplicates
+    // keep the bare key.
+    let mut const_differ: FastSet<String> = FastSet::default();
+    {
+        let mut first: FastMap<String, (Ty, i128)> = FastMap::default();
+        for (_, name, cd) in &const_defs {
+            if !cd.ty.is_scalar() {
+                const_differ.insert(name.clone());
+            }
+            match first.get(name) {
+                None => {
+                    first.insert(name.clone(), (cd.ty.clone(), cd.value));
+                }
+                Some((t, v)) if *t != cd.ty || *v != cd.value => {
+                    const_differ.insert(name.clone());
+                }
+                _ => {}
+            }
         }
     }
     let mut const_keys: FastMap<(Vec<String>, String), String> = FastMap::default();
     for (path, c) in &const_items {
         let name = c.ident.to_string();
         let key = if const_counts.get(&name).copied().unwrap_or(0) > 1
-            && const_non_scalar.contains(&name)
+            && const_differ.contains(&name)
             && !path.is_empty()
         {
             format!("{}::{}", path.join("::"), name)
@@ -2308,14 +2424,34 @@ fn parse_model_inner(
     const_paths = new_const_paths;
     // Rebuild imports/maps so references to qualified consts resolve.
     module_imports.clear();
-    for (path, item) in &module_items {
-        if let syn::Item::Use(u) = item {
-            let mut out = FastMap::default();
-            collect_use_names(&u.tree, &[], path, &def_keys, &module_defs, &mut out);
-            let entry = module_imports.entry(path.clone()).or_default();
-            for (k, v) in out {
-                entry.insert(k, v);
+    // Fixpoint: re-exports (`use super::X`, glob of a module
+    // that itself imports) resolve through the target
+    // module's imports, which may be collected later.
+    for _ in 0..8 {
+        let mut changed = false;
+        for (path, item) in &module_items {
+            if let syn::Item::Use(u) = item {
+                let mut out = FastMap::default();
+                collect_use_names(
+                    &u.tree,
+                    &[],
+                    path,
+                    &def_keys,
+                    &module_defs,
+                    &module_imports,
+                    &mut out,
+                );
+                let entry = module_imports.entry(path.clone()).or_default();
+                for (k, v) in out {
+                    if entry.get(&k) != Some(&v) {
+                        entry.insert(k, v);
+                        changed = true;
+                    }
+                }
             }
+        }
+        if !changed {
+            break;
         }
     }
     module_maps.clear();
@@ -3703,7 +3839,7 @@ fn parse_model_inner(
                                 if p.qself.is_none() && p.path.segments.len() == 1 =>
                             {
                                 let n = p.path.segments[0].ident.to_string();
-                                *consts.get(&n)?
+                                *consts.get(&crate::types::resolve_name(&n)).or_else(|| consts.get(&n))?
                             }
                             Some(_) => return None,
                             None => eval_const_int(cpar.default.as_ref()?, &consts).ok()?,

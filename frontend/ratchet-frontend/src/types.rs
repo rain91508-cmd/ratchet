@@ -624,7 +624,7 @@ pub fn resolve_type_with_generics(
                                             ordered_args.push((true, Ty::Unit, len));
                                             continue;
                                         }
-                                        if let Some(v) = consts.get(&id) {
+                                        if let Some(v) = consts.get(&resolve_name(&id)).or_else(|| consts.get(&id)) {
                                             if !type_params.contains(&id)
                                                 && !structs.contains(&id)
                                                 && !enums.contains(&id)
@@ -906,7 +906,10 @@ pub fn resolve_type_with_generics(
         }
         syn::Type::Reference(r) => {
             let inner = resolve_type_with_generics(&r.elem, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
-            if matches!(inner, Ty::Str) {
+            if matches!(inner, Ty::Str) && r.mutability.is_none() {
+                // Canonical form: Ty::Str is the &str fat
+                // pointer value itself (rust_type renders it
+                // &'static str). &mut str keeps RefMut(Str).
                 Ok(Ty::Str)
             } else if r.mutability.is_some() {
                 Ok(Ty::RefMut(Box::new(inner)))
@@ -931,14 +934,41 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &FastMap<String, i128>) -> Resul
             _ => Err("expected integer literal".to_string()),
         },
         syn::Expr::Path(p) => {
-            if p.path.segments.len() == 1 {
-                let name = p.path.segments[0].ident.to_string();
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            if segs.len() == 1 {
+                let name = &segs[0];
+                // Module name map resolves a bare duplicate
+                // const to its qualified key.
                 consts
-                    .get(&name)
+                    .get(&resolve_name(name))
+                    .or_else(|| consts.get(name))
                     .copied()
                     .ok_or_else(|| format!("unknown const `{name}`"))
             } else {
-                Err("unsupported path in const expr".to_string())
+                // Qualified const path: keys are module path
+                // joined with the name (no `crate::` prefix).
+                let start = if segs[0] == "crate" { 1 } else { 0 };
+                let key = segs[start..].join("::");
+                if let Some(v) = consts.get(&key) {
+                    return Ok(*v);
+                }
+                // Relative path: accept a unique suffix match.
+                let suffix = format!("::{key}");
+                let mut found: Option<i128> = None;
+                for (k, v) in consts {
+                    if k.ends_with(&suffix) {
+                        if found.is_some() {
+                            return Err(format!("ambiguous const path `{key}`"));
+                        }
+                        found = Some(*v);
+                    }
+                }
+                found.ok_or_else(|| format!("unknown const path `{key}`"))
             }
         }
         syn::Expr::Unary(u) => {

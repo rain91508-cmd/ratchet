@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "4";
+const STUB_MODULE_CACHE_VERSION: &str = "8";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -223,6 +223,23 @@ fn cg_helper_hash(cg: &CodegenOutput) -> u64 {
         s.push_str(i);
         s.push('|');
     }
+    // Fallback sets decide whether action/plain bodies are
+    // retained as rustc fallbacks in module text, so they
+    // must key the module cache too.
+    let mut fb: Vec<&String> = cg.fallback_actions.iter().collect();
+    fb.sort();
+    for i in fb {
+        s.push_str("A:");
+        s.push_str(i);
+        s.push('|');
+    }
+    let mut fb: Vec<&String> = cg.fallback_plain_methods.iter().collect();
+    fb.sort();
+    for i in fb {
+        s.push_str("P:");
+        s.push_str(i);
+        s.push('|');
+    }
     crate::hash::fast_hash_str(&s)
 }
 
@@ -348,9 +365,10 @@ fn module_cache_key(
         h.write_str(seg);
     }
     h.write_u64(model_hash);
-    if pure || index.has_cl_pure_impl.contains(path) {
-        h.write_u64(cg_hash);
-    }
+    // Module text depends on codegen outcome beyond pure
+    // helpers: fallback sets decide retained rustc bodies
+    // and dispatch fallback branches in every module.
+    h.write_u64(cg_hash);
     h.write_u64(if pure {
         index.subtree_hash.get(path).copied().unwrap_or(0)
     } else {
@@ -397,6 +415,22 @@ struct SourceManifest {
     files: Vec<(String, u64)>,
     generated: Vec<(String, u64)>,
     objects: Vec<(String, u64)>,
+    /// Frontend codegen/stub version the output was produced
+    /// with; a frontend upgrade must not take the fast path
+    /// and silently keep stale objects/stub.
+    #[serde(default)]
+    frontend_version: String,
+}
+
+fn frontend_version() -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        crate::codegen::CACHE_VERSION,
+        STUB_SIGNATURE_VERSION,
+        std::env::var("RATCHET_FRONTEND_FORCE_FALLBACK").unwrap_or_default(),
+        std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some(),
+        std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
+    )
 }
 
 
@@ -419,7 +453,12 @@ fn manifest_fast_path(out_dir: &Path, tree: bool, tb: bool, paths: &[String]) ->
     let Ok(m) = serde_json::from_str::<SourceManifest>(&text) else {
         return false;
     };
-    if m.version != MANIFEST_VERSION || m.tree != tree || m.tb != tb || m.paths != paths {
+    if m.version != MANIFEST_VERSION
+        || m.tree != tree
+        || m.tb != tb
+        || m.paths != paths
+        || m.frontend_version != frontend_version()
+    {
         return false;
     }
     for (p, h) in &m.files {
@@ -523,7 +562,7 @@ fn action_wrapper_block(
                 crate::#fname(
                     #self_expr,
                     #(#arg_exprs,)*
-                    &mut __cl_out as *mut _ as *mut u8,
+                    std::ptr::addr_of_mut!(__cl_out) as *mut u8,
                     &crate::__CL_LAYOUTS as *const crate::Layouts,
                 )
             }
@@ -539,9 +578,35 @@ fn action_wrapper_block(
     }
 }
 
+/// Whether any instantiation of this action fell back to
+/// rustc (fallback set keys are mangled instantiation
+/// names for generic components, the plain name otherwise).
+fn action_has_fallback(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    comp: &crate::model::ComponentDef,
+    action_name: &str,
+) -> bool {
+    if cg
+        .fallback_actions
+        .contains(&format!("{}::{}", comp.name, action_name))
+    {
+        return true;
+    }
+    model
+        .instantiations
+        .iter()
+        .filter(|i| i.comp_name == comp.name)
+        .any(|i| {
+            cg.fallback_actions
+                .contains(&format!("{}::{}", i.mangled, action_name))
+        })
+}
+
 fn patch_cl_impl(
     tokens: TokenStream,
     model: &Model,
+    cg: &codegen::CodegenOutput,
 ) -> Result<TokenStream, String> {
     let mut file: syn::File =
         syn::parse2(tokens).map_err(|e| format!("parse expanded cl_impl: {e}"))?;
@@ -585,6 +650,7 @@ fn patch_cl_impl(
                 _ => None,
             })
             .collect();
+        let mut rustc_copies: Vec<syn::ImplItem> = Vec::new();
         for ii in &mut imp.items {
             let syn::ImplItem::Fn(f) = ii else {
                 continue;
@@ -608,6 +674,26 @@ fn patch_cl_impl(
             };
             if matches!(action.kind, ActionKind::Latency | ActionKind::Probe) {
                 continue;
+            }
+            if !comp.is_generic {
+                if action_has_fallback(model, cg, comp, &action.name) {
+                    // Honest fallback: keep the rustc body.
+                    continue;
+                }
+            } else if action_has_fallback(model, cg, comp, &action.name) {
+                // Some instantiation fell back: retain the
+                // original body under a hidden name so the
+                // dispatch blanket impl can run it when the
+                // compiled-object lookup misses, instead of
+                // panicking.
+                let mut copy = f.clone();
+                copy.attrs.clear();
+                copy.vis = syn::Visibility::Public(syn::token::Pub::default());
+                copy.sig.ident = syn::Ident::new(
+                    &format!("__cl_rustc_{}", action.name),
+                    proc_macro2::Span::call_site(),
+                );
+                rustc_copies.push(syn::ImplItem::Fn(copy));
             }
             if comp.is_generic {
                 let trait_ident = syn::Ident::new(
@@ -641,6 +727,7 @@ fn patch_cl_impl(
                     .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp_name, action.name))?;
             }
         }
+        imp.items.extend(rustc_copies);
     }
     Ok(quote!(#file))
 }
@@ -900,7 +987,11 @@ fn dispatch_lookup_source(
     Ok(out)
 }
 
-fn dispatch_blanket_impls_source(model: &Model, comps: &[String]) -> Result<String, String> {
+fn dispatch_blanket_impls_source(
+    model: &Model,
+    comps: &[String],
+    cg: &codegen::CodegenOutput,
+) -> Result<String, String> {
     let mut out = String::new();
     for comp in comps.iter().filter_map(|n| model.components.get(n)) {
         if !comp.is_generic {
@@ -952,10 +1043,42 @@ fn dispatch_blanket_impls_source(model: &Model, comps: &[String]) -> Result<Stri
                 let ty = parse_ty_str(&rust_type(aty, &model.structs))?;
                 arg_exprs.push(quote!(&#ident as *const #ty as *const u8));
             }
+            // When some instantiation fell back, patch_cl_impl
+            // retained the rustc body as __cl_rustc_<action>;
+            // run it on lookup miss instead of panicking.
+            let lookup_bind: TokenStream =
+                if action_has_fallback(model, cg, comp, &action.name) {
+                    let rustc_ident = syn::Ident::new(
+                        &format!("__cl_rustc_{}", action.name),
+                        proc_macro2::Span::call_site(),
+                    );
+                    let arg_idents: Vec<syn::Ident> = action
+                        .args
+                        .iter()
+                        .map(|(n, _)| syn::Ident::new(n, proc_macro2::Span::call_site()))
+                        .collect();
+                    let fallback_call: TokenStream = match action.self_kind {
+                        SelfKind::None => {
+                            quote!(Self::#rustc_ident(#(#arg_idents),*))
+                        }
+                        _ => quote!(self.#rustc_ident(#(#arg_idents),*)),
+                    };
+                    quote! {
+                        let Some(__cl_f) =
+                            crate::#lookup_ident::<#(#generic_args),*>()
+                        else {
+                            return #fallback_call;
+                        };
+                    }
+                } else {
+                    quote! {
+                        let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
+                            .expect("no compiled instantiation for this generic component");
+                    }
+                };
             let call = if action.ret.is_unit() {
                 quote! {
-                    let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
-                        .expect("no compiled instantiation for this generic component");
+                    #lookup_bind
                     let __cl_code = unsafe {
                         __cl_f(
                             #self_expr,
@@ -972,13 +1095,12 @@ fn dispatch_blanket_impls_source(model: &Model, comps: &[String]) -> Result<Stri
                 let ret_ty = parse_ty_str(&rust_type(&action.ret, &model.structs))?;
                 quote! {
                     let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
-                    let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
-                        .expect("no compiled instantiation for this generic component");
+                    #lookup_bind
                     let __cl_code = unsafe {
                         __cl_f(
                             #self_expr,
                             #(#arg_exprs,)*
-                            &mut __cl_out as *mut _ as *mut u8,
+                            std::ptr::addr_of_mut!(__cl_out) as *mut u8,
                             &crate::__CL_LAYOUTS as *const crate::Layouts,
                         )
                     };
@@ -1104,8 +1226,8 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         if h.is_generic {
             continue;
         }
-        if h.args.iter().any(|(_, t)| matches!(t, Ty::Str | Ty::Unknown))
-            || matches!(h.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Str | Ty::Unknown)
+        if h.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
+            || matches!(h.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown)
         {
             continue;
         }
@@ -1117,7 +1239,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
                     } else {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
@@ -1126,7 +1248,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
                     } else {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
@@ -1193,7 +1315,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
                     } else {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
@@ -1202,7 +1324,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
                     } else {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
@@ -2195,7 +2317,7 @@ fn emit_source_item(
                 _ => false,
             };
             let patched = if needs_patch {
-                patch_cl_impl(expanded, model)?
+                patch_cl_impl(expanded, model, cg)?
             } else {
                 expanded
             };
@@ -2302,20 +2424,28 @@ fn is_slice_ref_ty(ty: &syn::Type) -> bool {
     }
 }
 
-fn ref_arg_expr(name: &str, mutable: bool) -> String {
-    if mutable {
-        format!("({{ let mut __cl_ref = {name}; &mut __cl_ref as *mut _ as *mut u8 }})")
-    } else {
-        format!("({{ let __cl_ref = {name}; &__cl_ref as *const _ as *mut u8 }})")
-    }
+// The slot holding the (fat) reference must be materialized
+// via MaybeUninit + ptr::write: both `&__cl_ref as *const _`
+// and `let mut __cl_ref = name; addr_of_mut!(__cl_ref)` let
+// rustc -O elide the stores into the slot entirely (the copy
+// local is otherwise dead; only its address escapes as a raw
+// pointer), so the frontend reads uninitialized stack as the
+// slice ptr/len — release-only "invalid ELF magic" / segfault
+// on load_elf_bytes. Verified by disassembly + minimal repro:
+// addr_of_mut! copy and plain ptr::write inside the argument
+// block both elide (the slot temporary's storage is dead
+// before the call in MIR); write_volatile forces the stores,
+// as does hoisting the slot binding out of the argument.
+fn ref_arg_expr(name: &str, _mutable: bool) -> String {
+    format!(
+        "({{ let mut __cl_slot = std::mem::MaybeUninit::uninit();          std::ptr::write_volatile(__cl_slot.as_mut_ptr(), {name});          __cl_slot.as_mut_ptr() as *mut u8 }})"
+    )
 }
 
-fn slice_ref_arg_expr(name: &str, mutable: bool) -> String {
-    if mutable {
-        format!("({{ let mut __cl_slice = {name}; &mut __cl_slice as *mut _ as *mut u8 }})")
-    } else {
-        format!("({{ let __cl_slice = {name}; &__cl_slice as *const _ as *const u8 }})")
-    }
+fn slice_ref_arg_expr(name: &str, _mutable: bool) -> String {
+    format!(
+        "({{ let mut __cl_slot = std::mem::MaybeUninit::uninit();          std::ptr::write_volatile(__cl_slot.as_mut_ptr(), {name});          __cl_slot.as_mut_ptr() as *mut u8 }})"
+    )
 }
 
 fn patch_plain_impl(
@@ -2368,7 +2498,7 @@ fn patch_plain_impl(
                             arg_exprs.push("(self as *const _) as *mut u8".to_string());
                         }
                     } else {
-                        arg_exprs.push("(&self as *const _) as *mut u8".to_string());
+                        arg_exprs.push("std::ptr::addr_of!(self) as *mut u8".to_string());
                     }
                 }
                 syn::FnArg::Typed(pt) => {
@@ -2385,7 +2515,7 @@ fn patch_plain_impl(
                             arg_exprs.push(ref_arg_expr(&name, false));
                         }
                         _ => {
-                            arg_exprs.push(format!("(&{name} as *const _) as *mut u8"));
+                            arg_exprs.push(format!("std::ptr::addr_of!({name}) as *mut u8"));
                         }
                     }
                 }
@@ -2493,7 +2623,7 @@ fn patch_pure_impl(
                     }
                 }
                 _ => {
-                    arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
+                    arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
                 }
             }
         }
@@ -2578,7 +2708,7 @@ fn patch_generic_pure_fn(
                 }
             }
             _ => {
-                arg_exprs.push(format!("(&{aname} as *const _) as *const u8"));
+                arg_exprs.push(format!("std::ptr::addr_of!({aname}) as *const u8"));
             }
         }
     }
@@ -2710,7 +2840,7 @@ fn patch_pure_module(
                     }
                 }
                 _ => {
-                    arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
+                    arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
                 }
             }
         }
@@ -2968,7 +3098,7 @@ fn module_own_text(
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
     own.push_str(&dispatch_traits_source(model, comps)?);
-    own.push_str(&dispatch_blanket_impls_source(model, comps)?);
+    own.push_str(&dispatch_blanket_impls_source(model, comps, cg)?);
     write_module_cache(&cache_path, key, &own)?;
     Ok(own)
 }
@@ -3245,23 +3375,20 @@ fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
         }
         for (i, (_, ty)) in m.args.iter().enumerate() {
             match ty {
+                // Frontend callers pass arg_ptr: a pointer to
+                // the reference value itself (thin slot or
+                // fat (ptr, len) slot), matching the
+                // frontend-compiled callee ABI. Read the
+                // reference; do not treat arg as the pointee.
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
-                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
-                    } else {
-                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
-                    }
+                    lets.push(format!("let a{i} = unsafe {{ *(arg{i} as *const &{rt}) }};"));
                 }
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
-                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
-                    } else {
-                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
-                    }
+                    lets.push(format!("let a{i} = unsafe {{ *(arg{i} as *mut &mut {rt}) }};"));
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
@@ -3348,7 +3475,7 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
                     } else {
                         lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
@@ -3357,7 +3484,7 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    if matches!(inner.as_ref(), Ty::Slice(_)) {
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
                     } else {
                         lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
@@ -3442,6 +3569,28 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                     "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::default()); }}\n}}\n\n"
                 ));
             }
+            "hashmap_get" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                // Option<&V> and Option<&mut V> share layout,
+                // so one shim serves get and get_mut.
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_{key}(map: *const u8, key: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{vrty}> = (*(map as *const {rty})).get(&*(key as *const {krty}));\n        std::ptr::write(out as *mut Option<&{vrty}>, v);\n    }}\n}}\n\n"
+                ));
+            }
+            "hashmap_contains_key" => {
+                let Ty::HashMap(k, _) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_contains_key_{key}(map: *const u8, key: *const u8) -> i32 {{\n    unsafe {{ if (*(map as *const {rty})).contains_key(&*(key as *const {krty})) {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+                ));
+            }
+            "hashmap_len" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_len_{key}(map: *const u8) -> i64 {{\n    unsafe {{ (*(map as *const {rty})).len() as i64 }}\n}}\n\n"
+                ));
+            }
             "vec_len_data" => {
                 // Layouts source already emits these for types in
                 // the layout plan; only emit for local-only Vecs.
@@ -3484,6 +3633,30 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
             "string_from_str" => {
                 s.push_str(&format!(
                     "#[no_mangle]\npub extern \"C\" fn __cl_string_from_str_{key}(fat: *const u8, out: *mut u8) {{\n    unsafe {{ let s = *(fat as *const &str); std::ptr::write(out as *mut String, s.to_string()); }}\n}}\n\n"
+                ));
+            }
+            "string_as_str" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_string_as_str_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ let s: &str = &*(src as *const String); std::ptr::write(out as *mut &str, s); }}\n}}\n\n"
+                ));
+            }
+            "string_as_mut_str" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_string_as_mut_str_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut str = &mut *(src as *mut String); std::ptr::write(out as *mut &mut str, s); }}\n}}\n\n"
+                ));
+            }
+            "vec_as_slice" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_slice_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ let s: &[{et}] = &*(src as *const {rty}); std::ptr::write(out as *mut &[{et}], s); }}\n}}\n\n"
+                ));
+            }
+            "vec_as_mut_slice" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_mut_slice_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut [{et}] = &mut *(src as *mut {rty}); std::ptr::write(out as *mut &mut [{et}], s); }}\n}}\n\n"
                 ));
             }
             "caller_unbound" => {
@@ -3674,8 +3847,18 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
             "bitxor" => "^",
             "shl" => "<<",
             "shr" => ">>",
+            "eq" => "==",
+            "ne" => "!=",
             _ => continue,
         };
+        if op == "eq" || op == "ne" {
+            // Borrow rather than ptr::read: equality must not
+            // bitwise-copy (and potentially drop) either side.
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ &*(a as *const {rt}) }};\n    let b = unsafe {{ &*(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ std::ptr::write(out as *mut bool, v); }}\n}}\n\n"
+            ));
+            continue;
+        }
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ std::ptr::read(a as *const {rt}) }};\n    let b = unsafe {{ std::ptr::read(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ std::ptr::write(out as *mut {rt}, v); }}\n}}\n\n"
         ));
@@ -3694,7 +3877,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 6;
+const STUB_SIGNATURE_VERSION: u64 = 14;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -3798,7 +3981,9 @@ fn body_replaced_in_stub(
         {
             return false;
         }
-        if cg.fallback_actions.contains(&format!("{tname}::{mname}")) {
+        if action_has_fallback(model, cg, comp, &mname) {
+            // Body retained as rustc fallback; it affects
+            // stub text.
             return false;
         }
         return comp.actions.iter().any(|a| {
@@ -4225,6 +4410,7 @@ fn scan_refs(
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
+    let mut depth = 0i32;
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     while i < b.len() {
         let c = b[i];
@@ -4301,6 +4487,30 @@ fn scan_refs(
             }
             out.push_str(&text[start..i]);
             continue;
+        }
+        // Widen depth-0 private items to pub: a pure
+        // submodule split into its own crate can no longer
+        // see private parent items (consts, use imports).
+        if depth == 0 && (c.is_ascii_alphabetic() || c == b'_') && (i == 0 || !ident(b[i - 1])) {
+            let prev = out.trim_end().chars().last();
+            if matches!(prev, None | Some('}') | Some(';') | Some(']')) {
+                for kw in ["const", "fn", "struct", "enum", "trait", "type", "static", "mod", "union", "use", "async", "unsafe"] {
+                    if text[i..].starts_with(kw)
+                        && !ident(b.get(i + kw.len()).copied().unwrap_or(b' '))
+                    {
+                        // `const` as generic param / `mod` in
+                        // paths are excluded by prev-char rule;
+                        // `use` of std/ratchet re-export is fine.
+                        out.push_str("pub ");
+                        break;
+                    }
+                }
+            }
+        }
+        if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
         }
         // pub(crate) / pub (crate) -> pub (cross-crate access)
         if c == b'p'
@@ -4396,6 +4606,121 @@ fn scan_refs(
     Ok(out)
 }
 
+
+/// `use crate::a::b::c;` / `use super::c as x;` aliases in a
+/// node's text: alias name -> module path. Needed because a
+/// submodule split into its own crate (e.g. `types::pure`)
+/// does not exist under the imported module alias.
+fn use_aliases(text: &str, own: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        // Items are visibility-widened before split
+        // rendering, so imports may read `pub use ...`.
+        let t = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub(super) "))
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t);
+        let Some(rest) = t.strip_prefix("use ") else { continue };
+        let rest = rest.trim_end_matches(';').trim();
+        if rest.contains('*') {
+            continue;
+        }
+        if rest.contains('{') {
+            // `use crate::a::b::{self, X};` binds alias `b`.
+            let inner = rest.split('{').nth(1).unwrap_or("");
+            let has_self = inner
+                .split(',')
+                .any(|x| x.trim() == "self" || x.trim().starts_with("self as "));
+            if !has_self {
+                continue;
+            }
+            let path_part = rest.split('{').next().unwrap_or("").trim().trim_end_matches("::").trim();
+            let segs: Vec<String> = path_part
+                .split("::")
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if segs.len() < 2 {
+                continue;
+            }
+            let path: Vec<String> = if segs[0] == "crate" {
+                segs[1..].to_vec()
+            } else if segs[0] == "super" && !own.is_empty() {
+                let mut p = own[..own.len() - 1].to_vec();
+                p.extend(segs[1..].iter().cloned());
+                p
+            } else if segs[0] == "self" {
+                let mut p = own.to_vec();
+                p.extend(segs[1..].iter().cloned());
+                p
+            } else {
+                continue;
+            };
+            let name = path.last().cloned().unwrap_or_default();
+            if !name.is_empty() && !out.iter().any(|(n, _)| *n == name) {
+                out.push((name, path));
+            }
+            continue;
+        }
+        let (path_part, alias) = match rest.split_once(" as ") {
+            Some((p, a)) => (p.trim(), Some(a.trim().to_string())),
+            None => (rest, None),
+        };
+        let segs: Vec<String> = path_part
+            .split("::")
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        let path: Vec<String> = if segs[0] == "crate" {
+            segs[1..].to_vec()
+        } else if segs[0] == "super" && !own.is_empty() {
+            let mut p = own[..own.len() - 1].to_vec();
+            p.extend(segs[1..].iter().cloned());
+            p
+        } else if segs[0] == "self" {
+            let mut p = own.to_vec();
+            p.extend(segs[1..].iter().cloned());
+            p
+        } else {
+            continue;
+        };
+        let name = alias.unwrap_or_else(|| path.last().cloned().unwrap_or_default());
+        if !name.is_empty() && !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, path));
+        }
+    }
+    out
+}
+
+/// `<alias>::<child>::` references where alias imports a
+/// module whose child submodule is a separate split node.
+/// Returns (alias, child, target node path).
+fn alias_child_refs(
+    ctx: &SplitCtx,
+    own: &[String],
+    text: &str,
+) -> Vec<(String, String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (alias, path) in use_aliases(text, own) {
+        for n in &ctx.nodes {
+            if n.len() == path.len() + 1 && n[..path.len()] == path[..] {
+                let child = n[path.len()].clone();
+                if text.contains(&format!("{alias} :: {child} ::"))
+                    || text.contains(&format!("{alias}::{child}::"))
+                {
+                    out.push((alias.clone(), child, n.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Dependencies of one node's text: node paths referenced,
 /// plus whether iface symbols are used.
 fn node_deps(
@@ -4474,6 +4799,11 @@ fn node_deps(
         }
         Ok(None)
     })?;
+    for (_, _, target) in alias_child_refs(ctx, own, text) {
+        if target != own {
+            deps.insert(target);
+        }
+    }
     Ok((deps, iface))
 }
 
@@ -4483,7 +4813,8 @@ fn rewrite_refs(
     own_group: Option<usize>,
     text: &str,
 ) -> Result<String, String> {
-    scan_refs(text, |kw, segs| {
+    let alias_refs = alias_child_refs(ctx, own, text);
+    let rewritten = scan_refs(text, |kw, segs| {
         if segs.is_empty() {
             // super::{..} / crate::{..} brace form
             if kw == "super" {
@@ -4592,7 +4923,37 @@ fn rewrite_refs(
                 }
             }
         }
-    })
+    })?;
+    // `<alias>::<child>::` -> owning crate's full path (the
+    // child submodule lives in its own crate, not under the
+    // imported alias).
+    let mut out = rewritten;
+    for (alias, child, target) in alias_refs {
+        let g = ctx.group_of[&target];
+        let prefix = if Some(g) == own_group {
+            format!("crate::{}::", target.join("::"))
+        } else {
+            format!("{}::{}::", ctx.group_crates[g], target.join("::"))
+        };
+        for pat in [format!("{alias} :: {child} ::"), format!("{alias}::{child}::")] {
+            let mut res = String::with_capacity(out.len());
+            let mut start = 0usize;
+            while let Some(pos) = out[start..].find(&pat) {
+                let at = start + pos;
+                let before = out[..at].trim_end();
+                res.push_str(&out[start..at]);
+                if before.ends_with("::") || before.ends_with('.') {
+                    res.push_str(&pat);
+                } else {
+                    res.push_str(&prefix);
+                }
+                start = at + pat.len();
+            }
+            res.push_str(&out[start..]);
+            out = res;
+        }
+    }
+    Ok(out)
 }
 
 /// Child-module names referenced bare (`use gen::...`,
@@ -4615,7 +4976,7 @@ fn referenced_children(text: &str, children: &[String]) -> Vec<String> {
             while let Some(pos) = text[start..].find(p.as_str()) {
                 let at = start + pos;
                 let before = text[..at].trim_end();
-                if !before.ends_with(':') && !before.ends_with('.') {
+                if !before.ends_with("::") && !before.ends_with('.') {
                     if !found.contains(child) {
                         found.push(child.clone());
                     }
@@ -4656,7 +5017,7 @@ fn group_crate_name(group: &[Vec<String>]) -> String {
 /// module/type locality) confine a shim edit to the chunk(s)
 /// referencing the edited module, compiled in parallel.
 const SPLIT_CHUNK_TARGET: usize = 256 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 1;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 8;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -4976,6 +5337,7 @@ fn emit_split_crates(
                 text_hashes[p],
                 nodes_hash,
                 crate::hash::fast_hash_str(&p.join("::")),
+                4, // deps logic version (alias-child refs, pub use)
             ])
         );
         if let Some(cached) = deps_cache.get(&deps_key) {
@@ -6062,6 +6424,7 @@ ratchet = {{ path = "{}" }}
             g
         },
         objects,
+        frontend_version: frontend_version(),
     };
     let manifest_json = serde_json::to_string(&manifest)
         .map_err(|e| format!("serialize source manifest: {e}"))?;
