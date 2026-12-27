@@ -988,8 +988,10 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::StrongEventually(p)
         | Prop::StrongAlways(p)
         | Prop::Goto(p, ..)
+        | Prop::GotoRange(p, ..)
         | Prop::GotoUnbounded(p, ..)
         | Prop::NonConsecutive(p, ..)
+        | Prop::NonConsecutiveRange(p, ..)
         | Prop::FirstMatch(p) => past_depth(p),
         Prop::And(v) | Prop::Or(v) => v.iter().map(past_depth).max().unwrap_or(0),
         Prop::Until(a, b, _)
@@ -1021,7 +1023,7 @@ fn monitor_window(prop: &Prop) -> Result<u32, String> {
             }
         }
         _ if prop.is_liveness() => Err(
-            "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+            "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi]) has no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
                 .to_string(),
         ),
         _ => prop
@@ -1289,6 +1291,50 @@ pub fn emit_monitor(
                     )
                 }
             }
+            Prop::GotoRange(p, lo, hi) => {
+                if end < d {
+                    "1'b0".to_string()
+                } else {
+                    let mut terms = Vec::new();
+                    for j in d..end {
+                        terms.push(format!(
+                            "({} ? 32'd1 : 32'd0)",
+                            prop_expr(p, j, by_leaf, leaf_at)?
+                        ));
+                    }
+                    let sum = if terms.is_empty() {
+                        "32'd0".to_string()
+                    } else {
+                        format!("({})", terms.join(" + "))
+                    };
+                    format!(
+                        "({} && ({} >= 32'd{}) && ({} <= 32'd{}))",
+                        prop_expr(p, end, by_leaf, leaf_at)?,
+                        sum,
+                        lo - 1,
+                        sum,
+                        hi - 1
+                    )
+                }
+            }
+            Prop::NonConsecutiveRange(p, lo, hi) => {
+                if end < d {
+                    "1'b0".to_string()
+                } else {
+                    let mut terms = Vec::new();
+                    for j in d..=end {
+                        terms.push(format!(
+                            "({} ? 32'd1 : 32'd0)",
+                            prop_expr(p, j, by_leaf, leaf_at)?
+                        ));
+                    }
+                    let sum = format!("({})", terms.join(" + "));
+                    format!(
+                        "(({} >= 32'd{}) && ({} <= 32'd{}))",
+                        sum, lo, sum, hi
+                    )
+                }
+            }
             Prop::NonConsecutive(p, count, bound) => {
                 if end < d || end > d + *bound as i64 {
                     "1'b0".to_string()
@@ -1475,9 +1521,11 @@ pub fn emit_monitor(
                     SysFn::IsUnknown => format!("$isunknown({cur})"),
                 }
             }
-            Prop::GotoUnbounded(..) => {
+            Prop::GotoUnbounded(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..) => {
                 return Err(
-                    "monitor: unbounded goto [->n] is liveness with no finite window (refused by name; native SVA emission or ranking discharge prove_goto_ranked in crate::ltl)"
+                    "monitor: unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi] is liveness with no finite window (refused by name; native SVA emission or ranking discharge prove_goto_ranked in crate::ltl; cycle-bounded form spells [->n within bound])"
                         .to_string(),
                 )
             }
@@ -2045,6 +2093,8 @@ pub fn emit_monitor(
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => {
                 return Err(
                     "monitor: liveness property has no finite window (refused by name)"
@@ -2731,6 +2781,47 @@ fn sva_seq_end_formula(
                 )
             }
         }
+        Prop::GotoRange(p, lo, hi) => {
+            if end < d {
+                "1'b0".to_string()
+            } else {
+                let mut terms = Vec::new();
+                for j in d..end {
+                    terms.push(format!(
+                        "({} ? 32'd1 : 32'd0)",
+                        prop_at(p, j, window, by_leaf, kind)?
+                    ));
+                }
+                let sum = if terms.is_empty() {
+                    "32'd0".to_string()
+                } else {
+                    format!("({})", terms.join(" + "))
+                };
+                format!(
+                    "({} && ({} >= 32'd{}) && ({} <= 32'd{}))",
+                    prop_at(p, end, window, by_leaf, kind)?,
+                    sum,
+                    lo - 1,
+                    sum,
+                    hi - 1
+                )
+            }
+        }
+        Prop::NonConsecutiveRange(p, lo, hi) => {
+            if end < d {
+                "1'b0".to_string()
+            } else {
+                let mut terms = Vec::new();
+                for j in d..=end {
+                    terms.push(format!(
+                        "({} ? 32'd1 : 32'd0)",
+                        prop_at(p, j, window, by_leaf, kind)?
+                    ));
+                }
+                let sum = format!("({})", terms.join(" + "));
+                format!("(({} >= 32'd{}) && ({} <= 32'd{}))", sum, lo, sum, hi)
+            }
+        }
         Prop::NonConsecutive(p, count, bound) => {
             if end < d || end > d + *bound as i64 {
                 "1'b0".to_string()
@@ -2990,7 +3081,27 @@ fn sva_translate(
                 Some(x) => SvaForm::Seq(format!("({x} [->{count}])")),
                 None => {
                     return Err(
-                        "native SVA: unbounded goto [->n] operand is not a boolean expression (named refusal; SVA goto repetition takes a boolean operand -- bound it as [->n:bound] for the deciding-cycle expansion)"
+                        "native SVA: unbounded goto [->n] operand is not a boolean expression (named refusal; SVA goto repetition takes a boolean operand -- cycle-bounded form spells [->n within bound] for the deciding-cycle expansion)"
+                            .to_string(),
+                    )
+                }
+            }
+        }
+        Prop::GotoRange(p, lo, hi) | Prop::NonConsecutiveRange(p, lo, hi) => {
+            if let Some(e) = prop.breadth_error() {
+                return Err(format!("native SVA: {e}"));
+            }
+            // Native IEEE spelling: occurrence range.
+            let arrow = if matches!(prop, Prop::GotoRange(..)) {
+                "->"
+            } else {
+                "="
+            };
+            match sva_bool_expr(p, by_leaf)? {
+                Some(x) => SvaForm::Seq(format!("({x} [{arrow}{lo}:{hi}])")),
+                None => {
+                    return Err(
+                        "native SVA: occurrence-range repetition [->lo:hi]/[=lo:hi] operand is not a boolean expression (named refusal; SVA repetition takes a boolean operand -- cycle-bounded form spells [->n within bound])"
                             .to_string(),
                     )
                 }
@@ -3093,8 +3204,10 @@ pub fn emit_native_sva(
             | Prop::StrongAlways(p)
             | Prop::Past(p)
             | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
             | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
@@ -3173,7 +3286,9 @@ pub fn emit_native_sva(
             | Prop::StrongEventually(p)
             | Prop::StrongAlways(p)
             | Prop::Past(p)
+            | Prop::GotoRange(p, ..)
             | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
             | Prop::Triggered(p) => contains_deciding_expansion(p, by_leaf),
             Prop::And(v) | Prop::Or(v) => {
                 v.iter().any(|p| contains_deciding_expansion(p, by_leaf))

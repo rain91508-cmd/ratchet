@@ -62,7 +62,7 @@ let props = ratchet::sva! {
     weak: assert property (@(posedge clk) busy until done);
     g2: assert property (@(posedge clk) grant[->2:4]);
     g3: assert property (@(posedge clk) req |-> grant[->2]);
-    th: assert property (@(posedge clk) busy throughout grant[->2:4]);
+    th: assert property (@(posedge clk) busy throughout grant[->2 within 4]);
     resp2: assert property (@(posedge clk) disable iff (reset) req |-> ##[1:4] grant);
 };
 ```
@@ -101,13 +101,15 @@ let sys = ratchet::sva! {
     arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
 };
 ```
-SVA breadth (bounded): goto `a[->2:4]` (match ends at the
-2nd `a` within 4 cycles), non-consecutive `a[=2:4]` (may
-end after the 2nd `a`, before a 3rd), `seq intersect seq`
+SVA breadth (bounded): cycle-bounded goto
+`a[->2 within 4]` (match ends at the 2nd `a` within 4
+cycles; Ratchet spelling), non-consecutive
+`a[=2 within 4]` (may end after the 2nd `a`, before a
+3rd), `seq intersect seq`
 (common match end), `e throughout seq` (`e` on every match
 cycle), `inner within outer`, `first_match(seq)` (earliest
-end only). Combinators: `goto(p, n, bound)`,
-`nonconsecutive(p, n, bound)`, `intersect(a, b)`,
+end only). Combinators: `goto(p, n, bound)` / `goto_within(p, n, bound)`,
+`nonconsecutive(p, n, bound)` / `nonconsecutive_within(p, n, bound)`, `intersect(a, b)`,
 `throughout(e, seq)`, `within(a, b)`, `first_match(seq)`.
 Count 0, bound > 64, liveness/property-form sequence
 operands, and temporal `throughout` expressions refuse by
@@ -117,6 +119,20 @@ expands bounded breadth to the deciding-cycle `$past`
 formula (variable-length `intersect`, needed to cap a
 goto end idiomatically, is Verilator-unsupported,
 checked), truth-exact at attempt+window.
+
+IEEE occurrence-range goto `a[->2:4]` (combinator
+`goto_range(p, lo, hi)`) ends at the 2nd, 3rd, or 4th
+`a` whenever they come; non-consecutive `a[=2:4]`
+(`nonconsecutive_range(p, lo, hi)`) may end on any cycle
+whose `a` count so far is 2..=4. The colon form is the
+IEEE count range, never a cycle bound (the cycle-bounded
+form spells `[->n within bound]`, above). Ranges are
+liveness like unbounded goto: three-valued evaluator,
+monitor RTL / SMT refuse by name, native SVA spells
+`[->lo:hi]` / `[=lo:hi]` natively over a boolean
+operand, ranking discharge via `prove_goto_ranked` at
+count `lo`. Empty range, lo 0, and hi > 64 refuse by
+name.
 
 Unbounded goto `a[->2]` / `a[->2:$]` (combinator
 `goto_unbounded(p, n)`) is liveness: the match ends at
@@ -131,9 +147,9 @@ pending attempt does not fail at `$finish` — an SVA
 sequence property is weak, matching the evaluator,
 while the ranking discharge proves the match ends).
 Unbounded non-consecutive `[=n]`/`[=n:$]` still refuses
-by name naming the bounded spelling, as do
+by name naming the range spelling, as do
 `intersect`/`throughout`/`within`/`first_match`/
-`.triggered` over an unbounded-goto operand (they need
+`.triggered` over an unbounded/range operand (they need
 a bounded match end).
 
 SVA tail: `$isunknown(x)` (any bit X/Z, IEEE 1800) and
@@ -149,7 +165,7 @@ those routes; monitor RTL and native SVA spell
 witness X). Combinator `isunknown(x)`; non-leaf
 arguments refuse by name. `.triggered` spellings:
 `handshake.triggered` (named sequence), `(a ##1
-b).triggered`, `a[->2:4].triggered`,
+b).triggered`, `a[->2 within 4].triggered`,
 `first_match(seq).triggered`, combinator
 `triggered(seq)`. Attempts before cycle `window(seq)`
 are undecided (pre-trace match starts may end there);
@@ -168,7 +184,7 @@ let tail = ratchet::sva! {
     sequence handshake; req ##1 grant; endsequence
     done: cover property (@(posedge clk) handshake.triggered);
     known: assert property (@(posedge clk) !$isunknown(count));
-    arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+    arb2: assert property (@(posedge clk) grant[->2 within 4].triggered |-> busy);
 };
 ```
 

@@ -42,9 +42,14 @@
 //!     window); discharge is by ranking function
 //!     (`crate::ltl`) or native SVA emission to an external
 //!     formal tool.
-//! SVA breadth (2026-12-25): bounded goto `p[->n:bound]` /
-//! non-consecutive `p[=n:bound]` repetition (combinators
-//! `goto(p, n, bound)` / `nonconsecutive(p, n, bound)`),
+//! SVA breadth (2026-12-25): cycle-bounded goto
+//! `p[->n within bound]` /
+//! non-consecutive `p[=n within bound]` repetition
+//! (combinators `goto(p, n, bound)` /
+//! `nonconsecutive(p, n, bound)`; Ratchet spellings --
+//! IEEE `[->m:n]` / `[=m:n]` are occurrence ranges,
+//! `GotoRange` / `NonConsecutiveRange`, liveness like
+//! unbounded goto, fixed 2026-12-27),
 //! `intersect`, `throughout`, `within`, `first_match`.
 //! Sequence operands carry match-end sets: goto ends at
 //! the n-th occurrence, non-consecutive may end after it
@@ -296,20 +301,32 @@ pub enum Prop {
     /// Sampled-value system function over a census leaf:
     /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`.
     SysFn(SysFn, String),
-    /// Bounded goto repetition `p[->count:bound]`: match
-    /// ends at the count-th cycle where p holds, within
-    /// `bound` cycles of the attempt.
+    /// Cycle-bounded goto repetition
+    /// `p[->count within bound]` (Ratchet spelling, NOT
+    /// IEEE `[->count:bound]`): match ends at the
+    /// count-th cycle where p holds, within `bound`
+    /// cycles of the attempt.
     Goto(Box<Prop>, u32, u32),
+    /// IEEE occurrence-range goto `p[->lo:hi]`: match
+    /// ends at the lo-th through hi-th cycle where p
+    /// holds, whenever they come. Liveness -- no finite
+    /// decision window (2026-12-27 divergence fix).
+    GotoRange(Box<Prop>, u32, u32),
     /// Unbounded goto repetition `p[->count]` (also
     /// spelled `p[->count:$]`): match ends at the
     /// count-th cycle where p holds, with no bound.
     /// Liveness -- no finite decision window.
     GotoUnbounded(Box<Prop>, u32),
-    /// Bounded non-consecutive repetition
-    /// `p[=count:bound]`: match may end at or after the
-    /// count-th p cycle (before any further p), within
-    /// `bound` cycles.
+    /// Cycle-bounded non-consecutive repetition
+    /// `p[=count within bound]` (Ratchet spelling, NOT
+    /// IEEE `[=count:bound]`): match may end at or after
+    /// the count-th p cycle (before any further p),
+    /// within `bound` cycles.
     NonConsecutive(Box<Prop>, u32, u32),
+    /// IEEE occurrence-range non-consecutive
+    /// `p[=lo:hi]`: match may end on any cycle where
+    /// the p count so far is in lo..=hi. Liveness.
+    NonConsecutiveRange(Box<Prop>, u32, u32),
     /// `a intersect b`: both sequences match from the
     /// attempt cycle and end on a common cycle.
     Intersect(Box<Prop>, Box<Prop>),
@@ -390,8 +407,10 @@ impl Prop {
             | Prop::StrongAlways(p)
             | Prop::Past(p)
             | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
             | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
@@ -435,6 +454,8 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => None,
             Prop::Past(p) => p.window(),
             Prop::Goto(p, _, bound) | Prop::NonConsecutive(p, _, bound) => {
@@ -468,8 +489,10 @@ impl Prop {
                 | Prop::Triggered(inner) => seq_ok(inner),
                 Prop::Until(a, b, _) => seq_ok(a) && seq_ok(b),
                 Prop::Goto(inner, ..)
+                | Prop::GotoRange(inner, ..)
                 | Prop::GotoUnbounded(inner, ..)
-                | Prop::NonConsecutive(inner, ..) => seq_ok(inner),
+                | Prop::NonConsecutive(inner, ..)
+                | Prop::NonConsecutiveRange(inner, ..) => seq_ok(inner),
                 Prop::Intersect(a, b) | Prop::Within(a, b) => seq_ok(a) && seq_ok(b),
                 Prop::Throughout(e, seq) => {
                     e.window() == Some(0) && !e.is_liveness() && seq_ok(seq)
@@ -480,9 +503,9 @@ impl Prop {
         match self {
             Prop::Goto(p, count, bound) | Prop::NonConsecutive(p, count, bound) => {
                 let kind = if matches!(self, Prop::Goto(..)) {
-                    "goto [->n:bound]"
+                    "goto [->n within bound]"
                 } else {
-                    "non-consecutive [=n:bound]"
+                    "non-consecutive [=n within bound]"
                 };
                 if *count == 0 {
                     return Some(format!(
@@ -497,6 +520,34 @@ impl Prop {
                 if *count > bound + 1 {
                     return Some(format!(
                         "{kind} count {count} cannot occur within bound {bound} (named refusal)"
+                    ));
+                }
+                if p.is_liveness() || p.window().is_none() || !seq_ok(p) {
+                    return Some(format!(
+                        "{kind} operand is not a bounded sequence (named refusal)"
+                    ));
+                }
+                p.breadth_error()
+            }
+            Prop::GotoRange(p, lo, hi) | Prop::NonConsecutiveRange(p, lo, hi) => {
+                let kind = if matches!(self, Prop::GotoRange(..)) {
+                    "goto range [->lo:hi]"
+                } else {
+                    "non-consecutive range [=lo:hi]"
+                };
+                if *lo == 0 {
+                    return Some(format!(
+                        "{kind} repetition count 0 (named refusal; lo >= 1)"
+                    ));
+                }
+                if hi < lo {
+                    return Some(format!(
+                        "{kind} empty occurrence range lo {lo} > hi {hi} (named refusal)"
+                    ));
+                }
+                if *hi > 64 {
+                    return Some(format!(
+                        "{kind} hi {hi} exceeds the named cap 64 (refused by name)"
                     ));
                 }
                 if p.is_liveness() || p.window().is_none() || !seq_ok(p) {
@@ -629,6 +680,8 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => true,
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
@@ -669,8 +722,10 @@ impl Prop {
             | Prop::StrongAlways(p)
             | Prop::Past(p)
             | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
             | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p) => p.contains_disable(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_disable()),
@@ -700,8 +755,10 @@ impl Prop {
             | Prop::StrongAlways(p)
             | Prop::Past(p)
             | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
             | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p) => p.contains_always(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_always()),
@@ -960,8 +1017,10 @@ impl Prop {
                 None // a held to trace end; forever unconfirmed
             }
             Prop::Goto(..)
+            | Prop::GotoRange(..)
             | Prop::GotoUnbounded(..)
             | Prop::NonConsecutive(..)
+            | Prop::NonConsecutiveRange(..)
             | Prop::Intersect(..)
             | Prop::Throughout(..)
             | Prop::Within(..)
@@ -1198,6 +1257,40 @@ impl Prop {
                         }
                         Some(false) => {}
                         None => unknown = true,
+                    }
+                }
+                let undecided = ends.is_empty() || unknown;
+                (ends, undecided)
+            }
+            Prop::GotoRange(p, lo, hi)
+            | Prop::NonConsecutiveRange(p, lo, hi) => {
+                // IEEE occurrence range: goto ends at the
+                // lo..=hi-th occurrence cycles;
+                // non-consecutive may end on any cycle
+                // whose occurrence count so far is in
+                // lo..=hi. No cycle bound: scan to trace
+                // end; no end yet (or an undecided operand
+                // cycle) is undecided, never false.
+                let goto = matches!(self, Prop::GotoRange(..));
+                let mut ends = BTreeSet::new();
+                let mut seen = 0u32;
+                let mut unknown = false;
+                for tt in t..rows.len() {
+                    match p.eval(rows, tt) {
+                        Some(true) => {
+                            seen += 1;
+                            if goto && (*lo..=*hi).contains(&seen) && !unknown {
+                                ends.insert(tt);
+                            }
+                            if seen > *hi {
+                                break;
+                            }
+                        }
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                    if !goto && (*lo..=*hi).contains(&seen) && !unknown {
+                        ends.insert(tt);
                     }
                 }
                 let undecided = ends.is_empty() || unknown;
@@ -1480,6 +1573,27 @@ impl Prop {
                         p.eval(rows, end),
                         count_eq(p, rows, start, end, count - 1),
                     ])
+                }
+            }
+            Prop::GotoRange(p, lo, hi) => {
+                if end < start {
+                    Some(false)
+                } else {
+                    // p at end and lo-1..=hi-1 before it.
+                    let before: Vec<Option<bool>> = (*lo..=*hi)
+                        .map(|k| count_eq(p, rows, start, end, k - 1))
+                        .collect();
+                    and3(&[p.eval(rows, end), or3(&before)])
+                }
+            }
+            Prop::NonConsecutiveRange(p, lo, hi) => {
+                if end < start {
+                    Some(false)
+                } else {
+                    let counts: Vec<Option<bool>> = (*lo..=*hi)
+                        .map(|k| count_eq(p, rows, start, end + 1, k))
+                        .collect();
+                    or3(&counts)
                 }
             }
             Prop::Intersect(a, b) => and3(&[
@@ -1822,9 +1936,11 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => {
                 return Err(
-                    "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                    "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
                         .to_string(),
                 )
             }
@@ -2409,6 +2525,37 @@ impl Prop {
                     Expr::eq(sum, Expr::int(*count as i128 - 1)),
                 ])
             }
+            Prop::GotoRange(p, lo, hi) => {
+                // Fixed end is finite: p at end and
+                // lo-1..=hi-1 occurrences before it.
+                let mut sum = Expr::int(0);
+                for j in 0..offset {
+                    let occ = p.compile_inner(ts, t + j as usize, depth)?;
+                    sum = Expr::add(
+                        sum,
+                        Expr::ite(occ, Expr::int(1), Expr::int(0)),
+                    );
+                }
+                Expr::and(vec![
+                    p.compile_inner(ts, t + offset as usize, depth)?,
+                    Expr::sge(sum.clone(), Expr::int(*lo as i128 - 1)),
+                    Expr::sle(sum, Expr::int(*hi as i128 - 1)),
+                ])
+            }
+            Prop::NonConsecutiveRange(p, lo, hi) => {
+                let mut sum = Expr::int(0);
+                for j in 0..=offset {
+                    let occ = p.compile_inner(ts, t + j as usize, depth)?;
+                    sum = Expr::add(
+                        sum,
+                        Expr::ite(occ, Expr::int(1), Expr::int(0)),
+                    );
+                }
+                Expr::and(vec![
+                    Expr::sge(sum.clone(), Expr::int(*lo as i128)),
+                    Expr::sle(sum, Expr::int(*hi as i128)),
+                ])
+            }
             Prop::NonConsecutive(p, count, bound) => {
                 if offset > *bound {
                     Expr::Bool(false)
@@ -2882,12 +3029,14 @@ impl Prop {
                         .to_string(),
                 )
             }
-            Prop::GotoUnbounded(..) => {
+            Prop::GotoUnbounded(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..) => {
                 if let Some(e) = self.breadth_error() {
                     return Err(e);
                 }
                 return Err(
-                    "unbounded goto [->n] is liveness with no finite monitor/SMT window (refused by name; discharge by ranking function prove_goto_ranked in crate::ltl or native SVA emission to an external formal tool)"
+                    "unbounded goto [->n] / occurrence-range [->lo:hi] / [=lo:hi] is liveness with no finite monitor/SMT window (refused by name; discharge by ranking function prove_goto_ranked in crate::ltl or native SVA emission to an external formal tool; cycle-bounded form spells [->n within bound])"
                         .to_string(),
                 );
             }
@@ -3199,11 +3348,26 @@ fn parse_prop_inner(
                     };
                     Ok(Prop::SysFn(kind, leaf))
                 }
-                "goto" | "nonconsecutive" | "non_consecutive" => {
+                "goto_range" | "nonconsecutive_range" => {
+                    let p = prop_arg(0)?;
+                    let lo = int_arg(1)?;
+                    let hi = int_arg(2)?;
+                    let prop = if fname == "goto_range" {
+                        Prop::GotoRange(p, lo, hi)
+                    } else {
+                        Prop::NonConsecutiveRange(p, lo, hi)
+                    };
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "goto" | "goto_within" | "nonconsecutive" | "non_consecutive"
+                | "nonconsecutive_within" => {
                     let p = prop_arg(0)?;
                     let count = int_arg(1)?;
                     let bound = int_arg(2)?;
-                    let prop = if fname == "goto" {
+                    let prop = if fname.starts_with("goto") {
                         Prop::Goto(p, count, bound)
                     } else {
                         Prop::NonConsecutive(p, count, bound)

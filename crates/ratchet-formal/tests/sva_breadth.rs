@@ -39,7 +39,7 @@ fn binding(leaf: &str) -> BoundLeaf {
 
 #[test]
 fn breadth_evaluator_match_ends() {
-    // a at cycles 1 and 3: goto[->2:4] ends exactly at 3.
+    // a at cycles 1 and 3: goto[->2 within 4] ends exactly at 3.
     let trace = rows(&[
         &[("a", 0), ("b", 1), ("c", 1)],
         &[("a", 1), ("b", 1), ("c", 1)],
@@ -95,7 +95,7 @@ fn breadth_evaluator_match_ends() {
     );
     assert_eq!(thr2.eval(&trace, 0), Some(true));
 
-    // Within: a[->1:2] inside ##[2:4] b? Outer ends where b
+    // Within: a[->1 within 2] inside ##[2:4] b? Outer ends where b
     // true at 2 (b=1) -> inner a at 1 within [0,2]: true.
     let within = Prop::Within(
         Box::new(Prop::Goto(Box::new(leaf("a")), 1, 2)),
@@ -164,11 +164,11 @@ fn breadth_surface_and_refusals() {
     // sva! SVA spellings.
     let props = ratchet::sva! {
         census(a, b, c);
-        g: assert property (@(posedge clk) a[->2:4]);
-        n: assert property (@(posedge clk) a[=2:4]);
-        i: assert property (@(posedge clk) a[->2:4] intersect ##[1:3] b);
-        t: assert property (@(posedge clk) b throughout a[->2:4]);
-        w: assert property (@(posedge clk) a[->1:2] within ##[2:4] b);
+        g: assert property (@(posedge clk) a[->2 within 4]);
+        n: assert property (@(posedge clk) a[=2 within 4]);
+        i: assert property (@(posedge clk) a[->2 within 4] intersect ##[1:3] b);
+        t: assert property (@(posedge clk) b throughout a[->2 within 4]);
+        w: assert property (@(posedge clk) a[->1 within 2] within ##[2:4] b);
         f: cover property (@(posedge clk) first_match(##[0:4] a));
     };
     assert_eq!(props.len(), 6);
@@ -188,11 +188,11 @@ fn breadth_surface_and_refusals() {
     for (text, needle) in [
         (
             "census(a); assert property (@(posedge clk) a[=2]);",
-            "[=n:bound]",
+            "[=n:n]",
         ),
         (
             "census(a); assert property (@(posedge clk) a[=2:$]);",
-            "[=n:bound]",
+            "[=n:n]",
         ),
     ] {
         let err = ratchet_derive::expand_sva(text.parse().unwrap())

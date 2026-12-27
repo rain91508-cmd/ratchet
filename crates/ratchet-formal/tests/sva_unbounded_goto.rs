@@ -89,7 +89,7 @@ fn unbounded_goto_evaluator() {
     assert_eq!(
         Prop::Goto(Box::new(leaf("a")), 2, 2).eval(&trace, 0),
         Some(false),
-        "bounded [->2:2] false; unbounded [->2] true at 3"
+        "cycle-bounded [->2 within 2] false; unbounded [->2] true at 3"
     );
     // Response form: req |-> a[->2] discharged for the
     // req at 0, pending for the req at 4.
