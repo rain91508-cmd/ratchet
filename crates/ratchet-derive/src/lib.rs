@@ -9711,18 +9711,20 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
     let (sv_impl_generics, sv_ty_generics, sv_where_clause) =
         sv_generics.split_for_impl();
     let name_str = name.to_string();
+    // Compact form (array helpers + probe macro in
+    // ratchet::sv): the vec!/.to_string()/block-per-field
+    // form cost ~2 s of the Nova cl_types stub crate build
+    // (211 impls, 1,285 fields). Values identical.
     let sv_layout_body: TokenStream2 = match &input.data {
         syn::Data::Struct(data) => {
             let fields = fields_of(&data.fields);
             let parts: Vec<TokenStream2> = fields
                 .iter()
                 .map(|(seg, ty, _, _)| {
-                    quote!((#seg.to_string(), { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#ty>::new().__cl_layout()? }))
+                    quote!((#seg, ::ratchet::__cl_layout_probe!(#ty)?))
                 })
                 .collect();
-            quote!(::std::option::Option::Some(
-                ::ratchet::TypeLayout::struct_of(#name_str, vec![#(#parts),*])
-            ))
+            quote!(::ratchet::sv::struct_layout(#name_str, [#(#parts),*]))
         }
         syn::Data::Enum(data) => {
             let parts: Vec<TokenStream2> = data
@@ -9732,39 +9734,39 @@ pub fn expand_trace_derive(input: &syn::DeriveInput) -> syn::Result<TokenStream2
                     let vname = v.ident.to_string();
                     let fields = fields_of(&v.fields);
                     if fields.is_empty() {
-                        quote!((#vname.to_string(), ::std::option::Option::None))
+                        quote!((#vname, ::std::option::Option::None))
                     } else if fields.len() == 1 {
                         let ty = &fields[0].1;
-                        quote!((#vname.to_string(), ::std::option::Option::Some(
-                            { use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#ty>::new().__cl_layout()? }
+                        quote!((#vname, ::std::option::Option::Some(
+                            ::ratchet::__cl_layout_probe!(#ty)?
                         )))
                     } else {
                         let tys: Vec<&Type> =
                             fields.iter().map(|f| &f.1).collect();
                         let elems: Vec<TokenStream2> = tys
                             .iter()
-                            .map(|ty| quote!({ use ::ratchet::sv::LayoutDispatch as _; ::ratchet::sv::LayoutProbe::<#ty>::new().__cl_layout()? }))
+                            .map(|ty| quote!(::ratchet::__cl_layout_probe!(#ty)?))
                             .collect();
-                        quote!((#vname.to_string(), ::std::option::Option::Some(
-                            ::ratchet::TypeLayout::tuple_of(vec![#(#elems),*])
+                        quote!((#vname, ::std::option::Option::Some(
+                            ::ratchet::sv::tuple_layout([#(#elems),*])
                         )))
                     }
                 })
                 .collect();
-            quote!(::std::option::Option::Some(
-                ::ratchet::TypeLayout::enum_of(#name_str, vec![#(#parts),*])
-            ))
+            quote!(::ratchet::sv::enum_layout(#name_str, [#(#parts),*]))
         }
         syn::Data::Union(_) => quote!(::std::option::Option::None),
     };
 
     Ok(quote!(
         impl #sv_impl_generics ::ratchet::SvLayout for #name #sv_ty_generics #sv_where_clause {
+            #[inline]
             fn sv_layout() -> ::std::option::Option<::ratchet::TypeLayout> {
                 #sv_layout_body
             }
         }
         impl #impl_generics ::ratchet::TraceValue for #name #ty_generics #where_clause {
+            #[inline]
             fn trace_describe(
                 path: &mut ::std::vec::Vec<::std::string::String>,
                 out: &mut ::std::vec::Vec<::ratchet::TraceSignalDef>,

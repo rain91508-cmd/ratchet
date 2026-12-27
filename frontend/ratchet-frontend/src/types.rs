@@ -954,7 +954,8 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &FastMap<String, i128>) -> Resul
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => i
-                .base10_parse::<i128>()
+                .base10_parse::<u128>()
+                .map(|v| v as i128)
                 .map_err(|e| format!("bad int literal {}: {e}", quote::quote!(#i))),
             syn::Lit::Bool(b) => Ok(if b.value { 1 } else { 0 }),
             _ => Err("expected integer literal".to_string()),
