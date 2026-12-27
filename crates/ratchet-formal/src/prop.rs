@@ -126,6 +126,28 @@
 //! is the concrete action execution over a trace;
 //! `NamedProp::first_violation` is kind-aware
 //! (restrict/cover never violate in simulation).
+//! Expression breadth (2026-12-27 syntax audit): SV
+//! bitwise `& | ^ ~`, reduction `&x |x ^x ~&x ~|x ~^x`,
+//! shifts `<< >> >>>` (`<<<` = `<<`), ternary `c ? a : b`,
+//! bit/part/indexed-part selects `x[i]`, `x[hi:lo]`,
+//! `x[i +: w]`, `x[i -: w]`, and sized/unsized based
+//! literals `4'b1010`, `8'hff`, `4'sb1111`, `'b1010`
+//! in arithmetic predicates, at SV precedence (equality
+//! binds tighter than `&`, unlike Rust). Bare `x[3]` stays
+//! the const family index; a bit select spells `x[3:3]`,
+//! `x[i]`, or `(x)[3]`. Width boundary, named: property
+//! arithmetic is mathematical (no leaf-width truncation)
+//! except the width-carrying forms (sized literal, select,
+//! cast/`Typed`); bare `~x` and reduction `&x`/`~&x` need
+//! the leaf width the trace rows do not carry, so the
+//! evaluator is undecided for them unmasked (exact under
+//! `& const`, a select, or a cast; `&x`/`~&x` always
+//! undecided) while SMT/monitor/
+//! native are exact at the bound width -- the same shape
+//! as the `$isunknown` boundary. A signed sized literal
+//! compared against a leaf-width-dependent side is
+//! likewise evaluator-undecided. Concatenation, `inside`,
+//! and case/wildcard equality stay refused by name.
 //! Refused loudly: unbounded delay ranges, unbounded
 //! non-consecutive repetition, and unknown combinators
 //! are parse errors, never dropped.
@@ -162,6 +184,24 @@ pub enum PropExpr {
     /// resizes). Bool leaf counts 0/1; Int-sorted leaves
     /// refuse by name in SMT compilation (no width).
     CountOnes(String),
+    /// Sized/unsized based literal `4'b1010` / `'b1010`:
+    /// (sign-interpreted value, width, signed). The value
+    /// is truncated to the width at parse (IEEE), then
+    /// sign-interpreted when `signed`.
+    SizedConst(i128, u32, bool),
+    /// Bitwise not `~x` (Rust surface `!x`).
+    BitNot(Box<PropExpr>),
+    /// Reduction operator: `&x` / `|x` / `^x` / `~&x` /
+    /// `~|x` / `~^x`, result 0/1.
+    Reduce(&'static str, Box<PropExpr>),
+    /// Ternary `c ? a : b`; the condition is a boolean
+    /// (window-0) property, branches are expressions.
+    Ternary(Box<Prop>, Box<PropExpr>, Box<PropExpr>),
+    /// Select: bits `[lo + width - 1 : lo]` of the base.
+    /// Part select `x[hi:lo]` is lo=const, width=hi-lo+1;
+    /// bit select `x[i]` width 1; indexed part select
+    /// `x[i +: w]` lo=i, `x[i -: w]` lo=i-w+1.
+    Select(Box<PropExpr>, Box<PropExpr>, u32),
     /// `$past(expr, n)`: arithmetic expression sampled
     /// n cycles before the evaluation cycle. This is
     /// the lowering of a sequence/property local
@@ -178,8 +218,20 @@ impl PropExpr {
             PropExpr::Leaf(name) => {
                 out.insert(name.clone());
             }
-            PropExpr::Const(_) => {}
-            PropExpr::Neg(e) | PropExpr::Typed(e, ..) => e.leaves(out),
+            PropExpr::Const(_) | PropExpr::SizedConst(..) => {}
+            PropExpr::Neg(e)
+            | PropExpr::Typed(e, ..)
+            | PropExpr::BitNot(e)
+            | PropExpr::Reduce(_, e) => e.leaves(out),
+            PropExpr::Ternary(c, a, b) => {
+                c.leaves(out);
+                a.leaves(out);
+                b.leaves(out);
+            }
+            PropExpr::Select(base, lo, _) => {
+                base.leaves(out);
+                lo.leaves(out);
+            }
             PropExpr::CountOnes(name) => {
                 out.insert(name.clone());
             }
@@ -226,10 +278,105 @@ impl PropExpr {
                 let v = *row.get(name)?;
                 Some(Self::wrap(v.count_ones() as i128, ctx))
             }
+            PropExpr::SizedConst(v, w, signed) => {
+                let own = Self::wrap(*v, Some((*signed, *w)));
+                Some(Self::wrap(own, ctx))
+            }
+            PropExpr::BitNot(e) => {
+                // Width boundary (module doc): without a
+                // width context the leaf width is unknown
+                // to the evaluator; undecided, never a
+                // wrong pass. Masked/select/cast forms
+                // supply the width and are exact.
+                let (_, w) = ctx?;
+                let x = e.eval(row, ctx)?;
+                Some(Self::wrap(!x, Some((false, w))))
+            }
+            PropExpr::Reduce(op, e) => {
+                let v = match *op {
+                    // Width-independent reductions.
+                    "|" => (e.eval(row, None)? != 0) as i128,
+                    "~|" => (e.eval(row, None)? == 0) as i128,
+                    "^" => (e.eval(row, None)?.count_ones() % 2) as i128,
+                    "~^" => (e.eval(row, None)?.count_ones() % 2 == 0) as i128,
+                    // & / ~& need the operand width, which
+                    // no evaluator context carries (a cast
+                    // width is the result width, not the
+                    // operand's): undecided, exact on the
+                    // bound routes.
+                    "&" | "~&" => return None,
+                    _ => unreachable!(),
+                };
+                Some(Self::wrap(v, ctx))
+            }
+            PropExpr::Ternary(c, a, b) => {
+                // Condition is window-0 (breadth-checked);
+                // evaluate it on this row alone.
+                let rows = [row.clone()];
+                match c.eval(&rows, 0)? {
+                    true => a.eval(row, ctx),
+                    false => b.eval(row, ctx),
+                }
+            }
+            PropExpr::Select(base, lo, width) => {
+                let lo_v = lo.eval(row, None)?;
+                if *width == 0 || *width > 128 {
+                    return None;
+                }
+                // A const lo bounds the bits the base must
+                // supply, so a width-needing base (~x)
+                // evaluates exactly under that context.
+                let base_ctx = match &**lo {
+                    PropExpr::Const(_) | PropExpr::SizedConst(..) => {
+                        Some((false, (lo_v as u32).saturating_add(*width)))
+                    }
+                    _ => ctx,
+                };
+                let x = base.eval(row, base_ctx)? as u128;
+                // Indexed part select below bit 0: the
+                // out-of-range low bits read as zero.
+                let shifted = if lo_v >= 128 {
+                    0
+                } else if lo_v < 0 {
+                    if lo_v <= -128 {
+                        0
+                    } else {
+                        x << (-lo_v)
+                    }
+                } else {
+                    x >> lo_v
+                };
+                let mask = if *width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << width) - 1
+                };
+                Some(Self::wrap((shifted & mask) as i128, ctx))
+            }
             // History needs the trace; eval_hist handles
             // it. A bare row has no past: undecided.
             PropExpr::Past(_, _) => None,
             PropExpr::Bin(op, a, b) => {
+                // (~x & const) is exact without the leaf
+                // width: the mask bounds the result bits.
+                if *op == "&" {
+                    let masked = |not_side: &PropExpr,
+                                  mask_side: &PropExpr|
+                     -> Option<i128> {
+                        if let PropExpr::BitNot(inner) = not_side {
+                            if let Some(m) = mask_side.eval(row, None) {
+                                if m >= 0 {
+                                    let x = inner.eval(row, None)?;
+                                    return Some(Self::wrap(!x & m, ctx));
+                                }
+                            }
+                        }
+                        None
+                    };
+                    if let Some(v) = masked(a, b).or_else(|| masked(b, a)) {
+                        return Some(v);
+                    }
+                }
                 let x = a.eval(row, ctx)?;
                 let y = b.eval(row, ctx)?;
                 let v = match *op {
@@ -247,6 +394,46 @@ impl PropExpr {
                             return None;
                         }
                         x.wrapping_rem(y)
+                    }
+                    "&" => x & y,
+                    "|" => x | y,
+                    "^" => x ^ y,
+                    "<<" => {
+                        if !(0..128).contains(&y) {
+                            0
+                        } else {
+                            x.wrapping_shl(y as u32)
+                        }
+                    }
+                    ">>" => {
+                        if !(0..128).contains(&y) {
+                            0
+                        } else if x < 0 && ctx.is_none() {
+                            // Unsigned reading: shift the
+                            // two's-complement bits.
+                            ((x as u128) >> y) as i128
+                        } else {
+                            x.wrapping_shr(y as u32)
+                        }
+                    }
+                    ">>>" => {
+                        // Arithmetic only under a signed
+                        // context / signed sized operand;
+                        // otherwise the SV logical reading.
+                        let signed = ctx.map(|(s, _)| s).unwrap_or(false)
+                            || matches!(&**a, PropExpr::SizedConst(_, _, true))
+                            || matches!(&**a, PropExpr::Typed(_, true, _));
+                        if !(0..128).contains(&y) {
+                            if signed && x < 0 {
+                                -1
+                            } else {
+                                0
+                            }
+                        } else if signed {
+                            x.wrapping_shr(y as u32)
+                        } else {
+                            ((x as u128) >> y) as i128
+                        }
                     }
                     _ => unreachable!(),
                 };
@@ -279,6 +466,9 @@ impl PropExpr {
                 e.eval_hist(rows, t, Some((*signed, *w)))
             }
             PropExpr::Bin(op, a, b) => {
+                if self.past_depth() == 0 {
+                    return self.eval(rows.get(t)?, ctx);
+                }
                 let x = a.eval_hist(rows, t, ctx)?;
                 let y = b.eval_hist(rows, t, ctx)?;
                 let v = match *op {
@@ -297,9 +487,101 @@ impl PropExpr {
                         }
                         x.wrapping_rem(y)
                     }
+                    "&" => x & y,
+                    "|" => x | y,
+                    "^" => x ^ y,
+                    "<<" => {
+                        if (0..128).contains(&y) {
+                            x.wrapping_shl(y as u32)
+                        } else {
+                            0
+                        }
+                    }
+                    ">>" => {
+                        if (0..128).contains(&y) {
+                            ((x as u128) >> y) as i128
+                        } else {
+                            0
+                        }
+                    }
+                    ">>>" => {
+                        if (0..128).contains(&y) {
+                            if matches!(
+                                &**a,
+                                PropExpr::SizedConst(_, _, true)
+                            ) || ctx.map(|(s, _)| s).unwrap_or(false)
+                            {
+                                x.wrapping_shr(y as u32)
+                            } else {
+                                ((x as u128) >> y) as i128
+                            }
+                        } else if x < 0
+                            && (matches!(
+                                &**a,
+                                PropExpr::SizedConst(_, _, true)
+                            ) || ctx.map(|(s, _)| s).unwrap_or(false))
+                        {
+                            -1
+                        } else {
+                            0
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 Some(Self::wrap(v, ctx))
+            }
+            PropExpr::BitNot(e) => {
+                let (_, w) = ctx?;
+                let x = e.eval_hist(rows, t, ctx)?;
+                Some(Self::wrap(!x, Some((false, w))))
+            }
+            PropExpr::Reduce(op, e) => {
+                let v = match *op {
+                    "|" => (e.eval_hist(rows, t, None)? != 0) as i128,
+                    "~|" => (e.eval_hist(rows, t, None)? == 0) as i128,
+                    "^" => {
+                        (e.eval_hist(rows, t, None)?.count_ones() % 2)
+                            as i128
+                    }
+                    "~^" => {
+                        (e.eval_hist(rows, t, None)?.count_ones() % 2
+                            == 0) as i128
+                    }
+                    "&" | "~&" => return None,
+                    _ => unreachable!(),
+                };
+                Some(Self::wrap(v, ctx))
+            }
+            PropExpr::Ternary(c, a, b) => match c.eval(rows, t)? {
+                true => a.eval_hist(rows, t, ctx),
+                false => b.eval_hist(rows, t, ctx),
+            },
+            PropExpr::Select(base, lo, width) => {
+                if self.past_depth() == 0 {
+                    return self.eval(rows.get(t)?, ctx);
+                }
+                let lo_v = lo.eval_hist(rows, t, None)?;
+                if *width == 0 || *width > 128 {
+                    return None;
+                }
+                let x = base.eval_hist(rows, t, ctx)? as u128;
+                let shifted = if lo_v >= 128 {
+                    0
+                } else if lo_v < 0 {
+                    if lo_v <= -128 {
+                        0
+                    } else {
+                        x << (-lo_v)
+                    }
+                } else {
+                    x >> lo_v
+                };
+                let mask = if *width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << width) - 1
+                };
+                Some(Self::wrap((shifted & mask) as i128, ctx))
             }
             _ => self.eval(rows.get(t)?, ctx),
         }
@@ -308,8 +590,17 @@ impl PropExpr {
     pub fn past_depth(&self) -> u32 {
         match self {
             PropExpr::Past(e, n) => n + e.past_depth(),
-            PropExpr::Neg(e) | PropExpr::Typed(e, ..) => e.past_depth(),
+            PropExpr::Neg(e)
+            | PropExpr::Typed(e, ..)
+            | PropExpr::BitNot(e)
+            | PropExpr::Reduce(_, e) => e.past_depth(),
             PropExpr::Bin(_, a, b) => a.past_depth().max(b.past_depth()),
+            PropExpr::Ternary(_, a, b) => {
+                a.past_depth().max(b.past_depth())
+            }
+            PropExpr::Select(base, lo, _) => {
+                base.past_depth().max(lo.past_depth())
+            }
             _ => 0,
         }
     }
@@ -895,7 +1186,15 @@ impl Prop {
                         PropExpr::Bin(op, a, b) => {
                             matches!(*op, "/" | "%") || has_div(a) || has_div(b)
                         }
-                        PropExpr::Neg(x) | PropExpr::Typed(x, ..) | PropExpr::Past(x, _) => has_div(x),
+                        PropExpr::Neg(x)
+                        | PropExpr::Typed(x, ..)
+                        | PropExpr::BitNot(x)
+                        | PropExpr::Reduce(_, x)
+                        | PropExpr::Past(x, _) => has_div(x),
+                        PropExpr::Ternary(_, a, b) => has_div(a) || has_div(b),
+                        PropExpr::Select(base, lo, _) => {
+                            has_div(base) || has_div(lo)
+                        }
                         _ => false,
                     }
                 }
@@ -923,7 +1222,47 @@ impl Prop {
                 default.as_ref().and_then(|q| q.breadth_error())
             }
             Prop::NextTime(_, _, p) => p.breadth_error(),
-            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => None,
+            Prop::ArithCmp { lhs, rhs, .. } => {
+                fn expr_error(e: &PropExpr) -> Option<String> {
+                    match e {
+                        PropExpr::Ternary(c, a, b) => {
+                            if c.window() != Some(0)
+                                || c.is_liveness()
+                                || c.contains_disable()
+                                || matches!(c.as_ref(), Prop::SysFn(..))
+                                || matches!(c.as_ref(), Prop::Past(_))
+                                || matches!(c.as_ref(), Prop::Triggered(_))
+                            {
+                                return Some(
+                                    "ternary ?: condition is not a boolean expression (named refusal; temporal/liveness/sampled-value condition)"
+                                        .into(),
+                                );
+                            }
+                            c.breadth_error()
+                                .or_else(|| expr_error(a))
+                                .or_else(|| expr_error(b))
+                        }
+                        PropExpr::Select(base, lo, width) => {
+                            if *width == 0 || *width > 128 {
+                                return Some(format!(
+                                    "select width {width} outside 1..=128 (named refusal)"
+                                ));
+                            }
+                            expr_error(base).or_else(|| expr_error(lo))
+                        }
+                        PropExpr::Bin(_, a, b) => {
+                            expr_error(a).or_else(|| expr_error(b))
+                        }
+                        PropExpr::Neg(x)
+                        | PropExpr::Typed(x, ..)
+                        | PropExpr::BitNot(x)
+                        | PropExpr::Reduce(_, x) => expr_error(x),
+                        _ => None,
+                    }
+                }
+                expr_error(lhs).or_else(|| expr_error(rhs))
+            }
+            Prop::Leaf { .. } | Prop::SysFn(..) => None,
         }
     }
 
@@ -1108,6 +1447,25 @@ impl Prop {
                 })
             }
             Prop::ArithCmp { lhs, op, rhs } => {
+                // Signed sized literal against a
+                // leaf-width-dependent side: the bound
+                // width decides sign extension, which
+                // trace rows do not carry (module doc).
+                fn signed_sized(e: &PropExpr) -> bool {
+                    matches!(e, PropExpr::SizedConst(_, _, true))
+                }
+                fn width_known(e: &PropExpr) -> bool {
+                    sv_const_fold(e).is_some()
+                        || matches!(
+                            e,
+                            PropExpr::Typed(..) | PropExpr::Select(..)
+                        )
+                }
+                if (signed_sized(lhs) && !width_known(rhs))
+                    || (signed_sized(rhs) && !width_known(lhs))
+                {
+                    return None;
+                }
                 let x = lhs.eval_hist(rows, t, None)?;
                 let y = rhs.eval_hist(rows, t, None)?;
                 Some(match *op {
@@ -3325,8 +3683,31 @@ impl Prop {
             ts: &TransitionSystem,
             t: usize,
             ctx: Option<(bool, u32)>,
+            depth: usize,
         ) -> Result<(Expr, Option<(bool, u32)>), String> {
             use crate::smt::Sort;
+            // Bool-sorted leaf as a 1-bit BV (bitwise ops
+            // over boolean leaves: req & grant).
+            fn bool_to_bv(e: Expr) -> Expr {
+                if e.sort() == Sort::Bool {
+                    Expr::ite(e, Expr::bv(1, 1), Expr::bv(0, 1))
+                } else {
+                    e
+                }
+            }
+            // A signed sized literal sign-extends to the
+            // sibling width; the generic literal resize in
+            // coerce_pair would zero-extend its bits.
+            fn adjust_sized(e: Expr, ast: &PropExpr, sibling: &Expr) -> Expr {
+                if let PropExpr::SizedConst(v, w, true) = ast {
+                    if let Sort::Bv(sw) = sibling.sort() {
+                        if sw > *w {
+                            return Expr::bv(*v as u128, sw);
+                        }
+                    }
+                }
+                e
+            }
             match e {
                 PropExpr::Leaf(name) => {
                     let expr = ts
@@ -3339,14 +3720,26 @@ impl Prop {
                     Ok((expr, ctx))
                 }
                 PropExpr::Const(v) => {
-                    let expr = match ctx {
-                        Some((_, w)) => Expr::bv(*v as u128, w),
-                        None => Expr::bv(*v as u128, 64),
+                    // A mathematical constant, not a sized
+                    // literal: wrapped non-literal so width
+                    // coercion extends the sibling instead
+                    // of resizing the constant down to a
+                    // leaf width (count == 20 on a 4-bit
+                    // leaf is false, not count == 4).
+                    let w = ctx.map(|(_, w)| w).unwrap_or(64);
+                    let mask = if w >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << w) - 1
                     };
+                    let expr = Expr::bvand(
+                        Expr::bv(*v as u128, w),
+                        Expr::bv(mask, w),
+                    );
                     Ok((expr, ctx))
                 }
                 PropExpr::Neg(inner) => {
-                    let (expr, c) = compile_arith(inner, ts, t, ctx)?;
+                    let (expr, c) = compile_arith(inner, ts, t, ctx, depth)?;
                     let expr = match expr.sort() {
                         Sort::Int => Expr::sub(Expr::int(0), expr),
                         Sort::Bv(_) => Expr::BvNeg(Box::new(expr)),
@@ -3360,7 +3753,22 @@ impl Prop {
                     Ok((expr, c))
                 }
                 PropExpr::Typed(inner, signed, w) => {
-                    compile_arith(inner, ts, t, Some((*signed, *w)))
+                    let (expr, _) =
+                        compile_arith(inner, ts, t, Some((*signed, *w)), depth)?;
+                    let expr = match expr.sort() {
+                        Sort::Bv(xw) if xw > *w => {
+                            Expr::Extract(Box::new(expr), w - 1, 0)
+                        }
+                        Sort::Bv(xw) if xw < *w => {
+                            if *signed {
+                                expr.sext(*w)
+                            } else {
+                                expr.zext(*w)
+                            }
+                        }
+                        _ => expr,
+                    };
+                    Ok((expr, Some((*signed, *w))))
                 }
                 PropExpr::CountOnes(name) => {
                     let expr = ts
@@ -3405,24 +3813,259 @@ impl Prop {
                     };
                     Ok((sum, ctx.or(Some((false, rw)))))
                 }
+                PropExpr::SizedConst(v, w, signed) => {
+                    let width = match ctx {
+                        Some((_, cw)) if cw > *w && *signed => cw,
+                        _ => *w,
+                    };
+                    Ok((
+                        Expr::bv(*v as u128, width),
+                        ctx.or(Some((*signed, *w))),
+                    ))
+                }
+                PropExpr::BitNot(inner) => {
+                    let (expr, c) = compile_arith(inner, ts, t, ctx, depth)?;
+                    let expr = match expr.sort() {
+                        Sort::Bool => bool_to_bv(expr.not()),
+                        Sort::Bv(_) => Expr::BvNot(Box::new(expr)),
+                        Sort::Int => {
+                            return Err(
+                                "bitwise ~ on an Int-sorted leaf has no width (named refusal; bit operations need a Bool/BV leaf)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    Ok((expr, c))
+                }
+                PropExpr::Reduce(op, inner) => {
+                    let (expr, _) = compile_arith(inner, ts, t, None, depth)?;
+                    let bit = match expr.sort() {
+                        Sort::Bool => match *op {
+                            "&" | "|" | "^" => expr,
+                            "~&" | "~|" | "~^" => expr.not(),
+                            _ => unreachable!(),
+                        },
+                        Sort::Bv(w) => {
+                            let all_ones = Expr::bv(
+                                if w >= 128 {
+                                    u128::MAX
+                                } else {
+                                    (1u128 << w) - 1
+                                },
+                                w,
+                            );
+                            match *op {
+                                "&" => Expr::eq(expr, all_ones),
+                                "~&" => Expr::eq(expr, all_ones).not(),
+                                "|" => {
+                                    Expr::eq(expr, Expr::bv(0, w)).not()
+                                }
+                                "~|" => Expr::eq(expr, Expr::bv(0, w)),
+                                "^" | "~^" => {
+                                    let mut parity = Expr::Bool(false);
+                                    for k in 0..w {
+                                        let b = Expr::Extract(
+                                            Box::new(expr.clone()),
+                                            k,
+                                            k,
+                                        );
+                                        let is_one = Expr::eq(
+                                            b,
+                                            Expr::bv(1, 1),
+                                        );
+                                        parity = Expr::ite(
+                                            is_one,
+                                            parity.clone().not(),
+                                            parity,
+                                        );
+                                    }
+                                    if *op == "^" {
+                                        parity
+                                    } else {
+                                        parity.not()
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        Sort::Int => {
+                            return Err(format!(
+                                "reduction {op} on an Int-sorted leaf has no width (named refusal; bit operations need a Bool/BV leaf)"
+                            ))
+                        }
+                    };
+                    Ok((bool_to_bv(bit), ctx.or(Some((false, 1)))))
+                }
+                PropExpr::Ternary(c, a, b) => {
+                    if let Some(err) = c.breadth_error() {
+                        return Err(err);
+                    }
+                    let cond = c.compile_inner(ts, t, depth)?;
+                    let (x, cx) = compile_arith(a, ts, t, ctx, depth)?;
+                    let (y, cy) = compile_arith(b, ts, t, ctx, depth)?;
+                    let x = adjust_sized(bool_to_bv(x), a, &y);
+                    let y = adjust_sized(bool_to_bv(y), b, &x);
+                    // Widen branches so a mathematical
+                    // constant branch is not resized down
+                    // to a leaf width by ite coercion.
+                    let widen = |e: Expr, signed: bool| match e.sort() {
+                        Sort::Bv(w) if w < 128 => {
+                            if signed {
+                                e.sext(128)
+                            } else {
+                                e.zext(128)
+                            }
+                        }
+                        _ => e,
+                    };
+                    let x = widen(
+                        x,
+                        cx.map(|(s, _)| s).unwrap_or(false),
+                    );
+                    let y = widen(
+                        y,
+                        cy.map(|(s, _)| s).unwrap_or(false),
+                    );
+                    if x.sort() == Sort::Int || y.sort() == Sort::Int {
+                        return Err(
+                            "ternary ?: branch is Int-sorted (named refusal; branches need Bool/BV leaves)"
+                                .to_string(),
+                        );
+                    }
+                    let signed = cx.map(|(s, _)| s).unwrap_or(false)
+                        && cy.map(|(s, _)| s).unwrap_or(false);
+                    Ok((
+                        Expr::ite(cond, x, y),
+                        ctx.or(Some((signed, 1))),
+                    ))
+                }
+                PropExpr::Select(base, lo, width) => {
+                    if *width == 0 || *width > 128 {
+                        return Err(format!(
+                            "select width {width} outside 1..=128 (named refusal)"
+                        ));
+                    }
+                    let (x, _) = compile_arith(base, ts, t, None, depth)?;
+                    let (lo_e, _) = compile_arith(lo, ts, t, None, depth)?;
+                    let x = bool_to_bv(x);
+                    let lo_e = bool_to_bv(lo_e);
+                    let (xw, low) = match (x.sort(), lo_e.sort()) {
+                        (Sort::Bv(xw), Sort::Bv(low)) => (xw, low),
+                        _ => {
+                            return Err(
+                                "select on an Int-sorted leaf/index has no width (named refusal; selects need Bool/BV leaves)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    let result_w = (*width).max(xw).max(low);
+                    let x = if xw < result_w {
+                        x.zext(result_w)
+                    } else {
+                        x
+                    };
+                    let lo_e = if low < result_w {
+                        lo_e.zext(result_w)
+                    } else {
+                        lo_e
+                    };
+                    let mask = if *width >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << width) - 1
+                    };
+                    let shifted = Expr::ite(
+                        Expr::slt(lo_e.clone(), Expr::bv(0, result_w)),
+                        Expr::shl(
+                            x.clone(),
+                            Expr::sub(Expr::bv(0, result_w), lo_e.clone()),
+                        ),
+                        Expr::lshr(x, lo_e),
+                    );
+                    let masked =
+                        Expr::bvand(shifted, Expr::bv(mask, result_w));
+                    let expr = if result_w > *width {
+                        Expr::Extract(Box::new(masked), width - 1, 0)
+                    } else {
+                        masked
+                    };
+                    Ok((expr, ctx.or(Some((false, *width)))))
+                }
                 PropExpr::Past(inner, n) => {
                     let back = t.checked_sub(*n as usize).ok_or_else(|| {
                         format!(
                             "$past(expr, {n}) at attempt cycle {t} has no history (named refusal)"
                         )
                     })?;
-                    compile_arith(inner, ts, back, ctx)
+                    compile_arith(inner, ts, back, ctx, depth)
                 }
                 PropExpr::Bin(op, a, b) => {
-                    let (x, cx) = compile_arith(a, ts, t, ctx)?;
-                    let (y, cy) = compile_arith(b, ts, t, ctx)?;
+                    let (x, cx) = compile_arith(a, ts, t, ctx, depth)?;
+                    let (y, cy) = compile_arith(b, ts, t, ctx, depth)?;
                     let signed = cx.map(|(s, _)| s).unwrap_or(false)
                         || cy.map(|(s, _)| s).unwrap_or(false)
                         || ctx.map(|(s, _)| s).unwrap_or(false);
+                    let bitwise = matches!(*op, "&" | "|" | "^");
+                    let shift = matches!(*op, "<<" | ">>" | ">>>");
+                    let (x, y) = if bitwise {
+                        (bool_to_bv(x), bool_to_bv(y))
+                    } else {
+                        (x, y)
+                    };
+                    let x = adjust_sized(x, a, &y);
+                    let y = adjust_sized(y, b, &x);
                     if x.sort() == Sort::Bool || y.sort() == Sort::Bool {
                         return Err(
                             "bool leaf in property arithmetic (named refusal)".to_string()
                         );
+                    }
+                    // Mathematical arithmetic: widen both
+                    // operands (128, or the cast width) so
+                    // leaf-width truncation never leaks
+                    // into add/shift/bitwise results; the
+                    // width-carrying forms are sized
+                    // literals, selects, and casts.
+                    let (x, y) = match (x.sort(), y.sort()) {
+                        (Sort::Bv(wx), Sort::Bv(wy)) => {
+                            let target = ctx
+                                .map(|(_, w)| w)
+                                .unwrap_or(128)
+                                .max(wx)
+                                .max(wy);
+                            let widen = |e: Expr,
+                                         w: u32,
+                                         signed: bool| {
+                                if w < target {
+                                    if signed {
+                                        e.sext(target)
+                                    } else {
+                                        e.zext(target)
+                                    }
+                                } else {
+                                    e
+                                }
+                            };
+                            (
+                                widen(
+                                    x,
+                                    wx,
+                                    cx.map(|(s, _)| s).unwrap_or(false),
+                                ),
+                                widen(
+                                    y,
+                                    wy,
+                                    cy.map(|(s, _)| s).unwrap_or(false),
+                                ),
+                            )
+                        }
+                        _ => (x, y),
+                    };
+                    if (bitwise || shift)
+                        && (x.sort() == Sort::Int || y.sort() == Sort::Int)
+                    {
+                        return Err(format!(
+                            "bitwise/shift `{op}` on an Int-sorted leaf has no width (named refusal; bit operations need Bool/BV leaves)"
+                        ));
                     }
                     let expr = match *op {
                         "+" => Expr::add(x, y),
@@ -3430,6 +4073,18 @@ impl Prop {
                         "*" => Expr::mul(x, y),
                         "/" => Expr::div_trunc(x, y, signed),
                         "%" => Expr::rem_trunc(x, y, signed),
+                        "&" => Expr::bvand(x, y),
+                        "|" => Expr::bvor(x, y),
+                        "^" => Expr::bvxor(x, y),
+                        "<<" => Expr::shl(x, y),
+                        ">>" => Expr::lshr(x, y),
+                        ">>>" => {
+                            if signed {
+                                Expr::ashr(x, y)
+                            } else {
+                                Expr::lshr(x, y)
+                            }
+                        }
                         _ => unreachable!(),
                     };
                     Ok((expr, ctx.or(cx).or(cy)))
@@ -3439,8 +4094,30 @@ impl Prop {
         Ok(match self {
             Prop::Leaf { name, op, value } => leaf_expr(name, op, *value, t),
             Prop::ArithCmp { lhs, op, rhs } => {
-                let (x, cx) = compile_arith(lhs, ts, t, None)?;
-                let (y, cy) = compile_arith(rhs, ts, t, None)?;
+                let (x, cx) = compile_arith(lhs, ts, t, None, depth)?;
+                let (y, cy) = compile_arith(rhs, ts, t, None, depth)?;
+                // Signed sized literal sign-extends to the
+                // sibling width (see adjust_sized).
+                let x = if let PropExpr::SizedConst(v, w, true) = lhs {
+                    match y.sort() {
+                        crate::smt::Sort::Bv(sw) if sw > *w => {
+                            Expr::bv(*v as u128, sw)
+                        }
+                        _ => x,
+                    }
+                } else {
+                    x
+                };
+                let y = if let PropExpr::SizedConst(v, w, true) = rhs {
+                    match x.sort() {
+                        crate::smt::Sort::Bv(sw) if sw > *w => {
+                            Expr::bv(*v as u128, sw)
+                        }
+                        _ => y,
+                    }
+                } else {
+                    y
+                };
                 let signed = cx.map(|(s, _)| s).unwrap_or(false)
                     || cy.map(|(s, _)| s).unwrap_or(false);
                 // Bool leaves compare as booleans only under
@@ -3932,6 +4609,16 @@ fn parse_prop_inner(
                     "arithmetic expression in property predicate must be inside a comparison (named refusal)"
                         .to_string(),
                 ),
+                BitAnd(_) | BitOr(_) | BitXor(_) | Shl(_) | Shr(_) => {
+                    // Bare bitwise/shift expression as a
+                    // boolean: nonzero, SV reading.
+                    let lhs = parse_prop_expr(e, specs, spec_stack, guards)?;
+                    Ok(Prop::ArithCmp {
+                        lhs,
+                        op: "!=",
+                        rhs: PropExpr::Const(0),
+                    })
+                }
                 _other => Err("binary op in property".to_string()),
             }
         }
@@ -4845,12 +5532,1307 @@ fn expand_prop_quantifier(
     })
 }
 
+/// SV-flavoured expression parser for arithmetic
+/// predicates (2026-12-27 expression breadth): bitwise /
+/// reduction / shift / ternary / selects / sized literals
+/// at IEEE 1800 precedence (equality binds tighter than
+/// `&`; `count & 1 == 1` is `count & (1 == 1)`), which
+/// the Rust-shaped syn parser cannot spell. `parse_prop_str`
+/// routes here only when the text carries an SV-only
+/// marker; older forms keep the syn path unchanged.
+#[derive(Clone, Debug, PartialEq)]
+enum SvTok {
+    Ident(String),
+    Int(i128),
+    Sized(i128, u32, bool),
+    Punct(&'static str),
+}
+
+fn sv_based_literal(
+    width: Option<i128>,
+    rest: &[char],
+    i: &mut usize,
+) -> Result<SvTok, String> {
+    // rest[*i] is just past the '\''.
+    while rest.get(*i).is_some_and(|c| c.is_whitespace()) {
+        *i += 1;
+    }
+    let mut signed = false;
+    if rest.get(*i) == Some(&'s') || rest.get(*i) == Some(&'S') {
+        signed = true;
+        *i += 1;
+    }
+    let base = match rest.get(*i) {
+        Some('b') | Some('B') => 2u32,
+        Some('o') | Some('O') => 8,
+        Some('d') | Some('D') => 10,
+        Some('h') | Some('H') => 16,
+        _ => {
+            return Err(
+                "based literal or cast (use a sized based literal like 4'b1010; named refusal)"
+                    .to_string(),
+            )
+        }
+    };
+    *i += 1;
+    let start = *i;
+    while *i < rest.len()
+        && (rest[*i].is_ascii_alphanumeric() || rest[*i] == '_' || rest[*i] == '?')
+    {
+        *i += 1;
+    }
+    let digits: String = rest[start..*i].iter().collect();
+    if digits.is_empty() {
+        return Err("sized based literal with no digits (named refusal)".into());
+    }
+    if digits
+        .chars()
+        .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
+    {
+        return Err(format!(
+            "sized based literal `{digits}` with x/z digits (4-state; named refusal)"
+        ));
+    }
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    let value = u128::from_str_radix(&clean, base).map_err(|_| {
+        format!("sized based literal digit outside its base in `{digits}` (named refusal)")
+    })?;
+    let width = match width {
+        Some(w) => {
+            if !(1..=128).contains(&w) {
+                return Err(format!(
+                    "sized based literal width {w} outside 1..=128 (named refusal)"
+                ));
+            }
+            w as u32
+        }
+        None => 32,
+    };
+    let mask = if width >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
+    };
+    let bits = value & mask;
+    let value = if signed && width < 128 && bits >= (1u128 << (width - 1)) {
+        bits as i128 - (1i128 << width)
+    } else {
+        bits as i128
+    };
+    Ok(SvTok::Sized(value, width, signed))
+}
+
+fn sv_lex(text: &str) -> Result<Vec<SvTok>, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' || c == '$' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            toks.push(SvTok::Ident(chars[start..i].iter().collect()));
+            continue;
+        }
+        if c.is_ascii_digit() {
+            // Rust-style radix literal (extension, syn path
+            // spelling): 0x / 0b / 0o.
+            if c == '0'
+                && matches!(chars.get(i + 1), Some('x' | 'X' | 'b' | 'B' | 'o' | 'O'))
+                && chars.get(i + 2) != Some(&'\'')
+            {
+                let base = match chars[i + 1] {
+                    'x' | 'X' => 16,
+                    'b' | 'B' => 2,
+                    _ => 8,
+                };
+                i += 2;
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
+                {
+                    i += 1;
+                }
+                let digits: String = chars[start..i]
+                    .iter()
+                    .filter(|c| **c != '_')
+                    .collect();
+                let v = i128::from_str_radix(&digits, base).map_err(|_| {
+                    format!("bad integer literal `{digits}` (named refusal)")
+                })?;
+                toks.push(SvTok::Int(v));
+                continue;
+            }
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                i += 1;
+            }
+            let digits: String = chars[start..i]
+                .iter()
+                .filter(|c| **c != '_')
+                .collect();
+            // Token-stream text spaces the pieces out
+            // (`4 ' b0010`); whitespace is insignificant.
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'\'') {
+                let width: i128 = digits.parse().map_err(|_| {
+                    "bad sized based literal width (named refusal)".to_string()
+                })?;
+                i = j + 1;
+                toks.push(sv_based_literal(Some(width), &chars, &mut i)?);
+                continue;
+            }
+            // Rust integer suffix (4u32) is stripped, as in
+            // the syn path.
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
+            {
+                i += 1;
+            }
+            let v: i128 = digits
+                .parse()
+                .map_err(|_| format!("bad integer literal `{digits}` (named refusal)"))?;
+            toks.push(SvTok::Int(v));
+            continue;
+        }
+        if c == '\'' {
+            i += 1;
+            if matches!(chars.get(i), Some('0') | Some('1'))
+                && !matches!(chars.get(i + 1), Some(ch) if ch.is_ascii_alphanumeric())
+            {
+                return Err(
+                    "unbased unsized literal '0/'1 (width is context-filled in IEEE; spell a sized literal; named refusal)"
+                        .to_string(),
+                );
+            }
+            toks.push(sv_based_literal(None, &chars, &mut i)?);
+            continue;
+        }
+        let rest: String = chars[i..].iter().take(3).collect();
+        let (tok, len): (&'static str, usize) = if rest.starts_with("===") {
+            return Err("case equality === operator (4-state; use ==; named refusal)".into());
+        } else if rest.starts_with("!==") {
+            return Err("case inequality !== operator (4-state; use !=; named refusal)".into());
+        } else if rest.starts_with("==?") {
+            return Err("wildcard equality ==? operator (4-state; use ==; named refusal)".into());
+        } else if rest.starts_with("!=?") {
+            return Err("wildcard inequality !=? operator (4-state; use !=; named refusal)".into());
+        } else if rest.starts_with(">>>") {
+            (">>>", 3)
+        } else if rest.starts_with("<<<") {
+            ("<<", 3)
+        } else if rest.starts_with("&&") {
+            ("&&", 2)
+        } else if rest.starts_with("||") {
+            ("||", 2)
+        } else if rest.starts_with("==") {
+            ("==", 2)
+        } else if rest.starts_with("!=") {
+            ("!=", 2)
+        } else if rest.starts_with("<=") {
+            ("<=", 2)
+        } else if rest.starts_with(">=") {
+            (">=", 2)
+        } else if rest.starts_with("<<") {
+            ("<<", 2)
+        } else if rest.starts_with(">>") {
+            (">>", 2)
+        } else if rest.starts_with("->") {
+            ("->", 2)
+        } else if rest.starts_with("~&") {
+            ("~&", 2)
+        } else if rest.starts_with("~|") {
+            ("~|", 2)
+        } else if rest.starts_with("~^") {
+            ("~^", 2)
+        } else if rest.starts_with("+:") {
+            ("+:", 2)
+        } else if rest.starts_with("-:") {
+            ("-:", 2)
+        } else {
+            match c {
+                '+' => ("+", 1),
+                '-' => ("-", 1),
+                '*' => ("*", 1),
+                '/' => ("/", 1),
+                '%' => ("%", 1),
+                '&' => ("&", 1),
+                '|' => ("|", 1),
+                '^' => ("^", 1),
+                '~' => ("~", 1),
+                '!' => ("!", 1),
+                '<' => ("<", 1),
+                '>' => (">", 1),
+                '=' => ("=", 1),
+                '?' => ("?", 1),
+                ':' => (":", 1),
+                ';' => (";", 1),
+                ',' => (",", 1),
+                '.' => (".", 1),
+                '(' => ("(", 1),
+                ')' => (")", 1),
+                '[' => ("[", 1),
+                ']' => ("]", 1),
+                '{' => ("{", 1),
+                '}' => ("}", 1),
+                '#' => {
+                    return Err(
+                        "temporal ## delay in an arithmetic predicate (named refusal)"
+                            .into(),
+                    )
+                }
+                '@' => {
+                    return Err(
+                        "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only; named refusal)"
+                            .into(),
+                    )
+                }
+                '"' => return Err("string literal (named refusal)".into()),
+                _ => {
+                    return Err(format!(
+                        "character `{c}` in arithmetic predicate (named refusal)"
+                    ))
+                }
+            }
+        };
+        toks.push(SvTok::Punct(tok));
+        i += len;
+    }
+    Ok(toks)
+}
+
+enum SvVal {
+    Prop(Prop),
+    Expr(PropExpr),
+}
+
+impl SvVal {
+    fn into_prop(self) -> Prop {
+        match self {
+            SvVal::Prop(p) => p,
+            SvVal::Expr(PropExpr::Leaf(name)) => Prop::leaf(&name),
+            SvVal::Expr(PropExpr::Const(v)) => {
+                if v != 0 {
+                    Prop::And(vec![])
+                } else {
+                    Prop::Or(vec![])
+                }
+            }
+            SvVal::Expr(PropExpr::SizedConst(v, _, _)) => {
+                if v != 0 {
+                    Prop::And(vec![])
+                } else {
+                    Prop::Or(vec![])
+                }
+            }
+            SvVal::Expr(e) => Prop::ArithCmp {
+                lhs: e,
+                op: "!=",
+                rhs: PropExpr::Const(0),
+            },
+        }
+    }
+    fn into_expr(self) -> PropExpr {
+        match self {
+            SvVal::Expr(e) => e,
+            SvVal::Prop(p) => match &p {
+                Prop::And(v) if v.is_empty() => PropExpr::Const(1),
+                Prop::Or(v) if v.is_empty() => PropExpr::Const(0),
+                _ => PropExpr::Ternary(
+                    Box::new(p),
+                    Box::new(PropExpr::Const(1)),
+                    Box::new(PropExpr::Const(0)),
+                ),
+            },
+        }
+    }
+}
+
+fn sv_const_fold(e: &PropExpr) -> Option<i128> {
+    match e {
+        PropExpr::Const(v) => Some(*v),
+        PropExpr::SizedConst(v, _, _) => Some(*v),
+        PropExpr::Neg(x) => sv_const_fold(x).map(|v| -v),
+        PropExpr::Bin(op, a, b) => {
+            let (x, y) = (sv_const_fold(a)?, sv_const_fold(b)?);
+            Some(match *op {
+                "+" => x.wrapping_add(y),
+                "-" => x.wrapping_sub(y),
+                "*" => x.wrapping_mul(y),
+                "&" => x & y,
+                "|" => x | y,
+                "^" => x ^ y,
+                "<<" if (0..128).contains(&y) => x.wrapping_shl(y as u32),
+                ">>" if (0..128).contains(&y) => ((x as u128) >> y) as i128,
+                ">>>" if (0..128).contains(&y) => {
+                    if matches!(&**a, PropExpr::SizedConst(_, _, true)) {
+                        x.wrapping_shr(y as u32)
+                    } else {
+                        ((x as u128) >> y) as i128
+                    }
+                }
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn subst_prop_expr(
+    e: &PropExpr,
+    subst: &BTreeMap<String, PropExpr>,
+) -> PropExpr {
+    match e {
+        PropExpr::Leaf(name) => subst
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| e.clone()),
+        PropExpr::Bin(op, a, b) => PropExpr::Bin(
+            op,
+            Box::new(subst_prop_expr(a, subst)),
+            Box::new(subst_prop_expr(b, subst)),
+        ),
+        PropExpr::Neg(x) => {
+            PropExpr::Neg(Box::new(subst_prop_expr(x, subst)))
+        }
+        PropExpr::Typed(x, s, w) => {
+            PropExpr::Typed(Box::new(subst_prop_expr(x, subst)), *s, *w)
+        }
+        PropExpr::BitNot(x) => {
+            PropExpr::BitNot(Box::new(subst_prop_expr(x, subst)))
+        }
+        PropExpr::Reduce(op, x) => {
+            PropExpr::Reduce(op, Box::new(subst_prop_expr(x, subst)))
+        }
+        PropExpr::Ternary(c, a, b) => PropExpr::Ternary(
+            Box::new(subst_prop(c, subst)),
+            Box::new(subst_prop_expr(a, subst)),
+            Box::new(subst_prop_expr(b, subst)),
+        ),
+        PropExpr::Select(base, lo, w) => PropExpr::Select(
+            Box::new(subst_prop_expr(base, subst)),
+            Box::new(subst_prop_expr(lo, subst)),
+            *w,
+        ),
+        _ => e.clone(),
+    }
+}
+
+fn subst_prop(p: &Prop, subst: &BTreeMap<String, PropExpr>) -> Prop {
+    match p {
+        Prop::Leaf { name, op, value } => match subst.get(name) {
+            Some(arg) => Prop::ArithCmp {
+                lhs: arg.clone(),
+                op,
+                rhs: PropExpr::Const(*value),
+            },
+            None => p.clone(),
+        },
+        Prop::ArithCmp { lhs, op, rhs } => Prop::ArithCmp {
+            lhs: subst_prop_expr(lhs, subst),
+            op,
+            rhs: subst_prop_expr(rhs, subst),
+        },
+        Prop::Not(a) => Prop::Not(Box::new(subst_prop(a, subst))),
+        Prop::And(v) => {
+            Prop::And(v.iter().map(|p| subst_prop(p, subst)).collect())
+        }
+        Prop::Or(v) => {
+            Prop::Or(v.iter().map(|p| subst_prop(p, subst)).collect())
+        }
+        Prop::Implies(a, b) => Prop::Implies(
+            Box::new(subst_prop(a, subst)),
+            Box::new(subst_prop(b, subst)),
+        ),
+        Prop::Iff(a, b) => Prop::Iff(
+            Box::new(subst_prop(a, subst)),
+            Box::new(subst_prop(b, subst)),
+        ),
+        Prop::If(c, a, b) => Prop::If(
+            Box::new(subst_prop(c, subst)),
+            Box::new(subst_prop(a, subst)),
+            b.as_ref().map(|b| Box::new(subst_prop(b, subst))),
+        ),
+        _ => p.clone(),
+    }
+}
+
+struct SvExprParser<'a> {
+    toks: Vec<SvTok>,
+    pos: usize,
+    specs: &'a SpecRegistry,
+    spec_stack: Vec<String>,
+    div_denoms: Vec<PropExpr>,
+}
+
+impl SvExprParser<'_> {
+    fn peek(&self) -> Option<&SvTok> {
+        self.toks.get(self.pos)
+    }
+    fn peek_punct(&self, p: &str) -> bool {
+        matches!(self.peek(), Some(SvTok::Punct(q)) if *q == p)
+    }
+    fn eat_punct(&mut self, p: &str) -> bool {
+        if self.peek_punct(p) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_punct(&mut self, p: &str, what: &str) -> Result<(), String> {
+        if self.eat_punct(p) {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected `{p}` in {what}, got {:?} (named refusal)",
+                self.peek()
+            ))
+        }
+    }
+    fn peek_ident(&self) -> Option<&str> {
+        match self.peek() {
+            Some(SvTok::Ident(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn parse_top(&mut self) -> Result<Prop, String> {
+        let v = self.parse_implies()?;
+        if self.pos != self.toks.len() {
+            if self.peek_ident() == Some("inside") {
+                return Err(
+                    "inside set-membership operator (use comparison chains; named refusal)"
+                        .into(),
+                );
+            }
+            return Err(format!(
+                "trailing tokens in arithmetic predicate: {:?} (named refusal)",
+                self.peek()
+            ));
+        }
+        let prop = v.into_prop();
+        self.check_div_guards(&prop)?;
+        Ok(prop)
+    }
+
+    fn check_div_guards(&self, prop: &Prop) -> Result<(), String> {
+        if self.div_denoms.is_empty() {
+            return Ok(());
+        }
+        fn test_denom(p: &Prop, nonzero: bool) -> Option<PropExpr> {
+            match p {
+                Prop::Not(inner) => test_denom(inner, !nonzero),
+                Prop::Leaf { name, op, value } => {
+                    let denom = PropExpr::Leaf(name.clone());
+                    match (*op, *value, nonzero) {
+                        ("!=", 0, true) | ("==", 0, false) => Some(denom),
+                        (">", 0, true) | (">=", 1, true) => Some(denom),
+                        _ => None,
+                    }
+                }
+                Prop::ArithCmp { lhs, op, rhs } => {
+                    let (denom, c) = match (sv_const_fold(lhs), sv_const_fold(rhs)) {
+                        (Some(c), None) => (rhs.clone(), c),
+                        (None, Some(c)) => (lhs.clone(), c),
+                        _ => return None,
+                    };
+                    match (*op, c, nonzero) {
+                        ("!=", 0, true) | ("==", 0, false) => Some(denom),
+                        (">", 0, true) | (">=", 1, true)
+                            if sv_const_fold(rhs).is_some() =>
+                        {
+                            Some(denom)
+                        }
+                        ("<", 0, true) | ("<=", 1, true)
+                            if sv_const_fold(lhs).is_some() =>
+                        {
+                            Some(denom)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        fn collect(p: &Prop, out: &mut Vec<PropExpr>) {
+            match p {
+                Prop::And(v) => {
+                    for child in v {
+                        if let Some(d) = test_denom(child, true) {
+                            if !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                        collect(child, out);
+                    }
+                }
+                Prop::Or(v) => {
+                    for child in v {
+                        if let Some(d) = test_denom(child, false) {
+                            if !out.contains(&d) {
+                                out.push(d);
+                            }
+                        }
+                        collect(child, out);
+                    }
+                }
+                Prop::Not(a) => collect(a, out),
+                Prop::Implies(a, b) | Prop::Iff(a, b) => {
+                    collect(a, out);
+                    collect(b, out);
+                }
+                Prop::ArithCmp { lhs, rhs, .. } => {
+                    fn conds(e: &PropExpr, out: &mut Vec<PropExpr>) {
+                        match e {
+                            PropExpr::Ternary(c, a, b) => {
+                                collect(c, out);
+                                conds(a, out);
+                                conds(b, out);
+                            }
+                            PropExpr::Bin(_, a, b) => {
+                                conds(a, out);
+                                conds(b, out);
+                            }
+                            PropExpr::Neg(x)
+                            | PropExpr::Typed(x, ..)
+                            | PropExpr::BitNot(x)
+                            | PropExpr::Reduce(_, x) => conds(x, out),
+                            PropExpr::Select(base, lo, _) => {
+                                conds(base, out);
+                                conds(lo, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                    conds(lhs, out);
+                    conds(rhs, out);
+                }
+                _ => {}
+            }
+        }
+        let mut guards = Vec::new();
+        collect(prop, &mut guards);
+        for denom in &self.div_denoms {
+            match sv_const_fold(denom) {
+                Some(0) => {
+                    return Err(
+                        "division by const zero in property predicate (named refusal)"
+                            .into(),
+                    )
+                }
+                Some(_) => {}
+                None if guards.contains(denom) => {}
+                None => {
+                    return Err(
+                        "unguarded dynamic division in property/invariant predicate: guard the denominator nonzero in the predicate (d != 0 && x / d == q), use a const divisor, or state it in a contract/spec predicate where the guard is a named obligation (named refusal)"
+                            .into(),
+                    )
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_implies(&mut self) -> Result<SvVal, String> {
+        let lhs = self.parse_ternary()?;
+        if self.eat_punct("->") {
+            let rhs = self.parse_implies()?;
+            return Ok(SvVal::Prop(Prop::Implies(
+                Box::new(lhs.into_prop()),
+                Box::new(rhs.into_prop()),
+            )));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_ternary(&mut self) -> Result<SvVal, String> {
+        let cond = self.parse_or()?;
+        if self.eat_punct("?") {
+            let then = self.parse_implies()?;
+            if !self.eat_punct(":") {
+                return Err(
+                    "ternary ?: without ':' (named refusal)".to_string(),
+                );
+            }
+            let els = self.parse_ternary()?;
+            return Ok(SvVal::Expr(PropExpr::Ternary(
+                Box::new(cond.into_prop()),
+                Box::new(then.into_expr()),
+                Box::new(els.into_expr()),
+            )));
+        }
+        Ok(cond)
+    }
+
+    fn parse_or(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_and()?;
+        while self.eat_punct("||") {
+            let rhs = self.parse_and()?;
+            lhs = SvVal::Prop(Prop::Or(vec![
+                lhs.into_prop(),
+                rhs.into_prop(),
+            ]));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_bitor()?;
+        while self.eat_punct("&&") {
+            let rhs = self.parse_bitor()?;
+            lhs = SvVal::Prop(Prop::And(vec![
+                lhs.into_prop(),
+                rhs.into_prop(),
+            ]));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_bitxor()?;
+        while self.eat_punct("|") {
+            let rhs = self.parse_bitxor()?;
+            lhs = SvVal::Expr(PropExpr::Bin(
+                "|",
+                Box::new(lhs.into_expr()),
+                Box::new(rhs.into_expr()),
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_bitand()?;
+        while self.eat_punct("^") {
+            let rhs = self.parse_bitand()?;
+            lhs = SvVal::Expr(PropExpr::Bin(
+                "^",
+                Box::new(lhs.into_expr()),
+                Box::new(rhs.into_expr()),
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_equality()?;
+        while self.eat_punct("&") {
+            let rhs = self.parse_equality()?;
+            lhs = SvVal::Expr(PropExpr::Bin(
+                "&",
+                Box::new(lhs.into_expr()),
+                Box::new(rhs.into_expr()),
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_equality(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_relational()?;
+        loop {
+            let op = if self.eat_punct("==") {
+                "=="
+            } else if self.eat_punct("!=") {
+                "!="
+            } else {
+                break;
+            };
+            let rhs = self.parse_relational()?;
+            lhs = SvVal::Prop(Prop::ArithCmp {
+                lhs: lhs.into_expr(),
+                op,
+                rhs: rhs.into_expr(),
+            });
+        }
+        Ok(lhs)
+    }
+
+    fn parse_relational(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_shift()?;
+        loop {
+            let op = if self.eat_punct("<=") {
+                "<="
+            } else if self.eat_punct(">=") {
+                ">="
+            } else if self.eat_punct("<") {
+                "<"
+            } else if self.eat_punct(">") {
+                ">"
+            } else {
+                break;
+            };
+            let rhs = self.parse_shift()?;
+            lhs = SvVal::Prop(Prop::ArithCmp {
+                lhs: lhs.into_expr(),
+                op,
+                rhs: rhs.into_expr(),
+            });
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_additive()?;
+        loop {
+            let op = if self.eat_punct(">>>") {
+                ">>>"
+            } else if self.eat_punct("<<") {
+                "<<"
+            } else if self.eat_punct(">>") {
+                ">>"
+            } else {
+                break;
+            };
+            let rhs = self.parse_additive()?;
+            lhs = SvVal::Expr(PropExpr::Bin(
+                op,
+                Box::new(lhs.into_expr()),
+                Box::new(rhs.into_expr()),
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_additive(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_multiplicative()?;
+        loop {
+            let op = if self.eat_punct("+") {
+                "+"
+            } else if self.eat_punct("-") {
+                "-"
+            } else {
+                break;
+            };
+            let rhs = self.parse_multiplicative()?;
+            lhs = SvVal::Expr(PropExpr::Bin(
+                op,
+                Box::new(lhs.into_expr()),
+                Box::new(rhs.into_expr()),
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<SvVal, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = if self.eat_punct("*") {
+                "*"
+            } else if self.eat_punct("/") {
+                "/"
+            } else if self.eat_punct("%") {
+                "%"
+            } else {
+                break;
+            };
+            let rhs = self.parse_unary()?;
+            let rhs = rhs.into_expr();
+            if op == "/" || op == "%" {
+                if sv_const_fold(&rhs) == Some(0) {
+                    return Err(
+                        "division by const zero in property predicate (named refusal)"
+                            .into(),
+                    );
+                }
+                self.div_denoms.push(rhs.clone());
+            }
+            lhs = SvVal::Expr(PropExpr::Bin(
+                op,
+                Box::new(lhs.into_expr()),
+                Box::new(rhs),
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<SvVal, String> {
+        if self.eat_punct("-") {
+            let inner = self.parse_unary()?.into_expr();
+            return Ok(SvVal::Expr(match sv_const_fold(&inner) {
+                Some(v) => PropExpr::Const(-v),
+                None => PropExpr::Neg(Box::new(inner)),
+            }));
+        }
+        if self.eat_punct("+") {
+            return self.parse_unary();
+        }
+        if self.eat_punct("~") {
+            let inner = self.parse_unary()?.into_expr();
+            return Ok(SvVal::Expr(PropExpr::BitNot(Box::new(inner))));
+        }
+        if self.eat_punct("!") {
+            let inner = self.parse_unary()?;
+            return Ok(SvVal::Prop(Prop::Not(Box::new(
+                inner.into_prop(),
+            ))));
+        }
+        for op in ["~&", "~|", "~^", "&", "|", "^"] {
+            if self.eat_punct(op) {
+                let inner = self.parse_unary()?.into_expr();
+                let op: &'static str = match op {
+                    "~&" => "~&",
+                    "~|" => "~|",
+                    "~^" => "~^",
+                    "&" => "&",
+                    "|" => "|",
+                    _ => "^",
+                };
+                return Ok(SvVal::Expr(PropExpr::Reduce(
+                    op,
+                    Box::new(inner),
+                )));
+            }
+        }
+        self.parse_postfix()
+    }
+
+    /// Is the bracket group at `pos` a const family index
+    /// `[3]` (vs a select)?
+    fn bracket_is_family(&self, pos: usize) -> bool {
+        matches!(self.toks.get(pos), Some(SvTok::Punct("[")))
+            && matches!(self.toks.get(pos + 1), Some(SvTok::Int(_)))
+            && matches!(self.toks.get(pos + 2), Some(SvTok::Punct("]")))
+    }
+
+    fn parse_postfix(&mut self) -> Result<SvVal, String> {
+        let mut val = self.parse_primary()?;
+        loop {
+            if self.peek_punct("[") {
+                self.pos += 1;
+                let first = self.parse_implies()?.into_expr();
+                let (lo, width) = if self.eat_punct(":") {
+                    let lo_e = self.parse_implies()?.into_expr();
+                    let hi = sv_const_fold(&first).ok_or_else(|| {
+                        "part select x[hi:lo] bounds must be constant (named refusal; use indexed part select x[i +: w])"
+                            .to_string()
+                    })?;
+                    let lo = sv_const_fold(&lo_e).ok_or_else(|| {
+                        "part select x[hi:lo] bounds must be constant (named refusal; use indexed part select x[i +: w])"
+                            .to_string()
+                    })?;
+                    if hi < lo {
+                        return Err(format!(
+                            "part select x[{hi}:{lo}] with hi < lo (named refusal)"
+                        ));
+                    }
+                    let width = hi - lo + 1;
+                    if width > 128 {
+                        return Err(format!(
+                            "part select width {width} exceeds 128 (named refusal)"
+                        ));
+                    }
+                    (PropExpr::Const(lo), width as u32)
+                } else if self.eat_punct("+:") || self.eat_punct("-:") {
+                    let plus = matches!(
+                        self.toks.get(self.pos - 1),
+                        Some(SvTok::Punct("+:"))
+                    );
+                    let w_e = self.parse_implies()?.into_expr();
+                    let width = sv_const_fold(&w_e).ok_or_else(|| {
+                        "indexed part select width must be constant (named refusal)"
+                            .to_string()
+                    })?;
+                    if !(1..=128).contains(&width) {
+                        return Err(format!(
+                            "indexed part select width {width} outside 1..=128 (named refusal)"
+                        ));
+                    }
+                    let lo = if plus {
+                        first
+                    } else {
+                        PropExpr::Bin(
+                            "-",
+                            Box::new(first),
+                            Box::new(PropExpr::Const(width - 1)),
+                        )
+                    };
+                    (lo, width as u32)
+                } else {
+                    (first, 1)
+                };
+                self.expect_punct("]", "select")?;
+                val = SvVal::Expr(PropExpr::Select(
+                    Box::new(val.into_expr()),
+                    Box::new(lo),
+                    width,
+                ));
+                continue;
+            }
+            if self.peek_punct(".") {
+                // Field access on a leaf path was consumed
+                // by parse_primary; here the base is an
+                // expression.
+                let member = match self.toks.get(self.pos + 1) {
+                    Some(SvTok::Ident(id)) => id.clone(),
+                    _ => String::new(),
+                };
+                return Err(format!(
+                    ".{member} field/sequence method on an expression in an arithmetic predicate (named refusal)"
+                ));
+            }
+            if self.peek_ident() == Some("as") {
+                self.pos += 1;
+                let ty = match self.peek() {
+                    Some(SvTok::Ident(id)) => {
+                        let ty = id.clone();
+                        self.pos += 1;
+                        ty
+                    }
+                    _ => {
+                        return Err(
+                            "cast without a type in arithmetic predicate (named refusal)"
+                                .into(),
+                        )
+                    }
+                };
+                let (signed, width) = match ty.as_str() {
+                    "u8" => (false, 8),
+                    "i8" => (true, 8),
+                    "u16" => (false, 16),
+                    "i16" => (true, 16),
+                    "u32" => (false, 32),
+                    "i32" => (true, 32),
+                    "u64" | "usize" => (false, 64),
+                    "i64" | "isize" => (true, 64),
+                    "u128" => (false, 128),
+                    "i128" => (true, 128),
+                    _ => {
+                        return Err(format!(
+                            "cast to `{ty}` in property arithmetic outside fragment (named refusal)"
+                        ))
+                    }
+                };
+                val = SvVal::Expr(PropExpr::Typed(
+                    Box::new(val.into_expr()),
+                    signed,
+                    width,
+                ));
+                continue;
+            }
+            break;
+        }
+        Ok(val)
+    }
+
+    fn parse_primary(&mut self) -> Result<SvVal, String> {
+        match self.peek().cloned() {
+            Some(SvTok::Int(v)) => {
+                self.pos += 1;
+                Ok(SvVal::Expr(PropExpr::Const(v)))
+            }
+            Some(SvTok::Sized(v, w, signed)) => {
+                self.pos += 1;
+                Ok(SvVal::Expr(PropExpr::SizedConst(v, w, signed)))
+            }
+            Some(SvTok::Punct("(")) => {
+                self.pos += 1;
+                let v = self.parse_implies()?;
+                self.expect_punct(")", "parenthesized expression")?;
+                Ok(v)
+            }
+            Some(SvTok::Ident(name)) => {
+                self.pos += 1;
+                match name.as_str() {
+                    "true" => return Ok(SvVal::Prop(Prop::And(vec![]))),
+                    "false" => return Ok(SvVal::Prop(Prop::Or(vec![]))),
+                    "inside" => {
+                        return Err(
+                            "inside set-membership operator (use comparison chains; named refusal)"
+                                .into(),
+                        )
+                    }
+                    "forall" | "exists" => {
+                        return Err(format!(
+                            "{name} quantification inside an arithmetic predicate (use the sva! bounded forall/exists form; named refusal)"
+                        ))
+                    }
+                    _ => {}
+                }
+                if name == "countones" || name == "$countones" {
+                    self.expect_punct("(", "$countones(leaf)")?;
+                    let leaf = self.parse_leaf_path()?;
+                    self.expect_punct(")", "$countones(leaf)")?;
+                    return Ok(SvVal::Expr(PropExpr::CountOnes(leaf)));
+                }
+                if name.starts_with('$') {
+                    return Err(format!(
+                        "system function/task {name} in an arithmetic predicate (named refusal)"
+                    ));
+                }
+                if self.peek_punct("(") {
+                    if self.specs.get(&name).is_some() {
+                        return self.parse_spec_call(&name);
+                    }
+                    return Err(format!(
+                        "function call `{name}(..)` in a predicate (only in-block spec calls; named refusal)"
+                    ));
+                }
+                // Leaf path: ident (.ident | [const])*
+                let mut leaf = name.clone();
+                loop {
+                    if self.peek_punct(".") {
+                        match self.toks.get(self.pos + 1) {
+                            Some(SvTok::Ident(id))
+                                if !matches!(
+                                    id.as_str(),
+                                    "triggered" | "matched" | "ended"
+                                ) =>
+                            {
+                                leaf = format!("{leaf}.{id}");
+                                self.pos += 2;
+                            }
+                            Some(SvTok::Ident(id)) => {
+                                return Err(format!(
+                                    ".{id} sequence method in an arithmetic predicate (named refusal)"
+                                ))
+                            }
+                            _ => break,
+                        }
+                    } else if self.bracket_is_family(self.pos) {
+                        if let Some(SvTok::Int(k)) =
+                            self.toks.get(self.pos + 1)
+                        {
+                            if *k < 0 {
+                                return Err(format!(
+                                    "bad family index [{k}] (named refusal)"
+                                ));
+                            }
+                            leaf = format!("{leaf}[{k}]");
+                            self.pos += 3;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let leaf = leaf
+                    .strip_prefix("self.")
+                    .unwrap_or(&leaf)
+                    .to_string();
+                Ok(SvVal::Expr(PropExpr::Leaf(leaf)))
+            }
+            Some(SvTok::Punct("{")) => Err(
+                "concatenation/replication/streaming {..} expression (named refusal)"
+                    .into(),
+            ),
+            other => Err(format!(
+                "expected an operand in arithmetic predicate, got {other:?} (named refusal)"
+            )),
+        }
+    }
+
+    fn parse_leaf_path(&mut self) -> Result<String, String> {
+        let name = match self.peek().cloned() {
+            Some(SvTok::Ident(id)) => {
+                self.pos += 1;
+                id
+            }
+            _ => {
+                return Err(
+                    "$countones argument must be a census leaf path (named refusal)"
+                        .into(),
+                )
+            }
+        };
+        let mut leaf = name;
+        loop {
+            if self.peek_punct(".") {
+                match self.toks.get(self.pos + 1) {
+                    Some(SvTok::Ident(id)) => {
+                        leaf = format!("{leaf}.{id}");
+                        self.pos += 2;
+                    }
+                    _ => break,
+                }
+            } else if self.bracket_is_family(self.pos) {
+                if let Some(SvTok::Int(k)) = self.toks.get(self.pos + 1) {
+                    leaf = format!("{leaf}[{k}]");
+                    self.pos += 3;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(leaf
+            .strip_prefix("self.")
+            .unwrap_or(&leaf)
+            .to_string())
+    }
+
+    fn parse_spec_call(&mut self, name: &str) -> Result<SvVal, String> {
+        let def = self.specs.get(name).expect("checked by caller").clone();
+        if self.spec_stack.iter().any(|n| n == name) {
+            return Err(format!(
+                "recursive spec `{name}` in property (expansion cycle {} -> {name}; named refusal)",
+                self.spec_stack.join(" -> ")
+            ));
+        }
+        if self.spec_stack.len() >= MAX_SPEC_DEPTH {
+            return Err(format!(
+                "spec expansion depth cap {MAX_SPEC_DEPTH} exceeded at `{name}` in property (named refusal)"
+            ));
+        }
+        self.expect_punct("(", "spec call")?;
+        let mut args = Vec::new();
+        if !self.peek_punct(")") {
+            loop {
+                args.push(self.parse_implies()?.into_expr());
+                if !self.eat_punct(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(")", "spec call")?;
+        if args.len() != def.params.len() {
+            return Err(format!(
+                "spec `{name}` takes {} argument(s), got {} (named refusal)",
+                def.params.len(),
+                args.len()
+            ));
+        }
+        let subst: BTreeMap<String, PropExpr> = def
+            .params
+            .iter()
+            .map(|(pname, _)| pname.clone())
+            .zip(args)
+            .collect();
+        self.spec_stack.push(name.to_string());
+        let result = if def.ret == SpecParamTy::Bool {
+            parse_prop_inner(&def.body, self.specs, &mut self.spec_stack, &[])
+                .map(|p| SvVal::Prop(subst_prop(&p, &subst)))
+        } else {
+            parse_prop_expr(&def.body, self.specs, &mut self.spec_stack, &[])
+                .map(|e| {
+                    let inner = subst_prop_expr(&e, &subst);
+                    match def.ret {
+                        SpecParamTy::Int { width, signed } => SvVal::Expr(
+                            PropExpr::Typed(Box::new(inner), signed, width),
+                        ),
+                        SpecParamTy::Bool => unreachable!(),
+                    }
+                })
+        };
+        self.spec_stack.pop();
+        result.map_err(|e| format!("in spec `{name}`: {e}"))
+    }
+}
+
+/// Does this predicate text carry an SV-only expression
+/// marker (bitwise/reduction/shift-arithmetic/ternary/
+/// select/sized literal), routing it to the SV parser
+/// instead of the Rust-shaped syn parser?
+fn sv_expr_marker(text: &str) -> bool {
+    if text.contains("===")
+        || text.contains("!==")
+        || text.contains("==?")
+        || text.contains("!=?")
+        || text.contains('{')
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|w| w == "inside")
+    {
+        return true;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '~' | '?' | '\'' | '^' => return true,
+            '&' => {
+                if chars.get(i + 1) != Some(&'&') {
+                    return true;
+                }
+                i += 1;
+            }
+            '|' => {
+                let next = chars.get(i + 1);
+                if next != Some(&'|') && next != Some(&'-') && next != Some(&'=')
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            '>' => {
+                if chars.get(i + 1) == Some(&'>')
+                    && chars.get(i + 2) == Some(&'>')
+                {
+                    return true;
+                }
+            }
+            '<' => {
+                if chars.get(i + 1) == Some(&'<')
+                    && chars.get(i + 2) == Some(&'<')
+                {
+                    return true;
+                }
+            }
+            '[' => {
+                // Select: colon inside, non-literal index,
+                // or a bracket after a parenthesized base.
+                if i > 0 && chars[i - 1] == ')' {
+                    return true;
+                }
+                let mut j = i + 1;
+                let mut inner = String::new();
+                while j < chars.len() && chars[j] != ']' {
+                    inner.push(chars[j]);
+                    j += 1;
+                }
+                let inner = inner.trim();
+                if inner.contains(':')
+                    || !(inner.chars().all(|c| c.is_ascii_digit())
+                        && !inner.is_empty())
+                {
+                    return true;
+                }
+                i = j;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_sv_prop_str(
+    text: &str,
+    specs: &SpecRegistry,
+) -> Result<Prop, String> {
+    let toks = sv_lex(text)?;
+    let mut parser = SvExprParser {
+        toks,
+        pos: 0,
+        specs,
+        spec_stack: Vec::new(),
+        div_denoms: Vec::new(),
+    };
+    parser.parse_top()
+}
+
 /// Parse a property predicate from source text (the `sva!`
 /// arithmetic-predicate path: the macro expands in-block
 /// specs by token substitution and hands the comparison
 /// text here, so division-guard and census rules are the
-/// same as the attribute surface).
+/// same as the attribute surface). Text carrying an
+/// SV-only expression marker (bitwise/reduction/ternary/
+/// select/sized literal) parses at SV precedence through
+/// the SV expression parser; older forms keep the
+/// Rust-shaped syn path.
 pub fn parse_prop_str(text: &str, specs: &SpecRegistry) -> Result<Prop, String> {
+    if sv_expr_marker(text) {
+        return parse_sv_prop_str(text, specs);
+    }
     let expr: syn::Expr =
         syn::parse_str(text).map_err(|e| format!("property parse: {e}"))?;
     parse_prop_with_specs(&expr, specs)
@@ -4861,6 +6843,31 @@ pub fn parse_prop_str(text: &str, specs: &SpecRegistry) -> Result<Prop, String> 
 /// tokens and emits this call, mirroring
 /// `parse_prop_str` for arithmetic predicates).
 pub fn parse_case_expr_str(text: &str) -> Result<PropExpr, String> {
+    if sv_expr_marker(text) {
+        let toks = sv_lex(text)?;
+        let specs = SpecRegistry::default();
+        let mut parser = SvExprParser {
+            toks,
+            pos: 0,
+            specs: &specs,
+            spec_stack: Vec::new(),
+            div_denoms: Vec::new(),
+        };
+        let v = parser.parse_implies()?;
+        if parser.pos != parser.toks.len() {
+            return Err(format!(
+                "trailing tokens in case expression: {:?} (named refusal)",
+                parser.peek()
+            ));
+        }
+        if !parser.div_denoms.is_empty() {
+            return Err(
+                "division/remainder in property case expression/item (named refusal; guarded division has no case spelling)"
+                    .into(),
+            );
+        }
+        return Ok(v.into_expr());
+    }
     let expr: syn::Expr =
         syn::parse_str(text).map_err(|e| format!("case expression parse: {e}"))?;
     parse_prop_expr(
@@ -5008,12 +7015,24 @@ fn parse_prop_expr(
         syn::Expr::Paren(p) => parse_prop_expr(&p.expr, specs, spec_stack, guards),
         syn::Expr::Group(g) => parse_prop_expr(&g.expr, specs, spec_stack, guards),
         syn::Expr::Lit(_) => Ok(PropExpr::Const(const_int(e)?)),
-        syn::Expr::Path(_) | syn::Expr::Field(_) | syn::Expr::Index(_) => {
-            match prop_leaf_path(e) {
-                Some(name) => Ok(PropExpr::Leaf(name)),
-                None => Err("leaf path form in property arithmetic".to_string()),
+        syn::Expr::Path(_) | syn::Expr::Field(_) => match prop_leaf_path(e) {
+            Some(name) => Ok(PropExpr::Leaf(name)),
+            None => Err("leaf path form in property arithmetic".to_string()),
+        },
+        syn::Expr::Index(ix) => {
+            // Const index on a leaf path is the family
+            // index; a non-const index is a bit select.
+            if let Some(name) = prop_leaf_path(e) {
+                return Ok(PropExpr::Leaf(name));
             }
+            let base = parse_prop_expr(&ix.expr, specs, spec_stack, guards)?;
+            let lo = parse_prop_expr(&ix.index, specs, spec_stack, guards)?;
+            Ok(PropExpr::Select(Box::new(base), Box::new(lo), 1))
         }
+        syn::Expr::Reference(r) => Ok(PropExpr::Reduce(
+            "&",
+            Box::new(parse_prop_expr(&r.expr, specs, spec_stack, guards)?),
+        )),
         syn::Expr::Unary(u) => match u.op {
             syn::UnOp::Neg(_) => {
                 if let Ok(v) = const_int(e) {
@@ -5026,6 +7045,12 @@ fn parse_prop_expr(
                     guards,
                 )?)))
             }
+            syn::UnOp::Not(_) => Ok(PropExpr::BitNot(Box::new(parse_prop_expr(
+                &u.expr,
+                specs,
+                spec_stack,
+                guards,
+            )?))),
             _ => Err("unary op in property arithmetic".to_string()),
         },
         syn::Expr::Cast(c) => {
@@ -5069,6 +7094,11 @@ fn parse_prop_expr(
                 Mul(_) => "*",
                 Div(_) => "/",
                 Rem(_) => "%",
+                BitAnd(_) => "&",
+                BitOr(_) => "|",
+                BitXor(_) => "^",
+                Shl(_) => "<<",
+                Shr(_) => ">>",
                 _ => {
                     return Err(
                         "binary op in property arithmetic outside fragment (named refusal)"

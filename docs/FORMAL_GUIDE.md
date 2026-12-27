@@ -289,6 +289,47 @@ let stmt = ratchet::sva! {
 };
 ```
 
+Expression breadth (IEEE 1800 expressions in arithmetic
+predicates): bitwise `& | ^ ~`, reduction
+`&x |x ^x ~&x ~|x ~^x`, shifts `<< >> >>>` (`<<<` is
+`<<`; `>>>` is arithmetic only under a signed context —
+a cast or signed sized literal — and logical otherwise,
+as in SV), ternary `c ? a : b` (boolean condition,
+expression branches), bit/part/indexed-part selects
+`x[i]`, `x[hi:lo]`, `x[i +: w]`, `x[i -: w]` (part bounds
+and indexed width constant; an indexed select below bit
+0 reads the out-of-range bits as zero), and sized/unsized
+based literals `4'b1010`, `8'hff`, `4'sb1111`, `'b1010`
+(width 1..=128, value truncated to the width, x/z digits
+refused by name; unsized is 32-bit). Precedence is SV,
+not Rust: equality binds tighter than `&`, so
+`count & 2 == 2` is `count & (2 == 2)` — parenthesize
+`(count & 2) == 2` for the other reading. Bare `x[3]`
+stays the const family index, not a bit select; spell a
+bit select `x[3:3]`, `x[i]`, or `(x)[3]`. Width
+semantics, named: property arithmetic is mathematical —
+add/shift/bitwise results do not truncate to a leaf
+width — and the width-carrying forms are sized literals,
+selects, and casts `(x as u8)`. Bare `~x` and reduction
+`&x`/`~&x` need the leaf width trace rows do not carry,
+so the concrete evaluator is undecided for them (exact
+under `& const`, a select, or a cast for `~x`) while
+SMT/monitor/native are exact at the bound width; a
+signed sized literal compared against a leaf is likewise
+evaluator-undecided and exact on the bound routes.
+Concatenation/replication/streaming, `inside`, and
+case/wildcard equality stay refused by name.
+
+```rust
+let expr = ratchet::sva! {
+    census(req, grant, count, i, mask);
+    e1: assert property (@(posedge clk) (count & mask) == 4'b0010);
+    e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
+    e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
+    e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+};
+```
+
 Sequence/property ports, instances, local variables,
 and match items (IEEE 1800 16.12/16.13):
 `sequence name(formals); [locals] body; endsequence`
@@ -361,17 +402,16 @@ system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-bitwise/reduction `& | ^ ~`, shifts, ternary `?:`,
 `inside {}`, case/wildcard equality `=== !== ==? !=?`,
-concatenation/replication/streaming `{..}`, part and
-indexed part selects, variable/constant-expression
-indices, function calls (in-block `spec` calls only),
-string and sized based literals. `x[3]` is the const
-family index, not an IEEE bit select. Cast and
-unsized-literal spellings that do not tokenize as Rust
-macro input (`int'(x)`, `'0`) fail at Rust lexing before
-the macro runs; spellings that reach the macro
-(`4'b1010`, `'b1010`) refuse by name. A census leaf
+concatenation/replication/streaming `{..}`, bitwise
+operators in sequence/property position (`seq & p`;
+expression position only), function calls (in-block
+`spec` calls only), string literals, sized literals
+with x/z digits or width outside 1..=128, part-select
+bounds that are not constant, and indexed-part width
+that is not constant. Cast spellings that do not
+tokenize as Rust macro input (`int'(x)`) fail at Rust
+lexing before the macro runs; casts spell `(x as u8)`. A census leaf
 named like a keyword (`eventually`, `and`) shadows the
 refusal table and still parses as a leaf.
 
