@@ -58,6 +58,7 @@ let props = ratchet::sva! {
     g2: assert property (@(posedge clk) grant[->2:4]);
     g3: assert property (@(posedge clk) req |-> grant[->2]);
     th: assert property (@(posedge clk) busy throughout grant[->2:4]);
+    resp2: assert property (@(posedge clk) disable iff (reset) req |-> ##[1:4] grant);
 };
 ```
 
@@ -166,13 +167,34 @@ let tail = ratchet::sva! {
 };
 ```
 
+`disable iff (c) p` (combinator `disable_if(c, p)`) is
+true asynchronous abort, IEEE 1800 semantics: if the
+boolean condition `c` holds at any cycle from the attempt
+start through the cycle `p` decides (inclusive), the
+attempt is aborted — evaluator undecided (never a pass,
+never a cover hit), SMT/monitor neither bad nor hit,
+native SVA spells the actual `disable iff`. A disable
+after `p` has decided does not retroactively abort it.
+The condition must be a boolean (window-0) expression; a
+temporal/liveness/nested-disable condition refuses by
+name. SMT `compile_at` is the not-false form (aborted
+attempts do not fail assert/assume); `compile_hit_at` is
+the decided-true cover-hit form. Native route boundaries,
+named: nested disable refuses (IEEE disable is a
+property_spec form; evaluator/SMT/monitor support the
+nested combinator), and a disable over a deciding-cycle
+expansion body (bounded until with boolean sides, bounded
+goto/non-consecutive/intersect/throughout/within/
+first_match) refuses because that SVA attempt stays
+pending until attempt+window — monitor/SMT/evaluator are
+exact for those bodies. SMT/monitor disable expansion
+caps the body window at 128, named; evaluator/native
+have no cap.
+
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules
 + `bind` (preferred external-tool form, opt-in, DUT text
-byte-identical prefix; Verilator-differential). Exact attempt
-semantics are spelled where SVA differs (e.g. `disable_if`
-as implication, since SVA `disable iff` aborts at any attempt
-cycle).
+byte-identical prefix; Verilator-differential).
 
 ## Full LTL (liveness)
 

@@ -17,8 +17,19 @@
 //!     (`$countones(x) <= 1`). History functions are
 //!     undecided at attempt cycle 0, like `$past`.
 //!   implication: `overlap(a, b)` (|->), `nonoverlap(a, b)` (|=>)
-//!   `disable_if(c, p)`, `always(p)` (bounded by the trace /
-//!     unroll depth)
+//!   `disable_if(c, p)` / SVA `disable iff (c) p`: true
+//!     asynchronous abort (IEEE 1800): if the boolean
+//!     condition `c` holds at any cycle from the attempt
+//!     start through the cycle `p` decides (inclusive),
+//!     the attempt is aborted -- evaluator undecided
+//!     (never a pass, never a cover hit), SMT/monitor
+//!     neither bad nor hit, native SVA spells the actual
+//!     `disable iff`. A disable after `p` has decided
+//!     does not retroactively abort it. The condition
+//!     must be a boolean (window-0) expression; a
+//!     temporal/liveness/nested-disable condition
+//!     refuses by name.
+//!   `always(p)` (bounded by the trace / unroll depth)
 //!   full LTL (2026-12-25): `s_eventually(p)`, `s_always(p)`
 //!     (unbounded G; SVA spelling `always`, since SVA
 //!     `s_always` is bounded-range only), `s_until(a, b)`,
@@ -525,6 +536,12 @@ impl Prop {
                 a.breadth_error().or_else(|| b.breadth_error())
             }
             Prop::Throughout(e, seq) => {
+                if e.contains_disable() {
+                    return Some(
+                        "throughout expression contains disable iff (named refusal; disable is a property_spec abort, not a boolean expression)"
+                            .into(),
+                    );
+                }
                 if e.window() != Some(0) || e.is_liveness() {
                     return Some(
                         "throughout expression must be boolean (window 0; temporal throughout expression refused by name)"
@@ -573,12 +590,30 @@ impl Prop {
             | Prop::StrongAlways(p)
             | Prop::Past(p) => p.breadth_error(),
             Prop::And(v) | Prop::Or(v) => v.iter().find_map(|p| p.breadth_error()),
+            Prop::DisableIf(c, p) => {
+                if c.window() != Some(0)
+                    || c.is_liveness()
+                    || c.contains_disable()
+                    || c.contains_always()
+                {
+                    return Some(
+                        "disable iff condition is not a boolean expression (named refusal; temporal/liveness/nested-disable condition has no async-abort meaning)"
+                            .into(),
+                    );
+                }
+                if !matches!(p.as_ref(), Prop::Always(_)) && p.contains_always() {
+                    return Some(
+                        "disable iff over nested always (named refusal; only a top-level always unwraps per attempt)"
+                            .into(),
+                    );
+                }
+                c.breadth_error().or_else(|| p.breadth_error())
+            }
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::Overlap(a, b)
-            | Prop::NonOverlap(a, b)
-            | Prop::DisableIf(a, b) => a.breadth_error().or_else(|| b.breadth_error()),
+            | Prop::NonOverlap(a, b) => a.breadth_error().or_else(|| b.breadth_error()),
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => None,
         }
     }
@@ -615,6 +650,70 @@ impl Prop {
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b) => a.is_liveness() || b.is_liveness(),
+        }
+    }
+
+    /// True when the property contains a `disable iff`
+    /// abort anywhere (nested combinator form included).
+    pub fn contains_disable(&self) -> bool {
+        match self {
+            Prop::DisableIf(..) => true,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p) => p.contains_disable(),
+            Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_disable()),
+            Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b) => a.contains_disable() || b.contains_disable(),
+        }
+    }
+
+    /// True when the property contains trace-bounded
+    /// `always` anywhere.
+    pub fn contains_always(&self) -> bool {
+        match self {
+            Prop::Always(_) => true,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p) => p.contains_always(),
+            Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_always()),
+            Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::Within(a, b) => a.contains_always() || b.contains_always(),
         }
     }
 
@@ -725,11 +824,55 @@ impl Prop {
                 Some(true) => b.eval(rows, t + 1),
                 None => None,
             },
-            Prop::DisableIf(c, p) => match c.eval(rows, t) {
-                Some(true) => Some(true), // aborted attempt
-                Some(false) => p.eval(rows, t),
-                None => None,
-            },
+            Prop::DisableIf(c, p) => {
+                // True async abort: c at any cycle from the
+                // attempt start through p's deciding cycle
+                // (inclusive) aborts the attempt -- undecided,
+                // never a pass and never a cover hit. A c
+                // after p decided does not retroactively
+                // abort. Decision cycle is the first trace
+                // prefix on which p decides (prefix verdicts
+                // are stable for every form except trace-
+                // bounded `always`, whose true verdict is
+                // only confirmed at trace end; nested
+                // `always` under disable refuses by name in
+                // breadth_error).
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let mut decision: Option<(bool, usize)> = None;
+                if matches!(p.as_ref(), Prop::Always(_)) {
+                    for d in t..rows.len() {
+                        if p.eval(&rows[..=d], t) == Some(false) {
+                            decision = Some((false, d));
+                            break;
+                        }
+                    }
+                    if decision.is_none() && p.eval(rows, t) == Some(true) {
+                        decision = Some((true, rows.len() - 1));
+                    }
+                } else {
+                    for d in t..rows.len() {
+                        if let Some(v) = p.eval(&rows[..=d], t) {
+                            decision = Some((v, d));
+                            break;
+                        }
+                    }
+                }
+                let last = decision.map(|(_, d)| d).unwrap_or(rows.len() - 1);
+                for k in t..=last {
+                    match c.eval(rows, k) {
+                        Some(true) => return None, // aborted
+                        Some(false) => {}
+                        // Undecided condition (history at
+                        // cycle 0, missing leaf): abort
+                        // cannot be ruled out before the
+                        // decision, so undecided.
+                        None => return None,
+                    }
+                }
+                decision.map(|(v, _)| v)
+            }
             Prop::Past(p) => {
                 if t == 0 {
                     None
@@ -829,10 +972,27 @@ impl Prop {
                 let (ends, undecided) = self.match_ends(rows, t);
                 if !ends.is_empty() {
                     Some(true)
-                } else if undecided {
-                    None
-                } else {
+                } else if !undecided {
                     Some(false)
+                } else if let Some(w) = self.window() {
+                    // Logical early false: every possible
+                    // match end is already decided false
+                    // (e.g. goto count unreachable with the
+                    // cycles left), even though the bound
+                    // cycle is not in the trace yet. This
+                    // is the SMT/monitor pair's false arm,
+                    // so disable-abort decision time agrees
+                    // across routes.
+                    if (0..=w).all(|o| {
+                        self.match_end_decided(rows, t, t + o as usize)
+                            == Some(false)
+                    }) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
             }
             Prop::Triggered(seq) => {
@@ -1406,6 +1566,11 @@ impl Prop {
     /// "property holds for the attempt starting at cycle t",
     /// over the unrolled transition system. `always` compiles
     /// to the conjunction over attempts t..depth-window.
+    /// With `disable iff`, this is the not-false form: an
+    /// aborted attempt satisfies it (assert/assume do not
+    /// fail on abort), so `compile_at(..).not()` is the bad
+    /// condition. Cover hits use `compile_hit_at`, where an
+    /// aborted attempt is not a hit.
     pub fn compile_at(
         &self,
         ts: &TransitionSystem,
@@ -1414,6 +1579,649 @@ impl Prop {
     ) -> Result<Expr, String> {
         self.validate(ts)?;
         self.compile_inner(ts, t, depth)
+    }
+
+    /// SMT expression meaning "the attempt starting at cycle
+    /// t is decided true" -- the cover-hit condition. For
+    /// properties without `disable iff` this is logically
+    /// `compile_at`; with disable, an aborted attempt is
+    /// neither hit nor bad, so the hit form additionally
+    /// requires no abort through the deciding cycle.
+    /// Liveness/`always` cover has no finite hit cycle and
+    /// refuses by name here (monitor/native unwraps
+    /// top-level `always` per attempt instead).
+    pub fn compile_hit_at(
+        &self,
+        ts: &TransitionSystem,
+        t: usize,
+        depth: usize,
+    ) -> Result<Expr, String> {
+        self.validate(ts)?;
+        if let Some(e) = self.breadth_error() {
+            return Err(e);
+        }
+        // Top-level always / disable-over-always unwrap per
+        // attempt, mirroring monitor/native: the hit is the
+        // inner attempt's hit at t.
+        match self {
+            Prop::Always(inner) => return inner.compile_hit_at(ts, t, depth),
+            Prop::DisableIf(c, p) => {
+                if let Prop::Always(inner) = p.as_ref() {
+                    return Prop::DisableIf(c.clone(), inner.clone())
+                        .compile_hit_at(ts, t, depth);
+                }
+            }
+            _ => {}
+        }
+        let w = self.window().ok_or_else(|| {
+            "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite cover-hit window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                .to_string()
+        })?;
+        Ok(self.compile_decided(ts, t, t + w as usize, depth)?.0)
+    }
+
+    /// Three-valued decided pair at attempt cycle `t` as of
+    /// `horizon`: (decided-true-by-horizon,
+    /// decided-false-by-horizon) SMT expressions. Both
+    /// false means undecided as of the horizon -- still in
+    /// flight, or aborted by `disable iff`. This is the
+    /// formula form of the evaluator's prefix decision:
+    /// leaves after the horizon are unknown, so a verdict
+    /// that needs them is not yet decided. Bounded forms
+    /// only; liveness refuses by name.
+    fn compile_decided(
+        &self,
+        ts: &TransitionSystem,
+        t: usize,
+        horizon: usize,
+        depth: usize,
+    ) -> Result<(Expr, Expr), String> {
+        if t > horizon {
+            return Ok((Expr::Bool(false), Expr::Bool(false)));
+        }
+        if let Some(e) = self.breadth_error() {
+            return Err(e);
+        }
+        let pair_and = |v: Vec<(Expr, Expr)>| -> (Expr, Expr) {
+            (
+                Expr::and(v.iter().map(|(a, _)| a.clone()).collect()),
+                Expr::or(v.iter().map(|(_, b)| b.clone()).collect()),
+            )
+        };
+        let pair_or = |v: Vec<(Expr, Expr)>| -> (Expr, Expr) {
+            (
+                Expr::or(v.iter().map(|(a, _)| a.clone()).collect()),
+                Expr::and(v.iter().map(|(_, b)| b.clone()).collect()),
+            )
+        };
+        Ok(match self {
+            Prop::Leaf { .. }
+            | Prop::ArithCmp { .. }
+            | Prop::SysFn(..)
+            | Prop::Triggered(_) => {
+                let e = self.compile_inner(ts, t, depth)?;
+                (e.clone(), e.not())
+            }
+            Prop::Not(p) => {
+                let (a, b) = p.compile_decided(ts, t, horizon, depth)?;
+                (b, a)
+            }
+            Prop::And(v) => pair_and(
+                v.iter()
+                    .map(|p| p.compile_decided(ts, t, horizon, depth))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Prop::Or(v) => pair_or(
+                v.iter()
+                    .map(|p| p.compile_decided(ts, t, horizon, depth))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Prop::Next(p) => p.compile_decided(ts, t + 1, horizon, depth)?,
+            Prop::Delay(n, p) => {
+                p.compile_decided(ts, t + *n as usize, horizon, depth)?
+            }
+            Prop::DelayRange(m, n, p) => pair_or(
+                (*m..=*n)
+                    .map(|k| p.compile_decided(ts, t + k as usize, horizon, depth))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Prop::Eventually(n, p) => Prop::DelayRange(0, *n, p.clone())
+                .compile_decided(ts, t, horizon, depth)?,
+            Prop::Until(a, b, n) => {
+                // True: b decided true at some k<=n with a
+                // decided true on [t, t+k). False: every k
+                // is blocked by b decided false at t+k or a
+                // decided false before it. Horizon-limited
+                // pairs make both decision-time exact.
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in 0..=*n {
+                    let (bt, bf) =
+                        b.compile_decided(ts, t + k as usize, horizon, depth)?;
+                    let mut conj = vec![bt];
+                    let mut block = vec![bf];
+                    for j in 0..k {
+                        let (at, af) =
+                            a.compile_decided(ts, t + j as usize, horizon, depth)?;
+                        conj.push(at);
+                        block.push(af);
+                    }
+                    true_terms.push(Expr::and(conj));
+                    false_terms.push(Expr::or(block));
+                }
+                (Expr::or(true_terms), Expr::and(false_terms))
+            }
+            Prop::Overlap(a, b) => {
+                let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
+                let (bt, bf) = b.compile_decided(ts, t, horizon, depth)?;
+                (
+                    Expr::or(vec![af, Expr::and(vec![at.clone(), bt])]),
+                    Expr::and(vec![at, bf]),
+                )
+            }
+            Prop::NonOverlap(a, b) => {
+                let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
+                let (bt, bf) = b.compile_decided(ts, t + 1, horizon, depth)?;
+                (
+                    Expr::or(vec![af, Expr::and(vec![at.clone(), bt])]),
+                    Expr::and(vec![at, bf]),
+                )
+            }
+            Prop::DisableIf(c, p) => {
+                // Async abort, decision-time exact: the
+                // attempt decides at the first cycle d
+                // where p's pair decides, and only if c is
+                // decided false on every cycle t..=d. An
+                // abort at or before d, or an undecided c
+                // there, leaves both pair arms false.
+                let scan_end = match p.window() {
+                    Some(w) => {
+                        if w > 128 {
+                            return Err(format!(
+                                "disable iff body window {w} exceeds the named expansion cap 128 (refused by name; evaluator/native SVA have no cap)"
+                            ));
+                        }
+                        horizon.min(t + w as usize)
+                    }
+                    None => {
+                        if !matches!(p.as_ref(), Prop::Always(_)) {
+                            return Err(
+                                "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                                    .to_string(),
+                            );
+                        }
+                        if horizon - t > 128 {
+                            return Err(format!(
+                                "disable iff over always scan width {} exceeds the named expansion cap 128 (refused by name)",
+                                horizon - t
+                            ));
+                        }
+                        horizon
+                    }
+                };
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for d in t..=scan_end {
+                    let (pt, pf) = p.compile_decided(ts, t, d, depth)?;
+                    let (pt_prev, pf_prev) = if d == t {
+                        (Expr::Bool(false), Expr::Bool(false))
+                    } else {
+                        p.compile_decided(ts, t, d - 1, depth)?
+                    };
+                    let mut no_abort = Vec::new();
+                    for k in t..=d {
+                        // c is boolean (breadth-checked):
+                        // decided false at k.
+                        no_abort.push(c.compile_decided(ts, k, k, depth)?.1);
+                    }
+                    let first = Expr::and(vec![
+                        pt_prev.not(),
+                        pf_prev.not(),
+                        Expr::and(no_abort),
+                    ]);
+                    true_terms.push(Expr::and(vec![pt, first.clone()]));
+                    false_terms.push(Expr::and(vec![pf, first]));
+                }
+                (Expr::or(true_terms), Expr::or(false_terms))
+            }
+            Prop::Past(p) => {
+                if t == 0 {
+                    return Err("$past at attempt cycle 0 has no history".into());
+                }
+                p.compile_decided(ts, t - 1, horizon, depth)?
+            }
+            Prop::Always(p) => {
+                // Bounded by the unroll: false as soon as
+                // one attempt decides false by the horizon;
+                // true only once every attempt in the
+                // unroll has decided true.
+                let w = p.window().ok_or_else(|| {
+                    "liveness property inside always has no finite monitor/SMT window (refused by name)"
+                        .to_string()
+                })? as usize;
+                if depth <= w {
+                    return Err("always: unroll depth within property window".into());
+                }
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for tt in t..depth - w {
+                    let (a, b) = p.compile_decided(ts, tt, horizon, depth)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (
+                    if horizon + 1 >= depth {
+                        Expr::and(true_terms)
+                    } else {
+                        Expr::Bool(false)
+                    },
+                    Expr::or(false_terms),
+                )
+            }
+            Prop::StrongEventually(_)
+            | Prop::StrongAlways(_)
+            | Prop::StrongUntil(..)
+            | Prop::WeakUntil(..)
+            | Prop::GotoUnbounded(..) => {
+                return Err(
+                    "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        .to_string(),
+                )
+            }
+            Prop::Goto(..)
+            | Prop::NonConsecutive(..)
+            | Prop::Intersect(..)
+            | Prop::Throughout(..)
+            | Prop::Within(..)
+            | Prop::FirstMatch(_) => {
+                let w = self.window().ok_or_else(|| {
+                    "unbounded sequence window (refused by name)".to_string()
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for o in 0..=w {
+                    let (a, b) = self.compile_match_end_decided(
+                        ts,
+                        t,
+                        t + o as usize,
+                        horizon,
+                        depth,
+                    )?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (Expr::or(true_terms), Expr::and(false_terms))
+            }
+        })
+    }
+
+    /// Three-valued match-end pair: (a match starting at
+    /// `start` definitely ends at `end` as of `horizon`,
+    /// it definitely does not). Mirrors the evaluator's
+    /// `match_end_decided` with horizon-limited operand
+    /// pairs, so an end after the horizon can already be
+    /// decided false (operand facts known) but never
+    /// decided true.
+    fn compile_match_end_decided(
+        &self,
+        ts: &TransitionSystem,
+        start: usize,
+        end: usize,
+        horizon: usize,
+        depth: usize,
+    ) -> Result<(Expr, Expr), String> {
+        if end >= start && end - start > 128 {
+            return Err(format!(
+                "sequence match-end expansion offset {} exceeds the named cap 128 (refused by name)",
+                end - start
+            ));
+        }
+        // Count of operand decided-true / undecided on
+        // [lo, hi) equals target, as a pair.
+        fn count_eq(
+            p: &Prop,
+            ts: &TransitionSystem,
+            lo: usize,
+            hi: usize,
+            horizon: usize,
+            depth: usize,
+            target: u32,
+        ) -> Result<(Expr, Expr), String> {
+            let mut known = Expr::int(0);
+            let mut unknown = Expr::int(0);
+            for j in lo..hi {
+                let (a, b) = p.compile_decided(ts, j, horizon, depth)?;
+                known = Expr::add(
+                    known,
+                    Expr::ite(a.clone(), Expr::int(1), Expr::int(0)),
+                );
+                unknown = Expr::add(
+                    unknown,
+                    Expr::ite(
+                        Expr::and(vec![a.not(), b.not()]),
+                        Expr::int(1),
+                        Expr::int(0),
+                    ),
+                );
+            }
+            let tgt = Expr::int(target as i128);
+            Ok((
+                Expr::and(vec![
+                    Expr::eq(known.clone(), tgt.clone()),
+                    Expr::eq(unknown.clone(), Expr::int(0)),
+                ]),
+                Expr::or(vec![
+                    Expr::ugt(known.clone(), tgt.clone()),
+                    Expr::ult(Expr::add(known, unknown), tgt),
+                ]),
+            ))
+        }
+        Ok(match self {
+            Prop::Leaf { .. }
+            | Prop::ArithCmp { .. }
+            | Prop::SysFn(..)
+            | Prop::Triggered(_) => {
+                let (a, b) = self.compile_decided(ts, start, horizon, depth)?;
+                if end == start {
+                    (
+                        if end <= horizon { a } else { Expr::Bool(false) },
+                        b,
+                    )
+                } else {
+                    (Expr::Bool(false), Expr::Bool(true))
+                }
+            }
+            Prop::Not(p) => {
+                if end != start {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else if p.window() == Some(0) {
+                    let (a, b) = self.compile_decided(ts, start, horizon, depth)?;
+                    (
+                        if end <= horizon { a } else { Expr::Bool(false) },
+                        b,
+                    )
+                } else {
+                    return Err(
+                        "negation of a temporal sequence as sequence operand (named refusal)"
+                            .into(),
+                    );
+                }
+            }
+            Prop::And(v) => {
+                if v.is_empty() {
+                    return Ok(if end == start {
+                        (
+                            if end <= horizon {
+                                Expr::Bool(true)
+                            } else {
+                                Expr::Bool(false)
+                            },
+                            Expr::Bool(false),
+                        )
+                    } else {
+                        (Expr::Bool(false), Expr::Bool(true))
+                    });
+                }
+                if end < start {
+                    return Ok((Expr::Bool(false), Expr::Bool(true)));
+                }
+                fn combos(
+                    v: &[Prop],
+                    span: usize,
+                    idx: usize,
+                    cur: &mut Vec<usize>,
+                    out: &mut Vec<Vec<usize>>,
+                ) -> Result<(), String> {
+                    if out.len() > 4096 {
+                        return Err(
+                            "sequence `and` match-end expansion exceeds the named cap 4096 (refused by name)"
+                                .into(),
+                        );
+                    }
+                    if idx == v.len() {
+                        if cur.iter().max().copied().unwrap_or(0) == span {
+                            out.push(cur.clone());
+                        }
+                        return Ok(());
+                    }
+                    let w = v[idx].window().unwrap_or(0) as usize;
+                    for o in 0..=w.min(span) {
+                        cur.push(o);
+                        combos(v, span, idx + 1, cur, out)?;
+                        cur.pop();
+                    }
+                    Ok(())
+                }
+                let mut assignments = Vec::new();
+                combos(v, end - start, 0, &mut Vec::new(), &mut assignments)?;
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for assignment in assignments {
+                    let mut conj_t = Vec::new();
+                    let mut disj_f = Vec::new();
+                    for (p, o) in v.iter().zip(assignment.iter()) {
+                        let (a, b) = p.compile_match_end_decided(
+                            ts,
+                            start,
+                            start + o,
+                            horizon,
+                            depth,
+                        )?;
+                        conj_t.push(a);
+                        disj_f.push(b);
+                    }
+                    true_terms.push(Expr::and(conj_t));
+                    false_terms.push(Expr::or(disj_f));
+                }
+                (Expr::or(true_terms), Expr::and(false_terms))
+            }
+            Prop::Or(v) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for p in v {
+                    let (a, b) =
+                        p.compile_match_end_decided(ts, start, end, horizon, depth)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (Expr::or(true_terms), Expr::and(false_terms))
+            }
+            Prop::Next(p) => {
+                if end <= start {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    p.compile_match_end_decided(ts, start + 1, end, horizon, depth)?
+                }
+            }
+            Prop::Delay(n, p) => {
+                if end < start + *n as usize {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    p.compile_match_end_decided(
+                        ts,
+                        start + *n as usize,
+                        end,
+                        horizon,
+                        depth,
+                    )?
+                }
+            }
+            Prop::DelayRange(m, n, p) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in *m..=*n {
+                    let (a, b) = p.compile_match_end_decided(
+                        ts,
+                        start + k as usize,
+                        end,
+                        horizon,
+                        depth,
+                    )?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (Expr::or(true_terms), Expr::and(false_terms))
+            }
+            Prop::Eventually(n, p) => Prop::DelayRange(0, *n, p.clone())
+                .compile_match_end_decided(ts, start, end, horizon, depth)?,
+            Prop::Until(a, b, n) => {
+                if end < start || end > start + *n as usize {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    let (bt, bf) = b.compile_decided(ts, end, horizon, depth)?;
+                    let mut conj = vec![bt];
+                    let mut block = vec![bf];
+                    for j in start..end {
+                        let (at, af) = a.compile_decided(ts, j, horizon, depth)?;
+                        conj.push(at);
+                        block.push(af);
+                    }
+                    (
+                        if end <= horizon {
+                            Expr::and(conj)
+                        } else {
+                            Expr::Bool(false)
+                        },
+                        Expr::or(block),
+                    )
+                }
+            }
+            Prop::Past(p) => {
+                if end != start {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else if start == 0 {
+                    return Err("$past at attempt cycle 0 has no history".into());
+                } else if p.window() == Some(0) {
+                    let (a, b) =
+                        p.compile_decided(ts, start - 1, horizon, depth)?;
+                    (
+                        if end <= horizon { a } else { Expr::Bool(false) },
+                        b,
+                    )
+                } else {
+                    return Err(
+                        "temporal $past as sequence operand (named refusal)".into(),
+                    );
+                }
+            }
+            Prop::Goto(p, count, bound) => {
+                if end < start || end > start + *bound as usize {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    let (pt, pf) = p.compile_decided(ts, end, horizon, depth)?;
+                    let (ct, cf) =
+                        count_eq(p, ts, start, end, horizon, depth, count - 1)?;
+                    (
+                        if end <= horizon {
+                            Expr::and(vec![pt, ct])
+                        } else {
+                            Expr::Bool(false)
+                        },
+                        Expr::or(vec![pf, cf]),
+                    )
+                }
+            }
+            Prop::GotoUnbounded(p, count) => {
+                if end < start {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    let (pt, pf) = p.compile_decided(ts, end, horizon, depth)?;
+                    let (ct, cf) =
+                        count_eq(p, ts, start, end, horizon, depth, count - 1)?;
+                    (
+                        if end <= horizon {
+                            Expr::and(vec![pt, ct])
+                        } else {
+                            Expr::Bool(false)
+                        },
+                        Expr::or(vec![pf, cf]),
+                    )
+                }
+            }
+            Prop::NonConsecutive(p, count, bound) => {
+                if end < start || end > start + *bound as usize {
+                    (Expr::Bool(false), Expr::Bool(true))
+                } else {
+                    let (ct, cf) =
+                        count_eq(p, ts, start, end + 1, horizon, depth, *count)?;
+                    (
+                        if end <= horizon { ct } else { Expr::Bool(false) },
+                        cf,
+                    )
+                }
+            }
+            Prop::Intersect(a, b) => {
+                let (at, af) =
+                    a.compile_match_end_decided(ts, start, end, horizon, depth)?;
+                let (bt, bf) =
+                    b.compile_match_end_decided(ts, start, end, horizon, depth)?;
+                (
+                    Expr::and(vec![at, bt]),
+                    Expr::or(vec![af, bf]),
+                )
+            }
+            Prop::Throughout(e, seq) => {
+                let (st, sf) =
+                    seq.compile_match_end_decided(ts, start, end, horizon, depth)?;
+                let mut conj = vec![st];
+                let mut block = vec![sf];
+                if end >= start {
+                    for j in start..=end {
+                        let (et, ef) = e.compile_decided(ts, j, horizon, depth)?;
+                        conj.push(et);
+                        block.push(ef);
+                    }
+                }
+                (Expr::and(conj), Expr::or(block))
+            }
+            Prop::Within(inner, outer) => {
+                let (ot, of) =
+                    outer.compile_match_end_decided(ts, start, end, horizon, depth)?;
+                let mut contained_t = Vec::new();
+                let mut contained_f = Vec::new();
+                if end >= start {
+                    for s0 in start..=end {
+                        for e0 in s0..=end {
+                            let (a, b) = inner.compile_match_end_decided(
+                                ts, s0, e0, horizon, depth,
+                            )?;
+                            contained_t.push(a);
+                            contained_f.push(b);
+                        }
+                    }
+                }
+                (
+                    Expr::and(vec![ot, Expr::or(contained_t)]),
+                    Expr::or(vec![of, Expr::and(contained_f)]),
+                )
+            }
+            Prop::FirstMatch(p) => {
+                let (ht, hf) =
+                    p.compile_match_end_decided(ts, start, end, horizon, depth)?;
+                let mut earlier_t = Vec::new();
+                let mut earlier_f = Vec::new();
+                for j in start..end {
+                    let (a, b) =
+                        p.compile_match_end_decided(ts, start, j, horizon, depth)?;
+                    earlier_t.push(a);
+                    earlier_f.push(b);
+                }
+                (
+                    Expr::and(vec![ht, Expr::and(earlier_f)]),
+                    Expr::or(vec![hf, Expr::or(earlier_t)]),
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "property form {self:?} is not a bounded sequence operand (named refusal; no match end)"
+                ))
+            }
+        })
     }
 
     /// SMT expression: this sequence has a match starting
@@ -1672,6 +2480,65 @@ impl Prop {
         t: usize,
         depth: usize,
     ) -> Result<Expr, String> {
+        // Disable-containing forms compile through the
+        // three-valued decided pair: compile_at is the
+        // not-false arm (aborted attempts do not fail
+        // assert/assume), which stays exact under
+        // Not/And/Or/temporal nesting where a boolean
+        // `c or p` spelling would not.
+        if self.contains_disable() {
+            match self {
+                // Top-level always unwraps per attempt in
+                // the match below.
+                Prop::Always(_) => {}
+                Prop::DisableIf(c, p) => {
+                    if let Prop::Always(inner) = p.as_ref() {
+                        // disable iff over always: every
+                        // attempt in the unroll is aborted
+                        // by c during its own window.
+                        let w = inner.window().ok_or_else(|| {
+                            "liveness property inside always has no finite monitor/SMT window (refused by name)"
+                                .to_string()
+                        })? as usize;
+                        if depth <= w {
+                            return Err(
+                                "always: unroll depth within property window".into()
+                            );
+                        }
+                        return Ok(Expr::and(
+                            (t..depth - w)
+                                .map(|tt| {
+                                    Prop::DisableIf(c.clone(), inner.clone())
+                                        .compile_inner(ts, tt, depth)
+                                })
+                                .collect::<Result<_, _>>()?,
+                        ));
+                    }
+                    if let Some(e) = self.breadth_error() {
+                        return Err(e);
+                    }
+                    let w = self.window().ok_or_else(|| {
+                        "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string()
+                    })?;
+                    let (_, false_e) =
+                        self.compile_decided(ts, t, t + w as usize, depth)?;
+                    return Ok(false_e.not());
+                }
+                _ => {
+                    if let Some(e) = self.breadth_error() {
+                        return Err(e);
+                    }
+                    let w = self.window().ok_or_else(|| {
+                        "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string()
+                    })?;
+                    let (_, false_e) =
+                        self.compile_decided(ts, t, t + w as usize, depth)?;
+                    return Ok(false_e.not());
+                }
+            }
+        }
         let leaf_expr = |name: &str, op: &str, value: i128, tt: usize| -> Expr {
             let e = ts.at_cycle(&ts.leaves[name], tt);
             match e.sort() {
@@ -1921,10 +2788,11 @@ impl Prop {
                 a.compile_inner(ts, t, depth)?,
                 b.compile_inner(ts, t + 1, depth)?,
             ),
-            Prop::DisableIf(c, p) => Expr::or(vec![
-                c.compile_inner(ts, t, depth)?,
-                p.compile_inner(ts, t, depth)?,
-            ]),
+            Prop::DisableIf(..) => {
+                // Routed through compile_decided above;
+                // unreachable in practice.
+                unreachable!("disable iff compiles via compile_decided")
+            }
             Prop::Past(p) => {
                 if t == 0 {
                     return Err("$past at attempt cycle 0 has no history".into());
