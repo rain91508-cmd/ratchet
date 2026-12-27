@@ -557,19 +557,63 @@ let ports = ratchet::sva! {
 };
 ```
 
+`let` declarations, clocking blocks, and defaults
+(IEEE 1800 11.12/14.12/16.15): `let name[(formals)] =
+expression;` at sva! block level, with the same
+formals as sequence/property ports (typed/untyped/
+`sequence`/`property`, defaults, named/empty actuals,
+bare reference when every formal has a default).
+Expansion is formal substitution + ordinary parse, so
+the AST is identical to the inline spelling in
+boolean/sequence/property and arithmetic position
+(`let total = count + 1;` then `total == 3`); a let is
+an expression, so `.triggered` on a let refuses by
+name, as do recursive lets and shadowing an existing
+binding. `clocking [name] @(posedge clk); endclocking`
+and `default clocking [name] @(posedge clk);
+endclocking` declare the single tick: a named block
+spells `@name` / `@(name)` in the clock position, and
+after a default clocking a concurrent statement may
+omit the clock entirely (explicit `@(posedge clk)`
+stays legal). `default disable iff <expr>;` (bare or
+parenthesized) applies to later concurrent statements
+with no explicit `disable iff` — an explicit disable
+overrides the default, it does not merge with it
+(Verilator-checked); cover sequence takes the default
+too. Only one default clocking and one default
+disable per block (IEEE), second declarations refuse
+by name. Clocking block items (input/output skews,
+signal lists) refuse by name: the single tick has no
+skew/sampling model.
+
+```rust
+let let_clocking = ratchet::sva! {
+    census(req, grant, count, reset);
+    let ready = req && grant;
+    let room(n = 4) = count < n;
+    default clocking cb @(posedge clk); endclocking
+    default disable iff (reset);
+    p1: assert property (ready |-> ##1 grant);
+    p2: assert property (@cb room(2) |-> grant);
+    p3: assert property (disable iff (!reset) req |-> grant);
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — directional/`local` formals,
 match-item subroutine calls, local use after a
-variable-length delay, `let`,
-`checker`, `default clocking`/`default disable iff`,
-`bind` in the surface, `$asserton`-family control tasks,
+variable-length delay, recursive/shadowing `let`,
+`.triggered` on a let, second default clocking /
+default disable, clocking block items,
+`checker`, `bind` in the surface, `$asserton`-family control tasks,
 temporal immediate expressions, cover `else` actions,
 restrict action blocks, non-severity/multiple/format-arg
 action statements;
-clocking — omitted/default clock, non-`@(posedge clk)`
-edges, nested/multi-clock events, sequence event
-control `@(seq)`; sequence operators — `[*+]` (not IEEE;
+clocking — omitted clock with no default clocking
+declared, non-`@(posedge clk)` edges, undeclared
+`@name` clocking events, nested/multi-clock events,
+sequence event control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
 undeclared parameter bounds (declare
 `parameter`/`localparam` in-block); property operators —
@@ -585,7 +629,7 @@ concat operands, pattern literals outside
 `==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;
 expression position only), function calls (in-block
-`spec` calls only), string literals, sized literals
+`spec`/`let` calls only), string literals, sized literals
 with x/z digits or width outside 1..=128, part-select
 bounds that are not constant, and indexed-part width
 that is not constant. Cast spellings that do not
