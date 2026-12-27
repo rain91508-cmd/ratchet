@@ -10090,8 +10090,10 @@ pub fn expand_formal_attr_item(
 // anything else is a hard error. Leaf census is declared with a
 // `census(a, b, ...);` statement and validated at macro time:
 // unknown leaf = compile error naming the leaf. SVA breadth
-// (2026-12-25): bounded goto `p[->n:bound]`, non-consecutive
-// `p[=n:bound]`, `a intersect b`, `e throughout seq`,
+// (2026-12-25): cycle-bounded goto `p[->n within bound]`,
+// non-consecutive `p[=n within bound]` (IEEE `[->m:n]`
+// occurrence range since 2026-12-27), `a intersect b`,
+// `e throughout seq`,
 // `a within b`, `first_match(seq)`. Unbounded goto
 // `p[->n]` / `p[->n:$]` (2026-12-26) is liveness
 // (Prop::GotoUnbounded). Refused loudly, naming
@@ -11619,11 +11621,13 @@ impl SvaParser {
         Ok(base)
     }
     /// `[*n]` bounded repetition: holds n consecutive cycles.
-    /// Bounded goto `[->n:bound]` / non-consecutive
-    /// `[=n:bound]` (2026-12-25); unbounded goto
+    /// Cycle-bounded goto `[->n within bound]` /
+    /// non-consecutive `[=n within bound]` (2026-12-25,
+    /// respelled 2026-12-27); IEEE occurrence-range
+    /// `[->lo:hi]` / `[=lo:hi]` (liveness); unbounded goto
     /// `[->n]` / `[->n:$]` (2026-12-26, liveness).
     /// `[*]` and unbounded non-consecutive `[=n]` /
-    /// `[=n:$]` are refused naming the bounded form.
+    /// `[=n:$]` are refused naming the range form.
     fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
         if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
             let mut sub = match self.next() {
@@ -11668,12 +11672,16 @@ impl SvaParser {
             }
             return Ok(quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*])));
         }
-        // Bounded goto [->n:bound] / non-consecutive
-        // [=n:bound]; unbounded goto [->n] / [->n:$].
+        // Cycle-bounded goto [->n within bound] /
+        // non-consecutive [=n within bound]; IEEE
+        // occurrence-range [->lo:hi] / [=lo:hi]
+        // (liveness); unbounded goto [->n] / [->n:$].
+        // The colon form is the IEEE count range, NOT a
+        // cycle bound (2026-12-27 divergence fix).
         let goto = if self.eat_punct('-') {
             if !self.eat_punct('>') {
                 return Err(self.err(
-                    "expected [->n], [->n:$], or [->n:bound] goto repetition in sva! DSL"
+                    "expected [->n], [->n:$], [->lo:hi], or [->n within bound] goto repetition in sva! DSL"
                         .into(),
                 ));
             }
@@ -11685,18 +11693,20 @@ impl SvaParser {
         };
         if let Some(goto) = goto {
             let n = self.int_lit()?;
-            // Unbounded form: no colon, or `:$`. The
-            // bounded form returns from inside.
-            if self.eat_punct(':') && !self.eat_punct('$') {
+            // Cycle-bounded form: [->n within bound].
+            if self.eat_ident("within") {
                 let bound = self.int_lit()?;
+                let spelling = if goto {
+                    "[->n within bound]"
+                } else {
+                    "[=n within bound]"
+                };
                 if self.peek().is_some() {
-                    let spelling = if goto { "[->n:bound]" } else { "[=n:bound]" };
                     return Err(
                         self.err(format!("trailing tokens in {spelling} repetition"))
                     );
                 }
                 if n <= 0 || bound < 0 || bound > 64 || n > bound + 1 {
-                    let spelling = if goto { "[->n:bound]" } else { "[=n:bound]" };
                     return Err(self.err(format!(
                         "bad {spelling} repetition: count {n} bound {bound} (count >= 1, bound <= 64, count <= bound+1; named refusal)"
                     )));
@@ -11712,6 +11722,35 @@ impl SvaParser {
                     #bound
                 )));
             }
+            // IEEE occurrence-range form: [->lo:hi].
+            if self.eat_punct(':') && !self.eat_punct('$') {
+                let hi = self.int_lit()?;
+                let spelling = if goto { "[->lo:hi]" } else { "[=lo:hi]" };
+                if self.peek().is_some() {
+                    return Err(
+                        self.err(format!("trailing tokens in {spelling} repetition"))
+                    );
+                }
+                if n <= 0 || hi < n || hi > 64 {
+                    return Err(self.err(format!(
+                        "bad {spelling} occurrence-range repetition: lo {n} hi {hi} (lo >= 1, lo <= hi, hi <= 64; named refusal; cycle-bounded form spells [->n within bound])"
+                    )));
+                }
+                let (lo, hi) = (n as u32, hi as u32);
+                let ctor = syn::Ident::new(
+                    if goto {
+                        "GotoRange"
+                    } else {
+                        "NonConsecutiveRange"
+                    },
+                    proc_macro2::Span::call_site(),
+                );
+                return Ok(quote!(::ratchet_formal::prop::Prop::#ctor(
+                    Box::new(#base),
+                    #lo,
+                    #hi
+                )));
+            }
             if self.peek().is_some() {
                 return Err(self.err(
                     "trailing tokens in unbounded repetition (named refusal)".into(),
@@ -11719,7 +11758,7 @@ impl SvaParser {
             }
             if !goto {
                 return Err(self.refused(
-                    "unbounded [=n] non-consecutive repetition (use bounded [=n:bound]; unbounded goto [->n] is the liveness form)",
+                    "unbounded [=n] non-consecutive repetition (use occurrence-range [=n:n] or cycle-bounded [=n within bound]; unbounded goto [->n] is the liveness form)",
                 ));
             }
             if n <= 0 || n > 64 {
@@ -11734,7 +11773,7 @@ impl SvaParser {
             )));
         }
         Err(self.err(
-            "expected [*n], [->n], [->n:$], [->n:bound], or [=n:bound] repetition in sva! DSL"
+            "expected [*n], [->n], [->n:$], [->lo:hi], [=lo:hi], [->n within bound], or [=n within bound] repetition in sva! DSL"
                 .into(),
         ))
     }
