@@ -4307,6 +4307,7 @@ impl Prop {
             Prop::Concat(a, lo, hi, b) => Prop::Concat(Box::new(a.bind_leaf_widths(widths)), *lo, *hi, Box::new(b.bind_leaf_widths(widths))),
             Prop::And(v) => Prop::And(v.iter().map(|p| p.bind_leaf_widths(widths)).collect()),
             Prop::Or(v) => Prop::Or(v.iter().map(|p| p.bind_leaf_widths(widths)).collect()),
+            Prop::FollowedBy(x, a, b) => Prop::FollowedBy(*x, Box::new(a.bind_leaf_widths(widths)), Box::new(b.bind_leaf_widths(widths))),
         }
     }
 
