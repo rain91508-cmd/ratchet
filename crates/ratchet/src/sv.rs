@@ -392,6 +392,57 @@ impl<T: SvLayout> LayoutDispatch for LayoutProbe<T> {
     }
 }
 
+/// Compact probe for derive-generated `SvLayout` bodies: one
+/// macro call per field instead of a block with a `use` and a
+/// fully-qualified `LayoutProbe` path. The expansion is the
+/// autoref dispatch above, resolved at the call site where
+/// the field type is known (see [`LayoutProbe`]).
+#[macro_export]
+macro_rules! __cl_layout_probe {
+    ($ty:ty) => {{
+        use $crate::sv::LayoutDispatch as _;
+        $crate::sv::LayoutProbe::<$ty>::new().__cl_layout()
+    }};
+}
+
+/// Derive-generated `SvLayout` constructors: array-of-`&str`
+/// forms so generated bodies carry no `vec!` / `.to_string()`
+/// per field (211 impls / 1,285 fields in the Nova stub;
+/// the vec form cost ~2 s of the cl_types crate build).
+/// Values are identical to [`TypeLayout::struct_of`] etc.
+#[doc(hidden)]
+pub fn struct_layout<const N: usize>(
+    name: &str,
+    fields: [(&str, TypeLayout); N],
+) -> Option<TypeLayout> {
+    Some(TypeLayout::struct_of(
+        name,
+        fields
+            .into_iter()
+            .map(|(n, l)| (n.to_string(), l))
+            .collect(),
+    ))
+}
+
+#[doc(hidden)]
+pub fn enum_layout<const N: usize>(
+    name: &str,
+    variants: [(&str, Option<TypeLayout>); N],
+) -> Option<TypeLayout> {
+    Some(TypeLayout::enum_of(
+        name,
+        variants
+            .into_iter()
+            .map(|(n, l)| (n.to_string(), l))
+            .collect(),
+    ))
+}
+
+#[doc(hidden)]
+pub fn tuple_layout<const N: usize>(elems: [TypeLayout; N]) -> TypeLayout {
+    TypeLayout::tuple_of(elems.into_iter().collect())
+}
+
 /// Layout of one component field, as recorded at registration.
 #[derive(Clone, Debug)]
 pub struct FieldLayout {

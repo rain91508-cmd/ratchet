@@ -2556,9 +2556,13 @@ fn lower_lit(
                     _ => Ty::Int(IntTy::new(true, 32)),
                 }
             };
+            // Parse as u128 and keep the bit pattern: the
+            // u128 mask literal 0xffff...ffff (sail-generated
+            // bitfield code) does not fit i128, and rejecting
+            // it failed ~300 isa helpers into rustc fallback.
             let v = i
-                .base10_parse::<i128>()
-                .map_err(|e| format!("bad int literal: {e}"))?;
+                .base10_parse::<u128>()
+                .map_err(|e| format!("bad int literal: {e}"))? as i128;
             let val = emit_iconst(builder, &ty, v)?;
             Ok(Val {
                 ty,
@@ -9132,8 +9136,9 @@ fn eval_const_expr(
                     .or_else(|| expected.cloned().filter(|t| t.is_int()))
                     .unwrap_or(Ty::Int(IntTy::new(true, 32)));
                 let v = i
-                    .base10_parse::<i128>()
-                    .map_err(|e| format!("bad const int literal: {e}"))?;
+                    .base10_parse::<u128>()
+                    .map_err(|e| format!("bad const int literal: {e}"))?
+                    as i128;
                 Ok((v, ty))
             }
             syn::Lit::Bool(b) => Ok((if b.value { 1 } else { 0 }, Ty::Bool)),
@@ -12340,7 +12345,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "25";
+pub(crate) const CACHE_VERSION: &str = "26";
 
 
 
@@ -13318,7 +13323,13 @@ enum JobKind {
 struct Job {
     kind: JobKind,
     stack: usize,
-    retry_stack: bool,
+    /// Stack-frame retry ceiling on overflow (0 = no
+    /// retry). Actions/TB retry to 1 MB; helpers do not
+    /// retry: Cranelift-compiling the huge sail matches
+    /// that overflow (encdec_* etc) cost +32 s clean emit
+    /// at a 256 KB cap for ~15 objects and a barely
+    /// smaller stub (measured 2026-12-27).
+    retry_stack_max: usize,
 }
 
 type JobOutcome = (Result<(Vec<u8>, CodegenOutput), String>, usize);
@@ -13424,9 +13435,8 @@ fn run_job(
         let r = run_job_once(isa, model, layouts, job);
         match &r {
             Err(e)
-                if job.retry_stack
-                    && e.contains("stack frame overflow")
-                    && attempt_stack < (1 << 20) =>
+                if e.contains("stack frame overflow")
+                    && attempt_stack < job.retry_stack_max =>
             {
                 attempt_stack *= 4;
             }
@@ -13930,7 +13940,7 @@ pub fn emit_object(
                 CacheLoad::Miss => EntryInit::Miss(Job {
                     kind: JobKind::Action { comp: comp.name.clone(), idx },
                     stack: STACK_SIZE,
-                    retry_stack: true,
+                    retry_stack_max: 1 << 20,
                 }),
             };
             entries.push(Entry {
@@ -13975,7 +13985,7 @@ pub fn emit_object(
             CacheLoad::Miss => EntryInit::Miss(Job {
                 kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
                 stack: STACK_SIZE,
-                retry_stack: true,
+                retry_stack_max: 1 << 20,
             }),
         };
         entries.push(Entry {
@@ -14046,7 +14056,7 @@ pub fn emit_object(
                     ret: h.ret.clone(),
                 },
                 stack: STACK_SIZE,
-                retry_stack: false,
+                retry_stack_max: 0,
             }),
         };
         entries.push(Entry {
@@ -14101,7 +14111,7 @@ pub fn emit_object(
                 CacheLoad::Miss => EntryInit::Miss(Job {
                     kind: JobKind::Instance { inst: inst.clone(), fname },
                     stack: STACK_SIZE,
-                    retry_stack: false,
+                    retry_stack_max: 0,
                 }),
             };
             entries.push(Entry {

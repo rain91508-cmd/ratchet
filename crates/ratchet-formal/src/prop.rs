@@ -282,6 +282,13 @@ pub enum PropExpr {
     /// cycles later; the sva! surface spells the
     /// capture, never this node directly.
     Past(Box<PropExpr>, u32),
+    /// `$past(expr, n, enable)`: value of `expr` at the
+    /// n-th tick strictly before the evaluation cycle
+    /// at which `enable` was true (IEEE 1800 16.9.3
+    /// gating expression: only enabled ticks count).
+    /// Unbounded history search: evaluator and native
+    /// SVA exact; SMT/monitor refuse by name.
+    PastEnabled(Box<PropExpr>, u32, Box<Prop>),
     /// Concatenation `{a, b, ..}` (replication
     /// `{n{a}}` expands to n copies at parse): operand
     /// widths sum; each operand contributes its low
@@ -313,6 +320,10 @@ impl PropExpr {
                 out.insert(name.clone());
             }
             PropExpr::Past(e, _) => e.leaves(out),
+            PropExpr::PastEnabled(e, _, en) => {
+                e.leaves(out);
+                en.leaves(out);
+            }
             PropExpr::Concat(v) => {
                 for e in v {
                     e.leaves(out);
@@ -358,7 +369,7 @@ impl PropExpr {
                 }
                 Some(total)
             }
-            PropExpr::Neg(e) | PropExpr::BitNot(e) | PropExpr::Past(e, _) => {
+            PropExpr::Neg(e) | PropExpr::BitNot(e) | PropExpr::Past(e, _) | PropExpr::PastEnabled(e, ..) => {
                 e.static_width()
             }
             PropExpr::Ternary(_, a, b) => {
@@ -483,7 +494,7 @@ impl PropExpr {
             }
             // History needs the trace; eval_hist handles
             // it. A bare row has no past: undecided.
-            PropExpr::Past(_, _) => None,
+            PropExpr::Past(_, _) | PropExpr::PastEnabled(..) => None,
             PropExpr::Concat(v) => {
                 // Exact only when every operand width is
                 // static; a bare-leaf operand's width is
@@ -605,6 +616,27 @@ impl PropExpr {
             PropExpr::Past(e, n) => {
                 let back = t.checked_sub(*n as usize)?;
                 e.eval_hist(rows, back, ctx)
+            }
+            PropExpr::PastEnabled(e, n, en) => {
+                if *n == 0 {
+                    return e.eval_hist(rows, t, ctx);
+                }
+                let mut seen = 0u32;
+                let mut k = t;
+                while k > 0 {
+                    k -= 1;
+                    match en.eval(rows, k) {
+                        Some(true) => {
+                            seen += 1;
+                            if seen == *n {
+                                return e.eval_hist(rows, k, ctx);
+                            }
+                        }
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                None
             }
             PropExpr::Neg(e) => Some(Self::wrap(
                 -e.eval_hist(rows, t, ctx)?,
@@ -755,6 +787,9 @@ impl PropExpr {
     pub fn past_depth(&self) -> u32 {
         match self {
             PropExpr::Past(e, n) => n + e.past_depth(),
+            PropExpr::PastEnabled(e, n, _) => {
+                129 + n + e.past_depth()
+            }
             PropExpr::Neg(e)
             | PropExpr::Typed(e, ..)
             | PropExpr::BitNot(e)
@@ -953,6 +988,14 @@ pub enum Prop {
     /// $past(p): p at the previous cycle. Attempt cycles in
     /// BMC/monitor compilation must start at >= 1 when present.
     Past(Box<Prop>),
+    /// `$past(p, n, enable)`: p at the n-th tick
+    /// strictly before the attempt cycle at which
+    /// `enable` was true (IEEE 1800 16.9.3 gating
+    /// expression; only enabled ticks count). Fixed
+    /// depth without enable desugars to nested `Past`.
+    /// Unbounded history search: evaluator/native
+    /// exact, SMT/monitor refuse by name.
+    PastEnabled(Box<Prop>, u32, Box<Prop>),
     /// Sampled-value system function over a census leaf:
     /// `$rose(req)`, `$stable(count)`, `$onehot(grant)`.
     SysFn(SysFn, String),
@@ -1060,6 +1103,27 @@ impl Prop {
     pub fn isunknown(name: &str) -> Prop {
         Prop::SysFn(SysFn::IsUnknown, name.into())
     }
+    /// `$past(p, n)`: fixed depth; n=0 is `$sampled(p)`.
+    pub fn past_n(p: Prop, n: u32) -> Prop {
+        let mut out = p;
+        for _ in 0..n {
+            out = Prop::Past(Box::new(out));
+        }
+        out
+    }
+    /// `$past(p, n, enable)`; n=0 is `$sampled(p)`.
+    pub fn past_enabled(p: Prop, n: u32, enable: Prop) -> Prop {
+        if n == 0 {
+            p
+        } else {
+            Prop::PastEnabled(Box::new(p), n, Box::new(enable))
+        }
+    }
+    /// `$sampled(p)`: census leaves are sampled at the
+    /// tick, so this is the identity in the cycle model.
+    pub fn sampled(p: Prop) -> Prop {
+        p
+    }
     pub fn triggered(seq: Prop) -> Prop {
         Prop::Triggered(Box::new(seq))
     }
@@ -1159,7 +1223,8 @@ impl Prop {
             | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::UntilWith(a, b)
@@ -1280,6 +1345,9 @@ impl Prop {
             | Prop::Repeat(_, _, None)
             | Prop::Concat(_, _, None, _) => None,
             Prop::Past(p) => p.window(),
+            Prop::PastEnabled(p, _, en) => {
+                Some(p.window()?.max(en.window()?))
+            }
             Prop::Goto(p, _, bound) | Prop::NonConsecutive(p, _, bound) => {
                 p.window().map(|w| w + bound)
             }
@@ -1371,7 +1439,8 @@ impl Prop {
             | Prop::NonConsecutiveRange(inner, ..) => {
                 inner.is_sequence_form()
             }
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::Intersect(a, b)
             | Prop::Within(a, b)
             | Prop::SeqAnd(a, b)
@@ -1623,6 +1692,24 @@ impl Prop {
                 }
                 p.breadth_error()
             }
+            Prop::PastEnabled(p, n, en) => {
+                if *n == 0 || *n > 128 {
+                    return Some(format!(
+                        "$past(expr, {n}, enable) depth outside 1..=128 (named refusal)"
+                    ));
+                }
+                if p.admits_empty() || p.window() != Some(0) {
+                    return Some(
+                        "$past of a temporal/empty-match sequence (named refusal; $past takes a boolean expression)".into(),
+                    );
+                }
+                if en.window() != Some(0) || en.is_liveness() || en.admits_empty() {
+                    return Some(
+                        "$past enable expression is not a boolean expression (named refusal; temporal/liveness enable)".into(),
+                    );
+                }
+                p.breadth_error().or_else(|| en.breadth_error())
+            }
             Prop::Next(p)
             | Prop::Delay(_, p)
             | Prop::DelayRange(_, _, p)
@@ -1796,7 +1883,7 @@ impl Prop {
                         | PropExpr::Typed(x, ..)
                         | PropExpr::BitNot(x)
                         | PropExpr::Reduce(_, x)
-                        | PropExpr::Past(x, _) => has_div(x),
+                        | PropExpr::Past(x, _) | PropExpr::PastEnabled(x, ..) => has_div(x),
                         PropExpr::Ternary(_, a, b) => has_div(a) || has_div(b),
                         PropExpr::Select(base, lo, _) => {
                             has_div(base) || has_div(lo)
@@ -1837,7 +1924,7 @@ impl Prop {
                                 || c.is_liveness()
                                 || c.contains_disable()
                                 || matches!(c.as_ref(), Prop::SysFn(..))
-                                || matches!(c.as_ref(), Prop::Past(_))
+                                || matches!(c.as_ref(), Prop::Past(_) | Prop::PastEnabled(..))
                                 || matches!(c.as_ref(), Prop::Triggered(_))
                             {
                                 return Some(
@@ -1939,7 +2026,8 @@ impl Prop {
             | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.is_liveness(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::Implies(a, b)
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
@@ -1994,7 +2082,8 @@ impl Prop {
             | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_disable(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_disable()),
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::UntilWith(a, b)
@@ -2052,7 +2141,8 @@ impl Prop {
             | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_abort(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_abort()),
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::UntilWith(a, b)
@@ -2109,7 +2199,8 @@ impl Prop {
             | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_always(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_always()),
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::UntilWith(a, b)
@@ -2546,6 +2637,27 @@ impl Prop {
                 } else {
                     p.eval_inner(rows, t - 1, final_trace)
                 }
+            }
+            Prop::PastEnabled(p, n, en) => {
+                if *n == 0 {
+                    return p.eval_inner(rows, t, final_trace);
+                }
+                let mut seen = 0u32;
+                let mut k = t;
+                while k > 0 {
+                    k -= 1;
+                    match en.eval_inner(rows, k, final_trace) {
+                        Some(true) => {
+                            seen += 1;
+                            if seen == *n {
+                                return p.eval_inner(rows, k, final_trace);
+                            }
+                        }
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                None
             }
             Prop::SysFn(kind, name) => {
                 let cur = *rows.get(t)?.get(name)?;
@@ -2986,6 +3098,15 @@ impl Prop {
                     } else {
                         (BTreeSet::from([t]), false, und)
                     }
+                }
+            }
+            Prop::PastEnabled(..) => {
+                // Boolean at t: ends {t} iff p held at the
+                // n-th enabled tick strictly before t.
+                match self.eval(rows, t) {
+                    Some(true) => (BTreeSet::from([t]), false, false),
+                    Some(false) => (BTreeSet::new(), false, false),
+                    None => (BTreeSet::new(), false, true),
                 }
             }
             Prop::Goto(p, count, bound)
@@ -3565,6 +3686,13 @@ impl Prop {
                     p.eval(rows, start - 1)
                 } else {
                     None
+                }
+            }
+            Prop::PastEnabled(..) => {
+                if end != start {
+                    Some(false)
+                } else {
+                    self.eval(rows, start)
                 }
             }
             Prop::Goto(p, count, bound) => {
@@ -4414,6 +4542,7 @@ impl Prop {
                 }
                 p.compile_decided(ts, t - 1, horizon, depth)?
             }
+            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
             Prop::Always(p) => {
                 let w = p.window().ok_or_else(|| {
                     "liveness property inside always has no finite monitor/SMT window (refused by name)"
@@ -4727,6 +4856,7 @@ impl Prop {
                     )
                 }
             }
+            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if end != start {
                     (Expr::Bool(false), Expr::Bool(true))
@@ -5356,6 +5486,7 @@ impl Prop {
                     Expr::and(conj)
                 }
             }
+            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if offset != 0 {
                     Expr::Bool(false)
@@ -6199,6 +6330,7 @@ impl Prop {
                     };
                     Ok((expr, ctx.or(Some((false, *width)))))
                 }
+                PropExpr::PastEnabled(..) => Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
                 PropExpr::Past(inner, n) => {
                     let back = t.checked_sub(*n as usize).ok_or_else(|| {
                         format!(
@@ -6246,7 +6378,10 @@ impl Prop {
                             ),
                             PropExpr::Neg(x)
                             | PropExpr::BitNot(x)
-                            | PropExpr::Past(x, _) => bound_width(x, ts),
+                            | PropExpr::Past(x, _)
+                            | PropExpr::PastEnabled(x, ..) => {
+                                bound_width(x, ts)
+                            }
                             PropExpr::Ternary(_, a, b) => {
                                 match (bound_width(a, ts), bound_width(b, ts)) {
                                     (Ok(x), Ok(y)) => Ok(x.max(y)),
@@ -6699,6 +6834,7 @@ impl Prop {
                     )
                 }
             },
+            Prop::PastEnabled(..) => return Err("$past(expr, n, enable) gating expression has unbounded history search (refused by name in SMT/monitor compilation; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -7739,7 +7875,8 @@ impl NamedProp {
                         | Prop::RangedEventually(_, _, _, q)
                         | Prop::NextTime(_, _, q) => has_triggered(q),
                         Prop::And(v) | Prop::Or(v) => v.iter().any(has_triggered),
-                        Prop::Until(a, b, _)
+                        Prop::PastEnabled(a, _, b)
+                        | Prop::Until(a, b, _)
                         | Prop::StrongUntil(a, b)
                         | Prop::WeakUntil(a, b)
                         | Prop::UntilWith(a, b)
@@ -7845,7 +7982,8 @@ impl NamedProp {
                     Prop::And(v) | Prop::Or(v) => {
                         v.iter().find_map(property_form)
                     }
-                    Prop::Until(a, b, _)
+                    Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
                     | Prop::Intersect(a, b)
                     | Prop::Throughout(a, b)
                     | Prop::Within(a, b)
@@ -8510,12 +8648,11 @@ fn sv_lex(text: &str) -> Result<Vec<SvTok>, String> {
                             .into(),
                     )
                 }
-                '@' => {
-                    return Err(
-                        "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only; named refusal)"
-                            .into(),
-                    )
-                }
+                // Only the exact clock argument
+                // @(posedge clk) of $past/$rose/... is
+                // accepted, by the parser; any other @
+                // refuses there by name.
+                '@' => ("@", 1),
                 '"' => return Err("string literal (named refusal)".into()),
                 _ => {
                     return Err(format!(
@@ -9413,6 +9550,92 @@ impl SvExprParser<'_> {
         Ok(val)
     }
 
+    /// `$past(expr[, n[, enable[, @(posedge clk)]]])`
+    /// and `$sampled(expr)` in arithmetic position.
+    /// Depth is a literal 0..=128 (empty = 1); enable
+    /// is a boolean expression; the clock argument
+    /// must spell the single tick exactly.
+    fn parse_sampled_fn(
+        &mut self,
+        name: &str,
+    ) -> Result<SvVal, String> {
+        self.expect_punct("(", name)?;
+        if self.peek_punct(")") {
+            return Err(format!("{name} with no argument (named refusal)"));
+        }
+        let inner = self.parse_implies()?;
+        if name == "$sampled" {
+            if self.peek_punct(",") {
+                return Err(
+                    "$sampled(expr, ..) extra argument (IEEE $sampled takes one argument, no clock argument; named refusal)".into(),
+                );
+            }
+            self.expect_punct(")", "$sampled(expr)")?;
+            return Ok(inner);
+        }
+        let mut depth: i128 = 1;
+        let mut enable: Option<Prop> = None;
+        if self.eat_punct(",") {
+            if !self.peek_punct(",") && !self.peek_punct(")") {
+                let neg = self.eat_punct("-");
+                match self.peek().cloned() {
+                    Some(SvTok::Int(v)) => {
+                        self.pos += 1;
+                        depth = if neg { -v } else { v };
+                    }
+                    _ => {
+                        return Err(
+                            "$past depth is not an integer literal (constant-expression depth; named refusal)".into(),
+                        )
+                    }
+                }
+            }
+            if self.eat_punct(",") {
+                if !self.peek_punct(",") && !self.peek_punct(")") {
+                    enable = Some(self.parse_implies()?.into_prop());
+                }
+                if self.eat_punct(",") {
+                    // Clock argument: exact @(posedge clk).
+                    let ok = self.eat_punct("@")
+                        && self.eat_punct("(")
+                        && self.peek_ident() == Some("posedge")
+                        && {
+                            self.pos += 1;
+                            self.peek_ident() == Some("clk")
+                        }
+                        && {
+                            self.pos += 1;
+                            self.eat_punct(")")
+                        };
+                    if !ok {
+                        return Err(
+                            "$past clock argument is not @(posedge clk) (single-tick clock only; named refusal)".into(),
+                        );
+                    }
+                }
+            }
+        }
+        if self.peek_punct(",") {
+            return Err(
+                "$past(expr, n, enable, clock, ..) too many arguments (named refusal)".into(),
+            );
+        }
+        self.expect_punct(")", "$past(..)")?;
+        if !(0..=128).contains(&depth) {
+            return Err(format!(
+                "$past(expr, {depth}) depth outside 0..=128 (named refusal)"
+            ));
+        }
+        let expr = inner.into_expr();
+        Ok(SvVal::Expr(match (depth, enable) {
+            (0, _) => expr,
+            (n, None) => PropExpr::Past(Box::new(expr), n as u32),
+            (n, Some(en)) => {
+                PropExpr::PastEnabled(Box::new(expr), n as u32, Box::new(en))
+            }
+        }))
+    }
+
     fn parse_primary(&mut self) -> Result<SvVal, String> {
         match self.peek().cloned() {
             Some(SvTok::Int(v)) => {
@@ -9451,6 +9674,9 @@ impl SvExprParser<'_> {
                         ))
                     }
                     _ => {}
+                }
+                if name == "$past" || name == "$sampled" {
+                    return self.parse_sampled_fn(&name);
                 }
                 if name == "countones" || name == "$countones" {
                     self.expect_punct("(", "$countones(leaf)")?;
@@ -9715,7 +9941,9 @@ impl SvExprParser<'_> {
 /// select/sized literal), routing it to the SV parser
 /// instead of the Rust-shaped syn parser?
 fn sv_expr_marker(text: &str) -> bool {
-    if text.contains("===")
+    if text.contains("$past")
+        || text.contains("$sampled")
+        || text.contains("===")
         || text.contains("!==")
         || text.contains("==?")
         || text.contains("!=?")

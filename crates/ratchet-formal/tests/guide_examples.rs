@@ -48,14 +48,28 @@ fn guide_repetition_examples() {
 }
 
 #[test]
+fn guide_const_bounds_examples() {
+    let cb = ratchet::sva! {
+        census(req, grant, busy);
+        parameter int LAT = 1 + 1;
+        localparam HI = LAT * 3;
+        resp: assert property (@(posedge clk) req |-> ##[1:HI] grant);
+        run: cover property (@(posedge clk) busy[*LAT:HI - 2]);
+    };
+    assert_eq!(cb.len(), 2);
+}
+
+#[test]
 fn guide_sysfn_examples() {
     let sys = ratchet::sva! {
         census(req, grant, count, busy);
         edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
         quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
         arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+        prev: assert property (@(posedge clk) $past(count, 2) == $sampled(count));
+        gated: assert property (@(posedge clk) busy |-> $past(req, 1, busy));
     };
-    assert_eq!(sys.len(), 3);
+    assert_eq!(sys.len(), 5);
 }
 
 #[test]
