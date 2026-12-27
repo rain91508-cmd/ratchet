@@ -388,6 +388,180 @@ fn write_module_cache(path: &Path, key: u64, text: &str) -> Result<(), String> {
     write_if_changed(path, &content)
 }
 
+/// Derive-expansion cache: ratchet-derive expanders are pure
+/// functions of (kind, attr tokens, item tokens), but the
+/// per-module stub cache key includes the global model shape
+/// hash, so any shape change re-expands every item (Nova
+/// LSQv2: ~25s of clean/signature-miss render). This cache
+/// is keyed per item, so unchanged items hit across shape
+/// changes and across output directories.
+///
+/// Key: hash(kind, attr token text, item token text,
+/// expander source hash from build.rs, cache version). The
+/// item token text includes attrs/cfg/visibility, so context
+/// affecting expansion is in the key; patching after
+/// expansion (model-dependent) still runs every render and
+/// is not cached. Errors are not cached (recomputed so the
+/// diagnostic is exact).
+///
+/// Storage: one aggregate binary file (magic, version,
+/// expander hash, entries, whole-file checksum); corrupt or
+/// stale = empty. Default dir is shared across outputs
+/// ($XDG_CACHE_HOME or ~/.cache, ratchet-frontend/expand),
+/// override RATCHET_FRONTEND_EXPAND_CACHE_DIR, disable
+/// RATCHET_FRONTEND_NO_EXPAND_CACHE=1 (same pattern as
+/// NO_PARSE_CACHE). Concurrent writers merge on save
+/// (temp + rename, last wins; lost entries are just misses).
+const EXPAND_CACHE_VERSION: u32 = 1;
+const EXPAND_CACHE_MAX_BYTES: usize = 256 << 20;
+
+struct ExpandCache {
+    dir: Option<std::path::PathBuf>,
+    map: FastMap<u64, String>,
+    dirty: bool,
+    hits: usize,
+    misses: usize,
+}
+
+fn expand_cache_dir(cache_dir: &Path) -> Option<std::path::PathBuf> {
+    if std::env::var_os("RATCHET_FRONTEND_NO_EXPAND_CACHE").is_some() {
+        return None;
+    }
+    if let Some(d) = std::env::var_os("RATCHET_FRONTEND_EXPAND_CACHE_DIR") {
+        return Some(std::path::PathBuf::from(d));
+    }
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME") {
+        if !x.is_empty() {
+            return Some(std::path::PathBuf::from(x).join("ratchet-frontend/expand"));
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        if !h.is_empty() {
+            return Some(std::path::PathBuf::from(h).join(".cache/ratchet-frontend/expand"));
+        }
+    }
+    Some(cache_dir.join("expand"))
+}
+
+impl ExpandCache {
+    fn load(cache_dir: &Path) -> Self {
+        let dir = expand_cache_dir(cache_dir);
+        let map = dir
+            .as_ref()
+            .and_then(|d| Self::read_file(&d.join("expand_cache.bin")))
+            .unwrap_or_default();
+        ExpandCache { dir, map, dirty: false, hits: 0, misses: 0 }
+    }
+
+    fn read_file(path: &Path) -> Option<FastMap<u64, String>> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() > EXPAND_CACHE_MAX_BYTES || bytes.len() < 32 {
+            return None;
+        }
+        let (body, tail) = bytes.split_at(bytes.len() - 8);
+        if crate::hash::fast_hash(body) != u64::from_le_bytes(tail.try_into().ok()?) {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = body.get(pos..pos + n)?;
+            pos += n;
+            Some(s)
+        };
+        if take(8)? != b"RTEXPND1" {
+            return None;
+        }
+        let version = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        if version != EXPAND_CACHE_VERSION {
+            return None;
+        }
+        if take(16)? != env!("RATCHET_EXPANDER_HASH").as_bytes() {
+            return None;
+        }
+        let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let mut map = FastMap::default();
+        map.reserve(count);
+        for _ in 0..count {
+            let key = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            let text = std::str::from_utf8(take(len)?).ok()?.to_string();
+            map.insert(key, text);
+        }
+        if pos != body.len() {
+            return None;
+        }
+        Some(map)
+    }
+
+    fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(dir) = &self.dir else { return };
+        // Merge entries written by a concurrent emit.
+        if let Some(other) = Self::read_file(&dir.join("expand_cache.bin")) {
+            for (k, v) in other {
+                self.map.entry(k).or_insert(v);
+            }
+        }
+        let mut entries: Vec<(&u64, &String)> = self.map.iter().collect();
+        entries.sort_by_key(|(k, _)| **k);
+        let mut buf = Vec::with_capacity(1 << 20);
+        buf.extend_from_slice(b"RTEXPND1");
+        buf.extend_from_slice(&EXPAND_CACHE_VERSION.to_le_bytes());
+        buf.extend_from_slice(env!("RATCHET_EXPANDER_HASH").as_bytes());
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (k, v) in entries {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            buf.extend_from_slice(v.as_bytes());
+            if buf.len() > EXPAND_CACHE_MAX_BYTES {
+                return;
+            }
+        }
+        let sum = crate::hash::fast_hash(&buf);
+        buf.extend_from_slice(&sum.to_le_bytes());
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = dir.join(format!("expand_cache.bin.tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("expand_cache.bin"));
+        }
+        self.dirty = false;
+    }
+
+    /// Cached expansion text for one item. `item`/`attr` are
+    /// the exact expander inputs; `f` runs on miss only.
+    fn expand(
+        &mut self,
+        kind: &str,
+        attr: &TokenStream,
+        item: &TokenStream,
+        f: impl FnOnce() -> Result<TokenStream, String>,
+    ) -> Result<String, String> {
+        if self.dir.is_none() {
+            return Ok(f()?.to_string());
+        }
+        let mut h = crate::hash::FastHasher::new();
+        h.write_str(kind);
+        h.write_str(env!("RATCHET_EXPANDER_HASH"));
+        h.write_u64(EXPAND_CACHE_VERSION as u64);
+        h.write_str(&attr.to_string());
+        h.write_str(&item.to_string());
+        let key = h.finish();
+        if let Some(text) = self.map.get(&key) {
+            self.hits += 1;
+            return Ok(text.clone());
+        }
+        self.misses += 1;
+        let text = f()?.to_string();
+        self.map.insert(key, text.clone());
+        self.dirty = true;
+        Ok(text)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SourceManifest {
     version: u32,
@@ -2069,12 +2243,18 @@ fn component_has_missing(model: &Model, name: &str) -> bool {
         .unwrap_or(true)
 }
 
+fn tokens_of(text: &str) -> Result<TokenStream, String> {
+    text.parse::<TokenStream>()
+        .map_err(|e| format!("parse cached expansion: {e}"))
+}
+
 fn emit_source_item(
     item: &syn::Item,
     model: &Model,
     out: &mut String,
     cg: &codegen::CodegenOutput,
     index: &ModuleIndex,
+    ec: &mut ExpandCache,
 ) -> Result<(), String> {
     match item {
         syn::Item::Struct(s) if item_has_attr(item, "cl_component") => {
@@ -2096,12 +2276,24 @@ fn emit_source_item(
             for (i, a) in s.attrs.iter().enumerate() {
                 if i < cl_pos {
                     if let Some(kind) = formal_prop_kind(a) {
-                        ratchet_derive::expand_formal_attr_item(
-                            kind,
-                            attr_tokens(a),
-                            s.to_token_stream(),
-                        )
-                        .map_err(|e| format!("expand_{kind} {}: {e}", s.ident))?;
+                        // Validation only; result discarded.
+                        // Cached success = empty text.
+                        let a_attr = attr_tokens(a);
+                        let a_item = s.to_token_stream();
+                        ec.expand(
+                            &format!("formal:{kind}"),
+                            &a_attr,
+                            &a_item,
+                            || {
+                                ratchet_derive::expand_formal_attr_item(
+                                    kind,
+                                    a_attr.clone(),
+                                    a_item.clone(),
+                                )
+                                .map(|_| TokenStream::new())
+                                .map_err(|e| format!("expand_{kind} {}: {e}", s.ident))
+                            },
+                        )?;
                         formal_to_strip.push(i);
                     }
                 }
@@ -2117,19 +2309,23 @@ fn emit_source_item(
                 })
                 .map(|(_, a)| a.clone())
                 .collect();
-            let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
-                .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
+            let item_ts = s2.to_token_stream();
+            let expanded = ec.expand("component", &attr, &item_ts, || {
+                ratchet_derive::expand_component_item(attr.clone(), item_ts.clone())
+                    .map_err(|e| format!("expand_component_item {}: {e}", s.ident))
+            })?;
             let has_probe = model
                 .components
                 .get(&s.ident.to_string())
                 .map(|c| c.actions.iter().any(|a| a.kind == ActionKind::Probe))
                 .unwrap_or(false);
-            let patched = if has_probe {
-                patch_component_expansion(expanded, model)?
+            if has_probe {
+                let patched =
+                    patch_component_expansion(tokens_of(&expanded)?, model)?;
+                push_tokens(out, &patched);
             } else {
-                expanded
-            };
-            push_tokens(out, &patched);
+                out.push_str(&expanded);
+            }
             out.push_str("\n\n");
         }
         syn::Item::Struct(s) => {
@@ -2140,9 +2336,12 @@ fn emit_source_item(
             if has_trace {
                 let mut di: syn::DeriveInput = syn::parse_quote!(#s);
                 di.attrs.clear();
-                let trace = ratchet_derive::expand_trace_derive(&di)
-                    .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))?;
-                push_tokens(out, &trace);
+                let di_ts = di.to_token_stream();
+                let trace = ec.expand("trace", &TokenStream::new(), &di_ts, || {
+                    ratchet_derive::expand_trace_derive(&di)
+                        .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))
+                })?;
+                out.push_str(&trace);
                 out.push_str("\n\n");
             }
         }
@@ -2154,9 +2353,12 @@ fn emit_source_item(
             if has_trace {
                 let mut di: syn::DeriveInput = syn::parse_quote!(#e);
                 di.attrs.clear();
-                let trace = ratchet_derive::expand_trace_derive(&di)
-                    .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))?;
-                push_tokens(out, &trace);
+                let di_ts = di.to_token_stream();
+                let trace = ec.expand("trace", &TokenStream::new(), &di_ts, || {
+                    ratchet_derive::expand_trace_derive(&di)
+                        .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))
+                })?;
+                out.push_str(&trace);
                 out.push_str("\n\n");
             }
         }
@@ -2176,8 +2378,11 @@ fn emit_source_item(
                 .unwrap_or_default();
             let mut imp2 = imp.clone();
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_impl").unwrap_or(false));
-            let expanded = ratchet_derive::expand_impl_item(attr, imp2.to_token_stream())
-                .map_err(|e| format!("expand_impl_item: {e}"))?;
+            let item_ts = imp2.to_token_stream();
+            let expanded = ec.expand("impl", &attr, &item_ts, || {
+                ratchet_derive::expand_impl_item(attr.clone(), item_ts.clone())
+                    .map_err(|e| format!("expand_impl_item: {e}"))
+            })?;
             let needs_patch = match &*imp.self_ty {
                 syn::Type::Path(tp) => tp
                     .path
@@ -2194,20 +2399,23 @@ fn emit_source_item(
                     .unwrap_or(false),
                 _ => false,
             };
-            let patched = if needs_patch {
-                patch_cl_impl(expanded, model)?
+            if needs_patch {
+                let patched = patch_cl_impl(tokens_of(&expanded)?, model)?;
+                push_tokens(out, &patched);
             } else {
-                expanded
-            };
-            push_tokens(out, &patched);
+                out.push_str(&expanded);
+            }
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) if item_has_attr(item, "cl_pure") => {
             let mut imp2 = imp.clone();
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_pure").unwrap_or(false));
-            let expanded = ratchet_derive::expand_pure_impl(&imp2, &ratchet_derive::PureCtx::default())
-                .map_err(|e| format!("expand_pure_impl: {e}"))?;
-            let mut em: syn::ItemImpl = syn::parse2(expanded)
+            let item_ts = imp2.to_token_stream();
+            let expanded = ec.expand("pure_impl", &TokenStream::new(), &item_ts, || {
+                ratchet_derive::expand_pure_impl(&imp2, &ratchet_derive::PureCtx::default())
+                    .map_err(|e| format!("expand_pure_impl: {e}"))
+            })?;
+            let mut em: syn::ItemImpl = syn::parse2(tokens_of(&expanded)?)
                 .map_err(|e| format!("parse expanded pure impl: {e}"))?;
             let tname = if let syn::Type::Path(tp) = &*em.self_ty {
                 tp.path.segments.last().map(|s| s.ident.to_string())
@@ -2243,9 +2451,12 @@ fn emit_source_item(
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) if item_has_attr(item, "spec") => {
-            let expanded = ratchet_derive::expand_spec_item(f.to_token_stream())
-                .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))?;
-            push_tokens(out, &expanded);
+            let item_ts = f.to_token_stream();
+            let expanded = ec.expand("spec", &TokenStream::new(), &item_ts, || {
+                ratchet_derive::expand_spec_item(item_ts.clone())
+                    .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))
+            })?;
+            out.push_str(&expanded);
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) => {
@@ -2255,9 +2466,12 @@ fn emit_source_item(
         syn::Item::Trait(t) if item_has_attr(item, "cl_interface") => {
             let mut t2 = t.clone();
             t2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_interface").unwrap_or(false));
-            let expanded = ratchet_derive::expand_interface_item(t2.to_token_stream())
-                .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))?;
-            push_tokens(out, &expanded);
+            let item_ts = t2.to_token_stream();
+            let expanded = ec.expand("interface", &TokenStream::new(), &item_ts, || {
+                ratchet_derive::expand_interface_item(item_ts.clone())
+                    .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))
+            })?;
+            out.push_str(&expanded);
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) => {
@@ -2911,6 +3125,7 @@ fn module_own_text(
     model_hash: u64,
     cg_hash: u64,
     index: &ModuleIndex,
+    ec: &mut ExpandCache,
 ) -> Result<String, String> {
     let key = module_cache_key(index, path, model_hash, cg_hash, false);
     let cache_path = module_cache_path(cache_dir, path);
@@ -2955,11 +3170,11 @@ fn module_own_text(
             }
         }
         if path.is_empty() {
-            emit_source_item(item, model, &mut own, cg, index)?;
+            emit_source_item(item, model, &mut own, cg, index, ec)?;
         } else {
             let mut it = item.clone();
             widen_item_vis(&mut it);
-            emit_source_item(&it, model, &mut own, cg, index)?;
+            emit_source_item(&it, model, &mut own, cg, index, ec)?;
         }
     }
     let comps: &[String] = index
@@ -2985,6 +3200,7 @@ fn pure_module_text(
     cg_hash: u64,
     index: &ModuleIndex,
     inner: bool,
+    ec: &mut ExpandCache,
 ) -> Result<String, String> {
     let c = path.last().cloned().unwrap_or_default();
     let key = module_cache_key(index, path, model_hash, cg_hash, true);
@@ -2996,9 +3212,11 @@ fn pure_module_text(
         return Ok(cached);
     }
     let m = build_module_item(path, model, index);
-    let expanded = ratchet_derive::expand_pure(&m)
-        .map_err(|e| format!("expand_pure {c}: {e}"))?;
-    let mut em: syn::ItemMod = syn::parse2(expanded)
+    let item_ts = m.to_token_stream();
+    let expanded = ec.expand("pure", &TokenStream::new(), &item_ts, || {
+        ratchet_derive::expand_pure(&m).map_err(|e| format!("expand_pure {c}: {e}"))
+    })?;
+    let mut em: syn::ItemMod = syn::parse2(tokens_of(&expanded)?)
         .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
     patch_pure_module(&mut em, path, model, cg);
     widen_module_vis(&mut em);
@@ -3030,21 +3248,22 @@ fn emit_module_tree(
     model_hash: u64,
     cg_hash: u64,
     index: &ModuleIndex,
+    ec: &mut ExpandCache,
 ) -> Result<(), String> {
     let children: Vec<String> = index.children_of(path).to_vec();
-    let own = module_own_text(model, path, cg, cache_dir, model_hash, cg_hash, index)?;
+    let own = module_own_text(model, path, cg, cache_dir, model_hash, cg_hash, index, ec)?;
     out.push_str(&own);
     for c in children {
         let mut cp = path.to_vec();
         cp.push(c.clone());
         if model.pure_paths.contains(&cp) {
             let text = pure_module_text(
-                model, &cp, cg, cache_dir, model_hash, cg_hash, index, false,
+                model, &cp, cg, cache_dir, model_hash, cg_hash, index, false, ec,
             )?;
             out.push_str(&text);
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
-            emit_module_tree(model, &cp, out, cg, cache_dir, model_hash, cg_hash, index)?;
+            emit_module_tree(model, &cp, out, cg, cache_dir, model_hash, cg_hash, index, ec)?;
             out.push_str("}\n\n");
         }
     }
@@ -3078,7 +3297,8 @@ pub fn emit_stub(
     let cg_hash = cg_helper_hash(cg);
     let t = Instant::now();
     let index = ModuleIndex::build(model);
-    emit_module_tree(model, &[], &mut out, cg, cache_dir, model_hash, cg_hash, &index)?;
+    let mut ec = ExpandCache::load(cache_dir);
+    emit_module_tree(model, &[], &mut out, cg, cache_dir, model_hash, cg_hash, &index, &mut ec)?;
     if timing {
         eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
     }
@@ -3104,7 +3324,9 @@ pub fn emit_stub(
     out.push_str(&fault_message_source(&cg.faults));
     if timing {
         eprintln!("timing stub wrappers: {:.3}s", t.elapsed().as_secs_f64());
+        eprintln!("timing expand cache: {} hits, {} misses", ec.hits, ec.misses);
     }
+    ec.save();
     Ok(out)
 }
 
@@ -4884,6 +5106,7 @@ fn emit_split_crates(
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t = Instant::now();
     let index = ModuleIndex::build(model);
+    let mut ec = ExpandCache::load(cache_dir);
     let model_hash = model_shape_hash(model);
     let cg_hash = cg_helper_hash(cg);
     let nodes = split_nodes(model, &index);
@@ -4892,7 +5115,7 @@ fn emit_split_crates(
     }
     // Own text per node (root included when it has items).
     let mut texts: FastMap<Vec<String>, String> = FastMap::default();
-    let root_text = module_own_text(model, &[], cg, cache_dir, model_hash, cg_hash, &index)?;
+    let root_text = module_own_text(model, &[], cg, cache_dir, model_hash, cg_hash, &index, &mut ec)?;
     let has_root = !root_text.trim().is_empty();
     if has_root {
         let mut root_text = root_text;
@@ -4912,9 +5135,9 @@ fn emit_split_crates(
     }
     for p in &nodes {
         let mut text = if model.pure_paths.contains(p) {
-            pure_module_text(model, p, cg, cache_dir, model_hash, cg_hash, &index, true)?
+            pure_module_text(model, p, cg, cache_dir, model_hash, cg_hash, &index, true, &mut ec)?
         } else {
-            module_own_text(model, p, cg, cache_dir, model_hash, cg_hash, &index)?
+            module_own_text(model, p, cg, cache_dir, model_hash, cg_hash, &index, &mut ec)?
         };
         // Dispatch lookups for this module's generic comps.
         let comps: &[String] = index
@@ -5643,7 +5866,9 @@ fn emit_split_crates(
             t.elapsed().as_secs_f64(),
             crates.len() + 1
         );
+        eprintln!("timing expand cache: {} hits, {} misses", ec.hits, ec.misses);
     }
+    ec.save();
     Ok((crates, main))
 }
 
