@@ -248,6 +248,606 @@ pub fn slang_compatible_sv(sv: &str) -> String {
     .replace("$initstate", "initstate_r")
 }
 
+/// Slang script for SSA-transformed miters (see
+/// `ssa_comb_sv`): no `proc`/`memory` (the DUT
+/// combinational processes are already continuous
+/// assigns; slang lowers the remaining flops), then
+/// `opt_muxtree` + `opt_clean`. Measured 2026-12-26
+/// on SetAssocLruCL state slice (SSA + invariant
+/// assumed, prove depth 2): boolector PASS 56 s at
+/// the 60 s/engine cap, vs 61 s `opt_clean` only and
+/// 69 s with an added `opt_expr`; the untransformed
+/// miter did not finish elaboration at cap under any
+/// landed script. Assertion/assumption set unchanged;
+/// differential control is the negated-clause mutant
+/// under the same script.
+pub fn sby_config_slang_ssa(top: &str, mode: &str, depth: u32, engine: &str) -> String {
+    let defines = if mode == "prove" {
+        "-D RATCHET_FORMAL_ASSERT -D RATCHET_FORMAL_PROVE"
+    } else {
+        "-D RATCHET_FORMAL_ASSERT"
+    };
+    format!(
+        "[options]\nmode {mode}\ndepth {depth}\n\n[engines]\nsmtbmc {engine}\n\n[script]\nread_slang --top {top} --empty-blackboxes {defines} design.sv\nhierarchy -top {top}\nflatten\nopt_muxtree\nopt_clean\n\n[files]\ndesign.sv\n"
+    )
+}
+
+struct SsaVersion {
+    name: String,
+    width: u32,
+    expr: String,
+}
+
+struct SsaFrame {
+    cond: String,
+    is_else: bool,
+    saved: BTreeMap<String, String>,
+    then_versions: BTreeMap<String, String>,
+}
+
+struct SsaTx {
+    widths: BTreeMap<String, u32>,
+    versions: Vec<SsaVersion>,
+    counter: u64,
+}
+
+fn ssa_subst(expr: &str, versions: &BTreeMap<String, String>) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_alphabetic() || c == '_' {
+            let prev_ok = i == 0 || {
+                let p = bytes[i - 1] as char;
+                !(p.is_ascii_alphanumeric() || p == '_' || p == '.' || p == '\'')
+            };
+            let start = i;
+            while i < bytes.len() {
+                let d = bytes[i] as char;
+                if d.is_ascii_alphanumeric() || d == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let ident = &expr[start..i];
+            if prev_ok {
+                if let Some(v) = versions.get(ident) {
+                    out.push_str(v);
+                    continue;
+                }
+            }
+            out.push_str(ident);
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+impl SsaTx {
+    fn fresh(&mut self, _prefix: &str) -> String {
+        // Short names: version text is megabytes and
+        // name length is frontend parse time (measured
+        // 2026-12-26 SetAssocLruCL base 15.5 s -> 13 s).
+        self.counter += 1;
+        format!("__ssa_{}", self.counter)
+    }
+
+    fn emit(
+        &mut self,
+        versions: &mut BTreeMap<String, String>,
+        assigned: &mut Vec<String>,
+        var: &str,
+        expr: String,
+    ) -> Result<(), String> {
+        let width = *self
+            .widths
+            .get(var)
+            .ok_or_else(|| format!("ssa_comb_sv: no declared width for `{var}` (refused by name)"))?;
+        let name = self.fresh(var);
+        self.versions.push(SsaVersion {
+            name: name.clone(),
+            width,
+            expr: format!("({expr})"),
+        });
+        if !versions.contains_key(var) && !assigned.iter().any(|a| a == var) {
+            assigned.push(var.to_string());
+        }
+        versions.insert(var.to_string(), name);
+        Ok(())
+    }
+
+    fn do_assign(
+        &mut self,
+        versions: &mut BTreeMap<String, String>,
+        assigned: &mut Vec<String>,
+        lhs: &str,
+        rhs: &str,
+    ) -> Result<(), String> {
+        let rhs_s = ssa_subst(rhs, versions);
+        let lhs = lhs.trim();
+        let (var, sel) = match lhs.find('[') {
+            Some(open) if lhs.ends_with(']') => (&lhs[..open], Some(&lhs[open + 1..lhs.len() - 1])),
+            _ => (lhs, None),
+        };
+        if var.starts_with("a_") {
+            // Assert-temp assignments are dropped: the
+            // sampling block is `ifdef RATCHET_SV_ASSERT`,
+            // never defined in formal miter scripts.
+            return Ok(());
+        }
+        let Some(sel) = sel else {
+            return self.emit(versions, assigned, var, rhs_s);
+        };
+        let prev = versions.get(var).cloned().unwrap_or_else(|| var.to_string());
+        let w = *self
+            .widths
+            .get(var)
+            .ok_or_else(|| format!("ssa_comb_sv: no declared width for `{var}` (refused by name)"))?;
+        if let Ok(b) = sel.trim().parse::<u32>() {
+            let mut parts: Vec<String> = Vec::new();
+            if b + 1 < w {
+                parts.push(format!("{prev}[{}:{}]", w - 1, b + 1));
+            }
+            parts.push(format!("({rhs_s})"));
+            if b > 0 {
+                parts.push(format!("{prev}[{}:0]", b - 1));
+            }
+            let expr = if parts.len() > 1 {
+                format!("{{{}}}", parts.join(", "))
+            } else {
+                parts.remove(0)
+            };
+            return self.emit(versions, assigned, var, expr);
+        }
+        if let Some((hi, lo)) = sel.split_once(':') {
+            if let (Ok(hi), Ok(lo)) = (hi.trim().parse::<u32>(), lo.trim().parse::<u32>()) {
+                let mut parts: Vec<String> = Vec::new();
+                if hi + 1 < w {
+                    parts.push(format!("{prev}[{}:{}]", w - 1, hi + 1));
+                }
+                parts.push(format!("({rhs_s})"));
+                if lo > 0 {
+                    parts.push(format!("{prev}[{}:0]", lo - 1));
+                }
+                let expr = if parts.len() > 1 {
+                    format!("{{{}}}", parts.join(", "))
+                } else {
+                    parts.remove(0)
+                };
+                return self.emit(versions, assigned, var, expr);
+            }
+        }
+        if let Some((idx, wid)) = sel.split_once("+:") {
+            let idx_s = ssa_subst(idx.trim(), versions);
+            let pw: u32 = wid
+                .trim()
+                .parse()
+                .map_err(|_| format!("ssa_comb_sv: unparsed part-select `{lhs}` (refused by name)"))?;
+            let mask = format!("({w}'h{:x} << ({idx_s}))", (1u128 << pw) - 1);
+            let expr = format!("(({prev} & ~{mask}) | (({rhs_s}) << ({idx_s})))");
+            return self.emit(versions, assigned, var, expr);
+        }
+        let sel_s = ssa_subst(sel, versions);
+        let expr = format!("(({prev} & ~({w}'b1 << ({sel_s}))) | (({rhs_s}) << ({sel_s})))");
+        self.emit(versions, assigned, var, expr)
+    }
+
+    fn merge_branch(
+        &mut self,
+        versions: &mut BTreeMap<String, String>,
+        assigned: &mut Vec<String>,
+        frame: SsaFrame,
+    ) -> Result<(), String> {
+        if frame.is_else {
+            let mut keys: Vec<String> = frame.then_versions.keys().cloned().collect();
+            for k in versions.keys() {
+                if !keys.contains(k) {
+                    keys.push(k.clone());
+                }
+            }
+            let else_versions = std::mem::replace(versions, frame.saved.clone());
+            for var in keys {
+                let tv = frame
+                    .then_versions
+                    .get(&var)
+                    .cloned()
+                    .unwrap_or_else(|| frame.saved.get(&var).cloned().unwrap_or_else(|| var.clone()));
+                let ev = else_versions
+                    .get(&var)
+                    .cloned()
+                    .unwrap_or_else(|| frame.saved.get(&var).cloned().unwrap_or_else(|| var.clone()));
+                if tv == ev {
+                    if frame.then_versions.contains_key(&var) || else_versions.contains_key(&var) {
+                        if !assigned.contains(&var) {
+                            assigned.push(var.clone());
+                        }
+                        versions.insert(var, tv);
+                    }
+                    continue;
+                }
+                if !frame.saved.contains_key(&var)
+                    && (!frame.then_versions.contains_key(&var) || !else_versions.contains_key(&var))
+                {
+                    return Err(format!(
+                        "ssa_comb_sv: latch-risk variable `{var}` assigned on one branch with no prior version (refused by name)"
+                    ));
+                }
+                let cond = frame.cond.clone();
+                self.emit(versions, assigned, &var, format!("(({cond}) ? ({tv}) : ({ev}))"))?;
+            }
+        } else {
+            let branch_versions = std::mem::replace(versions, frame.saved.clone());
+            for (var, nv) in branch_versions {
+                if frame.saved.get(&var) == Some(&nv) {
+                    versions.insert(var, nv);
+                    continue;
+                }
+                let Some(prev) = frame.saved.get(&var).cloned() else {
+                    return Err(format!(
+                        "ssa_comb_sv: latch-risk variable `{var}` assigned conditionally with no prior version (refused by name)"
+                    ));
+                };
+                let cond = frame.cond.clone();
+                self.emit(versions, assigned, &var, format!("(({cond}) ? ({nv}) : ({prev}))"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ssa_is_literal(expr: &str) -> bool {
+    let e = expr.trim().trim_start_matches('(').trim_end_matches(')').trim();
+    if e == "'0" || e == "'1" {
+        return true;
+    }
+    if let Some((width, rest)) = e.split_once('\'') {
+        if !width.is_empty() && width.chars().all(|c| c.is_ascii_digit()) {
+            let mut chars = rest.chars();
+            if let Some(base) = chars.next() {
+                return matches!(base, 'b' | 'h' | 'd')
+                    && chars.all(|c| c.is_ascii_hexdigit() || c == '_');
+            }
+        }
+    }
+    false
+}
+
+fn ssa_count_refs(text: &str, refs: &mut BTreeMap<String, usize>, select_refs: &mut Vec<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("__ssa_") {
+            let start = i;
+            i += 6;
+            while i < bytes.len() {
+                let d = bytes[i] as char;
+                if d.is_ascii_alphanumeric() || d == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let name = &text[start..i];
+            *refs.entry(name.to_string()).or_insert(0) += 1;
+            if i < bytes.len() && bytes[i] == b'[' && !select_refs.iter().any(|s| s == name) {
+                select_refs.push(name.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn ssa_subst_versions(text: &str, inline: &BTreeMap<String, String>) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("__ssa_") {
+            let start = i;
+            i += 6;
+            while i < bytes.len() {
+                let d = bytes[i] as char;
+                if d.is_ascii_alphanumeric() || d == '_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let name = &text[start..i];
+            match inline.get(name) {
+                Some(expr) => out.push_str(expr),
+                None => out.push_str(name),
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Rewrite DUT `always_comb` processes into SSA
+/// continuous assigns, then inline literal / single-use
+/// / dead versions to a fixpoint and drop dead final
+/// temp assigns. The emitter's combinational phases
+/// (once/commit/reset, helper bodies inlined as
+/// decision trees) make yosys `proc_mux` -- and slang's
+/// internal equivalent -- the elaboration wall on large
+/// components (measured 2026-12-26: SeqPlruCL miter
+/// frontend ~95 s of which `proc_mux` ~60 s;
+/// SetAssocLruCL ~34 s; SSA text elaborates in ~12 s /
+/// ~14 s under `sby_config_slang_ssa`). Semantics are
+/// the process semantics exactly: each assignment is a
+/// fresh version, branch merges are muxes on the branch
+/// condition wire, partial assignments are concat /
+/// mask-insert over the previous version. Refused by
+/// name: unparsed combinational line, missing declared
+/// width, latch-risk variable (assigned conditionally
+/// with no prior version). Assert-temp (`a_*`)
+/// assignments are dropped, so the result must not be
+/// used with `RATCHET_SV_ASSERT` defined (formal miter
+/// scripts never define it). Differential control:
+/// negated-clause mutant FAIL plus proven slices under
+/// the transformed text (unknowns_sliced decomposed
+/// LRU legs); small-component verdict equality is
+/// checked in `unknowns_c3_ssa_differential`.
+pub fn ssa_comb_sv(sv: &str) -> Result<String, String> {
+    let mut widths: BTreeMap<String, u32> = BTreeMap::new();
+    for line in sv.lines() {
+        let t = line.trim();
+        let t = t
+            .strip_prefix("input ")
+            .or_else(|| t.strip_prefix("output "))
+            .or_else(|| t.strip_prefix("inout "))
+            .unwrap_or(t);
+        let Some(rest) = t.strip_prefix("logic ") else { continue };
+        let (width, rest) = if let Some(r) = rest.strip_prefix('[') {
+            let Some((hi, r)) = r.split_once(":0]") else { continue };
+            let Ok(hi) = hi.trim().parse::<u32>() else { continue };
+            (hi + 1, r.trim())
+        } else {
+            (1, rest.trim())
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let tail = rest[name.len()..].trim();
+        if !name.is_empty() && (tail == "," || tail == ";") {
+            widths.entry(name).or_insert(width);
+        }
+    }
+    let lines: Vec<&str> = sv.lines().collect();
+    let mut tx = SsaTx { widths, versions: Vec::new(), counter: 0 };
+    let mut out: Vec<String> = Vec::new();
+    let mut final_assigns: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+        let is_comb = t.starts_with("always_comb begin : ")
+            && t["always_comb begin : ".len()..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !is_comb {
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut versions: BTreeMap<String, String> = BTreeMap::new();
+        let mut assigned: Vec<String> = Vec::new();
+        let mut stack: Vec<SsaFrame> = Vec::new();
+        loop {
+            if i >= lines.len() {
+                return Err("ssa_comb_sv: unterminated always_comb block (refused by name)".to_string());
+            }
+            let t = lines[i].trim().to_string();
+            i += 1;
+            if t == "end" && stack.is_empty() {
+                break;
+            }
+            if t.is_empty() || t.starts_with("//") {
+                continue;
+            }
+            if let Some(cond) = t.strip_prefix("if (").and_then(|r| r.strip_suffix(") begin")) {
+                let cond_s = ssa_subst(cond, &versions);
+                let cw = tx.fresh("cond");
+                tx.versions.push(SsaVersion {
+                    name: cw.clone(),
+                    width: 1,
+                    expr: format!("({cond_s})"),
+                });
+                stack.push(SsaFrame {
+                    cond: cw,
+                    is_else: false,
+                    saved: versions.clone(),
+                    then_versions: BTreeMap::new(),
+                });
+                continue;
+            }
+            if t == "end else begin" {
+                let frame = stack.pop().ok_or_else(|| {
+                    "ssa_comb_sv: `end else begin` without if (refused by name)".to_string()
+                })?;
+                let then_versions = std::mem::replace(&mut versions, frame.saved.clone());
+                stack.push(SsaFrame {
+                    cond: frame.cond,
+                    is_else: true,
+                    saved: frame.saved,
+                    then_versions,
+                });
+                continue;
+            }
+            if t == "end" {
+                let frame = stack.pop().ok_or_else(|| {
+                    "ssa_comb_sv: unmatched `end` (refused by name)".to_string()
+                })?;
+                tx.merge_branch(&mut versions, &mut assigned, frame)?;
+                continue;
+            }
+            // Single-line `if (cond) lhs = rhs;`
+            let mut handled = false;
+            if let Some(rest) = t.strip_prefix("if (") {
+                if let Some(close) = rest.rfind(") ") {
+                    let (cond, stmt) = (&rest[..close], &rest[close + 2..]);
+                    if let Some(stmt) = stmt.strip_suffix(';') {
+                        if let Some((lhs, rhs)) = stmt.split_once(" = ") {
+                            let cond_s = ssa_subst(cond, &versions);
+                            let cw = tx.fresh("cond");
+                            tx.versions.push(SsaVersion {
+                                name: cw.clone(),
+                                width: 1,
+                                expr: format!("({cond_s})"),
+                            });
+                            let frame = SsaFrame {
+                                cond: cw,
+                                is_else: false,
+                                saved: versions.clone(),
+                                then_versions: BTreeMap::new(),
+                            };
+                            tx.do_assign(&mut versions, &mut assigned, lhs, rhs)?;
+                            tx.merge_branch(&mut versions, &mut assigned, frame)?;
+                            handled = true;
+                        }
+                    }
+                }
+            }
+            if handled {
+                continue;
+            }
+            if let Some(stmt) = t.strip_suffix(';') {
+                if let Some((lhs, rhs)) = stmt.split_once(" = ") {
+                    let lhs_ok = lhs
+                        .trim()
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_alphabetic() || c == '_')
+                        .unwrap_or(false);
+                    if lhs_ok {
+                        tx.do_assign(&mut versions, &mut assigned, lhs, rhs)?;
+                        continue;
+                    }
+                }
+            }
+            return Err(format!("ssa_comb_sv: unparsed comb line `{t}` (refused by name)"));
+        }
+        for var in &assigned {
+            if let Some(v) = versions.get(var) {
+                final_assigns.push(format!("    assign {var} = {v};"));
+            }
+        }
+    }
+    // Drop dead final temp assigns (temp read nowhere else).
+    let mut token_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in out.iter().chain(final_assigns.iter()) {
+        for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty()) {
+            *token_counts.entry(tok.to_string()).or_insert(0) += 1;
+        }
+    }
+    final_assigns.retain(|line| {
+        let Some(rest) = line.trim().strip_prefix("assign ") else { return true };
+        let Some((var, _)) = rest.split_once(" = ") else { return true };
+        let temp = var
+            .rsplit('_')
+            .next()
+            .map(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+        if !temp {
+            return true;
+        }
+        token_counts.get(var).copied().unwrap_or(0) > 2
+    });
+    // Inline literal / single-use / dead versions to fixpoint.
+    for _ in 0..8 {
+        let mut refs: BTreeMap<String, usize> = BTreeMap::new();
+        let mut select_refs: Vec<String> = Vec::new();
+        for v in &tx.versions {
+            ssa_count_refs(&v.expr, &mut refs, &mut select_refs);
+        }
+        for line in final_assigns.iter().chain(out.iter()) {
+            ssa_count_refs(line, &mut refs, &mut select_refs);
+        }
+        let mut inline: BTreeMap<String, String> = BTreeMap::new();
+        for v in &tx.versions {
+            let n = refs.get(&v.name).copied().unwrap_or(0);
+            if n == 0 {
+                inline.insert(v.name.clone(), "1'b0".to_string());
+            } else if (ssa_is_literal(&v.expr) || n <= 1) && !select_refs.contains(&v.name) {
+                inline.insert(v.name.clone(), format!("({})", v.expr));
+            }
+        }
+        if inline.is_empty() {
+            break;
+        }
+        // Resolve nested inlines in version order:
+        // a version only references earlier versions,
+        // so one ascending pass resolves every entry.
+        for v in &tx.versions {
+            if let Some(expr) = inline.get(&v.name).cloned() {
+                let resolved = ssa_subst_versions(&expr, &inline);
+                inline.insert(v.name.clone(), resolved);
+            }
+        }
+        tx.versions.retain(|v| !inline.contains_key(&v.name));
+        for v in &mut tx.versions {
+            v.expr = ssa_subst_versions(&v.expr, &inline);
+        }
+        for line in final_assigns.iter_mut().chain(out.iter_mut()) {
+            *line = ssa_subst_versions(line, &inline);
+        }
+    }
+    // Grouped declarations at the first module head,
+    // assigns + final assigns before its `endmodule`.
+    let mut by_width: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for v in &tx.versions {
+        by_width.entry(v.width).or_default().push(v.name.clone());
+    }
+    let mut decl_lines: Vec<String> = Vec::new();
+    for (width, names) in &by_width {
+        for chunk in names.chunks(50) {
+            if *width > 1 {
+                decl_lines.push(format!("    logic [{}:0] {};", width - 1, chunk.join(",")));
+            } else {
+                decl_lines.push(format!("    logic {};", chunk.join(",")));
+            }
+        }
+    }
+    let mut assign_lines: Vec<String> = tx
+        .versions
+        .iter()
+        .map(|v| format!("    assign {} = {};", v.name, v.expr))
+        .collect();
+    assign_lines.extend(final_assigns);
+    let mut result: Vec<String> = Vec::new();
+    let mut in_first_module = false;
+    let mut decls_inserted = false;
+    let mut assigns_inserted = false;
+    for line in out {
+        if !in_first_module && line.trim_start().starts_with("module ") {
+            in_first_module = true;
+        }
+        if in_first_module && !assigns_inserted && line.trim() == "endmodule" {
+            result.extend(assign_lines.iter().cloned());
+            assigns_inserted = true;
+        }
+        result.push(line.clone());
+        if in_first_module && !decls_inserted && line.trim() == ");" {
+            result.extend(decl_lines.iter().cloned());
+            decls_inserted = true;
+        }
+    }
+    if !decls_inserted || !assigns_inserted {
+        return Err("ssa_comb_sv: no module head/endmodule found (refused by name)".to_string());
+    }
+    Ok(result.join("\n") + "\n")
+}
+
 pub struct Miter {
     pub sv: String,
     pub top: String,
@@ -1571,13 +2171,38 @@ fn emit_miter_inner(
                 assert_past.push("corr_r".to_string());
             }
             assert_past.push("auto_inv".to_string());
+            // `assume:inv`: the supplied invariant is an
+            // induction hypothesis instead of an asserted
+            // past wire. Sound only composed with a
+            // separately discharged invariant init +
+            // preservation proof (the counted LRU legs
+            // cite the pair-required preservation gate);
+            // asserting it in every slice re-proves
+            // preservation inside each slice cone, which
+            // was the solver wall on SetAssocLruCL
+            // (measured 2026-12-26: induction Unknown at
+            // cap asserted, PASS ~20 s solver assumed).
+            let assume_inv = terms.iter().any(|t| *t == "assume:inv");
+            if assume_inv && invariant.is_none() {
+                return Err(format!(
+                    "{}: miter slice `assume:inv` with no supplied invariant (refused by name)",
+                    ts.name
+                ));
+            }
             if invariant.is_some() {
-                assert_past.push("inv".to_string());
+                if assume_inv {
+                    assume_past.push("inv".to_string());
+                } else {
+                    assert_past.push("inv".to_string());
+                }
             }
             let mut defined: Vec<String> = Vec::new();
             for term in &terms {
                 let assume_only = term.starts_with("assume:");
                 let term = bare(term);
+                if assume_only && term == "inv" {
+                    continue;
+                }
                 if assume_only
                     && !(term == "corr_r"
                         || term.starts_with("corr_r[")

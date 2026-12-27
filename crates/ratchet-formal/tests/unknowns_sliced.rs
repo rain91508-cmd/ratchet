@@ -1975,6 +1975,58 @@ fn unknowns_c3_slang_differential() {
     }
 }
 
+/// SSA combinational transform differential: a small
+/// proven component's full miter proves under the SSA
+/// text + muxtree script, and the negated-clause mutant
+/// still FAILs, so the transform neither masks faults
+/// nor changes the verdict. Refusals are named:
+/// unparsed combinational line, latch-risk variable,
+/// `assume:inv` with no supplied invariant.
+#[test]
+fn unknowns_c3_ssa_differential() {
+    let bad = "module M (input logic clk);\n    logic x;\n    always_comb begin : once_phase\n        x = clk;\n        case (x)\n        endcase\n    end\nendmodule\n";
+    let err = ratchet_formal::refine::ssa_comb_sv(bad).unwrap_err();
+    assert!(err.contains("unparsed comb line"), "{err}");
+    let latch = "module M (input logic clk);\n    logic x;\n    always_comb begin : once_phase\n        if (clk) begin\n            x = 1'b1;\n        end\n    end\nendmodule\n";
+    let err = ratchet_formal::refine::ssa_comb_sv(latch).unwrap_err();
+    assert!(err.contains("latch-risk"), "{err}");
+    let (enc, _) = corpus_enc("PipeValidCL");
+    let dut = emit_dut("PipeValidCL");
+    let err = ratchet_formal::refine::emit_miter_sliced(
+        &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None,
+        "corr_io+assume:inv",
+    )
+    .err()
+    .expect("assume:inv without invariant must refuse");
+    assert!(err.contains("assume:inv"), "{err}");
+    if tool_gate("unknowns_c3_ssa_differential", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None,
+    )
+    .unwrap();
+    let ssa = ratchet_formal::refine::ssa_comb_sv(
+        &ratchet_formal::refine::slang_compatible_sv(&miter.sv),
+    )
+    .unwrap();
+    assert!(!ssa.contains("always_comb"), "SSA text must have no combinational processes");
+    for engine in ["bitwuzla", "boolector"] {
+        let (v, t, out) = sby_run_slang_ssa(
+            "PipeValidCL-ssa", &miter.sv, &miter.top, "prove", 2, engine, 60,
+        );
+        println!("PipeValidCL ssa prove {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "PipeValidCL ssa prove {engine}\n{out}");
+    }
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "mutation must apply");
+    let (v, t, out) = sby_run_slang_ssa(
+        "PipeValidCL-ssa-mut", &mutated, &miter.top, "bmc", 6, "bitwuzla", 60,
+    );
+    println!("PipeValidCL ssa mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "FAIL", "mutated PipeValidCL ssa\n{out}");
+}
+
 /// FpDivSqrtCL C3 under the slang frontend with the bounds
 /// invariant: depth-2 k-induction (basecase + one-transition
 /// induction; the bounds invariant is the preservation
@@ -3246,6 +3298,72 @@ fn sby_run_slang_abc(
     )
 }
 
+fn sby_run_slang_ssa_text(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_ssa", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangssa-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("design.sv"), sv).unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_ssa(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+
+fn sby_run_slang_ssa(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let ssa = ratchet_formal::refine::ssa_comb_sv(
+        &ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap_or_else(|e| panic!("{tag} ssa transform: {e}"));
+    sby_run_slang_ssa_text(tag, &ssa, top, mode, depth, engine, timeout_s)
+}
+
 /// Unknown-5 strengthened invariant gate: init satisfies
 /// each invariant and one tick preserves it sliced
 /// pair-required under the auto-invariant, legality, no
@@ -3551,8 +3669,16 @@ fn unknowns_c3_unknown5() {
 /// Unknown, mutant FAIL -- MultiplierCL stays Unknown
 /// with the prod clauses as the named hole.
 ///
+/// SeqPlruCL/SetAssocLruCL (2026-12-26): SSA text
+/// (`ssa_comb_sv`) + muxtree script + `assume:inv`
+/// (composed with the pair-required preservation
+/// gate), prove-2/BMC-4 -- all slices any-two PASS,
+/// BMC-4 PASS, mutant FAIL; both any-two proven by
+/// decomposition. See docs/FORMAL_C3.md addendum.
+
 /// Env-gated heavy: RATCHET_FORMAL_DECOMP=1, optional
-/// RATCHET_FORMAL_DECOMP_ONLY=<label> to run one slice.
+/// RATCHET_FORMAL_DECOMP_ONLY=<label-or-prefix> to run
+/// one slice or a prefix family (e.g. `seq-`, `set-`).
 #[test]
 fn unknowns_c3_decomposed() {
     if tool_gate("unknowns_c3_decomposed", "RATCHET_FORMAL_SBY", "sby").is_none() {
@@ -3710,6 +3836,145 @@ fn unknowns_c3_decomposed() {
             false,
             false,
         ),
+        // LRU slices (2026-12-26): SSA text + muxtree
+        // script, invariant assumed (`assume:inv`,
+        // composed with the pair-required preservation
+        // gate), prove depth 2. SeqPlruCL state slices
+        // assume cur_state + slots (update writes
+        // plru_next(current_state, ...)); cur slice
+        // assumes state + access slot; slots slice
+        // assumes state + cur. SetAssocLruCL state
+        // slices assume slots; slots slice assumes
+        // state.
+        (
+            "SeqPlruCL",
+            "seq-state0",
+            join(vec![
+                terms("corr_r", &[0], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[0], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-state1",
+            join(vec![
+                terms("corr_r", &[1], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[1], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_1",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-state2",
+            join(vec![
+                terms("corr_r", &[2], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[2], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_2",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-state3",
+            join(vec![
+                terms("corr_r", &[3], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[3], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_3",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-cur",
+            join(vec![
+                terms("corr_r", &[4], false),
+                terms("corr_r", &rng(0, 3), true),
+                terms("corr_r", &rng(5, 6), true),
+                terms("corr_rnext", &[4], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_4",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-slots",
+            join(vec![
+                terms("corr_r", &rng(0, 4), true),
+                terms("corr_r", &rng(5, 11), false),
+                terms("corr_rnext", &rng(5, 13), false),
+                terms("corr_io", &rng(0, 5), false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_io_0",
+            true,
+            true,
+        ),
+        (
+            "SetAssocLruCL",
+            "set-state0",
+            join(vec![
+                terms("corr_r", &[0], false),
+                terms("corr_r", &rng(2, 16), true),
+                terms("corr_rnext", &[0], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "SetAssocLruCL",
+            "set-state1",
+            join(vec![
+                terms("corr_r", &[1], false),
+                terms("corr_r", &rng(2, 16), true),
+                terms("corr_rnext", &[1], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_1",
+            true,
+            true,
+        ),
+        (
+            "SetAssocLruCL",
+            "set-slots",
+            join(vec![
+                terms("corr_r", &rng(0, 1), true),
+                terms("corr_r", &rng(2, 16), false),
+                terms("corr_rnext", &rng(2, 20), false),
+                terms("corr_io", &rng(0, 7), false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_io_0",
+            true,
+            true,
+        ),
     ];
     // Coverage checklist: asserted clauses cover every
     // group clause of each component (ExecuteCL corr_r
@@ -3717,7 +3982,7 @@ fn unknowns_c3_decomposed() {
     // corr_r 12 / corr_rnext 13 / corr_io 7 via the
     // corr_io group term), and every assumed clause is
     // asserted somewhere in the same component.
-    for (name, nr, nrn, nio) in [("ExecuteCL", 22, 40, 7), ("MultiplierCL", 12, 13, 7)] {
+    for (name, nr, nrn, nio) in [("ExecuteCL", 22, 40, 7), ("MultiplierCL", 12, 13, 7), ("SeqPlruCL", 12, 14, 6), ("SetAssocLruCL", 17, 21, 8)] {
         let mut asserted: Vec<String> = Vec::new();
         let mut assumed: Vec<String> = Vec::new();
         for (comp, _, slice, _, _, _, _) in &slices {
@@ -3744,6 +4009,12 @@ fn unknowns_c3_decomposed() {
             }
         }
         for clause in &assumed {
+            if clause == "inv" {
+                // Invariant hypothesis: discharged by the
+                // pair-required preservation gate, not by
+                // a slice assertion.
+                continue;
+            }
             assert!(
                 asserted.contains(clause),
                 "{name} decomposition assumes {clause} asserted nowhere"
@@ -3754,7 +4025,7 @@ fn unknowns_c3_decomposed() {
     let only = std::env::var("RATCHET_FORMAL_DECOMP_ONLY").ok();
     for (name, label, slice, script, mutant_wire, prove_pass, bmc_pass) in &slices {
         if let Some(only) = &only {
-            if only != label {
+            if only != label && !label.starts_with(only.as_str()) {
                 continue;
             }
         }
@@ -3771,38 +4042,69 @@ fn unknowns_c3_decomposed() {
             slice,
         )
         .unwrap_or_else(|e| panic!("{label} miter: {e}"));
+        // SSA text is transformed once per slice (the
+        // transform is the expensive step in debug).
+        let ssa_text = if *script == "ssa" {
+            Some(
+                ratchet_formal::refine::ssa_comb_sv(
+                    &ratchet_formal::refine::slang_compatible_sv(&miter.sv),
+                )
+                .unwrap_or_else(|e| panic!("{label} ssa transform: {e}")),
+            )
+        } else {
+            None
+        };
         let run = |tag: &str, sv: &str, mode: &str, d: u32, engine: &str| match *script {
             "min" => sby_run_slang_min(tag, sv, &miter.top, mode, d, engine, 60),
             "abc" => sby_run_slang_abc(tag, sv, &miter.top, mode, d, engine, 60),
+            "ssa" => sby_run_slang_ssa_text(
+                tag,
+                if tag.ends_with("-mut") { sv } else { ssa_text.as_deref().unwrap_or(sv) },
+                &miter.top,
+                mode,
+                d,
+                engine,
+                60,
+            ),
             _ => sby_run_slang_optfull(tag, sv, &miter.top, mode, d, engine, 60),
         };
+        let prove_depth = if *script == "ssa" { 2 } else { 4 };
         for engine in ["bitwuzla", "boolector"] {
-            let (v, t, out) = run(label, &miter.sv, "prove", 4, engine);
-            println!("{label} prove4 {engine} {v} {:.1}s", t.as_secs_f64());
+            let (v, t, out) = run(label, &miter.sv, "prove", prove_depth, engine);
+            println!("{label} prove{prove_depth} {engine} {v} {:.1}s", t.as_secs_f64());
             assert_ne!(v, "FAIL", "{label} prove {engine} divergence\n{out}");
             if *prove_pass {
                 assert_eq!(v, "PASS", "{label} prove {engine} must PASS\n{out}");
             }
         }
-        let (v, t, out) = run(label, &miter.sv, "bmc", 6, "bitwuzla");
-        println!("{label} bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
-        assert_ne!(v, "FAIL", "{label} bmc6 divergence\n{out}");
+        let bmc_depth = if *script == "ssa" { 4 } else { 6 };
+        let (v, t, out) = run(label, &miter.sv, "bmc", bmc_depth, "bitwuzla");
+        println!("{label} bmc{bmc_depth} bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{label} bmc{bmc_depth} divergence\n{out}");
         if *bmc_pass {
-            assert_eq!(v, "PASS", "{label} bmc6 must PASS\n{out}");
+            assert_eq!(v, "PASS", "{label} bmc{bmc_depth} must PASS\n{out}");
         }
         let mutated = miter.sv.replace(
             &format!("assert ({mutant_wire});"),
             &format!("assert (!{mutant_wire});"),
         );
         assert_ne!(mutated, miter.sv, "{label} mutation must apply");
+        let mutated = if *script == "ssa" {
+            ratchet_formal::refine::ssa_comb_sv(
+                &ratchet_formal::refine::slang_compatible_sv(&mutated),
+            )
+            .unwrap_or_else(|e| panic!("{label} mutant ssa transform: {e}"))
+        } else {
+            mutated
+        };
         let (v, t, out) = run(
             &format!("{label}-mut"),
             &mutated,
             "bmc",
-            6,
+            bmc_depth,
             "bitwuzla",
         );
-        println!("{label} mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+        println!("{label} mutated bmc{bmc_depth} bitwuzla {v} {:.1}s", t.as_secs_f64());
         assert_eq!(v, "FAIL", "{label} mutant differential control\n{out}");
     }
 }

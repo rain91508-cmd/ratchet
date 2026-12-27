@@ -1793,3 +1793,91 @@ miter-refused 0, SV-emission-refused 0,
 encode-refused 0; total 60. Original tables
 unrewritten.
 
+
+## Addendum 2026-12-26 (LRU decomposition)
+
+SeqPlruCL/SetAssocLruCL cone attack. The wall was
+elaboration, not the solver: the emitter's
+combinational phases (once/commit/reset, helper
+bodies inlined as decision trees) make `proc_mux`
+-- yosys AST and slang-internal alike -- consume
+the 60 s/engine cap before solving (SeqPlruCL
+miter frontend ~95 s, `proc_mux` ~60 s;
+SetAssocLruCL ~34 s frontend plus prep, induction
+Unknown at cap). `proc -nomux` leaves `$proc`
+cells sby prep refuses; `read_verilog -sv` is
+worse. New `refine::ssa_comb_sv`: DUT
+`always_comb` processes rewritten to SSA
+continuous assigns (fresh version per assignment,
+branch merges as muxes on the condition wire,
+partial assignments as concat/mask-insert over the
+previous version), then literal/single-use/dead
+versions inlined to a fixpoint and dead final temp
+assigns dropped (SeqPlruCL miter 2.75 MB -> SSA
+2.66 MB, SetAssocLruCL 4.21 MB -> 4.06 MB; kept
+versions ~5.2k SetAssocLruCL). Refused by name:
+unparsed combinational line, missing declared
+width, latch-risk variable. Assert-temp (`a_*`)
+assignments are dropped, so SSA text must not be
+used with `RATCHET_SV_ASSERT` defined (formal
+miter scripts never define it). New script
+`sby_config_slang_ssa` (`read_slang`, flatten,
+`opt_muxtree`, `opt_clean`; no `proc`/`memory`).
+Differential: `unknowns_c3_ssa_differential`
+(PipeValidCL full miter prove PASS bitwuzla+
+boolector under SSA text, negated-clause mutant
+FAIL, refusal names pinned).
+
+Second wall: asserting the strengthened invariant
+in every slice re-proves preservation inside each
+slice cone (SetAssocLruCL state slice induction
+Unknown at cap asserted, ~20 s solver assumed).
+New slice term `assume:inv`: invariant as
+induction hypothesis instead of asserted past
+wire, refused by name with no supplied invariant.
+Sound composed with the separately discharged
+invariant init + preservation proof
+(`unknowns_c3_unknown5_invariant_gate`,
+pair-required z3+bitwuzla for both LRU
+components); `auto_inv` remains asserted.
+
+**SeqPlruCL any-two proven by decomposition**
+(SSA text, muxtree script, prove-2, BMC-4, 60
+s/engine cap; counted legs
+`unknowns_c3_decomposed` prefix `seq-`): state0-3
+slices (assert state[i], hypothesis cur_state +
+slots -- update writes
+`plru_next(current_state, ...)`), cur slice
+(hypothesis state + access slot), slots slice
+(hypothesis state + cur; slot corr_r, slot
+corr_rnext, corr_io) -- all bitwuzla+boolector
+PASS 21.0-36.0 s, BMC-4 PASS 19.9-34.9 s,
+negated-clause mutant FAIL 20.6-38.2 s (load
+~14-24).
+Coverage complete: corr_r 12, corr_rnext 14,
+corr_io 6 asserted, every assumed clause asserted
+in another slice, invariant hypothesis discharged
+by the preservation gate.
+
+**SetAssocLruCL any-two proven by decomposition**
+(same script/depth/cap; counted legs prefix
+`set-`): state0/state1 slices (hypothesis slots),
+slots slice (hypothesis state; slot corr_r, slot
+corr_rnext, corr_io) -- all bitwuzla+boolector
+PASS 35.0-53.1 s, BMC-4 PASS 33.8-50.1 s, mutant
+FAIL 32.1-53.9 s (load ~6-25; legs are
+load-sensitive -- one boolector leg was Unknown
+at cap under load ~30 before short SSA version
+names cut frontend parse ~2.5 s). Coverage complete:
+corr_r 17, corr_rnext 21, corr_io 8. BMC-6 on the
+state slice is Unknown at cap under load
+(frontend+prep ~35 s fixed), hence BMC-4 for SSA
+slices; prove-2 basecase covers reset
+correspondence.
+
+Coverage counts: proven 51, Unknown 1
+(MultiplierCL prod clauses), prove-only 3,
+z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
+unrewritten.
