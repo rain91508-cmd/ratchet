@@ -34,6 +34,26 @@ in [PERF.md](PERF.md).
   Nova numbers: `docs/BAREMETAL_TB_FRONTEND_ABI_STATUS.md`.
 - `check <model.rs> [extra.rs]` runs the driver-level rejection checks without
   emitting; `emit`/`emit-tree` run the same checks first.
+- `serve <emit-cmd> <model.rs> <out_dir> [extra.rs]` is a resident
+  session: it emits once, prints `ready ok <ms>` (or `ready error <msg>`),
+  then serves line commands on stdin, one reply line each on stdout:
+  `emit` re-emits (`ok <ms>` / `error <msg>`), `emit force` first clears
+  the stat-validated memos, `ping` replies `pong`, `quit`/`exit` replies
+  `bye` and exits 0; EOF also exits 0. Errors (including panics) are
+  reported and never kill the session. Output is byte-identical to
+  one-shot emits of the same source states.
+- `watch <emit-cmd> <model.rs> <out_dir> [extra.rs]` is the same resident
+  emit plus file polling: it prints `ready ok <ms>`, then re-emits when a
+  manifest source file's mtime/len changes (debounced one poll interval,
+  `RATCHET_FRONTEND_WATCH_MS`, default 100), printing `ok <ms>` /
+  `error <msg>` per emit, until killed.
+  Resident mode keeps source texts, parse fragments and header items,
+  the expand/module/split/deps/meta caches, layouts, and dep-ctx in
+  memory (keyed by the same content hashes as the disk caches; file
+  hashing is stat-validated like cargo's fingerprint, so a file restored
+  with a preserved mtime needs `emit force`). On Nova TB a warm
+  body-edit emit drops from ~1.2s one-shot to ~0.6s in session, and a
+  no-op emit from ~0.28s to ~0.01s.
 - `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
   subcommand wrapper around the same CLI (`test` aliases `run`, `build`
   aliases `emit`).
