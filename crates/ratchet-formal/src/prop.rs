@@ -89,6 +89,20 @@
 //! them by name; liveness/unbounded operands refuse by
 //! name (no match end). `.matched` is not in the
 //! fragment and refuses by name.
+//! Cheap property operators (2026-12-27 syntax audit):
+//! `not p`, `p and q`, `p or q` (existing Not/And/Or
+//! nodes; sequence `and`/`or` match-end semantics are
+//! the same nodes), `p implies q`, `p iff q`,
+//! `if (c) p else q`, `case (e) v: p; default: q;
+//! endcase`, `nexttime [n] p` (weak: passes if the
+//! trace ends before the n-th tick) / `s_nexttime [n]
+//! p` (strong: fails then), `p until_with q` /
+//! `p s_until_with q` (p holds through the q cycle;
+//! liveness like until). Combinators: `pnot(p)`,
+//! `pand(a, b)`, `por(a, b)`, `implies(a, b)`,
+//! `iff(a, b)`, `pif(c, p, q)`, `nexttime(n, p)`,
+//! `s_nexttime(n, p)`, `until_with(a, b)`,
+//! `s_until_with(a, b)`; case is sva!-surface + AST.
 //! Refused loudly: unbounded delay ranges, unbounded
 //! non-consecutive repetition, and unknown combinators
 //! are parse errors, never dropped.
@@ -295,6 +309,40 @@ pub enum Prop {
     /// Full LTL: a W b, weak until (a forever if b never
     /// occurs). SVA `a until b`.
     WeakUntil(Box<Prop>, Box<Prop>),
+    /// `a until_with b`: weak overlapping until -- a
+    /// holds on every cycle through the first b cycle
+    /// (b may never occur). Liveness, like WeakUntil;
+    /// equivalent to `a until (a and b)`.
+    UntilWith(Box<Prop>, Box<Prop>),
+    /// `a s_until_with b`: strong overlapping until --
+    /// b must occur and a holds through that cycle.
+    StrongUntilWith(Box<Prop>, Box<Prop>),
+    /// `a implies b`: property implication (not the
+    /// sequence `|->`): b holds if a holds, both
+    /// attempted at the same cycle.
+    Implies(Box<Prop>, Box<Prop>),
+    /// `a iff b`: property equivalence, both attempted
+    /// at the same cycle.
+    Iff(Box<Prop>, Box<Prop>),
+    /// `if (c) p else q`: c is a boolean (window-0)
+    /// condition; no else means vacuously true when c
+    /// is false.
+    If(Box<Prop>, Box<Prop>, Option<Box<Prop>>),
+    /// `case (e) v1, v2: p; default: q; endcase`: e and
+    /// item values are arithmetic expressions evaluated
+    /// at the attempt cycle; the first matching item's
+    /// property holds, else the default, else true.
+    Case(
+        PropExpr,
+        Vec<(Vec<PropExpr>, Prop)>,
+        Option<Box<Prop>>,
+    ),
+    /// `nexttime [n] p` (strong=false, weak: passes if
+    /// the trace ends before the n-th tick) /
+    /// `s_nexttime [n] p` (strong=true: fails then).
+    /// Inside a trace with the tick present both are
+    /// `##n p`.
+    NextTime(u32, bool, Box<Prop>),
     /// $past(p): p at the previous cycle. Attempt cycles in
     /// BMC/monitor compilation must start at >= 1 when present.
     Past(Box<Prop>),
@@ -378,6 +426,24 @@ impl Prop {
     pub fn triggered(seq: Prop) -> Prop {
         Prop::Triggered(Box::new(seq))
     }
+    pub fn implies(a: Prop, b: Prop) -> Prop {
+        Prop::Implies(Box::new(a), Box::new(b))
+    }
+    pub fn iff(a: Prop, b: Prop) -> Prop {
+        Prop::Iff(Box::new(a), Box::new(b))
+    }
+    pub fn nexttime(n: u32, p: Prop) -> Prop {
+        Prop::NextTime(n, false, Box::new(p))
+    }
+    pub fn s_nexttime(n: u32, p: Prop) -> Prop {
+        Prop::NextTime(n, true, Box::new(p))
+    }
+    pub fn until_with(a: Prop, b: Prop) -> Prop {
+        Prop::UntilWith(Box::new(a), Box::new(b))
+    }
+    pub fn s_until_with(a: Prop, b: Prop) -> Prop {
+        Prop::StrongUntilWith(Box::new(a), Box::new(b))
+    }
     pub fn cmp(name: &str, op: &'static str, value: i128) -> Prop {
         Prop::Leaf {
             name: name.into(),
@@ -412,11 +478,16 @@ impl Prop {
             | Prop::NonConsecutive(p, ..)
             | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
-            | Prop::Triggered(p) => p.leaves(out),
+            | Prop::Triggered(p)
+            | Prop::NextTime(_, _, p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
@@ -425,6 +496,25 @@ impl Prop {
             | Prop::Within(a, b) => {
                 a.leaves(out);
                 b.leaves(out);
+            }
+            Prop::If(c, p, q) => {
+                c.leaves(out);
+                p.leaves(out);
+                if let Some(q) = q {
+                    q.leaves(out);
+                }
+            }
+            Prop::Case(e, items, default) => {
+                e.leaves(out);
+                for (values, p) in items {
+                    for v in values {
+                        v.leaves(out);
+                    }
+                    p.leaves(out);
+                }
+                if let Some(q) = default {
+                    q.leaves(out);
+                }
             }
         }
     }
@@ -446,6 +536,25 @@ impl Prop {
             Prop::DelayRange(_, n, p) => p.window().map(|w| w + n),
             Prop::Eventually(n, p) => p.window().map(|w| w + n),
             Prop::Until(a, b, n) => Some(a.window()?.max(b.window()?) + n),
+            Prop::Implies(a, b) | Prop::Iff(a, b) => {
+                Some(a.window()?.max(b.window()?))
+            }
+            Prop::If(c, p, q) => Some(
+                c.window()?
+                    .max(p.window()?)
+                    .max(match q { Some(q) => q.window()?, None => 0 }),
+            ),
+            Prop::Case(_, items, default) => {
+                let mut m = match default {
+                    Some(q) => q.window()?,
+                    None => 0,
+                };
+                for (_, p) in items {
+                    m = m.max(p.window()?);
+                }
+                Some(m)
+            }
+            Prop::NextTime(n, _, p) => p.window().map(|w| w + n),
             Prop::Overlap(a, b) => Some(a.window()?.max(b.window()?)),
             Prop::NonOverlap(a, b) => Some(a.window()?.max(b.window()? + 1)),
             Prop::DisableIf(c, p) => Some(c.window()?.max(p.window()?)),
@@ -454,6 +563,8 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::UntilWith(..)
+            | Prop::StrongUntilWith(..)
             | Prop::GotoRange(..)
             | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => None,
@@ -663,8 +774,61 @@ impl Prop {
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b) => a.breadth_error().or_else(|| b.breadth_error()),
+            Prop::If(c, p, q) => {
+                if c.window() != Some(0)
+                    || c.is_liveness()
+                    || c.contains_disable()
+                    || c.contains_always()
+                {
+                    return Some(
+                        "property if condition is not a boolean expression (named refusal; temporal/liveness/disable condition)"
+                            .into(),
+                    );
+                }
+                c.breadth_error()
+                    .or_else(|| p.breadth_error())
+                    .or_else(|| q.as_ref().and_then(|q| q.breadth_error()))
+            }
+            Prop::Case(e, items, default) => {
+                fn has_div(e: &PropExpr) -> bool {
+                    match e {
+                        PropExpr::Bin(op, a, b) => {
+                            matches!(*op, "/" | "%") || has_div(a) || has_div(b)
+                        }
+                        PropExpr::Neg(x) | PropExpr::Typed(x, ..) => has_div(x),
+                        _ => false,
+                    }
+                }
+                if items.is_empty() && default.is_none() {
+                    return Some(
+                        "property case with no items and no default (named refusal)"
+                            .into(),
+                    );
+                }
+                if has_div(e)
+                    || items
+                        .iter()
+                        .any(|(vs, _)| vs.iter().any(has_div))
+                {
+                    return Some(
+                        "division/remainder in property case expression/item (named refusal; guarded division has no case spelling)"
+                            .into(),
+                    );
+                }
+                for (_, p) in items {
+                    if let Some(err) = p.breadth_error() {
+                        return Some(err);
+                    }
+                }
+                default.as_ref().and_then(|q| q.breadth_error())
+            }
+            Prop::NextTime(_, _, p) => p.breadth_error(),
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => None,
         }
     }
@@ -680,6 +844,8 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::UntilWith(..)
+            | Prop::StrongUntilWith(..)
             | Prop::GotoRange(..)
             | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => true,
@@ -694,15 +860,27 @@ impl Prop {
             | Prop::Goto(p, ..)
             | Prop::NonConsecutive(p, ..)
             | Prop::FirstMatch(p)
-            | Prop::Triggered(p) => p.is_liveness(),
+            | Prop::Triggered(p)
+            | Prop::NextTime(_, _, p) => p.is_liveness(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
             Prop::Until(a, b, _)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b) => a.is_liveness() || b.is_liveness(),
+            Prop::If(c, p, q) => {
+                c.is_liveness()
+                    || p.is_liveness()
+                    || q.as_ref().is_some_and(|q| q.is_liveness())
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| p.is_liveness())
+                    || default.as_ref().is_some_and(|q| q.is_liveness())
+            }
         }
     }
 
@@ -727,16 +905,30 @@ impl Prop {
             | Prop::NonConsecutive(p, ..)
             | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
-            | Prop::Triggered(p) => p.contains_disable(),
+            | Prop::Triggered(p)
+            | Prop::NextTime(_, _, p) => p.contains_disable(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_disable()),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b) => a.contains_disable() || b.contains_disable(),
+            Prop::If(c, p, q) => {
+                c.contains_disable()
+                    || p.contains_disable()
+                    || q.as_ref().is_some_and(|q| q.contains_disable())
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| p.contains_disable())
+                    || default.as_ref().is_some_and(|q| q.contains_disable())
+            }
         }
     }
 
@@ -760,17 +952,31 @@ impl Prop {
             | Prop::NonConsecutive(p, ..)
             | Prop::NonConsecutiveRange(p, ..)
             | Prop::FirstMatch(p)
-            | Prop::Triggered(p) => p.contains_always(),
+            | Prop::Triggered(p)
+            | Prop::NextTime(_, _, p) => p.contains_always(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_always()),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b) => a.contains_always() || b.contains_always(),
+            Prop::If(c, p, q) => {
+                c.contains_always()
+                    || p.contains_always()
+                    || q.as_ref().is_some_and(|q| q.contains_always())
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| p.contains_always())
+                    || default.as_ref().is_some_and(|q| q.contains_always())
+            }
         }
     }
 
@@ -778,6 +984,21 @@ impl Prop {
     /// values per cycle). None = undecided within the trace
     /// (attempt still in flight at trace end; never a pass).
     pub fn eval(&self, rows: &[BTreeMap<String, u128>], t: usize) -> Option<bool> {
+        self.eval_inner(rows, t, true)
+    }
+
+    /// Evaluator with an explicit end-of-time flag:
+    /// `final_trace` false means `rows` is a prefix of a
+    /// longer trace, so weak/strong `nexttime` past the
+    /// prefix is undecided (its verdict is only decided
+    /// by the tick arriving or by time ending). The
+    /// disable-abort decision scan uses prefixes.
+    fn eval_inner(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+        final_trace: bool,
+    ) -> Option<bool> {
         match self {
             Prop::Leaf { name, op, value } => {
                 let row = rows.get(t)?;
@@ -806,11 +1027,11 @@ impl Prop {
                     _ => unreachable!(),
                 })
             }
-            Prop::Not(p) => p.eval(rows, t).map(|b| !b),
+            Prop::Not(p) => p.eval_inner(rows, t, final_trace).map(|b| !b),
             Prop::And(v) => {
                 let mut undecided = false;
                 for p in v {
-                    match p.eval(rows, t) {
+                    match p.eval_inner(rows, t, final_trace) {
                         Some(false) => return Some(false),
                         None => undecided = true,
                         Some(true) => {}
@@ -825,7 +1046,7 @@ impl Prop {
             Prop::Or(v) => {
                 let mut undecided = false;
                 for p in v {
-                    match p.eval(rows, t) {
+                    match p.eval_inner(rows, t, final_trace) {
                         Some(true) => return Some(true),
                         None => undecided = true,
                         Some(false) => {}
@@ -837,12 +1058,12 @@ impl Prop {
                     Some(false)
                 }
             }
-            Prop::Next(p) => p.eval(rows, t + 1),
-            Prop::Delay(n, p) => p.eval(rows, t + *n as usize),
+            Prop::Next(p) => p.eval_inner(rows, t + 1, final_trace),
+            Prop::Delay(n, p) => p.eval_inner(rows, t + *n as usize, final_trace),
             Prop::DelayRange(m, n, p) => {
                 let mut undecided = false;
                 for k in *m..=*n {
-                    match p.eval(rows, t + k as usize) {
+                    match p.eval_inner(rows, t + k as usize, final_trace) {
                         Some(true) => return Some(true),
                         None => undecided = true,
                         Some(false) => {}
@@ -855,14 +1076,14 @@ impl Prop {
                 }
             }
             Prop::Eventually(n, p) => {
-                Prop::DelayRange(0, *n, p.clone()).eval(rows, t)
+                Prop::DelayRange(0, *n, p.clone()).eval_inner(rows, t, final_trace)
             }
             Prop::Until(a, b, n) => {
                 for k in 0..=*n {
-                    match b.eval(rows, t + k as usize) {
+                    match b.eval_inner(rows, t + k as usize, final_trace) {
                         Some(true) => return Some(true),
                         None => return None,
-                        Some(false) => match a.eval(rows, t + k as usize) {
+                        Some(false) => match a.eval_inner(rows, t + k as usize, final_trace) {
                             Some(true) => {}
                             Some(false) => return Some(false),
                             None => return None,
@@ -871,14 +1092,14 @@ impl Prop {
                 }
                 Some(false)
             }
-            Prop::Overlap(a, b) => match a.eval(rows, t) {
+            Prop::Overlap(a, b) => match a.eval_inner(rows, t, final_trace) {
                 Some(false) => Some(true),
-                Some(true) => b.eval(rows, t),
+                Some(true) => b.eval_inner(rows, t, final_trace),
                 None => None,
             },
-            Prop::NonOverlap(a, b) => match a.eval(rows, t) {
+            Prop::NonOverlap(a, b) => match a.eval_inner(rows, t, final_trace) {
                 Some(false) => Some(true),
-                Some(true) => b.eval(rows, t + 1),
+                Some(true) => b.eval_inner(rows, t + 1, final_trace),
                 None => None,
             },
             Prop::DisableIf(c, p) => {
@@ -900,7 +1121,7 @@ impl Prop {
                 let mut decision: Option<(bool, usize)> = None;
                 if matches!(p.as_ref(), Prop::Always(_)) {
                     for d in t..rows.len() {
-                        if p.eval(&rows[..=d], t) == Some(false) {
+                        if p.eval_inner(&rows[..=d], t, false) == Some(false) {
                             decision = Some((false, d));
                             break;
                         }
@@ -910,15 +1131,23 @@ impl Prop {
                     }
                 } else {
                     for d in t..rows.len() {
-                        if let Some(v) = p.eval(&rows[..=d], t) {
+                        if let Some(v) = p.eval_inner(&rows[..=d], t, false) {
                             decision = Some((v, d));
                             break;
+                        }
+                    }
+                    // End-of-time verdict (weak/strong
+                    // nexttime past the trace end) decides
+                    // at the last cycle.
+                    if decision.is_none() {
+                        if let Some(v) = p.eval(rows, t) {
+                            decision = Some((v, rows.len() - 1));
                         }
                     }
                 }
                 let last = decision.map(|(_, d)| d).unwrap_or(rows.len() - 1);
                 for k in t..=last {
-                    match c.eval(rows, k) {
+                    match c.eval_inner(rows, k, final_trace) {
                         Some(true) => return None, // aborted
                         Some(false) => {}
                         // Undecided condition (history at
@@ -934,7 +1163,7 @@ impl Prop {
                 if t == 0 {
                     None
                 } else {
-                    p.eval(rows, t - 1)
+                    p.eval_inner(rows, t - 1, final_trace)
                 }
             }
             Prop::SysFn(kind, name) => {
@@ -968,7 +1197,7 @@ impl Prop {
                 // complete -- it never is here, so an
                 // undischarged obligation is undecided.
                 for tt in t..rows.len() {
-                    if p.eval(rows, tt) == Some(true) {
+                    if p.eval_inner(rows, tt, final_trace) == Some(true) {
                         return Some(true);
                     }
                 }
@@ -982,7 +1211,7 @@ impl Prop {
                 // trace and fails only through an inner
                 // decided-false (e.g. G of a safety body).
                 for tt in t..rows.len() {
-                    if p.eval(rows, tt) == Some(false) {
+                    if p.eval_inner(rows, tt, final_trace) == Some(false) {
                         return Some(false);
                     }
                 }
@@ -990,10 +1219,10 @@ impl Prop {
             }
             Prop::StrongUntil(a, b) => {
                 for tt in t..rows.len() {
-                    match b.eval(rows, tt) {
+                    match b.eval_inner(rows, tt, final_trace) {
                         Some(true) => return Some(true),
                         None => return None,
-                        Some(false) => match a.eval(rows, tt) {
+                        Some(false) => match a.eval_inner(rows, tt, final_trace) {
                             Some(true) => {}
                             Some(false) => return Some(false),
                             None => return None,
@@ -1004,10 +1233,10 @@ impl Prop {
             }
             Prop::WeakUntil(a, b) => {
                 for tt in t..rows.len() {
-                    match b.eval(rows, tt) {
+                    match b.eval_inner(rows, tt, final_trace) {
                         Some(true) => return Some(true),
                         None => return None,
-                        Some(false) => match a.eval(rows, tt) {
+                        Some(false) => match a.eval_inner(rows, tt, final_trace) {
                             Some(true) => {}
                             Some(false) => return Some(false),
                             None => return None,
@@ -1015,6 +1244,125 @@ impl Prop {
                     }
                 }
                 None // a held to trace end; forever unconfirmed
+            }
+            Prop::UntilWith(a, b) | Prop::StrongUntilWith(a, b) => {
+                // Overlapping until: a through the first
+                // b cycle. a false anywhere up to and
+                // including that cycle fails, even if b
+                // holds there.
+                for tt in t..rows.len() {
+                    match a.eval_inner(rows, tt, final_trace) {
+                        Some(false) => return Some(false),
+                        None => return None,
+                        Some(true) => match b.eval_inner(rows, tt, final_trace) {
+                            Some(true) => return Some(true),
+                            None => return None,
+                            Some(false) => {}
+                        },
+                    }
+                }
+                None // b never occurred; forever unconfirmed
+            }
+            Prop::Implies(a, b) => match a.eval_inner(rows, t, final_trace) {
+                Some(false) => Some(true),
+                Some(true) => b.eval_inner(rows, t, final_trace),
+                None => match b.eval_inner(rows, t, final_trace) {
+                    Some(true) => Some(true),
+                    _ => None,
+                },
+            },
+            Prop::Iff(a, b) => {
+                match (
+                    a.eval_inner(rows, t, final_trace),
+                    b.eval_inner(rows, t, final_trace),
+                ) {
+                    (Some(x), Some(y)) => Some(x == y),
+                    _ => None,
+                }
+            }
+            Prop::If(c, p, q) => {
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                match c.eval_inner(rows, t, final_trace) {
+                    Some(true) => p.eval_inner(rows, t, final_trace),
+                    Some(false) => match q {
+                        Some(q) => q.eval_inner(rows, t, final_trace),
+                        None => Some(true),
+                    },
+                    None => {
+                        let pv = p.eval_inner(rows, t, final_trace);
+                        let qv = match q {
+                            Some(q) => q.eval_inner(rows, t, final_trace),
+                            None => Some(true),
+                        };
+                        if pv.is_some() && pv == qv {
+                            pv
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            Prop::Case(e, items, default) => {
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                let row = rows.get(t)?;
+                let scrutinee = e.eval(row, None);
+                let mut possible: Vec<Option<bool>> = Vec::new();
+                let mut matched = false;
+                for (values, p) in items {
+                    let mut item_match = Some(false);
+                    for v in values {
+                        match (scrutinee, v.eval(row, None)) {
+                            (Some(x), Some(y)) if x == y => {
+                                item_match = Some(true);
+                                break;
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => item_match = None,
+                        }
+                    }
+                    match item_match {
+                        Some(true) => {
+                            return p.eval_inner(rows, t, final_trace);
+                        }
+                        Some(false) => {}
+                        None => {
+                            matched = true;
+                            possible.push(p.eval_inner(rows, t, final_trace));
+                        }
+                    }
+                }
+                let fallback = match default {
+                    Some(q) => q.eval_inner(rows, t, final_trace),
+                    None => Some(true),
+                };
+                if !matched {
+                    return fallback;
+                }
+                possible.push(fallback);
+                if possible.iter().all(|v| v.is_some())
+                    && possible.iter().all(|v| *v == possible[0])
+                {
+                    possible[0]
+                } else {
+                    None
+                }
+            }
+            Prop::NextTime(n, strong, p) => {
+                if t >= rows.len() {
+                    None
+                } else if t + (*n as usize) < rows.len() {
+                    p.eval_inner(rows, t + *n as usize, final_trace)
+                } else if final_trace {
+                    // Time ended before the n-th tick:
+                    // weak nexttime passes, strong fails.
+                    Some(!*strong)
+                } else {
+                    None
+                }
             }
             Prop::Goto(..)
             | Prop::GotoRange(..)
@@ -1080,7 +1428,7 @@ impl Prop {
             Prop::Always(p) => {
                 let mut undecided = false;
                 for tt in t..rows.len() {
-                    match p.eval(rows, tt) {
+                    match p.eval_inner(rows, tt, final_trace) {
                         Some(false) => return Some(false),
                         None => undecided = true,
                         Some(true) => {}
@@ -1841,6 +2189,114 @@ impl Prop {
                     Expr::and(vec![at, bf]),
                 )
             }
+            Prop::Implies(a, b) => {
+                let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
+                let (bt, bf) = b.compile_decided(ts, t, horizon, depth)?;
+                (
+                    Expr::or(vec![af, Expr::and(vec![at.clone(), bt])]),
+                    Expr::and(vec![at, bf]),
+                )
+            }
+            Prop::Iff(a, b) => {
+                let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
+                let (bt, bf) = b.compile_decided(ts, t, horizon, depth)?;
+                (
+                    Expr::or(vec![
+                        Expr::and(vec![at.clone(), bt.clone()]),
+                        Expr::and(vec![af.clone(), bf.clone()]),
+                    ]),
+                    Expr::or(vec![
+                        Expr::and(vec![at, bf]),
+                        Expr::and(vec![af, bt]),
+                    ]),
+                )
+            }
+            Prop::If(c, p, q) => {
+                let (ct, cf) = c.compile_decided(ts, t, horizon, depth)?;
+                let (pt, pf) = p.compile_decided(ts, t, horizon, depth)?;
+                let (qt, qf) = match q {
+                    Some(q) => q.compile_decided(ts, t, horizon, depth)?,
+                    None => (Expr::Bool(true), Expr::Bool(false)),
+                };
+                (
+                    Expr::or(vec![
+                        Expr::and(vec![ct.clone(), pt]),
+                        Expr::and(vec![cf.clone(), qt]),
+                    ]),
+                    Expr::or(vec![
+                        Expr::and(vec![ct, pf]),
+                        Expr::and(vec![cf, qf]),
+                    ]),
+                )
+            }
+            Prop::Case(e, items, default) => {
+                // First-match decided pair: item i decides
+                // when it matches, every earlier item is
+                // decided non-matching, and its branch
+                // decides; the default/no-match arm when
+                // every item is decided non-matching.
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                let mut earlier_false: Vec<Expr> = Vec::new();
+                for (values, p) in items {
+                    let mut match_true = Vec::new();
+                    let mut match_false = Vec::new();
+                    for v in values {
+                        let eq = Prop::ArithCmp {
+                            lhs: e.clone(),
+                            op: "==",
+                            rhs: v.clone(),
+                        };
+                        let (a, b) =
+                            eq.compile_decided(ts, t, horizon, depth)?;
+                        match_true.push(a);
+                        match_false.push(b);
+                    }
+                    let (pt, pf) =
+                        p.compile_decided(ts, t, horizon, depth)?;
+                    let mut conj_t = vec![Expr::or(match_true)];
+                    conj_t.extend(earlier_false.iter().cloned());
+                    conj_t.push(pt);
+                    true_terms.push(Expr::and(conj_t));
+                    let mut conj_f = vec![Expr::or(
+                        values
+                            .iter()
+                            .map(|v| {
+                                Prop::ArithCmp {
+                                    lhs: e.clone(),
+                                    op: "==",
+                                    rhs: v.clone(),
+                                }
+                                .compile_decided(ts, t, horizon, depth)
+                                .map(|(a, _)| a)
+                            })
+                            .collect::<Result<_, _>>()?,
+                    )];
+                    conj_f.extend(earlier_false.iter().cloned());
+                    conj_f.push(pf);
+                    false_terms.push(Expr::and(conj_f));
+                    earlier_false.push(Expr::and(match_false));
+                }
+                let (dt, df) = match default {
+                    Some(q) => q.compile_decided(ts, t, horizon, depth)?,
+                    None => (Expr::Bool(true), Expr::Bool(false)),
+                };
+                let mut conj_t = earlier_false.clone();
+                conj_t.push(dt);
+                true_terms.push(Expr::and(conj_t));
+                let mut conj_f = earlier_false;
+                conj_f.push(df);
+                false_terms.push(Expr::and(conj_f));
+                (Expr::or(true_terms), Expr::or(false_terms))
+            }
+            Prop::NextTime(n, _, p) => {
+                // Within the unroll the tick exists, so
+                // weak and strong agree; past the horizon
+                // the pair is undecided (the recursive
+                // call returns both-false), never the
+                // end-of-time verdict.
+                p.compile_decided(ts, t + *n as usize, horizon, depth)?
+            }
             Prop::DisableIf(c, p) => {
                 // Async abort, decision-time exact: the
                 // attempt decides at the first cycle d
@@ -1936,11 +2392,13 @@ impl Prop {
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::UntilWith(..)
+            | Prop::StrongUntilWith(..)
             | Prop::GotoRange(..)
             | Prop::NonConsecutiveRange(..)
             | Prop::GotoUnbounded(..) => {
                 return Err(
-                    "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                    "liveness property (s_eventually/s_always/s_until/weak_until/until_with/s_until_with/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
                         .to_string(),
                 )
             }
@@ -2935,6 +3393,58 @@ impl Prop {
                 a.compile_inner(ts, t, depth)?,
                 b.compile_inner(ts, t + 1, depth)?,
             ),
+            Prop::Implies(a, b) => Expr::implies(
+                a.compile_inner(ts, t, depth)?,
+                b.compile_inner(ts, t, depth)?,
+            ),
+            Prop::Iff(a, b) => Expr::and(vec![
+                Expr::implies(
+                    a.compile_inner(ts, t, depth)?,
+                    b.compile_inner(ts, t, depth)?,
+                ),
+                Expr::implies(
+                    b.compile_inner(ts, t, depth)?,
+                    a.compile_inner(ts, t, depth)?,
+                ),
+            ]),
+            Prop::If(c, p, q) => Expr::ite(
+                c.compile_inner(ts, t, depth)?,
+                p.compile_inner(ts, t, depth)?,
+                match q {
+                    Some(q) => q.compile_inner(ts, t, depth)?,
+                    None => Expr::Bool(true),
+                },
+            ),
+            Prop::Case(e, items, default) => {
+                let mut out = match default {
+                    Some(q) => q.compile_inner(ts, t, depth)?,
+                    None => Expr::Bool(true),
+                };
+                for (values, p) in items.iter().rev() {
+                    let cond = Expr::or(
+                        values
+                            .iter()
+                            .map(|v| {
+                                Prop::ArithCmp {
+                                    lhs: e.clone(),
+                                    op: "==",
+                                    rhs: v.clone(),
+                                }
+                                .compile_inner(ts, t, depth)
+                            })
+                            .collect::<Result<_, _>>()?,
+                    );
+                    out = Expr::ite(
+                        cond,
+                        p.compile_inner(ts, t, depth)?,
+                        out,
+                    );
+                }
+                out
+            }
+            Prop::NextTime(n, _, p) => {
+                p.compile_inner(ts, t + *n as usize, depth)?
+            }
             Prop::DisableIf(..) => {
                 // Routed through compile_decided above;
                 // unreachable in practice.
@@ -3023,9 +3533,11 @@ impl Prop {
             Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
-            | Prop::WeakUntil(..) => {
+            | Prop::WeakUntil(..)
+            | Prop::UntilWith(..)
+            | Prop::StrongUntilWith(..) => {
                 return Err(
-                    "liveness property (s_eventually/s_always/s_until/weak_until) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                    "liveness property (s_eventually/s_always/s_until/weak_until/until_with/s_until_with) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
                         .to_string(),
                 )
             }
@@ -3324,6 +3836,58 @@ fn parse_prop_inner(
                 "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
                 "s_until" => Ok(Prop::StrongUntil(prop_arg(0)?, prop_arg(1)?)),
                 "weak_until" => Ok(Prop::WeakUntil(prop_arg(0)?, prop_arg(1)?)),
+                "until_with" => {
+                    Ok(Prop::UntilWith(prop_arg(0)?, prop_arg(1)?))
+                }
+                "s_until_with" => {
+                    Ok(Prop::StrongUntilWith(prop_arg(0)?, prop_arg(1)?))
+                }
+                "pnot" => Ok(Prop::Not(prop_arg(0)?)),
+                "pand" => Ok(Prop::And(vec![
+                    *prop_arg(0)?,
+                    *prop_arg(1)?,
+                ])),
+                "por" => Ok(Prop::Or(vec![
+                    *prop_arg(0)?,
+                    *prop_arg(1)?,
+                ])),
+                "implies" => Ok(Prop::Implies(prop_arg(0)?, prop_arg(1)?)),
+                "iff" => Ok(Prop::Iff(prop_arg(0)?, prop_arg(1)?)),
+                "pif" => {
+                    let prop = Prop::If(
+                        prop_arg(0)?,
+                        prop_arg(1)?,
+                        if args.len() > 2 {
+                            Some(prop_arg(2)?)
+                        } else {
+                            None
+                        },
+                    );
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "nexttime" | "s_nexttime" => {
+                    // nexttime(p) = 1 tick; nexttime(n, p).
+                    let (n, p) = if args.len() == 1 {
+                        (1, prop_arg(0)?)
+                    } else if args.len() == 2 {
+                        let n = const_int(args[0])?;
+                        if n < 0 {
+                            return Err(format!(
+                                "{fname} tick count {n} is negative (named refusal)"
+                            ));
+                        }
+                        (n as u32, prop_arg(1)?)
+                    } else {
+                        return Err(format!(
+                            "{fname}(p) / {fname}(n, p) takes 1 or 2 arguments, got {} (named refusal)",
+                            args.len()
+                        ));
+                    };
+                    Ok(Prop::NextTime(n, fname == "s_nexttime", p))
+                }
                 "rose" | "fell" | "stable" | "changed" | "onehot" | "onehot0"
                 | "isunknown" => {
                     if args.len() != 1 {
@@ -3744,6 +4308,21 @@ pub fn parse_prop_str(text: &str, specs: &SpecRegistry) -> Result<Prop, String> 
     let expr: syn::Expr =
         syn::parse_str(text).map_err(|e| format!("property parse: {e}"))?;
     parse_prop_with_specs(&expr, specs)
+}
+
+/// Parse a property-case scrutinee / item arithmetic
+/// expression from text (the sva! surface collects the
+/// tokens and emits this call, mirroring
+/// `parse_prop_str` for arithmetic predicates).
+pub fn parse_case_expr_str(text: &str) -> Result<PropExpr, String> {
+    let expr: syn::Expr =
+        syn::parse_str(text).map_err(|e| format!("case expression parse: {e}"))?;
+    parse_prop_expr(
+        &expr,
+        &SpecRegistry::default(),
+        &mut Vec::new(),
+        &[],
+    )
 }
 
 /// Leaf path name for property arithmetic: `count`,

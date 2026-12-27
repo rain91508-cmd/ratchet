@@ -188,6 +188,57 @@ let tail = ratchet::sva! {
 };
 ```
 
+Cheap property operators (IEEE 1800 property_expr):
+`not p`, sequence/property `p and q` / `p or q`
+(match-end semantics: `and` ends at the later component
+end, `or` at either), `p implies q`, `p iff q`,
+`if (c) p else q` (else optional; `c` must be boolean —
+a temporal condition refuses by name; no else is
+vacuously true when `c` is false), `case (e) v1, v2: p;
+default: q; endcase` (`e`/item values are arithmetic
+expressions at the attempt cycle, first matching item
+wins, no match and no default is true; division in
+`e`/items, empty case, duplicate default, and missing
+item `;` refuse by name), `nexttime [n] p` (weak: passes
+if the trace ends before the n-th tick) / `s_nexttime
+[n] p` (strong: fails then; inside a trace both are
+`##n p`), and overlapping `p until_with q` /
+`p s_until_with q` (`p` holds through the `q` cycle;
+liveness like `until`, equivalent to `p until (p and
+q)`, so ranking discharge is `prove_weak_until` /
+`prove_strong_until_ranked` with that right side).
+Combinators: `pnot(p)`, `pand(a, b)`, `por(a, b)`,
+`implies(a, b)`, `iff(a, b)`, `pif(c, p[, q])`,
+`nexttime([n,] p)`, `s_nexttime([n,] p)`,
+`until_with(a, b)`, `s_until_with(a, b)`; `case` is
+sva!-surface + AST only. Precedence: prefix
+`not`/`nexttime`/`if`/`case` > `until` family > `and` >
+`or` > `implies`/`iff` > `|->`/`|=>` (`and` tighter
+than `implies` checked under Verilator); parenthesize
+mixed forms when in doubt. Bounded forms are exact on
+evaluator/SMT/monitor/native; `until_with` refuses
+SMT/monitor by name (liveness). Native boundaries,
+named: Verilator 5.055 rejects temporal property
+`if`/`case` with a pass action, `nexttime`/`s_nexttime`
+outright, and `until_with` in complex property
+expressions (all checked 2026-12-27), so those native
+texts are for external formal tools; `implies`/`iff`
+are Verilator-differential. A census leaf named like an
+operator (`not`, `and`) still parses as a leaf where it
+cannot be the operator.
+
+```rust
+let ops = ratchet::sva! {
+    census(req, grant, busy, done, mode);
+    p1: assert property (@(posedge clk) req implies grant);
+    p2: assert property (@(posedge clk) if (req) ##[1:4] grant else not busy);
+    p3: assert property (@(posedge clk) case (mode) 1: grant; 2, 3: busy; default: not req; endcase);
+    p4: assert property (@(posedge clk) busy until_with done);
+    p5: assert property (@(posedge clk) req |-> nexttime [2] grant);
+    p6: assert property (@(posedge clk) req and busy or done iff grant);
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — `restrict property`, `cover sequence`,
@@ -201,16 +252,14 @@ clocking — omitted/default clock, non-`@(posedge clk)`
 edges, nested/multi-clock events, sequence event
 control `@(seq)`; sequence operators — `##[*]`/`##[+]`/
 `##[m:$]`, `[*0]`/`[+]`/`[*+]`/`[*m:n]`/`[*m:$]`,
-unbounded `[=n]`/`[=n:$]`, sequence `and`/`or`,
-`.matched`/`.ended`, constant-expression/parameter
-delay and repetition bounds (integer literals only);
-property operators — `not`/`and`/`or`/`implies`/`iff`
-(use `!`/`&&`/`||`/`->`), property `if`/`case`,
-followed-by `#-#`/`#=#`, `nexttime`/`s_nexttime`,
-ranged `always [m:n]`/`s_eventually [m:n]`, weak
-`eventually`, `s_always`, `until_with`/`s_until_with`,
+unbounded `[=n]`/`[=n:$]`, `.matched`/`.ended`,
+constant-expression/parameter delay and repetition
+bounds (integer literals only); property operators —
+followed-by `#-#`/`#=#`, ranged `always [m:n]`/
+`s_eventually [m:n]`, weak `eventually`, `s_always`,
 abort family `accept_on`/`reject_on`/`sync_*`,
-`strong(seq)`/`weak(seq)`, nested `disable iff`;
+`strong(seq)`/`weak(seq)`, nested `disable iff` in the
+sva! surface;
 system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
