@@ -603,6 +603,49 @@ let ports = ratchet::sva! {
 };
 ```
 
+Pure helper functions (IEEE 1800 13.4, restricted):
+`function [automatic] [return-type] name [(formals)];
+[local declarations / assignments] return expr;
+endfunction [: name]` at sva! block level, called as
+`name(actuals)` in boolean or arithmetic position.
+Formals are `input [type] name` (a bare name inherits
+the previous type; the non-ANSI header `name;` with
+`input` declarations in the body also spells). Types
+are bit/logic/reg/wire (optionally signed/unsigned and
+packed `[hi:lo]`), byte, shortint, int/integer,
+longint, and time; an omitted return type is 1-bit
+logic. Typed formals, locals, and the return value
+truncate in their assignment context, so
+`function logic [3:0] low(...)` returns the low four
+bits and an `int` return is signed. Expansion is token
+substitution (the in-block spec mechanism), so the AST
+is identical to the inline expression on every route
+(evaluator/SMT/monitor/native) and helpers may call
+earlier helpers/specs. The pure fragment refuses by
+name: output/inout/ref formals, formal defaults,
+static functions/locals, void returns, statements
+beyond local declarations/assignments/one final return
+(if/case/loops/task calls), timing or temporal
+operators, global leaf reads (sampled values enter
+through formals), undeclared identifiers/calls, and
+recursion (depth cap 16). An uninitialized local
+starts at zero (IEEE x is outside the 2-state model);
+assign before use.
+
+```rust
+let funcs = ratchet::sva! {
+    census(req, count, cap);
+    function automatic int room(input int count, input int cap);
+        return cap - count;
+    endfunction
+    function bit full(input int count, input int cap);
+        return count >= cap;
+    endfunction
+    f1: assert property (@(posedge clk) req |-> room(count, cap) > 0);
+    f2: cover property (@(posedge clk) full(count, cap));
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — directional/`local` formals,
@@ -630,8 +673,9 @@ streaming concatenation `{>>{..}}`, unsized constant
 concat operands, pattern literals outside
 `==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;
-expression position only), function calls (in-block
-`spec` calls only), string literals, sized literals
+expression position only), undeclared function calls
+and impure function forms (pure helper section above),
+string literals, sized literals
 with x/z digits or width outside 1..=128, part-select
 bounds that are not constant, and indexed-part width
 that is not constant. Cast spellings that do not

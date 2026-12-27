@@ -147,6 +147,22 @@ fn guide_expr_examples() {
 }
 
 #[test]
+fn guide_function_examples() {
+    let funcs = ratchet::sva! {
+        census(req, count, cap);
+        function automatic int room(input int count, input int cap);
+            return cap - count;
+        endfunction
+        function bit full(input int count, input int cap);
+            return count >= cap;
+        endfunction
+        f1: assert property (@(posedge clk) req |-> room(count, cap) > 0);
+        f2: cover property (@(posedge clk) full(count, cap));
+    };
+    assert_eq!(funcs.len(), 2);
+}
+
+#[test]
 fn guide_ports_examples() {
     let ports = ratchet::sva! {
         census(req, grant, data, out_data);

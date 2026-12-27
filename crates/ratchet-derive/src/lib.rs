@@ -10278,6 +10278,10 @@ impl SvaParser {
             "restrict" => "restrict property directive here (statement level only)".to_string(),
             "expect" => "expect statement here (statement level only)".to_string(),
             "let" => "let declaration (use an in-block spec)".to_string(),
+            "function" => "function declaration inside a property (declare pure helper functions at sva! block level)".to_string(),
+            "endfunction" => "endfunction terminator here (unmatched or missing function declaration)".to_string(),
+            "return" => "return statement outside a function declaration".to_string(),
+            "task" => "task declaration (pure helper functions only; tasks may consume time)".to_string(),
             "checker" => "checker declaration".to_string(),
             "default" => "default clocking / default disable iff declaration (clock is explicit @(posedge clk))".to_string(),
             "bind" => "bind directive in sva! (bind is native-emission output only)".to_string(),
@@ -12521,7 +12525,7 @@ impl SvaParser {
                 return self.maybe_repetition(inner);
             }
             return Err(self.refused(&format!(
-                "function call / undeclared property instance `{name}(..)` (only in-block spec calls, forall/exists, and declared sequence/property instances)"
+                "function call / undeclared property instance `{name}(..)` (only in-block spec/function calls, forall/exists, and declared sequence/property instances)"
             )));
         }
         // field path a.b.c, with Tier 2 family index a[0].b
@@ -13335,7 +13339,7 @@ impl SvaParser {
                                         == proc_macro2::Delimiter::Parenthesis)
                         {
                             return Err(self.refused(&format!(
-                                "function call `{name}(..)` in a predicate (only in-block spec calls)"
+                                "function call `{name}(..)` in a predicate (only in-block spec/function calls)"
                             )));
                         }
                     }
@@ -13820,6 +13824,987 @@ impl SvaParser {
             }
         });
         self.maybe_repetition(base)
+    }
+
+
+    /// Pure helper function type: (signed, width), or
+    /// None for an untyped formal (actual substitutes
+    /// as-is, like an in-block spec parameter).
+    /// Parse an SV data type at `toks[i..]`: bit/logic/
+    /// reg/wire [signed|unsigned] [[hi:lo]], byte,
+    /// shortint, int/integer, longint, time, each with
+    /// optional signed/unsigned. Returns (type, tokens
+    /// consumed), or None when no type starts there.
+    fn fn_type_at(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+        i: usize,
+        ctx: &str,
+    ) -> syn::Result<Option<(Option<(bool, u32)>, usize)>> {
+        let ident_at = |j: usize| match toks.get(j) {
+            Some(proc_macro2::TokenTree::Ident(id)) => Some(id.to_string()),
+            _ => None,
+        };
+        let mut j = i;
+        if ident_at(j).as_deref() == Some("var") {
+            j += 1;
+        }
+        let base = match ident_at(j).as_deref() {
+            Some("bit") | Some("logic") | Some("reg") | Some("wire") => {
+                Some((false, 1u32, true))
+            }
+            Some("byte") => Some((true, 8, false)),
+            Some("shortint") => Some((true, 16, false)),
+            Some("int") | Some("integer") => Some((true, 32, false)),
+            Some("longint") => Some((true, 64, false)),
+            Some("time") => Some((false, 64, false)),
+            Some("signed") | Some("unsigned") => Some((false, 1, true)),
+            Some("void") => {
+                return Err(self.refused(&format!(
+                    "void {ctx} (a pure helper function returns a value)"
+                )))
+            }
+            Some(
+                kw @ ("enum" | "struct" | "union" | "string" | "event"
+                | "real" | "shortreal" | "chandle" | "process"),
+            ) => {
+                return Err(self.refused(&format!(
+                    "{kw} {ctx} type (pure helper types are bit/logic/byte/shortint/int/longint/time, optionally packed)"
+                )))
+            }
+            _ => None,
+        };
+        let Some((mut signed, mut width, packable)) = base else {
+            return Ok(None);
+        };
+        // `signed`/`unsigned` as the whole type is a
+        // 1-bit logic with that signedness; after a base
+        // type it overrides the default signedness.
+        if matches!(ident_at(j).as_deref(), Some("signed") | Some("unsigned")) {
+            signed = ident_at(j).as_deref() == Some("signed");
+            j += 1;
+        } else {
+            j += 1;
+            match ident_at(j).as_deref() {
+                Some("signed") => {
+                    signed = true;
+                    j += 1;
+                }
+                Some("unsigned") => {
+                    signed = false;
+                    j += 1;
+                }
+                _ => {}
+            }
+        }
+        if matches!(toks.get(j), Some(proc_macro2::TokenTree::Group(g))
+            if g.delimiter() == proc_macro2::Delimiter::Bracket)
+        {
+            if !packable {
+                return Err(self.refused(&format!(
+                    "packed-dimension {ctx} type (packed dimensions spell on bit/logic/reg/wire)"
+                )));
+            }
+            let inner: Vec<_> = match &toks[j] {
+                proc_macro2::TokenTree::Group(g) => {
+                    g.stream().into_iter().collect()
+                }
+                _ => unreachable!(),
+            };
+            let colon = inner.iter().position(|t| {
+                matches!(t, proc_macro2::TokenTree::Punct(punct)
+                    if punct.as_char() == ':')
+            });
+            let Some(colon) = colon else {
+                return Err(self.refused(&format!(
+                    "unpacked-dimension {ctx} type (packed dimensions spell [hi:lo])"
+                )));
+            };
+            let eval = |part: &[proc_macro2::TokenTree]| -> syn::Result<i128> {
+                let mut sub = SvaParser {
+                    toks: part.to_vec(),
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
+                    params: self.params.clone(),
+                };
+                let v = sub.bound_expr()?;
+                if sub.peek().is_some() {
+                    return Err(sub.trailing_refusal("packed dimension bound"));
+                }
+                Ok(v)
+            };
+            let hi = eval(&inner[..colon])?;
+            let lo = eval(&inner[colon + 1..])?;
+            let w = (hi - lo).abs() + 1;
+            if !(1..=128).contains(&w) {
+                return Err(self.refused(&format!(
+                    "packed {ctx} width {w} outside 1..=128"
+                )));
+            }
+            width = w as u32;
+            j += 1;
+        }
+        if signed && !matches!(width, 8 | 16 | 32 | 64 | 128) {
+            return Err(self.refused(&format!(
+                "signed {ctx} width {width} (signed pure-helper widths are 8/16/32/64/128; spell an unsigned packed type or a cast in the body)"
+            )));
+        }
+        Ok(Some((Some((signed, width)), j - i)))
+    }
+
+    /// Wrap an expression in the assignment-context
+    /// truncation/signedness of a pure-helper type:
+    /// a cast for castable widths, a sized mask for
+    /// other unsigned widths. Untyped = parenthesized.
+    fn fn_wrap(
+        expr: &[proc_macro2::TokenTree],
+        ty: Option<(bool, u32)>,
+    ) -> Vec<proc_macro2::TokenTree> {
+        use proc_macro2::{Delimiter, Group, Ident, Literal, Punct, Spacing};
+        let group = |toks: Vec<proc_macro2::TokenTree>| {
+            proc_macro2::TokenTree::Group(Group::new(
+                Delimiter::Parenthesis,
+                toks.into_iter().collect(),
+            ))
+        };
+        let inner = group(expr.to_vec());
+        let Some((signed, width)) = ty else {
+            return vec![inner];
+        };
+        let cast = match (signed, width) {
+            (true, 8) => Some("i8"),
+            (true, 16) => Some("i16"),
+            (true, 32) => Some("i32"),
+            (true, 64) => Some("i64"),
+            (true, 128) => Some("i128"),
+            (false, 8) => Some("u8"),
+            (false, 16) => Some("u16"),
+            (false, 32) => Some("u32"),
+            (false, 64) => Some("u64"),
+            (false, 128) => Some("u128"),
+            _ => None,
+        };
+        if let Some(cast) = cast {
+            return vec![group(vec![
+                inner,
+                proc_macro2::TokenTree::Ident(Ident::new(
+                    "as",
+                    proc_macro2::Span::call_site(),
+                )),
+                proc_macro2::TokenTree::Ident(Ident::new(
+                    cast,
+                    proc_macro2::Span::call_site(),
+                )),
+            ])];
+        }
+        // Unsigned non-cast width: mask to the width
+        // (the sized literal puts the expression in a
+        // width-`width` context).
+        let mask: u128 = if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+        vec![group(vec![
+            inner,
+            proc_macro2::TokenTree::Punct(Punct::new('&', Spacing::Alone)),
+            proc_macro2::TokenTree::Literal(Literal::u32_unsuffixed(width)),
+            proc_macro2::TokenTree::Punct(Punct::new('\'', Spacing::Alone)),
+            proc_macro2::TokenTree::Ident(Ident::new(
+                &format!("h{mask:x}"),
+                proc_macro2::Span::call_site(),
+            )),
+        ])]
+    }
+
+    /// Substitute pure-helper local variables (each
+    /// stored already type-wrapped) into an expression.
+    fn fn_subst_locals(
+        toks: &[proc_macro2::TokenTree],
+        locals: &std::collections::HashMap<
+            String,
+            (Option<(bool, u32)>, Vec<proc_macro2::TokenTree>),
+        >,
+    ) -> Vec<proc_macro2::TokenTree> {
+        let mut out = Vec::new();
+        let mut prev_dot = false;
+        for t in toks {
+            match t {
+                proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                    let name = id.to_string();
+                    if let Some((_, expr)) = locals.get(&name) {
+                        out.push(proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                proc_macro2::Delimiter::Parenthesis,
+                                expr.iter().cloned().collect(),
+                            ),
+                        ));
+                    } else {
+                        out.push(t.clone());
+                    }
+                    prev_dot = false;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner: Vec<_> =
+                        g.stream().into_iter().collect();
+                    let sub = Self::fn_subst_locals(&inner, locals);
+                    out.push(proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            sub.into_iter().collect(),
+                        ),
+                    ));
+                    prev_dot = false;
+                }
+                proc_macro2::TokenTree::Punct(punct) => {
+                    prev_dot = punct.as_char() == '.';
+                    out.push(t.clone());
+                }
+                other => {
+                    prev_dot = false;
+                    out.push(other.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Wrap typed formal occurrences in the assignment
+    /// context of their declared type, so the actual
+    /// substituted at a call truncates as IEEE input
+    /// assignment does.
+    fn fn_wrap_formals(
+        toks: &[proc_macro2::TokenTree],
+        formals: &[(String, Option<(bool, u32)>)],
+    ) -> Vec<proc_macro2::TokenTree> {
+        let mut out = Vec::new();
+        let mut prev_dot = false;
+        for t in toks {
+            match t {
+                proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                    let name = id.to_string();
+                    match formals.iter().find(|(n, _)| n == &name) {
+                        Some((_, ty)) if ty.is_some() => {
+                            out.extend(Self::fn_wrap(
+                                std::slice::from_ref(t),
+                                *ty,
+                            ));
+                        }
+                        _ => out.push(t.clone()),
+                    }
+                    prev_dot = false;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner: Vec<_> =
+                        g.stream().into_iter().collect();
+                    let sub = Self::fn_wrap_formals(&inner, formals);
+                    out.push(proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            sub.into_iter().collect(),
+                        ),
+                    ));
+                    prev_dot = false;
+                }
+                proc_macro2::TokenTree::Punct(punct) => {
+                    prev_dot = punct.as_char() == '.';
+                    out.push(t.clone());
+                }
+                other => {
+                    prev_dot = false;
+                    out.push(other.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Validate a pure-helper body expression: inputs
+    /// only through formals (no global leaf reads),
+    /// calls only to earlier in-block spec/function
+    /// declarations, no timing/temporal/statement
+    /// constructs. Everything outside refuses by name.
+    fn fn_check_expr(
+        &self,
+        fname: &str,
+        toks: &[proc_macro2::TokenTree],
+        formals: &[(String, Option<(bool, u32)>)],
+        locals: &std::collections::HashMap<
+            String,
+            (Option<(bool, u32)>, Vec<proc_macro2::TokenTree>),
+        >,
+    ) -> syn::Result<()> {
+        let mut prev_dot = false;
+        let mut prev_dollar = false;
+        let mut prev_quote = false;
+        let mut prev_as = false;
+        for (i, t) in toks.iter().enumerate() {
+            match t {
+                proc_macro2::TokenTree::Ident(id) => {
+                    let name = id.to_string();
+                    let sampled = prev_dollar
+                        && matches!(
+                            name.as_str(),
+                            "past" | "sampled" | "rose" | "fell"
+                                | "stable" | "changed" | "onehot"
+                                | "onehot0" | "countones" | "isunknown"
+                        );
+                    if prev_dollar && !sampled {
+                        return Err(self.refused(&format!(
+                            "system function/task `${name}` in pure helper function `{fname}` (sampled-value functions only)"
+                        )));
+                    }
+                    if !prev_dot && !prev_quote && !prev_as && !sampled {
+                        if matches!(
+                            name.as_str(),
+                            "if" | "case" | "for" | "while" | "repeat"
+                                | "forever" | "do" | "begin" | "end"
+                                | "fork" | "join" | "wait" | "return"
+                                | "function" | "task" | "sequence"
+                                | "property" | "let" | "checker"
+                                | "disable" | "until" | "s_until"
+                                | "until_with" | "s_until_with"
+                                | "always" | "eventually"
+                                | "s_eventually" | "intersect"
+                                | "throughout" | "within" | "and"
+                                | "or" | "not" | "implies" | "iff"
+                                | "nexttime" | "s_nexttime"
+                        ) {
+                            return Err(self.refused(&format!(
+                                "`{name}` in pure helper function `{fname}` body (a pure helper is local declarations, assignments, and one return expression; no statements or temporal operators)"
+                            )));
+                        }
+                        let is_call = matches!(toks.get(i + 1),
+                            Some(proc_macro2::TokenTree::Group(g))
+                                if g.delimiter()
+                                    == proc_macro2::Delimiter::Parenthesis);
+                        if is_call {
+                            if name == fname {
+                                return Err(self.refused(&format!(
+                                    "recursive function `{fname}` (pure helper expansion is acyclic; depth cap 16)"
+                                )));
+                            }
+                            if formals.iter().any(|(n, _)| n == &name)
+                                || locals.contains_key(&name)
+                            {
+                                return Err(self.refused(&format!(
+                                    "call of formal/local `{name}(..)` in pure helper function `{fname}` (function values are outside)"
+                                )));
+                            }
+                            if !self.specs.contains_key(&name) {
+                                return Err(self.refused(&format!(
+                                    "undeclared function call `{name}(..)` in pure helper function `{fname}` (declare pure helpers before use)"
+                                )));
+                            }
+                        } else if formals.iter().any(|(n, _)| n == &name)
+                            || locals.contains_key(&name)
+                            || self.params.contains_key(&name)
+                            || matches!(name.as_str(), "inside" | "as" | "true" | "false")
+                        {
+                            // Bound name.
+                        } else if self.census.contains(&name) {
+                            return Err(self.refused(&format!(
+                                "global leaf read `{name}` in pure helper function `{fname}` (pass it as an argument; sampled values enter through formals)"
+                            )));
+                        } else {
+                            return Err(self.refused(&format!(
+                                "undeclared identifier `{name}` in pure helper function `{fname}` (inputs enter through formals; declare locals before use)"
+                            )));
+                        }
+                        // Typed formal/local field access:
+                        // scalars have no fields.
+                        let typed = formals
+                            .iter()
+                            .find(|(n, _)| n == &name)
+                            .map(|(_, ty)| ty.is_some())
+                            .unwrap_or(false)
+                            || locals
+                                .get(&name)
+                                .map(|(ty, _)| ty.is_some())
+                                .unwrap_or(false);
+                        if typed
+                            && matches!(toks.get(i + 1),
+                                Some(proc_macro2::TokenTree::Punct(punct))
+                                    if punct.as_char() == '.')
+                        {
+                            return Err(self.refused(&format!(
+                                "field access on typed formal/local `{name}` in pure helper function `{fname}` (scalar types only)"
+                            )));
+                        }
+                    }
+                    prev_as = name == "as" && !prev_dot;
+                    prev_dot = false;
+                    prev_dollar = false;
+                    prev_quote = false;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner: Vec<_> =
+                        g.stream().into_iter().collect();
+                    self.fn_check_expr(fname, &inner, formals, locals)?;
+                    prev_dot = false;
+                    prev_dollar = false;
+                    prev_quote = false;
+                    prev_as = false;
+                }
+                proc_macro2::TokenTree::Punct(punct) => {
+                    let c = punct.as_char();
+                    match c {
+                        '#' | '@' => {
+                            return Err(self.refused(&format!(
+                                "timing/temporal `{c}` in pure helper function `{fname}` (functions in assertions consume no time)"
+                            )))
+                        }
+                        '=' => {
+                            let prev = if i > 0 {
+                                match &toks[i - 1] {
+                                    proc_macro2::TokenTree::Punct(p) => {
+                                        Some(p.as_char())
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let next = match toks.get(i + 1) {
+                                Some(proc_macro2::TokenTree::Punct(p)) => {
+                                    Some(p.as_char())
+                                }
+                                _ => None,
+                            };
+                            if !matches!(prev, Some('=' | '!' | '<' | '>'))
+                                && !matches!(next, Some('=' | '?'))
+                            {
+                                return Err(self.refused(&format!(
+                                    "assignment in pure helper function `{fname}` expression (assignments are statements)"
+                                )));
+                            }
+                        }
+                        _ => {}
+                    }
+                    prev_dot = c == '.';
+                    prev_dollar = c == '$';
+                    prev_quote = c == '\'';
+                    prev_as = false;
+                }
+                proc_macro2::TokenTree::Literal(lit) => {
+                    if lit.to_string().starts_with('"') {
+                        return Err(self.refused(&format!(
+                            "string literal in pure helper function `{fname}`"
+                        )));
+                    }
+                    prev_dot = false;
+                    prev_dollar = false;
+                    prev_quote = false;
+                    prev_as = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse pure-helper formals from comma parts:
+    /// `[input] [type] name` entries; a bare name
+    /// inherits the previous entry's type (IEEE).
+    /// output/inout/ref and defaults refuse by name.
+    fn fn_formals(
+        &self,
+        fname: &str,
+        parts: &[Vec<proc_macro2::TokenTree>],
+        formals: &mut Vec<(String, Option<(bool, u32)>)>,
+    ) -> syn::Result<()> {
+        let mut prev_ty: Option<Option<(bool, u32)>> = None;
+        for part in parts {
+            if part.is_empty() {
+                return Err(self.err(format!(
+                    "sva!: empty formal in function `{fname}(..)` port list (named refusal)"
+                )));
+            }
+            let ident_at = |j: usize| match part.get(j) {
+                Some(proc_macro2::TokenTree::Ident(id)) => {
+                    Some(id.to_string())
+                }
+                _ => None,
+            };
+            let mut i = 0usize;
+            match ident_at(0).as_deref() {
+                Some("input") => i = 1,
+                Some(kw @ ("output" | "inout" | "ref")) => {
+                    return Err(self.refused(&format!(
+                        "{kw} formal in pure helper function `{fname}` (input formals only; results return by value)"
+                    )))
+                }
+                _ => {}
+            }
+            let ty = match self.fn_type_at(part, i, "function formal")? {
+                Some((ty, consumed)) if ident_at(i + consumed).is_some() => {
+                    i += consumed;
+                    prev_ty = Some(ty);
+                    ty
+                }
+                _ => prev_ty.unwrap_or(None),
+            };
+            let name = match ident_at(i) {
+                Some(n) => n,
+                None => {
+                    return Err(self.err(format!(
+                        "sva!: formal name expected in function `{fname}(..)` port list (named refusal)"
+                    )))
+                }
+            };
+            i += 1;
+            if matches!(part.get(i), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket)
+            {
+                return Err(self.refused(&format!(
+                    "unpacked-dimension formal `{name}` in pure helper function `{fname}`"
+                )));
+            }
+            if i < part.len() {
+                if matches!(&part[i], proc_macro2::TokenTree::Punct(punct)
+                    if punct.as_char() == '=')
+                {
+                    return Err(self.refused(&format!(
+                        "default value for formal `{name}` in pure helper function `{fname}` (pass every argument; defaults are outside)"
+                    )));
+                }
+                return Err(self.trailing_refusal(&format!(
+                    "formal `{name}` in function `{fname}(..)` port list"
+                )));
+            }
+            if formals.iter().any(|(n, _)| n == &name)
+                || self.specs.contains_key(&name)
+                || self.sequences.contains_key(&name)
+                || self.params.contains_key(&name)
+            {
+                return Err(self.err(format!(
+                    "sva!: formal `{name}` of function `{fname}` shadows an existing binding (named refusal)"
+                )));
+            }
+            formals.push((name, ty));
+        }
+        Ok(())
+    }
+
+    /// Pure helper function declaration (IEEE 1800
+    /// 13.4, restricted): `function [automatic]
+    /// [return-type] name [(formals)]; [input decls]
+    /// [local decls / assignments] return expr;
+    /// endfunction [: name]`. Expansion is the in-block
+    /// spec mechanism (token substitution, recursion/
+    /// depth refusal), so every route sees the inline
+    /// expression; typed formals/locals/return wrap in
+    /// their assignment-context truncation. Statements
+    /// beyond local decls/assignments/one return, timing,
+    /// global leaf reads, output formals, and recursion
+    /// refuse by name.
+    fn parse_function_decl(&mut self) -> syn::Result<()> {
+        self.expect_ident("function")?;
+        if self.eat_ident("static") {
+            return Err(self.refused(
+                "static function (pure helpers are automatic; static state is outside)",
+            ));
+        }
+        self.eat_ident("automatic");
+        // Return type, when a name follows it.
+        let rest = &self.toks[self.pos..];
+        let (ret_ty, consumed) = match self.fn_type_at(rest, 0, "function return")? {
+            Some((ty, consumed))
+                if matches!(rest.get(consumed),
+                    Some(proc_macro2::TokenTree::Ident(_))) =>
+            {
+                (ty, consumed)
+            }
+            _ => (Some((false, 1)), 0),
+        };
+        self.pos += consumed;
+        let name = match self.next() {
+            Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+            _ => {
+                return Err(self.err(
+                    "sva!: function name expected in sva! DSL (named refusal)"
+                        .into(),
+                ))
+            }
+        };
+        if self.specs.contains_key(&name)
+            || self.sequences.contains_key(&name)
+            || self.params.contains_key(&name)
+            || self.census.contains(&name)
+        {
+            return Err(self.err(format!(
+                "sva!: function `{name}` defined twice or shadows an existing binding (named refusal)"
+            )));
+        }
+        let mut formals: Vec<(String, Option<(bool, u32)>)> = Vec::new();
+        let ansi = matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+            if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+        if ansi {
+            let arg_toks: Vec<_> = match self.next() {
+                Some(proc_macro2::TokenTree::Group(g)) => {
+                    g.stream().into_iter().collect()
+                }
+                _ => unreachable!(),
+            };
+            if !arg_toks.is_empty() {
+                let parts = Self::split_commas(&arg_toks);
+                self.fn_formals(&name, &parts, &mut formals)?;
+            }
+        }
+        self.expect_punct(';')?;
+        // Body tokens up to endfunction.
+        let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
+        loop {
+            match self.peek().cloned() {
+                None => {
+                    return Err(self.err(format!(
+                        "sva!: function `{name}` declaration (expected endfunction; named refusal)"
+                    )))
+                }
+                Some(proc_macro2::TokenTree::Ident(id))
+                    if id.to_string() == "endfunction" =>
+                {
+                    self.pos += 1;
+                    break;
+                }
+                Some(t) => {
+                    body.push(t);
+                    self.pos += 1;
+                }
+            }
+        }
+        if self.eat_punct(':') {
+            match self.next() {
+                Some(proc_macro2::TokenTree::Ident(id))
+                    if id.to_string() == name => {}
+                other => {
+                    return Err(self.err(format!(
+                        "sva!: endfunction label {:?} does not match function `{name}` (named refusal)",
+                        other.map(|t| t.to_string())
+                    )))
+                }
+            }
+        }
+        // Statements split on top-level semicolons.
+        let mut stmts: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+        let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+        for t in body {
+            if matches!(&t, proc_macro2::TokenTree::Punct(punct)
+                if punct.as_char() == ';')
+            {
+                stmts.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(t);
+            }
+        }
+        if !cur.is_empty() {
+            return Err(self.refused(&format!(
+                "unterminated statement in pure helper function `{name}` (statements end with `;`)"
+            )));
+        }
+        type Locals = std::collections::HashMap<
+            String,
+            (Option<(bool, u32)>, Vec<proc_macro2::TokenTree>),
+        >;
+        let mut locals: Locals = std::collections::HashMap::new();
+        let mut ret_expr: Option<Vec<proc_macro2::TokenTree>> = None;
+        let mut seen_stmt = false;
+        for (idx, stmt) in stmts.iter().enumerate() {
+            if stmt.is_empty() {
+                continue;
+            }
+            let first = match stmt.first() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                other => {
+                    return Err(self.refused(&format!(
+                        "statement starting {:?} in pure helper function `{name}` (local declarations, assignments, and one return only)",
+                        other.map(|t| t.to_string())
+                    )))
+                }
+            };
+            let last = idx + 1 == stmts.len()
+                || stmts[idx + 1..].iter().all(|s| s.is_empty());
+            match first.as_str() {
+                "input" | "output" | "inout" | "ref" => {
+                    if ansi {
+                        return Err(self.refused(&format!(
+                            "{first} declaration in ANSI pure helper function `{name}` (formals belong in the header)"
+                        )));
+                    }
+                    if seen_stmt {
+                        return Err(self.refused(&format!(
+                            "{first} declaration after statements in pure helper function `{name}` (input declarations come first)"
+                        )));
+                    }
+                    let parts = Self::split_commas(stmt);
+                    self.fn_formals(&name, &parts, &mut formals)?;
+                }
+                "static" => {
+                    return Err(self.refused(&format!(
+                        "static local in pure helper function `{name}` (pure helpers carry no state)"
+                    )))
+                }
+                "return" => {
+                    if !last {
+                        return Err(self.refused(&format!(
+                            "statements after return in pure helper function `{name}` (one return, last)"
+                        )));
+                    }
+                    let expr = &stmt[1..];
+                    if expr.is_empty() {
+                        if ret_expr.is_none() {
+                            return Err(self.refused(&format!(
+                                "bare return in pure helper function `{name}` with no assigned return value"
+                            )));
+                        }
+                    } else {
+                        self.fn_check_expr(&name, expr, &formals, &locals)?;
+                        ret_expr =
+                            Some(Self::fn_subst_locals(expr, &locals));
+                    }
+                    seen_stmt = true;
+                }
+                _ => {
+                    // Local declaration: [automatic] type
+                    // name [= expr] (, name [= expr])*.
+                    let mut start = 0usize;
+                    if first == "automatic" {
+                        start = 1;
+                    }
+                    let decl_ty = self.fn_type_at(
+                        &stmt[start..],
+                        0,
+                        "function local",
+                    )?;
+                    let is_decl = matches!(&decl_ty,
+                        Some((_, consumed))
+                            if matches!(stmt.get(start + consumed),
+                                Some(proc_macro2::TokenTree::Ident(_))));
+                    if is_decl {
+                        let (ty, consumed) = decl_ty.unwrap();
+                        let mut rest = stmt[start + consumed..].to_vec();
+                        // First name carries the type;
+                        // later names inherit it.
+                        loop {
+                            let parts = Self::split_commas(&rest);
+                            let part = &parts[0];
+                            let lname = match part.first() {
+                                Some(proc_macro2::TokenTree::Ident(id)) => {
+                                    id.to_string()
+                                }
+                                _ => {
+                                    return Err(self.err(format!(
+                                        "sva!: local name expected in function `{name}` (named refusal)"
+                                    )))
+                                }
+                            };
+                            if locals.contains_key(&lname)
+                                || formals.iter().any(|(n, _)| n == &lname)
+                                || self.specs.contains_key(&lname)
+                                || self.params.contains_key(&lname)
+                            {
+                                return Err(self.err(format!(
+                                    "sva!: local `{lname}` of function `{name}` shadows an existing binding (named refusal)"
+                                )));
+                            }
+                            let mut j = 1usize;
+                            if matches!(part.get(j),
+                                Some(proc_macro2::TokenTree::Group(g))
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Bracket)
+                            {
+                                return Err(self.refused(&format!(
+                                    "unpacked-dimension local `{lname}` in pure helper function `{name}`"
+                                )));
+                            }
+                            let init = if j < part.len() {
+                                if matches!(&part[j],
+                                    proc_macro2::TokenTree::Punct(punct)
+                                        if punct.as_char() == '=')
+                                    && !matches!(part.get(j + 1),
+                                        Some(proc_macro2::TokenTree::Punct(punct))
+                                            if punct.as_char() == '=')
+                                {
+                                    j += 1;
+                                    part[j..].to_vec()
+                                } else {
+                                    return Err(self.trailing_refusal(
+                                        &format!(
+                                            "local `{lname}` in function `{name}`"
+                                        ),
+                                    ));
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            let value = if init.is_empty() {
+                                // Uninitialized local reads
+                                // as x in IEEE; the pure
+                                // fragment has no x, so it
+                                // starts at zero and must be
+                                // assigned before use is the
+                                // author's contract -- the
+                                // zero is named in the guide.
+                                vec![proc_macro2::TokenTree::Literal(
+                                    proc_macro2::Literal::i64_unsuffixed(0),
+                                )]
+                            } else {
+                                self.fn_check_expr(
+                                    &name, &init, &formals, &locals,
+                                )?;
+                                Self::fn_subst_locals(&init, &locals)
+                            };
+                            locals.insert(
+                                lname,
+                                (ty, Self::fn_wrap(&value, ty)),
+                            );
+                            if parts.len() == 1 {
+                                break;
+                            }
+                            rest = parts[1..]
+                                .iter()
+                                .flat_map(|p| {
+                                    let mut v = vec![
+                                        proc_macro2::TokenTree::Punct(
+                                            proc_macro2::Punct::new(
+                                                ',',
+                                                proc_macro2::Spacing::Alone,
+                                            ),
+                                        ),
+                                    ];
+                                    v.extend(p.iter().cloned());
+                                    v
+                                })
+                                .collect();
+                            // Drop the leading comma: the
+                            // next iteration parses a bare
+                            // name inheriting the type.
+                            rest.remove(0);
+                        }
+                        seen_stmt = true;
+                        continue;
+                    }
+                    // Assignment to a local or to the
+                    // function name (return value), plain
+                    // or compound.
+                    let is_local = locals.contains_key(&first);
+                    if is_local || first == name {
+                        let op_at = |j: usize| match stmt.get(j) {
+                            Some(proc_macro2::TokenTree::Punct(p)) => {
+                                Some(p.as_char())
+                            }
+                            _ => None,
+                        };
+                        let (compound, expr_start) =
+                            if op_at(1) == Some('=')
+                                && op_at(2) != Some('=')
+                            {
+                                (None, 2)
+                            } else if matches!(
+                                op_at(1),
+                                Some('+' | '-' | '*' | '/' | '%'
+                                    | '&' | '|' | '^')
+                            ) && op_at(2) == Some('=')
+                            {
+                                (op_at(1), 3)
+                            } else if matches!(op_at(1), Some('<' | '>'))
+                                && op_at(2) == op_at(1)
+                                && op_at(3) == Some('=')
+                            {
+                                // <<= / >>= compound shifts
+                                // desugar below via two ops.
+                                (op_at(1), 4)
+                            } else {
+                                return Err(self.refused(&format!(
+                                    "statement `{first} ..` in pure helper function `{name}` (assignments, local declarations, and one return only)"
+                                )));
+                            };
+                        let expr = &stmt[expr_start..];
+                        if expr.is_empty() {
+                            return Err(self.refused(&format!(
+                                "assignment with no expression in pure helper function `{name}`"
+                            )));
+                        }
+                        self.fn_check_expr(
+                            &name, expr, &formals, &locals,
+                        )?;
+                        let mut value =
+                            Self::fn_subst_locals(expr, &locals);
+                        if let Some(op) = compound {
+                            let cur_val = if is_local {
+                                locals[&first].1.clone()
+                            } else {
+                                ret_expr.clone().unwrap_or_else(|| {
+                                    vec![proc_macro2::TokenTree::Literal(
+                                        proc_macro2::Literal::i64_unsuffixed(0),
+                                    )]
+                                })
+                            };
+                            let mut combined = vec![
+                                proc_macro2::TokenTree::Group(
+                                    proc_macro2::Group::new(
+                                        proc_macro2::Delimiter::Parenthesis,
+                                        cur_val.into_iter().collect(),
+                                    ),
+                                ),
+                                proc_macro2::TokenTree::Punct(
+                                    proc_macro2::Punct::new(
+                                        op,
+                                        proc_macro2::Spacing::Alone,
+                                    ),
+                                ),
+                            ];
+                            if expr_start == 4 {
+                                combined.push(
+                                    proc_macro2::TokenTree::Punct(
+                                        proc_macro2::Punct::new(
+                                            op,
+                                            proc_macro2::Spacing::Alone,
+                                        ),
+                                    ),
+                                );
+                            }
+                            combined.push(proc_macro2::TokenTree::Group(
+                                proc_macro2::Group::new(
+                                    proc_macro2::Delimiter::Parenthesis,
+                                    value.into_iter().collect(),
+                                ),
+                            ));
+                            value = combined;
+                        }
+                        if is_local {
+                            let ty = locals[&first].0;
+                            locals.insert(
+                                first.clone(),
+                                (ty, Self::fn_wrap(&value, ty)),
+                            );
+                        } else {
+                            ret_expr = Some(value);
+                        }
+                        seen_stmt = true;
+                        continue;
+                    }
+                    return Err(self.refused(&format!(
+                        "statement `{first} ..` in pure helper function `{name}` (local declarations, assignments, and one return only; if/case/loops/task calls are outside)"
+                    )));
+                }
+            }
+        }
+        let Some(ret) = ret_expr else {
+            return Err(self.refused(&format!(
+                "pure helper function `{name}` with no return value (return expr; or assign to `{name}`)"
+            )));
+        };
+        let body = Self::fn_wrap(
+            &Self::fn_wrap_formals(&ret, &formals),
+            ret_ty,
+        );
+        let params: Vec<String> =
+            formals.iter().map(|(n, _)| n.clone()).collect();
+        self.specs.insert(name, (params, body));
+        Ok(())
     }
 
     /// Split tokens on top-level commas.
@@ -15693,6 +16678,14 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 }
                 p.params.insert(name, v);
             }
+            continue;
+        }
+        if p.peek_ident("function")
+            && !matches!(p.toks.get(p.pos + 1),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == ':')
+        {
+            p.parse_function_decl()?;
             continue;
         }
         if p.eat_ident("spec") {

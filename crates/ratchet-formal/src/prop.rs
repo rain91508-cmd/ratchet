@@ -6455,12 +6455,44 @@ impl Prop {
                 PropExpr::Typed(inner, signed, w) => {
                     let (expr, _) =
                         compile_arith(inner, ts, t, Some((*signed, *w)), depth)?;
+                    // Widening cast extension follows the
+                    // operand's signedness, not the result
+                    // type: an unsigned 4-bit leaf cast to
+                    // i32 zero-extends (cap=8 stays 8).
+                    fn operand_signed(e: &PropExpr) -> bool {
+                        match e {
+                            PropExpr::Leaf(_) => false,
+                            PropExpr::Const(_) => true,
+                            PropExpr::SizedConst(_, _, s) => *s,
+                            PropExpr::Typed(_, s, _) => *s,
+                            PropExpr::CountOnes(_) => true,
+                            PropExpr::Select(..)
+                            | PropExpr::Concat(_)
+                            | PropExpr::Reduce(..) => false,
+                            PropExpr::Neg(x)
+                            | PropExpr::BitNot(x)
+                            | PropExpr::Past(x, _)
+                            | PropExpr::PastEnabled(x, ..) => {
+                                operand_signed(x)
+                            }
+                            PropExpr::Ternary(_, a, b) => {
+                                operand_signed(a) && operand_signed(b)
+                            }
+                            PropExpr::Bin(op, a, b) => {
+                                if matches!(*op, "<<" | ">>" | ">>>") {
+                                    operand_signed(a)
+                                } else {
+                                    operand_signed(a) && operand_signed(b)
+                                }
+                            }
+                        }
+                    }
                     let expr = match expr.sort() {
                         Sort::Bv(xw) if xw > *w => {
                             Expr::Extract(Box::new(expr), w - 1, 0)
                         }
                         Sort::Bv(xw) if xw < *w => {
-                            if *signed {
+                            if operand_signed(inner) {
                                 expr.sext(*w)
                             } else {
                                 expr.zext(*w)

@@ -372,6 +372,23 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) foo(req) + 1 == 2);",
             "function call `foo(..)` in a predicate",
         ),
+        (
+            "function int f(input int x); return f(x); endfunction \
+             assert property (@(posedge clk) f(count) > 0);",
+            "recursive function",
+        ),
+        (
+            "function int f(output int x); return 1; endfunction",
+            "output formal in pure helper",
+        ),
+        (
+            "function int f(input int x); return x + count; endfunction",
+            "global leaf read",
+        ),
+        (
+            "task t(input int x); endtask",
+            "task declaration",
+        ),
         ("assert property (@(posedge clk) \"hi\");", "string literal"),
         (
             "assert property (@(posedge clk) count == 4'bx101);",
@@ -560,6 +577,14 @@ fn sva_supported_near_misses_still_parse() {
          assert property (@(posedge clk) p(grant));",
         "sequence pipe; local int v; (req, v = count) ##2 (count == v); endsequence \
          assert property (@(posedge clk) pipe);",
+        "function automatic int room(input int count, input int cap); \
+         return cap - count; endfunction \
+         assert property (@(posedge clk) room(count, count) >= 0);",
+        "function bit full(input int x, input int cap); int t = x; \
+         return t >= cap; endfunction : full \
+         cover property (@(posedge clk) full(count, count));",
+        "function int dec; input int x; dec = x - 1; endfunction \
+         cover property (@(posedge clk) dec(count) == 2);",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))

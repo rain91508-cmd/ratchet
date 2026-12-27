@@ -907,7 +907,10 @@ fn arith_cmp_expr(
                 let b = by_leaf.get(name.as_str()).ok_or_else(|| {
                     format!("leaf `{name}` has no binding (refused by name)")
                 })?;
-                Ok((leaf_expr(name, off)?, b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
+                // Census leaves are unsigned (binding
+                // widths); signedness enters through
+                // casts/sized literals, not the context.
+                Ok((leaf_expr(name, off)?, b.width, false))
             }
             PropExpr::CountOnes(name) => {
                 if !by_leaf.contains_key(name.as_str()) {
@@ -947,13 +950,13 @@ fn arith_cmp_expr(
                 Ok((format!("(-{x})"), w, signed))
             }
             PropExpr::Typed(inner, signed, w) => {
-                let (x, xw, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
+                let (x, xw, xsigned) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
                 let text = if xw < *w {
-                    // Widening cast extends per its
-                    // signedness (a plain size cast of an
-                    // unsigned leaf zero-extends even
-                    // under a signed context).
-                    if *signed {
+                    // Widening cast extends per the
+                    // operand's signedness, not the
+                    // result type: an unsigned leaf cast
+                    // to a signed type zero-extends.
+                    if xsigned {
                         format!("{w}'($signed({x}))")
                     } else {
                         format!("{w}'($unsigned({x}))")
