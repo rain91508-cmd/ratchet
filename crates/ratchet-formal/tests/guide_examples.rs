@@ -141,8 +141,9 @@ fn guide_expr_examples() {
         e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
         e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
         e7: cover property (@(posedge clk) count ==? 4'b10??);
+        e8: assert property (@(posedge clk) count + count == 4'd14 |-> count == 4'd7 || count == 4'd15);
     };
-    assert_eq!(expr.len(), 7);
+    assert_eq!(expr.len(), 8);
 }
 
 #[test]

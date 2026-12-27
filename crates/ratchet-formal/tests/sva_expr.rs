@@ -104,7 +104,7 @@ fn expr_surface_ast_and_precedence() {
         cmp(
             PropExpr::Reduce("^", Box::new(leaf("count"))),
             "!=",
-            PropExpr::Const(0),
+            PropExpr::SizedConst(0, 1, false),
         ),
         cmp(
             PropExpr::Bin(
@@ -165,7 +165,7 @@ fn expr_surface_ast_and_precedence() {
                 )),
             ),
             "!=",
-            PropExpr::Const(0),
+            PropExpr::SizedConst(0, 1, false),
         ),
         cmp(
             PropExpr::Concat(vec![

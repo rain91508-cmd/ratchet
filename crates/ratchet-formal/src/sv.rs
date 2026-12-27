@@ -931,11 +931,34 @@ fn arith_cmp_expr(
             PropExpr::Neg(inner) => {
                 let (x, w, signed) =
                     arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                // Negation at the context width: resize
+                // the operand first.
+                let (x, w) = match ctx {
+                    Some((cs, cw)) if cw > w => (
+                        if cs {
+                            format!("{cw}'($signed({x}))")
+                        } else {
+                            format!("{cw}'($unsigned({x}))")
+                        },
+                        cw,
+                    ),
+                    _ => (x, w),
+                };
                 Ok((format!("(-{x})"), w, signed))
             }
             PropExpr::Typed(inner, signed, w) => {
                 let (x, xw, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
-                let text = if xw != *w {
+                let text = if xw < *w {
+                    // Widening cast extends per its
+                    // signedness (a plain size cast of an
+                    // unsigned leaf zero-extends even
+                    // under a signed context).
+                    if *signed {
+                        format!("{w}'($signed({x}))")
+                    } else {
+                        format!("{w}'($unsigned({x}))")
+                    }
+                } else if xw != *w {
                     format!("{w}'({x})")
                 } else {
                     x
@@ -957,8 +980,19 @@ fn arith_cmp_expr(
             }
             PropExpr::BitNot(inner) => {
                 let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                // Bitwise not at the context width:
+                // resize the operand first, then invert
+                // (a cast around ~x would zero-extend
+                // the narrow inversion).
                 let text = match ctx {
-                    Some((_, cw)) if cw != w => format!("{cw}'(~{x})"),
+                    Some((cs, cw)) if cw > w => {
+                        if cs {
+                            format!("(~{cw}'($signed({x})))")
+                        } else {
+                            format!("(~{cw}'($unsigned({x})))")
+                        }
+                    }
+                    Some((_, cw)) if cw < w => format!("{cw}'(~{x})"),
                     _ => format!("(~{x})"),
                 };
                 Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
@@ -1177,16 +1211,25 @@ fn arith_cmp_expr(
             PropExpr::Bin(bop, a, b) => {
                 let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
                 let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
-                let signed = sx || sy;
+                // IEEE signedness: signed only when every
+                // operand is signed (shift: the left
+                // operand alone); one unsigned operand
+                // zero-extends both.
+                let signed = if matches!(*bop, "<<" | ">>" | ">>>") {
+                    sx
+                } else {
+                    sx && sy
+                };
                 let (x, y) = if signed {
                     (format!("$signed({x})"), format!("$signed({y})"))
                 } else {
                     (x, y)
                 };
-                // Mathematical arithmetic, matching the
-                // SMT compiler: resize operands to 128
-                // (or the cast width) so leaf-width
-                // truncation never leaks into the result.
+                // Resize operands to the context width,
+                // matching the SMT compiler: at a binding
+                // that is the IEEE sizing width, so
+                // results truncate there; unbound forms
+                // widen to 128.
                 let target = ctx
                     .map(|(_, w)| w)
                     .unwrap_or(128)
@@ -1200,7 +1243,7 @@ fn arith_cmp_expr(
     }
     let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None, base, native)?;
     let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None, base, native)?;
-    let (x, y) = if sx || sy {
+    let (x, y) = if sx && sy {
         (format!("$signed({x})"), format!("$signed({y})"))
     } else {
         (x, y)
@@ -1353,6 +1396,20 @@ fn lit(v: u128, w: u32) -> String {
     format!("{w}'h{:x}", v & mask)
 }
 
+/// Leaf widths of a binding set for IEEE expression
+/// sizing (Bool = 1 bit, BV = its width, both unsigned;
+/// Int absent: mathematical arithmetic).
+fn binding_widths(bindings: &[BoundLeaf]) -> crate::prop::LeafWidths {
+    bindings
+        .iter()
+        .filter_map(|b| match b.sort {
+            Sort::Bool => Some((b.leaf.clone(), (false, 1))),
+            Sort::Bv(w) => Some((b.leaf.clone(), (false, w))),
+            Sort::Int => None,
+        })
+        .collect()
+}
+
 /// Emit a plain-RTL monitor module for one named property.
 /// Leaf inputs are `in_<leaf>`; the instantiating wrapper
 /// connects each to the bound DUT expression.
@@ -1364,7 +1421,9 @@ pub fn emit_monitor(
     named
         .validate_form()
         .map_err(|e| format!("monitor: {e}"))?;
-    let prop = &named.prop;
+    // IEEE expression sizing at this binding.
+    let bound_prop = named.prop.bind_leaf_widths(&binding_widths(bindings));
+    let prop = &bound_prop;
     if let Some(e) = prop.breadth_error() {
         return Err(format!("monitor: {e}"));
     }
@@ -5788,6 +5847,12 @@ pub fn emit_native_sva(
     named
         .validate_form()
         .map_err(|e| format!("native SVA: {e}"))?;
+    // IEEE expression sizing at this binding.
+    let bound_named = NamedProp {
+        prop: named.prop.bind_leaf_widths(&binding_widths(bindings)),
+        ..named.clone()
+    };
+    let named = &bound_named;
     // Top-level disable extraction: `disable iff (c) p`,
     // `always disable_if(c, p)`, and
     // `disable_if(c, always p)` all unwrap to per-attempt

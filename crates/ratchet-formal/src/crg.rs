@@ -1669,6 +1669,7 @@ impl Campaign {
     /// undecided at trace end) per cover property.
     pub fn cover_prop_counts(&self) -> Vec<(usize, usize, usize)> {
         let rows = self.leaf_rows();
+        let widths = Prop::ts_leaf_widths(&self.ts);
         self.cover_props
             .iter()
             .map(|p| {
@@ -1676,7 +1677,7 @@ impl Campaign {
                 let mut f = 0;
                 let mut u = 0;
                 for cycle in 0..rows.len() {
-                    match p.eval(&rows, cycle) {
+                    match p.eval_with_widths(&rows, cycle, &widths) {
                         Some(true) => t += 1,
                         Some(false) => f += 1,
                         None => u += 1,
@@ -1774,10 +1775,11 @@ pub fn randomize_transaction(
         state = next;
         per_cycle.push(inputs);
     }
+    let widths = Prop::ts_leaf_widths(ts);
     for (pi, p) in assume_props.iter().enumerate() {
         let w = p.window().unwrap_or(0) as usize;
         for t in 0..rows.len().saturating_sub(w) {
-            if p.eval(&rows, t) == Some(false) {
+            if p.eval_with_widths(&rows, t, &widths) == Some(false) {
                 return Err(CrgError::Illegal(format!(
                     "transaction assume property {pi} violated on concrete replay at cycle {t}"
                 )));
