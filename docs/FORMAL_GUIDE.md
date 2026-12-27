@@ -526,11 +526,24 @@ every route: the census carries no SV width for them.
 Concatenation `{a, b}` and replication `{n{a}}` are
 width-carrying: operand widths sum (leaf width at the
 binding, static width for sized literals/selects/casts),
-an unsized constant operand refuses by name (IEEE), and
-streaming `{>>{..}}`/`{<<{..}}` refuses by name; the
-evaluator is exact when every operand width is static
-or bound, and undecided for a bare-leaf operand
-unbound. `e inside {v, [lo:hi]}`
+and an unsized constant operand refuses by name (IEEE).
+Streaming concatenation `{>>[slice]{..}}` /
+`{<<[slice]{..}}` packs the operand bits MSB-first;
+`<<` reverses the order of `slice`-bit blocks sliced
+from the right (the leftmost block may be short, no
+padding — `{<<4{6'b110101}}` is `6'b010111`), the
+default slice is 1 bit (bare `{<<{x}}` bit-reverses),
+and `>>` ignores the slice. The slice size is a
+constant expression (in-block `parameter` included) or
+a simple type (`byte`/`shortint`/`int`/`longint`/...);
+zero/negative slice, a non-constant slice, and the
+`with [..]` dynamic-array clause refuse by name.
+Native SVA spells the streaming form under a size
+cast (streaming in an implicitly cast context is
+illegal, IEEE 1800 11.4.14); monitor RTL expands the
+block reversal. The evaluator is exact
+when every operand width is static or bound, and
+undecided for a bare-leaf operand unbound. `e inside {v, [lo:hi]}`
 desugars to the equality/range disjunction (native
 emission spells the expansion; a pattern item
 `4'b10xx` matches don't-care bits). Case equality
@@ -554,6 +567,7 @@ let expr = ratchet::sva! {
     e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
     e7: cover property (@(posedge clk) count ==? 4'b10??);
         e8: assert property (@(posedge clk) count + count == 4'd14 |-> count == 4'd7 || count == 4'd15);
+    e9: cover property (@(posedge clk) {<<4{count, mask}} == {mask, count});
 };
 ```
 
@@ -626,7 +640,8 @@ system functions — non-`@(posedge clk)` sampled-value
 clock arguments, constant-expression `$past` depth,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-streaming concatenation `{>>{..}}`, unsized constant
+streaming `with [..]` array-range clause and
+zero/negative/non-constant slice size, unsized constant
 concat operands, pattern literals outside
 `==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;

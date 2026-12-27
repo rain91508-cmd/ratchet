@@ -349,10 +349,6 @@ fn sva_missing_constructs_refuse_by_name() {
         // are supported (near-misses below); the remaining
         // expression constructs refuse by name.
         (
-            "assert property (@(posedge clk) {>>{count}} == 1);",
-            "streaming concatenation",
-        ),
-        (
             "assert property (@(posedge clk) {1, req} == 1);",
             "unsized constant operand",
         ),
@@ -546,6 +542,11 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) count == 4'sb1111);",
         "assert property (@(posedge clk) {count[3:2], req} == 3'b101);",
         "assert property (@(posedge clk) {2{req}} == 2'b11);",
+        "assert property (@(posedge clk) {>>{count, req}} == 5'b10101);",
+        "assert property (@(posedge clk) {<<{count}} == 4'b0101);",
+        "assert property (@(posedge clk) {<<4{count, count}} == 8'hab);",
+        "assert property (@(posedge clk) {<<byte{count, count}} == 8'hab);",
+        "assert property (@(posedge clk) {<<(2+2){count, count}} == 8'hab);",
         "assert property (@(posedge clk) count inside {1, [3:5], 9});",
         "assert property (@(posedge clk) count inside {4'b10xx});",
         "assert property (@(posedge clk) count === 1);",

@@ -324,7 +324,6 @@ fn expr_evaluator_directed_and_mutations() {
         ("count == 0'b1", "width 0"),
         ("{1, count} == 1", "unsized constant operand"),
         ("{} == 1", "empty concatenation"),
-        ("{>>{count}} == 1", "streaming concatenation"),
         ("count inside {}", "empty set"),
         ("count inside {1,}", "trailing comma"),
         ("count ==? 1", "requires a pattern literal"),

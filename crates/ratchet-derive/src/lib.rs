@@ -13243,12 +13243,12 @@ impl SvaParser {
     /// signedness, e.g. `(x as i32) / 2`).
     /// Token-level named refusals inside a collected
     /// arithmetic predicate: constructs outside the
-    /// expression fragment (streaming concat, function
-    /// calls, system functions, malformed sized
-    /// literals) refuse by name at macro time;
-    /// bitwise/shift/ternary/select/sized-literal and
-    /// concat/inside/case/wildcard forms are in the
-    /// fragment (2026-12-27). A pattern literal's x/z
+    /// expression fragment (function calls, system
+    /// functions, malformed sized literals) refuse by
+    /// name at macro time; bitwise/shift/ternary/
+    /// select/sized-literal and concat/streaming/
+    /// inside/case/wildcard forms are in the fragment
+    /// (2026-12-27). A pattern literal's x/z
     /// digits are admitted only in a predicate carrying
     /// ==?/!=?/inside (the runtime parser pins the
     /// exact position by name).
@@ -13345,9 +13345,13 @@ impl SvaParser {
                     let inner: Vec<_> = g.stream().into_iter().collect();
                     if g.delimiter() == proc_macro2::Delimiter::Brace {
                         // Streaming concatenation
-                        // {>>{..}}/{<<{..}} refuses by
-                        // name; plain concat/replication
-                        // and inside sets are in fragment.
+                        // {>>[slice]{..}}/{<<[slice]{..}}
+                        // is in fragment: the slice tokens
+                        // (constant expression or simple
+                        // type name like `byte`) are not
+                        // leaves/keywords; only the operand
+                        // list is checked here, the runtime
+                        // parser validates the slice.
                         let streaming = matches!(
                             (inner.first(), inner.get(1)),
                             (
@@ -13357,9 +13361,41 @@ impl SvaParser {
                                 && matches!(a.as_char(), '>' | '<')
                         );
                         if streaming {
-                            return Err(self.refused(
-                                "streaming concatenation {>>{..}}/{<<{..}}",
-                            ));
+                            if let Some(operands) =
+                                inner.iter().find_map(|t| match t {
+                                    proc_macro2::TokenTree::Group(og)
+                                        if og.delimiter()
+                                            == proc_macro2::Delimiter::Brace =>
+                                    {
+                                        Some(
+                                            og.stream()
+                                                .into_iter()
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    }
+                                    _ => None,
+                                })
+                            {
+                                // Operand list as a brace
+                                // group so unsized-operand
+                                // checks apply inside it.
+                                let wrapped = vec![
+                                    proc_macro2::TokenTree::Group(
+                                        proc_macro2::Group::new(
+                                            proc_macro2::Delimiter::Brace,
+                                            operands.into_iter().collect(),
+                                        ),
+                                    ),
+                                ];
+                                self.check_arith_tokens_ctx(
+                                    &wrapped,
+                                    wildcard_ctx,
+                                )?;
+                            }
+                            prev_dot = false;
+                            prev_quote = false;
+                            prev_dollar = false;
+                            continue;
                         }
                         // Unsized constant concat operand
                         // refuses at macro time (an inside
@@ -13610,8 +13646,51 @@ impl SvaParser {
                             if !prev_at {
                                 let inner: Vec<_> =
                                     g.stream().into_iter().collect();
+                                // Streaming concatenation:
+                                // slice tokens (constant /
+                                // simple type / parameter)
+                                // are not leaves; scan only
+                                // the operand list.
+                                let streaming = g.delimiter()
+                                    == proc_macro2::Delimiter::Brace
+                                    && matches!(
+                                        (inner.first(), inner.get(1)),
+                                        (
+                                            Some(
+                                                proc_macro2::TokenTree::Punct(a),
+                                            ),
+                                            Some(
+                                                proc_macro2::TokenTree::Punct(b),
+                                            ),
+                                        ) if a.as_char() == b.as_char()
+                                            && matches!(
+                                                a.as_char(),
+                                                '>' | '<'
+                                            )
+                                    );
+                                let scan_toks: Vec<_> = if streaming {
+                                    inner
+                                        .iter()
+                                        .find_map(|t| match t {
+                                            proc_macro2::TokenTree::Group(
+                                                og,
+                                            ) if og.delimiter()
+                                                == proc_macro2::Delimiter::Brace =>
+                                            {
+                                                Some(
+                                                    og.stream()
+                                                        .into_iter()
+                                                        .collect::<Vec<_>>(),
+                                                )
+                                            }
+                                            _ => None,
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    inner
+                                };
                                 if let Some(bad) =
-                                    scan(&inner, census, specs, params)
+                                    scan(&scan_toks, census, specs, params)
                                 {
                                     return Some(bad);
                                 }

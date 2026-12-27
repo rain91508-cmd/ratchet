@@ -214,8 +214,18 @@
 //! them. Concatenation
 //! `{a, b}` / replication `{n{a}}` (2026-12-27) is a
 //! width-carrying form: operand widths sum, an unsized
-//! constant operand refuses by name (IEEE), streaming
-//! `{>>{..}}` refuses by name; the evaluator is exact
+//! constant operand refuses by name (IEEE); streaming
+//! concatenation `{>>[slice]{..}}` / `{<<[slice]{..}}`
+//! (IEEE 1800 11.4.14) packs the operand bits MSB-first
+//! and, for `<<`, reverses the order of `slice`-bit
+//! blocks sliced from the right (the leftmost block may
+//! be short, no padding; default slice 1 bit, so bare
+//! `{<<{x}}` bit-reverses; `>>` ignores the slice).
+//! Slice size is a constant expression or a simple type
+//! (`byte`/`shortint`/`int`/`longint`/...); zero or
+//! negative refuses by name (IEEE), as does a `with`
+//! array-range clause (dynamic-array streaming has no
+//! fixed-width operand here). The evaluator is exact
 //! when every operand width is static (sized literal /
 //! select / cast / nested concat) and undecided for a
 //! bare-leaf operand unbound, and exact at a binding
@@ -310,6 +320,11 @@ pub enum PropExpr {
     /// widths sum; each operand contributes its low
     /// width bits, first operand most significant.
     Concat(Vec<PropExpr>),
+    /// Streaming concatenation `{>>[slice]{..}}` /
+    /// `{<<[slice]{..}}`: (reverse, slice bits,
+    /// operands). Operand widths sum like `Concat`;
+    /// `reverse` (`<<`) reverses slice-block order.
+    StreamConcat(bool, u32, Vec<PropExpr>),
 }
 
 impl PropExpr {
@@ -340,7 +355,7 @@ impl PropExpr {
                 e.leaves(out);
                 en.leaves(out);
             }
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 for e in v {
                     e.leaves(out);
                 }
@@ -378,7 +393,7 @@ impl PropExpr {
             PropExpr::Typed(_, _, w) => Some(*w),
             PropExpr::CountOnes(_) => Some(32),
             PropExpr::Reduce(..) => Some(1),
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 let mut total = 0u32;
                 for e in v {
                     total = total.checked_add(e.static_width()?)?;
@@ -440,7 +455,7 @@ impl PropExpr {
                 lo.sv_size(widths)?;
                 Some((false, *w))
             }
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 let mut total = 0u32;
                 for e in v {
                     total = total.checked_add(e.sv_size(widths)?.1)?;
@@ -527,6 +542,17 @@ impl PropExpr {
                     .map(|e| typed(e.bind_widths(widths), e.sv_size(widths)))
                     .collect(),
             ),
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                PropExpr::StreamConcat(
+                    *reverse,
+                    *slice,
+                    v.iter()
+                        .map(|e| {
+                            typed(e.bind_widths(widths), e.sv_size(widths))
+                        })
+                        .collect(),
+                )
+            }
             PropExpr::Bin(op, a, b) => {
                 let b = if matches!(*op, "<<" | ">>" | ">>>") {
                     typed(b.bind_widths(widths), b.sv_size(widths))
@@ -541,6 +567,42 @@ impl PropExpr {
             }
             _ => self.clone(),
         }
+    }
+    /// Streaming concatenation constructor (combinator
+    /// surface): `reverse` is `<<`, else `>>`; `slice`
+    /// is the block size in bits (1 = default).
+    pub fn stream_concat(
+        reverse: bool,
+        slice: u32,
+        operands: Vec<PropExpr>,
+    ) -> PropExpr {
+        PropExpr::StreamConcat(reverse, slice, operands)
+    }
+    /// Reverse the order of `slice`-bit blocks of the
+    /// low `total` bits, blocks sliced from the right
+    /// (leftmost block may be short; IEEE 1800
+    /// streaming `<<` re-ordering, no padding).
+    pub(crate) fn reverse_slices(
+        acc: u128,
+        total: u32,
+        slice: u32,
+    ) -> u128 {
+        if slice == 0 || total == 0 {
+            return acc;
+        }
+        let mut out: u128 = 0;
+        let mut lo = 0u32;
+        while lo < total {
+            let w = slice.min(total - lo);
+            let mask = if w >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << w) - 1
+            };
+            out = (out << w) | ((acc >> lo) & mask);
+            lo += w;
+        }
+        out
     }
     /// Concrete evaluation; None on division by zero (the
     /// guard conjunct/disjunct decides the property then)
@@ -670,6 +732,23 @@ impl PropExpr {
                     };
                     acc = (acc << w) | (x & mask);
                 }
+                Some(Self::wrap(acc as i128, ctx))
+            }
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                if *slice == 0 || *slice > 128 {
+                    return None;
+                }
+                let total = self.static_width()?;
+                if total == 0 || total > 128 {
+                    return None;
+                }
+                let acc = PropExpr::Concat(v.clone()).eval(row, None)?
+                    as u128;
+                let acc = if *reverse {
+                    Self::reverse_slices(acc, total, *slice)
+                } else {
+                    acc
+                };
                 Some(Self::wrap(acc as i128, ctx))
             }
             PropExpr::Bin(op, a, b) => {
@@ -951,6 +1030,23 @@ impl PropExpr {
                 }
                 Some(Self::wrap(acc as i128, ctx))
             }
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                if *slice == 0 || *slice > 128 {
+                    return None;
+                }
+                let total = self.static_width()?;
+                if total == 0 || total > 128 {
+                    return None;
+                }
+                let acc = PropExpr::Concat(v.clone())
+                    .eval_hist(rows, t, None)? as u128;
+                let acc = if *reverse {
+                    Self::reverse_slices(acc, total, *slice)
+                } else {
+                    acc
+                };
+                Some(Self::wrap(acc as i128, ctx))
+            }
             _ => self.eval(rows.get(t)?, ctx),
         }
     }
@@ -972,7 +1068,7 @@ impl PropExpr {
             PropExpr::Select(base, lo, _) => {
                 base.past_depth().max(lo.past_depth())
             }
-            PropExpr::Concat(v) => {
+            PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
                 v.iter().map(|e| e.past_depth()).max().unwrap_or(0)
             }
             _ => 0,
@@ -2059,7 +2155,10 @@ impl Prop {
                         PropExpr::Select(base, lo, _) => {
                             has_div(base) || has_div(lo)
                         }
-                        PropExpr::Concat(v) => v.iter().any(has_div),
+                        PropExpr::Concat(v)
+                        | PropExpr::StreamConcat(_, _, v) => {
+                            v.iter().any(has_div)
+                        }
                         _ => false,
                     }
                 }
@@ -2118,7 +2217,16 @@ impl Prop {
                         PropExpr::Bin(_, a, b) => {
                             expr_error(a).or_else(|| expr_error(b))
                         }
-                        PropExpr::Concat(v) => {
+                        PropExpr::Concat(v)
+                        | PropExpr::StreamConcat(_, _, v) => {
+                            if let PropExpr::StreamConcat(_, slice, _) = e
+                            {
+                                if *slice == 0 || *slice > 128 {
+                                    return Some(format!(
+                                        "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
+                                    ));
+                                }
+                            }
                             if v.is_empty() {
                                 return Some(
                                     "empty concatenation {} (named refusal)"
@@ -6795,7 +6903,8 @@ impl Prop {
                                     (_, Err(e)) => Err(e),
                                 },
                             },
-                            PropExpr::Concat(inner) => {
+                            PropExpr::Concat(inner)
+                            | PropExpr::StreamConcat(_, _, inner) => {
                                 let mut total = 0u32;
                                 for operand in inner {
                                     total += bound_width(operand, ts)?;
@@ -6848,6 +6957,57 @@ impl Prop {
                         });
                     }
                     Ok((acc.expect("non-empty"), ctx.or(Some((false, total)))))
+                }
+                PropExpr::StreamConcat(reverse, slice, v) => {
+                    if *slice == 0 || *slice > 128 {
+                        return Err(format!(
+                            "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
+                        ));
+                    }
+                    let (expr, _) = compile_arith(
+                        &PropExpr::Concat(v.clone()),
+                        ts,
+                        t,
+                        None,
+                        depth,
+                    )?;
+                    let total = match expr.sort() {
+                        Sort::Bv(w) => w,
+                        _ => {
+                            return Err(
+                                "streaming concatenation operand is Int-sorted and has no width (named refusal; streaming needs Bool/BV leaves)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    if !*reverse {
+                        return Ok((expr, ctx.or(Some((false, total)))));
+                    }
+                    // Reverse slice-block order: blocks
+                    // sliced from the right, low block
+                    // first in the result (IEEE).
+                    let mut acc: Option<Expr> = None;
+                    let mut lo = 0u32;
+                    while lo < total {
+                        let w = (*slice).min(total - lo);
+                        let block = Expr::Extract(
+                            Box::new(expr.clone()),
+                            lo + w - 1,
+                            lo,
+                        );
+                        acc = Some(match acc {
+                            None => block,
+                            Some(prev) => Expr::Concat(
+                                Box::new(prev),
+                                Box::new(block),
+                            ),
+                        });
+                        lo += w;
+                    }
+                    Ok((
+                        acc.expect("non-empty stream"),
+                        ctx.or(Some((false, total))),
+                    ))
                 }
                 PropExpr::Bin(op, a, b) => {
                     let (x, cx) = compile_arith(a, ts, t, ctx, depth)?;
@@ -9131,6 +9291,23 @@ fn sv_const_fold(e: &PropExpr) -> Option<i128> {
             }
             Some(acc as i128)
         }
+        PropExpr::StreamConcat(reverse, slice, v) => {
+            if *slice == 0 || *slice > 128 {
+                return None;
+            }
+            let total = e.static_width()?;
+            if total == 0 || total > 128 {
+                return None;
+            }
+            let acc =
+                sv_const_fold(&PropExpr::Concat(v.clone()))? as u128;
+            let acc = if *reverse {
+                PropExpr::reverse_slices(acc, total, *slice)
+            } else {
+                acc
+            };
+            Some(acc as i128)
+        }
         PropExpr::Bin(op, a, b) => {
             let (x, y) = (sv_const_fold(a)?, sv_const_fold(b)?);
             Some(match *op {
@@ -9195,6 +9372,13 @@ fn subst_prop_expr(
         PropExpr::Concat(v) => PropExpr::Concat(
             v.iter().map(|x| subst_prop_expr(x, subst)).collect(),
         ),
+        PropExpr::StreamConcat(reverse, slice, v) => {
+            PropExpr::StreamConcat(
+                *reverse,
+                *slice,
+                v.iter().map(|x| subst_prop_expr(x, subst)).collect(),
+            )
+        }
         _ => e.clone(),
     }
 }
@@ -9383,7 +9567,8 @@ impl SvExprParser<'_> {
                                 conds(base, out);
                                 conds(lo, out);
                             }
-                            PropExpr::Concat(v) => {
+                            PropExpr::Concat(v)
+                            | PropExpr::StreamConcat(_, _, v) => {
                                 for operand in v {
                                     conds(operand, out);
                                 }
@@ -10144,13 +10329,81 @@ impl SvExprParser<'_> {
             ),
             Some(SvTok::Punct("{")) => {
                 self.pos += 1;
-                // Streaming concatenation {>>{..}} /
-                // {<<{..}} stays refused by name.
+                // Streaming concatenation
+                // {>>[slice]{..}} / {<<[slice]{..}}
+                // (IEEE 1800 11.4.14): optional slice
+                // size is a constant expression or a
+                // simple type name; default 1 bit.
                 if self.peek_punct(">>") || self.peek_punct("<<") {
-                    return Err(
-                        "streaming concatenation {>>{..}}/{<<{..}} (named refusal)"
-                            .into(),
-                    );
+                    let reverse = self.peek_punct("<<");
+                    self.pos += 1;
+                    let slice = if self.peek_punct("{") {
+                        1
+                    } else if let Some(w) = match self.peek_ident() {
+                        Some("bit" | "logic" | "reg") => Some(1),
+                        Some("byte") => Some(8),
+                        Some("shortint") => Some(16),
+                        Some("int" | "integer") => Some(32),
+                        Some("longint" | "time") => Some(64),
+                        Some(
+                            "shortreal" | "real" | "realtime",
+                        ) => {
+                            return Err(
+                                "streaming concatenation slice size of non-integer type (named refusal; spell a constant slice size in bits)"
+                                    .into(),
+                            )
+                        }
+                        _ => None,
+                    } {
+                        self.pos += 1;
+                        w
+                    } else {
+                        let e = self.parse_implies()?.into_expr();
+                        match sv_const_fold(&e) {
+                            Some(v) if (1..=128).contains(&v) => {
+                                v as u32
+                            }
+                            Some(v) => {
+                                return Err(format!(
+                                    "streaming concatenation slice size {v} outside 1..=128 (IEEE: zero/negative slice size is an error; named refusal)"
+                                ))
+                            }
+                            None => {
+                                return Err(
+                                    "streaming concatenation slice size is not a constant expression (declare an in-block parameter/localparam or spell a literal/simple type; named refusal)"
+                                        .into(),
+                                )
+                            }
+                        }
+                    };
+                    self.expect_punct(
+                        "{",
+                        "streaming concatenation operand list {..}",
+                    )?;
+                    if self.peek_punct("}") {
+                        return Err(
+                            "streaming concatenation with an empty operand list (named refusal)"
+                                .into(),
+                        );
+                    }
+                    let operands = self.parse_concat_operands()?;
+                    self.expect_punct(
+                        "}",
+                        "streaming concatenation operand list {..}",
+                    )?;
+                    self.expect_punct(
+                        "}",
+                        "streaming concatenation {>>[slice]{..}}",
+                    )?;
+                    if operands.is_empty() {
+                        return Err(
+                            "streaming concatenation with no operands after replication expansion (named refusal)"
+                                .into(),
+                        );
+                    }
+                    return Ok(SvVal::Expr(PropExpr::StreamConcat(
+                        reverse, slice, operands,
+                    )));
                 }
                 if self.peek_punct("}") {
                     return Err(
@@ -10223,6 +10476,12 @@ impl SvExprParser<'_> {
                     );
                 }
                 operands.push(operand);
+            }
+            if self.peek_ident() == Some("with") {
+                return Err(
+                    "streaming concatenation `with [..]` array-range clause (dynamic-array streaming; fixed-width operands only; named refusal)"
+                        .into(),
+                );
             }
             if self.eat_punct(",") {
                 if self.peek_punct("}") {

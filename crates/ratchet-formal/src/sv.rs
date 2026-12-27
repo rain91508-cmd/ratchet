@@ -1162,7 +1162,8 @@ fn arith_cmp_expr(
                             }
                         }
                         PropExpr::Bin(_, a, _) => bound_width(a, by_leaf),
-                        PropExpr::Concat(inner) => {
+                        PropExpr::Concat(inner)
+                        | PropExpr::StreamConcat(_, _, inner) => {
                             let mut total = 0u32;
                             for operand in inner {
                                 total += bound_width(operand, by_leaf)?;
@@ -1207,6 +1208,65 @@ fn arith_cmp_expr(
                     total += w;
                 }
                 Ok((format!("({{{}}})", parts.join(", ")), total, false))
+            }
+            PropExpr::StreamConcat(reverse, slice, v) => {
+                if *slice == 0 || *slice > 128 {
+                    return Err(format!(
+                        "streaming concatenation slice size {slice} outside 1..=128 (named refusal)"
+                    ));
+                }
+                let (text, total, _) = arith(
+                    &PropExpr::Concat(v.clone()),
+                    by_leaf,
+                    leaf_expr,
+                    None,
+                    off,
+                    native,
+                )?;
+                if native {
+                    // Spell the IEEE streaming form over
+                    // the resized operand list. A size
+                    // cast is required: streaming
+                    // concatenation in an implicitly cast
+                    // context (comparison operand) is
+                    // illegal (IEEE 1800 11.4.14,
+                    // Verilator-checked).
+                    let inner = text
+                        .strip_prefix('(')
+                        .and_then(|t| t.strip_suffix(')'))
+                        .unwrap_or(&text);
+                    let op = if *reverse { "<<" } else { ">>" };
+                    Ok((
+                        format!("({total}'({{{op}{slice}{inner}}}))"),
+                        total,
+                        false,
+                    ))
+                } else if !*reverse {
+                    Ok((text, total, false))
+                } else {
+                    // Monitor expansion: slice blocks
+                    // from the right, low block first.
+                    let mut parts = Vec::new();
+                    let mut lo = 0u32;
+                    while lo < total {
+                        let w = (*slice).min(total - lo);
+                        let mask = if w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        parts.push(format!(
+                            "{w}'(({text} >> {lo}) & {})",
+                            lit(mask, w)
+                        ));
+                        lo += w;
+                    }
+                    Ok((
+                        format!("({{{}}})", parts.join(", ")),
+                        total,
+                        false,
+                    ))
+                }
             }
             PropExpr::Bin(bop, a, b) => {
                 let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
@@ -4000,7 +4060,7 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
             sva_check_no_division(base)?;
             sva_check_no_division(lo)
         }
-        PropExpr::Concat(v) => {
+        PropExpr::Concat(v) | PropExpr::StreamConcat(_, _, v) => {
             v.iter().try_for_each(sva_check_no_division)
         }
         PropExpr::Leaf(_)
@@ -5626,6 +5686,24 @@ fn sva_translate(
                         let parts: Result<Vec<_>, _> =
                             v.iter().map(|x| expr_text(x, by_leaf)).collect();
                         format!("({{{}}})", parts?.join(", "))
+                    }
+                    PropExpr::StreamConcat(reverse, slice, v) => {
+                        let parts: Result<Vec<_>, _> =
+                            v.iter().map(|x| expr_text(x, by_leaf)).collect();
+                        let op = if *reverse { "<<" } else { ">>" };
+                        // Size cast when the width is
+                        // static (streaming in an
+                        // implicitly cast context is
+                        // illegal, IEEE 1800 11.4.14).
+                        let joined = parts?.join(", ");
+                        match e.static_width() {
+                            Some(total) => {
+                                format!("({total}'({{{op}{slice}{{{joined}}}}}))")
+                            }
+                            None => {
+                                format!("({{{op}{slice}{{{joined}}}}})")
+                            }
+                        }
                     }
                     PropExpr::Bin(op, a, b) => {
                         if matches!(*op, "/" | "%") {
