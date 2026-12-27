@@ -1793,3 +1793,64 @@ miter-refused 0, SV-emission-refused 0,
 encode-refused 0; total 60. Original tables
 unrewritten.
 
+## Addendum 2026-12-26 (Multiplier prod decomposition lemma)
+
+MultiplierCL prod_hi/prod_lo, the named hole of the
+previous addendum, close by decomposition. The
+request-slot-only hypothesis
+(`corr_r[3|4]+assume:corr_r[7..11]+corr_rnext[3|4]`)
+is Unknown at the 60 s/engine cap on every
+engine/script/depth tried, and measured alternatives
+do not close it either: output bit-range sub-slices
+(16/32-bit ranges of each prod clause), smtbmc
+`--nopresat` (word-level bvmul retained), depth 2/3,
+and pono k-induction/IC3-bits over the BTOR2 miter
+(corr clauses Unknown; negated-clause mutant SAT, so
+the route is live, not masking). A chunked-product
+identity lemma (64-bit product = 32/16-bit partial
+products) is Unknown at cap on bitwuzla/z3/cvc5 as a
+standalone SMT query; a multiply-congruence lemma
+(equal operands => equal 128-bit product) is UNSAT
+instantly any-two as a standalone SMT query, and its
+assumption instance in the prod slices closes BMC-6
+but not prove at cap with the request-slot
+hypothesis.
+
+The decomposition lemma that closes the prod slices
+is the full correspondence hypothesis:
+`corr_r[3|4]+assume:corr_r+corr_rnext[3|4]`
+(lean-min script). The prod clause follows from full
+state correspondence, and every assumed `corr_r`
+clause is asserted in some slice of the decomposition
+(control 0,1,2,7,8,9,10,11; prod_hi 3; prod_lo 4;
+clmul 5; clmulr 6), so the simultaneous-induction
+composition and coverage checklist are unchanged in
+form; the checklist now expands `assume:corr_r` to
+all 12 clauses and verifies each is asserted
+somewhere. No lemma assumption is carried: with the
+full hypothesis the congruence-lemma instance is
+unnecessary (measured PASS with and without it), so
+the counted slices assume only correspondence clauses
+discharged by sibling slices. A too-small hypothesis
+still FAILs/Unknowns spuriously, never unsoundly.
+
+Counted legs (`unknowns_c3_decomposed`,
+`RATCHET_FORMAL_DECOMP=1`, prove-4, 60 s/engine cap,
+full run 654 s under parallel load): mul-prodlo
+bitwuzla PASS 12.7 s, boolector PASS 13.9 s, BMC-6
+PASS 13.7 s, negated-clause mutant FAIL 12.3 s;
+mul-prodhi bitwuzla PASS 13.2 s, boolector PASS
+15.8 s, BMC-6 PASS 16.4 s, mutant FAIL 14.0 s.
+All other ExecuteCL/MultiplierCL slices PASS any-two
+in the same run (clmul/clmulr BMC-6 Unknown at cap,
+mutant FAIL, as before); coverage complete
+(ExecuteCL corr_r 22/corr_rnext 40/corr_io 7,
+MultiplierCL corr_r 12/corr_rnext 13/corr_io 7).
+**MultiplierCL is any-two proven by decomposition.**
+No FAIL divergence anywhere.
+
+Coverage counts: proven 50, Unknown 2
+(SeqPlruCL, SetAssocLruCL), prove-only 3, z3-only 4,
+bitwuzla-only 0, harness-only 1, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+Original tables unrewritten.

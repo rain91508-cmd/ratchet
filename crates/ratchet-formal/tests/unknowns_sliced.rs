@@ -3545,11 +3545,26 @@ fn unknowns_c3_unknown5() {
 /// (bitwuzla+boolector, opt-full, depth 4), BMC-6
 /// PASS, negated-clause mutant FAIL -- any-two proven
 /// by decomposition. MultiplierCL: control, io,
-/// clmul, and clmulr slices prove any-two; prod_hi/
-/// prod_lo slices are Unknown on every engine/script/
-/// depth tried (64-bit multiply equivalence), BMC-6
-/// Unknown, mutant FAIL -- MultiplierCL stays Unknown
-/// with the prod clauses as the named hole.
+/// clmul, and clmulr slices prove any-two. The
+/// prod_hi/prod_lo slices with a request-slot-only
+/// hypothesis (`assume:corr_r[7..11]`) are Unknown on
+/// every engine/script/depth tried (64-bit multiply
+/// equivalence); with the full correspondence
+/// hypothesis (`assume:corr_r`, every clause asserted
+/// in some slice of this decomposition, so the
+/// simultaneous-induction composition is unchanged)
+/// both prod slices prove any-two (lean-min, depth 4),
+/// BMC-6 PASS, negated-clause mutant FAIL --
+/// MultiplierCL any-two proven by decomposition. The
+/// full hypothesis is the decomposition lemma: the
+/// prod clause follows from full state correspondence,
+/// and the remaining slices discharge that hypothesis
+/// clause by clause. A congruence-lemma assumption
+/// instance (equal operands => equal 128-bit product,
+/// standalone SMT UNSAT any-two) also closes the prod
+/// slices with the full hypothesis, but is unnecessary:
+/// the full hypothesis alone suffices, so no lemma
+/// assumption is carried.
 ///
 /// Env-gated heavy: RATCHET_FORMAL_DECOMP=1, optional
 /// RATCHET_FORMAL_DECOMP_ONLY=<label> to run one slice.
@@ -3689,26 +3704,26 @@ fn unknowns_c3_decomposed() {
             "mul-prodlo",
             join(vec![
                 terms("corr_r", &[4], false),
-                terms("corr_r", &rng(7, 11), true),
+                vec!["assume:corr_r".to_string()],
                 terms("corr_rnext", &[4], false),
             ]),
-            "abc",
+            "min",
             "corr_rnext_4",
-            false,
-            false,
+            true,
+            true,
         ),
         (
             "MultiplierCL",
             "mul-prodhi",
             join(vec![
                 terms("corr_r", &[3], false),
-                terms("corr_r", &rng(7, 11), true),
+                vec!["assume:corr_r".to_string()],
                 terms("corr_rnext", &[3], false),
             ]),
-            "abc",
+            "min",
             "corr_rnext_3",
-            false,
-            false,
+            true,
+            true,
         ),
     ];
     // Coverage checklist: asserted clauses cover every
@@ -3725,7 +3740,13 @@ fn unknowns_c3_decomposed() {
                 continue;
             }
             for term in slice.split('+') {
-                if let Some(t) = term.strip_prefix("assume:") {
+                if term == "assume:corr_r" {
+                    // Full-hypothesis decomposition lemma
+                    // (prod slices): every corr_r clause is
+                    // assumed, so every one must be asserted
+                    // in some slice, checked below.
+                    assumed.extend(terms("corr_r", &rng(0, nr - 1), false));
+                } else if let Some(t) = term.strip_prefix("assume:") {
                     assumed.push(t.to_string());
                 } else if term == "corr_io" {
                     asserted.extend(terms("corr_io", &rng(0, nio - 1), false));
