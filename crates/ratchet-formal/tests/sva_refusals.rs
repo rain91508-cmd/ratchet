@@ -27,22 +27,32 @@ fn sva_missing_constructs_refuse_by_name() {
     // (source after census, construct needle)
     let cases: &[(&str, &str)] = &[
         // Assertion statements & declarations.
+        // (restrict / cover sequence / immediate /
+        // deferred / action blocks / expect are
+        // supported since the statement-forms landing;
+        // their remaining refusals are below and in
+        // tests/sva_stmt.rs.)
+        ("assert (req ##1 grant);", "temporal ## delay in immediate"),
+        ("assert #1 (req);", "deferred assert #1"),
+        ("restrict (req);", "immediate restrict"),
         (
-            "restrict property (@(posedge clk) req);",
-            "restrict property",
+            "restrict property (@(posedge clk) req) $error(\"x\");",
+            "restrict property action block",
         ),
-        ("cover sequence (@(posedge clk) req);", "cover sequence"),
-        ("assert (req);", "immediate assert"),
-        ("assume (req);", "immediate assume"),
-        ("cover (req);", "immediate cover"),
-        ("assert #0 (req);", "deferred assert #0"),
-        ("assert final (req);", "deferred assert final"),
         (
-            "assert property (@(posedge clk) req) else $error;",
-            "action block",
+            "cover property (@(posedge clk) req) $display(\"h\") else $error(\"x\");",
+            "cover action block else",
         ),
-        ("cover property (@(posedge clk) req) grant;", "action block"),
-        ("expect (@(posedge clk) req);", "expect statement"),
+        ("cover property (@(posedge clk) req) grant;", "action block statement"),
+        (
+            "cover sequence (@(posedge clk) req |-> grant);",
+            "cover sequence operand is a property form",
+        ),
+        ("assert sequence (@(posedge clk) req);", "assert sequence"),
+        (
+            "assert property (@(posedge clk) req) else $finish;",
+            "action block $finish",
+        ),
         ("property p; req; endproperty", "property declaration"),
         ("property p(a); req; endproperty", "property declaration"),
         ("sequence s(a); req; endsequence", "sequence ports"),
@@ -497,6 +507,15 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) s_nexttime [2] req);",
         "assert property (@(posedge clk) busy until_with done);",
         "assert property (@(posedge clk) busy s_until_with done);",
+        "restrict property (@(posedge clk) req |-> grant);",
+        "cover sequence (@(posedge clk) req ##1 grant) $display(\"hit\");",
+        "assert (req || grant) $info(\"ok\") else $error(\"bad\");",
+        "assume (grant || reset);",
+        "cover (grant) begin $display(\"cov\"); end",
+        "assert #0 (req) else $warning(\"d0\");",
+        "assert final (grant) $info(\"df\") else $fatal(1, \"dff\");",
+        "assert property (@(posedge clk) req) else $error;",
+        "expect (@(posedge clk) req ##[1:3] grant) $display(\"p\") else $error(\"f\");",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))

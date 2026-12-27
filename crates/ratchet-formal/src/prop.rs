@@ -103,6 +103,29 @@
 //! `iff(a, b)`, `pif(c, p, q)`, `nexttime(n, p)`,
 //! `s_nexttime(n, p)`, `until_with(a, b)`,
 //! `s_until_with(a, b)`; case is sva!-surface + AST.
+//! Statement forms (2026-12-27 syntax audit):
+//! `restrict property` (formal-only assume: ignored in
+//! simulation evaluation, legality constraint in SMT /
+//! monitor / native `restrict`), `cover sequence`
+//! (hit at sequence match end), immediate
+//! `assert/assume/cover (expr)` and deferred
+//! `assert #0 (expr)` / `assert final (expr)` (boolean
+//! window-0 expression only, attempted every cycle in
+//! the declarative sva! block; temporal expressions
+//! refuse by name), action blocks (pass statement /
+//! `else` fail statement, each a single severity call
+//! `$display/$info/$warning/$error/$fatal` with an
+//! optional string message -- other statements refuse
+//! by name; cover takes a pass action only, restrict
+//! none), and `expect (@(posedge clk) prop)` (single
+//! blocking attempt at cycle 0, pass/fail action at
+//! the deciding cycle; Verilator 5.055 rejects
+//! `expect`, checked, so the native text is for
+//! external tools and evaluator/monitor are the
+//! differential routes). `NamedProp::action_events`
+//! is the concrete action execution over a trace;
+//! `NamedProp::first_violation` is kind-aware
+//! (restrict/cover never violate in simulation).
 //! Refused loudly: unbounded delay ranges, unbounded
 //! non-consecutive repetition, and unknown combinators
 //! are parse errors, never dropped.
@@ -2006,6 +2029,40 @@ impl Prop {
         (0..rows.len())
             .filter(|&t| self.eval(rows, t).is_none())
             .count()
+    }
+
+    /// Deciding cycle of attempt `t` over a trace: the
+    /// first cycle whose trace prefix decides the
+    /// attempt, with the verdict. End-of-time verdicts
+    /// (weak/strong `nexttime` past the trace end,
+    /// trace-bounded `always` true) decide at the last
+    /// cycle. None = undecided (still in flight, or
+    /// aborted by `disable iff` -- an aborted attempt
+    /// executes no action block).
+    pub fn decision_cycle(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+    ) -> Option<(usize, bool)> {
+        if t >= rows.len() {
+            return None;
+        }
+        // A disable-aborted attempt is undecided in eval
+        // but its body may decide on a prefix; the abort
+        // check must run before reporting a decision.
+        if self.contains_disable() && self.eval(rows, t).is_none() {
+            // Distinguish abort from still-in-flight only
+            // by the full-trace verdict: both execute no
+            // action, so no decision is reported either
+            // way unless the full trace decides.
+            return None;
+        }
+        for d in t..rows.len() {
+            if let Some(v) = self.eval_inner(&rows[..=d], t, false) {
+                return Some((d, v));
+            }
+        }
+        self.eval(rows, t).map(|v| (rows.len() - 1, v))
     }
 
     /// Census validation against a transition system's leaves.
@@ -4068,11 +4125,163 @@ pub fn parse_named_prop_attr_with_specs(
     Ok((name, prop))
 }
 
+/// Assertion directive kind (IEEE 1800 statement forms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropKind {
     Assert,
     Assume,
     Cover,
+    /// `restrict property`: formal-only directive. In
+    /// simulation it is ignored (never a violation, no
+    /// action); in formal routes it is a legality
+    /// constraint exactly like `assume`.
+    Restrict,
+    /// `expect (property_spec) action_block`: single
+    /// blocking attempt at cycle 0 (the declarative
+    /// sva! block has no procedural execution point, so
+    /// the expect attempt starts at the first cycle).
+    Expect,
+}
+
+impl PropKind {
+    /// SVA directive spelling.
+    pub fn name(&self) -> &'static str {
+        match self {
+            PropKind::Assert => "assert",
+            PropKind::Assume => "assume",
+            PropKind::Cover => "cover",
+            PropKind::Restrict => "restrict",
+            PropKind::Expect => "expect",
+        }
+    }
+    /// Cover-like kinds report hits, never violations.
+    pub fn is_cover(&self) -> bool {
+        matches!(self, PropKind::Cover)
+    }
+}
+
+/// Statement form of a named property.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StmtForm {
+    /// `assert/assume/cover/restrict property (..)` and
+    /// `expect (..)`: concurrent property_spec.
+    Property,
+    /// `cover sequence (..)`: hit at sequence match end.
+    Sequence,
+    /// Immediate `assert/assume/cover (expr)`: boolean
+    /// window-0 expression, attempted every cycle.
+    Immediate,
+    /// Deferred `assert #0 (expr)` (Observed region;
+    /// in the cycle model the settled cycle value,
+    /// exactly the immediate verdict).
+    DeferredZero,
+    /// Deferred `assert final (expr)` (Reactive
+    /// region of the same timestep; cycle verdict as
+    /// immediate).
+    DeferredFinal,
+}
+
+impl StmtForm {
+    pub fn is_immediate(&self) -> bool {
+        matches!(
+            self,
+            StmtForm::Immediate | StmtForm::DeferredZero | StmtForm::DeferredFinal
+        )
+    }
+}
+
+/// Severity call in an action block. The supported
+/// action statement is a single severity/display call
+/// with an optional string message (and, for `$fatal`,
+/// an optional finish number); every other statement
+/// refuses by name at macro time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionSeverity {
+    Display,
+    Info,
+    Warning,
+    Error,
+    Fatal,
+}
+
+impl ActionSeverity {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ActionSeverity::Display => "$display",
+            ActionSeverity::Info => "$info",
+            ActionSeverity::Warning => "$warning",
+            ActionSeverity::Error => "$error",
+            ActionSeverity::Fatal => "$fatal",
+        }
+    }
+    pub fn from_name(name: &str) -> Option<ActionSeverity> {
+        Some(match name {
+            "display" => ActionSeverity::Display,
+            "info" => ActionSeverity::Info,
+            "warning" => ActionSeverity::Warning,
+            "error" => ActionSeverity::Error,
+            "fatal" => ActionSeverity::Fatal,
+            _ => return None,
+        })
+    }
+}
+
+/// One action-block statement: `$error("msg")`,
+/// `$fatal(1, "msg")`, `$info`, ...
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionStmt {
+    pub severity: ActionSeverity,
+    pub message: Option<String>,
+    /// `$fatal` finish number (0/1/2); None otherwise.
+    pub finish: Option<u32>,
+}
+
+impl ActionStmt {
+    pub fn new(severity: ActionSeverity, message: Option<String>) -> ActionStmt {
+        ActionStmt {
+            severity,
+            message,
+            finish: None,
+        }
+    }
+    /// SV spelling of the call, message escaped.
+    pub fn to_sv(&self) -> String {
+        let msg = self
+            .message
+            .as_ref()
+            .map(|m| format!("\"{}\"", m.replace('\\', "\\\\").replace('"', "\\\"")));
+        match (self.finish, msg) {
+            (Some(f), Some(m)) => format!("{}({f}, {m})", self.severity.name()),
+            (Some(f), None) => format!("{}({f})", self.severity.name()),
+            (None, Some(m)) => format!("{}({m})", self.severity.name()),
+            (None, None) => format!("{}()", self.severity.name()),
+        }
+    }
+}
+
+/// Action block: pass statement and/or `else` fail
+/// statement. Cover takes pass only; restrict none
+/// (validated by `NamedProp::validate_form`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActionBlock {
+    pub pass: Option<ActionStmt>,
+    pub fail: Option<ActionStmt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionOutcome {
+    Pass,
+    Fail,
+}
+
+/// One executed action statement over a trace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionEvent {
+    pub attempt: usize,
+    /// Deciding cycle the action executes at.
+    pub cycle: usize,
+    pub outcome: ActionOutcome,
+    pub stmt: ActionStmt,
 }
 
 /// One named property from the `sva!` surface (or built
@@ -4080,8 +4289,268 @@ pub enum PropKind {
 #[derive(Clone, Debug)]
 pub struct NamedProp {
     pub kind: PropKind,
+    pub form: StmtForm,
     pub name: Option<String>,
     pub prop: Prop,
+    pub action: Option<ActionBlock>,
+}
+
+impl NamedProp {
+    pub fn new(kind: PropKind, name: Option<String>, prop: Prop) -> NamedProp {
+        NamedProp {
+            kind,
+            form: StmtForm::Property,
+            name,
+            prop,
+            action: None,
+        }
+    }
+
+    /// Validate kind/form/action combination and the
+    /// form's operand fragment. Refusals name the
+    /// construct; the sva! macro runs the same checks
+    /// at expansion time, and emission routes run this
+    /// for programmatically built properties.
+    pub fn validate_form(&self) -> Result<(), String> {
+        let kind = self.kind.name();
+        match (self.kind, self.form) {
+            (PropKind::Restrict, StmtForm::Property) => {
+                if self.action.is_some() {
+                    return Err(
+                        "restrict property takes no action block (named refusal)"
+                            .to_string(),
+                    );
+                }
+            }
+            (PropKind::Expect, StmtForm::Property) => {}
+            (PropKind::Cover, StmtForm::Sequence) => {}
+            (PropKind::Assert | PropKind::Assume | PropKind::Cover, StmtForm::Property) => {}
+            (PropKind::Assert | PropKind::Assume | PropKind::Cover, f)
+                if f.is_immediate() =>
+            {
+                if self.prop.window() != Some(0) || self.prop.is_liveness() {
+                    return Err(format!(
+                        "immediate/deferred {kind} expression is temporal (named refusal; immediate assertions take a boolean window-0 expression -- use {kind} property (@(posedge clk) ...) for temporal forms)"
+                    ));
+                }
+                if self.prop.contains_disable() {
+                    return Err(format!(
+                        "disable iff in immediate/deferred {kind} expression (named refusal; disable iff is a concurrent property_spec form)"
+                    ));
+                }
+                fn has_triggered(p: &Prop) -> bool {
+                    match p {
+                        Prop::Triggered(_) => true,
+                        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
+                        Prop::Not(q)
+                        | Prop::Next(q)
+                        | Prop::Delay(_, q)
+                        | Prop::DelayRange(_, _, q)
+                        | Prop::Eventually(_, q)
+                        | Prop::Always(q)
+                        | Prop::StrongEventually(q)
+                        | Prop::StrongAlways(q)
+                        | Prop::Past(q)
+                        | Prop::Goto(q, ..)
+                        | Prop::GotoRange(q, ..)
+                        | Prop::GotoUnbounded(q, ..)
+                        | Prop::NonConsecutive(q, ..)
+                        | Prop::NonConsecutiveRange(q, ..)
+                        | Prop::FirstMatch(q)
+                        | Prop::NextTime(_, _, q) => has_triggered(q),
+                        Prop::And(v) | Prop::Or(v) => v.iter().any(has_triggered),
+                        Prop::Until(a, b, _)
+                        | Prop::StrongUntil(a, b)
+                        | Prop::WeakUntil(a, b)
+                        | Prop::UntilWith(a, b)
+                        | Prop::StrongUntilWith(a, b)
+                        | Prop::Implies(a, b)
+                        | Prop::Iff(a, b)
+                        | Prop::Overlap(a, b)
+                        | Prop::NonOverlap(a, b)
+                        | Prop::DisableIf(a, b)
+                        | Prop::Intersect(a, b)
+                        | Prop::Throughout(a, b)
+                        | Prop::Within(a, b) => has_triggered(a) || has_triggered(b),
+                        Prop::If(c, p, q) => {
+                            has_triggered(c)
+                                || has_triggered(p)
+                                || q.as_ref().is_some_and(|q| has_triggered(q))
+                        }
+                        Prop::Case(_, items, default) => {
+                            items.iter().any(|(_, p)| has_triggered(p))
+                                || default
+                                    .as_ref()
+                                    .is_some_and(|q| has_triggered(q))
+                        }
+                    }
+                }
+                if has_triggered(&self.prop) {
+                    return Err(format!(
+                        "sequence .triggered in immediate/deferred {kind} expression (named refusal; .triggered is a concurrent sequence form)"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "{kind} with statement form {:?} is not an IEEE 1800 assertion statement (named refusal)",
+                    self.form
+                ));
+            }
+        }
+        if self.kind.is_cover() {
+            if let Some(a) = &self.action {
+                if a.fail.is_some() {
+                    return Err(
+                        "cover action block takes a pass statement only, no else fail statement (named refusal)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if self.form == StmtForm::Sequence {
+            // cover sequence operand must be a sequence,
+            // not a property form.
+            fn property_form(p: &Prop) -> Option<&'static str> {
+                match p {
+                    Prop::Overlap(..) => Some("|-> implication"),
+                    Prop::NonOverlap(..) => Some("|=> implication"),
+                    Prop::Implies(..) => Some("implies"),
+                    Prop::Iff(..) => Some("iff"),
+                    Prop::If(..) => Some("property if"),
+                    Prop::Case(..) => Some("property case"),
+                    Prop::DisableIf(..) => Some("disable iff"),
+                    Prop::Always(_) | Prop::StrongAlways(_) => Some("always"),
+                    Prop::StrongEventually(_) => Some("s_eventually"),
+                    Prop::StrongUntil(..) => Some("s_until"),
+                    Prop::WeakUntil(..) => Some("until"),
+                    Prop::UntilWith(..) | Prop::StrongUntilWith(..) => {
+                        Some("until_with")
+                    }
+                    Prop::NextTime(..) => Some("nexttime"),
+                    Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => None,
+                    Prop::Not(q)
+                    | Prop::Next(q)
+                    | Prop::Delay(_, q)
+                    | Prop::DelayRange(_, _, q)
+                    | Prop::Eventually(_, q)
+                    | Prop::Past(q)
+                    | Prop::Goto(q, ..)
+                    | Prop::GotoRange(q, ..)
+                    | Prop::GotoUnbounded(q, ..)
+                    | Prop::NonConsecutive(q, ..)
+                    | Prop::NonConsecutiveRange(q, ..)
+                    | Prop::FirstMatch(q)
+                    | Prop::Triggered(q) => property_form(q),
+                    Prop::And(v) | Prop::Or(v) => {
+                        v.iter().find_map(property_form)
+                    }
+                    Prop::Until(a, b, _)
+                    | Prop::Intersect(a, b)
+                    | Prop::Throughout(a, b)
+                    | Prop::Within(a, b) => {
+                        property_form(a).or_else(|| property_form(b))
+                    }
+                }
+            }
+            if let Some(what) = property_form(&self.prop) {
+                return Err(format!(
+                    "cover sequence operand is a property form ({what}; named refusal -- use cover property (@(posedge clk) ...))"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Per-attempt effective property: top-level
+    /// `always` (and disable-over-always) unwrap, as in
+    /// monitor/native emission. Expect does not unwrap
+    /// (its single attempt is the whole property).
+    fn attempt_prop(&self) -> Prop {
+        if self.kind == PropKind::Expect {
+            return self.prop.clone();
+        }
+        match &self.prop {
+            Prop::Always(inner) => (**inner).clone(),
+            Prop::DisableIf(c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+                match p.as_ref() {
+                    Prop::Always(inner) => {
+                        Prop::DisableIf(c.clone(), inner.clone())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            p => p.clone(),
+        }
+    }
+
+    /// Kind-aware first violation attempt over a trace:
+    /// assert/assume/immediate/expect fail on a decided
+    /// false attempt (expect: attempt 0 only);
+    /// cover/restrict never violate in simulation
+    /// (restrict is formal-only).
+    pub fn first_violation(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+    ) -> Option<usize> {
+        match self.kind {
+            PropKind::Cover | PropKind::Restrict => None,
+            PropKind::Expect => match self.prop.eval(rows, 0) {
+                Some(false) => Some(0),
+                _ => None,
+            },
+            PropKind::Assert | PropKind::Assume => {
+                self.attempt_prop().check_trace(rows)
+            }
+        }
+    }
+
+    /// Concrete action-block execution over a trace, in
+    /// deciding-cycle order. Pass actions execute on
+    /// decided-true attempts (cover: on hits), fail
+    /// actions on decided-false attempts; aborted
+    /// (disable iff) and undecided attempts execute
+    /// nothing. Restrict executes nothing in
+    /// simulation. Expect is the single attempt at
+    /// cycle 0.
+    pub fn action_events(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+    ) -> Vec<ActionEvent> {
+        let Some(action) = &self.action else {
+            return Vec::new();
+        };
+        if self.kind == PropKind::Restrict {
+            return Vec::new();
+        }
+        let prop = self.attempt_prop();
+        let attempts: Vec<usize> = if self.kind == PropKind::Expect {
+            vec![0]
+        } else {
+            (0..rows.len()).collect()
+        };
+        let mut out = Vec::new();
+        for t in attempts {
+            let Some((cycle, verdict)) = prop.decision_cycle(rows, t) else {
+                continue;
+            };
+            let (outcome, stmt) = if verdict {
+                (ActionOutcome::Pass, &action.pass)
+            } else {
+                (ActionOutcome::Fail, &action.fail)
+            };
+            if let Some(stmt) = stmt {
+                out.push(ActionEvent {
+                    attempt: t,
+                    cycle,
+                    outcome,
+                    stmt: stmt.clone(),
+                });
+            }
+        }
+        out.sort_by_key(|e| (e.cycle, e.attempt));
+        out
+    }
 }
 
 /// Expand one `#[spec]` call in a property predicate by

@@ -346,6 +346,8 @@ fn sysfn_monitor_and_native_text() {
         kind: PropKind::Assert,
         name: Some(name.to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     // Native spellings + history guard.
     let out = emit_native_sva(

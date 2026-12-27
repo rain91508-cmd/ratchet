@@ -69,6 +69,23 @@ fn guide_property_ops_examples() {
 }
 
 #[test]
+fn guide_stmt_examples() {
+    let stmt = ratchet::sva! {
+        census(req, grant, reset);
+        r1: restrict property (@(posedge clk) req |-> ##[1:4] grant);
+        cs: cover sequence (@(posedge clk) req ##1 grant) $display("hit");
+        ia: assert (req || grant) $info("ok") else $error("bad");
+        d0: assert #0 (req || reset) else $warning("d0");
+        ap: assert property (@(posedge clk) req |-> ##1 grant)
+            begin $info("pass"); end else begin $error("fail"); end
+        ex: expect (@(posedge clk) req ##[1:3] grant) $display("expass") else $error("exfail");
+    };
+    assert_eq!(stmt.len(), 6);
+    assert_eq!(stmt[0].kind, ratchet_formal::prop::PropKind::Restrict);
+    assert_eq!(stmt[5].kind, ratchet_formal::prop::PropKind::Expect);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

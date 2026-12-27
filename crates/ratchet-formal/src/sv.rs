@@ -66,7 +66,7 @@
 //! evaluator's `None` verdict.
 
 use crate::encode::Encoded;
-use crate::prop::{NamedProp, Prop, PropKind};
+use crate::prop::{NamedProp, Prop, PropKind, StmtForm};
 use crate::smt::{Expr, Sort};
 use ratchet_sv::{LeafClass, PortGroup, PortKind, PortSlice, VersionSignal};
 use std::collections::BTreeMap;
@@ -1070,6 +1070,9 @@ pub fn emit_monitor(
     named: &NamedProp,
     bindings: &[BoundLeaf],
 ) -> Result<Monitor, String> {
+    named
+        .validate_form()
+        .map_err(|e| format!("monitor: {e}"))?;
     let prop = &named.prop;
     if let Some(e) = prop.breadth_error() {
         return Err(format!("monitor: {e}"));
@@ -2307,14 +2310,23 @@ pub fn emit_monitor(
         (holds.clone(), format!("(!{holds})"), holds)
     };
 
-    let kind_name = match named.kind {
-        PropKind::Assert => "assert",
-        PropKind::Assume => "assume",
-        PropKind::Cover => "cover",
+    let kind_name = named.kind.name();
+    let form_name = match named.form {
+        StmtForm::Property => "property",
+        StmtForm::Sequence => "sequence",
+        StmtForm::Immediate => "immediate",
+        StmtForm::DeferredZero => "deferred #0",
+        StmtForm::DeferredFinal => "deferred final",
     };
+    if named.kind == PropKind::Expect && past > 0 {
+        return Err(
+            "monitor: expect with $past/sampled-value history refused by name (the single attempt at cycle 0 has no history; evaluator verdict is undecided, native SVA disable guard aborts it)"
+                .to_string(),
+        );
+    }
     let mut sv = String::new();
     sv.push_str(&format!(
-        "// ratchet-formal monitor (C3): {kind_name} property{}. Plain RTL;\n\
+        "// ratchet-formal monitor (C3): {kind_name} {form_name}{}. Plain RTL;\n\
          // attempt t is decided at cycle t+{window}; bad/hit are combinational\n\
          // during the deciding cycle. Statements under RATCHET_FORMAL_ASSERT.\n",
         named
@@ -2400,25 +2412,54 @@ pub fn emit_monitor(
         "    assign attempt_valid = (cycle_count >= 32'd{hist});\n"
     ));
     sv.push_str(&format!("    wire holds = {holds};\n"));
+    // Expect is the single attempt at cycle 0: bad/hit
+    // gate to its deciding cycle only.
+    let expect_gate = if named.kind == PropKind::Expect {
+        format!(" && (cycle_count == 32'd{window})")
+    } else {
+        String::new()
+    };
     sv.push_str(&format!(
-        "    assign bad = attempt_valid && {bad_expr};\n"
+        "    assign bad = attempt_valid{expect_gate} && {bad_expr};\n"
     ));
     sv.push_str(&format!(
-        "    assign hit = attempt_valid && {hit_expr};\n"
+        "    assign hit = attempt_valid{expect_gate} && {hit_expr};\n"
     ));
     sv.push_str("`ifdef RATCHET_FORMAL_ASSERT\n");
     match named.kind {
-        PropKind::Assert => {
-            sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) assert (!bad);\n    end\n")
-        }
-        PropKind::Assume => {
+        // Restrict is formal-only: assume in the formal
+        // monitor (ignored in simulation routes).
+        PropKind::Assume | PropKind::Restrict => {
             sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) assume (!bad);\n    end\n")
         }
         PropKind::Cover => {
             sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) cover (hit);\n    end\n")
         }
+        PropKind::Assert | PropKind::Expect => {
+            sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) assert (!bad);\n    end\n")
+        }
     }
-    sv.push_str("`endif\nendmodule\n`default_nettype wire\n");
+    sv.push_str("`endif\n");
+    // Action-block execution in simulation, opt-in so
+    // formal synthesis never sees severity calls.
+    if let Some(action) = &named.action {
+        sv.push_str("`ifdef RATCHET_MONITOR_ACTION\n");
+        sv.push_str("    always_ff @(posedge clk) begin\n");
+        if let Some(pass) = &action.pass {
+            sv.push_str(&format!(
+                "        if (!rst && hit) {};\n",
+                pass.to_sv()
+            ));
+        }
+        if let Some(fail) = &action.fail {
+            sv.push_str(&format!(
+                "        if (!rst && bad) {};\n",
+                fail.to_sv()
+            ));
+        }
+        sv.push_str("    end\n`endif\n");
+    }
+    sv.push_str("endmodule\n`default_nettype wire\n");
     Ok(Monitor {
         sv,
         module: module.to_string(),
@@ -3447,6 +3488,9 @@ pub fn emit_native_sva(
     named: &NamedProp,
     bindings: &[BoundLeaf],
 ) -> Result<NativeSva, String> {
+    named
+        .validate_form()
+        .map_err(|e| format!("native SVA: {e}"))?;
     // Top-level disable extraction: `disable iff (c) p`,
     // `always disable_if(c, p)`, and
     // `disable_if(c, always p)` all unwrap to per-attempt
@@ -3623,11 +3667,7 @@ pub fn emit_native_sva(
         None => None,
     };
     let property = sva_translate(effective, &by_leaf, named.kind)?.text().to_string();
-    let kind_name = match named.kind {
-        PropKind::Assert => "assert",
-        PropKind::Assume => "assume",
-        PropKind::Cover => "cover",
-    };
+    let kind_name = named.kind.name();
     let label = {
         let raw = named.name.as_deref().unwrap_or(module);
         let s = sanitize(raw);
@@ -3713,18 +3753,136 @@ pub fn emit_native_sva(
         Some(cond) => format!("{base_disable} || ({cond})"),
         None => base_disable,
     };
-    sv.push_str(&format!(
-        "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n"
-    ));
-    match named.kind {
-        PropKind::Cover => {
+    // Action-block statements merged with the report
+    // displays: pass block on decided-true/hit, fail
+    // block on decided-false. Deferred immediate
+    // actions are single subroutine calls (no
+    // begin/end, IEEE 1800 16.4); pass+else deferred
+    // is Verilator-5.055-unparseable (checked), the
+    // text is for external tools there.
+    let user_pass = named
+        .action
+        .as_ref()
+        .and_then(|a| a.pass.as_ref())
+        .map(|a| format!("            {};\n", a.to_sv()))
+        .unwrap_or_default();
+    let user_fail = named
+        .action
+        .as_ref()
+        .and_then(|a| a.fail.as_ref())
+        .map(|a| format!("            {};\n", a.to_sv()))
+        .unwrap_or_default();
+    let pass_block = format!(
+        "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_PASS {label} cyc=%0d\", cycle_count);\n`endif\n{user_pass}        end"
+    );
+    let hit_block = format!(
+        "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_HIT {label} cyc=%0d\", cycle_count);\n`endif\n{user_pass}        end"
+    );
+    let fail_block = format!(
+        "begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_FAIL {label} cyc=%0d\", cycle_count);\n`endif\n{user_fail}        end"
+    );
+    match (named.kind, named.form) {
+        (PropKind::Restrict, _) => {
+            // Formal-only directive, no action block.
             sv.push_str(&format!(
-                "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_HIT {label} cyc=%0d\", cycle_count);\n`endif\n        end;\n"
+                "    {label}: restrict property (@(posedge clk) disable iff ({disable}) {property});\n"
             ));
         }
-        PropKind::Assert | PropKind::Assume => {
+        (PropKind::Expect, _) => {
             sv.push_str(&format!(
-                "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_PASS {label} cyc=%0d\", cycle_count);\n`endif\n        end else begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_FAIL {label} cyc=%0d\", cycle_count);\n`endif\n        end;\n"
+                "    initial begin\n        {label}: expect (@(posedge clk) disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n    end\n"
+            ));
+        }
+        (PropKind::Cover, StmtForm::Sequence) => {
+            // No disable iff in cover sequence form:
+            // rst/history guard as a ##0 antecedent.
+            // Bounded sequences spell the deciding-cycle
+            // $past formula (hit at attempt+window, the
+            // monitor convention): SVA sequence `and`
+            // operand start semantics differ from the
+            // evaluator And match-end semantics (checked
+            // Verilator 5.055: `a and ##1 b` hits where
+            // the evaluator does not), so the translated
+            // sequence text is not exact here. Liveness
+            // sequences (unbounded goto) spell natively
+            // and hit at the match end.
+            let guard = if past > 0 {
+                format!("(!rst && (cycle_count >= 32'd{past}))")
+            } else {
+                "(!rst)".to_string()
+            };
+            let seq_text = if liveness {
+                property.clone()
+            } else {
+                let w = window as i64;
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    terms.push(sva_seq_end_formula(
+                        effective, 0, o, w, &by_leaf, named.kind,
+                    )?);
+                }
+                let formula = format!("({})", terms.join(" || "));
+                if w == 0 {
+                    formula
+                } else {
+                    format!("(##{w} {formula})")
+                }
+            };
+            sv.push_str(&format!(
+                "    {label}: cover sequence (@(posedge clk) {guard} ##0 {seq_text})\n{hit_block};\n"
+            ));
+        }
+        (_, f) if f.is_immediate() => {
+            let deferred = match f {
+                StmtForm::DeferredZero => " #0",
+                StmtForm::DeferredFinal => " final",
+                _ => "",
+            };
+            let guard = if past > 0 {
+                format!("!rst && (cycle_count >= 32'd{past})")
+            } else {
+                "!rst".to_string()
+            };
+            if f == StmtForm::Immediate {
+                match named.kind {
+                    PropKind::Cover => {
+                        sv.push_str(&format!(
+                            "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: cover ({property})\n{hit_block};\n        end\n    end\n"
+                        ));
+                    }
+                    _ => {
+                        sv.push_str(&format!(
+                            "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: {kind_name} ({property})\n{pass_block} else {fail_block};\n        end\n    end\n"
+                        ));
+                    }
+                }
+            } else {
+                // Deferred: single-call actions only.
+                let pass_call = named
+                    .action
+                    .as_ref()
+                    .and_then(|a| a.pass.as_ref())
+                    .map(|a| format!(" {}", a.to_sv()))
+                    .unwrap_or_default();
+                let fail_call = named
+                    .action
+                    .as_ref()
+                    .and_then(|a| a.fail.as_ref())
+                    .map(|a| format!(" else {}", a.to_sv()))
+                    .unwrap_or_default();
+                sv.push_str(&format!(
+                    "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: {kind_name}{deferred} ({property}){pass_call}{fail_call};\n        end\n    end\n"
+                ));
+            }
+        }
+        (PropKind::Cover, _) => {
+            sv.push_str(&format!(
+                "    {label}: cover property (@(posedge clk) disable iff ({disable}) {property})\n{hit_block};\n"
+            ));
+        }
+        _ => {
+            sv.push_str(&format!(
+                "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n"
             ));
         }
     }

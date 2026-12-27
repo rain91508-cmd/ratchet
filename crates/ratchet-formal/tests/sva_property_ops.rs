@@ -464,6 +464,8 @@ fn property_ops_monitor_and_native_forms() {
         kind,
         name: Some(name.to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     // Monitor emits for every bounded form; window is
     // the deciding offset.

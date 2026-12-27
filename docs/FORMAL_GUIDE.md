@@ -239,15 +239,66 @@ let ops = ratchet::sva! {
 };
 ```
 
+Statement forms: `restrict property` (formal-only
+directive: ignored in simulation evaluation — never a
+violation, no action block — and a legality constraint
+like `assume` in SMT, monitor, and native `restrict`),
+`cover sequence (@(posedge clk) seq)` (hit at sequence
+match end; property-form operands and `disable iff`
+refuse by name), immediate `assert/assume/cover (expr)`
+and deferred `assert #0 (expr)` / `assert final (expr)`
+(boolean window-0 expression only, attempted every
+cycle in the declarative block; temporal expressions,
+sequence references, and `.triggered` refuse by name),
+action blocks (pass statement and/or `else` fail
+statement, each a single severity call
+`$display/$info/$warning/$error/$fatal` with an
+optional string message and `$fatal` finish number,
+optionally `begin .. end`-wrapped; other statements,
+multiple statements, and message format arguments
+refuse by name; cover takes a pass action only), and
+`expect (@(posedge clk) prop)` (single blocking
+attempt at cycle 0, pass/fail action at the deciding
+cycle). `NamedProp::action_events` executes action
+blocks concretely over a trace at exact deciding
+cycles (disable-aborted attempts execute nothing);
+`NamedProp::first_violation` is kind-aware
+(cover/restrict never violate in simulation). Monitor
+action execution is opt-in under
+`RATCHET_MONITOR_ACTION`; native SVA spells the real
+action blocks. Boundaries, named: Verilator 5.055
+rejects `expect` and cannot parse deferred pass+else
+action blocks (both checked), so those native texts
+are for external tools and evaluator/monitor are the
+differential routes; bounded cover-sequence native
+emission uses the deciding-cycle `$past` formula (hit
+at attempt+window, the monitor convention) because SVA
+sequence `and` operand start semantics differ from
+the evaluator match-end semantics (checked).
+
+```rust
+let stmt = ratchet::sva! {
+    census(req, grant, reset);
+    r1: restrict property (@(posedge clk) req |-> ##[1:4] grant);
+    cs: cover sequence (@(posedge clk) req ##1 grant) $display("hit");
+    ia: assert (req || grant) $info("ok") else $error("bad");
+    d0: assert #0 (req || reset) else $warning("d0");
+    ap: assert property (@(posedge clk) req |-> ##1 grant)
+        begin $info("pass"); end else begin $error("fail"); end
+    ex: expect (@(posedge clk) req ##[1:3] grant) $display("expass") else $error("exfail");
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
-statement forms — `restrict property`, `cover sequence`,
-immediate/deferred (`#0`/`final`) assertions, action
-blocks (`else $error`), `expect`, `property` declarations
+statement forms — `property` declarations
 and ports, sequence ports/instances with actuals, local
 variables, match items `(seq, x = expr)`, `let`,
 `checker`, `default clocking`/`default disable iff`,
-`bind` in the surface, `$asserton`-family control tasks;
+`bind` in the surface, `$asserton`-family control tasks,
+temporal immediate expressions, cover `else` actions,
+restrict action blocks, non-severity/multiple/format-arg
+action statements;
 clocking — omitted/default clock, non-`@(posedge clk)`
 edges, nested/multi-clock events, sequence event
 control `@(seq)`; sequence operators — `##[*]`/`##[+]`/

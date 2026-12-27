@@ -272,6 +272,8 @@ fn disable_iff_monitor_and_native_forms() {
         kind,
         name: Some(name.to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     // Monitor: bad/hit split on the decided pair, not
     // hit = holds (aborted would hit under holds form).
