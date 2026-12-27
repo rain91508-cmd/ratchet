@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "8";
+const STUB_MODULE_CACHE_VERSION: &str = "9";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -3171,6 +3171,14 @@ fn widen_item_vis(item: &mut syn::Item) {
                 t.vis = syn::parse_quote!(pub(crate));
             }
         }
+        syn::Item::Use(u) => {
+            // Child modules may re-import through a parent's
+            // private `use` (`use super::BANK_BYTE_EMPTY`);
+            // after the split that crosses crates.
+            if matches!(u.vis, syn::Visibility::Inherited) {
+                u.vis = syn::parse_quote!(pub(crate));
+            }
+        }
         syn::Item::Impl(imp) => {
             if imp.trait_.is_none() {
                 for ii in &mut imp.items {
@@ -3235,6 +3243,11 @@ fn widen_module_vis(m: &mut syn::ItemMod) {
                 syn::Item::Trait(t) => {
                     if matches!(t.vis, syn::Visibility::Inherited) {
                         t.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Use(u) => {
+                    if matches!(u.vis, syn::Visibility::Inherited) {
+                        u.vis = syn::parse_quote!(pub(crate));
                     }
                 }
                 syn::Item::Mod(nested) => widen_module_vis(nested),
@@ -3813,6 +3826,35 @@ fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> 
                     "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_len_{key}(map: *const u8) -> i64 {{\n    unsafe {{ (*(map as *const {rty})).len() as i64 }}\n}}\n\n"
                 ));
             }
+            "hashmap_get_mut" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_mut_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<&mut {vrty}> = (*(map as *mut {rty})).get_mut(&*(key as *const {krty})); std::ptr::write(out as *mut Option<&mut {vrty}>, v); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_remove" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_remove_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).remove(&*(key as *const {krty})); std::ptr::write(out as *mut Option<{vrty}>, v); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_insert" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_insert_{key}(map: *mut u8, key: *const u8, value: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).insert(std::ptr::read(key as *const {krty}), std::ptr::read(value as *const {vrty})); std::ptr::write(out as *mut Option<{vrty}>, v); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_clear" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_clear_{key}(map: *mut u8) {{\n    unsafe {{ (*(map as *mut {rty})).clear(); }}\n}}\n\n"
+                ));
+            }
             "vec_len_data" => {
                 // Layouts source already emits these for types in
                 // the layout plan; only emit for local-only Vecs.
@@ -3977,6 +4019,9 @@ fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_opt_or_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.or(y)); }}\n}}\n\n"
         ));
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_and_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.and(y)); }}\n}}\n\n"
+        ));
         if elem.is_scalar() {
             s.push_str(&format!(
                 "#[no_mangle]\npub extern \"C\" fn __cl_opt_eq_{key}(a: *const u8, b: *const u8) -> i32 {{\n    unsafe {{ if *(a as *const {opt_ty}) == *(b as *const {opt_ty}) {{ 1 }} else {{ 0 }} }}\n}}\n\n"
@@ -4099,7 +4144,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 14;
+const STUB_SIGNATURE_VERSION: u64 = 15;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -4943,6 +4988,260 @@ fn alias_child_refs(
     out
 }
 
+/// Supplement to `alias_child_refs` (which handles the common
+/// `alias :: child ::` direct-child form): bare alias references
+/// into split descendant modules at any depth, including forms
+/// without a trailing `::` (`use types::pure;`) and `self::`
+/// child references. The scan is word-boundary aware and skips
+/// strings/comments, so it cannot corrupt longer identifiers
+/// that merely contain the alias as a substring.
+
+/// Module aliases imported by a node's text: `use crate::a::b;`,
+/// `use crate::a::b::{self, X};`, `use super::b as c;` where the
+/// target is a split node. Bare references through such an alias
+/// (`b::pure::f`) break when a child module (`b::pure`) was split
+/// into its own crate: the imported `b` module no longer contains
+/// `pure`. Those references are rewritten to the child crate.
+fn imported_module_aliases(
+    ctx: &SplitCtx,
+    own: &[String],
+    text: &str,
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    if !own.is_empty() && ctx.nodes.contains(own) {
+        out.push(("self".to_string(), own.to_vec()));
+    }
+    // Tokenize into idents and punctuation, skipping strings and
+    // comments (module text is token-stream rendered, so spacing
+    // is uniform, but stay robust).
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut toks: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' { i += 1; }
+                i += 1;
+            }
+            i += 1;
+            toks.push("\"\"".to_string());
+            continue;
+        }
+        if ident(c) && !c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && ident(b[i]) { i += 1; }
+            toks.push(text[start..i].to_string());
+            continue;
+        }
+        if c == b':' && i + 1 < b.len() && b[i + 1] == b':' {
+            toks.push("::".to_string());
+            i += 2;
+            continue;
+        }
+        if !c.is_ascii_whitespace() {
+            toks.push((c as char).to_string());
+        }
+        i += 1;
+    }
+    let mut t = 0usize;
+    while t < toks.len() {
+        if toks[t] != "use" {
+            t += 1;
+            continue;
+        }
+        // Parse: use (crate|super|self) (:: seg)* then
+        // `;` | `as alias ;` | `:: { self ... }`.
+        let mut j = t + 1;
+        let base = match toks.get(j).map(|x| x.as_str()) {
+            Some("crate") => Vec::new(),
+            Some("super") => {
+                if own.is_empty() { t += 1; continue; }
+                own[..own.len() - 1].to_vec()
+            }
+            Some("self") => own.to_vec(),
+            _ => { t += 1; continue; }
+        };
+        j += 1;
+        let mut segs: Vec<String> = Vec::new();
+        let mut brace_self = false;
+        let mut alias: Option<String> = None;
+        let mut ok = true;
+        loop {
+            if toks.get(j).map(|x| x.as_str()) != Some("::") {
+                break;
+            }
+            match toks.get(j + 1).map(|x| x.as_str()) {
+                Some("{") => {
+                    // scan brace group for `self`
+                    let mut depth = 0usize;
+                    let mut k = j + 1;
+                    while k < toks.len() {
+                        match toks[k].as_str() {
+                            "{" => depth += 1,
+                            "}" => {
+                                depth -= 1;
+                                if depth == 0 { break; }
+                            }
+                            "self" if depth == 1 => brace_self = true,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    j = k + 1;
+                    break;
+                }
+                Some("*") => { ok = false; break; }
+                Some(seg) if seg.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) => {
+                    segs.push(seg.to_string());
+                    j += 2;
+                }
+                _ => { ok = false; break; }
+            }
+        }
+        if ok && toks.get(j).map(|x| x.as_str()) == Some("as") {
+            alias = toks.get(j + 1).cloned();
+        }
+        if ok && (brace_self || alias.is_some() || toks.get(j).map(|x| x.as_str()) == Some(";")) {
+            let mut path = base;
+            path.extend(segs);
+            if !path.is_empty() && ctx.nodes.contains(&path) {
+                let name = alias.unwrap_or_else(|| path.last().unwrap().clone());
+                if !out.iter().any(|(n, _)| *n == name) {
+                    out.push((name, path));
+                }
+            }
+        }
+        t += 1;
+    }
+    out
+}
+
+/// Scan for bare `alias :: seg (:: seg)*` references (not
+/// preceded by `::` or `.`), calling `f` with the imported
+/// module path and the following segments; `f` returns a
+/// replacement for the whole `alias::segs` span or None.
+fn scan_alias_refs(
+    text: &str,
+    aliases: &[(String, Vec<String>)],
+    mut f: impl FnMut(&[String], &[String]) -> Option<String>,
+) -> String {
+    if aliases.is_empty() {
+        return text.to_string();
+    }
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && (b[i + 1] == b'/' || b[i + 1] == b'*') {
+            let start = i;
+            if b[i + 1] == b'/' {
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+            } else {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                        depth += 1; i += 2;
+                    } else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                        depth -= 1; i += 2;
+                        if depth == 0 { break; }
+                    } else { i += 1; }
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // raw string r#*"..."#*
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let start = i;
+                i = j + 1;
+                loop {
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i] == b'"'
+                        && (0..hashes).all(|k| i + 1 + k < b.len() && b[i + 1 + k] == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+                continue;
+            }
+        }
+        if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' { i += 1; }
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || c == b'_')
+            && (i == 0 || (!ident(b[i - 1]) && b[i - 1] != b':' && b[i - 1] != b'.'))
+        {
+            let start = i;
+            while i < b.len() && ident(b[i]) { i += 1; }
+            let word = &text[start..i];
+            if let Some((_, path)) = aliases.iter().find(|(n, _)| n == word) {
+                // Parse :: seg (:: seg)*
+                let mut j = i;
+                let mut segs: Vec<String> = Vec::new();
+                loop {
+                    let mut k = j;
+                    while k < b.len() && b[k] == b' ' { k += 1; }
+                    if k + 1 < b.len() && b[k] == b':' && b[k + 1] == b':' {
+                        let mut k2 = k + 2;
+                        while k2 < b.len() && b[k2] == b' ' { k2 += 1; }
+                        if k2 < b.len() && (b[k2].is_ascii_alphabetic() || b[k2] == b'_') {
+                            let s0 = k2;
+                            while k2 < b.len() && ident(b[k2]) { k2 += 1; }
+                            segs.push(text[s0..k2].to_string());
+                            j = k2;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if !segs.is_empty() {
+                    if let Some(rep) = f(path, &segs) {
+                        out.push_str(&rep);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+
 /// Dependencies of one node's text: node paths referenced,
 /// plus whether iface symbols are used.
 fn node_deps(
@@ -5026,6 +5325,19 @@ fn node_deps(
             deps.insert(target);
         }
     }
+    // Bare alias references into split descendant modules
+    // (`types::pure::f` after `use ...::types;`).
+    let aliases = imported_module_aliases(ctx, own, text);
+    scan_alias_refs(text, &aliases, |path, segs| {
+        let mut full = path.to_vec();
+        full.extend(segs.iter().cloned());
+        if let Some((q, _)) = ctx.resolve(&full) {
+            if q.len() > path.len() && q != own {
+                deps.insert(q);
+            }
+        }
+        None
+    });
     Ok((deps, iface))
 }
 
@@ -5175,6 +5487,32 @@ fn rewrite_refs(
             out = res;
         }
     }
+    // Remaining bare alias references into split descendant
+    // modules (deeper than a direct child, or without a
+    // trailing `::`): `types::pure::f` ->
+    // `<types_pure crate>::...::types::pure::f` when the child
+    // module lives in another group. Same-group children stay
+    // nested and need no rewrite.
+    let aliases = imported_module_aliases(ctx, own, text);
+    let out = scan_alias_refs(&out, &aliases, |path, segs| {
+        let mut full = path.to_vec();
+        full.extend(segs.iter().cloned());
+        let (q, qlen) = ctx.resolve(&full)?;
+        if q.len() <= path.len() {
+            return None;
+        }
+        let g = ctx.group_of[&q];
+        if Some(g) == own_group {
+            return None;
+        }
+        let rest = &full[qlen..];
+        let mut rep = format!("{}::{}", ctx.group_crates[g], q.join("::"));
+        if !rest.is_empty() {
+            rep.push_str("::");
+            rep.push_str(&rest.join("::"));
+        }
+        Some(rep)
+    });
     Ok(out)
 }
 
@@ -5239,7 +5577,7 @@ fn group_crate_name(group: &[Vec<String>]) -> String {
 /// module/type locality) confine a shim edit to the chunk(s)
 /// referencing the edited module, compiled in parallel.
 const SPLIT_CHUNK_TARGET: usize = 256 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 8;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 9;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
