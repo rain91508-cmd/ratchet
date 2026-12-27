@@ -53,20 +53,57 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) req) else $finish;",
             "action block $finish",
         ),
-        ("property p; req; endproperty", "property declaration"),
-        ("property p(a); req; endproperty", "property declaration"),
-        ("sequence s(a); req; endsequence", "sequence ports"),
         (
-            "sequence s; local int x; req; endsequence",
-            "local variable",
+            "sequence s(input a); req; endsequence",
+            "directional formal",
         ),
-        ("sequence s; int x; req; endsequence", "local variable"),
-        ("sequence s; var int x; req; endsequence", "local variable"),
-        ("sequence s; req; endsequence : s", "endsequence label"),
         (
-            "sequence handshake; req ##1 grant; endsequence \
-             assert property (@(posedge clk) handshake(req));",
-            "sequence instance with actuals",
+            "sequence s(local int x); req; endsequence",
+            "local formal",
+        ),
+        (
+            "sequence s(int [7:0] x); req; endsequence",
+            "packed-dimension formal",
+        ),
+        (
+            "sequence s(sequence a); a ##1 grant; endsequence \
+             assert property (@(posedge clk) s);",
+            "has no actual and no default",
+        ),
+        (
+            "sequence s(sequence a); a ##1 grant; endsequence \
+             assert property (@(posedge clk) s(req, grant));",
+            "too many actuals",
+        ),
+        (
+            "sequence s(sequence a); a ##1 grant; endsequence \
+             assert property (@(posedge clk) s(.b(req)));",
+            "has no formal",
+        ),
+        (
+            "sequence s; req; endsequence : other",
+            "does not match",
+        ),
+        (
+            "sequence s; local int v; (req, y = count) ##1 grant; endsequence",
+            "no declared local variable",
+        ),
+        (
+            "sequence s; local int v; (req, v = count) ##[1:3] (count == v); endsequence",
+            "variable-length delay",
+        ),
+        (
+            "sequence s; local int v; (req, foo(count)) ##1 grant; endsequence",
+            "match-item subroutine call",
+        ),
+        (
+            "sequence s; s ##1 grant; endsequence",
+            "recursive sequence/property",
+        ),
+        (
+            "property p; req |-> grant; endproperty \
+             cover property (@(posedge clk) p.triggered);",
+            ".triggered on property",
         ),
         (
             "assert property (@(posedge clk) (req ##1 grant, x = count));",
@@ -408,7 +445,7 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         (
             "assert property (@(posedge clk) foo(req));",
-            "function call / property instance `foo(..)`",
+            "function call / undeclared property instance `foo(..)`",
         ),
         (
             "assert property (@(posedge clk) foo(req) + 1 == 2);",
@@ -516,6 +553,14 @@ fn sva_supported_near_misses_still_parse() {
         "assert final (grant) $info(\"df\") else $fatal(1, \"dff\");",
         "assert property (@(posedge clk) req) else $error;",
         "expect (@(posedge clk) req ##[1:3] grant) $display(\"p\") else $error(\"f\");",
+        "sequence hs(sequence a, sequence b = grant); a ##1 b; endsequence \
+         assert property (@(posedge clk) hs(req));",
+        "sequence hs(sequence a, sequence b); a ##1 b; endsequence : hs \
+         assert property (@(posedge clk) hs(.b(grant), .a(req)));",
+        "property p(property q, int bound = 3); req |-> ##[1:bound] q; endproperty \
+         assert property (@(posedge clk) p(grant));",
+        "sequence pipe; local int v; (req, v = count) ##2 (count == v); endsequence \
+         assert property (@(posedge clk) pipe);",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))
