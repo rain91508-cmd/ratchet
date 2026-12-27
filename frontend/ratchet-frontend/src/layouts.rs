@@ -1,19 +1,50 @@
 #![allow(dead_code)]
 use crate::model::{Model, StructDef};
 use crate::types::Ty;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::hash::FastMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::cell::RefCell;
 
 thread_local! {
-    static ENUM_PATHS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static ENUM_PATHS: RefCell<FastMap<String, String>> = RefCell::new(FastMap::default());
 }
 
-pub fn set_enum_paths(paths: HashMap<String, String>) {
+pub fn set_enum_paths(paths: FastMap<String, String>) {
     ENUM_PATHS.with(|p| *p.borrow_mut() = paths);
 }
 
 fn enum_rust_path(name: &str) -> String {
     ENUM_PATHS.with(|p| p.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
+}
+
+fn len_has_param(l: &crate::types::ArrayLen) -> bool {
+    matches!(l, crate::types::ArrayLen::Param(_))
+}
+
+fn ty_has_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(e, l) | Ty::PendingBatch(e, l) => ty_has_param(e) || len_has_param(l),
+        Ty::Bits(l) => len_has_param(l),
+        Ty::Slice(e) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e)
+        | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
+        Ty::Tuple(es) => es.iter().any(ty_has_param),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            ty_has_param(a) || ty_has_param(r)
+        }
+        Ty::StructInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
+        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        _ => false,
+    }
+}
+
+fn all_generic_params_have_defaults(g: &syn::Generics) -> bool {
+    g.params.iter().all(|p| match p {
+        syn::GenericParam::Const(c) => c.default.is_some(),
+        syn::GenericParam::Type(t) => t.default.is_some(),
+        syn::GenericParam::Lifetime(_) => true,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -25,7 +56,7 @@ pub struct LayoutField {
 #[derive(Clone, Debug)]
 pub struct LayoutPlan {
     pub fields: Vec<LayoutField>,
-    pub index: HashMap<String, usize>,
+    pub index: FastMap<String, usize>,
     pub types: BTreeMap<String, Ty>,
 }
 
@@ -39,7 +70,7 @@ impl LayoutPlan {
     }
 
     pub fn build(model: &Model) -> Self {
-        let mut epaths: HashMap<String, String> = HashMap::new();
+        let mut epaths: FastMap<String, String> = FastMap::default();
         for ed in model.enums.values() {
             epaths.insert(ed.name.clone(), ed.rust_path.clone());
         }
@@ -47,9 +78,26 @@ impl LayoutPlan {
         let mut types: BTreeMap<String, Ty> = BTreeMap::new();
         let mut order: BTreeSet<String> = BTreeSet::new();
 
-        fn add_ty(ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
-            if let Ty::Ref(inner) | Ty::RefMut(inner) = ty {
-                add_ty(inner, types, order);
+        fn add_ty(model: &Model, ty: &Ty, types: &mut BTreeMap<String, Ty>, order: &mut BTreeSet<String>) {
+            // Unspecialized generic struct (no defaults) has no
+            // concrete layout; skip it and containers of it.
+            fn has_unspecialized_generic(model: &Model, ty: &Ty) -> bool {
+                match ty {
+                    Ty::Struct(n) => model.structs.get(n).map(|sd| sd.is_generic && !all_generic_params_have_defaults(&sd.generics)).unwrap_or(false),
+                    Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) | Ty::Slice(e) => has_unspecialized_generic(model, e),
+                    Ty::HashMap(k, v) | Ty::Result(k, v) | Ty::Caller(k, v) | Ty::LatencyCaller(k, v) => has_unspecialized_generic(model, k) || has_unspecialized_generic(model, v),
+                    Ty::Tuple(es) => es.iter().any(|e| has_unspecialized_generic(model, e)),
+                    _ => false,
+                }
+            }
+            if has_unspecialized_generic(model, ty) {
+                return;
+            }
+            if ty_has_param(ty) {
+                return;
+            }
+            if let Ty::Ref(inner) | Ty::RefMut(inner) | Ty::Slice(inner) = ty {
+                add_ty(model, inner, types, order);
                 return;
             }
             let key = ty.key();
@@ -60,36 +108,44 @@ impl LayoutPlan {
                 types.insert(key.clone(), ty.clone());
             }
             match ty {
-                Ty::Array(e, _) | Ty::Vec(e) | Ty::PendingBatch(e, _) => add_ty(e, types, order),
+                Ty::Array(e, _) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e) | Ty::PendingBatch(e, _) => add_ty(model, e, types, order),
+                Ty::HashMap(k, v) => {
+                    add_ty(model, k, types, order);
+                    add_ty(model, v, types, order);
+                }
+                Ty::Result(o, e) => {
+                    add_ty(model, o, types, order);
+                    add_ty(model, e, types, order);
+                }
                 Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
                     for t in ts {
-                        add_ty(t, types, order);
+                        add_ty(model, t, types, order);
                     }
                 }
                 Ty::Tuple(es) => {
                     for e in es {
-                        add_ty(e, types, order);
+                        add_ty(model, e, types, order);
                     }
                 }
                 Ty::Option(e) | Ty::Pending(e) | Ty::Next(e) | Ty::Poison(e) | Ty::Probe(e) => {
-                    add_ty(e, types, order)
+                    add_ty(model, e, types, order)
                 }
                 Ty::Caller(a, r) | Ty::LatencyCaller(a, r) => {
-                    add_ty(a, types, order);
-                    add_ty(r, types, order);
+                    add_ty(model, a, types, order);
+                    add_ty(model, r, types, order);
                 }
                 _ => {}
             }
         }
 
         for sd in model.structs.values() {
-            if sd.is_generic {
+            if sd.is_generic && !all_generic_params_have_defaults(&sd.generics) {
                 continue;
             }
             let ty = Ty::Struct(sd.name.clone());
-            add_ty(&ty, &mut types, &mut order);
+            add_ty(model, &ty, &mut types, &mut order);
             for f in &sd.fields {
-                add_ty(&f.ty, &mut types, &mut order);
+                add_ty(model, &f.ty, &mut types, &mut order);
             }
         }
         for ed in model.enums.values() {
@@ -97,7 +153,7 @@ impl LayoutPlan {
                 continue;
             }
             let ty = Ty::Enum(ed.name.clone());
-            add_ty(&ty, &mut types, &mut order);
+            add_ty(model, &ty, &mut types, &mut order);
         }
         for c in model.components.values() {
             if c.is_generic {
@@ -105,9 +161,9 @@ impl LayoutPlan {
             }
             for a in &c.actions {
                 for (_, t) in &a.args {
-                    add_ty(t, &mut types, &mut order);
+                    add_ty(model, t, &mut types, &mut order);
                 }
-                add_ty(&a.ret, &mut types, &mut order);
+                add_ty(model, &a.ret, &mut types, &mut order);
             }
         }
         for h in model.helper_fns.values() {
@@ -115,21 +171,28 @@ impl LayoutPlan {
                 continue;
             }
             for (_, t) in &h.args {
-                add_ty(t, &mut types, &mut order);
+                add_ty(model, t, &mut types, &mut order);
             }
-            add_ty(&h.ret, &mut types, &mut order);
+            add_ty(model, &h.ret, &mut types, &mut order);
+        }
+        for pm in model.plain_methods.values() {
+            for (_, t) in &pm.args {
+                add_ty(model, t, &mut types, &mut order);
+            }
+            add_ty(model, &pm.ret, &mut types, &mut order);
         }
         // Option<T> is used for Caller::try_call results and local
         // variables; include it for every type in the model plus ().
         let snapshot: Vec<Ty> = types.values().cloned().collect();
         for ty in snapshot {
-            add_ty(&Ty::Option(Box::new(ty)), &mut types, &mut order);
+            add_ty(model, &Ty::Option(Box::new(ty.clone())), &mut types, &mut order);
+            add_ty(model, &Ty::Option(Box::new(Ty::Ref(Box::new(ty)))), &mut types, &mut order);
         }
-        add_ty(&Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
+        add_ty(model, &Ty::Option(Box::new(Ty::Unit)), &mut types, &mut order);
 
         let mut fields: Vec<LayoutField> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
-        let push = |key: String, expr: String, fields: &mut Vec<LayoutField>, index: &mut HashMap<String, usize>| {
+        let mut index: FastMap<String, usize> = FastMap::default();
+        let push = |key: String, expr: String, fields: &mut Vec<LayoutField>, index: &mut FastMap<String, usize>| {
             if index.contains_key(&key) {
                 return;
             }
@@ -161,11 +224,33 @@ impl LayoutPlan {
                     push(format!("{prefix}.size"), format!("{sz}usize"), &mut fields, &mut index);
                     push(format!("{prefix}.align"), format!("{sz}usize"), &mut fields, &mut index);
                 }
-                Ty::StructInst(_, _, _) => {}
-                Ty::Struct(name) => {
-                    if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
-                        continue;
+                Ty::StructInst(_, _, _) => {
+                    let mangled = key.strip_prefix("s_").unwrap_or(key);
+                    if let Some(sd) = model.structs.get(mangled) {
+                        let rname = sd.rust_path.clone();
+                        push(
+                            format!("{prefix}.size"),
+                            format!("std::mem::size_of::<{rname}>()"),
+                            &mut fields,
+                            &mut index,
+                        );
+                        push(
+                            format!("{prefix}.align"),
+                            format!("std::mem::align_of::<{rname}>()"),
+                            &mut fields,
+                            &mut index,
+                        );
+                        for f in &sd.fields {
+                            push(
+                                format!("{prefix}.f.{}.off", f.name),
+                                format!("std::mem::offset_of!({rname}, {})", f.name),
+                                &mut fields,
+                                &mut index,
+                            );
+                        }
                     }
+                }
+                Ty::Struct(name) => {
                     let rname = model
                         .structs
                         .get(name)
@@ -348,6 +433,15 @@ impl LayoutPlan {
                     );
                     for (i, e) in es.iter().enumerate() {
                         let ety = rust_type(e, &model.structs);
+                        // rustc may reorder tuple fields; record the
+                        // real offset instead of assuming declaration
+                        // order.
+                        push(
+                            format!("{prefix}.f{i}.off"),
+                            format!("std::mem::offset_of!({rty}, {i})"),
+                            &mut fields,
+                            &mut index,
+                        );
                         push(
                             format!("{prefix}.f{i}.size"),
                             format!("std::mem::size_of::<{ety}>()"),
@@ -364,27 +458,16 @@ impl LayoutPlan {
                 }
                 Ty::Option(elem) => {
                     let ety = rust_type(elem, &model.structs);
-                    let align_expr = format!("__cl_max(std::mem::align_of::<{ety}>(), 8)");
-                    let size_expr = format!(
-                        "__cl_align_up({align_expr} + std::mem::size_of::<{ety}>(), {align_expr})"
-                    );
-                    push(format!("{prefix}.size"), size_expr, &mut fields, &mut index);
-                    push(format!("{prefix}.align"), align_expr.clone(), &mut fields, &mut index);
+                    let opt_ty = format!("Option<{ety}>");
                     push(
-                        format!("{prefix}.payload_off"),
-                        align_expr.clone(),
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{opt_ty}>()"),
                         &mut fields,
                         &mut index,
                     );
                     push(
-                        format!("{prefix}.payload_size"),
-                        format!("std::mem::size_of::<{ety}>()"),
-                        &mut fields,
-                        &mut index,
-                    );
-                    push(
-                        format!("{prefix}.payload_align"),
-                        format!("std::mem::align_of::<{ety}>()"),
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{opt_ty}>()"),
                         &mut fields,
                         &mut index,
                     );
@@ -471,7 +554,21 @@ impl LayoutPlan {
                         &mut index,
                     );
                 }
-                Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => {}
+                Ty::Opaque(_) | Ty::String | Ty::Box(_) | Ty::HashMap(_, _) | Ty::VecDeque(_) | Ty::Result(_, _) => {
+                    push(
+                        format!("{prefix}.size"),
+                        format!("std::mem::size_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                    push(
+                        format!("{prefix}.align"),
+                        format!("std::mem::align_of::<{rty}>()"),
+                        &mut fields,
+                        &mut index,
+                    );
+                }
+                Ty::Slice(_) | Ty::Str | Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown => {}
             }
         }
 
@@ -522,7 +619,8 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
             };
             format!("[{}; {}]", rust_type(e, structs), l)
         }
-        Ty::Vec(e) => format!("Vec<{}>", rust_type(e, structs)),
+        Ty::Slice(e) => format!("[{}]", rust_type(e, structs)),
+        Ty::Vec(e) => format!("::std::vec::Vec<{}>", rust_type(e, structs)),
         Ty::PendingBatch(e, n) => {
             let l = match n {
                 crate::types::ArrayLen::Const(v) => v.to_string(),
@@ -548,8 +646,17 @@ pub fn rust_type(ty: &Ty, structs: &BTreeMap<String, StructDef>) -> String {
         Ty::Probe(e) => format!("Probe<{}>", rust_type(e, structs)),
         Ty::Caller(a, r) => format!("Caller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
         Ty::LatencyCaller(a, r) => format!("LatencyCaller<{}, {}>", rust_type(a, structs), rust_type(r, structs)),
-        Ty::CompHandle(n) => format!("CompHandle<{n}>"),
+        Ty::CompHandle(n) => {
+            let rn = structs.get(n).map(|sd| sd.rust_path.clone()).unwrap_or_else(|| n.clone());
+            format!("CompHandle<{rn}>")
+        }
         Ty::Str => "&'static str".to_string(),
+        Ty::String => "::std::string::String".to_string(),
+        Ty::Box(e) => format!("::std::boxed::Box<{}>", rust_type(e, structs)),
+        Ty::HashMap(k, v) => format!("::std::collections::HashMap<{}, {}>", rust_type(k, structs), rust_type(v, structs)),
+        Ty::VecDeque(e) => format!("::std::collections::VecDeque<{}>", rust_type(e, structs)),
+        Ty::Result(o, e) => format!("::std::result::Result<{}, {}>", rust_type(o, structs), rust_type(e, structs)),
+        Ty::Opaque(n) => n.clone(),
         Ty::Ref(e) => format!("&{}", rust_type(e, structs)),
         Ty::RefMut(e) => format!("&mut {}", rust_type(e, structs)),
         Ty::Unknown => "()".to_string(),

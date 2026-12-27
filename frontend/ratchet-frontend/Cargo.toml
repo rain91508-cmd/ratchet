@@ -7,7 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Custom CL frontend: compiles CL action bodies to Cranelift IR and emits a plain-Rust stub for rustc"
 
 [dependencies]
-syn = { version = "2", features = ["full", "parsing", "printing", "extra-traits", "visit"] }
+syn = { version = "2", features = ["full", "parsing", "printing", "extra-traits", "visit", "visit-mut"] }
 quote = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 serde = { version = "1", features = ["derive"] }
