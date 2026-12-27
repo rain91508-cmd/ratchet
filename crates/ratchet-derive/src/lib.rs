@@ -10101,7 +10101,17 @@ pub fn expand_formal_attr_item(
 // `e throughout seq`,
 // `a within b`, `first_match(seq)`. Unbounded goto
 // `p[->n]` / `p[->n:$]` (2026-12-26) is liveness
-// (Prop::GotoUnbounded). Named-refusal catalogue
+// (Prop::GotoUnbounded). Repetition completion
+// (2026-12-27): consecutive repetition range
+// `p[*m:n]` / `p[*0]` / `p[*m:$]` / `p[*]` / `p[+]`,
+// unbounded delay concatenation `a ##[*] b` /
+// `a ##[+] b` / `a ##[m:$] b`, unbounded
+// non-consecutive `p[=n]` / `p[=n:$]`, and sequence
+// `a and b` / `a or b` (match-end semantics; property
+// `and`/`or` over property operands refuses by name).
+// Concatenation chains build left-associative
+// Prop::Concat, so `a ##1 b ##1 c` ends c two cycles
+// after a. Named-refusal catalogue
 // (2026-12-27 SVA syntax audit): every IEEE 1800
 // construct outside the fragment refuses naming the
 // construct and the supported alternative (keyword
@@ -10473,7 +10483,10 @@ impl SvaParser {
         }
     }
 
-    // prop := seq (s_until|until prop)? | seq (|->||=>) prop
+    // prop := prop_implies; and/or over sequence operands
+    // is sequence and/or (match-end semantics), over
+    // property operands property and/or (2026-12-27).
+    // seq_breadth := seq (intersect|throughout|within seq)*
     // Full LTL (2026-12-25): `busy s_until done`,
     // `busy until done` (weak), prefix `s_eventually p`
     // and `always p` (unbounded G) in unary().
@@ -10548,11 +10561,43 @@ impl SvaParser {
         Ok(lhs)
     }
 
+    /// Sequence-form operand for and/or disambiguation:
+    /// a sequence construct is present and no property
+    /// operator is. Boolean leaves stay property and/or.
+    fn is_sequence_operand(&self, ts: &TokenStream2) -> bool {
+        let text = ts.to_string();
+        let property = [
+            "StrongEventually", "StrongAlways", "StrongUntil",
+            "WeakUntil", "Overlap", "NonOverlap", "DisableIf",
+            "Implies", "Iff", "UntilWith", "Nexttime", ":: If",
+            ":: Case", ":: Always",
+        ]
+        .iter()
+        .any(|k| text.contains(k));
+        let sequence = [
+            "Concat", "Repeat", "SeqAnd", "SeqOr", "Delay",
+            "Goto", "NonConsecutive", "Intersect", "Throughout",
+            "Within", "FirstMatch", "Triggered",
+        ]
+        .iter()
+        .any(|k| text.contains(k));
+        sequence && !property
+    }
+
     fn prop_or(&mut self) -> syn::Result<TokenStream2> {
         let mut lhs = self.prop_and()?;
         while self.eat_operator("or") {
             let rhs = self.prop_and()?;
-            lhs = quote!(::ratchet_formal::prop::Prop::Or(vec![#lhs, #rhs]));
+            lhs = if self.is_sequence_operand(&lhs)
+                || self.is_sequence_operand(&rhs)
+            {
+                quote!(::ratchet_formal::prop::Prop::SeqOr(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                ))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::Or(vec![#lhs, #rhs]))
+            };
         }
         Ok(lhs)
     }
@@ -10561,7 +10606,16 @@ impl SvaParser {
         let mut lhs = self.prop_until()?;
         while self.eat_operator("and") {
             let rhs = self.prop_until()?;
-            lhs = quote!(::ratchet_formal::prop::Prop::And(vec![#lhs, #rhs]));
+            lhs = if self.is_sequence_operand(&lhs)
+                || self.is_sequence_operand(&rhs)
+            {
+                quote!(::ratchet_formal::prop::Prop::SeqAnd(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                ))
+            } else {
+                quote!(::ratchet_formal::prop::Prop::And(vec![#lhs, #rhs]))
+            };
         }
         Ok(lhs)
     }
@@ -10877,7 +10931,9 @@ impl SvaParser {
         )))
     }
 
-    // seq := bool (##n bool | ##[m:n] bool)*
+    // seq := bool (##n bool | ##[m:n] bool | ##[m:$] bool
+    //              | ##[*] bool | ##[+] bool)*
+    // Concatenation is left-associative Prop::Concat.
     fn seq_expr(&mut self) -> syn::Result<TokenStream2> {
         // Leading ## delay (e.g. `a |-> ##[1:3] b`): antecedent
         // is the attempt cycle itself.
@@ -10892,63 +10948,68 @@ impl SvaParser {
             self.bool_expr()?
         };
         loop {
-            if self.peek_punct('#') {
-                if matches!(self.punct_at(1), Some('-') | Some('=')) {
-                    return Err(self.construct_refusal().unwrap());
-                }
-                self.pos += 1;
-                if !self.eat_punct('#') {
-                    return Err(self.refused(
-                        "single # delay (use ##n / ##[m:n])",
-                    ));
-                }
-                if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
-                    // ##[m:n] bracket group
+            if !self.peek_punct('#') {
+                break;
+            }
+            if matches!(self.punct_at(1), Some('-') | Some('=')) {
+                return Err(self.construct_refusal().unwrap());
+            }
+            self.pos += 1;
+            if !self.eat_punct('#') {
+                return Err(self.refused(
+                    "single # delay (use ##n / ##[m:n] / ##[*])",
+                ));
+            }
+            let (lo, hi): (u32, Option<u32>) =
+                if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket)
+                {
                     let mut sub = match self.next() {
                         Some(proc_macro2::TokenTree::Group(g)) => SvaParser {
                             toks: g.stream().into_iter().collect(),
                             pos: 0,
                             census: self.census.clone(),
                             sequences: self.sequences.clone(),
-                    specs: self.specs.clone(),
-                    spec_stack: self.spec_stack.clone(),
+                            specs: self.specs.clone(),
+                            spec_stack: self.spec_stack.clone(),
                         },
                         _ => unreachable!(),
                     };
                     if sub.eat_punct('*') {
-                        return Err(self.refused(
-                            "##[*] unbounded delay (use ##[m:n] or s_eventually)",
-                        ));
+                        if sub.peek().is_some() {
+                            return Err(sub.trailing_refusal("##[*] delay"));
+                        }
+                        (0, None)
+                    } else if sub.eat_punct('+') {
+                        if sub.peek().is_some() {
+                            return Err(sub.trailing_refusal("##[+] delay"));
+                        }
+                        (1, None)
+                    } else {
+                        let m = sub.int_lit()?;
+                        sub.expect_punct(':')?;
+                        if sub.eat_punct('$') {
+                            if sub.peek().is_some() {
+                                return Err(sub.trailing_refusal("##[m:$] delay"));
+                            }
+                            if m < 0 {
+                                return Err(self.err(format!(
+                                    "sva!: bad ##[m:$] bound {m} (named refusal)"
+                                )));
+                            }
+                            (m as u32, None)
+                        } else {
+                            let n = sub.int_lit()?;
+                            if sub.peek().is_some() {
+                                return Err(sub.trailing_refusal("##[m:n] delay"));
+                            }
+                            if m < 0 || n < m {
+                                return Err(self.err(format!(
+                                    "sva!: bad ##[m:n] bounds {m}:{n} (named refusal)"
+                                )));
+                            }
+                            (m as u32, Some(n as u32))
+                        }
                     }
-                    if sub.eat_punct('+') {
-                        return Err(self.refused(
-                            "##[+] unbounded delay (use ##[1:n] or s_eventually)",
-                        ));
-                    }
-                    let m = sub.int_lit()?;
-                    sub.expect_punct(':')?;
-                    if sub.eat_punct('$') {
-                        return Err(self.refused("##[m:$] unbounded delay"));
-                    }
-                    let n = sub.int_lit()?;
-                    if sub.peek().is_some() {
-                        return Err(sub.trailing_refusal("##[m:n] delay"));
-                    }
-                    if m < 0 || n < m {
-                        return Err(self.err(format!(
-                            "sva!: bad ##[m:n] bounds {m}:{n} (named refusal)"
-                        )));
-                    }
-                    let rhs = self.bool_expr()?;
-                    let (m, n) = (m as u32, n as u32);
-                    cur = quote!(::ratchet_formal::prop::Prop::And(vec![
-                        #cur,
-                        ::ratchet_formal::prop::Prop::DelayRange(
-                            #m,
-                            #n,
-                            Box::new(#rhs)
-                        ),
-                    ]));
                 } else {
                     let n = self.int_lit()?;
                     if n < 0 {
@@ -10956,16 +11017,19 @@ impl SvaParser {
                             "sva!: negative ## delay {n} (named refusal)"
                         )));
                     }
-                    let rhs = self.bool_expr()?;
-                    let n = n as u32;
-                    cur = quote!(::ratchet_formal::prop::Prop::And(vec![
-                        #cur,
-                        ::ratchet_formal::prop::Prop::Delay(#n, Box::new(#rhs)),
-                    ]));
-                }
-            } else {
-                break;
-            }
+                    (n as u32, Some(n as u32))
+                };
+            let rhs = self.bool_expr()?;
+            let hi = match hi {
+                Some(h) => quote!(Some(#h)),
+                None => quote!(None),
+            };
+            cur = quote!(::ratchet_formal::prop::Prop::Concat(
+                Box::new(#cur),
+                #lo,
+                #hi,
+                Box::new(#rhs)
+            ));
         }
         Ok(cur)
     }
@@ -13809,14 +13873,17 @@ impl SvaParser {
         }
         Ok(base)
     }
-    /// `[*n]` bounded repetition: holds n consecutive cycles.
-    /// Cycle-bounded goto `[->n within bound]` /
-    /// non-consecutive `[=n within bound]` (2026-12-25,
-    /// respelled 2026-12-27); IEEE occurrence-range
-    /// `[->lo:hi]` / `[=lo:hi]` (liveness); unbounded goto
-    /// `[->n]` / `[->n:$]` (2026-12-26, liveness).
-    /// `[*]` and unbounded non-consecutive `[=n]` /
-    /// `[=n:$]` are refused naming the range form.
+    /// Consecutive repetition `[*n]` / `[*m:n]` /
+    /// `[*0]` / `[*m:$]` / `[*]` / `[+]` (2026-12-27,
+    /// Prop::Repeat; zero lo admits the empty match,
+    /// unbounded hi is liveness). Cycle-bounded goto
+    /// `[->n within bound]` / non-consecutive
+    /// `[=n within bound]` (2026-12-25, respelled
+    /// 2026-12-27); IEEE occurrence-range `[->lo:hi]` /
+    /// `[=lo:hi]` (liveness); unbounded goto `[->n]` /
+    /// `[->n:$]` (2026-12-26, liveness); unbounded
+    /// non-consecutive `[=n]` / `[=n:$]` (2026-12-27,
+    /// liveness). `[*+]` is not IEEE and refuses.
     fn maybe_repetition(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
         if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Bracket) {
             let mut sub = match self.next() {
@@ -13838,51 +13905,66 @@ impl SvaParser {
     }
     fn maybe_repetition_inner(&mut self, base: TokenStream2) -> syn::Result<TokenStream2> {
         if self.eat_punct('+') {
-            return Err(self.refused(
-                "[+] unbounded consecutive repetition (use [*n] or s_eventually)",
-            ));
+            if self.peek().is_some() {
+                return Err(self.trailing_refusal("[+] repetition"));
+            }
+            return Ok(quote!(::ratchet_formal::prop::Prop::Repeat(
+                Box::new(#base),
+                1,
+                None
+            )));
         }
         if self.eat_punct('*') {
             if self.peek().is_none() {
-                return Err(self.refused("[*] unbounded repetition"));
+                return Ok(quote!(::ratchet_formal::prop::Prop::Repeat(
+                    Box::new(#base),
+                    0,
+                    None
+                )));
             }
             if self.eat_punct('+') {
                 return Err(self.refused(
-                    "[*+] unbounded consecutive repetition (use [*n] or s_eventually)",
+                    "[*+] repetition (not IEEE 1800; use [*] for zero-or-more or [+] for one-or-more)",
                 ));
             }
-            let n = self.int_lit()?;
-            if self.eat_punct(':') {
+            let lo = self.int_lit()?;
+            let (lo, hi): (u32, Option<u32>) = if self.eat_punct(':') {
                 if self.eat_punct('$') {
-                    return Err(self.refused("[*m:$] unbounded repetition range"));
-                }
-                return Err(self.refused("[*m:n] repetition range"));
-            }
-            if self.peek().is_some() {
-                return Err(self.trailing_refusal("[*n] repetition"));
-            }
-            if n == 0 {
-                return Err(self.refused(
-                    "[*0] empty-match repetition (count >= 1)",
-                ));
-            }
-            if n < 0 {
-                return Err(self.err(format!(
-                    "sva!: bad [*n] repetition count {n} (named refusal)"
-                )));
-            }
-            let mut terms = Vec::new();
-            for k in 0..n as u32 {
-                if k == 0 {
-                    terms.push(base.clone());
+                    if lo < 0 || lo > 64 {
+                        return Err(self.err(format!(
+                            "sva!: bad [*m:$] repetition bound {lo} (lo <= 64, named cap; named refusal)"
+                        )));
+                    }
+                    (lo as u32, None)
                 } else {
-                    terms.push(quote!(::ratchet_formal::prop::Prop::Delay(
-                        #k,
-                        Box::new(#base.clone())
+                    let hi = self.int_lit()?;
+                    if lo < 0 || hi < lo || hi > 64 {
+                        return Err(self.err(format!(
+                            "sva!: bad [*m:n] repetition range {lo}:{hi} (0 <= m <= n <= 64, named cap; named refusal)"
+                        )));
+                    }
+                    (lo as u32, Some(hi as u32))
+                }
+            } else {
+                if lo < 0 || lo > 64 {
+                    return Err(self.err(format!(
+                        "sva!: bad [*n] repetition count {lo} (n <= 64, named cap; named refusal)"
                     )));
                 }
+                (lo as u32, Some(lo as u32))
+            };
+            if self.peek().is_some() {
+                return Err(self.trailing_refusal("consecutive repetition"));
             }
-            return Ok(quote!(::ratchet_formal::prop::Prop::And(vec![#(#terms),*])));
+            let hi = match hi {
+                Some(h) => quote!(Some(#h)),
+                None => quote!(None),
+            };
+            return Ok(quote!(::ratchet_formal::prop::Prop::Repeat(
+                Box::new(#base),
+                #lo,
+                #hi
+            )));
         }
         // Cycle-bounded goto [->n within bound] /
         // non-consecutive [=n within bound]; IEEE
@@ -13932,8 +14014,40 @@ impl SvaParser {
                     #bound
                 )));
             }
+            // Unbounded forms with $: [->n:$] goto,
+            // [=n:$] non-consecutive (count at least n).
+            if self.peek_punct(':')
+                && matches!(self.toks.get(self.pos + 1),
+                    Some(proc_macro2::TokenTree::Punct(punct))
+                        if punct.as_char() == '$')
+            {
+                self.pos += 2;
+                if self.peek().is_some() {
+                    return Err(self.trailing_refusal("unbounded repetition"));
+                }
+                if n <= 0 || n > 64 {
+                    return Err(self.err(format!(
+                        "bad unbounded repetition count {n} (count >= 1, exceeds the named cap 64; named refusal)"
+                    )));
+                }
+                let n = n as u32;
+                return Ok(if goto {
+                    quote!(::ratchet_formal::prop::Prop::GotoUnbounded(
+                        Box::new(#base),
+                        #n
+                    ))
+                } else {
+                    quote!(
+                        ::ratchet_formal::prop::Prop::NonConsecutiveUnbounded(
+                            Box::new(#base),
+                            #n,
+                            None
+                        )
+                    )
+                });
+            }
             // IEEE occurrence-range form: [->lo:hi].
-            if self.eat_punct(':') && !self.eat_punct('$') {
+            if self.eat_punct(':') {
                 let hi = self.int_lit()?;
                 let spelling = if goto { "[->lo:hi]" } else { "[=lo:hi]" };
                 if self.peek().is_some() {
@@ -13962,24 +14076,30 @@ impl SvaParser {
             if self.peek().is_some() {
                 return Err(self.trailing_refusal("unbounded repetition"));
             }
-            if !goto {
-                return Err(self.refused(
-                    "unbounded [=n] non-consecutive repetition (use occurrence-range [=n:n] or cycle-bounded [=n within bound]; unbounded goto [->n] is the liveness form)",
-                ));
-            }
             if n <= 0 || n > 64 {
                 return Err(self.err(format!(
-                    "bad [->n] unbounded goto repetition: count {n} (count >= 1, exceeds the named cap 64; named refusal)"
+                    "bad unbounded repetition count {n} (count >= 1, exceeds the named cap 64; named refusal)"
                 )));
             }
             let n = n as u32;
-            return Ok(quote!(::ratchet_formal::prop::Prop::GotoUnbounded(
-                Box::new(#base),
-                #n
-            )));
+            return Ok(if goto {
+                quote!(::ratchet_formal::prop::Prop::GotoUnbounded(
+                    Box::new(#base),
+                    #n
+                ))
+            } else {
+                // [=n]: exactly n occurrences, no cycle bound.
+                quote!(
+                    ::ratchet_formal::prop::Prop::NonConsecutiveUnbounded(
+                        Box::new(#base),
+                        #n,
+                        Some(#n)
+                    )
+                )
+            });
         }
         Err(self.err(format!(
-            "sva!: bracket [{}] is not a repetition (expected [*n], [->n], [->n:$], [->lo:hi], [=lo:hi], [->n within bound], or [=n within bound]; named refusal)",
+            "sva!: bracket [{}] is not a repetition (expected [*n], [*m:n], [*m:$], [*], [+], [->n], [->n:$], [->lo:hi], [=n], [=n:$], [=lo:hi], [->n within bound], or [=n within bound]; named refusal)",
             self.toks
                 .iter()
                 .map(|t| t.to_string())

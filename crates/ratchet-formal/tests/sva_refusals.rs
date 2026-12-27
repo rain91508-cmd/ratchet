@@ -136,37 +136,30 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) @(posedge clk) req);",
             "multi-clock",
         ),
-        // Sequence operators.
-        ("assert property (@(posedge clk) req ##[*] grant);", "##[*]"),
-        ("assert property (@(posedge clk) req ##[+] grant);", "##[+]"),
-        (
-            "assert property (@(posedge clk) req ##[1:$] grant);",
-            "##[m:$] unbounded delay",
-        ),
-        (
-            "assert property (@(posedge clk) req[*0]);",
-            "[*0] empty-match",
-        ),
-        ("assert property (@(posedge clk) req[+]);", "[+] unbounded"),
+        // Sequence operators. Repetition completion
+        // (2026-12-27) supports [*m:n]/[*0]/[*m:$]/[*]/
+        // [+], ##[*]/##[+]/##[m:$], [=n]/[=n:$], and
+        // sequence and/or (positive controls below);
+        // malformed bounds refuse.
         (
             "assert property (@(posedge clk) req[*+]);",
-            "[*+] unbounded",
+            "[*+] repetition (not IEEE",
         ),
         (
-            "assert property (@(posedge clk) req[*1:$]);",
-            "[*m:$] unbounded repetition range",
+            "assert property (@(posedge clk) req[*2:1]);",
+            "bad [*m:n] repetition range",
         ),
         (
-            "assert property (@(posedge clk) req[*2:4]);",
-            "[*m:n] repetition range",
+            "assert property (@(posedge clk) req[*65]);",
+            "bad [*n] repetition count",
         ),
         (
-            "assert property (@(posedge clk) req[=2]);",
-            "unbounded [=n] non-consecutive",
+            "assert property (@(posedge clk) req[=0]);",
+            "bad unbounded repetition count",
         ),
         (
-            "assert property (@(posedge clk) req[=2:$]);",
-            "unbounded [=n] non-consecutive",
+            "assert property (@(posedge clk) req ##[2:1] grant);",
+            "bad ##[m:n] bounds",
         ),
         (
             "sequence handshake; req ##1 grant; endsequence \
@@ -430,7 +423,7 @@ fn sva_missing_constructs_refuse_by_name() {
     // of one construct (local/int/var, .ended forms)
     // share a message by design.
     assert!(
-        messages.len() >= 80,
+        messages.len() >= 85,
         "refusal messages collapsed: {} distinct for {} cases",
         messages.len(),
         cases.len()
@@ -456,6 +449,21 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) req ##1 grant);",
         "assert property (@(posedge clk) req ##[1:4] grant);",
         "assert property (@(posedge clk) req[*2]);",
+        "assert property (@(posedge clk) req[*2:4]);",
+        "assert property (@(posedge clk) req[*0]);",
+        "assert property (@(posedge clk) req[*0:2] ##1 grant);",
+        "assert property (@(posedge clk) req[*1:$]);",
+        "assert property (@(posedge clk) req[*]);",
+        "assert property (@(posedge clk) req[+]);",
+        "assert property (@(posedge clk) req ##[*] grant);",
+        "assert property (@(posedge clk) req ##[+] grant);",
+        "assert property (@(posedge clk) req ##[1:$] grant);",
+        "assert property (@(posedge clk) req[=2]);",
+        "assert property (@(posedge clk) req[=2:$]);",
+        "assert property (@(posedge clk) req and grant);",
+        "assert property (@(posedge clk) req or grant);",
+        "assert property (@(posedge clk) (req ##1 grant) and busy[*2]);",
+        "assert property (@(posedge clk) req ##1 grant ##1 done);",
         "assert property (@(posedge clk) req[->2]);",
         "assert property (@(posedge clk) req[->2:$]);",
         "assert property (@(posedge clk) $past(req) |-> grant);",
