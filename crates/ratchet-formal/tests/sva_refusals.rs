@@ -93,18 +93,10 @@ fn sva_missing_constructs_refuse_by_name() {
         // (2026-12-27) supports [*m:n]/[*0]/[*m:$]/[*]/
         // [+], ##[*]/##[+]/##[m:$], [=n]/[=n:$], and
         // sequence and/or (positive controls below);
-        // property and/or and malformed bounds refuse.
+        // malformed bounds refuse.
         (
             "assert property (@(posedge clk) req[*+]);",
             "[*+] repetition (not IEEE",
-        ),
-        (
-            "assert property (@(posedge clk) s_eventually req and grant);",
-            "property `and` operator",
-        ),
-        (
-            "assert property (@(posedge clk) req or s_eventually grant);",
-            "property `or` operator",
         ),
         (
             "assert property (@(posedge clk) req[*2:1]);",
@@ -155,27 +147,6 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) req[*N]);",
             "constant-expression/parameter bound",
         ),
-        // Property operators.
-        (
-            "assert property (@(posedge clk) not req);",
-            "not property operator",
-        ),
-        (
-            "assert property (@(posedge clk) req implies grant);",
-            "`implies` operator",
-        ),
-        (
-            "assert property (@(posedge clk) req iff grant);",
-            "`iff` operator",
-        ),
-        (
-            "assert property (@(posedge clk) if (req) grant else busy);",
-            "property if-else",
-        ),
-        (
-            "assert property (@(posedge clk) case (req) 1: grant; endcase);",
-            "property case",
-        ),
         (
             "assert property (@(posedge clk) req #-# grant);",
             "#-# followed-by",
@@ -183,14 +154,6 @@ fn sva_missing_constructs_refuse_by_name() {
         (
             "assert property (@(posedge clk) req #=# grant);",
             "#=# followed-by",
-        ),
-        (
-            "assert property (@(posedge clk) nexttime req);",
-            "nexttime operator",
-        ),
-        (
-            "assert property (@(posedge clk) s_nexttime [2] req);",
-            "s_nexttime operator",
         ),
         (
             "assert property (@(posedge clk) always [1:3] req);",
@@ -213,13 +176,39 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) s_eventually [1:3] req);",
             "s_eventually [m:n] ranged eventually",
         ),
+        // Cheap property operators landed 2026-12-27;
+        // their malformed forms refuse by name.
         (
-            "assert property (@(posedge clk) busy until_with done);",
-            "until_with operator",
+            "assert property (@(posedge clk) nexttime [-1] req);",
+            "negative nexttime",
         ),
         (
-            "assert property (@(posedge clk) busy s_until_with done);",
-            "s_until_with operator",
+            "assert property (@(posedge clk) nexttime [1+1] req);",
+            "nexttime [n]",
+        ),
+        (
+            "assert property (@(posedge clk) if (req ##1 grant) busy);",
+            "temporal condition",
+        ),
+        (
+            "assert property (@(posedge clk) case (count) endcase);",
+            "no items and no default",
+        ),
+        (
+            "assert property (@(posedge clk) case (count) default: req; default: grant; endcase);",
+            "two default items",
+        ),
+        (
+            "assert property (@(posedge clk) case (count) 1: req 2: grant; endcase);",
+            "without a terminating",
+        ),
+        (
+            "assert property (@(posedge clk) case (count / 2) 1: req; endcase);",
+            "division/remainder in property case",
+        ),
+        (
+            "assert property (@(posedge clk) req else grant);",
+            "else outside a property if",
         ),
         (
             "assert property (@(posedge clk) accept_on (reset) req);",
@@ -436,7 +425,7 @@ fn sva_missing_constructs_refuse_by_name() {
     // of one construct (local/int/var, .ended forms,
     // bitwise positions) share a message by design.
     assert!(
-        messages.len() >= 90,
+        messages.len() >= 85,
         "refusal messages collapsed: {} distinct for {} cases",
         messages.len(),
         cases.len()
@@ -505,6 +494,17 @@ fn sva_supported_near_misses_still_parse() {
         "spec room(x) = x > 0; \
          assert property (@(posedge clk) room(count));",
         "assert property (@(posedge clk) forall(k, 0..2, count > k));",
+        "assert property (@(posedge clk) not req);",
+        "assert property (@(posedge clk) req and grant);",
+        "assert property (@(posedge clk) req or grant);",
+        "assert property (@(posedge clk) req implies grant);",
+        "assert property (@(posedge clk) req iff grant);",
+        "assert property (@(posedge clk) if (req) grant else busy);",
+        "assert property (@(posedge clk) case (count) 1: grant; default: busy; endcase);",
+        "assert property (@(posedge clk) nexttime req);",
+        "assert property (@(posedge clk) s_nexttime [2] req);",
+        "assert property (@(posedge clk) busy until_with done);",
+        "assert property (@(posedge clk) busy s_until_with done);",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))

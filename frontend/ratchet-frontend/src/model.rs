@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
 use crate::types::{eval_const_int, resolve_type_with_generics, ArrayLen, GenericStructInfo, Ty};
 use crate::hash::{FastMap, FastSet};
-pub use crate::parse_cache::{BodyInfo, BodyKey};
+pub use crate::parse_cache::{BodyEntry, BodyInfo, BodyKey};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -228,8 +228,12 @@ pub struct Model {
     /// Body hashes by fn identity, for stub signature
     /// (header items have blank bodies).
     pub body_hashes: FastMap<BodyKey, Vec<(String, u64)>>,
+    /// Lazy bodies by fn identity, retained so stub
+    /// rendering can materialize bodies per module on
+    /// module-cache miss instead of re-parsing fully.
+    pub bodies: FastMap<BodyKey, Vec<BodyEntry>>,
     /// True when module_items are header-only (fn bodies
-    /// blanked); stub rendering then needs a full re-parse.
+    /// blanked); stub rendering materializes per module.
     pub lazy_bodies: bool,
     /// A lazy body lookup was ambiguous; caller should
     /// re-parse without the fragment cache.
@@ -1071,7 +1075,12 @@ fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation
         })
         .collect();
     if let Ok(json) = serde_json::to_string(&(key, entries)) {
-        let tmp = cache_dir.join(format!("model_instantiations.json.tmp{}", std::process::id()));
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = cache_dir.join(format!(
+            "model_instantiations.json.tmp{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, cache_dir.join("model_instantiations.json"));
         }
@@ -4345,6 +4354,7 @@ fn parse_model_inner(
                 )
             })
             .collect(),
+        bodies: body_ctx.bodies,
         lazy_bodies: body_ctx.lazy_bodies,
         body_lookup_failed: body_ctx.lookup_failed,
         source_hash: source_hash.finish(),
@@ -4368,7 +4378,145 @@ fn s_has_synth(items: &[syn::ItemStruct], name: &str) -> bool {
     false
 }
 
+pub fn impl_container(imp: &syn::ItemImpl) -> String {
+    match &*imp.self_ty {
+        syn::Type::Path(tp) => tp
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 impl Model {
+    /// Unique lazy body for a fn identity, matching
+    /// CollectCtx::lookup semantics without the failure
+    /// flag: container match wins, else sole entry.
+    pub fn lookup_body(
+        &self,
+        container: &str,
+        name: &str,
+        line: usize,
+        col: usize,
+    ) -> Option<&BodyInfo> {
+        let entries = self.bodies.get(&(name.to_string(), line, col))?;
+        let mut matching = entries.iter().filter(|e| e.container == container);
+        if let Some(e) = matching.next() {
+            if matching.next().is_none() {
+                return Some(&e.info);
+            }
+            return None;
+        }
+        if entries.len() == 1 {
+            return Some(&entries[0].info);
+        }
+        None
+    }
+
+    /// Whether every blank body in module_items can be
+    /// materialized unambiguously. Stub render checks
+    /// this on signature miss; false = full re-parse.
+    pub fn bodies_fillable(&self) -> bool {
+        fn block_ok(
+            model: &Model,
+            container: &str,
+            sig: &syn::Signature,
+            block: &syn::Block,
+        ) -> bool {
+            if !block.stmts.is_empty() {
+                return true;
+            }
+            let pos = sig.ident.span().start();
+            model
+                .lookup_body(container, &sig.ident.to_string(), pos.line, pos.column)
+                .is_some()
+        }
+        fn item_ok(model: &Model, item: &syn::Item) -> bool {
+            match item {
+                syn::Item::Fn(f) => block_ok(model, "", &f.sig, &f.block),
+                syn::Item::Impl(imp) => {
+                    let container = impl_container(imp);
+                    imp.items.iter().all(|ii| match ii {
+                        syn::ImplItem::Fn(f) => block_ok(model, &container, &f.sig, &f.block),
+                        _ => true,
+                    })
+                }
+                syn::Item::Trait(tr) => tr.items.iter().all(|ti| match ti {
+                    syn::TraitItem::Fn(f) => match &f.default {
+                        Some(b) => block_ok(model, &tr.ident.to_string(), &f.sig, b),
+                        None => true,
+                    },
+                    _ => true,
+                }),
+                syn::Item::Mod(m) => match &m.content {
+                    Some((_, items)) => items.iter().all(|it| item_ok(model, it)),
+                    None => true,
+                },
+                _ => true,
+            }
+        }
+        !self.lazy_bodies
+            || self.module_items.iter().all(|(_, item)| item_ok(self, item))
+    }
+
+    /// Fill blank fn bodies in a cloned item from the
+    /// lazy body store. Non-empty bodies (full-parse
+    /// files in a mixed collect) are left exact.
+    pub fn fill_item_bodies(&self, item: &mut syn::Item) -> Result<(), String> {
+        fn fill_block(
+            model: &Model,
+            container: &str,
+            sig: &syn::Signature,
+            block: &mut syn::Block,
+        ) -> Result<(), String> {
+            if !block.stmts.is_empty() {
+                return Ok(());
+            }
+            let pos = sig.ident.span().start();
+            let info = model
+                .lookup_body(container, &sig.ident.to_string(), pos.line, pos.column)
+                .ok_or_else(|| {
+                    format!("lazy body lookup failed for {}", sig.ident)
+                })?;
+            *block = info.materialize()?;
+            Ok(())
+        }
+        match item {
+            syn::Item::Fn(f) => fill_block(self, "", &f.sig, &mut f.block),
+            syn::Item::Impl(imp) => {
+                let container = impl_container(imp);
+                for ii in &mut imp.items {
+                    if let syn::ImplItem::Fn(f) = ii {
+                        fill_block(self, &container, &f.sig, &mut f.block)?;
+                    }
+                }
+                Ok(())
+            }
+            syn::Item::Trait(tr) => {
+                let container = tr.ident.to_string();
+                for ti in &mut tr.items {
+                    if let syn::TraitItem::Fn(f) = ti {
+                        if let Some(b) = &mut f.default {
+                            fill_block(self, &container, &f.sig, b)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, items)) = &mut m.content {
+                    for it in items {
+                        self.fill_item_bodies(it)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn const_vals(&self) -> FastMap<String, i128> {
         self.consts
             .iter()

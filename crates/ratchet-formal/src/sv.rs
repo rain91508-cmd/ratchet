@@ -994,11 +994,16 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::NonConsecutiveRange(p, ..)
         | Prop::Repeat(p, ..)
         | Prop::NonConsecutiveUnbounded(p, ..)
-        | Prop::FirstMatch(p) => past_depth(p),
+        | Prop::FirstMatch(p)
+        | Prop::NextTime(_, _, p) => past_depth(p),
         Prop::And(v) | Prop::Or(v) => v.iter().map(past_depth).max().unwrap_or(0),
         Prop::Until(a, b, _)
         | Prop::StrongUntil(a, b)
         | Prop::WeakUntil(a, b)
+        | Prop::UntilWith(a, b)
+        | Prop::StrongUntilWith(a, b)
+        | Prop::Implies(a, b)
+        | Prop::Iff(a, b)
         | Prop::Overlap(a, b)
         | Prop::NonOverlap(a, b)
         | Prop::DisableIf(a, b)
@@ -1008,6 +1013,15 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::SeqAnd(a, b)
         | Prop::SeqOr(a, b)
         | Prop::Concat(a, _, _, b) => past_depth(a).max(past_depth(b)),
+        Prop::If(c, p, q) => past_depth(c)
+            .max(past_depth(p))
+            .max(q.as_ref().map(|q| past_depth(q)).unwrap_or(0)),
+        Prop::Case(_, items, default) => items
+            .iter()
+            .map(|(_, p)| past_depth(p))
+            .max()
+            .unwrap_or(0)
+            .max(default.as_ref().map(|q| past_depth(q)).unwrap_or(0)),
     }
 }
 
@@ -1768,6 +1782,56 @@ pub fn emit_monitor(
                     )
                 }
             }
+            Prop::Implies(a, b) => format!(
+                "(!{} || {})",
+                prop_expr(a, d, by_leaf, leaf_at)?,
+                prop_expr(b, d, by_leaf, leaf_at)?
+            ),
+            Prop::Iff(a, b) => {
+                let x = prop_expr(a, d, by_leaf, leaf_at)?;
+                let y = prop_expr(b, d, by_leaf, leaf_at)?;
+                format!("(({x} && {y}) || (!{x} && !{y}))")
+            }
+            Prop::If(c, p, q) => format!(
+                "({} ? {} : {})",
+                prop_expr(c, d, by_leaf, leaf_at)?,
+                prop_expr(p, d, by_leaf, leaf_at)?,
+                match q {
+                    Some(q) => prop_expr(q, d, by_leaf, leaf_at)?,
+                    None => "1'b1".to_string(),
+                }
+            ),
+            Prop::Case(e, items, default) => {
+                let mut out = match default {
+                    Some(q) => prop_expr(q, d, by_leaf, leaf_at)?,
+                    None => "1'b1".to_string(),
+                };
+                for (values, p) in items.iter().rev() {
+                    let mut conds = Vec::new();
+                    for v in values {
+                        conds.push(arith_cmp_expr(
+                            e,
+                            "==",
+                            v,
+                            by_leaf,
+                            &|name| Ok(leaf_at(name, d)),
+                        )?);
+                    }
+                    out = format!(
+                        "({} ? {} : {})",
+                        conds.join(" || "),
+                        prop_expr(p, d, by_leaf, leaf_at)?,
+                        out
+                    );
+                }
+                format!("({out})")
+            }
+            Prop::NextTime(n, _, p) => {
+                // The monitor decides at attempt+window,
+                // by which the tick has occurred: weak
+                // and strong agree here.
+                prop_expr(p, d + *n as i64, by_leaf, leaf_at)?
+            }
             Prop::DisableIf(..) => {
                 // Not-false form of the async-abort pair:
                 // an aborted attempt does not fail. The
@@ -1892,7 +1956,9 @@ pub fn emit_monitor(
             Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
-            | Prop::WeakUntil(..) => {
+            | Prop::WeakUntil(..)
+            | Prop::UntilWith(..)
+            | Prop::StrongUntilWith(..) => {
                 return Err(
                     "monitor: liveness property has no finite window (refused by name)"
                         .to_string(),
@@ -2765,6 +2831,91 @@ pub fn emit_monitor(
                     )
                 }
             }
+            Prop::Implies(a, b) => {
+                let (at, af) = prop_pair(a, d, horizon, by_leaf, leaf_at)?;
+                let (bt, bf) = prop_pair(b, d, horizon, by_leaf, leaf_at)?;
+                (
+                    bool_or(vec![af, bool_and(vec![at.clone(), bt])]),
+                    bool_and(vec![at, bf]),
+                )
+            }
+            Prop::Iff(a, b) => {
+                let (at, af) = prop_pair(a, d, horizon, by_leaf, leaf_at)?;
+                let (bt, bf) = prop_pair(b, d, horizon, by_leaf, leaf_at)?;
+                (
+                    bool_or(vec![
+                        bool_and(vec![at.clone(), bt.clone()]),
+                        bool_and(vec![af.clone(), bf.clone()]),
+                    ]),
+                    bool_or(vec![
+                        bool_and(vec![at, bf]),
+                        bool_and(vec![af, bt]),
+                    ]),
+                )
+            }
+            Prop::If(c, p, q) => {
+                let (ct, cf) = prop_pair(c, d, horizon, by_leaf, leaf_at)?;
+                let (pt, pf) = prop_pair(p, d, horizon, by_leaf, leaf_at)?;
+                let (qt, qf) = match q {
+                    Some(q) => prop_pair(q, d, horizon, by_leaf, leaf_at)?,
+                    None => ("1'b1".to_string(), "1'b0".to_string()),
+                };
+                (
+                    bool_or(vec![
+                        bool_and(vec![ct.clone(), pt]),
+                        bool_and(vec![cf.clone(), qt]),
+                    ]),
+                    bool_or(vec![
+                        bool_and(vec![ct, pf]),
+                        bool_and(vec![cf, qf]),
+                    ]),
+                )
+            }
+            Prop::Case(e, items, default) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                let mut earlier_false: Vec<String> = Vec::new();
+                for (values, p) in items {
+                    let mut match_true = Vec::new();
+                    let mut match_false = Vec::new();
+                    for v in values {
+                        let eq = Prop::ArithCmp {
+                            lhs: e.clone(),
+                            op: "==",
+                            rhs: v.clone(),
+                        };
+                        let (a, b) =
+                            prop_pair(&eq, d, horizon, by_leaf, leaf_at)?;
+                        match_true.push(a);
+                        match_false.push(b);
+                    }
+                    let (pt, pf) =
+                        prop_pair(p, d, horizon, by_leaf, leaf_at)?;
+                    let mut conj_t = vec![bool_or(match_true.clone())];
+                    conj_t.extend(earlier_false.iter().cloned());
+                    conj_t.push(pt);
+                    true_terms.push(bool_and(conj_t));
+                    let mut conj_f = vec![bool_or(match_true)];
+                    conj_f.extend(earlier_false.iter().cloned());
+                    conj_f.push(pf);
+                    false_terms.push(bool_and(conj_f));
+                    earlier_false.push(bool_and(match_false));
+                }
+                let (dt, df) = match default {
+                    Some(q) => prop_pair(q, d, horizon, by_leaf, leaf_at)?,
+                    None => ("1'b1".to_string(), "1'b0".to_string()),
+                };
+                let mut conj_t = earlier_false.clone();
+                conj_t.push(dt);
+                true_terms.push(bool_and(conj_t));
+                let mut conj_f = earlier_false;
+                conj_f.push(df);
+                false_terms.push(bool_and(conj_f));
+                (bool_or(true_terms), bool_or(false_terms))
+            }
+            Prop::NextTime(n, _, p) => {
+                prop_pair(p, d + *n as i64, horizon, by_leaf, leaf_at)?
+            }
             Prop::DisableIf(c, p) => {
                 // Async abort, decision-time exact (mirrors
                 // Prop::compile_decided): decides at the
@@ -2818,6 +2969,8 @@ pub fn emit_monitor(
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
             | Prop::WeakUntil(..)
+            | Prop::UntilWith(..)
+            | Prop::StrongUntilWith(..)
             | Prop::GotoRange(..)
             | Prop::NonConsecutiveRange(..)
             | Prop::NonConsecutiveUnbounded(..)
@@ -3109,6 +3262,18 @@ pub fn emit_monitor(
 // over a bounded repetition/concatenation/sequence
 // and-or or bounded sequence implication refuses by
 // name, like the other deciding-cycle expansions.
+// Cheap property operators (2026-12-27): `not`/`and`/
+// `or`/`implies`/`iff`/`until_with`/`s_until_with`
+// spell natively; `if`/`case`/`nexttime`/`s_nexttime`
+// spell natively too, but Verilator 5.055 rejects
+// temporal if/case with a pass action and
+// nexttime/s_nexttime outright, and until_with in a
+// complex property expression (all checked) -- those
+// native texts are for external formal tools, while
+// evaluator/SMT/monitor are exact and differentially
+// gated. Weak vs strong nexttime differ only if time
+// ends before the tick (evaluator: weak passes,
+// strong fails).
 // Refused by name: nested trace-bounded `always`
 //   (top-level unwraps: a concurrent assertion already
 //   attempts every cycle),
@@ -4555,6 +4720,112 @@ fn sva_translate(
                 }
             }
         }
+        Prop::Implies(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            SvaForm::Prop(format!("({} implies {})", fa.text(), fb.text()))
+        }
+        Prop::Iff(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            SvaForm::Prop(format!("({} iff {})", fa.text(), fb.text()))
+        }
+        Prop::If(c, p, q) => {
+            // Native IEEE spelling. Verilator 5.055
+            // rejects temporal if/case with a pass
+            // action (checked); external formal tools
+            // take it. Evaluator/SMT/monitor are exact.
+            let cond = sva_bool_expr(c, by_leaf)?.ok_or_else(|| {
+                "native SVA: property if condition is not a boolean SVA expression (named refusal; evaluator/SMT/monitor accept the window-0 condition)"
+                    .to_string()
+            })?;
+            let fp = sva_translate(p, by_leaf, kind)?;
+            match q {
+                Some(q) => {
+                    let fq = sva_translate(q, by_leaf, kind)?;
+                    SvaForm::Prop(format!(
+                        "(if ({cond}) {} else {})",
+                        fp.text(),
+                        fq.text()
+                    ))
+                }
+                None => SvaForm::Prop(format!(
+                    "(if ({cond}) {})",
+                    fp.text()
+                )),
+            }
+        }
+        Prop::Case(e, items, default) => {
+            fn expr_text(
+                e: &crate::prop::PropExpr,
+            ) -> Result<String, String> {
+                use crate::prop::PropExpr;
+                Ok(match e {
+                    PropExpr::Leaf(name) => {
+                        format!("leaf_{}", sanitize(name))
+                    }
+                    PropExpr::Const(v) => format!("{v}"),
+                    PropExpr::Neg(x) => format!("(-{})", expr_text(x)?),
+                    PropExpr::Typed(x, _, _) => expr_text(x)?,
+                    PropExpr::CountOnes(name) => {
+                        format!("$countones(leaf_{})", sanitize(name))
+                    }
+                    PropExpr::Bin(op, a, b) => {
+                        if matches!(*op, "/" | "%") {
+                            return Err(
+                                "native SVA: division/remainder in property case expression (named refusal)"
+                                    .to_string(),
+                            );
+                        }
+                        format!(
+                            "({} {op} {})",
+                            expr_text(a)?,
+                            expr_text(b)?
+                        )
+                    }
+                })
+            }
+            let mut text = format!("(case ({})", expr_text(e)?);
+            for (values, p) in items {
+                let vals: Result<Vec<_>, _> =
+                    values.iter().map(expr_text).collect();
+                let fp = sva_translate(p, by_leaf, kind)?;
+                text.push_str(&format!(
+                    " {}: {};",
+                    vals?.join(", "),
+                    fp.text()
+                ));
+            }
+            if let Some(q) = default {
+                let fq = sva_translate(q, by_leaf, kind)?;
+                text.push_str(&format!(" default: {};", fq.text()));
+            }
+            text.push_str(" endcase)");
+            SvaForm::Prop(text)
+        }
+        Prop::NextTime(n, strong, p) => {
+            // Native IEEE spelling (weak/strong differ
+            // only if time ends before the tick).
+            // Verilator 5.055 rejects nexttime/s_nexttime
+            // (checked); evaluator/SMT/monitor exact.
+            let f = sva_translate(p, by_leaf, kind)?;
+            let name = if *strong { "s_nexttime" } else { "nexttime" };
+            if *n == 1 {
+                SvaForm::Prop(format!("({name} {})", f.text()))
+            } else {
+                SvaForm::Prop(format!("({name} [{n}] {})", f.text()))
+            }
+        }
+        Prop::UntilWith(a, b) | Prop::StrongUntilWith(a, b) => {
+            let fa = sva_translate(a, by_leaf, kind)?;
+            let fb = sva_translate(b, by_leaf, kind)?;
+            let op = if matches!(prop, Prop::StrongUntilWith(..)) {
+                "s_until_with"
+            } else {
+                "until_with"
+            };
+            SvaForm::Prop(format!("({} {op} {})", fa.text(), fb.text()))
+        }
         Prop::DisableIf(..) => {
             // Top-level disable is extracted by
             // emit_native_sva into the actual SVA
@@ -4803,11 +5074,16 @@ pub fn emit_native_sva(
             | Prop::Repeat(p, ..)
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
-            | Prop::Triggered(p) => contains_always(p),
+            | Prop::Triggered(p)
+            | Prop::NextTime(_, _, p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
             Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
@@ -4816,8 +5092,17 @@ pub fn emit_native_sva(
             | Prop::Within(a, b)
             | Prop::SeqAnd(a, b)
             | Prop::SeqOr(a, b)
-            | Prop::Concat(a, _, _, b) => {
-                contains_always(a) || contains_always(b)
+            | Prop::Concat(a, _, _, b) => contains_always(a) || contains_always(b),
+            Prop::If(c, p, q) => {
+                contains_always(c)
+                    || contains_always(p)
+                    || q.as_ref().is_some_and(|q| contains_always(q))
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| contains_always(p))
+                    || default
+                        .as_ref()
+                        .is_some_and(|q| contains_always(q))
             }
         }
     }
@@ -4908,12 +5193,17 @@ pub fn emit_native_sva(
             | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutiveRange(p, ..)
             | Prop::NonConsecutiveUnbounded(p, ..)
+            | Prop::NextTime(_, _, p)
             | Prop::Triggered(p) => contains_deciding_expansion(p, by_leaf),
             Prop::And(v) | Prop::Or(v) => {
                 v.iter().any(|p| contains_deciding_expansion(p, by_leaf))
             }
             Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
             | Prop::DisableIf(a, b) => {
                 contains_deciding_expansion(a, by_leaf)
                     || contains_deciding_expansion(b, by_leaf)
@@ -4927,6 +5217,20 @@ pub fn emit_native_sva(
                     && b.window().is_some())
                     || contains_deciding_expansion(a, by_leaf)
                     || contains_deciding_expansion(b, by_leaf)
+            }
+            Prop::If(c, p, q) => {
+                contains_deciding_expansion(c, by_leaf)
+                    || contains_deciding_expansion(p, by_leaf)
+                    || q.as_ref().is_some_and(|q| {
+                        contains_deciding_expansion(q, by_leaf)
+                    })
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| {
+                    contains_deciding_expansion(p, by_leaf)
+                }) || default.as_ref().is_some_and(|q| {
+                    contains_deciding_expansion(q, by_leaf)
+                })
             }
         }
     }
