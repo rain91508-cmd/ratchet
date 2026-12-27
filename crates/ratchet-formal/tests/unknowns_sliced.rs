@@ -15,7 +15,9 @@
 use ratchet_formal::corpus::*;
 use ratchet_formal::smt::Expr;
 use ratchet_formal::sv::{emit_config_for, run_tool_env, tool_gate};
-use ratchet_formal::{solver_gate, Encoded, SlicedProof};
+use ratchet_formal::{
+    solver_gate, Encoded, EngineConfig, EngineKind, SlicedProof, SolverConfig,
+};
 use ratchet_sv::{emit, emit_design, DesignConfig, PortGroup, SourceFile, VersionSignal};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -529,20 +531,368 @@ fn packet_fifo_invariant() -> Expr {
     Expr::and(parts)
 }
 
+
+/// Unknown-5 strengthened boundary invariants
+/// (2026-12-26). Boundary is post-ONCE: pending and
+/// `Next` slots presented this tick ride to next tick's
+/// COMMIT, so clauses are over effective/conditional
+/// values, not slot invalidity. Component clauses are
+/// reachable-state facts at the corpus specialization,
+/// preserved under legal inputs with no fault obligation
+/// violated; the gate test below checks init and
+/// per-component step preservation sliced pair-required,
+/// and the miter asserts the invariant thereafter, so a
+/// non-inductive clause fails the prove leg rather than
+/// silently strengthening it.
+fn execute_invariant() -> Expr {
+    // Boundary is post-ONCE: `div_rem_next` may hold the
+    // value COMMIT applies next tick, so the relation is
+    // over the effective countdown. A consumed `cur` is
+    // the completing packet (effective countdown zero);
+    // an unconsumed riding packet has effective countdown
+    // at least one and below its latency (set from
+    // `latency - 1`, decremented while it rides).
+    let cur = Expr::bool_var("cur.valid");
+    let consumed = Expr::bool_var("cur.consumed");
+    let eff = Expr::ite(
+        Expr::bool_var("div_rem_next.valid"),
+        Expr::bv_var("div_rem_next.value", 32),
+        Expr::bv_var("div_rem", 32),
+    );
+    Expr::and(vec![
+        Expr::implies(
+            Expr::and(vec![cur.clone(), consumed.clone().not()]),
+            Expr::and(vec![
+                Expr::ule(Expr::bv(1, 32), eff.clone()),
+                Expr::ult(eff.clone(), Expr::bv_var("cur.payload.latency", 32)),
+                Expr::ult(Expr::bv_var("cur.payload.instr.op.tag", 8), Expr::bv(7, 8)),
+            ]),
+        ),
+        Expr::implies(
+            Expr::or(vec![cur.not(), consumed]),
+            Expr::eq(eff, Expr::bv(0, 32)),
+        ),
+    ])
+}
+
+fn multiplier_invariant() -> Expr {
+    Expr::and(vec![
+        // Presented in ONCE, consumed by COMMIT next tick;
+        // never claimed at the boundary.
+        Expr::bool_var("req.consumed").not(),
+        // Loaded only from a representable issue tag.
+        Expr::ult(Expr::bv_var("op_q.tag", 8), Expr::bv(8, 8)),
+        Expr::implies(
+            Expr::bool_var("req.valid"),
+            Expr::ult(Expr::bv_var("req.payload.op.tag", 8), Expr::bv(8, 8)),
+        ),
+    ])
+}
+
+/// TrueLRU WAYS=4 reachable packed states are exactly the
+/// transitive tournaments (total orders, 24 of 64): pair
+/// bit (i, j), i < j, set means j is more recent than i,
+/// and `lru_next` makes the touched way most recent,
+/// preserving transitivity for any touch value.
+fn lru_transitive(state: &str) -> Expr {
+    let bit = |i: u32| {
+        Expr::eq(
+            Expr::Extract(Box::new(Expr::bv_var(state, 32)), i, i),
+            Expr::bv(1, 1),
+        )
+    };
+    // Pair-bit indices (0,1)=0 (0,2)=1 (0,3)=2 (1,2)=3
+    // (1,3)=4 (2,3)=5; forbid both directed 3-cycles.
+    let mut parts = Vec::new();
+    for (ij, jk, ik) in [(0u32, 3u32, 1u32), (0, 4, 2), (1, 5, 2), (3, 5, 4)] {
+        parts.push(
+            Expr::and(vec![bit(ij), bit(jk), bit(ik).not()]).not(),
+        );
+        parts.push(
+            Expr::and(vec![bit(ij).not(), bit(jk).not(), bit(ik)]).not(),
+        );
+    }
+    Expr::and(parts)
+}
+
+fn seq_plru_invariant() -> Expr {
+    let mut parts: Vec<Expr> = (0..4)
+        .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(8, 32)))
+        .collect();
+    parts.push(Expr::ult(Expr::bv_var("cur_state", 32), Expr::bv(8, 32)));
+    // Presented in ONCE, consumed by COMMIT next tick;
+    // never claimed at the boundary.
+    for n in ["access_req", "update_req"] {
+        parts.push(Expr::bool_var(format!("{n}.consumed")).not());
+    }
+    parts.push(Expr::implies(
+        Expr::bool_var("access_req.valid"),
+        Expr::ult(Expr::bv_var("access_req.payload", 32), Expr::bv(4, 32)),
+    ));
+    parts.push(Expr::implies(
+        Expr::and(vec![
+            Expr::bool_var("update_req.valid"),
+            Expr::bool_var("update_req.payload.valid"),
+        ]),
+        Expr::ult(Expr::bv_var("update_req.payload.set", 32), Expr::bv(4, 32)),
+    ));
+    Expr::and(parts)
+}
+
+fn set_assoc_lru_invariant() -> Expr {
+    let mut parts = Vec::new();
+    for i in 0..2 {
+        parts.push(Expr::ult(
+            Expr::bv_var(format!("state[{i}]"), 32),
+            Expr::bv(64, 32),
+        ));
+        parts.push(lru_transitive(&format!("state[{i}]")));
+    }
+    // Presented in ONCE, consumed by COMMIT next tick;
+    // never claimed at the boundary.
+    parts.push(Expr::bool_var("access_req.consumed").not());
+    parts.push(Expr::implies(
+        Expr::bool_var("access_req.valid"),
+        Expr::ult(Expr::bv_var("access_req.payload.set", 32), Expr::bv(2, 32)),
+    ));
+    for lane in 0..3 {
+        parts.push(Expr::bool_var(format!("lane_req[{lane}].consumed")).not());
+        parts.push(Expr::implies(
+            Expr::and(vec![
+                Expr::bool_var(format!("lane_req[{lane}].valid")),
+                Expr::bool_var(format!("lane_req[{lane}].payload.is_some")),
+            ]),
+            Expr::ult(
+                Expr::bv_var(format!("lane_req[{lane}].payload.value.set"), 32),
+                Expr::bv(2, 32),
+            ),
+        ));
+    }
+    Expr::and(parts)
+}
+
+/// TopPipelineCL at the corpus point: fetch imem is the
+/// all-Halt literal, so every packet that can occupy a
+/// queue/held/cur slot is the pc-0 Halt packet with
+/// latency 1, execute never holds a multi-cycle packet,
+/// never flushes or drops, the register file stays zero,
+/// and the retire log stays zero. Fetch issues at most
+/// the pc-0 Halt before halting. Queue shape clauses
+/// mirror the standalone queue invariants at depth 2.
+fn top_pipeline_invariant() -> Expr {
+    let bv = |n: String, w: u32| Expr::bv_var(n, w);
+    let eq0 = |n: String, w: u32| Expr::eq(bv(n, w), Expr::bv(0, w));
+    let mut parts: Vec<Expr> = Vec::new();
+    // Packet shape under a guard (occupied / valid slot).
+    let packet = |parts: &mut Vec<Expr>, prefix: &str, guard: Expr, latency: bool| {
+        let mut clauses = vec![
+            eq0(format!("{prefix}.pc"), 32),
+            Expr::eq(bv(format!("{prefix}.instr.op.tag"), 8), Expr::bv(6, 8)),
+            eq0(format!("{prefix}.instr.rd"), 8),
+            eq0(format!("{prefix}.instr.rs1"), 8),
+            eq0(format!("{prefix}.instr.rs2"), 8),
+            eq0(format!("{prefix}.instr.imm"), 64),
+            eq0(format!("{prefix}.instr.target"), 32),
+            Expr::bool_var(format!("{prefix}.fresh")).not(),
+        ];
+        if latency {
+            clauses.push(Expr::eq(
+                bv(format!("{prefix}.latency"), 32),
+                Expr::bv(1, 32),
+            ));
+        }
+        parts.push(Expr::implies(guard, Expr::and(clauses)));
+    };
+    // Fetch: at most the pc-0 Halt issues before halting;
+    // no redirect is ever presented (Halt is not taken).
+    parts.push(Expr::ule(bv("fetch.pc".into(), 32), Expr::bv(1, 32)));
+    parts.push(Expr::implies(
+        Expr::eq(bv("fetch.pc".into(), 32), Expr::bv(1, 32)),
+        Expr::bool_var("fetch.halted"),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.halted").not(),
+        eq0("fetch.pc".into(), 32),
+    ));
+    parts.push(Expr::bool_var("fetch.need_fresh").not());
+    parts.push(Expr::bool_var("fetch.redir.valid").not());
+    parts.push(Expr::bool_var("fetch.redir.consumed").not());
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.pc_next.valid"),
+        Expr::ule(bv("fetch.pc_next.value".into(), 32), Expr::bv(1, 32)),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.halted_next.valid"),
+        Expr::bool_var("fetch.halted_next.value"),
+    ));
+    // Issuing the pc-0 Halt sets pc_next and halted_next
+    // together; no other path sets pc_next to 1.
+    parts.push(Expr::implies(
+        Expr::and(vec![
+            Expr::bool_var("fetch.pc_next.valid"),
+            Expr::eq(bv("fetch.pc_next.value".into(), 32), Expr::bv(1, 32)),
+        ]),
+        Expr::and(vec![
+            Expr::bool_var("fetch.halted_next.valid"),
+            Expr::bool_var("fetch.halted_next.value"),
+        ]),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("fetch.need_fresh_next.valid"),
+        Expr::bool_var("fetch.need_fresh_next.value").not(),
+    ));
+    // Queues at depth 2.
+    for q in ["fd_queue", "de_queue"] {
+        let count = bv(format!("{q}.count"), 32);
+        let head = bv(format!("{q}.head"), 32);
+        let tail = bv(format!("{q}.tail"), 32);
+        parts.push(Expr::ule(count.clone(), Expr::bv(2, 32)));
+        parts.push(Expr::ult(head.clone(), Expr::bv(2, 32)));
+        parts.push(Expr::ult(tail.clone(), Expr::bv(2, 32)));
+        parts.push(Expr::eq(
+            tail,
+            Expr::urem(Expr::add(head.clone(), count.clone()), Expr::bv(2, 32)),
+        ));
+        for n in ["push_req", "pop_req", "bypassed"] {
+            parts.push(Expr::bool_var(format!("{q}.{n}.consumed")).not());
+        }
+        // Pending-slot shape at depth 2: a pop rides a
+        // non-empty queue; a bypass push rides an empty
+        // queue with its push still pending; a normal
+        // queue push rides room or a pending pop, a bypass
+        // queue push rides room.
+        parts.push(Expr::implies(
+            Expr::bool_var(format!("{q}.pop_req.valid")),
+            Expr::ugt(count.clone(), Expr::bv(0, 32)),
+        ));
+        if q == "fd_queue" {
+            parts.push(Expr::implies(
+                Expr::bool_var("fd_queue.push_req.valid"),
+                Expr::ult(count.clone(), Expr::bv(2, 32)),
+            ));
+            parts.push(Expr::implies(
+                Expr::bool_var("fd_queue.bypassed.valid"),
+                Expr::and(vec![
+                    Expr::eq(count.clone(), Expr::bv(0, 32)),
+                    Expr::bool_var("fd_queue.push_req.valid"),
+                ]),
+            ));
+        } else {
+            parts.push(Expr::implies(
+                Expr::bool_var("de_queue.push_req.valid"),
+                Expr::or(vec![
+                    Expr::ult(count.clone(), Expr::bv(2, 32)),
+                    Expr::bool_var("de_queue.pop_req.valid"),
+                ]),
+            ));
+            // NormalQueueCL never sets `bypassed`.
+            parts.push(Expr::bool_var("de_queue.bypassed.valid").not());
+        }
+        for i in 0..2u128 {
+            // Occupied entries are initialized (Poison set
+            // on push, never cleared).
+            let off = Expr::urem(
+                Expr::sub(Expr::add(Expr::bv(i, 32), Expr::bv(2, 32)), head.clone()),
+                Expr::bv(2, 32),
+            );
+            parts.push(Expr::implies(
+                Expr::ult(off, count.clone()),
+                Expr::bool_var(format!("{q}.data.init[{i}]")),
+            ));
+        }
+    }
+    for i in 0..2 {
+        packet(
+            &mut parts,
+            &format!("fd_queue.data[{i}]"),
+            Expr::bool_var(format!("fd_queue.data.init[{i}]")),
+            false,
+        );
+        packet(
+            &mut parts,
+            &format!("de_queue.data[{i}]"),
+            Expr::bool_var(format!("de_queue.data.init[{i}]")),
+            true,
+        );
+    }
+    packet(
+        &mut parts,
+        "fd_queue.push_req.payload",
+        Expr::bool_var("fd_queue.push_req.valid"),
+        false,
+    );
+    packet(
+        &mut parts,
+        "de_queue.push_req.payload",
+        Expr::bool_var("de_queue.push_req.valid"),
+        true,
+    );
+    // Decode held packet.
+    packet(
+        &mut parts,
+        "decode.held.payload",
+        Expr::bool_var("decode.held.valid"),
+        true,
+    );
+    // Execute: latency-1 Halt only, register file zero.
+    parts.push(Expr::bool_var("execute.cur.valid").not());
+    parts.push(Expr::bool_var("execute.cur.consumed").not());
+    parts.push(eq0("execute.div_rem".into(), 32));
+    parts.push(Expr::bool_var("execute.flushing").not());
+    parts.push(eq0("execute.dropped".into(), 64));
+    for i in 0..8 {
+        parts.push(eq0(format!("execute.regs[{i}]"), 64));
+    }
+    parts.push(Expr::implies(
+        Expr::bool_var("execute.div_rem_next.valid"),
+        eq0("execute.div_rem_next.value".into(), 32),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("execute.flushing_next.valid"),
+        Expr::bool_var("execute.flushing_next.value").not(),
+    ));
+    parts.push(Expr::implies(
+        Expr::bool_var("execute.dropped_next.valid"),
+        eq0("execute.dropped_next.value".into(), 64),
+    ));
+    for i in 0..8 {
+        parts.push(Expr::implies(
+            Expr::bool_var("execute.regs_next.valid"),
+            eq0(format!("execute.regs_next.value[{i}]"), 64),
+        ));
+    }
+    packet(
+        &mut parts,
+        "execute.cur.payload",
+        Expr::bool_var("execute.cur.valid"),
+        true,
+    );
+    // Retire sink: request presented in ONCE, consumed
+    // by COMMIT next tick; log zero.
+    parts.push(Expr::bool_var("sink.req.consumed").not());
+    parts.push(Expr::implies(
+        Expr::bool_var("sink.req.valid"),
+        Expr::and(vec![
+            eq0("sink.req.payload.pc".into(), 32),
+            eq0("sink.req.payload.result".into(), 64),
+            Expr::bool_var("sink.req.payload.halt"),
+        ]),
+    ));
+    parts.push(Expr::ule(bv("sink.count".into(), 64), Expr::bv(64, 64)));
+    for i in 0..64 {
+        parts.push(eq0(format!("sink.log_pc[{i}]"), 32));
+        parts.push(eq0(format!("sink.log_result[{i}]"), 64));
+    }
+    Expr::and(parts)
+}
+
 fn invariant_for(name: &str) -> Option<Expr> {
     match name {
-        "SeqPlruCL" => {
-            let mut parts: Vec<Expr> = (0..4)
-                .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(8, 32)))
-                .collect();
-            parts.push(Expr::ult(Expr::bv_var("cur_state", 32), Expr::bv(8, 32)));
-            Some(Expr::and(parts))
-        }
-        "SetAssocLruCL" => Some(Expr::and(
-            (0..2)
-                .map(|i| Expr::ult(Expr::bv_var(format!("state[{i}]"), 32), Expr::bv(64, 32)))
-                .collect(),
-        )),
+        "SeqPlruCL" => Some(seq_plru_invariant()),
+        "SetAssocLruCL" => Some(set_assoc_lru_invariant()),
+        "ExecuteCL" => Some(execute_invariant()),
+        "MultiplierCL" => Some(multiplier_invariant()),
+        "TopPipelineCL" => Some(top_pipeline_invariant()),
         // Packed-state mask bounds, same class as the
         // SeqPlruCL/SetAssocLruCL wrappers: PseudoLruCL
         // WAYS=4 state is WAYS-1=3 bits, TrueLruCL WAYS=4
@@ -701,7 +1051,71 @@ fn unknowns_miter_slice_refusals() {
     assert!(sliced.sv.contains("assert (corr_r);"));
     // Assumptions identical: full corr_r assumed in prove.
     assert!(sliced.sv.contains("assume (corr_r)"));
-    for bad in ["corr_x", "corr_r[999]", "corr_r[abc]", "inv"] {
+    // Multi-term decomposition: hypothesis is exactly the
+    // named corr_r clauses, not full corr_r, in both the
+    // past assertion and the initstate assumption.
+    let decomp = ratchet_formal::refine::emit_miter_sliced(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "corr_r[0]+corr_r[0]+corr_io[0]",
+    )
+    .unwrap();
+    assert!(decomp.sv.contains("assert (corr_r_0);"), "{}", decomp.sv);
+    assert!(decomp.sv.contains("assert (corr_io_0);"));
+    assert!(decomp.sv.contains("assume (corr_r_0);"));
+    assert!(!decomp.sv.contains("assert (corr_r);"));
+    assert!(!decomp.sv.contains("assume (corr_r);"));
+    assert_eq!(
+        decomp.sv.matches("wire corr_r_0 =").count(),
+        1,
+        "duplicate term must define its wire once"
+    );
+    // Assume-only hypothesis term: assumed past, never
+    // asserted; output slice does not re-prove register
+    // preservation.
+    let hyp = ratchet_formal::refine::emit_miter_sliced(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "assume:corr_r[0]+corr_io[0]",
+    )
+    .unwrap();
+    assert!(hyp.sv.contains("assume (corr_r_0);"));
+    assert!(!hyp.sv.contains("assert (corr_r_0);"));
+    assert!(hyp.sv.contains("assert (corr_io_0);"));
+    assert!(!hyp.sv.contains("assert (corr_r);"));
+    let hyp2 = ratchet_formal::refine::emit_miter_sliced(
+        &enc,
+        &dut.sv,
+        &dut.module,
+        &dut.ports,
+        &dut.signals,
+        None,
+        "assume:corr_rnext[0]+corr_r[0]",
+    )
+    .unwrap();
+    assert!(hyp2.sv.contains("assume (corr_rnext_0);"));
+    assert!(!hyp2.sv.contains("assert (corr_rnext_0);"));
+    assert!(hyp2.sv.contains("assert (corr_r_0);"));
+    for bad in [
+        "assume:corr_io",
+        "assume:corr_r[999]",
+        "corr_x",
+        "corr_r[999]",
+        "corr_r[abc]",
+        "inv",
+        "corr_r[0]+corr_x",
+        "corr_r[0]+",
+        "+corr_io",
+        "corr_r[0]+corr_io[999]",
+    ] {
         let err = ratchet_formal::refine::emit_miter_sliced(
             &enc,
             &dut.sv,
@@ -1559,6 +1973,58 @@ fn unknowns_c3_slang_differential() {
         );
         assert_eq!(v, "FAIL", "mutated CrcProcessorCL slang {engine}\n{out}");
     }
+}
+
+/// SSA combinational transform differential: a small
+/// proven component's full miter proves under the SSA
+/// text + muxtree script, and the negated-clause mutant
+/// still FAILs, so the transform neither masks faults
+/// nor changes the verdict. Refusals are named:
+/// unparsed combinational line, latch-risk variable,
+/// `assume:inv` with no supplied invariant.
+#[test]
+fn unknowns_c3_ssa_differential() {
+    let bad = "module M (input logic clk);\n    logic x;\n    always_comb begin : once_phase\n        x = clk;\n        case (x)\n        endcase\n    end\nendmodule\n";
+    let err = ratchet_formal::refine::ssa_comb_sv(bad).unwrap_err();
+    assert!(err.contains("unparsed comb line"), "{err}");
+    let latch = "module M (input logic clk);\n    logic x;\n    always_comb begin : once_phase\n        if (clk) begin\n            x = 1'b1;\n        end\n    end\nendmodule\n";
+    let err = ratchet_formal::refine::ssa_comb_sv(latch).unwrap_err();
+    assert!(err.contains("latch-risk"), "{err}");
+    let (enc, _) = corpus_enc("PipeValidCL");
+    let dut = emit_dut("PipeValidCL");
+    let err = ratchet_formal::refine::emit_miter_sliced(
+        &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None,
+        "corr_io+assume:inv",
+    )
+    .err()
+    .expect("assume:inv without invariant must refuse");
+    assert!(err.contains("assume:inv"), "{err}");
+    if tool_gate("unknowns_c3_ssa_differential", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    let miter = ratchet_formal::refine::emit_miter(
+        &enc, &dut.sv, &dut.module, &dut.ports, &dut.signals, None,
+    )
+    .unwrap();
+    let ssa = ratchet_formal::refine::ssa_comb_sv(
+        &ratchet_formal::refine::slang_compatible_sv(&miter.sv),
+    )
+    .unwrap();
+    assert!(!ssa.contains("always_comb"), "SSA text must have no combinational processes");
+    for engine in ["bitwuzla", "boolector"] {
+        let (v, t, out) = sby_run_slang_ssa(
+            "PipeValidCL-ssa", &miter.sv, &miter.top, "prove", 2, engine, 60,
+        );
+        println!("PipeValidCL ssa prove {engine} {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "PipeValidCL ssa prove {engine}\n{out}");
+    }
+    let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+    assert_ne!(mutated, miter.sv, "mutation must apply");
+    let (v, t, out) = sby_run_slang_ssa(
+        "PipeValidCL-ssa-mut", &mutated, &miter.top, "bmc", 6, "bitwuzla", 60,
+    );
+    println!("PipeValidCL ssa mutated bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+    assert_eq!(v, "FAIL", "mutated PipeValidCL ssa\n{out}");
 }
 
 /// FpDivSqrtCL C3 under the slang frontend with the bounds
@@ -2672,6 +3138,406 @@ fn sby_run_slang_min(
     )
 }
 
+
+fn sby_run_slang_fast(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_fast", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangfast-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_fast(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+fn sby_run_slang_optfull(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_optfull", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangoptfull-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_optfull(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+fn sby_run_slang_abc(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_abc", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangabc-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("design.sv"),
+        ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_abc(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+fn sby_run_slang_ssa_text(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let Some(sby) = tool_gate("unknowns_c3_slang_ssa", "RATCHET_FORMAL_SBY", "sby") else {
+        return ("SKIP".to_string(), Duration::ZERO, String::new());
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!(
+        "ratchet-unknowns-slangssa-{tag}-{mode}-{engine}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("design.sv"), sv).unwrap();
+    let cfg = ratchet_formal::refine::sby_config_slang_ssa(top, mode, depth, engine);
+    std::fs::write(dir.join("check.sby"), cfg).unwrap();
+    let path = format!(
+        "{}:{}",
+        sby.parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = run_tool_env(
+        &sby,
+        &["-f", "check.sby"],
+        &dir,
+        Duration::from_secs(timeout_s),
+        &[("PATH", path)],
+    );
+    let v = if run.timed_out {
+        "UNKNOWN"
+    } else if run.success {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    (
+        v.to_string(),
+        run.elapsed,
+        format!("{}\n{}", run.stdout, run.stderr),
+    )
+}
+
+
+fn sby_run_slang_ssa(
+    tag: &str,
+    sv: &str,
+    top: &str,
+    mode: &str,
+    depth: u32,
+    engine: &str,
+    timeout_s: u64,
+) -> (String, Duration, String) {
+    let ssa = ratchet_formal::refine::ssa_comb_sv(
+        &ratchet_formal::refine::slang_compatible_sv(sv),
+    )
+    .unwrap_or_else(|e| panic!("{tag} ssa transform: {e}"));
+    sby_run_slang_ssa_text(tag, &ssa, top, mode, depth, engine, timeout_s)
+}
+
+/// Unknown-5 strengthened invariant gate: init satisfies
+/// each invariant and one tick preserves it sliced
+/// pair-required under the auto-invariant, legality, no
+/// fault obligation, and the same enum-tag
+/// representability assumptions the miter packs on
+/// environment leaves. A planted false conjunct fails
+/// init, so the gate is not vacuous.
+#[test]
+fn unknowns_c3_unknown5_invariant_gate() {
+    if !solver_gate("unknowns_c3_unknown5_invariant_gate") {
+        return;
+    }
+    set_c1_cap();
+    let targets = std::env::var("RATCHET_FORMAL_UNK5_INV_TARGETS").unwrap_or_else(|_| {
+        "ExecuteCL,MultiplierCL,SeqPlruCL,SetAssocLruCL,TopPipelineCL".to_string()
+    });
+    for name in targets.split(',') {
+        let (enc, _) = corpus_enc(name);
+        let inv = invariant_for(name).unwrap_or_else(|| panic!("{name} invariant"));
+        assert_init_holds(name, &enc, &inv);
+        let env: Vec<Expr> = match name {
+            "ExecuteCL" => vec![Expr::ult(
+                Expr::bv_var("deq_in_site0_ret.instr.op.tag", 8),
+                Expr::bv(7, 8),
+            )],
+            "MultiplierCL" => vec![Expr::ult(
+                Expr::bv_var("issue_arg0.op.tag", 8),
+                Expr::bv(8, 8),
+            )],
+            // LRU preservation is discharged without the
+            // no-fault assumption (below), so the caller
+            // precondition the safety legs use -- input
+            // set/way indices in range -- is explicit env.
+            "SeqPlruCL" | "SetAssocLruCL" => lru_bounds(name).1,
+            _ => Vec::new(),
+        };
+        // LRU pair: z3 + bitwuzla (any two independent
+        // engines). cvc5 is Unknown at the 20 s cap on
+        // the state-clause helper cone even sliced and
+        // case-split; bitwuzla discharges each clause in
+        // well under a second. Timeout stays the env cap.
+        let lru_cfg = {
+            let mut cfg = SolverConfig::from_env()
+                .unwrap_or_else(|e| panic!("solver configuration: {e}"));
+            cfg.engines = vec![
+                EngineConfig::new(EngineKind::Z3),
+                EngineConfig::new(EngineKind::Bitwuzla),
+            ];
+            cfg
+        };
+        if std::env::var_os("RATCHET_FORMAL_UNK5_INV").is_none() {
+            println!("{name} invariant preservation skip (set RATCHET_FORMAL_UNK5_INV=1)");
+            continue;
+        }
+        // Per-clause preservation: whole-invariant goal
+        // cone is the tabled Unknown cone; each clause
+        // sliced against the full invariant assumption is
+        // the decomposition that discharges.
+        let clauses: Vec<Expr> = match &inv {
+            Expr::And(cs) => cs.clone(),
+            other => vec![other.clone()],
+        };
+        let clause_filter = std::env::var("RATCHET_FORMAL_UNK5_INV_CLAUSES").ok();
+        for (i, clause) in clauses.iter().enumerate() {
+            if let Some(f) = &clause_filter {
+                if !f.split(',').any(|x| x == i.to_string()) {
+                    continue;
+                }
+            }
+            // LRU: the conditional query's slice is the
+            // obligations cone (3,125 / 7,203 assignments;
+            // state clauses z3 UNSAT, cvc5 Unknown at the
+            // 20 s cap, SetAssoc transitive Unknown both).
+            // Preservation in fact holds unconditionally
+            // under the caller precondition, so the
+            // goal-cone-only unconditional slice is the
+            // decomposition that discharges pair-required
+            // (z3+bitwuzla; cvc5 Unknown at cap on the
+            // helper cone, sliced and case-split alike);
+            // safety stays with the C1 legs.
+            let p = if matches!(name, "SeqPlruCL" | "SetAssocLruCL") {
+                enc.ts.prove_step_sliced_unconditional_with_config(
+                    &BTreeMap::new(),
+                    &[inv_of(&enc), inv.clone()],
+                    &env,
+                    std::slice::from_ref(clause),
+                    &lru_cfg,
+                )
+            } else {
+                enc.ts.prove_step_sliced(
+                    &BTreeMap::new(),
+                    &[inv_of(&enc), inv.clone()],
+                    &env,
+                    std::slice::from_ref(clause),
+                )
+            };
+            if std::env::var_os("RATCHET_FORMAL_UNK5_INV_PROBE").is_some() {
+                println!("{name} clause {i}: {}", p.summary());
+            } else {
+                assert_unsat(
+                    &format!("{name} strengthened invariant step clause {i}"),
+                    &p,
+                );
+            }
+        }
+    }
+    // Negative control: a false conjunct fails init.
+    let (enc, _) = corpus_enc("ExecuteCL");
+    let bad = Expr::and(vec![
+        invariant_for("ExecuteCL").unwrap(),
+        Expr::eq(Expr::bv_var("div_rem", 32), Expr::bv(1, 32)),
+    ]);
+    let init: BTreeMap<String, u128> = enc
+        .ts
+        .init
+        .iter()
+        .map(|(n, e)| (n.clone(), e.eval(&BTreeMap::new())))
+        .collect();
+    assert_eq!(bad.eval(&init), 0, "planted invariant must fail init");
+}
+
+/// Differential gate for the unconditional slice:
+/// on a clause both forms discharge (SeqPlruCL pending
+/// not-consumed) verdicts agree pair-required and the
+/// goal-cone slice is strictly smaller; a planted false
+/// goal is SAT under the unconditional form, so dropping
+/// the fault/legality cones does not vacuously discharge.
+#[test]
+fn unknowns_lru_preservation_unconditional_differential() {
+    if !solver_gate("unknowns_lru_preservation_unconditional_differential") {
+        return;
+    }
+    set_c1_cap();
+    let (enc, _) = corpus_enc("SeqPlruCL");
+    let inv = seq_plru_invariant();
+    let env = lru_bounds("SeqPlruCL").1;
+    let clauses: Vec<Expr> = match &inv {
+        Expr::And(cs) => cs.clone(),
+        other => vec![other.clone()],
+    };
+    let clause = &clauses[5];
+    let cond = enc.ts.prove_step_sliced(
+        &BTreeMap::new(),
+        &[inv_of(&enc), inv.clone()],
+        &env,
+        std::slice::from_ref(clause),
+    );
+    let uncond = enc.ts.prove_step_sliced_unconditional(
+        &BTreeMap::new(),
+        &[inv_of(&enc), inv.clone()],
+        &env,
+        std::slice::from_ref(clause),
+    );
+    assert_unsat("SeqPlruCL clause5 conditional", &cond);
+    assert_unsat("SeqPlruCL clause5 unconditional", &uncond);
+    assert!(
+        uncond.assignments < cond.assignments,
+        "goal-cone slice {} must be below fault-cone slice {}",
+        uncond.assignments,
+        cond.assignments
+    );
+    // Planted false goal with a small cone: a pending
+    // slot presented this tick is never consumed at the
+    // next boundary, so this goal is false on every tick.
+    let false_goal = Expr::bool_var("access_req.consumed");
+    let p = enc.ts.prove_step_sliced_unconditional(
+        &BTreeMap::new(),
+        &[inv_of(&enc), inv.clone()],
+        &env,
+        std::slice::from_ref(&false_goal),
+    );
+    assert_sat("SeqPlruCL planted false goal unconditional", &p);
+}
+
 /// Unknown-5 decomposition (2026-12-25): ExecuteCL,
 /// MultiplierCL, SeqPlruCL, SetAssocLruCL,
 /// TopPipelineCL under the lean slang script
@@ -2711,6 +3577,9 @@ fn unknowns_c3_unknown5() {
         match script.as_str() {
             "min" => sby_run_slang_min(tag, sv, top, mode, d, engine, 60),
             "slang" => sby_run_slang(tag, sv, top, mode, d, engine, 60),
+            "fast" => sby_run_slang_fast(tag, sv, top, mode, d, engine, 60),
+            "optfull" => sby_run_slang_optfull(tag, sv, top, mode, d, engine, 60),
+            "abc" => sby_run_slang_abc(tag, sv, top, mode, d, engine, 60),
             _ => sby_run(tag, sv, top, mode, d, engine, 60),
         }
     };
@@ -2754,7 +3623,15 @@ fn unknowns_c3_unknown5() {
             assert_ne!(v, "FAIL", "{name} bmc6 divergence\n{out}");
         }
         if legs.contains("mutant") {
-            let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+            // Mutant wire: `corr_io` for the full/group
+            // miter; a decomposed slice names one of its
+            // asserted clause wires instead.
+            let wire = std::env::var("RATCHET_FORMAL_UNK5_MUTANT_WIRE")
+                .unwrap_or_else(|_| "corr_io".to_string());
+            let mutated = miter.sv.replace(
+                &format!("assert ({wire});"),
+                &format!("assert (!{wire});"),
+            );
             assert_ne!(mutated, miter.sv, "{name} mutation must apply");
             let (v, t, out) = run(
                 &format!("{name}-unk5-mut"), &mutated, &miter.top,
@@ -2765,3 +3642,491 @@ fn unknowns_c3_unknown5() {
         }
     }
 }
+
+/// Decomposed-slice counted legs (2026-12-26):
+/// ExecuteCL and MultiplierCL full/group/group-slice
+/// miters are Unknown at the 60 s/engine cap under
+/// every script (lean-min, opt-fast, opt-full, full
+/// slang, abc; depth 2 and 4; bitwuzla/boolector/z3/
+/// cvc5/yices), because a group slice still asserts
+/// full `corr_r` and its cone is the full cone.
+/// Multi-term decomposed slices (`emit_miter_sliced`)
+/// split the asserted conjunction by clause with
+/// hypothesis subsets (`assume:` terms). Coverage is
+/// checked below: every `corr_r`/`corr_rnext`/
+/// `corr_io` clause is asserted in some slice, and
+/// every assumed clause is asserted in some slice, so
+/// the conjunction is the full-miter statement by
+/// simultaneous induction (see `emit_miter_sliced`).
+///
+/// ExecuteCL: all four slices prove any-two
+/// (bitwuzla+boolector, opt-full, depth 4), BMC-6
+/// PASS, negated-clause mutant FAIL -- any-two proven
+/// by decomposition. MultiplierCL: control, io,
+/// clmul, and clmulr slices prove any-two. The
+/// prod_hi/prod_lo slices with a request-slot-only
+/// hypothesis (`assume:corr_r[7..11]`) are Unknown on
+/// every engine/script/depth tried (64-bit multiply
+/// equivalence); with the full correspondence
+/// hypothesis (`assume:corr_r`, every clause asserted
+/// in some slice of this decomposition, so the
+/// simultaneous-induction composition is unchanged)
+/// both prod slices prove any-two (lean-min, depth 4),
+/// BMC-6 PASS, negated-clause mutant FAIL --
+/// MultiplierCL any-two proven by decomposition. The
+/// full hypothesis is the decomposition lemma: the
+/// prod clause follows from full state correspondence,
+/// and the remaining slices discharge that hypothesis
+/// clause by clause. A congruence-lemma assumption
+/// instance (equal operands => equal 128-bit product,
+/// standalone SMT UNSAT any-two) also closes the prod
+/// slices with the full hypothesis, but is unnecessary:
+/// the full hypothesis alone suffices, so no lemma
+/// assumption is carried.
+///
+/// SeqPlruCL/SetAssocLruCL (2026-12-26): SSA text
+/// (`ssa_comb_sv`) + muxtree script + `assume:inv`
+/// (composed with the pair-required preservation
+/// gate), prove-2/BMC-4 -- all slices any-two PASS,
+/// BMC-4 PASS, mutant FAIL; both any-two proven by
+/// decomposition. See docs/FORMAL_C3.md addendum.
+
+/// Env-gated heavy: RATCHET_FORMAL_DECOMP=1, optional
+/// RATCHET_FORMAL_DECOMP_ONLY=<label-or-prefix> to run
+/// one slice or a prefix family (e.g. `seq-`, `set-`).
+#[test]
+fn unknowns_c3_decomposed() {
+    if tool_gate("unknowns_c3_decomposed", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_DECOMP").is_none() {
+        println!("unknowns_c3_decomposed: skip (set RATCHET_FORMAL_DECOMP=1)");
+        return;
+    }
+    fn terms(group: &str, idx: &[usize], assume: bool) -> Vec<String> {
+        idx.iter()
+            .map(|i| {
+                if assume {
+                    format!("assume:{group}[{i}]")
+                } else {
+                    format!("{group}[{i}]")
+                }
+            })
+            .collect()
+    }
+    fn rng(a: usize, b: usize) -> Vec<usize> {
+        (a..=b).collect()
+    }
+    fn join(parts: Vec<Vec<String>>) -> String {
+        parts.concat().join("+")
+    }
+    // (component, label, slice, script, mutant wire,
+    // prove expected PASS any-two, BMC-6 expected PASS)
+    let slices: Vec<(&str, &str, String, &str, &str, bool, bool)> = vec![
+        (
+            "ExecuteCL",
+            "exec-datapath",
+            join(vec![
+                terms("corr_r", &rng(0, 19), true),
+                terms("corr_io", &[1, 3], false),
+                terms("corr_rnext", &rng(8, 16), false),
+            ]),
+            "optfull",
+            "corr_io_3",
+            true,
+            true,
+        ),
+        (
+            "ExecuteCL",
+            "exec-ctrl-b1",
+            join(vec![
+                terms("corr_r", &rng(0, 7), true),
+                terms("corr_r", &rng(8, 21), false),
+                terms("corr_io", &[0, 1, 2, 4, 5, 6], false),
+                terms("corr_rnext", &rng(17, 39), false),
+            ]),
+            "optfull",
+            "corr_io_0",
+            true,
+            true,
+        ),
+        (
+            "ExecuteCL",
+            "exec-ctrl-b2",
+            join(vec![
+                terms("corr_r", &rng(0, 19), true),
+                terms("corr_rnext", &rng(0, 7), false),
+            ]),
+            "optfull",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "ExecuteCL",
+            "exec-regs-rnext",
+            join(vec![
+                terms("corr_r", &rng(0, 7), false),
+                terms("corr_rnext", &rng(0, 7), true),
+                terms("corr_r", &rng(8, 19), true),
+            ]),
+            "optfull",
+            "corr_r_0",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-control",
+            join(vec![
+                terms("corr_r", &[0, 1, 2, 7, 8, 9, 10, 11], false),
+                terms("corr_rnext", &[0, 1, 2, 7, 8, 9, 10, 11, 12], false),
+            ]),
+            "optfull",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-io",
+            join(vec![
+                terms("corr_r", &rng(0, 6), true),
+                vec!["corr_io".to_string()],
+            ]),
+            "min",
+            "corr_io",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-clmul",
+            join(vec![
+                terms("corr_r", &[5], false),
+                terms("corr_r", &rng(7, 11), true),
+                terms("corr_rnext", &[5], false),
+            ]),
+            "min",
+            "corr_rnext_5",
+            true,
+            false,
+        ),
+        (
+            "MultiplierCL",
+            "mul-clmulr",
+            join(vec![
+                terms("corr_r", &[6], false),
+                terms("corr_r", &rng(7, 11), true),
+                terms("corr_rnext", &[6], false),
+            ]),
+            "min",
+            "corr_rnext_6",
+            true,
+            false,
+        ),
+        (
+            "MultiplierCL",
+            "mul-prodlo",
+            join(vec![
+                terms("corr_r", &[4], false),
+                vec!["assume:corr_r".to_string()],
+                terms("corr_rnext", &[4], false),
+            ]),
+            "min",
+            "corr_rnext_4",
+            true,
+            true,
+        ),
+        (
+            "MultiplierCL",
+            "mul-prodhi",
+            join(vec![
+                terms("corr_r", &[3], false),
+                vec!["assume:corr_r".to_string()],
+                terms("corr_rnext", &[3], false),
+            ]),
+            "min",
+            "corr_rnext_3",
+            true,
+            true,
+        ),
+        // LRU slices (2026-12-26): SSA text + muxtree
+        // script, invariant assumed (`assume:inv`,
+        // composed with the pair-required preservation
+        // gate), prove depth 2. SeqPlruCL state slices
+        // assume cur_state + slots (update writes
+        // plru_next(current_state, ...)); cur slice
+        // assumes state + access slot; slots slice
+        // assumes state + cur. SetAssocLruCL state
+        // slices assume slots; slots slice assumes
+        // state.
+        (
+            "SeqPlruCL",
+            "seq-state0",
+            join(vec![
+                terms("corr_r", &[0], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[0], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-state1",
+            join(vec![
+                terms("corr_r", &[1], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[1], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_1",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-state2",
+            join(vec![
+                terms("corr_r", &[2], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[2], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_2",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-state3",
+            join(vec![
+                terms("corr_r", &[3], false),
+                terms("corr_r", &rng(4, 11), true),
+                terms("corr_rnext", &[3], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_3",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-cur",
+            join(vec![
+                terms("corr_r", &[4], false),
+                terms("corr_r", &rng(0, 3), true),
+                terms("corr_r", &rng(5, 6), true),
+                terms("corr_rnext", &[4], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_4",
+            true,
+            true,
+        ),
+        (
+            "SeqPlruCL",
+            "seq-slots",
+            join(vec![
+                terms("corr_r", &rng(0, 4), true),
+                terms("corr_r", &rng(5, 11), false),
+                terms("corr_rnext", &rng(5, 13), false),
+                terms("corr_io", &rng(0, 5), false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_io_0",
+            true,
+            true,
+        ),
+        (
+            "SetAssocLruCL",
+            "set-state0",
+            join(vec![
+                terms("corr_r", &[0], false),
+                terms("corr_r", &rng(2, 16), true),
+                terms("corr_rnext", &[0], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_0",
+            true,
+            true,
+        ),
+        (
+            "SetAssocLruCL",
+            "set-state1",
+            join(vec![
+                terms("corr_r", &[1], false),
+                terms("corr_r", &rng(2, 16), true),
+                terms("corr_rnext", &[1], false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_rnext_1",
+            true,
+            true,
+        ),
+        (
+            "SetAssocLruCL",
+            "set-slots",
+            join(vec![
+                terms("corr_r", &rng(0, 1), true),
+                terms("corr_r", &rng(2, 16), false),
+                terms("corr_rnext", &rng(2, 20), false),
+                terms("corr_io", &rng(0, 7), false),
+                vec!["assume:inv".to_string()],
+            ]),
+            "ssa",
+            "corr_io_0",
+            true,
+            true,
+        ),
+    ];
+    // Coverage checklist: asserted clauses cover every
+    // group clause of each component (ExecuteCL corr_r
+    // 22 / corr_rnext 40 / corr_io 7; MultiplierCL
+    // corr_r 12 / corr_rnext 13 / corr_io 7 via the
+    // corr_io group term), and every assumed clause is
+    // asserted somewhere in the same component.
+    for (name, nr, nrn, nio) in [("ExecuteCL", 22, 40, 7), ("MultiplierCL", 12, 13, 7), ("SeqPlruCL", 12, 14, 6), ("SetAssocLruCL", 17, 21, 8)] {
+        let mut asserted: Vec<String> = Vec::new();
+        let mut assumed: Vec<String> = Vec::new();
+        for (comp, _, slice, _, _, _, _) in &slices {
+            if *comp != name {
+                continue;
+            }
+            for term in slice.split('+') {
+                if term == "assume:corr_r" {
+                    // Full-hypothesis decomposition lemma
+                    // (prod slices): every corr_r clause is
+                    // assumed, so every one must be asserted
+                    // in some slice, checked below.
+                    assumed.extend(terms("corr_r", &rng(0, nr - 1), false));
+                } else if let Some(t) = term.strip_prefix("assume:") {
+                    assumed.push(t.to_string());
+                } else if term == "corr_io" {
+                    asserted.extend(terms("corr_io", &rng(0, nio - 1), false));
+                } else {
+                    asserted.push(term.to_string());
+                }
+            }
+        }
+        for (group, n) in [("corr_r", nr), ("corr_rnext", nrn), ("corr_io", nio)] {
+            for i in 0..n {
+                let clause = format!("{group}[{i}]");
+                assert!(
+                    asserted.contains(&clause),
+                    "{name} decomposition does not assert {clause}"
+                );
+            }
+        }
+        for clause in &assumed {
+            if clause == "inv" {
+                // Invariant hypothesis: discharged by the
+                // pair-required preservation gate, not by
+                // a slice assertion.
+                continue;
+            }
+            assert!(
+                asserted.contains(clause),
+                "{name} decomposition assumes {clause} asserted nowhere"
+            );
+        }
+        println!("{name} decomposition coverage complete");
+    }
+    let only = std::env::var("RATCHET_FORMAL_DECOMP_ONLY").ok();
+    for (name, label, slice, script, mutant_wire, prove_pass, bmc_pass) in &slices {
+        if let Some(only) = &only {
+            if only != label && !label.starts_with(only.as_str()) {
+                continue;
+            }
+        }
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        let miter = ratchet_formal::refine::emit_miter_sliced(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+            slice,
+        )
+        .unwrap_or_else(|e| panic!("{label} miter: {e}"));
+        // SSA text is transformed once per slice (the
+        // transform is the expensive step in debug).
+        let ssa_text = if *script == "ssa" {
+            Some(
+                ratchet_formal::refine::ssa_comb_sv(
+                    &ratchet_formal::refine::slang_compatible_sv(&miter.sv),
+                )
+                .unwrap_or_else(|e| panic!("{label} ssa transform: {e}")),
+            )
+        } else {
+            None
+        };
+        let run = |tag: &str, sv: &str, mode: &str, d: u32, engine: &str| match *script {
+            "min" => sby_run_slang_min(tag, sv, &miter.top, mode, d, engine, 60),
+            "abc" => sby_run_slang_abc(tag, sv, &miter.top, mode, d, engine, 60),
+            "ssa" => sby_run_slang_ssa_text(
+                tag,
+                if tag.ends_with("-mut") { sv } else { ssa_text.as_deref().unwrap_or(sv) },
+                &miter.top,
+                mode,
+                d,
+                engine,
+                60,
+            ),
+            _ => sby_run_slang_optfull(tag, sv, &miter.top, mode, d, engine, 60),
+        };
+        let prove_depth = if *script == "ssa" { 2 } else { 4 };
+        for engine in ["bitwuzla", "boolector"] {
+            let (v, t, out) = run(label, &miter.sv, "prove", prove_depth, engine);
+            println!("{label} prove{prove_depth} {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_ne!(v, "FAIL", "{label} prove {engine} divergence\n{out}");
+            if *prove_pass {
+                assert_eq!(v, "PASS", "{label} prove {engine} must PASS\n{out}");
+            }
+        }
+        let bmc_depth = if *script == "ssa" { 4 } else { 6 };
+        let (v, t, out) = run(label, &miter.sv, "bmc", bmc_depth, "bitwuzla");
+        println!("{label} bmc{bmc_depth} bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_ne!(v, "FAIL", "{label} bmc{bmc_depth} divergence\n{out}");
+        if *bmc_pass {
+            assert_eq!(v, "PASS", "{label} bmc{bmc_depth} must PASS\n{out}");
+        }
+        let mutated = miter.sv.replace(
+            &format!("assert ({mutant_wire});"),
+            &format!("assert (!{mutant_wire});"),
+        );
+        assert_ne!(mutated, miter.sv, "{label} mutation must apply");
+        let mutated = if *script == "ssa" {
+            ratchet_formal::refine::ssa_comb_sv(
+                &ratchet_formal::refine::slang_compatible_sv(&mutated),
+            )
+            .unwrap_or_else(|e| panic!("{label} mutant ssa transform: {e}"))
+        } else {
+            mutated
+        };
+        let (v, t, out) = run(
+            &format!("{label}-mut"),
+            &mutated,
+            "bmc",
+            bmc_depth,
+            "bitwuzla",
+        );
+        println!("{label} mutated bmc{bmc_depth} bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "FAIL", "{label} mutant differential control\n{out}");
+    }
+}
+

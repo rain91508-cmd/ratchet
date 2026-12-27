@@ -563,7 +563,7 @@ fn g3_sva_dsl_refusals() {
     // Refused constructs name themselves and the fragment.
     for (src, needle) in [
         ("census(a,b); assert property (@(posedge clk) a |-> ##[0:$] b);", "unbounded"),
-        ("census(a,b); assert property (@(posedge clk) a [->2] |-> b);", "goto"),
+        ("census(a,b); assert property (@(posedge clk) a [=2] |-> b);", "non-consecutive"),
         ("census(a,b); assert property (@(negedge clk) a |-> b);", "posedge clk"),
         ("census(a); assert property (@(posedge clk) unknown_leaf);", "unknown_leaf"),
         ("census(a,b); assert property (@(posedge clk) strong(a));", "strong"),

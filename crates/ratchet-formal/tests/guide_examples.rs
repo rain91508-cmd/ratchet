@@ -20,10 +20,12 @@ fn guide_sva_and_ltl_examples() {
         hold: assert property (@(posedge clk) busy s_until done);
         weak: assert property (@(posedge clk) busy until done);
         g2: assert property (@(posedge clk) grant[->2:4]);
+        g3: assert property (@(posedge clk) req |-> grant[->2]);
         th: assert property (@(posedge clk) busy throughout grant[->2:4]);
     };
-    assert_eq!(props.len(), 8);
+    assert_eq!(props.len(), 9);
     assert!(props[2].prop.is_liveness());
+    assert!(props[7].prop.is_liveness(), "unbounded goto is liveness");
 }
 
 #[test]

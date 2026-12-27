@@ -39,6 +39,18 @@
 //! counts proven. Fairness assumptions are named inputs,
 //! listed in the verdict; nothing here proves the
 //! environment fair.
+//!
+//! Unbounded goto `occurrence[->count]` (2026-12-26)
+//! discharges by the same legs with `goal =
+//! occurrence`: occurrence eventually from every `inv`
+//! state, and `inv` is preserved by every fair tick, so
+//! after each occurrence the argument restarts from an
+//! `inv` state -- by induction `count` occurrences
+//! eventually happen, i.e. the goto match ends. The
+//! invariant need not encode match progress; `rank`
+//! may reset upward on an occurrence tick (the
+//! decrease leg only constrains non-occurrence ticks),
+//! which is exactly a per-occurrence countdown.
 
 use crate::smt::{check_both, Expr, Query, SolverResult};
 use crate::ts::TransitionSystem;
@@ -231,4 +243,39 @@ pub fn prove_weak_until(
         obligations,
         assumptions: Vec::new(),
     }
+}
+
+/// Discharge unbounded goto `occurrence[->count]` from
+/// every `inv` state by ranking function: the
+/// `prove_eventually_ranked` legs with `goal =
+/// occurrence`, plus a named count leg. Soundness is
+/// the induction in the module docs: occurrence
+/// eventually from every `inv` state and `inv`
+/// preserved by every fair tick gives `count`
+/// occurrences eventually, so the goto match ends.
+/// `rank` is a per-occurrence countdown: it must
+/// decrease on fair ticks that do not reach an
+/// occurrence and may reset on occurrence ticks.
+/// `count == 0` is a named not-proven leg, never a
+/// vacuous proof.
+pub fn prove_goto_ranked(
+    ts: &TransitionSystem,
+    inv: &Expr,
+    occurrence: &Expr,
+    count: u32,
+    rank: &Expr,
+    fair: &Expr,
+    fair_name: Option<&str>,
+) -> LivenessProof {
+    let mut proof =
+        prove_eventually_ranked(ts, inv, occurrence, rank, fair, fair_name);
+    if count == 0 {
+        // Negated obligation is trivially SAT on both
+        // engines: count 0 refuses by name in the
+        // verdict instead of proving vacuously.
+        proof.obligations.push(obligation("goto-count-positive", |q| {
+            q.assert(Expr::Bool(true));
+        }));
+    }
+    proof
 }

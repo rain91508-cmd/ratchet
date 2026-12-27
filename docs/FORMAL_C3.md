@@ -1591,3 +1591,353 @@ separate Unknown-5 stream. Counts unchanged: proven 47,
 Unknown 5, prove-only 3, z3-only 4, harness-only 1,
 miter-refused 0, SV-emission-refused 0; total 60.
 Original tables unrewritten.
+
+## Addendum 2026-12-26 (Unknown-5 invariant strengthening)
+
+Strengthened boundary invariants for the five Unknowns
+in the unknowns harness (`invariant_for`), plus a
+slang `opt -fast` script (`sby_config_slang_fast`):
+constant folding across the DUT/reference boundary at
+lower frontend cost than full opt/prep, assertion set
+unchanged, mutant control under the same script.
+Boundary is post-ONCE, so clauses are over
+effective/conditional values: ExecuteCL effective
+countdown (`div_rem_next` if valid) against the riding
+packet's latency and op tag; MultiplierCL op-tag bound
+and unclaimed request; SeqPlruCL state/cur mask bounds
+with pending set bounds; SetAssocLruCL mask bounds
+plus transitive-tournament (total-order) reachable
+states, 24 of 64 per set, with pending set bounds;
+TopPipelineCL at the all-Halt corpus point (every
+occupied packet slot is the pc-0 Halt packet with
+latency 1, fetch issues at most that packet, execute
+never rides/flushes/drops, register file and retire
+log zero, depth-2 queue shapes). Gate
+`unknowns_c3_unknown5_invariant_gate`: init holds for
+all five (planted false conjunct fails init);
+per-clause step preservation sliced pair-required
+(env-gated `RATCHET_FORMAL_UNK5_INV=1`) proven for
+ExecuteCL, MultiplierCL, and TopPipelineCL (197
+clauses); SeqPlruCL/SetAssocLruCL state-bound clause
+z3 UNSAT, cvc5 Unknown at the 20 s sliced cap (helper
+unroll cone) -- the miter asserts the invariant
+thereafter in any case, so no clause silently
+strengthens a counted leg.
+
+**Verdicts** (prove-4, 60 s/engine cap, strengthened
+invariant): TopPipelineCL bitwuzla PASS 45.2 s under
+`opt -fast` (47.1 s full slang; lean-min and yosys
+scripts Unknown, depth-2 induction FAIL before the
+invariant is now Unknown lean-min / PASS bitwuzla
+slang), BMC-6 PASS 23.5 s, mutant FAIL 19.3 s;
+boolector/yices/z3/cvc5 Unknown at cap under every
+script tried, so TopPipelineCL is bitwuzla-only, not
+any-two proven. ExecuteCL, MultiplierCL, SeqPlruCL,
+SetAssocLruCL prove Unknown bitwuzla+boolector under
+lean-min, `opt -fast`, and full slang scripts; their
+cones remain solver/frontend-bound at cap (64-bit
+multiply/CLMUL, execute datapath, LRU helper unroll
+elaboration). No FAIL divergence.
+
+Coverage counts: proven 47, Unknown 4 (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only 3,
+z3-only 4, bitwuzla-only 1 (TopPipelineCL),
+harness-only 1, miter-refused 0, SV-emission-refused
+0, encode-refused 0; total 60. Original tables
+unrewritten.
+
+## Addendum 2026-12-26 (LRU invariant preservation pair)
+
+The SeqPlruCL/SetAssocLruCL strengthened-invariant
+preservation legs left cvc5-Unknown in the previous
+addendum now discharge pair-required. Decomposition:
+preservation in fact holds unconditionally under the
+caller precondition (input set/way indices in range,
+the env the safety legs use), so the new
+`prove_step_sliced_unconditional` slice -- goal cone
+only, neither `obligations_bad` nor the legality
+constraints as roots or assertions -- is sound for
+preservation (dropping assumptions strengthens the
+query; safety remains the separate C1 legs) and cuts
+the slice from 3,125 / 7,203 assignments to
+1,920 / 2,682-2,690 on state clauses and single
+digits elsewhere. cvc5 remains Unknown at the 20 s
+sliced cap on the state-clause helper cone, sliced
+and boundary-case-split alike (z3 UNSAT ~1.2 s /
+~3-4.8 s); under the any-two-engines ruling the
+counted pair is z3 + bitwuzla via
+`prove_step_sliced_unconditional_with_config`
+(bitwuzla 0.35 s / 0.78-0.92 s per state clause).
+Gate `unknowns_c3_unknown5_invariant_gate`
+(env-gated `RATCHET_FORMAL_UNK5_INV=1`): all
+SeqPlruCL (9) and SetAssocLruCL (26, transitive
+clauses flattened) invariant clauses UNSAT both
+engines at cap; init and planted-false-conjunct
+controls unchanged. Differential
+`unknowns_lru_preservation_unconditional_differential`:
+conditional and unconditional forms agree UNSAT on a
+clause both discharge (3,046 vs 3 assignments), and
+a planted false goal is SAT under the unconditional
+form, so dropping the fault/legality cones does not
+vacuously discharge. `SlicedProof::summary` now names
+the actual engines instead of hardcoding z3/cvc5.
+
+No C3 verdict or count change: the miter legs for
+SeqPlruCL/SetAssocLruCL remain Unknown at the 60 s
+cap, so counts stand as in the TopPipelineCL
+addendum below: proven 48, Unknown 4, prove-only 3,
+z3-only 4, bitwuzla-only 0, harness-only 1,
+refused 0/0/0; total 60. What
+changed is the invariant the miter asserts is now
+itself preservation-proven pair-required for both
+LRU wrappers, as it already was for ExecuteCL,
+MultiplierCL, and TopPipelineCL. Original tables
+unrewritten.
+
+## Addendum 2026-12-26 (TopPipelineCL second engine)
+
+TopPipelineCL second-engine attack: group slices
+(corr_io/corr_rnext/inv/auto_inv/corr_r) boolector
+Unknown at cap under `opt -fast` (hypothesis retained,
+cone does not shrink); depth-2 boolector/yices/z3/cvc5
+Unknown; abc pdr and aiger suprove timeout. Frontend
+is not the wall (read_slang + opt -fast 4.7 s). New
+script `sby_config_slang_optfull` (`opt -full`, no
+`prep`): prep transforms hurt this cone, opt -full
+alone shrinks it enough. Counted legs (prove-4,
+60 s/engine cap, strengthened invariant, harness
+`unknowns_c3_unknown5` script=optfull, load ~70):
+boolector PASS 55.7 s, bitwuzla PASS 46.9 s, BMC-6
+boolector PASS 23.6 s, negated-corr_io mutant FAIL
+18.2 s. TopPipelineCL is any-two proven.
+
+Coverage counts: proven 48, Unknown 4 (ExecuteCL,
+MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only 3,
+z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
+## Addendum 2026-12-26 (Execute/Multiplier decomposition)
+
+ExecuteCL/MultiplierCL cone attack. Full miters and
+group slices (`corr_io`/`corr_rnext`) are Unknown at
+the 60 s/engine cap under opt-full (depth 2 and 4,
+bitwuzla+boolector; ExecuteCL depth-1 induction
+FAIL, hypothesis not 1-inductive): a group slice
+still asserts full `corr_r`, so its cone is the full
+cone. New multi-term decomposed slices in
+`emit_miter_sliced`: terms joined by `+`, hypothesis
+exactly the named `corr_r` clauses plus
+`auto_inv`/`inv`, `assume:` terms hypothesis-only
+(assumed past for `corr_r`, now for
+`corr_rnext`/`corr_io`, never asserted), initstate
+assumption mirroring the hypothesis subset.
+Soundness is simultaneous induction over a coverage
+checklist (every clause asserted in some slice,
+every assumed clause asserted in some slice),
+checked in `unknowns_c3_decomposed`
+(env-gated `RATCHET_FORMAL_DECOMP=1`); a too-small
+hypothesis FAILs spuriously, never unsoundly
+(ExecuteCL control without register hypothesis FAIL
+9.8 s). Slice refusals by name extended to empty/
+unknown/out-of-range multi-term and non-clause
+`assume:` terms; duplicate terms define one wire.
+Harness mutant wire is selectable
+(`RATCHET_FORMAL_UNK5_MUTANT_WIRE`) so each slice
+carries a negated-clause differential control. New
+script `sby_config_slang_abc` (`opt -full` + ABC
+AIG rewriting), measured on the prod slices below.
+
+**ExecuteCL any-two proven by decomposition**
+(opt-full, prove-4, 60 s/engine cap, load ~70;
+counted legs `unknowns_c3_decomposed`): datapath
+(result/regs-next slot, hypothesis registers+cur)
+bitwuzla PASS 5.2 s, boolector PASS 51.5 s, BMC-6
+PASS 7.9 s, mutant FAIL 2.8 s; control-b1
+(cur/countdown/flush/counters + control io/next)
+PASS 8.0/44.6 s, BMC-6 PASS, mutant FAIL;
+control-b2 (next-boundary registers) PASS 2.8/3.1 s,
+BMC-6 PASS, mutant FAIL; regs-rnext (register
+preservation from proven next-boundary
+correspondence, assumed) PASS 2.6/3.2 s, BMC-6 PASS,
+mutant FAIL. Coverage complete: corr_r 22,
+corr_rnext 40, corr_io 7 clauses asserted, every
+assumed clause asserted in another slice. Direct
+register-preservation slices without the rnext
+hypothesis are Unknown on every engine/script/depth
+tried; the rnext hypothesis is what closes it.
+
+**MultiplierCL stays Unknown, prod clauses the named
+hole.** Decomposed slices any-two proven: control
+(opt-full) PASS 9.1/9.2 s, BMC-6 PASS, mutant FAIL;
+io (lean-min, hypothesis datapath registers) PASS
+13.2/14.9 s, BMC-6 PASS, mutant FAIL; clmul
+(lean-min) PASS 31.2/33.7 s, BMC-6 Unknown at cap,
+mutant FAIL; clmulr (lean-min) PASS 23.1/28.7 s,
+BMC-6 Unknown, mutant FAIL. Coverage complete
+(corr_r 12, corr_rnext 13, corr_io 7). The remaining
+prod_hi/prod_lo slices (single-clause, hypothesis
+request slot) are Unknown at cap on bitwuzla,
+boolector, z3, cvc5, and yices under lean-min,
+opt-fast, opt-full, full slang, and abc scripts at
+depth 2 and 4 (depth-1 induction FAIL), BMC-6
+Unknown, mutant FAIL: 64-bit multiply equivalence
+is the wall, isolated to two clauses. No FAIL
+divergence anywhere.
+
+Coverage counts: proven 49, Unknown 3
+(MultiplierCL, SeqPlruCL, SetAssocLruCL), prove-only
+3, z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
+unrewritten.
+
+## Addendum 2026-12-26 (Multiplier prod decomposition lemma)
+
+MultiplierCL prod_hi/prod_lo, the named hole of the
+previous addendum, close by decomposition. The
+request-slot-only hypothesis
+(`corr_r[3|4]+assume:corr_r[7..11]+corr_rnext[3|4]`)
+is Unknown at the 60 s/engine cap on every
+engine/script/depth tried, and measured alternatives
+do not close it either: output bit-range sub-slices
+(16/32-bit ranges of each prod clause), smtbmc
+`--nopresat` (word-level bvmul retained), depth 2/3,
+and pono k-induction/IC3-bits over the BTOR2 miter
+(corr clauses Unknown; negated-clause mutant SAT, so
+the route is live, not masking). A chunked-product
+identity lemma (64-bit product = 32/16-bit partial
+products) is Unknown at cap on bitwuzla/z3/cvc5 as a
+standalone SMT query; a multiply-congruence lemma
+(equal operands => equal 128-bit product) is UNSAT
+instantly any-two as a standalone SMT query, and its
+assumption instance in the prod slices closes BMC-6
+but not prove at cap with the request-slot
+hypothesis.
+
+The decomposition lemma that closes the prod slices
+is the full correspondence hypothesis:
+`corr_r[3|4]+assume:corr_r+corr_rnext[3|4]`
+(lean-min script). The prod clause follows from full
+state correspondence, and every assumed `corr_r`
+clause is asserted in some slice of the decomposition
+(control 0,1,2,7,8,9,10,11; prod_hi 3; prod_lo 4;
+clmul 5; clmulr 6), so the simultaneous-induction
+composition and coverage checklist are unchanged in
+form; the checklist now expands `assume:corr_r` to
+all 12 clauses and verifies each is asserted
+somewhere. No lemma assumption is carried: with the
+full hypothesis the congruence-lemma instance is
+unnecessary (measured PASS with and without it), so
+the counted slices assume only correspondence clauses
+discharged by sibling slices. A too-small hypothesis
+still FAILs/Unknowns spuriously, never unsoundly.
+
+Counted legs (`unknowns_c3_decomposed`,
+`RATCHET_FORMAL_DECOMP=1`, prove-4, 60 s/engine cap,
+full run 654 s under parallel load): mul-prodlo
+bitwuzla PASS 12.7 s, boolector PASS 13.9 s, BMC-6
+PASS 13.7 s, negated-clause mutant FAIL 12.3 s;
+mul-prodhi bitwuzla PASS 13.2 s, boolector PASS
+15.8 s, BMC-6 PASS 16.4 s, mutant FAIL 14.0 s.
+All other ExecuteCL/MultiplierCL slices PASS any-two
+in the same run (clmul/clmulr BMC-6 Unknown at cap,
+mutant FAIL, as before); coverage complete
+(ExecuteCL corr_r 22/corr_rnext 40/corr_io 7,
+MultiplierCL corr_r 12/corr_rnext 13/corr_io 7).
+**MultiplierCL is any-two proven by decomposition.**
+No FAIL divergence anywhere.
+
+Coverage counts: proven 50, Unknown 2
+(SeqPlruCL, SetAssocLruCL), prove-only 3, z3-only 4,
+bitwuzla-only 0, harness-only 1, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+Original tables unrewritten.
+
+## Addendum 2026-12-26 (LRU decomposition)
+
+SeqPlruCL/SetAssocLruCL cone attack. The wall was
+elaboration, not the solver: the emitter's
+combinational phases (once/commit/reset, helper
+bodies inlined as decision trees) make `proc_mux`
+-- yosys AST and slang-internal alike -- consume
+the 60 s/engine cap before solving (SeqPlruCL
+miter frontend ~95 s, `proc_mux` ~60 s;
+SetAssocLruCL ~34 s frontend plus prep, induction
+Unknown at cap). `proc -nomux` leaves `$proc`
+cells sby prep refuses; `read_verilog -sv` is
+worse. New `refine::ssa_comb_sv`: DUT
+`always_comb` processes rewritten to SSA
+continuous assigns (fresh version per assignment,
+branch merges as muxes on the condition wire,
+partial assignments as concat/mask-insert over the
+previous version), then literal/single-use/dead
+versions inlined to a fixpoint and dead final temp
+assigns dropped (SeqPlruCL miter 2.75 MB -> SSA
+2.66 MB, SetAssocLruCL 4.21 MB -> 4.06 MB; kept
+versions ~5.2k SetAssocLruCL). Refused by name:
+unparsed combinational line, missing declared
+width, latch-risk variable. Assert-temp (`a_*`)
+assignments are dropped, so SSA text must not be
+used with `RATCHET_SV_ASSERT` defined (formal
+miter scripts never define it). New script
+`sby_config_slang_ssa` (`read_slang`, flatten,
+`opt_muxtree`, `opt_clean`; no `proc`/`memory`).
+Differential: `unknowns_c3_ssa_differential`
+(PipeValidCL full miter prove PASS bitwuzla+
+boolector under SSA text, negated-clause mutant
+FAIL, refusal names pinned).
+
+Second wall: asserting the strengthened invariant
+in every slice re-proves preservation inside each
+slice cone (SetAssocLruCL state slice induction
+Unknown at cap asserted, ~20 s solver assumed).
+New slice term `assume:inv`: invariant as
+induction hypothesis instead of asserted past
+wire, refused by name with no supplied invariant.
+Sound composed with the separately discharged
+invariant init + preservation proof
+(`unknowns_c3_unknown5_invariant_gate`,
+pair-required z3+bitwuzla for both LRU
+components); `auto_inv` remains asserted.
+
+**SeqPlruCL any-two proven by decomposition**
+(SSA text, muxtree script, prove-2, BMC-4, 60
+s/engine cap; counted legs
+`unknowns_c3_decomposed` prefix `seq-`): state0-3
+slices (assert state[i], hypothesis cur_state +
+slots -- update writes
+`plru_next(current_state, ...)`), cur slice
+(hypothesis state + access slot), slots slice
+(hypothesis state + cur; slot corr_r, slot
+corr_rnext, corr_io) -- all bitwuzla+boolector
+PASS 21.0-36.0 s, BMC-4 PASS 19.9-34.9 s,
+negated-clause mutant FAIL 20.6-38.2 s (load
+~14-24).
+Coverage complete: corr_r 12, corr_rnext 14,
+corr_io 6 asserted, every assumed clause asserted
+in another slice, invariant hypothesis discharged
+by the preservation gate.
+
+**SetAssocLruCL any-two proven by decomposition**
+(same script/depth/cap; counted legs prefix
+`set-`): state0/state1 slices (hypothesis slots),
+slots slice (hypothesis state; slot corr_r, slot
+corr_rnext, corr_io) -- all bitwuzla+boolector
+PASS 35.0-53.1 s, BMC-4 PASS 33.8-50.1 s, mutant
+FAIL 32.1-53.9 s (load ~6-25; legs are
+load-sensitive -- one boolector leg was Unknown
+at cap under load ~30 before short SSA version
+names cut frontend parse ~2.5 s). Coverage complete:
+corr_r 17, corr_rnext 21, corr_io 8. BMC-6 on the
+state slice is Unknown at cap under load
+(frontend+prep ~35 s fixed), hence BMC-4 for SSA
+slices; prove-2 basecase covers reset
+correspondence.
+
+Coverage counts: proven 52, Unknown 0, prove-only
+3, z3-only 4, bitwuzla-only 0, harness-only 1,
+miter-refused 0, SV-emission-refused 0,
+encode-refused 0; total 60. Original tables
+unrewritten.

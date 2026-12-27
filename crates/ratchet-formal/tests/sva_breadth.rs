@@ -182,19 +182,21 @@ fn breadth_surface_and_refusals() {
     assert!(matches!(props[4].prop, Prop::Within(..)));
     assert!(matches!(props[5].prop, Prop::FirstMatch(..)));
 
-    // Unbounded repetition refuses naming the bounded form.
+    // Unbounded non-consecutive refuses naming the
+    // bounded form; unbounded goto is liveness and
+    // parses (see sva_unbounded_goto.rs).
     for (text, needle) in [
-        (
-            "census(a); assert property (@(posedge clk) a[->2]);",
-            "[->n:bound]",
-        ),
         (
             "census(a); assert property (@(posedge clk) a[=2]);",
             "[=n:bound]",
         ),
+        (
+            "census(a); assert property (@(posedge clk) a[=2:$]);",
+            "[=n:bound]",
+        ),
     ] {
         let err = ratchet_derive::expand_sva(text.parse().unwrap())
-            .expect_err("unbounded repetition must refuse");
+            .expect_err("unbounded non-consecutive must refuse");
         assert!(err.to_string().contains(needle), "{err}");
     }
 

@@ -40,9 +40,22 @@
 //! (before the next occurrence), intersect needs a common
 //! end, throughout holds on every cycle of a match, within
 //! contains a match, first_match keeps only the earliest
-//! end. The bound is explicit: unbounded SVA repetition
-//! has no finite monitor window and refuses by name
-//! naming the bounded spelling.
+//! end. The bound is explicit for non-consecutive:
+ //! unbounded `[=n]` refuses by name naming the bounded
+ //! spelling. Unbounded goto `p[->n]` / `p[->n:$]`
+ //! (2026-12-26, combinator `goto_unbounded(p, n)`) is
+ //! liveness: the match ends at the n-th occurrence
+ //! whenever it comes, so there is no finite monitor
+ //! window -- the evaluator is three-valued (true once
+ //! the n-th occurrence is seen, undecided before, never
+ //! false finitely), monitor/SMT compilation refuses by
+ //! name, and discharge is ranking
+ //! (`crate::ltl::prove_goto_ranked`) or native SVA
+ //! emission spelling `[->n]` natively. Sequence
+ //! operators that need a bounded match end
+ //! (`intersect`/`throughout`/`within`/`first_match`/
+ //! `.triggered`) refuse an unbounded-goto operand by
+ //! name.
 //! SVA tail (2026-12-26): `$isunknown(leaf)` (combinator
 //! `isunknown(leaf)`) and sequence `.triggered`
 //! (combinator `triggered(seq)`, IEEE 1800 16.13.6: true
@@ -60,8 +73,9 @@
 //! them by name; liveness/unbounded operands refuse by
 //! name (no match end). `.matched` is not in the
 //! fragment and refuses by name.
-//! Refused loudly: unbounded delay ranges/repetition and
-//! unknown combinators are parse errors, never dropped.
+//! Refused loudly: unbounded delay ranges, unbounded
+//! non-consecutive repetition, and unknown combinators
+//! are parse errors, never dropped.
 //!
 //! Leaves are census-validated when a property is bound to a
 //! transition system (and at macro time by the attribute
@@ -275,6 +289,11 @@ pub enum Prop {
     /// ends at the count-th cycle where p holds, within
     /// `bound` cycles of the attempt.
     Goto(Box<Prop>, u32, u32),
+    /// Unbounded goto repetition `p[->count]` (also
+    /// spelled `p[->count:$]`): match ends at the
+    /// count-th cycle where p holds, with no bound.
+    /// Liveness -- no finite decision window.
+    GotoUnbounded(Box<Prop>, u32),
     /// Bounded non-consecutive repetition
     /// `p[=count:bound]`: match may end at or after the
     /// count-th p cycle (before any further p), within
@@ -360,6 +379,7 @@ impl Prop {
             | Prop::StrongAlways(p)
             | Prop::Past(p)
             | Prop::Goto(p, ..)
+            | Prop::GotoUnbounded(p, ..)
             | Prop::NonConsecutive(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p) => p.leaves(out),
@@ -403,7 +423,8 @@ impl Prop {
             | Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
-            | Prop::WeakUntil(..) => None,
+            | Prop::WeakUntil(..)
+            | Prop::GotoUnbounded(..) => None,
             Prop::Past(p) => p.window(),
             Prop::Goto(p, _, bound) | Prop::NonConsecutive(p, _, bound) => {
                 p.window().map(|w| w + bound)
@@ -435,7 +456,9 @@ impl Prop {
                 | Prop::FirstMatch(inner)
                 | Prop::Triggered(inner) => seq_ok(inner),
                 Prop::Until(a, b, _) => seq_ok(a) && seq_ok(b),
-                Prop::Goto(inner, ..) | Prop::NonConsecutive(inner, ..) => seq_ok(inner),
+                Prop::Goto(inner, ..)
+                | Prop::GotoUnbounded(inner, ..)
+                | Prop::NonConsecutive(inner, ..) => seq_ok(inner),
                 Prop::Intersect(a, b) | Prop::Within(a, b) => seq_ok(a) && seq_ok(b),
                 Prop::Throughout(e, seq) => {
                     e.window() == Some(0) && !e.is_liveness() && seq_ok(seq)
@@ -469,6 +492,26 @@ impl Prop {
                     return Some(format!(
                         "{kind} operand is not a bounded sequence (named refusal)"
                     ));
+                }
+                p.breadth_error()
+            }
+            Prop::GotoUnbounded(p, count) => {
+                if *count == 0 {
+                    return Some(
+                        "unbounded goto [->n] repetition count 0 (named refusal; count >= 1)"
+                            .into(),
+                    );
+                }
+                if *count > 64 {
+                    return Some(format!(
+                        "unbounded goto [->n] count {count} exceeds the named cap 64 (refused by name)"
+                    ));
+                }
+                if p.is_liveness() || p.window().is_none() || !seq_ok(p) {
+                    return Some(
+                        "unbounded goto [->n] operand is not a bounded sequence (named refusal)"
+                            .into(),
+                    );
                 }
                 p.breadth_error()
             }
@@ -550,7 +593,8 @@ impl Prop {
             Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
             | Prop::StrongUntil(..)
-            | Prop::WeakUntil(..) => true,
+            | Prop::WeakUntil(..)
+            | Prop::GotoUnbounded(..) => true,
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
             | Prop::Next(p)
@@ -773,6 +817,7 @@ impl Prop {
                 None // a held to trace end; forever unconfirmed
             }
             Prop::Goto(..)
+            | Prop::GotoUnbounded(..)
             | Prop::NonConsecutive(..)
             | Prop::Intersect(..)
             | Prop::Throughout(..)
@@ -967,6 +1012,35 @@ impl Prop {
                 if unknown {
                     undecided = true;
                 }
+                (ends, undecided)
+            }
+            Prop::GotoUnbounded(p, count) => {
+                // Scan to trace end: the match ends at
+                // the count-th occurrence whenever it
+                // comes. No end yet is undecided, never
+                // decided-false (liveness). An undecided
+                // operand cycle before the count-th known
+                // occurrence makes the end undecided,
+                // mirroring bounded goto.
+                let mut ends = BTreeSet::new();
+                let mut seen = 0u32;
+                let mut unknown = false;
+                for tt in t..rows.len() {
+                    match p.eval(rows, tt) {
+                        Some(true) => {
+                            seen += 1;
+                            if seen == *count {
+                                if !unknown {
+                                    ends.insert(tt);
+                                }
+                                break;
+                            }
+                        }
+                        Some(false) => {}
+                        None => unknown = true,
+                    }
+                }
+                let undecided = ends.is_empty() || unknown;
                 (ends, undecided)
             }
             Prop::Intersect(a, b) => {
@@ -1238,6 +1312,16 @@ impl Prop {
                     count_eq(p, rows, start, end + 1, *count)
                 }
             }
+            Prop::GotoUnbounded(p, count) => {
+                if end < start {
+                    Some(false)
+                } else {
+                    and3(&[
+                        p.eval(rows, end),
+                        count_eq(p, rows, start, end, count - 1),
+                    ])
+                }
+            }
             Prop::Intersect(a, b) => and3(&[
                 a.match_end_decided(rows, start, end),
                 b.match_end_decided(rows, start, end),
@@ -1499,6 +1583,23 @@ impl Prop {
                         Expr::eq(sum, Expr::int(*count as i128 - 1)),
                     ])
                 }
+            }
+            Prop::GotoUnbounded(p, count) => {
+                // A fixed match end is finite even though
+                // the window is not: p at the end and
+                // count-1 occurrences before it.
+                let mut sum = Expr::int(0);
+                for j in 0..offset {
+                    let occ = p.compile_inner(ts, t + j as usize, depth)?;
+                    sum = Expr::add(
+                        sum,
+                        Expr::ite(occ, Expr::int(1), Expr::int(0)),
+                    );
+                }
+                Expr::and(vec![
+                    p.compile_inner(ts, t + offset as usize, depth)?,
+                    Expr::eq(sum, Expr::int(*count as i128 - 1)),
+                ])
             }
             Prop::NonConsecutive(p, count, bound) => {
                 if offset > *bound {
@@ -1913,6 +2014,15 @@ impl Prop {
                         .to_string(),
                 )
             }
+            Prop::GotoUnbounded(..) => {
+                if let Some(e) = self.breadth_error() {
+                    return Err(e);
+                }
+                return Err(
+                    "unbounded goto [->n] is liveness with no finite monitor/SMT window (refused by name; discharge by ranking function prove_goto_ranked in crate::ltl or native SVA emission to an external formal tool)"
+                        .to_string(),
+                );
+            }
             Prop::Goto(..)
             | Prop::NonConsecutive(..)
             | Prop::Intersect(..)
@@ -2230,6 +2340,13 @@ fn parse_prop_inner(
                     } else {
                         Prop::NonConsecutive(p, count, bound)
                     };
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "goto_unbounded" => {
+                    let prop = Prop::GotoUnbounded(prop_arg(0)?, int_arg(1)?);
                     match prop.breadth_error() {
                         Some(e) => Err(e),
                         None => Ok(prop),
