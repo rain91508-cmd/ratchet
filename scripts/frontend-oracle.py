@@ -110,8 +110,10 @@ def main():
         inc_out = tmp / "inc"
         env_inc = dict(os.environ)
         env_inc.pop("RATCHET_FRONTEND_NO_PARSE_CACHE", None)
+        env_inc.pop("RATCHET_FRONTEND_NO_EXPAND_CACHE", None)
         env_clean = dict(os.environ)
         env_clean["RATCHET_FRONTEND_NO_PARSE_CACHE"] = "1"
+        env_clean["RATCHET_FRONTEND_NO_EXPAND_CACHE"] = "1"
 
         for step in range(args.steps + 1):
             if step > 0:
