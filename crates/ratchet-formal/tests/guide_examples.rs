@@ -313,3 +313,22 @@ impl CounterCL {
     assert_eq!(encoded.probe_leaves, vec!["count_probe"]);
     assert!(encoded.ts.leaves.contains_key("count_probe"));
 }
+
+#[test]
+fn guide_followed_by_examples() {
+    let followed = ratchet::sva! {
+        census(req, grant, busy, done);
+        f1: assert property (@(posedge clk) req ##1 grant #-# busy);
+        f2: assert property (@(posedge clk) req #=# grant);
+        f3: cover property (@(posedge clk) req |-> grant #-# busy |-> done);
+    };
+    assert_eq!(followed.len(), 3);
+    assert!(matches!(
+        followed[0].prop,
+        ratchet_formal::prop::Prop::FollowedBy(true, ..)
+    ));
+    assert!(matches!(
+        followed[1].prop,
+        ratchet_formal::prop::Prop::FollowedBy(false, ..)
+    ));
+}

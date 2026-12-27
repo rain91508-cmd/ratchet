@@ -13,6 +13,37 @@ pub fn set_enum_paths(paths: FastMap<String, String>) {
     ENUM_PATHS.with(|p| *p.borrow_mut() = paths);
 }
 
+/// LayoutPlan::build with a resident-session memo keyed by
+/// (header_hash, instantiation_hash): a body-only edit
+/// reuses the plan. The enum-paths side effect of build
+/// is replayed on a hit.
+pub fn build_memo(model: &Model) -> LayoutPlan {
+    if crate::resident::enabled() {
+        thread_local! {
+            static MEMO: RefCell<Option<(u64, u64, LayoutPlan)>> = const { RefCell::new(None) };
+        }
+        let key = (model.header_hash, model.instantiation_hash());
+        let hit = MEMO.with(|m| {
+            m.borrow()
+                .as_ref()
+                .filter(|(h, i, _)| (*h, *i) == key)
+                .map(|(_, _, plan)| plan.clone())
+        });
+        if let Some(plan) = hit {
+            let mut epaths: FastMap<String, String> = FastMap::default();
+            for ed in model.enums.values() {
+                epaths.insert(ed.name.clone(), ed.rust_path.clone());
+            }
+            set_enum_paths(epaths);
+            return plan;
+        }
+        let plan = LayoutPlan::build(model);
+        MEMO.with(|m| *m.borrow_mut() = Some((key.0, key.1, plan.clone())));
+        return plan;
+    }
+    LayoutPlan::build(model)
+}
+
 fn enum_rust_path(name: &str) -> String {
     ENUM_PATHS.with(|p| p.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
 }

@@ -28,10 +28,16 @@ fn push_tokens(out: &mut String, ts: &TokenStream) {
 }
 
 fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
-    if std::fs::read_to_string(path).map(|old| old == content).unwrap_or(false) {
+    if crate::resident::written_matches(path, content) {
         return Ok(());
     }
-    std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+    if std::fs::read_to_string(path).map(|old| old == content).unwrap_or(false) {
+        crate::resident::note_written(path, content);
+        return Ok(());
+    }
+    std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::resident::note_written(path, content);
+    Ok(())
 }
 
 /// Quote one path for a GNU ld / LLD response file: whitespace
@@ -674,10 +680,33 @@ fn module_cache_path(cache_dir: &Path, path: &[String]) -> std::path::PathBuf {
         .join(format!("v{STUB_MODULE_CACHE_VERSION}_{name}.txt"))
 }
 
+thread_local! {
+    /// Resident module-text memo, same (path, key) identity
+    /// as the disk module cache.
+    static MODULE_MEMO: std::cell::RefCell<FastMap<(std::path::PathBuf, u64), std::rc::Rc<str>>> =
+        std::cell::RefCell::new(FastMap::default());
+}
+
 fn read_module_cache(path: &Path, key: u64) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    if crate::resident::enabled() {
+        let hit = MODULE_MEMO.with(|m| {
+            m.borrow()
+                .get(&(path.to_path_buf(), key))
+                .map(|t| t.to_string())
+        });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
     let (first, rest) = text.split_once('\n')?;
     if first == format!("// key {key:016x}") {
+        if crate::resident::enabled() {
+            MODULE_MEMO.with(|m| {
+                m.borrow_mut()
+                    .insert((path.to_path_buf(), key), std::rc::Rc::from(rest));
+            });
+        }
         Some(rest.to_string())
     } else {
         None
@@ -689,7 +718,14 @@ fn write_module_cache(path: &Path, key: u64, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
     let content = format!("// key {key:016x}\n{text}");
-    write_if_changed(path, &content)
+    write_if_changed(path, &content)?;
+    if crate::resident::enabled() {
+        MODULE_MEMO.with(|m| {
+            m.borrow_mut()
+                .insert((path.to_path_buf(), key), std::rc::Rc::from(text));
+        });
+    }
+    Ok(())
 }
 
 /// Derive-expansion cache: ratchet-derive expanders are pure
@@ -747,14 +783,42 @@ fn expand_cache_dir(cache_dir: &Path) -> Option<std::path::PathBuf> {
     Some(cache_dir.join("expand"))
 }
 
+thread_local! {
+    /// Resident expand-cache map, keyed by cache dir.
+    /// Ownership moves out on load, back on save.
+    static RESIDENT_EXPAND: std::cell::RefCell<Option<(Option<std::path::PathBuf>, FastMap<u64, String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl ExpandCache {
     fn load(cache_dir: &Path) -> Self {
         let dir = expand_cache_dir(cache_dir);
+        if crate::resident::enabled() {
+            let hit = RESIDENT_EXPAND.with(|m| {
+                let mut slot = m.borrow_mut();
+                if slot.as_ref().map(|(d, _)| d) == Some(&dir) {
+                    slot.take().map(|(_, map)| map)
+                } else {
+                    None
+                }
+            });
+            if let Some(map) = hit {
+                return ExpandCache { dir, map, dirty: false, hits: 0, misses: 0 };
+            }
+        }
         let map = dir
             .as_ref()
             .and_then(|d| Self::read_file(&d.join("expand_cache.bin")))
             .unwrap_or_default();
         ExpandCache { dir, map, dirty: false, hits: 0, misses: 0 }
+    }
+
+    fn resident_stash(&mut self) {
+        if crate::resident::enabled() {
+            let map = std::mem::take(&mut self.map);
+            let dir = self.dir.clone();
+            RESIDENT_EXPAND.with(|m| *m.borrow_mut() = Some((dir, map)));
+        }
     }
 
     fn read_file(path: &Path) -> Option<FastMap<u64, String>> {
@@ -903,7 +967,7 @@ fn frontend_version() -> String {
 
 
 fn file_hash(path: &Path) -> Option<u64> {
-    std::fs::read(path).ok().map(|b| crate::hash::fast_hash(&b))
+    crate::resident::file_hash(path)
 }
 
 fn canonical_string(path: &Path) -> String {
@@ -3894,6 +3958,7 @@ pub fn emit_stub(
         eprintln!("timing expand cache: {} hits, {} misses", ec.hits, ec.misses);
     }
     ec.save();
+    ec.resident_stash();
     Ok(out)
 }
 
@@ -7075,30 +7140,57 @@ fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>
     }
 }
 
-/// Per-crate split-render cache: final crate text + deps,
-/// keyed by everything the render consumed. A shim edit
-/// re-renders only the edited module's group and the
-/// layout/wrap chunks referencing it; every other crate
-/// text is read back instead of re-scanned/rewritten.
+// Per-crate split-render cache: final crate text + deps,
+// keyed by everything the render consumed. A shim edit
+// re-renders only the edited module's group and the
+// layout/wrap chunks referencing it; every other crate
+// text is read back instead of re-scanned/rewritten.
+thread_local! {
+    /// Resident split-crate memo, same (path, key) identity
+    /// as the disk split-crate cache.
+    static SPLIT_MEMO: std::cell::RefCell<
+        FastMap<(std::path::PathBuf, u64), (std::rc::Rc<str>, std::collections::BTreeSet<String>)>,
+    > = std::cell::RefCell::new(FastMap::default());
+}
+
 fn split_crate_cache_read(
     cache_dir: &Path,
     name: &str,
     key: u64,
 ) -> Option<(String, std::collections::BTreeSet<String>)> {
     let path = cache_dir.join("split_crates").join(format!("{name}.txt"));
-    let text = std::fs::read_to_string(path).ok()?;
+    if crate::resident::enabled() {
+        let hit = SPLIT_MEMO.with(|m| {
+            m.borrow()
+                .get(&(path.clone(), key))
+                .map(|(t, d)| (t.to_string(), d.clone()))
+        });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
     let mut lines = text.splitn(3, '\n');
     if lines.next()? != format!("// key {key:016x}") {
         return None;
     }
     let deps_line = lines.next()?;
-    let deps = deps_line
+    let deps: std::collections::BTreeSet<String> = deps_line
         .strip_prefix("// deps ")?
         .split(',')
         .filter(|d| !d.is_empty())
         .map(|d| d.to_string())
         .collect();
-    Some((lines.next()?.to_string(), deps))
+    let text = lines.next()?.to_string();
+    if crate::resident::enabled() {
+        SPLIT_MEMO.with(|m| {
+            m.borrow_mut().insert(
+                (path, key),
+                (std::rc::Rc::from(text.as_str()), deps.clone()),
+            );
+        });
+    }
+    Some((text, deps))
 }
 
 fn split_crate_cache_write(
@@ -7115,6 +7207,14 @@ fn split_crate_cache_write(
             deps.iter().cloned().collect::<Vec<_>>().join(",")
         );
         let _ = write_if_changed(&dir.join(format!("{name}.txt")), &content);
+    }
+    if crate::resident::enabled() {
+        SPLIT_MEMO.with(|m| {
+            m.borrow_mut().insert(
+                (dir.join(format!("{name}.txt")), key),
+                (std::rc::Rc::from(text), deps.clone()),
+            );
+        });
     }
 }
 
@@ -7270,11 +7370,29 @@ fn emit_split_crates(
     // Node dependency cache: deps are a pure function of the
     // node text + node set; a shim edit rescans one node.
     let deps_cache_path = cache_dir.join("split_deps.json");
+    thread_local! {
+        static DEPS_MEMO: std::cell::RefCell<Option<(std::path::PathBuf, std::collections::HashMap<String, Vec<String>>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
     let mut deps_cache: std::collections::HashMap<String, Vec<String>> =
-        std::fs::read_to_string(&deps_cache_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        if crate::resident::enabled() {
+            DEPS_MEMO.with(|m| {
+                let mut slot = m.borrow_mut();
+                if slot.as_ref().map(|(p, _)| p.as_path()) == Some(deps_cache_path.as_path()) {
+                    slot.take().map(|(_, c)| c)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            std::fs::read_to_string(&deps_cache_path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default()
+        });
     let mut deps_cache_dirty = false;
     let mut ctx = SplitCtx {
         nodes: nodes.iter().cloned().collect(),
@@ -7351,6 +7469,11 @@ fn emit_split_crates(
         if let Ok(json) = serde_json::to_string(&deps_cache) {
             let _ = write_if_changed(&deps_cache_path, &json);
         }
+    }
+    if crate::resident::enabled() {
+        DEPS_MEMO.with(|m| {
+            *m.borrow_mut() = Some((deps_cache_path.clone(), deps_cache));
+        });
     }
     if timing {
         eprintln!("timing stub split deps: {:.3}s", t_deps.elapsed().as_secs_f64());
@@ -8019,6 +8142,7 @@ fn emit_split_crates(
         eprintln!("timing expand cache: {} hits, {} misses", ec.hits, ec.misses);
     }
     ec.save();
+    ec.resident_stash();
     Ok((crates, main))
 }
 
@@ -8052,7 +8176,7 @@ fn emit_crate_with(
         eprintln!("timing parse: {:.3}s", t0.elapsed().as_secs_f64());
     }
     let t1 = Instant::now();
-    let layouts = LayoutPlan::build(&model);
+    let layouts = crate::layouts::build_memo(&model);
     if timing {
         eprintln!("timing layouts: {:.3}s", t1.elapsed().as_secs_f64());
     }

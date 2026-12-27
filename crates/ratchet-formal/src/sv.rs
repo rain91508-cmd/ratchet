@@ -1318,6 +1318,7 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Iff(a, b)
         | Prop::Overlap(a, b)
         | Prop::NonOverlap(a, b)
+        | Prop::FollowedBy(_, a, b)
         | Prop::DisableIf(a, b)
         | Prop::Abort(_, a, b)
         | Prop::Intersect(a, b)
@@ -2132,6 +2133,36 @@ pub fn emit_monitor(
                         prop_expr(b, d + shift, by_leaf, leaf_at)?
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Some match end with p holding there
+                // (existential dual of implication).
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                if a.admits_empty() {
+                    return Err(format!(
+                        "monitor: followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                    ));
+                }
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "monitor: followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })? as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    terms.push(format!(
+                        "({} && {})",
+                        seq_end_expr(a, d, d + o, by_leaf, leaf_at)?,
+                        prop_expr(b, d + o + shift, by_leaf, leaf_at)?
+                    ));
+                }
+                format!("({})", terms.join(" || "))
             }
             Prop::Implies(a, b) => format!(
                 "(!{} || {})",
@@ -3230,6 +3261,32 @@ pub fn emit_monitor(
                         bool_and(vec![at, bf]),
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Existential dual of the implication pair.
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "monitor: followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })? as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for o in 0..=w {
+                    let (et, ef) =
+                        seq_end_pair(a, d, d + o, horizon, by_leaf, leaf_at)?;
+                    let (bt, bf) =
+                        prop_pair(b, d + o + shift, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(bool_and(vec![et, bt]));
+                    false_terms.push(bool_or(vec![ef, bf]));
+                }
+                (bool_or(true_terms), bool_and(false_terms))
             }
             Prop::Implies(a, b) => {
                 let (at, af) = prop_pair(a, d, horizon, by_leaf, leaf_at)?;
@@ -5111,6 +5168,34 @@ fn sva_deciding_pair_formula(
                 )
             }
         }
+        Prop::FollowedBy(overlap, a, b) => {
+            // Existential dual of the implication pair
+            // above, as a deciding-cycle formula.
+            let shift = if *overlap { 0 } else { 1 };
+            let w = a.window().ok_or_else(|| {
+                "native SVA: followed-by sequence is liveness with no deciding-cycle expansion (refused by name)"
+                    .to_string()
+            })? as i64;
+            let mut true_terms = Vec::new();
+            let mut false_terms = Vec::new();
+            for o in 0..=w {
+                let end_f =
+                    sva_seq_end_formula(a, d, d + o, window, by_leaf, kind)?;
+                let (bt, bf) = sva_deciding_pair_formula(
+                    b,
+                    d + o + shift,
+                    window,
+                    by_leaf,
+                    kind,
+                )?;
+                true_terms.push(format!("({end_f} && {bt})"));
+                false_terms.push(format!("(!{end_f} || {bf})"));
+            }
+            (
+                format!("({})", true_terms.join(" || ")),
+                format!("({})", false_terms.join(" && ")),
+            )
+        }
         Prop::Past(p) => {
             sva_deciding_pair_formula(p, d - 1, window, by_leaf, kind)?
         }
@@ -5356,6 +5441,55 @@ fn sva_translate(
                         fa.text(),
                         fb.text()
                     ))
+                }
+            }
+        }
+        Prop::FollowedBy(overlap, a, b) => {
+            let shift = if *overlap { 0 } else { 1 };
+            let op = if *overlap { "#-#" } else { "#=#" };
+            if a.admits_empty() {
+                return Err(format!(
+                    "native SVA: followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                ));
+            }
+            match (a.window(), b.window()) {
+                (Some(aw), Some(bw)) => {
+                    // Bounded sequence + bounded property:
+                    // deciding-cycle expansion, exact at
+                    // attempt+aw+shift+bw, like bounded
+                    // sequence implication (native spelling
+                    // would decide at the match end, and
+                    // Verilator 5.055 rejects a sequence
+                    // antecedent of followed-by, checked).
+                    let w = aw as i64 + shift + bw as i64;
+                    if w > 128 {
+                        return Err(format!(
+                            "native SVA: followed-by {op} window {w} exceeds the named expansion cap 128 (refused by name)"
+                        ));
+                    }
+                    let (true_f, _false_f) =
+                        sva_deciding_pair_formula(prop, 0, w, by_leaf, kind)?;
+                    if w == 0 {
+                        SvaForm::Bool(true_f)
+                    } else {
+                        SvaForm::Prop(format!("(##{w} {true_f})"))
+                    }
+                }
+                _ => {
+                    // Liveness sequence or property: native
+                    // followed-by spelling of the sequence,
+                    // property as-is.
+                    match sva_translate_seq(a, by_leaf)? {
+                        Some(x) => {
+                            let fb = sva_translate(b, by_leaf, kind)?;
+                            SvaForm::Prop(format!("({x} {op} {})", fb.text()))
+                        }
+                        None => {
+                            return Err(format!(
+                                "native SVA: followed-by {op} sequence has no native sequence spelling (bounded goto/intersect/throughout/within/first_match or [*0:hi] repetition operand; named refusal -- evaluator/SMT/monitor are exact for bounded sequences)"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -5910,6 +6044,7 @@ pub fn emit_native_sva(
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -6045,6 +6180,16 @@ pub fn emit_native_sva(
                     && a.window().is_some()
                     && a.window() != Some(0)
                     && b.window().is_some())
+                    || contains_deciding_expansion(a, by_leaf)
+                    || contains_deciding_expansion(b, by_leaf)
+            }
+            Prop::FollowedBy(_, a, b) => {
+                // Bounded sequence + bounded property
+                // expands to the deciding cycle (boolean
+                // sequence included: the expansion is
+                // ##window, pending past the logical
+                // decision for the non-overlap form).
+                (a.window().is_some() && b.window().is_some())
                     || contains_deciding_expansion(a, by_leaf)
                     || contains_deciding_expansion(b, by_leaf)
             }

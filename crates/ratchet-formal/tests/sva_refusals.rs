@@ -190,6 +190,8 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) req[*N]);",
             "constant-expression/parameter bound",
         ),
+        // Followed-by landed 2026-12-27; malformed
+        // forms refuse by name.
         (
             "parameter [7:0] LAT = 2; assert property (@(posedge clk) req);",
             "packed-dimension parameter declaration",
@@ -199,12 +201,24 @@ fn sva_missing_constructs_refuse_by_name() {
             "division by zero in a constant-expression bound",
         ),
         (
-            "assert property (@(posedge clk) req #-# grant);",
-            "#-# followed-by",
+            "assert property (@(posedge clk) #-# grant);",
+            "followed-by #-# without a left sequence",
         ),
         (
-            "assert property (@(posedge clk) req #=# grant);",
-            "#=# followed-by",
+            "assert property (@(posedge clk) (req |-> grant) #-# busy);",
+            "followed-by #-# left operand is not a sequence",
+        ),
+        (
+            "assert property (@(posedge clk) (req implies grant) #=# busy);",
+            "followed-by #=# left operand is not a sequence",
+        ),
+        (
+            "cover sequence (@(posedge clk) req #-# grant);",
+            "cover sequence operand is a property form (#-# followed-by",
+        ),
+        (
+            "assert (req #-# grant);",
+            "temporal #-# followed-by in immediate",
         ),
         // Abort / strength / ranged landed 2026-12-27;
         // IEEE-illegal and malformed forms refuse.
@@ -417,6 +431,10 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) req -> grant);",
         "assert property (@(posedge clk) req |-> grant);",
         "assert property (@(posedge clk) req |=> grant);",
+        "assert property (@(posedge clk) req #-# grant);",
+        "assert property (@(posedge clk) req #=# grant);",
+        "assert property (@(posedge clk) req ##1 grant #-# busy);",
+        "cover property (@(posedge clk) req |-> grant #-# busy |-> done);",
         "assert property (@(posedge clk) req ##1 grant);",
         // Const-expr / parameter bounds landed 2026-12-27.
         "assert property (@(posedge clk) req ##(1+1) grant);",
