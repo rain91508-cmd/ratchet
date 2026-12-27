@@ -162,6 +162,14 @@ pub enum PropExpr {
     /// resizes). Bool leaf counts 0/1; Int-sorted leaves
     /// refuse by name in SMT compilation (no width).
     CountOnes(String),
+    /// `$past(expr, n)`: arithmetic expression sampled
+    /// n cycles before the evaluation cycle. This is
+    /// the lowering of a sequence/property local
+    /// variable captured at a fixed offset (match item
+    /// `(seq, x = expr)`) and used a fixed number of
+    /// cycles later; the sva! surface spells the
+    /// capture, never this node directly.
+    Past(Box<PropExpr>, u32),
 }
 
 impl PropExpr {
@@ -175,6 +183,7 @@ impl PropExpr {
             PropExpr::CountOnes(name) => {
                 out.insert(name.clone());
             }
+            PropExpr::Past(e, _) => e.leaves(out),
             PropExpr::Bin(_, a, b) => {
                 a.leaves(out);
                 b.leaves(out);
@@ -217,6 +226,9 @@ impl PropExpr {
                 let v = *row.get(name)?;
                 Some(Self::wrap(v.count_ones() as i128, ctx))
             }
+            // History needs the trace; eval_hist handles
+            // it. A bare row has no past: undecided.
+            PropExpr::Past(_, _) => None,
             PropExpr::Bin(op, a, b) => {
                 let x = a.eval(row, ctx)?;
                 let y = b.eval(row, ctx)?;
@@ -240,6 +252,65 @@ impl PropExpr {
                 };
                 Some(Self::wrap(v, ctx))
             }
+        }
+    }
+}
+
+impl PropExpr {
+    /// Concrete evaluation with trace history at cycle
+    /// t: `Past(e, n)` evaluates e at t-n (undecided
+    /// before the trace start, like `$past`).
+    pub fn eval_hist(
+        &self,
+        rows: &[BTreeMap<String, u128>],
+        t: usize,
+        ctx: Option<(bool, u32)>,
+    ) -> Option<i128> {
+        match self {
+            PropExpr::Past(e, n) => {
+                let back = t.checked_sub(*n as usize)?;
+                e.eval_hist(rows, back, ctx)
+            }
+            PropExpr::Neg(e) => Some(Self::wrap(
+                -e.eval_hist(rows, t, ctx)?,
+                ctx,
+            )),
+            PropExpr::Typed(e, signed, w) => {
+                e.eval_hist(rows, t, Some((*signed, *w)))
+            }
+            PropExpr::Bin(op, a, b) => {
+                let x = a.eval_hist(rows, t, ctx)?;
+                let y = b.eval_hist(rows, t, ctx)?;
+                let v = match *op {
+                    "+" => x.wrapping_add(y),
+                    "-" => x.wrapping_sub(y),
+                    "*" => x.wrapping_mul(y),
+                    "/" => {
+                        if y == 0 {
+                            return None;
+                        }
+                        x.wrapping_div(y)
+                    }
+                    "%" => {
+                        if y == 0 {
+                            return None;
+                        }
+                        x.wrapping_rem(y)
+                    }
+                    _ => unreachable!(),
+                };
+                Some(Self::wrap(v, ctx))
+            }
+            _ => self.eval(rows.get(t)?, ctx),
+        }
+    }
+    /// Deepest `$past` offset in the expression.
+    pub fn past_depth(&self) -> u32 {
+        match self {
+            PropExpr::Past(e, n) => n + e.past_depth(),
+            PropExpr::Neg(e) | PropExpr::Typed(e, ..) => e.past_depth(),
+            PropExpr::Bin(_, a, b) => a.past_depth().max(b.past_depth()),
+            _ => 0,
         }
     }
 }
@@ -1070,7 +1141,7 @@ impl Prop {
                         PropExpr::Bin(op, a, b) => {
                             matches!(*op, "/" | "%") || has_div(a) || has_div(b)
                         }
-                        PropExpr::Neg(x) | PropExpr::Typed(x, ..) => has_div(x),
+                        PropExpr::Neg(x) | PropExpr::Typed(x, ..) | PropExpr::Past(x, _) => has_div(x),
                         _ => false,
                     }
                 }
@@ -1300,9 +1371,8 @@ impl Prop {
                 })
             }
             Prop::ArithCmp { lhs, op, rhs } => {
-                let row = rows.get(t)?;
-                let x = lhs.eval(row, None)?;
-                let y = rhs.eval(row, None)?;
+                let x = lhs.eval_hist(rows, t, None)?;
+                let y = rhs.eval_hist(rows, t, None)?;
                 Some(match *op {
                     "==" => x == y,
                     "!=" => x != y,
@@ -1623,14 +1693,13 @@ impl Prop {
                 if self.breadth_error().is_some() {
                     return None;
                 }
-                let row = rows.get(t)?;
-                let scrutinee = e.eval(row, None);
+                let scrutinee = e.eval_hist(rows, t, None);
                 let mut possible: Vec<Option<bool>> = Vec::new();
                 let mut matched = false;
                 for (values, p) in items {
                     let mut item_match = Some(false);
                     for v in values {
-                        match (scrutinee, v.eval(row, None)) {
+                        match (scrutinee, v.eval_hist(rows, t, None)) {
                             (Some(x), Some(y)) if x == y => {
                                 item_match = Some(true);
                                 break;
@@ -4699,6 +4768,14 @@ impl Prop {
                     };
                     Ok((sum, ctx.or(Some((false, rw)))))
                 }
+                PropExpr::Past(inner, n) => {
+                    let back = t.checked_sub(*n as usize).ok_or_else(|| {
+                        format!(
+                            "$past(expr, {n}) at attempt cycle {t} has no history (named refusal)"
+                        )
+                    })?;
+                    compile_arith(inner, ts, back, ctx)
+                }
                 PropExpr::Bin(op, a, b) => {
                     let (x, cx) = compile_arith(a, ts, t, ctx)?;
                     let (y, cy) = compile_arith(b, ts, t, ctx)?;
@@ -6128,6 +6205,26 @@ fn parse_prop_expr(
                 }
                 _ => return Err("call form in property arithmetic".to_string()),
             };
+            if fname == "__ratchet_past" {
+                // Lowering of a local-variable capture
+                // (see PropExpr::Past); not a user
+                // surface.
+                if c.args.len() != 2 {
+                    return Err(
+                        "__ratchet_past(expr, n) takes 2 arguments (named refusal)"
+                            .to_string(),
+                    );
+                }
+                let n = const_int(&c.args[1])?;
+                if !(0..=128).contains(&n) {
+                    return Err(format!(
+                        "$past(expr, {n}) depth outside 0..=128 (named refusal)"
+                    ));
+                }
+                let inner =
+                    parse_prop_expr(&c.args[0], specs, spec_stack, guards)?;
+                return Ok(PropExpr::Past(Box::new(inner), n as u32));
+            }
             if fname == "countones" {
                 if c.args.len() != 1 {
                     return Err(format!(

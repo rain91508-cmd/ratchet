@@ -302,13 +302,59 @@ let ops = ratchet::sva! {
 };
 ```
 
+Sequence/property ports, instances, local variables,
+and match items (IEEE 1800 16.12/16.13):
+`sequence name(formals); [locals] body; endsequence`
+and `property name(formals); [locals] body;
+endproperty` at sva! block level, instantiated as
+`name(actuals)`, `name(.formal(actual))`, or bare
+`name` when every formal has a default. Formals are
+`sequence s`, `property p`, typed data (`int bound`),
+or untyped, each with an optional `= default` actual;
+an empty positional actual also takes the default.
+Expansion is formal substitution (compound actuals
+parenthesized) followed by the ordinary parse, so the
+AST is identical to the inline spelling on every route
+(evaluator/SMT/monitor/native); a data default can
+spell a delay bound (`##[1:bound]`). Local variables
+declare at the declaration head (`local int x;`,
+`int x = expr;`) and capture in a match item
+`(seq, x = expr)`; a use a fixed number of cycles
+later lowers to `$past(expr, delta)` arithmetic
+(monitor reads history, native spells `$past`), exact
+for fixed `##n` chains and `|->`/`|=>`. Named
+refusals: directional (`input`/`output`/`ref`) and
+`local` formals, packed/unpacked-dimension formals
+and locals, missing/extra/duplicate actuals, unknown
+named formal, recursive declarations (depth cap 16),
+capture of an undeclared local, match-item subroutine
+calls, capture at a variable-length match end, and a
+local use after a variable-length delay (no fixed
+delta). End labels (`endsequence : name`) must match.
+
+```rust
+let ports = ratchet::sva! {
+    census(req, grant, data, out_data);
+    sequence hs(sequence a, sequence b = grant);
+        a ##1 b;
+    endsequence
+    property pipe;
+        local int x;
+        (req, x = data) |-> ##2 (out_data == x);
+    endproperty
+    p1: assert property (@(posedge clk) hs(req));
+    p2: assert property (@(posedge clk) pipe);
+    p3: cover property (@(posedge clk) hs(req, grant).triggered);
+};
+```
+
 Named-refusal catalogue (outside the fragment, refused
 by name at macro time, never silently dropped):
 statement forms — `restrict property`, `cover sequence`,
 immediate/deferred (`#0`/`final`) assertions, action
-blocks (`else $error`), `expect`, `property` declarations
-and ports, sequence ports/instances with actuals, local
-variables, match items `(seq, x = expr)`, `let`,
+blocks (`else $error`), `expect`, directional/`local`
+formals, match-item subroutine calls, local use after
+a variable-length delay, `let`,
 `checker`, `default clocking`/`default disable iff`,
 `bind` in the surface, `$asserton`-family control tasks;
 clocking — omitted/default clock, non-`@(posedge clk)`
