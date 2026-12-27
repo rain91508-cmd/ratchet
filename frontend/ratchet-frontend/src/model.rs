@@ -1075,7 +1075,12 @@ fn store_instantiations_cache(cache_dir: &Path, key: u64, insts: &[Instantiation
         })
         .collect();
     if let Ok(json) = serde_json::to_string(&(key, entries)) {
-        let tmp = cache_dir.join(format!("model_instantiations.json.tmp{}", std::process::id()));
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = cache_dir.join(format!(
+            "model_instantiations.json.tmp{}-{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, cache_dir.join("model_instantiations.json"));
         }

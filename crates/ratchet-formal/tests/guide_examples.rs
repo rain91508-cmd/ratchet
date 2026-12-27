@@ -81,6 +81,24 @@ fn guide_expr_examples() {
 }
 
 #[test]
+fn guide_ports_examples() {
+    let ports = ratchet::sva! {
+        census(req, grant, data, out_data);
+        sequence hs(sequence a, sequence b = grant);
+            a ##1 b;
+        endsequence
+        property pipe;
+            local int x;
+            (req, x = data) |-> ##2 (out_data == x);
+        endproperty
+        p1: assert property (@(posedge clk) hs(req));
+        p2: assert property (@(posedge clk) pipe);
+        p3: cover property (@(posedge clk) hs(req, grant).triggered);
+    };
+    assert_eq!(ports.len(), 3);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;
