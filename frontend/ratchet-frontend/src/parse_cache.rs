@@ -23,7 +23,7 @@ use quote::ToTokens;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-pub const PARSE_CACHE_VERSION: u32 = 1;
+pub const PARSE_CACHE_VERSION: u32 = 2;
 
 /// Where a lazy body text lives.
 #[derive(Clone, Debug)]
@@ -45,6 +45,10 @@ pub struct BodyInfo {
     /// (turbofish specialization scan), exact from the
     /// validating full parse.
     pub turbo: Vec<String>,
+    /// Sorted distinct identifiers in the body: stub
+    /// render dependency selection needs body idents
+    /// without materializing (or even reading) the body.
+    pub idents: Vec<String>,
 }
 
 impl BodyInfo {
@@ -147,7 +151,7 @@ pub fn build_fragment(
     }
     let t_match = t0.elapsed();
     // Body identities/hashes from syn must match splitter.
-    let mut syn_bodies: Vec<(BodyKey, String, u64, Vec<String>)> = Vec::new();
+    let mut syn_bodies: Vec<(BodyKey, String, u64, Vec<String>, Vec<String>)> = Vec::new();
     collect_syn_bodies(full_items, &mut syn_bodies);
     if syn_bodies.len() != split.bodies.len() {
         if std::env::var_os("RATCHET_FRONTEND_PARSE_CACHE_DEBUG").is_some() {
@@ -156,12 +160,14 @@ pub fn build_fragment(
         return None;
     }
     let mut turbo_by_key: std::collections::HashMap<BodyKey, Vec<String>> = Default::default();
-    for (key, _container, hash, turbo) in &syn_bodies {
+    let mut idents_by_key: std::collections::HashMap<BodyKey, Vec<String>> = Default::default();
+    for (key, _container, hash, turbo, idents) in &syn_bodies {
         turbo_by_key.insert(key.clone(), turbo.clone());
+        idents_by_key.insert(key.clone(), idents.clone());
         let _ = hash;
     }
     let syn_by_key: std::collections::HashMap<&BodyKey, u64> =
-        syn_bodies.iter().map(|(k, _, h, _)| (k, *h)).collect();
+        syn_bodies.iter().map(|(k, _, h, _, _)| (k, *h)).collect();
     let mut bodies = Vec::new();
     for b in &split.bodies {
         let key = (b.name.clone(), b.line, b.col);
@@ -180,6 +186,7 @@ pub fn build_fragment(
                     line: b.body_line,
                     source: BodySource::Text(Rc::from(b.text.as_str())),
                     turbo: turbo_by_key.get(&key).cloned().unwrap_or_default(),
+                    idents: idents_by_key.get(&key).cloned().unwrap_or_default(),
                 },
             },
         ));
@@ -325,12 +332,22 @@ pub fn hash_token_stream(h: &mut FastHasher, ts: proc_macro2::TokenStream) {
     }
 }
 
+fn collect_idents_ts(ts: proc_macro2::TokenStream, out: &mut Vec<String>) {
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => collect_idents_ts(g.stream(), out),
+            proc_macro2::TokenTree::Ident(id) => out.push(id.to_string()),
+            _ => {}
+        }
+    }
+}
+
 fn collect_syn_bodies(
     items: &[syn::Item],
-    out: &mut Vec<(BodyKey, String, u64, Vec<String>)>,
+    out: &mut Vec<(BodyKey, String, u64, Vec<String>, Vec<String>)>,
 ) {
     fn push(
-        out: &mut Vec<(BodyKey, String, u64, Vec<String>)>,
+        out: &mut Vec<(BodyKey, String, u64, Vec<String>, Vec<String>)>,
         container: &str,
         sig: &syn::Signature,
         block: &syn::Block,
@@ -338,11 +355,16 @@ fn collect_syn_bodies(
         let pos = sig.ident.span().start();
         let mut tc = TurboCollector { exprs: Vec::new() };
         syn::visit::Visit::visit_block(&mut tc, block);
+        let mut idents: Vec<String> = Vec::new();
+        collect_idents_ts(block.to_token_stream(), &mut idents);
+        idents.sort();
+        idents.dedup();
         out.push((
             (sig.ident.to_string(), pos.line, pos.column),
             container.to_string(),
             body_token_hash(block),
             tc.exprs,
+            idents,
         ));
     }
     for item in items {
@@ -423,6 +445,10 @@ fn store_fragment(
         for t in &entry.info.turbo {
             put_str(&mut buf, t);
         }
+        put_u64(&mut buf, entry.info.idents.len() as u64);
+        for t in &entry.info.idents {
+            put_str(&mut buf, t);
+        }
         let text = entry.info.text()?;
         put_str(&mut buf, &text);
     }
@@ -498,6 +524,11 @@ fn decode_fragment(data: &[u8], file_hash: u64, path: &Path) -> Option<FileFragm
         for _ in 0..nt {
             turbo.push(r.str()?);
         }
+        let ni = r.u64()? as usize;
+        let mut idents = Vec::with_capacity(ni);
+        for _ in 0..ni {
+            idents.push(r.str()?);
+        }
         let (offset, len) = r.str_range()?;
         bodies.push((
             (name, line, col),
@@ -512,6 +543,7 @@ fn decode_fragment(data: &[u8], file_hash: u64, path: &Path) -> Option<FileFragm
                         len,
                     },
                     turbo,
+                    idents,
                 },
             },
         ));

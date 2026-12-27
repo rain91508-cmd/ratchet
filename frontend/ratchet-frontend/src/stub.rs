@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "10";
+const STUB_MODULE_CACHE_VERSION: &str = "11";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -293,8 +293,13 @@ impl ModuleIndex {
                 }
             }
             let h = hashers.entry(path.clone()).or_default();
-            hash_tokens_of(h, item, &mut scratch);
-            collect_idents(item.to_token_stream(), idents.entry(path.clone()).or_default());
+            hash_item_source(
+                h,
+                item,
+                model,
+                &mut scratch,
+                idents.entry(path.clone()).or_default(),
+            );
             if let syn::Item::Struct(s) = item {
                 struct_item_names.insert(s.ident.to_string());
             }
@@ -3375,20 +3380,24 @@ fn patch_pure_module(
     }
 }
 
-fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> syn::ItemMod {
+fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> Result<syn::ItemMod, String> {
     let name = syn::Ident::new(path.last().map(|s| s.as_str()).unwrap_or("root"), proc_macro2::Span::call_site());
     let mut items: Vec<syn::Item> = Vec::new();
     if let Some(idxs) = index.items.get(path) {
         for &i in idxs {
-            items.push(model.module_items[i].1.clone());
+            let mut it = model.module_items[i].1.clone();
+            if model.lazy_bodies {
+                model.fill_item_bodies(&mut it)?;
+            }
+            items.push(it);
         }
     }
     for c in index.children_of(path) {
         let mut cp = path.to_vec();
         cp.push(c.clone());
-        items.push(syn::Item::Mod(build_module_item(&cp, model, index)));
+        items.push(syn::Item::Mod(build_module_item(&cp, model, index)?));
     }
-    syn::ItemMod {
+    Ok(syn::ItemMod {
         attrs: Vec::new(),
         mod_token: syn::token::Mod::default(),
         vis: syn::parse_quote!(pub),
@@ -3396,7 +3405,7 @@ fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> syn
         ident: name,
         content: Some((syn::token::Brace::default(), items)),
         semi: None,
-    }
+    })
 }
 
 fn widen_fields_vis(fields: &mut syn::Fields) {
@@ -3592,10 +3601,13 @@ fn module_own_text(
                 }
             }
         }
+        let mut it = item.clone();
+        if model.lazy_bodies {
+            model.fill_item_bodies(&mut it)?;
+        }
         if path.is_empty() {
-            emit_source_item(item, model, &mut own, cg, index, ec)?;
+            emit_source_item(&it, model, &mut own, cg, index, ec)?;
         } else {
-            let mut it = item.clone();
             widen_item_vis(&mut it);
             emit_source_item(&it, model, &mut own, cg, index, ec)?;
         }
@@ -3633,7 +3645,7 @@ fn pure_module_text(
     if let Some(cached) = read_module_cache(&cache_path, key) {
         return Ok(cached);
     }
-    let m = build_module_item(path, model, index);
+    let m = build_module_item(path, model, index)?;
     let item_ts = m.to_token_stream();
     let expanded = ec.expand("pure", &TokenStream::new(), &item_ts, || {
         ratchet_derive::expand_pure(&m).map_err(|e| format!("expand_pure {c}: {e}"))
@@ -4421,7 +4433,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 15;
+const STUB_SIGNATURE_VERSION: u64 = 16;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -4490,6 +4502,133 @@ fn hash_tokens_of<T: ToTokens>(
     scratch: &mut String,
 ) {
     hash_token_stream(h, t.to_token_stream(), scratch);
+}
+
+fn hash_tokens_idents_of<T: ToTokens>(
+    h: &mut crate::hash::FastHasher,
+    t: &T,
+    scratch: &mut String,
+    idents: &mut FastSet<String>,
+) {
+    let ts = t.to_token_stream();
+    collect_idents(ts.clone(), idents);
+    hash_token_stream(h, ts, scratch);
+}
+
+/// Module source hash + identifier set for the patch
+/// cache, exact under lazy bodies: fn bodies contribute
+/// their recorded body hash and body identifiers instead
+/// of the blank header block, so a header-only model
+/// keys identically to the full model (when bodies are
+/// registered; unregistered bodies hash their tokens).
+fn hash_item_source(
+    h: &mut crate::hash::FastHasher,
+    item: &syn::Item,
+    model: &Model,
+    scratch: &mut String,
+    idents: &mut FastSet<String>,
+) {
+    fn body(
+        h: &mut crate::hash::FastHasher,
+        sig: &syn::Signature,
+        block: &syn::Block,
+        model: &Model,
+        scratch: &mut String,
+        idents: &mut FastSet<String>,
+    ) {
+        let pos = sig.ident.span().start();
+        match model
+            .bodies
+            .get(&(sig.ident.to_string(), pos.line, pos.column))
+        {
+            Some(entries) => {
+                let mut hashes: Vec<u64> =
+                    entries.iter().map(|e| e.info.hash).collect();
+                hashes.sort_unstable();
+                hashes.dedup();
+                for hash in hashes {
+                    h.write_u64(hash);
+                }
+                for e in entries {
+                    idents.extend(e.info.idents.iter().cloned());
+                }
+            }
+            None => hash_tokens_idents_of(h, block, scratch, idents),
+        }
+    }
+    match item {
+        syn::Item::Fn(f) => {
+            for a in &f.attrs {
+                hash_tokens_idents_of(h, a, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &f.vis, scratch, idents);
+            hash_tokens_idents_of(h, &f.sig, scratch, idents);
+            body(h, &f.sig, &f.block, model, scratch, idents);
+        }
+        syn::Item::Impl(imp) => {
+            for a in &imp.attrs {
+                hash_tokens_idents_of(h, a, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &imp.generics, scratch, idents);
+            if let Some((bang, trait_path, _)) = &imp.trait_ {
+                h.write_u64(bang.is_some() as u64);
+                hash_tokens_idents_of(h, trait_path, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &imp.self_ty, scratch, idents);
+            for ii in &imp.items {
+                match ii {
+                    syn::ImplItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_idents_of(h, a, scratch, idents);
+                        }
+                        hash_tokens_idents_of(h, &f.vis, scratch, idents);
+                        hash_tokens_idents_of(h, &f.sig, scratch, idents);
+                        body(h, &f.sig, &f.block, model, scratch, idents);
+                    }
+                    other => hash_tokens_idents_of(h, other, scratch, idents),
+                }
+            }
+        }
+        syn::Item::Trait(tr) => {
+            for a in &tr.attrs {
+                hash_tokens_idents_of(h, a, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &tr.vis, scratch, idents);
+            idents.insert(tr.ident.to_string());
+            h.write_str(&tr.ident.to_string());
+            hash_tokens_idents_of(h, &tr.generics, scratch, idents);
+            for ti in &tr.items {
+                match ti {
+                    syn::TraitItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_idents_of(h, a, scratch, idents);
+                        }
+                        hash_tokens_idents_of(h, &f.sig, scratch, idents);
+                        match &f.default {
+                            Some(b) => body(h, &f.sig, b, model, scratch, idents),
+                            None => h.write_u64(0),
+                        }
+                    }
+                    other => hash_tokens_idents_of(h, other, scratch, idents),
+                }
+            }
+        }
+        syn::Item::Mod(m) => match &m.content {
+            Some((_, items)) => {
+                for a in &m.attrs {
+                    hash_tokens_idents_of(h, a, scratch, idents);
+                }
+                hash_tokens_idents_of(h, &m.vis, scratch, idents);
+                idents.insert(m.ident.to_string());
+                h.write_str(&m.ident.to_string());
+                for it in items {
+                    hash_item_source(h, it, model, scratch, idents);
+                }
+            }
+            None => hash_tokens_idents_of(h, item, scratch, idents),
+        },
+        other => hash_tokens_idents_of(h, other, scratch, idents),
+    }
 }
 
 /// Whether patch_cl_impl / patch_plain_impl /
@@ -4840,9 +4979,14 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
 // cargo does not even re-fingerprint them.
 //
 // Layout:
-//   retire_m0_iface   Layouts type, extern __CL_LAYOUTS decl,
-//                     fault messages, extern decls for every
-//                     compiled action/method/helper. No deps.
+//   retire_m0_iface   Layouts type + extern __CL_LAYOUTS decl
+//                     only (stable unless layout count moves).
+//   retire_m0_iface_decl  extern decls for every compiled
+//                     action/method/helper. Depends on iface.
+//   retire_m0_fault   fault messages. No deps.
+//                     Splitting decl/fault out of iface keeps
+//                     layout/wrap chunks (Layouts-only users)
+//                     out of decl/fault-change rebuilds.
 //   retire_m0_<path>  one crate per module (SCC-merged when
 //                     modules reference each other cyclically),
 //                     contents nested at their original module
@@ -4867,6 +5011,8 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
 // the split and the caller falls back to the monolith.
 
 const IFACE_CRATE: &str = "retire_m0_iface";
+const DECL_CRATE: &str = "retire_m0_iface_decl";
+const FAULT_CRATE: &str = "retire_m0_fault";
 const LAYOUTS_CRATE: &str = "retire_m0_layouts";
 const WRAP_CRATE: &str = "retire_m0_wrap";
 const ROOT_CRATE: &str = "retire_m0_root";
@@ -5696,12 +5842,18 @@ fn rewrite_refs(
                 segs.join("::")
             )));
         }
+        if first == "__cl_fault_message" {
+            return Ok(Some(format!("{FAULT_CRATE}::{}", segs.join("::"))));
+        }
         if first.starts_with("__cl_")
-            || matches!(
-                first,
-                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
-            )
+            && !matches!(first, "__cl_align_up" | "__cl_max")
         {
+            return Ok(Some(format!("{DECL_CRATE}::{}", segs.join("::"))));
+        }
+        if matches!(
+            first,
+            "__CL_LAYOUTS" | "Layouts" | "__cl_align_up" | "__cl_max"
+        ) {
             return Ok(Some(format!("{IFACE_CRATE}::{}", segs.join("::"))));
         }
         match ctx.resolve(segs) {
@@ -5853,8 +6005,15 @@ fn group_crate_name(group: &[Vec<String>]) -> String {
 /// chunks (wrappers/layout fields are already ordered by
 /// module/type locality) confine a shim edit to the chunk(s)
 /// referencing the edited module, compiled in parallel.
-const SPLIT_CHUNK_TARGET: usize = 256 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 9;
+const SPLIT_CHUNK_TARGET: usize = 128 * 1024;
+/// Small signature groups are packed whole into bins of at
+/// most this size (instead of flattening all groups and
+/// chunking across signature boundaries, which unioned the
+/// dep sets of adjacent groups into every boundary chunk:
+/// a shim edit then recompiled ~300 KB layout/wrap chunks
+/// that referenced the edited module in only a few items).
+const SPLIT_CHUNK_SMALL_TARGET: usize = 16 * 1024;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 10;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -5966,22 +6125,65 @@ fn split_top_level_items(text: &str) -> Vec<String> {
     items
 }
 
-/// Group contiguous items into chunks of at least `target`
-/// bytes (last chunk may be smaller; a single oversized
-/// item forms its own chunk).
-fn chunk_contiguous(items: &[String], target: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut cur = String::new();
-    for it in items {
-        if !cur.is_empty() && cur.len() + it.len() > target {
-            chunks.push(std::mem::take(&mut cur));
+/// Pack dependency-signature groups into chunks without
+/// crossing a large group's boundary: groups of at least
+/// `SPLIT_CHUNK_SMALL_TARGET` bytes are chunked alone at
+/// `SPLIT_CHUNK_TARGET`; smaller groups are packed whole
+/// (in signature order, so lexically adjacent signatures
+/// share a bin) into bins of at most the small target.
+/// A chunk's dep set is therefore one signature (large) or
+/// a bounded union of small signatures, never the union of
+/// two large groups' tails/heads.
+fn pack_signature_groups<T>(
+    groups: std::collections::BTreeMap<String, Vec<T>>,
+    size: impl Fn(&T) -> usize,
+) -> Vec<Vec<T>> {
+    let mut chunks: Vec<Vec<T>> = Vec::new();
+    let mut bin: Vec<T> = Vec::new();
+    let mut bin_bytes = 0usize;
+    for (_sig, items) in groups {
+        let total: usize = items.iter().map(&size).sum();
+        if total >= SPLIT_CHUNK_SMALL_TARGET {
+            let mut cur: Vec<T> = Vec::new();
+            let mut cur_bytes = 0usize;
+            for it in items {
+                let n = size(&it);
+                if !cur.is_empty() && cur_bytes + n > SPLIT_CHUNK_TARGET {
+                    chunks.push(std::mem::take(&mut cur));
+                    cur_bytes = 0;
+                }
+                cur_bytes += n;
+                cur.push(it);
+            }
+            if !cur.is_empty() {
+                chunks.push(cur);
+            }
+        } else {
+            if !bin.is_empty() && bin_bytes + total > SPLIT_CHUNK_SMALL_TARGET {
+                chunks.push(std::mem::take(&mut bin));
+                bin_bytes = 0;
+            }
+            bin_bytes += total;
+            bin.extend(items);
         }
-        cur.push_str(it);
     }
-    if !cur.is_empty() {
-        chunks.push(cur);
+    if !bin.is_empty() {
+        chunks.push(bin);
     }
     chunks
+}
+
+/// Add decl/fault deps iff the final crate text actually
+/// references them (rewritten references are crate-qualified,
+/// so a substring check is exact up to string literals,
+/// which can only add a harmless extra dep).
+fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>) {
+    if text.contains(&format!("{DECL_CRATE}::")) {
+        deps.insert(DECL_CRATE.to_string());
+    }
+    if text.contains(&format!("{FAULT_CRATE}::")) {
+        deps.insert(FAULT_CRATE.to_string());
+    }
 }
 
 /// Per-crate split-render cache: final crate text + deps,
@@ -6047,9 +6249,21 @@ fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
     let _ = scan_refs(text, |kw, segs| {
         if kw == "crate" && !segs.is_empty() {
             let first = segs[0].as_str();
-            if !first.starts_with("__cl_")
-                && !matches!(first, "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message")
+            // Decl/fault users group apart from no-dep items,
+            // so a decl/fault change recompiles only chunks
+            // that actually reference them.
+            if first == "__cl_fault_message" {
+                if !groups.iter().any(|g| g == "@fault") {
+                    groups.push("@fault".to_string());
+                }
+            } else if first.starts_with("__cl_")
+                && !matches!(first, "__cl_align_up" | "__cl_max")
+                && !first.starts_with("__cl_lookup_")
             {
+                if !groups.iter().any(|g| g == "@decl") {
+                    groups.push("@decl".to_string());
+                }
+            } else if !matches!(first, "__CL_LAYOUTS" | "Layouts") {
                 if let Some((path, _)) = ctx.resolve(segs) {
                     let g = ctx.group_crates[ctx.group_of[&path]].clone();
                     if !groups.contains(&g) {
@@ -6102,8 +6316,8 @@ fn emit_split_crates(
         if !comps.is_empty() {
             let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
             let lookups = lookups
-                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
-                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+                .replace("Some (__cl_", &format!("Some ({DECL_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({DECL_CRATE}::__cl_"));
             root_text.push_str(&lookups);
         }
         texts.insert(Vec::new(), root_text);
@@ -6124,8 +6338,8 @@ fn emit_split_crates(
             let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
             // Bare extern names in lookup bodies -> iface.
             let lookups = lookups
-                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
-                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+                .replace("Some (__cl_", &format!("Some ({DECL_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({DECL_CRATE}::__cl_"));
             text.push_str(&lookups);
         }
         texts.insert(p.clone(), text);
@@ -6330,26 +6544,60 @@ fn emit_split_crates(
     };
     let t_groups = Instant::now();
     let mut crates: Vec<SplitCrate> = Vec::new();
-    // iface (render-cached: inputs are the signature prefix)
-    let iface_key = split_hash(&[render_key, header_hash, layouts.fields.len() as u64]);
+    // iface core: Layouts type only, so decl/fault edits do
+    // not invalidate every crate that names Layouts.
+    let iface_key = split_hash(&[header_hash, layouts.fields.len() as u64]);
     if let Some((text, deps)) = split_crate_cache_read(cache_dir, IFACE_CRATE, iface_key) {
         crates.push(SplitCrate { name: IFACE_CRATE.to_string(), text, deps });
     } else {
-    let mut iface_text = header.clone();
-    iface_text.push_str(&layout_struct_source(layouts));
-    iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
-    iface_text.push_str("pub const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
-    iface_text.push_str("pub const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
-    iface_text.push_str(&extern_decls_source(model));
-    iface_text.push_str(&plain_method_extern_decls_source(model, cg));
-    iface_text.push_str(&helper_extern_decls_source(cg));
-    iface_text.push_str(&fault_message_source(&cg.faults));
-    split_crate_cache_write(cache_dir, IFACE_CRATE, iface_key, &iface_text, &Default::default());
-    crates.push(SplitCrate {
-        name: IFACE_CRATE.to_string(),
-        text: iface_text,
-        deps: Default::default(),
-    });
+        let mut iface_text = header.clone();
+        iface_text.push_str(&layout_struct_source(layouts));
+        iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
+        iface_text.push_str("pub const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
+        iface_text.push_str("pub const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
+        split_crate_cache_write(cache_dir, IFACE_CRATE, iface_key, &iface_text, &Default::default());
+        crates.push(SplitCrate {
+            name: IFACE_CRATE.to_string(),
+            text: iface_text,
+            deps: Default::default(),
+        });
+    }
+    // extern decls (render-cached: inputs are the signature
+    // prefix, as the old combined iface was)
+    let decl_key = split_hash(&[render_key, header_hash]);
+    if let Some((text, deps)) = split_crate_cache_read(cache_dir, DECL_CRATE, decl_key) {
+        crates.push(SplitCrate { name: DECL_CRATE.to_string(), text, deps });
+    } else {
+        let mut decl_text = header.clone();
+        decl_text.push_str(&format!("use {IFACE_CRATE}::Layouts;\n\n"));
+        decl_text.push_str(&extern_decls_source(model));
+        decl_text.push_str(&plain_method_extern_decls_source(model, cg));
+        decl_text.push_str(&helper_extern_decls_source(cg));
+        let deps: std::collections::BTreeSet<String> =
+            [IFACE_CRATE.to_string()].into_iter().collect();
+        split_crate_cache_write(cache_dir, DECL_CRATE, decl_key, &decl_text, &deps);
+        crates.push(SplitCrate {
+            name: DECL_CRATE.to_string(),
+            text: decl_text,
+            deps,
+        });
+    }
+    // fault messages
+    let fault_src = fault_message_source(&cg.faults);
+    let fault_key = split_hash(&[
+        header_hash,
+        crate::hash::fast_hash(fault_src.as_bytes()),
+    ]);
+    if let Some((text, deps)) = split_crate_cache_read(cache_dir, FAULT_CRATE, fault_key) {
+        crates.push(SplitCrate { name: FAULT_CRATE.to_string(), text, deps });
+    } else {
+        let fault_text = format!("{header}{fault_src}");
+        split_crate_cache_write(cache_dir, FAULT_CRATE, fault_key, &fault_text, &Default::default());
+        crates.push(SplitCrate {
+            name: FAULT_CRATE.to_string(),
+            text: fault_text,
+            deps: Default::default(),
+        });
     }
     // module groups
     for (gi, g) in groups.iter().enumerate() {
@@ -6490,6 +6738,7 @@ fn emit_split_crates(
             Ok(out)
         }
         let body = emit_tree(&ctx, &texts, g, gi, &[], &mut cdeps)?;
+        add_decl_fault_deps(&body, &mut cdeps);
         let text = format!("{header}{body}");
         split_crate_cache_write(cache_dir, &ctx.group_crates[gi], group_key, &text, &cdeps);
         crates.push(SplitCrate {
@@ -6541,6 +6790,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{lay_root_use}{}",
                 rewrite_refs(&ctx, &["__layouts__".to_string()], None, &layouts_raw)?
             );
+            add_decl_fault_deps(&text, &mut lay_deps);
             split_crate_cache_write(cache_dir, LAYOUTS_CRATE, key, &text, &lay_deps);
             crates.push(SplitCrate {
                 name: LAYOUTS_CRATE.to_string(),
@@ -6558,22 +6808,7 @@ fn emit_split_crates(
         for (i, f) in layouts.fields.iter().enumerate() {
             by_sig.entry(ref_signature(&ctx, &f.expr)).or_default().push(i);
         }
-        let mut ranges: Vec<Vec<usize>> = Vec::new();
-        let mut cur: Vec<usize> = Vec::new();
-        let mut bytes = 0usize;
-        for (_sig, idxs) in by_sig {
-            for i in idxs {
-                bytes += layouts.fields[i].expr.len() + 16;
-                cur.push(i);
-                if bytes >= SPLIT_CHUNK_TARGET {
-                    ranges.push(std::mem::take(&mut cur));
-                    bytes = 0;
-                }
-            }
-        }
-        if !cur.is_empty() {
-            ranges.push(cur);
-        }
+        let ranges = pack_signature_groups(by_sig, |&i| layouts.fields[i].expr.len() + 16);
         let mut assembly_deps: std::collections::BTreeSet<String> = Default::default();
         assembly_deps.insert(IFACE_CRATE.to_string());
         let mut assembly = format!("{header}use {IFACE_CRATE}::Layouts;\n");
@@ -6625,6 +6860,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
                 rewrite_refs(&ctx, &["__layouts__".to_string()], None, &raw)?
             );
+            add_decl_fault_deps(&text, &mut deps);
             split_crate_cache_write(cache_dir, &name, key, &text, &deps);
             crates.push(SplitCrate { name, text, deps });
         }
@@ -6699,6 +6935,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
                 rewrite_refs(&ctx, &["__wrap__".to_string()], None, &wrap_raw)?
             );
+            add_decl_fault_deps(&text, &mut deps);
             split_crate_cache_write(cache_dir, WRAP_CRATE, key, &text, &deps);
             crates.push(SplitCrate {
                 name: WRAP_CRATE.to_string(),
@@ -6737,15 +6974,11 @@ fn emit_split_crates(
         for it in fn_items {
             by_sig.entry(ref_signature(&ctx, &it)).or_default().push(it);
         }
-        let mut grouped: Vec<String> = Vec::new();
-        for (_sig, items) in by_sig {
-            grouped.extend(items);
-        }
-        for (ci, chunk) in chunk_contiguous(&grouped, SPLIT_CHUNK_TARGET)
+        for (ci, items) in pack_signature_groups(by_sig, |it| it.len())
             .into_iter()
             .enumerate()
         {
-            chunks.push((format!("{WRAP_CRATE}_{ci}"), chunk, has_base));
+            chunks.push((format!("{WRAP_CRATE}_{ci}"), items.concat(), has_base));
         }
         for (name, raw, use_base) in chunks {
             wrap_crate_names.push(name.clone());
@@ -6780,6 +7013,7 @@ fn emit_split_crates(
                 "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
                 rewrite_refs(&ctx, &["__wrap__".to_string()], None, &raw)?
             );
+            add_decl_fault_deps(&text, &mut deps);
             split_crate_cache_write(cache_dir, &name, key, &text, &deps);
             crates.push(SplitCrate { name, text, deps });
         }
@@ -6789,9 +7023,8 @@ fn emit_split_crates(
     }
     // main crate: re-export tree preserving monolithic paths
     let mut main = header.clone();
-    main.push_str(&format!(
-        "pub use {IFACE_CRATE}::{{Layouts, __cl_fault_message}};\n"
-    ));
+    main.push_str(&format!("pub use {IFACE_CRATE}::Layouts;\n"));
+    main.push_str(&format!("pub use {FAULT_CRATE}::__cl_fault_message;\n"));
     main.push_str(&format!("pub use {LAYOUTS_CRATE}::__CL_LAYOUTS;\n"));
     for name in &wrap_crate_names {
         main.push_str(&format!("pub use {name}::*;\n"));
@@ -6935,13 +7168,20 @@ fn emit_crate_with(
         };
         (r.stub_hash, r.stdlib, generated, r.crates.clone())
     } else {
-        // Header-only model: stub rendering needs real
-        // fallback bodies and derive expansion inputs, so
-        // re-parse fully for the render. This is the
-        // signature-miss path, already dominated by the
-        // stub render itself.
+        // Header-only model: stub rendering materializes
+        // bodies per module on module-cache miss (module
+        // keys/idents are body-hash based), so the first
+        // model renders directly. Full re-parse only when
+        // a blank body cannot be materialized
+        // unambiguously, or when disabled for comparison.
         let full_model;
-        let render_model = if model.lazy_bodies {
+        let lazy_render = model.lazy_bodies
+            && std::env::var_os("RATCHET_FRONTEND_NO_LAZY_RENDER").is_none()
+            && model.bodies_fillable();
+        if timing && model.lazy_bodies {
+            eprintln!("timing stub lazy render: {lazy_render}");
+        }
+        let render_model = if model.lazy_bodies && !lazy_render {
             full_model =
                 crate::model::parse_model_full_cached(model_paths, tree, tb_mode, &cache_dir)?;
             &full_model
