@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use crate::hash::{FastMap, FastSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct IntTy {
@@ -52,7 +52,21 @@ impl ArrayLen {
 #[derive(Clone, Debug)]
 pub struct GenericStructInfo {
     pub params: Vec<(bool, String)>,
+    pub defaults: Vec<Option<syn::Expr>>,
+    pub type_defaults: Vec<Option<syn::Type>>,
     pub is_enum: bool,
+}
+
+thread_local! {
+    static ALLOW_OPAQUE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+pub fn set_allow_opaque(v: bool) {
+    ALLOW_OPAQUE.with(|f| f.set(v));
+}
+
+fn allow_opaque() -> bool {
+    ALLOW_OPAQUE.with(|f| f.get())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,6 +81,7 @@ pub enum Ty {
     EnumInst(String, Vec<Ty>),
     Param(String),
     Array(Box<Ty>, ArrayLen),
+    Slice(Box<Ty>),
     Vec(Box<Ty>),
     PendingBatch(Box<Ty>, ArrayLen),
     Bits(ArrayLen),
@@ -80,6 +95,12 @@ pub enum Ty {
     LatencyCaller(Box<Ty>, Box<Ty>),
     CompHandle(String),
     Str,
+    String,
+    Box(Box<Ty>),
+    HashMap(Box<Ty>, Box<Ty>),
+    VecDeque(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
+    Opaque(String),
     Ref(Box<Ty>),
     RefMut(Box<Ty>),
     Unknown,
@@ -87,6 +108,10 @@ pub enum Ty {
 
 impl Ty {
     pub fn key(&self) -> String {
+        self.key_raw().replace("::", "__")
+    }
+
+    fn key_raw(&self) -> String {
         match self {
             Ty::Unit => "unit".to_string(),
             Ty::Bool => "bool".to_string(),
@@ -107,6 +132,7 @@ impl Ty {
             }
             Ty::Param(n) => format!("param_{n}"),
             Ty::Array(e, n) => format!("a_{}_{}", e.key(), n.key()),
+            Ty::Slice(e) => format!("sl_{}", e.key()),
             Ty::Vec(e) => format!("v_{}", e.key()),
             Ty::PendingBatch(e, n) => format!("b_{}_{}", e.key(), n.key()),
             Ty::Bits(n) => format!("bits_{}", n.key()),
@@ -123,6 +149,12 @@ impl Ty {
             Ty::LatencyCaller(a, r) => format!("lc_{}_{}", a.key(), r.key()),
             Ty::CompHandle(n) => format!("h_{n}"),
             Ty::Str => "str".to_string(),
+            Ty::String => "string".to_string(),
+            Ty::Box(e) => format!("box_{}", e.key()),
+            Ty::HashMap(k, v) => format!("hm_{}_{}", k.key(), v.key()),
+            Ty::VecDeque(e) => format!("vd_{}", e.key()),
+            Ty::Result(o, e) => format!("res_{}_{}", o.key(), e.key()),
+            Ty::Opaque(n) => format!("op_{n}"),
             Ty::Ref(e) => format!("r_{}", e.key()),
             Ty::RefMut(e) => format!("rm_{}", e.key()),
             Ty::Unknown => "unknown".to_string(),
@@ -257,9 +289,19 @@ pub fn tuple_layout(es: &[Ty]) -> Option<(usize, usize, Vec<usize>)> {
 
 pub fn resolve_const_arg(
     expr: &syn::Expr,
-    consts: &HashMap<String, i128>,
-    const_params: &HashSet<String>,
+    consts: &FastMap<String, i128>,
+    const_params: &FastSet<String>,
 ) -> Result<ArrayLen, String> {
+    // A const parameter shadows a same-named global const
+    // (e.g. MemIQCL's IQ_SIZE vs params::IQ_SIZE = 64).
+    if let syn::Expr::Path(p) = expr {
+        if p.path.segments.len() == 1 {
+            let n = p.path.segments[0].ident.to_string();
+            if const_params.contains(&n) {
+                return Ok(ArrayLen::Param(n));
+            }
+        }
+    }
     match eval_const_int(expr, consts) {
         Ok(v) => {
             if v < 0 {
@@ -281,14 +323,250 @@ pub fn resolve_const_arg(
     }
 }
 
+
+thread_local! {
+    static TYPE_ALIASES: std::cell::RefCell<FastMap<String, syn::ItemType>> =
+        std::cell::RefCell::new(FastMap::default());
+}
+
+pub fn set_type_aliases(items: &[syn::ItemType]) {
+    TYPE_ALIASES.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        for t in items {
+            m.insert(t.ident.to_string(), t.clone());
+        }
+    });
+}
+
+thread_local! {
+    static NAME_MAP: std::cell::RefCell<std::rc::Rc<FastMap<String, String>>> =
+        std::cell::RefCell::new(std::rc::Rc::new(FastMap::default()));
+}
+
+pub fn set_name_map(map: std::rc::Rc<FastMap<String, String>>) {
+    NAME_MAP.with(|m| *m.borrow_mut() = map);
+}
+
+fn map_name(name: &str) -> String {
+    NAME_MAP.with(|m| m.borrow().get(name).cloned()).unwrap_or_else(|| name.to_string())
+}
+
+pub fn resolve_name(name: &str) -> String {
+    map_name(name)
+}
+
+// Const overlay: generic-parameter const bindings layered
+// over the global const map during instantiation
+// collection. Cloning the whole const map per resolve
+// (merged_consts) was O(consts) per call; the overlay is
+// consulted first by const_lookup, exact same semantics
+// (overlay wins, as the merged clone's inserts did).
+thread_local! {
+    static CONST_OVERLAY: std::cell::RefCell<Option<std::rc::Rc<FastMap<String, i128>>>> =
+        std::cell::RefCell::new(None);
+}
+
+pub fn set_const_overlay(map: Option<std::rc::Rc<FastMap<String, i128>>>) {
+    CONST_OVERLAY.with(|m| *m.borrow_mut() = map);
+}
+
+pub fn const_lookup(consts: &FastMap<String, i128>, name: &str) -> Option<i128> {
+    CONST_OVERLAY.with(|m| {
+        if let Some(overlay) = m.borrow().as_ref() {
+            if let Some(v) = overlay.get(name) {
+                return Some(*v);
+            }
+        }
+        consts.get(name).copied()
+    })
+}
+
+struct AliasSubst {
+    types: FastMap<String, syn::Type>,
+    consts: FastMap<String, syn::Expr>,
+}
+
+impl syn::visit_mut::VisitMut for AliasSubst {
+    fn visit_type_mut(&mut self, ty: &mut syn::Type) {
+        if let syn::Type::Path(tp) = ty {
+            if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                let name = tp.path.segments[0].ident.to_string();
+                if let Some(t) = self.types.get(&name) {
+                    *ty = t.clone();
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
+
+    fn visit_generic_argument_mut(&mut self, arg: &mut syn::GenericArgument) {
+        if let syn::GenericArgument::Type(syn::Type::Path(tp)) = arg {
+            if tp.qself.is_none() && tp.path.segments.len() == 1 {
+                let name = tp.path.segments[0].ident.to_string();
+                if let Some(e) = self.consts.get(&name) {
+                    *arg = syn::GenericArgument::Const(e.clone());
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_generic_argument_mut(self, arg);
+    }
+
+    fn visit_expr_mut(&mut self, e: &mut syn::Expr) {
+        if let syn::Expr::Path(p) = e {
+            if p.path.segments.len() == 1 {
+                let name = p.path.segments[0].ident.to_string();
+                if let Some(ce) = self.consts.get(&name) {
+                    *e = ce.clone();
+                    return;
+                }
+            }
+        }
+        syn::visit_mut::visit_expr_mut(self, e);
+    }
+}
+
+pub fn expand_alias_type(ty: &syn::Type, depth: usize) -> Option<syn::Type> {
+    if depth > 32 {
+        return None;
+    }
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let seg = tp.path.segments.last()?;
+    let name = seg.ident.to_string();
+    let alias = TYPE_ALIASES.with(|m| m.borrow().get(&name).cloned())?;
+    let mut subst = AliasSubst {
+        types: FastMap::default(),
+        consts: FastMap::default(),
+    };
+    let mut provided: Vec<syn::GenericArgument> = Vec::new();
+    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+        provided.extend(ab.args.iter().cloned());
+    }
+    let mut idx = 0usize;
+    for p in &alias.generics.params {
+        match p {
+            syn::GenericParam::Type(tp) => {
+                let arg = provided.get(idx).cloned();
+                idx += 1;
+                match arg {
+                    Some(syn::GenericArgument::Type(t)) => {
+                        subst.types.insert(tp.ident.to_string(), t);
+                    }
+                    _ => {
+                        if let Some(d) = &tp.default {
+                            subst.types.insert(tp.ident.to_string(), d.clone());
+                        }
+                    }
+                }
+            }
+            syn::GenericParam::Const(cp) => {
+                let arg = provided.get(idx).cloned();
+                idx += 1;
+                match arg {
+                    Some(syn::GenericArgument::Const(e)) => {
+                        subst.consts.insert(cp.ident.to_string(), e);
+                    }
+                    Some(syn::GenericArgument::Type(syn::Type::Path(p))) if p.qself.is_none() => {
+                        if let Some(id) = p.path.segments.last() {
+                            subst.consts.insert(
+                                cp.ident.to_string(),
+                                syn::Expr::Path(syn::ExprPath {
+                                    attrs: Vec::new(),
+                                    qself: None,
+                                    path: syn::Path::from(id.ident.clone()),
+                                }),
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(d) = &cp.default {
+                            subst.consts.insert(cp.ident.to_string(), d.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut target = (*alias.ty).clone();
+    syn::visit_mut::VisitMut::visit_type_mut(&mut subst, &mut target);
+    // Recursively expand nested aliases in the substituted target.
+    let mut expanded = expand_aliases_in_type(&target, depth + 1);
+    if let Some(t) = expand_alias_type(&expanded, depth + 1) {
+        expanded = t;
+    }
+    Some(expanded)
+}
+
+fn expand_aliases_in_type(ty: &syn::Type, depth: usize) -> syn::Type {
+    if let Some(t) = expand_alias_type(ty, depth) {
+        return t;
+    }
+    match ty {
+        syn::Type::Array(a) => {
+            let mut a = a.clone();
+            a.elem = Box::new(expand_aliases_in_type(&a.elem, depth));
+            syn::Type::Array(a)
+        }
+        syn::Type::Slice(s) => {
+            let mut s = s.clone();
+            s.elem = Box::new(expand_aliases_in_type(&s.elem, depth));
+            syn::Type::Slice(s)
+        }
+        syn::Type::Reference(r) => {
+            let mut r = r.clone();
+            r.elem = Box::new(expand_aliases_in_type(&r.elem, depth));
+            syn::Type::Reference(r)
+        }
+        syn::Type::Paren(p) => {
+            let mut p = p.clone();
+            p.elem = Box::new(expand_aliases_in_type(&p.elem, depth));
+            syn::Type::Paren(p)
+        }
+        syn::Type::Group(g) => {
+            let mut g = g.clone();
+            g.elem = Box::new(expand_aliases_in_type(&g.elem, depth));
+            syn::Type::Group(g)
+        }
+        syn::Type::Tuple(t) => {
+            let mut t = t.clone();
+            for e in &mut t.elems {
+                *e = expand_aliases_in_type(e, depth);
+            }
+            syn::Type::Tuple(t)
+        }
+        syn::Type::Path(tp) => {
+            let mut tp = tp.clone();
+            if let Some(seg) = tp.path.segments.last_mut() {
+                if let syn::PathArguments::AngleBracketed(ab) = &mut seg.arguments {
+                    for a in &mut ab.args {
+                        if let syn::GenericArgument::Type(t) = a {
+                            *t = expand_aliases_in_type(t, depth);
+                        }
+                    }
+                }
+            }
+            syn::Type::Path(tp)
+        }
+        _ => ty.clone(),
+    }
+}
+
 pub fn resolve_type(
     ty: &syn::Type,
-    consts: &HashMap<String, i128>,
-    structs: &HashSet<String>,
-    enums: &HashSet<String>,
+    consts: &FastMap<String, i128>,
+    structs: &FastSet<String>,
+    enums: &FastSet<String>,
     self_ty: Option<&str>,
-    type_params: &HashSet<String>,
-    const_params: &HashSet<String>,
+    type_params: &FastSet<String>,
+    const_params: &FastSet<String>,
 ) -> Result<Ty, String> {
     resolve_type_with_generics(
         ty,
@@ -304,14 +582,26 @@ pub fn resolve_type(
 
 pub fn resolve_type_with_generics(
     ty: &syn::Type,
-    consts: &HashMap<String, i128>,
-    structs: &HashSet<String>,
-    enums: &HashSet<String>,
+    consts: &FastMap<String, i128>,
+    structs: &FastSet<String>,
+    enums: &FastSet<String>,
     self_ty: Option<&str>,
-    type_params: &HashSet<String>,
-    const_params: &HashSet<String>,
+    type_params: &FastSet<String>,
+    const_params: &FastSet<String>,
     generic_structs: &std::collections::BTreeMap<String, GenericStructInfo>,
 ) -> Result<Ty, String> {
+    if let Some(expanded) = expand_alias_type(ty, 0) {
+        return resolve_type_with_generics(
+            &expanded,
+            consts,
+            structs,
+            enums,
+            self_ty,
+            type_params,
+            const_params,
+            generic_structs,
+        );
+    }
     match ty {
         syn::Type::Path(tp) => {
             if tp.qself.is_some() {
@@ -323,6 +613,23 @@ pub fn resolve_type_with_generics(
                 .last()
                 .ok_or_else(|| "empty type path".to_string())?;
             let name = seg.ident.to_string();
+            let key_name = map_name(&name);
+            if name == "CompHandle" {
+                // A handle is opaque (Rc<RefCell<T>>); the
+                // component may be foreign/generic and not in
+                // this model (e.g. CompHandle<BypassQueueCL<P,2>>
+                // in a single-file emit). Keep only its name.
+                if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                    for a in &ab.args {
+                        if let syn::GenericArgument::Type(syn::Type::Path(tp)) = a {
+                            if let Some(inner) = tp.path.segments.last() {
+                                return Ok(Ty::CompHandle(map_name(&inner.ident.to_string())));
+                            }
+                        }
+                    }
+                }
+                return Err("CompHandle needs a component type argument".to_string());
+            }
             let mut args: Vec<Ty> = Vec::new();
             let mut const_args: Vec<ArrayLen> = Vec::new();
             let mut ordered_args: Vec<(bool, Ty, ArrayLen)> = Vec::new();
@@ -342,6 +649,17 @@ pub fn resolve_type_with_generics(
                                             const_args.push(len.clone());
                                             ordered_args.push((true, Ty::Unit, len));
                                             continue;
+                                        }
+                                        if let Some(v) = const_lookup(consts, &resolve_name(&id)).or_else(|| const_lookup(consts, &id)) {
+                                            if !type_params.contains(&id)
+                                                && !structs.contains(&id)
+                                                && !enums.contains(&id)
+                                            {
+                                                let len = ArrayLen::Const(v as usize);
+                                                const_args.push(len.clone());
+                                                ordered_args.push((true, Ty::Unit, len));
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -382,7 +700,8 @@ pub fn resolve_type_with_generics(
                 "f32" => Ok(Ty::Float(32)),
                 "f64" => Ok(Ty::Float(64)),
                 "char" => Err("char not supported in CL codegen".to_string()),
-                "String" | "str" => Ok(Ty::Str),
+                "String" => Ok(Ty::String),
+                "str" => Ok(Ty::Str),
                 "Self" => {
                     if let Some(s) = self_ty {
                         if structs.contains(s) {
@@ -456,23 +775,75 @@ pub fn resolve_type_with_generics(
                         .ok_or("Bits needs a width argument")?;
                     Ok(Ty::Bits(n))
                 }
+                "Box" => {
+                    let e = args.first().ok_or("Box needs a type argument")?.clone();
+                    Ok(Ty::Box(Box::new(e)))
+                }
+                "HashMap" => {
+                    if args.len() != 2 {
+                        return Err("HashMap needs two type arguments".to_string());
+                    }
+                    Ok(Ty::HashMap(Box::new(args[0].clone()), Box::new(args[1].clone())))
+                }
+                "VecDeque" => {
+                    let e = args.first().ok_or("VecDeque needs a type argument")?.clone();
+                    Ok(Ty::VecDeque(Box::new(e)))
+                }
+                "Result" => {
+                    if args.len() != 2 {
+                        return Err("Result needs two type arguments".to_string());
+                    }
+                    Ok(Ty::Result(Box::new(args[0].clone()), Box::new(args[1].clone())))
+                }
                 "Vec" => {
                     let e = args.first().ok_or("Vec needs a type argument")?.clone();
-                    match &e {
-                        Ty::Pending(_)
-                        | Ty::Next(_)
-                        | Ty::Poison(_)
-                        | Ty::Caller(_, _)
-                        | Ty::CompHandle(_) => Ok(Ty::Vec(Box::new(e))),
-                        _ => Err(
-                            "Vec is only sanctioned as Vec<Pending|Next|Poison|Caller|CompHandle<...>> storage"
-                                .to_string(),
-                        ),
+                    if allow_opaque() {
+                        Ok(Ty::Vec(Box::new(e)))
+                    } else {
+                        match &e {
+                            Ty::Pending(_)
+                            | Ty::Next(_)
+                            | Ty::Poison(_)
+                            | Ty::Caller(_, _)
+                            | Ty::CompHandle(_) => Ok(Ty::Vec(Box::new(e))),
+                            _ => Err(
+                                "Vec is only sanctioned as Vec<Pending|Next|Poison|Caller|CompHandle<...>> storage"
+                                    .to_string(),
+                            ),
+                        }
                     }
                 }
                 _ => {
-                    if let Some(info) = generic_structs.get(&name) {
-                        if ordered_args.len() != info.params.len() {
+                    if let Some(info) = generic_structs.get(&key_name) {
+                        if ordered_args.len() > info.params.len() {
+                            return Err(format!(
+                                "generic struct `{name}` expects {} args, got {}",
+                                info.params.len(),
+                                ordered_args.len()
+                            ));
+                        }
+                        while ordered_args.len() < info.params.len() {
+                            let i = ordered_args.len();
+                            let (is_const, _) = &info.params[i];
+                            if *is_const {
+                                if let Some(Some(expr)) = info.defaults.get(i) {
+                                    if let Ok(v) = eval_const_int(expr, consts) {
+                                        let len = ArrayLen::Const(v as usize);
+                                        const_args.push(len.clone());
+                                        ordered_args.push((true, Ty::Unit, len));
+                                        continue;
+                                    }
+                                }
+                            } else if let Some(Some(dty)) = info.type_defaults.get(i) {
+                                // e.g. PacketBeat<T, P = ()> used
+                                // as PacketBeat<Bits<FROM>>.
+                                let ty = resolve_type_with_generics(
+                                    dty, consts, structs, enums, self_ty,
+                                    type_params, const_params, generic_structs,
+                                )?;
+                                ordered_args.push((false, ty, ArrayLen::Const(0)));
+                                continue;
+                            }
                             return Err(format!(
                                 "generic struct `{name}` expects {} args, got {}",
                                 info.params.len(),
@@ -491,14 +862,16 @@ pub fn resolve_type_with_generics(
                             }
                         }
                         if info.is_enum {
-                            Ok(Ty::EnumInst(name, type_args))
+                            Ok(Ty::EnumInst(key_name, type_args))
                         } else {
-                            Ok(Ty::StructInst(name, type_args, const_args2))
+                            Ok(Ty::StructInst(key_name, type_args, const_args2))
                         }
-                    } else if structs.contains(&name) {
-                        Ok(Ty::Struct(name))
-                    } else if enums.contains(&name) {
-                        Ok(Ty::Enum(name))
+                    } else if structs.contains(&key_name) {
+                        Ok(Ty::Struct(key_name))
+                    } else if enums.contains(&key_name) {
+                        Ok(Ty::Enum(key_name))
+                    } else if allow_opaque() {
+                        Ok(Ty::Opaque(quote::quote!(#ty).to_string()))
                     } else {
                         Err(format!("unknown type `{name}`"))
                     }
@@ -507,6 +880,15 @@ pub fn resolve_type_with_generics(
         }
         syn::Type::Array(arr) => {
             let elem = resolve_type_with_generics(&arr.elem, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
+            // Const parameter shadows same-named global const.
+            if let syn::Expr::Path(p) = &arr.len {
+                if p.path.segments.len() == 1 {
+                    let n = p.path.segments[0].ident.to_string();
+                    if const_params.contains(&n) {
+                        return Ok(Ty::Array(Box::new(elem), ArrayLen::Param(n)));
+                    }
+                }
+            }
             let len = match eval_const_int(&arr.len, consts) {
                 Ok(v) => {
                     if v < 0 {
@@ -533,6 +915,10 @@ pub fn resolve_type_with_generics(
             };
             Ok(Ty::Array(Box::new(elem), len))
         }
+        syn::Type::Slice(s) => {
+            let elem = resolve_type_with_generics(&s.elem, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
+            Ok(Ty::Slice(Box::new(elem)))
+        }
         syn::Type::Tuple(t) => {
             if t.elems.is_empty() {
                 Ok(Ty::Unit)
@@ -546,7 +932,10 @@ pub fn resolve_type_with_generics(
         }
         syn::Type::Reference(r) => {
             let inner = resolve_type_with_generics(&r.elem, consts, structs, enums, self_ty, type_params, const_params, generic_structs)?;
-            if matches!(inner, Ty::Str) {
+            if matches!(inner, Ty::Str) && r.mutability.is_none() {
+                // Canonical form: Ty::Str is the &str fat
+                // pointer value itself (rust_type renders it
+                // &'static str). &mut str keeps RefMut(Str).
                 Ok(Ty::Str)
             } else if r.mutability.is_some() {
                 Ok(Ty::RefMut(Box::new(inner)))
@@ -561,7 +950,7 @@ pub fn resolve_type_with_generics(
     }
 }
 
-pub fn eval_const_int(expr: &syn::Expr, consts: &HashMap<String, i128>) -> Result<i128, String> {
+pub fn eval_const_int(expr: &syn::Expr, consts: &FastMap<String, i128>) -> Result<i128, String> {
     match expr {
         syn::Expr::Lit(l) => match &l.lit {
             syn::Lit::Int(i) => i
@@ -571,14 +960,39 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &HashMap<String, i128>) -> Resul
             _ => Err("expected integer literal".to_string()),
         },
         syn::Expr::Path(p) => {
-            if p.path.segments.len() == 1 {
-                let name = p.path.segments[0].ident.to_string();
-                consts
-                    .get(&name)
-                    .copied()
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|x| x.ident.to_string())
+                .collect();
+            if segs.len() == 1 {
+                let name = &segs[0];
+                // Module name map resolves a bare duplicate
+                // const to its qualified key.
+                const_lookup(consts, &resolve_name(name))
+                    .or_else(|| const_lookup(consts, name))
                     .ok_or_else(|| format!("unknown const `{name}`"))
             } else {
-                Err("unsupported path in const expr".to_string())
+                // Qualified const path: keys are module path
+                // joined with the name (no `crate::` prefix).
+                let start = if segs[0] == "crate" { 1 } else { 0 };
+                let key = segs[start..].join("::");
+                if let Some(v) = const_lookup(consts, &key) {
+                    return Ok(v);
+                }
+                // Relative path: accept a unique suffix match.
+                let suffix = format!("::{key}");
+                let mut found: Option<i128> = None;
+                for (k, v) in consts {
+                    if k.ends_with(&suffix) {
+                        if found.is_some() {
+                            return Err(format!("ambiguous const path `{key}`"));
+                        }
+                        found = Some(*v);
+                    }
+                }
+                found.ok_or_else(|| format!("unknown const path `{key}`"))
             }
         }
         syn::Expr::Unary(u) => {
@@ -615,12 +1029,41 @@ pub fn eval_const_int(expr: &syn::Expr, consts: &HashMap<String, i128>) -> Resul
                 syn::BinOp::BitAnd(_) => Ok(l & r),
                 syn::BinOp::BitOr(_) => Ok(l | r),
                 syn::BinOp::BitXor(_) => Ok(l ^ r),
+                syn::BinOp::Lt(_) => Ok(if l < r { 1 } else { 0 }),
+                syn::BinOp::Le(_) => Ok(if l <= r { 1 } else { 0 }),
+                syn::BinOp::Gt(_) => Ok(if l > r { 1 } else { 0 }),
+                syn::BinOp::Ge(_) => Ok(if l >= r { 1 } else { 0 }),
+                syn::BinOp::Eq(_) => Ok(if l == r { 1 } else { 0 }),
+                syn::BinOp::Ne(_) => Ok(if l != r { 1 } else { 0 }),
+                syn::BinOp::And(_) => Ok(if l != 0 && r != 0 { 1 } else { 0 }),
+                syn::BinOp::Or(_) => Ok(if l != 0 || r != 0 { 1 } else { 0 }),
                 _ => Err("unsupported binary op in const expr".to_string()),
             }
         }
         syn::Expr::Paren(p) => eval_const_int(&p.expr, consts),
         syn::Expr::Group(g) => eval_const_int(&g.expr, consts),
         syn::Expr::Cast(c) => eval_const_int(&c.expr, consts),
+        syn::Expr::Block(b) => {
+            if let Some(syn::Stmt::Expr(e, None)) = b.block.stmts.last() {
+                eval_const_int(e, consts)
+            } else {
+                Err("unsupported const block".to_string())
+            }
+        }
+        syn::Expr::If(i) => {
+            let c = eval_const_int(&i.cond, consts)?;
+            if c != 0 {
+                if let Some(syn::Stmt::Expr(e, None)) = i.then_branch.stmts.last() {
+                    eval_const_int(e, consts)
+                } else {
+                    Err("unsupported const if branch".to_string())
+                }
+            } else if let Some((_, e)) = &i.else_branch {
+                eval_const_int(e, consts)
+            } else {
+                Err("const if without else".to_string())
+            }
+        }
         _ => Err(format!(
             "unsupported const expr: {}",
             quote::quote!(#expr)

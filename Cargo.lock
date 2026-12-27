@@ -197,6 +197,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratchet-abi"
+version = "0.1.0"
+dependencies = [
+ "ratchet",
+]
+
+[[package]]
 name = "ratchet-autosynth"
 version = "0.1.0"
 dependencies = [

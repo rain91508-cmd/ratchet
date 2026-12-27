@@ -7,18 +7,31 @@ compiles and links with the testbench and `ratchet` runtime.
 
 ## Usage
 
+Build the release binary (the default for `cargo ratchet` and CI):
+
 ```sh
 cd frontend
-RUSTUP_TOOLCHAIN=1.99.0 cargo run -q -p ratchet-frontend -- \
-  run ../crates/ratchet-stdlib/src/pipeline.rs /tmp/retire_m1 \
+cargo build --release -p ratchet-frontend
+./target/release/ratchet-frontend run \
+  ../crates/ratchet-stdlib/src/pipeline.rs /tmp/retire_m1 \
   ratchet-frontend/fixtures/m1_helpers.rs
 ```
+
+`cargo ratchet` prefers the release sibling binary when invoked from a debug
+build; set `RATCHET_FRONTEND=/path/to/ratchet-frontend` to override. Benchmark
+the emit path with `python3 scripts/frontend-bench.py`; the recorded baseline is
+in [PERF.md](PERF.md).
 
 - `emit <model.rs> <out_dir> [extra.rs]` writes the stub crate and one
   `model_<component>_<action>.o` object per compiled function.
 - `run <model.rs> <out_dir> [extra.rs]` emits and runs `cargo test` in `<out_dir>`.
 - `emit-tree <lib.rs> <out_dir>` / `run-tree` parse a module tree and emit a
   matching module-structured stub crate.
+- `emit-tree-tb <lib.rs> <out_dir>` is `emit-tree` plus the M3 testbench
+  tier: plain (non-CL) methods and TB code are compiled to objects where
+  lowerable, with honest rustc fallback bodies in the stub for the rest
+  (`RATCHET_FRONTEND_TB_WARN=1` lists fallbacks). Status and measured
+  Nova numbers: `docs/BAREMETAL_TB_FRONTEND_ABI_STATUS.md`.
 - `check <model.rs> [extra.rs]` runs the driver-level rejection checks without
   emitting; `emit`/`emit-tree` run the same checks first.
 - `cargo ratchet <emit|run|emit-tree|run-tree|check> ...` is a Cargo
@@ -73,11 +86,36 @@ test binary.
   module and arity, and widens private module items needed by root wrappers.
   The full `ratchet-stdlib` tree emits, compiles, and passes its generated
   tests.
-- Incremental per-function cache: each action object and its stub metadata are
-  cached under `<out_dir>/.ratchet-cache` keyed by the model context plus the
-  action body; unchanged actions are not recompiled and unchanged object files
-  are not rewritten, so Cargo does not relink. Codegen/stub errors carry the
-  action's source line and column.
+- Response-file linking: `objects.rsp` lists absolute object paths and
+  generated `build.rs` emits one stable `-Wl,@objects.rsp` link arg with
+  `rerun-if-changed=build.rs` only. A body-only edit (stub byte-identical,
+  one object changed) touches `tests/**/*.rs` so cargo relinks the test
+  binary without recompiling the stub lib crate. GNU ld / LLD response
+  files; MSVC `-Wl,` form is not supported.
+- Incremental caches (exact-keyed; corrupt/stale = miss; each disableable
+  via `RATCHET_FRONTEND_NO_*_CACHE=1`): per-function codegen cache under
+  `<out_dir>/.ratchet-cache` including negative caching of lowering
+  failures and plain methods; header/body split parse cache (warm emit
+  syn-parses headers only, bodies materialize on codegen cache miss);
+  derive-expansion cache shared under `~/.cache/ratchet-frontend/expand`,
+  keyed by item text plus expander source hash; per-module patch cache
+  with name-based dependency hashes; instantiation-collection cache;
+  stub signature skip (body-only edits skip the stub render entirely).
+  A source manifest records per-file source hashes, generated-file
+  hashes, and object sizes; an unchanged re-emit returns without
+  parsing, codegen, or stub generation. Generated files are written
+  only when changed, and the unused `ratchet-stdlib` dependency is
+  omitted unless the stub references it. `RATCHET_FRONTEND_TIMING=1`
+  prints stage timings; a release build is much faster for repeated
+  emits. Codegen/stub errors carry the action's source line and column.
+  `scripts/frontend-bench.py --verify` is the regression gate;
+  `scripts/frontend-oracle.py [--split]` checks incremental output
+  byte-equals a clean one-shot build over random edit sequences.
+- Split stub: tree emits with enough modules generate per-module crates
+  (iface + SCC module groups + layouts/wrap chunks + main re-exports)
+  so cargo compiles them in parallel and shim-body edits recompile only
+  affected chunks; unplaceable references fall back to the monolithic
+  stub, `RATCHET_FRONTEND_NO_SPLIT=1` opts out.
 - Driver-level checks: storage/type walk (interior mutability, heap types,
   embedded components, wiring), behavior walk (statics, unmarked foreign
   calls, capitalized non-constructors, local trait/inherent impls, Drop,
@@ -87,7 +125,7 @@ test binary.
   `?`, match guards, data-dependent loops, recursion). All 55
   `compiler/fixtures` models accept/reject with the expected messages, and
   all stdlib models pass `check`.
-- Verified suites: `pipeline.rs` + `m1_helpers.rs` (17 tests), `lib.rs` +
+- Verified suites: `pipeline.rs` + `m1_helpers.rs` (18 tests), `lib.rs` +
   `pipeline.rs` (canonical 23-cycle `TopPipelineCL` trace), `lib.rs` +
   `m2_helpers.rs` (3 tests), `fifo_flagship.rs` + `m2_fifo_helpers.rs`,
   `fifo_flagship.rs` + `m2_bits_helpers.rs`, `param_regfile.rs` +
@@ -101,4 +139,8 @@ test binary.
 
 ## Not yet implemented
 
-- The M3 testbench tier remains rustc-compiled.
+- Shim bodies (`O3Core::build`, `cl_new`, Sim facade, `bind`,
+  `format!`, Result helpers) remain rustc-compiled in the stub;
+  fallback count 0 does not mean rustc share 0. See the status doc
+  for caveats (big stack frames, lowercase const patterns, name-based
+  patch-cache dependencies, manual cache-version bumps).
