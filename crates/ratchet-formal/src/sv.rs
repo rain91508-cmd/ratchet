@@ -1014,6 +1014,14 @@ fn past_depth(prop: &Prop) -> u32 {
 fn monitor_window(prop: &Prop) -> Result<u32, String> {
     match prop {
         Prop::Always(p) => monitor_window(p),
+        // disable iff over always unwraps per attempt,
+        // like top-level always itself.
+        Prop::DisableIf(_, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+            match p.as_ref() {
+                Prop::Always(inner) => monitor_window(inner),
+                _ => unreachable!(),
+            }
+        }
         _ if prop.is_liveness() => Err(
             "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n] / occurrence-range [->lo:hi]/[=lo:hi]) has no finite monitor window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
                 .to_string(),
@@ -1464,11 +1472,18 @@ pub fn emit_monitor(
                 prop_expr(a, d, by_leaf, leaf_at)?,
                 prop_expr(b, d + 1, by_leaf, leaf_at)?
             ),
-            Prop::DisableIf(c, p) => format!(
-                "({} || {})",
-                prop_expr(c, d, by_leaf, leaf_at)?,
-                prop_expr(p, d, by_leaf, leaf_at)?
-            ),
+            Prop::DisableIf(..) => {
+                // Not-false form of the async-abort pair:
+                // an aborted attempt does not fail. The
+                // hit form is the pair's true arm (see
+                // emit_monitor bad/hit split).
+                let w = prop.window().ok_or_else(|| {
+                    "monitor: disable iff over unbounded property has no finite window (refused by name)"
+                        .to_string()
+                })? as i64;
+                let (_, bad) = prop_pair(prop, d, d + w, by_leaf, leaf_at)?;
+                format!("(!{bad})")
+            }
             Prop::Past(p) => prop_expr(p, d - 1, by_leaf, leaf_at)?,
             Prop::SysFn(kind, name) => {
                 use crate::prop::SysFn;
@@ -1567,7 +1582,578 @@ pub fn emit_monitor(
             }
         })
     }
-    let holds = prop_expr(prop, 0, &by_leaf, &leaf_at)?;
+
+    // Three-valued decided pair as SV formulas, mirroring
+    // Prop::compile_decided: (decided true by horizon,
+    // decided false by horizon) for an attempt starting at
+    // attempt-relative offset `d`. Both low means undecided
+    // as of the horizon -- in flight or aborted by
+    // disable iff. Monitor bad/hit split on this pair so
+    // an aborted attempt is neither.
+    fn bool_and(parts: Vec<String>) -> String {
+        match parts.len() {
+            0 => "1'b1".to_string(),
+            1 => parts.into_iter().next().unwrap(),
+            _ => format!("({})", parts.join(" && ")),
+        }
+    }
+    fn bool_or(parts: Vec<String>) -> String {
+        match parts.len() {
+            0 => "1'b0".to_string(),
+            1 => parts.into_iter().next().unwrap(),
+            _ => format!("({})", parts.join(" || ")),
+        }
+    }
+    fn seq_end_pair(
+        prop: &Prop,
+        d: i64,
+        end: i64,
+        horizon: i64,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+        leaf_at: &dyn Fn(&str, i64) -> String,
+    ) -> Result<(String, String), String> {
+        if end >= d && end - d > 128 {
+            return Err(format!(
+                "monitor: sequence match-end expansion offset {} exceeds the named cap 128 (refused by name)",
+                end - d
+            ));
+        }
+        fn count_eq(
+            p: &Prop,
+            lo: i64,
+            hi: i64,
+            horizon: i64,
+            target: u32,
+            by_leaf: &BTreeMap<&str, &BoundLeaf>,
+            leaf_at: &dyn Fn(&str, i64) -> String,
+        ) -> Result<(String, String), String> {
+            let mut known: Vec<String> = Vec::new();
+            let mut unknown: Vec<String> = Vec::new();
+            for j in lo..hi {
+                let (a, b) = prop_pair(p, j, horizon, by_leaf, leaf_at)?;
+                known.push(format!("({a} ? 32'd1 : 32'd0)"));
+                unknown.push(format!("((!{a} && !{b}) ? 32'd1 : 32'd0)"));
+            }
+            let known = if known.is_empty() {
+                "32'd0".to_string()
+            } else {
+                format!("({})", known.join(" + "))
+            };
+            let unknown = if unknown.is_empty() {
+                "32'd0".to_string()
+            } else {
+                format!("({})", unknown.join(" + "))
+            };
+            Ok((
+                format!("(({known} == 32'd{target}) && ({unknown} == 32'd0))"),
+                format!(
+                    "(({known} > 32'd{target}) || (({known} + {unknown}) < 32'd{target}))"
+                ),
+            ))
+        }
+        Ok(match prop {
+            Prop::Leaf { .. }
+            | Prop::ArithCmp { .. }
+            | Prop::SysFn(..)
+            | Prop::Triggered(_) => {
+                let (a, b) = prop_pair(prop, d, horizon, by_leaf, leaf_at)?;
+                if end == d {
+                    (
+                        if end <= horizon { a } else { "1'b0".into() },
+                        b,
+                    )
+                } else {
+                    ("1'b0".into(), "1'b1".into())
+                }
+            }
+            Prop::Not(p) => {
+                if end != d {
+                    ("1'b0".into(), "1'b1".into())
+                } else if p.window() == Some(0) {
+                    let (a, b) = prop_pair(prop, d, horizon, by_leaf, leaf_at)?;
+                    (
+                        if end <= horizon { a } else { "1'b0".into() },
+                        b,
+                    )
+                } else {
+                    return Err(
+                        "monitor: negation of a temporal sequence as sequence operand (named refusal)"
+                            .into(),
+                    );
+                }
+            }
+            Prop::And(v) => {
+                if v.is_empty() {
+                    return Ok(if end == d {
+                        (
+                            if end <= horizon {
+                                "1'b1".into()
+                            } else {
+                                "1'b0".into()
+                            },
+                            "1'b0".into(),
+                        )
+                    } else {
+                        ("1'b0".into(), "1'b1".into())
+                    });
+                }
+                if end < d {
+                    return Ok(("1'b0".into(), "1'b1".into()));
+                }
+                fn combos(
+                    v: &[Prop],
+                    span: i64,
+                    idx: usize,
+                    cur: &mut Vec<i64>,
+                    out: &mut Vec<Vec<i64>>,
+                ) -> Result<(), String> {
+                    if out.len() > 4096 {
+                        return Err(
+                            "monitor: sequence `and` match-end expansion exceeds the named cap 4096 (refused by name)"
+                                .into(),
+                        );
+                    }
+                    if idx == v.len() {
+                        if cur.iter().max().copied().unwrap_or(0) == span {
+                            out.push(cur.clone());
+                        }
+                        return Ok(());
+                    }
+                    let w = v[idx].window().unwrap_or(0) as i64;
+                    for o in 0..=w.min(span) {
+                        cur.push(o);
+                        combos(v, span, idx + 1, cur, out)?;
+                        cur.pop();
+                    }
+                    Ok(())
+                }
+                let mut assignments = Vec::new();
+                combos(v, end - d, 0, &mut Vec::new(), &mut assignments)?;
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for assignment in assignments {
+                    let mut conj = Vec::new();
+                    let mut disj = Vec::new();
+                    for (p, o) in v.iter().zip(assignment.iter()) {
+                        let (a, b) =
+                            seq_end_pair(p, d, d + o, horizon, by_leaf, leaf_at)?;
+                        conj.push(a);
+                        disj.push(b);
+                    }
+                    true_terms.push(bool_and(conj));
+                    false_terms.push(bool_or(disj));
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+            Prop::Or(v) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for p in v {
+                    let (a, b) = seq_end_pair(p, d, end, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+            Prop::Next(p) => {
+                if end <= d {
+                    ("1'b0".into(), "1'b1".into())
+                } else {
+                    seq_end_pair(p, d + 1, end, horizon, by_leaf, leaf_at)?
+                }
+            }
+            Prop::Delay(n, p) => {
+                if end < d + *n as i64 {
+                    ("1'b0".into(), "1'b1".into())
+                } else {
+                    seq_end_pair(p, d + *n as i64, end, horizon, by_leaf, leaf_at)?
+                }
+            }
+            Prop::DelayRange(m, n, p) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in *m..=*n {
+                    let (a, b) = seq_end_pair(
+                        p,
+                        d + k as i64,
+                        end,
+                        horizon,
+                        by_leaf,
+                        leaf_at,
+                    )?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+            Prop::Eventually(n, p) => seq_end_pair(
+                &Prop::DelayRange(0, *n, p.clone()),
+                d,
+                end,
+                horizon,
+                by_leaf,
+                leaf_at,
+            )?,
+            Prop::Until(a, b, n) => {
+                if end < d || end > d + *n as i64 {
+                    ("1'b0".into(), "1'b1".into())
+                } else {
+                    let (bt, bf) = prop_pair(b, end, horizon, by_leaf, leaf_at)?;
+                    let mut conj = vec![bt];
+                    let mut block = vec![bf];
+                    for j in d..end {
+                        let (at, af) = prop_pair(a, j, horizon, by_leaf, leaf_at)?;
+                        conj.push(at);
+                        block.push(af);
+                    }
+                    (
+                        if end <= horizon {
+                            bool_and(conj)
+                        } else {
+                            "1'b0".into()
+                        },
+                        bool_or(block),
+                    )
+                }
+            }
+            Prop::Past(p) => {
+                if end != d {
+                    ("1'b0".into(), "1'b1".into())
+                } else if p.window() == Some(0) {
+                    let (a, b) = prop_pair(p, d - 1, horizon, by_leaf, leaf_at)?;
+                    (
+                        if end <= horizon { a } else { "1'b0".into() },
+                        b,
+                    )
+                } else {
+                    return Err(
+                        "monitor: temporal $past as sequence operand (named refusal)"
+                            .into(),
+                    );
+                }
+            }
+            Prop::Goto(p, count, bound) => {
+                if end < d || end > d + *bound as i64 {
+                    ("1'b0".into(), "1'b1".into())
+                } else {
+                    let (pt, pf) = prop_pair(p, end, horizon, by_leaf, leaf_at)?;
+                    let (ct, cf) =
+                        count_eq(p, d, end, horizon, count - 1, by_leaf, leaf_at)?;
+                    (
+                        if end <= horizon {
+                            bool_and(vec![pt, ct])
+                        } else {
+                            "1'b0".into()
+                        },
+                        bool_or(vec![pf, cf]),
+                    )
+                }
+            }
+            Prop::GotoUnbounded(p, count) => {
+                if end < d {
+                    ("1'b0".into(), "1'b1".into())
+                } else {
+                    let (pt, pf) = prop_pair(p, end, horizon, by_leaf, leaf_at)?;
+                    let (ct, cf) =
+                        count_eq(p, d, end, horizon, count - 1, by_leaf, leaf_at)?;
+                    (
+                        if end <= horizon {
+                            bool_and(vec![pt, ct])
+                        } else {
+                            "1'b0".into()
+                        },
+                        bool_or(vec![pf, cf]),
+                    )
+                }
+            }
+            Prop::NonConsecutive(p, count, bound) => {
+                if end < d || end > d + *bound as i64 {
+                    ("1'b0".into(), "1'b1".into())
+                } else {
+                    let (ct, cf) =
+                        count_eq(p, d, end + 1, horizon, *count, by_leaf, leaf_at)?;
+                    (
+                        if end <= horizon { ct } else { "1'b0".into() },
+                        cf,
+                    )
+                }
+            }
+            Prop::Intersect(a, b) => {
+                let (at, af) = seq_end_pair(a, d, end, horizon, by_leaf, leaf_at)?;
+                let (bt, bf) = seq_end_pair(b, d, end, horizon, by_leaf, leaf_at)?;
+                (bool_and(vec![at, bt]), bool_or(vec![af, bf]))
+            }
+            Prop::Throughout(e, seq) => {
+                let (st, sf) = seq_end_pair(seq, d, end, horizon, by_leaf, leaf_at)?;
+                let mut conj = vec![st];
+                let mut block = vec![sf];
+                if end >= d {
+                    for j in d..=end {
+                        let (et, ef) = prop_pair(e, j, horizon, by_leaf, leaf_at)?;
+                        conj.push(et);
+                        block.push(ef);
+                    }
+                }
+                (bool_and(conj), bool_or(block))
+            }
+            Prop::Within(inner, outer) => {
+                let (ot, of) =
+                    seq_end_pair(outer, d, end, horizon, by_leaf, leaf_at)?;
+                let mut contained_t = Vec::new();
+                let mut contained_f = Vec::new();
+                if end >= d {
+                    for s0 in d..=end {
+                        for e0 in s0..=end {
+                            let (a, b) = seq_end_pair(
+                                inner, s0, e0, horizon, by_leaf, leaf_at,
+                            )?;
+                            contained_t.push(a);
+                            contained_f.push(b);
+                        }
+                    }
+                }
+                (
+                    bool_and(vec![ot, bool_or(contained_t)]),
+                    bool_or(vec![of, bool_and(contained_f)]),
+                )
+            }
+            Prop::FirstMatch(p) => {
+                let (ht, hf) = seq_end_pair(p, d, end, horizon, by_leaf, leaf_at)?;
+                let mut earlier_t = Vec::new();
+                let mut earlier_f = Vec::new();
+                for j in d..end {
+                    let (a, b) = seq_end_pair(p, d, j, horizon, by_leaf, leaf_at)?;
+                    earlier_t.push(a);
+                    earlier_f.push(b);
+                }
+                (
+                    bool_and(vec![ht, bool_and(earlier_f)]),
+                    bool_or(vec![hf, bool_or(earlier_t)]),
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "monitor: property form {prop:?} is not a bounded sequence operand (named refusal; no match end)"
+                ))
+            }
+        })
+    }
+    fn prop_pair(
+        prop: &Prop,
+        d: i64,
+        horizon: i64,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+        leaf_at: &dyn Fn(&str, i64) -> String,
+    ) -> Result<(String, String), String> {
+        if d > horizon {
+            return Ok(("1'b0".into(), "1'b0".into()));
+        }
+        if let Some(e) = prop.breadth_error() {
+            return Err(format!("monitor: {e}"));
+        }
+        Ok(match prop {
+            Prop::Leaf { .. }
+            | Prop::ArithCmp { .. }
+            | Prop::SysFn(..)
+            | Prop::Triggered(_) => {
+                let e = prop_expr(prop, d, by_leaf, leaf_at)?;
+                (e.clone(), format!("(!{e})"))
+            }
+            Prop::Not(p) => {
+                let (a, b) = prop_pair(p, d, horizon, by_leaf, leaf_at)?;
+                (b, a)
+            }
+            Prop::And(v) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for p in v {
+                    let (a, b) = prop_pair(p, d, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_and(true_terms), bool_or(false_terms))
+            }
+            Prop::Or(v) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for p in v {
+                    let (a, b) = prop_pair(p, d, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+            Prop::Next(p) => prop_pair(p, d + 1, horizon, by_leaf, leaf_at)?,
+            Prop::Delay(n, p) => {
+                prop_pair(p, d + *n as i64, horizon, by_leaf, leaf_at)?
+            }
+            Prop::DelayRange(m, n, p) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in *m..=*n {
+                    let (a, b) =
+                        prop_pair(p, d + k as i64, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+            Prop::Eventually(n, p) => prop_pair(
+                &Prop::DelayRange(0, *n, p.clone()),
+                d,
+                horizon,
+                by_leaf,
+                leaf_at,
+            )?,
+            Prop::Until(a, b, n) => {
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for k in 0..=*n {
+                    let (bt, bf) =
+                        prop_pair(b, d + k as i64, horizon, by_leaf, leaf_at)?;
+                    let mut conj = vec![bt];
+                    let mut block = vec![bf];
+                    for j in 0..k {
+                        let (at, af) =
+                            prop_pair(a, d + j as i64, horizon, by_leaf, leaf_at)?;
+                        conj.push(at);
+                        block.push(af);
+                    }
+                    true_terms.push(bool_and(conj));
+                    false_terms.push(bool_or(block));
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+            Prop::Overlap(a, b) => {
+                let (at, af) = prop_pair(a, d, horizon, by_leaf, leaf_at)?;
+                let (bt, bf) = prop_pair(b, d, horizon, by_leaf, leaf_at)?;
+                (
+                    bool_or(vec![af, bool_and(vec![at.clone(), bt])]),
+                    bool_and(vec![at, bf]),
+                )
+            }
+            Prop::NonOverlap(a, b) => {
+                let (at, af) = prop_pair(a, d, horizon, by_leaf, leaf_at)?;
+                let (bt, bf) = prop_pair(b, d + 1, horizon, by_leaf, leaf_at)?;
+                (
+                    bool_or(vec![af, bool_and(vec![at.clone(), bt])]),
+                    bool_and(vec![at, bf]),
+                )
+            }
+            Prop::DisableIf(c, p) => {
+                // Async abort, decision-time exact (mirrors
+                // Prop::compile_decided): decides at the
+                // first cycle p decides, only if c is
+                // decided false on every cycle through it.
+                let scan_end = match p.window() {
+                    Some(w) => {
+                        if w > 128 {
+                            return Err(format!(
+                                "monitor: disable iff body window {w} exceeds the named expansion cap 128 (refused by name; evaluator/native SVA have no cap)"
+                            ));
+                        }
+                        horizon.min(d + w as i64)
+                    }
+                    None => {
+                        return Err(
+                            "monitor: disable iff over unbounded property has no finite window (refused by name; native SVA emission or ranking discharge)"
+                                .to_string(),
+                        )
+                    }
+                };
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for dd in d..=scan_end {
+                    let (pt, pf) = prop_pair(p, d, dd, by_leaf, leaf_at)?;
+                    let (pt_prev, pf_prev) = if dd == d {
+                        ("1'b0".to_string(), "1'b0".to_string())
+                    } else {
+                        prop_pair(p, d, dd - 1, by_leaf, leaf_at)?
+                    };
+                    let mut no_abort = Vec::new();
+                    for k in d..=dd {
+                        no_abort.push(prop_pair(c, k, k, by_leaf, leaf_at)?.1);
+                    }
+                    let first = bool_and(vec![
+                        format!("(!{pt_prev})"),
+                        format!("(!{pf_prev})"),
+                        bool_and(no_abort),
+                    ]);
+                    true_terms.push(bool_and(vec![pt, first.clone()]));
+                    false_terms.push(bool_and(vec![pf, first]));
+                }
+                (bool_or(true_terms), bool_or(false_terms))
+            }
+            Prop::Past(p) => prop_pair(p, d - 1, horizon, by_leaf, leaf_at)?,
+            // Monitor attempt semantics: always unwraps
+            // per attempt (top-level in emit_monitor,
+            // nested here mirrors prop_expr).
+            Prop::Always(p) => prop_pair(p, d, horizon, by_leaf, leaf_at)?,
+            Prop::StrongEventually(_)
+            | Prop::StrongAlways(_)
+            | Prop::StrongUntil(..)
+            | Prop::WeakUntil(..)
+            | Prop::GotoRange(..)
+            | Prop::NonConsecutiveRange(..)
+            | Prop::GotoUnbounded(..) => {
+                return Err(
+                    "monitor: liveness property has no finite window (refused by name)"
+                        .to_string(),
+                )
+            }
+            Prop::Goto(..)
+            | Prop::NonConsecutive(..)
+            | Prop::Intersect(..)
+            | Prop::Throughout(..)
+            | Prop::Within(..)
+            | Prop::FirstMatch(_) => {
+                let w = prop.window().ok_or_else(|| {
+                    "monitor: unbounded sequence window (refused by name)".to_string()
+                })? as i64;
+                if w > 128 {
+                    return Err(format!(
+                        "monitor: sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for o in 0..=w {
+                    let (a, b) =
+                        seq_end_pair(prop, d, d + o, horizon, by_leaf, leaf_at)?;
+                    true_terms.push(a);
+                    false_terms.push(b);
+                }
+                (bool_or(true_terms), bool_and(false_terms))
+            }
+        })
+    }
+    // Effective per-attempt property: top-level always and
+    // disable-over-always unwrap (monitor attempts every
+    // cycle already).
+    let effective_owned: Prop;
+    let effective: &Prop = match prop {
+        Prop::Always(inner) => inner.as_ref(),
+        Prop::DisableIf(c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+            match p.as_ref() {
+                Prop::Always(inner) => {
+                    effective_owned =
+                        Prop::DisableIf(c.clone(), inner.clone());
+                    &effective_owned
+                }
+                _ => unreachable!(),
+            }
+        }
+        p => p,
+    };
+    let (holds, bad_expr, hit_expr) = if effective.contains_disable() {
+        let (hit, bad) =
+            prop_pair(effective, 0, window as i64, &by_leaf, &leaf_at)?;
+        (format!("(!{bad})"), bad, hit)
+    } else {
+        let holds = prop_expr(effective, 0, &by_leaf, &leaf_at)?;
+        (holds.clone(), format!("(!{holds})"), holds)
+    };
+
     let kind_name = match named.kind {
         PropKind::Assert => "assert",
         PropKind::Assume => "assume",
@@ -1661,8 +2247,12 @@ pub fn emit_monitor(
         "    assign attempt_valid = (cycle_count >= 32'd{hist});\n"
     ));
     sv.push_str(&format!("    wire holds = {holds};\n"));
-    sv.push_str("    assign bad = attempt_valid && !holds;\n");
-    sv.push_str("    assign hit = attempt_valid && holds;\n");
+    sv.push_str(&format!(
+        "    assign bad = attempt_valid && {bad_expr};\n"
+    ));
+    sv.push_str(&format!(
+        "    assign hit = attempt_valid && {hit_expr};\n"
+    ));
     sv.push_str("`ifdef RATCHET_FORMAL_ASSERT\n");
     match named.kind {
         PropKind::Assert => {
@@ -1702,14 +2292,26 @@ pub fn emit_monitor(
 // Translation preserves the concrete evaluator / monitor
 // attempt semantics exactly, which is not always the
 // idiomatic SVA spelling:
-// - `disable_if(c, p)` in the property AST aborts only on
-//   c at the attempt cycle; SVA `disable iff` aborts on c
-//   at any cycle of the attempt. It is therefore spelled
-//   `(c or p)`, never `disable iff`. The only
-//   `disable iff` emitted is reset / $past-history guard:
-//   attempts before cycle `past` are undecided in the
-//   evaluator, and the guard only rises, so it cannot
-//   abort a started attempt.
+// - `disable_if(c, p)` / SVA `disable iff (c) p` is true
+//   asynchronous abort in every route: c at any cycle
+//   from attempt start through p's deciding cycle
+//   aborts the attempt (neither pass/fail nor cover
+//   hit); c after p decided does not retroactively
+//   abort. A top-level disable (optionally under / over
+//   top-level `always`, which unwraps per attempt)
+//   spells the actual SVA `disable iff`, merged with
+//   the reset / $past-history guard. Nested disable
+//   refuses by name here (IEEE disable is a
+//   property_spec form; evaluator/SMT/monitor support
+//   the nested combinator), as does a disable over a
+//   body whose native translation is a deciding-cycle
+//   $past expansion (bounded until with boolean sides,
+//   bounded goto/non-consecutive/intersect/throughout/
+//   within/first_match): that attempt stays pending
+//   until attempt+window in SVA, so a disable after
+//   the logical decision would abort it there but not
+//   in the evaluator -- monitor/SMT/evaluator remain
+//   exact for those bodies.
 // - Overlap/non-overlap with a non-sequence antecedent
 //   spell `(not a) or b` / `(not a) or ##1 b` (SVA
 //   implication would start b at the antecedent match
@@ -2435,29 +3037,14 @@ fn sva_translate(
                 ))
             }
         }
-        Prop::DisableIf(c, p) => {
-            // Attempt-cycle abort only, never
-            // `disable iff` (see module note above).
-            // Assert/assume spell `(!c) |-> p` (vacuous
-            // pass when c at the attempt cycle); cover
-            // spells `(c or p)` so the hit fires on c.
-            let fc = sva_translate(c, by_leaf, kind)?;
-            let fp = sva_translate(p, by_leaf, kind)?;
-            match kind {
-                PropKind::Cover => {
-                    SvaForm::Prop(format!("({} or {})", fc.text(), fp.text()))
-                }
-                _ if fc.is_seq() => SvaForm::Prop(format!(
-                    "((not {}) |-> {})",
-                    fc.text(),
-                    fp.text()
-                )),
-                _ => SvaForm::Prop(format!(
-                    "((not {}) or {})",
-                    fc.text(),
-                    fp.text()
-                )),
-            }
+        Prop::DisableIf(..) => {
+            // Top-level disable is extracted by
+            // emit_native_sva into the actual SVA
+            // `disable iff`; reaching here means nested.
+            return Err(
+                "native SVA: nested disable iff refused by name (IEEE disable is a property_spec form; only a top-level disable, optionally under/over top-level always, spells native disable iff -- evaluator/SMT/monitor support the nested combinator)"
+                    .to_string(),
+            );
         }
         Prop::StrongEventually(p) => {
             let f = sva_translate(p, by_leaf, kind)?;
@@ -2589,9 +3176,20 @@ pub fn emit_native_sva(
     named: &NamedProp,
     bindings: &[BoundLeaf],
 ) -> Result<NativeSva, String> {
-    let effective = match &named.prop {
-        Prop::Always(inner) => inner.as_ref(),
-        p => p,
+    // Top-level disable extraction: `disable iff (c) p`,
+    // `always disable_if(c, p)`, and
+    // `disable_if(c, always p)` all unwrap to per-attempt
+    // disable condition c over body p.
+    let (disable_cond, effective): (Option<&Prop>, &Prop) = match &named.prop {
+        Prop::Always(inner) => match inner.as_ref() {
+            Prop::DisableIf(c, p) => (Some(c.as_ref()), p.as_ref()),
+            p => (None, p),
+        },
+        Prop::DisableIf(c, p) => match p.as_ref() {
+            Prop::Always(inner) => (Some(c.as_ref()), inner.as_ref()),
+            p => (Some(c.as_ref()), p),
+        },
+        p => (None, p),
     };
     fn contains_always(prop: &Prop) -> bool {
         match prop {
@@ -2624,8 +3222,14 @@ pub fn emit_native_sva(
             | Prop::Within(a, b) => contains_always(a) || contains_always(b),
         }
     }
-    if let Some(e) = effective.breadth_error() {
+    if let Some(e) = named.prop.breadth_error() {
         return Err(format!("native SVA: {e}"));
+    }
+    if effective.contains_disable() {
+        return Err(
+            "native SVA: nested disable iff refused by name (IEEE disable is a property_spec form; only a top-level disable, optionally under/over top-level always, spells native disable iff -- evaluator/SMT/monitor support the nested combinator)"
+                .to_string(),
+        );
     }
     if contains_always(effective) {
         return Err(
@@ -2651,6 +3255,67 @@ pub fn emit_native_sva(
             ));
         }
     }
+    // A disable over a deciding-cycle $past expansion
+    // body would abort in SVA after the logical decision
+    // (attempt pending until attempt+window) but not in
+    // the evaluator: refuse by name on this route.
+    fn contains_deciding_expansion(
+        prop: &Prop,
+        by_leaf: &BTreeMap<&str, &BoundLeaf>,
+    ) -> bool {
+        match prop {
+            Prop::Goto(..)
+            | Prop::NonConsecutive(..)
+            | Prop::Intersect(..)
+            | Prop::Throughout(..)
+            | Prop::Within(..)
+            | Prop::FirstMatch(_) => true,
+            Prop::Until(a, b, _) => {
+                (matches!(sva_bool_expr(a, by_leaf), Ok(Some(_)))
+                    && matches!(sva_bool_expr(b, by_leaf), Ok(Some(_))))
+                    || contains_deciding_expansion(a, by_leaf)
+                    || contains_deciding_expansion(b, by_leaf)
+            }
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::GotoRange(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
+            | Prop::Triggered(p) => contains_deciding_expansion(p, by_leaf),
+            Prop::And(v) | Prop::Or(v) => {
+                v.iter().any(|p| contains_deciding_expansion(p, by_leaf))
+            }
+            Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b) => {
+                contains_deciding_expansion(a, by_leaf)
+                    || contains_deciding_expansion(b, by_leaf)
+            }
+        }
+    }
+    if disable_cond.is_some() && contains_deciding_expansion(effective, &by_leaf) {
+        return Err(
+            "native SVA: disable iff over a deciding-cycle expansion body (bounded until with boolean sides, bounded goto/non-consecutive/intersect/throughout/within/first_match) refused by name (the SVA attempt stays pending until attempt+window, so a disable after the logical decision would abort there but not in the evaluator; monitor/SMT/evaluator are exact for this body)"
+                .to_string(),
+        );
+    }
+    let disable_expr = match disable_cond {
+        Some(c) => Some(sva_bool_expr(c, &by_leaf)?.ok_or_else(|| {
+            "native SVA: disable iff condition is not a boolean SVA expression (named refusal; evaluator/SMT/monitor accept the window-0 condition)"
+                .to_string()
+        })?),
+        None => None,
+    };
     let property = sva_translate(effective, &by_leaf, named.kind)?.text().to_string();
     let kind_name = match named.kind {
         PropKind::Assert => "assert",
@@ -2733,10 +3398,14 @@ pub fn emit_native_sva(
         }
     }
     sv.push_str("        end\n    end\n");
-    let disable = if past > 0 {
+    let base_disable = if past > 0 {
         format!("rst || (cycle_count < 32'd{past})")
     } else {
         "rst".to_string()
+    };
+    let disable = match &disable_expr {
+        Some(cond) => format!("{base_disable} || ({cond})"),
+        None => base_disable,
     };
     sv.push_str(&format!(
         "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n"

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use crate::hash::{FastMap, FastSet};
 use std::path::Path;
 
 use syn::{Attribute, Expr, FnArg, GenericArgument, Item, Pat, PathArguments, Signature, Stmt, Type};
@@ -42,20 +42,20 @@ struct FnInfo {
 }
 
 struct Checker {
-    components: HashMap<String, ComponentInfo>,
-    structs: HashMap<String, StructInfo>,
-    enums: HashMap<String, EnumInfo>,
-    aliases: HashMap<String, Type>,
-    statics: HashSet<String>,
-    foreign_components: HashSet<String>,
-    enum_variants: HashSet<String>,
-    tuple_structs: HashSet<String>,
+    components: FastMap<String, ComponentInfo>,
+    structs: FastMap<String, StructInfo>,
+    enums: FastMap<String, EnumInfo>,
+    aliases: FastMap<String, Type>,
+    statics: FastSet<String>,
+    foreign_components: FastSet<String>,
+    enum_variants: FastSet<String>,
+    tuple_structs: FastSet<String>,
     fns: Vec<FnInfo>,
-    free_fns: HashMap<String, Vec<usize>>,
-    free_fns_qualified: HashMap<String, Vec<usize>>,
-    inherent_methods: HashMap<(String, String), Vec<usize>>,
-    trait_methods: HashMap<(String, String), Vec<usize>>,
-    trait_impls: HashMap<(String, String), Vec<usize>>,
+    free_fns: FastMap<String, Vec<usize>>,
+    free_fns_qualified: FastMap<String, Vec<usize>>,
+    inherent_methods: FastMap<(String, String), Vec<usize>>,
+    trait_methods: FastMap<(String, String), Vec<usize>>,
+    trait_impls: FastMap<(String, String), Vec<usize>>,
     overflow_pin: bool,
 }
 
@@ -238,20 +238,20 @@ fn is_heap_owning_name(n: &str) -> bool {
 impl Checker {
     fn new(overflow_pin: bool) -> Self {
         Self {
-            components: HashMap::new(),
-            structs: HashMap::new(),
-            enums: HashMap::new(),
-            aliases: HashMap::new(),
-            statics: HashSet::new(),
-            foreign_components: HashSet::new(),
-            enum_variants: HashSet::new(),
-            tuple_structs: HashSet::new(),
+            components: FastMap::default(),
+            structs: FastMap::default(),
+            enums: FastMap::default(),
+            aliases: FastMap::default(),
+            statics: FastSet::default(),
+            foreign_components: FastSet::default(),
+            enum_variants: FastSet::default(),
+            tuple_structs: FastSet::default(),
             fns: Vec::new(),
-            free_fns: HashMap::new(),
-            free_fns_qualified: HashMap::new(),
-            inherent_methods: HashMap::new(),
-            trait_methods: HashMap::new(),
-            trait_impls: HashMap::new(),
+            free_fns: FastMap::default(),
+            free_fns_qualified: FastMap::default(),
+            inherent_methods: FastMap::default(),
+            trait_methods: FastMap::default(),
+            trait_impls: FastMap::default(),
             overflow_pin,
         }
     }
@@ -503,7 +503,7 @@ impl Checker {
         None
     }
 
-    fn contains_wiring(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+    fn contains_wiring(&self, ty: &Type, seen: &mut FastSet<String>) -> bool {
         let ty = self.expand_alias(ty);
         match &ty {
             Type::Reference(r) => self.contains_wiring(&r.elem, seen),
@@ -548,7 +548,7 @@ impl Checker {
         ty: &Type,
         synth: bool,
         temporary: bool,
-        seen: &mut HashSet<String>,
+        seen: &mut FastSet<String>,
     ) -> Result<(), String> {
         let ty = self.expand_alias(ty);
         match &ty {
@@ -668,7 +668,7 @@ impl Checker {
         for comp in self.components.values() {
             for f in &comp.fields {
                 if f.class == "ghost" {
-                    let mut seen = HashSet::new();
+                    let mut seen = FastSet::default();
                     if self.contains_wiring(&f.ty, &mut seen) {
                         return Err(format!(
                             "interface-only access: ghost field `{}` of `{}` holds wiring",
@@ -678,7 +678,7 @@ impl Checker {
                     continue;
                 }
                 if f.class == "probe" {
-                    let mut seen = HashSet::new();
+                    let mut seen = FastSet::default();
                     self.walk_storage_type(&f.ty, comp.synth, false, &mut seen)?;
                     continue;
                 }
@@ -686,7 +686,7 @@ impl Checker {
                     continue;
                 }
                 if f.class == "state" || f.class == "pending" || f.class == "next" {
-                    let mut seen = HashSet::new();
+                    let mut seen = FastSet::default();
                     if self.contains_wiring(&f.ty, &mut seen) {
                         return Err(format!(
                             "interface-only access: `{}` field `{}` of `{}` holds wiring",
@@ -694,7 +694,7 @@ impl Checker {
                         ));
                     }
                 }
-                let mut seen = HashSet::new();
+                let mut seen = FastSet::default();
                 self.walk_storage_type(&f.ty, comp.synth, false, &mut seen)?;
             }
         }
@@ -739,9 +739,9 @@ struct BodyCtx<'a> {
     root: String,
     synth: bool,
     self_ty: Option<String>,
-    env: HashMap<String, Type>,
+    env: FastMap<String, Type>,
     stack: Vec<usize>,
-    visited: HashSet<usize>,
+    visited: FastSet<usize>,
 }
 
 impl<'a> BodyCtx<'a> {
@@ -778,7 +778,7 @@ impl<'a> BodyCtx<'a> {
                     if let Pat::Ident(pi) = &*pt.pat {
                         self.env.insert(pi.ident.to_string(), (*pt.ty).clone());
                     }
-                    let mut seen = HashSet::new();
+                    let mut seen = FastSet::default();
                     self.checker.walk_storage_type(&pt.ty, self.synth, true, &mut seen)?;
                 }
             }
@@ -956,7 +956,7 @@ impl<'a> BodyCtx<'a> {
                         }
                     }
                     if let Some(ty) = &inferred {
-                        let mut seen = HashSet::new();
+                        let mut seen = FastSet::default();
                         self.checker.walk_storage_type(ty, self.synth, true, &mut seen)?;
                         self.check_drop_for_type(ty)?;
                     }
@@ -1309,7 +1309,7 @@ impl<'a> BodyCtx<'a> {
             if let Some(comp) = self.checker.components.get(&bn) {
                 if let Some(f) = comp.fields.iter().find(|f| f.name == field) {
                     if f.class != "caller" {
-                        let mut seen = HashSet::new();
+                        let mut seen = FastSet::default();
                         if self.checker.contains_wiring(&f.ty, &mut seen) {
                             return Err(self.err(format!(
                                 "interface-only access: action projects through handle/wiring field `{field}` of `{bn}`"
@@ -1318,7 +1318,7 @@ impl<'a> BodyCtx<'a> {
                     }
                 }
             }
-            let mut seen = HashSet::new();
+            let mut seen = FastSet::default();
             if self.checker.contains_wiring(&bt, &mut seen) && !self.checker.is_component(&bn) {
                 return Err(self.err(format!(
                     "interface-only access: action projects through handle-containing value `{bn}`"
@@ -1743,9 +1743,9 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
             root: format!("{}", f.name),
             synth,
             self_ty: f.self_ty.clone(),
-            env: HashMap::new(),
+            env: FastMap::default(),
             stack: Vec::new(),
-            visited: HashSet::new(),
+            visited: FastSet::default(),
         };
         ctx.check_fn(idx)?;
     }
@@ -1760,9 +1760,9 @@ pub fn check_paths(paths: &[&Path]) -> Result<(), String> {
                     root: format!("probe `{}` of `{}`", f.name, comp.name),
                     synth: comp.synth,
                     self_ty: Some(comp.name.clone()),
-                    env: HashMap::new(),
+                    env: FastMap::default(),
                     stack: Vec::new(),
-                    visited: HashSet::new(),
+                    visited: FastSet::default(),
                 };
                 ctx.check_expr(e)?;
             }

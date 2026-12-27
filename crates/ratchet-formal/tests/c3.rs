@@ -1856,12 +1856,53 @@ fn invariant_for(name: &str) -> Option<ratchet_formal::Expr> {
                     .collect(),
             ))
         }
-        "SyncFifoCL" | "SyncFifoBufferedCL" => {
+        "SyncFifoCL" => {
             use ratchet_formal::Expr;
             Some(Expr::and(vec![
                 Expr::ult(Expr::bv_var("head", 32), Expr::bv(4, 32)),
                 Expr::ult(Expr::bv_var("tail", 32), Expr::bv(4, 32)),
             ]))
+        }
+        "SyncFifoBufferedCL" => {
+            // Corpus point DEPTH=4, T=u64: inner FIFO
+            // depth 3 head/tail/inner_level relation,
+            // occupied inner entries Poison-initialized,
+            // unused fourth slot never initialized,
+            // output register initialized when valid,
+            // pending claims riding their guards.
+            // Mirrors `sync_fifo_buffered_invariant` in
+            // tests/unknowns_sliced.rs (preservation
+            // pair-required there); without it state
+            // correspondence is not inductive.
+            use ratchet_formal::Expr;
+            let bv = |n: &str| Expr::bv_var(n, 32);
+            let lit = |v: u128| Expr::bv(v, 32);
+            let mut parts = vec![
+                Expr::ult(bv("head"), lit(3)),
+                Expr::ult(bv("tail"), lit(3)),
+                Expr::ule(bv("inner_level"), lit(3)),
+                Expr::eq(
+                    bv("tail"),
+                    Expr::urem(Expr::add(bv("head"), bv("inner_level")), lit(3)),
+                ),
+                Expr::bool_var("data.init[3]").not(),
+                Expr::implies(Expr::bool_var("out_valid"), Expr::bool_var("out_data.init")),
+                Expr::implies(
+                    Expr::bool_var("push_req.valid"),
+                    Expr::ult(bv("inner_level"), lit(3)),
+                ),
+                Expr::implies(Expr::bool_var("pop_req.valid"), Expr::bool_var("out_valid")),
+                Expr::bool_var("push_req.consumed").not(),
+                Expr::bool_var("pop_req.consumed").not(),
+            ];
+            for i in 0..3u128 {
+                let off = Expr::urem(Expr::sub(Expr::add(lit(i), lit(3)), bv("head")), lit(3));
+                parts.push(Expr::implies(
+                    Expr::ult(off, bv("inner_level")),
+                    Expr::bool_var(format!("data.init[{i}]")),
+                ));
+            }
+            Some(Expr::and(parts))
         }
         "FpDivSqrtCL" => {
             // Strengthened boundary invariant, proved

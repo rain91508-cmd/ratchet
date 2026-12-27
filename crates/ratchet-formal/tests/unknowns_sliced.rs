@@ -532,6 +532,50 @@ fn packet_fifo_invariant() -> Expr {
 }
 
 
+/// SyncFifoBufferedCL corpus-point invariant (DEPTH=4,
+/// T=u64): inner FIFO depth 3 head/tail/inner_level
+/// relation, occupied inner entries Poison-initialized,
+/// the unused fourth storage slot never initialized,
+/// output register initialized when valid, and pending
+/// claims riding their guards (push presented only
+/// inner-not-full, pop only out_valid; neither consumed
+/// at the post-ONCE boundary). Without it state
+/// correspondence is not inductive (prove FAIL, BMC
+/// base PASS -- the harness-only class). Per-clause step
+/// preservation pair-required via
+/// `unknowns_c3_unknown5_invariant_gate` with
+/// RATCHET_FORMAL_UNK5_INV_TARGETS=SyncFifoBufferedCL.
+fn sync_fifo_buffered_invariant() -> Expr {
+    let bv = |n: &str| Expr::bv_var(n, 32);
+    let lit = |v: u128| Expr::bv(v, 32);
+    let mut parts = vec![
+        Expr::ult(bv("head"), lit(3)),
+        Expr::ult(bv("tail"), lit(3)),
+        Expr::ule(bv("inner_level"), lit(3)),
+        Expr::eq(
+            bv("tail"),
+            Expr::urem(Expr::add(bv("head"), bv("inner_level")), lit(3)),
+        ),
+        Expr::bool_var("data.init[3]").not(),
+        Expr::implies(Expr::bool_var("out_valid"), Expr::bool_var("out_data.init")),
+        Expr::implies(
+            Expr::bool_var("push_req.valid"),
+            Expr::ult(bv("inner_level"), lit(3)),
+        ),
+        Expr::implies(Expr::bool_var("pop_req.valid"), Expr::bool_var("out_valid")),
+        Expr::bool_var("push_req.consumed").not(),
+        Expr::bool_var("pop_req.consumed").not(),
+    ];
+    for i in 0..3u128 {
+        let off = Expr::urem(Expr::sub(Expr::add(lit(i), lit(3)), bv("head")), lit(3));
+        parts.push(Expr::implies(
+            Expr::ult(off, bv("inner_level")),
+            Expr::bool_var(format!("data.init[{i}]")),
+        ));
+    }
+    Expr::and(parts)
+}
+
 /// Unknown-5 strengthened boundary invariants
 /// (2026-12-26). Boundary is post-ONCE: pending and
 /// `Next` slots presented this tick ride to next tick's
@@ -959,6 +1003,7 @@ fn invariant_for(name: &str) -> Option<Expr> {
             ),
         ])),
         "PacketFifoCL" => Some(packet_fifo_invariant()),
+        "SyncFifoBufferedCL" => Some(sync_fifo_buffered_invariant()),
         _ => None,
     }
 }
@@ -4130,3 +4175,164 @@ fn unknowns_c3_decomposed() {
     }
 }
 
+/// Remaining-8 closure (2026-12-27): the last C3 classes
+/// after Unknown reached 0 -- prove-only 3
+/// (ChiselArbiterCL, PrimArbiterFixedCL, ArbiterCL: both
+/// original engines prove, BMC base Unknown under load),
+/// z3-only 4 (SerDivCL, UpConverterCL,
+/// PacketDispatcherCL, PacketFifoCL: z3 prove + BMC,
+/// cvc5 Unknown), harness-only 1 (SyncFifoBufferedCL:
+/// induction FAIL, BMC-clean, invariant gap). Under the
+/// any-two-engines ruling with the lean slang script
+/// (`sby_config_slang_min`) the full miter of each of
+/// the first seven proves bitwuzla+boolector at the
+/// original 60 s/engine cap, BMC-6 PASS, negated
+/// `corr_io` mutant FAIL -- no decomposition needed;
+/// their tabled classes were z3/cvc5-and-load artifacts,
+/// not cone walls. SyncFifoBufferedCL closes with the
+/// strengthened boundary invariant
+/// (`sync_fifo_buffered_invariant`, init-checked here,
+/// per-clause preservation pair-required in
+/// `unknowns_c3_unknown5_invariant_gate`): prove
+/// bitwuzla+boolector PASS, BMC-6 PASS, mutant FAIL.
+/// Differential controls: the same SyncFifoBufferedCL
+/// miter without the invariant FAILs induction
+/// (bitwuzla), so the invariant is load-bearing and
+/// the script does not mask assertions; SerDivCL (the
+/// largest cone) also proves under the opt-full script,
+/// so the verdict is not a lean-script artifact.
+/// Env-gated heavy: RATCHET_FORMAL_REM8=1, optional
+/// RATCHET_FORMAL_REM8_ONLY=<component>.
+#[test]
+fn unknowns_c3_remaining8() {
+    if tool_gate("unknowns_c3_remaining8", "RATCHET_FORMAL_SBY", "sby").is_none() {
+        return;
+    }
+    if std::env::var_os("RATCHET_FORMAL_REM8").is_none() {
+        println!("unknowns_c3_remaining8: skip (set RATCHET_FORMAL_REM8=1)");
+        return;
+    }
+    let only = std::env::var("RATCHET_FORMAL_REM8_ONLY").ok();
+    for name in [
+        "ChiselArbiterCL",
+        "PrimArbiterFixedCL",
+        "ArbiterCL",
+        "SerDivCL",
+        "UpConverterCL",
+        "PacketDispatcherCL",
+        "PacketFifoCL",
+        "SyncFifoBufferedCL",
+    ] {
+        if let Some(only) = &only {
+            if only != name {
+                continue;
+            }
+        }
+        let (enc, _) = corpus_enc(name);
+        let dut = emit_dut(name);
+        let inv = invariant_for(name);
+        if name == "SyncFifoBufferedCL" {
+            assert_init_holds(name, &enc, inv.as_ref().unwrap());
+        }
+        let miter = ratchet_formal::refine::emit_miter(
+            &enc,
+            &dut.sv,
+            &dut.module,
+            &dut.ports,
+            &dut.signals,
+            inv.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("{name} miter: {e}"));
+        println!(
+            "{name} rem8 dut {} B miter {} B",
+            dut.sv.len(),
+            miter.sv.len()
+        );
+        for engine in ["bitwuzla", "boolector"] {
+            let (v, t, out) = sby_run_slang_min(
+                &format!("{name}-rem8"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                engine,
+                60,
+            );
+            println!("{name} rem8 prove4 {engine} {v} {:.1}s", t.as_secs_f64());
+            assert_eq!(v, "PASS", "{name} prove {engine} must PASS\n{out}");
+        }
+        let (v, t, out) = sby_run_slang_min(
+            &format!("{name}-rem8"),
+            &miter.sv,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!("{name} rem8 bmc6 bitwuzla {v} {:.1}s", t.as_secs_f64());
+        assert_eq!(v, "PASS", "{name} bmc6 must PASS\n{out}");
+        let mutated = miter.sv.replace("assert (corr_io);", "assert (!corr_io);");
+        assert_ne!(mutated, miter.sv, "{name} mutation must apply");
+        let (v, t, out) = sby_run_slang_min(
+            &format!("{name}-rem8-mut"),
+            &mutated,
+            &miter.top,
+            "bmc",
+            6,
+            "bitwuzla",
+            60,
+        );
+        println!(
+            "{name} rem8 mutated bmc6 bitwuzla {v} {:.1}s",
+            t.as_secs_f64()
+        );
+        assert_eq!(v, "FAIL", "{name} mutant differential control\n{out}");
+        if name == "SyncFifoBufferedCL" {
+            // Differential: without the strengthened
+            // invariant the induction step FAILs (the
+            // harness-only gap), so the invariant above
+            // is what closes it.
+            let bare = ratchet_formal::refine::emit_miter(
+                &enc,
+                &dut.sv,
+                &dut.module,
+                &dut.ports,
+                &dut.signals,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{name} bare miter: {e}"));
+            let (v, t, out) = sby_run_slang_min(
+                &format!("{name}-rem8-bare"),
+                &bare.sv,
+                &bare.top,
+                "prove",
+                4,
+                "bitwuzla",
+                60,
+            );
+            println!(
+                "{name} rem8 bare prove4 bitwuzla {v} {:.1}s",
+                t.as_secs_f64()
+            );
+            assert_eq!(v, "FAIL", "{name} bare induction must FAIL\n{out}");
+        }
+        if name == "SerDivCL" {
+            // Differential: opt-full script agrees.
+            let (v, t, out) = sby_run_slang_optfull(
+                &format!("{name}-rem8-optfull"),
+                &miter.sv,
+                &miter.top,
+                "prove",
+                4,
+                "bitwuzla",
+                60,
+            );
+            println!(
+                "{name} rem8 optfull prove4 bitwuzla {v} {:.1}s",
+                t.as_secs_f64()
+            );
+            assert_eq!(v, "PASS", "{name} optfull prove must PASS\n{out}");
+        }
+    }
+}

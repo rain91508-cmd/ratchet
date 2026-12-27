@@ -1,12 +1,15 @@
 use crate::codegen;
+use crate::hash::{FastMap, FastSet};
 use crate::codegen::CodegenOutput;
 use crate::layouts::{rust_type, LayoutPlan};
-use crate::model::{parse_model, ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
+use crate::model::{ActionDef, ActionKind, HelperDef, Model, SelfKind, StructDef};
 use crate::types::Ty;
 use proc_macro2::TokenStream;
 use quote::{quote, ToTokens};
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Instant;
 use syn::parse::Parser;
 
 fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
@@ -14,6 +17,922 @@ fn attr_tokens(attr: &syn::Attribute) -> TokenStream {
         syn::Meta::List(l) => l.tokens.clone(),
         _ => TokenStream::new(),
     }
+}
+
+
+/// Append a token stream without an intermediate String
+/// allocation (stub render writes ~19 MB of tokens).
+fn push_tokens(out: &mut String, ts: &TokenStream) {
+    use std::fmt::Write as _;
+    let _ = write!(out, "{ts}");
+}
+
+fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+    if std::fs::read_to_string(path).map(|old| old == content).unwrap_or(false) {
+        return Ok(());
+    }
+    std::fs::write(path, content).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// Quote one path for a GNU ld / LLD response file: whitespace
+/// separates entries, double quotes group, backslash escapes
+/// inside quotes.
+fn rsp_quote(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Touch every tests/**/*.rs (and src/main.rs / examples/*.rs
+/// if present) so cargo relinks final binaries against changed
+/// objects without recompiling the stub lib crate. Touching
+/// src/lib.rs would recompile the whole stub, defeating the
+/// response file; a lib-only crate has no final binary to
+/// relink, and the next bin/test/example link picks the
+/// objects up through the stable link arg.
+fn touch_relink_sources(out_dir: &Path) {
+    fn touch(path: &Path) {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    }
+    fn walk(dir: &Path) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p);
+                } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
+                    touch(&p);
+                }
+            }
+        }
+    }
+    walk(&out_dir.join("tests"));
+    walk(&out_dir.join("examples"));
+    let main_rs = out_dir.join("src/main.rs");
+    if main_rs.exists() {
+        touch(&main_rs);
+    }
+}
+
+const MANIFEST_VERSION: u32 = 7;
+const STUB_MODULE_CACHE_VERSION: &str = "10";
+
+fn model_shape_hash(model: &Model) -> u64 {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (name, sd) in &model.structs {
+        let _ = write!(
+            s,
+            "S{}|{}|{}|{}|{}|{}|{}|",
+            name,
+            sd.is_component,
+            sd.rust_name,
+            sd.rust_path,
+            sd.is_generic,
+            sd.type_params.join(","),
+            sd.const_params.join(",")
+        );
+        for f in &sd.fields {
+            let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+        }
+    }
+    for (name, ed) in &model.enums {
+        let _ = write!(
+            s,
+            "E{}|{}|{}|{}|",
+            name,
+            ed.rust_path,
+            ed.is_generic,
+            ed.type_params.join(",")
+        );
+        for v in &ed.variants {
+            let _ = write!(s, "{v};");
+        }
+        for (v, ts) in &ed.variant_fields {
+            let _ = write!(s, "{v}:");
+            for t in ts {
+                let _ = write!(s, "{},", t.key());
+            }
+        }
+    }
+    for (name, c) in &model.consts {
+        let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+    }
+    for inst in &model.instantiations {
+        let _ = write!(
+            s,
+            "I{}|{}|{}|",
+            inst.comp_name,
+            inst.mangled,
+            inst.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(",")
+        );
+        for (n, t, v) in &inst.const_args {
+            let _ = write!(s, "{}:{}={},", n, t.key(), v);
+        }
+    }
+    for (name, c) in &model.components {
+        let _ = write!(
+            s,
+            "K{}|{}|{}|{}|{}|{}|{}|{}|",
+            name,
+            c.module_path.join("::"),
+            c.rust_path,
+            c.rust_name,
+            c.synth,
+            c.is_generic,
+            c.type_params.join(","),
+            c.const_params.join(",")
+        );
+        for f in &c.fields {
+            let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+        }
+        for a in &c.actions {
+            let _ = write!(
+                s,
+                "{}:{:?}:{:?}:{}:{};",
+                a.name,
+                a.kind,
+                a.self_kind,
+                a.args
+                    .iter()
+                    .map(|(n, t)| format!("{n}:{}", t.key()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                a.ret.key()
+            );
+        }
+    }
+    for (name, h) in &model.helper_fns {
+        let _ = write!(
+            s,
+            "H{}|{:?}|{}|{}|{}|",
+            name,
+            h.module,
+            h.is_generic,
+            h.ret.key(),
+            h.args
+                .iter()
+                .map(|(n, t)| format!("{n}:{}", t.key()))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    for (name, hs) in &model.helper_overloads {
+        let _ = write!(s, "O{}|", name);
+        for h in hs {
+            let _ = write!(
+                s,
+                "{:?}:{}:{}:{}|",
+                h.module,
+                h.is_generic,
+                h.ret.key(),
+                h.args
+                    .iter()
+                    .map(|(n, t)| format!("{n}:{}", t.key()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+    }
+    for f in &model.plain_fns {
+        let _ = write!(s, "F{};", f);
+    }
+    crate::hash::fast_hash_str(&s)
+}
+
+fn cg_helper_hash(cg: &CodegenOutput) -> u64 {
+    let mut keys: Vec<&String> = cg.compiled_helpers.keys().collect();
+    keys.sort();
+    let mut insts: Vec<&str> = cg
+        .helper_instances
+        .iter()
+        .map(|i| i.wrapper_name.as_str())
+        .collect();
+    insts.sort();
+    let mut s = String::new();
+    for k in keys {
+        s.push_str(k);
+        s.push('|');
+    }
+    for i in insts {
+        s.push_str(i);
+        s.push('|');
+    }
+    // Fallback sets decide whether action/plain bodies are
+    // retained as rustc fallbacks in module text, so they
+    // must key the module cache too.
+    let mut fb: Vec<&String> = cg.fallback_actions.iter().collect();
+    fb.sort();
+    for i in fb {
+        s.push_str("A:");
+        s.push_str(i);
+        s.push('|');
+    }
+    let mut fb: Vec<&String> = cg.fallback_plain_methods.iter().collect();
+    fb.sort();
+    for i in fb {
+        s.push_str("P:");
+        s.push_str(i);
+        s.push('|');
+    }
+    crate::hash::fast_hash_str(&s)
+}
+
+fn collect_idents(ts: TokenStream, out: &mut FastSet<String>) {
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => collect_idents(g.stream(), out),
+            proc_macro2::TokenTree::Ident(id) => {
+                out.insert(id.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Precomputed module tree index: children, item indices,
+/// per-module source hashes, and components by module, all
+/// in one pass. Previously every module re-scanned all
+/// module_items (children, own items, source hash, cl_pure
+/// check) and dispatch generation re-scanned all
+/// components per module: O(modules x items).
+struct ModuleIndex {
+    children: FastMap<Vec<String>, Vec<String>>,
+    items: FastMap<Vec<String>, Vec<usize>>,
+    source_hash: FastMap<Vec<String>, u64>,
+    subtree_hash: FastMap<Vec<String>, u64>,
+    struct_item_names: FastSet<String>,
+    comps_by_module: FastMap<Vec<String>, Vec<String>>,
+    /// Identifiers mentioned in each module's own items:
+    /// the dependency names for the per-module patch cache
+    /// key (see DepHashes).
+    idents: FastMap<Vec<String>, FastSet<String>>,
+}
+
+impl ModuleIndex {
+    fn build(model: &Model) -> Self {
+        let mut children: FastMap<Vec<String>, Vec<String>> = FastMap::default();
+        let mut items: FastMap<Vec<String>, Vec<usize>> = FastMap::default();
+        let mut hashers: FastMap<Vec<String>, crate::hash::FastHasher> = FastMap::default();
+        let mut struct_item_names: FastSet<String> = FastSet::default();
+        let mut idents: FastMap<Vec<String>, FastSet<String>> = FastMap::default();
+        let mut scratch = String::new();
+        for (idx, (path, item)) in model.module_items.iter().enumerate() {
+            items.entry(path.clone()).or_default().push(idx);
+            for depth in 0..path.len() {
+                let parent = path[..depth].to_vec();
+                let child = &path[depth];
+                let entry = children.entry(parent).or_default();
+                if !entry.contains(child) {
+                    entry.push(child.clone());
+                }
+            }
+            let h = hashers.entry(path.clone()).or_default();
+            hash_tokens_of(h, item, &mut scratch);
+            collect_idents(item.to_token_stream(), idents.entry(path.clone()).or_default());
+            if let syn::Item::Struct(s) = item {
+                struct_item_names.insert(s.ident.to_string());
+            }
+        }
+        // Modules with no direct items still need entries.
+        let mut all_paths: Vec<Vec<String>> = children.keys().cloned().collect();
+        all_paths.push(Vec::new());
+        for (parent, cs) in &children {
+            for c in cs {
+                let mut cp = parent.clone();
+                cp.push(c.clone());
+                all_paths.push(cp);
+            }
+        }
+        let source_hash: FastMap<Vec<String>, u64> = hashers
+            .into_iter()
+            .map(|(p, h)| (p, h.finish()))
+            .collect();
+        fn subtree(
+            path: &[String],
+            children: &FastMap<Vec<String>, Vec<String>>,
+            source_hash: &FastMap<Vec<String>, u64>,
+            memo: &mut FastMap<Vec<String>, u64>,
+        ) -> u64 {
+            if let Some(v) = memo.get(path) {
+                return *v;
+            }
+            let mut h = crate::hash::FastHasher::new();
+            for seg in path {
+                h.write_str(seg);
+            }
+            h.write_u64(source_hash.get(path).copied().unwrap_or(0));
+            if let Some(cs) = children.get(path) {
+                for c in cs {
+                    let mut cp = path.to_vec();
+                    cp.push(c.clone());
+                    h.write_u64(subtree(&cp, children, source_hash, memo));
+                }
+            }
+            let v = h.finish();
+            memo.insert(path.to_vec(), v);
+            v
+        }
+        let mut subtree_hash: FastMap<Vec<String>, u64> = FastMap::default();
+        for p in &all_paths {
+            subtree(p, &children, &source_hash, &mut subtree_hash);
+        }
+        let mut comps_by_module: FastMap<Vec<String>, Vec<String>> = FastMap::default();
+        for comp in model.components.values() {
+            comps_by_module
+                .entry(comp.module_path.clone())
+                .or_default()
+                .push(comp.name.clone());
+        }
+        ModuleIndex {
+            children,
+            items,
+            source_hash,
+            subtree_hash,
+            struct_item_names,
+            comps_by_module,
+            idents,
+        }
+    }
+
+    fn children_of(&self, path: &[String]) -> &[String] {
+        self.children.get(path).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
+/// Per-name dependency hashes for the patched module-text
+/// cache. Previously the module cache key included the
+/// global model shape + codegen hashes, so any shape/const/
+/// fallback change anywhere invalidated every module's
+/// patched text (signature-miss render re-patched all ~108
+/// Nova modules, ~3s with expand cache warm). Now each
+/// module's key hashes only model/codegen entries named by
+/// identifiers in its own items (plus components defined in
+/// the module and type names in their fields/actions).
+/// Entries are registered under every name a module could
+/// reference them by (bare and qualified-last-segment).
+/// Disable with RATCHET_FRONTEND_NO_PATCH_CACHE=1 (falls
+/// back to the global hashes).
+struct DepHashes {
+    per_name: FastMap<String, u64>,
+    global: u64,
+    disabled: bool,
+}
+
+impl DepHashes {
+    fn build(model: &Model, cg: &codegen::CodegenOutput, index: &ModuleIndex) -> Self {
+        use std::fmt::Write as _;
+        let global = model_shape_hash(model) ^ cg_helper_hash(cg).rotate_left(32);
+        if std::env::var_os("RATCHET_FRONTEND_NO_PATCH_CACHE").is_some() {
+            return DepHashes { per_name: FastMap::default(), global, disabled: true };
+        }
+        let mut acc: FastMap<String, crate::hash::FastHasher> = FastMap::default();
+        let add = |acc: &mut FastMap<String, crate::hash::FastHasher>,
+                       name: &str,
+                       text: &str| {
+            acc.entry(name.to_string()).or_default().write_str(text);
+        };
+        let mut s = String::new();
+        for (name, sd) in &model.structs {
+            s.clear();
+            let _ = write!(s, "S{}|{}|{}|{}|{}|{}|", sd.is_component, sd.rust_name, sd.rust_path, sd.is_generic, sd.type_params.join(","), sd.const_params.join(","));
+            for f in &sd.fields {
+                let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+            }
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, ed) in &model.enums {
+            s.clear();
+            let _ = write!(s, "E{}|{}|{}|", ed.rust_path, ed.is_generic, ed.type_params.join(","));
+            for v in &ed.variants {
+                let _ = write!(s, "{v};");
+            }
+            for (v, ts) in &ed.variant_fields {
+                let _ = write!(s, "{v}:");
+                for t in ts {
+                    let _ = write!(s, "{},", t.key());
+                }
+            }
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, c) in &model.consts {
+            s.clear();
+            let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, p) in &model.const_paths {
+            add(&mut acc, name, p);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, p);
+                }
+            }
+        }
+        for inst in &model.instantiations {
+            s.clear();
+            let _ = write!(s, "I{}|{}|{}|", inst.comp_name, inst.mangled, inst.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","));
+            for (n, t, v) in &inst.const_args {
+                let _ = write!(s, "{}:{}={},", n, t.key(), v);
+            }
+            add(&mut acc, &inst.comp_name, &s);
+            add(&mut acc, &inst.mangled, &s);
+        }
+        for si in &model.struct_instantiations {
+            s.clear();
+            let _ = write!(s, "SI{}|{}|{}|{:?};", si.base, si.mangled, si.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","), si.const_args);
+            add(&mut acc, &si.base, &s);
+            add(&mut acc, &si.mangled, &s);
+        }
+        for (name, c) in &model.components {
+            s.clear();
+            let _ = write!(s, "K{}|{}|{}|{}|{}|{}|{}|", c.module_path.join("::"), c.rust_path, c.rust_name, c.synth, c.is_generic, c.type_params.join(","), c.const_params.join(","));
+            for f in &c.fields {
+                let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+            }
+            for a in &c.actions {
+                let _ = write!(s, "{}:{:?}:{:?}:{}:{};", a.name, a.kind, a.self_kind, a.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), a.ret.key());
+            }
+            add(&mut acc, name, &s);
+        }
+        for (name, h) in &model.helper_fns {
+            s.clear();
+            let _ = write!(s, "H{:?}|{}|{}|{}|", h.module, h.is_generic, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","));
+            add(&mut acc, name, &s);
+        }
+        for (name, hs) in &model.helper_overloads {
+            for h in hs {
+                s.clear();
+                let _ = write!(s, "O{:?}:{}:{}:{}|", h.module, h.is_generic, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","));
+                add(&mut acc, name, &s);
+            }
+        }
+        for f in &model.plain_fns {
+            add(&mut acc, f, "F;");
+        }
+        for ((cname, mname), pm) in &model.plain_methods {
+            s.clear();
+            let _ = write!(s, "PM{}:{:?}:{}:{};", mname, pm.self_kind, pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), pm.ret.key());
+            add(&mut acc, cname, &s);
+        }
+        for ((cname, mname), pm) in &model.generic_plain_methods {
+            s.clear();
+            let _ = write!(s, "GPM{}:{:?}:{}:{};", mname, pm.self_kind, pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), pm.ret.key());
+            add(&mut acc, cname, &s);
+        }
+        for (name, g) in &model.generic_structs {
+            s.clear();
+            let _ = write!(s, "GS{}|{:?};", g.is_enum, g.params);
+            add(&mut acc, name, &s);
+            if let Some(bare) = name.rsplit("::").next() {
+                if bare != name {
+                    add(&mut acc, bare, &s);
+                }
+            }
+        }
+        for (name, target) in &model.type_aliases {
+            add(&mut acc, name, target);
+        }
+        for (name, a) in &model.alias_defs {
+            s.clear();
+            let _ = write!(s, "AL{}|{}|{}|{:?};", a.module_path.join("::"), a.rust_path, a.target_name, a.params);
+            add(&mut acc, name, &s);
+        }
+        for name in &index.struct_item_names {
+            add(&mut acc, name, "SIN;");
+        }
+        // Codegen outcome entries, registered under every
+        // underscore-separated token of the key so a module
+        // mentioning the type/function name picks it up.
+        let add_key_tokens = |acc: &mut FastMap<String, crate::hash::FastHasher>, key: &str, tag: &str| {
+            for tok in key.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+                if !tok.is_empty() {
+                    acc.entry(tok.to_string()).or_default().write_str(tag);
+                    acc.entry(tok.to_string()).or_default().write_str(key);
+                }
+            }
+            for tok in key.split('_') {
+                if !tok.is_empty() {
+                    acc.entry(tok.to_string()).or_default().write_str(tag);
+                    acc.entry(tok.to_string()).or_default().write_str(key);
+                }
+            }
+        };
+        for k in cg.compiled_helpers.keys() {
+            add_key_tokens(&mut acc, k, "CH:");
+        }
+        for inst in &cg.helper_instances {
+            add_key_tokens(&mut acc, &inst.wrapper_name, "HI:");
+            add(&mut acc, &inst.name, &inst.wrapper_name);
+            if let Some(m) = &inst.module {
+                add(&mut acc, &inst.name, m);
+            }
+            for (n, t, v) in &inst.const_args {
+                s.clear();
+                let _ = write!(s, "{}:{}={};", n, t.key(), v);
+                add(&mut acc, &inst.name, &s);
+            }
+        }
+        for k in &cg.fallback_actions {
+            add_key_tokens(&mut acc, k, "FA:");
+        }
+        for k in &cg.fallback_plain_methods {
+            add_key_tokens(&mut acc, k, "FP:");
+        }
+        DepHashes {
+            per_name: acc.into_iter().map(|(k, h)| (k, h.finish())).collect(),
+            global,
+            disabled: false,
+        }
+    }
+
+    /// Dependency hash for one module's patched text.
+    fn module_dep_hash(&self, model: &Model, index: &ModuleIndex, path: &[String], pure: bool) -> u64 {
+        if self.disabled {
+            return self.global;
+        }
+        let mut names: FastSet<String> = FastSet::default();
+        fn collect_subtree(
+            index: &ModuleIndex,
+            path: &[String],
+            names: &mut FastSet<String>,
+        ) {
+            if let Some(ids) = index.idents.get(path) {
+                names.extend(ids.iter().cloned());
+            }
+            if let Some(cs) = index.children.get(path) {
+                for c in cs {
+                    let mut cp = path.to_vec();
+                    cp.push(c.clone());
+                    collect_subtree(index, &cp, names);
+                }
+            }
+        }
+        if pure {
+            collect_subtree(index, path, &mut names);
+        } else if let Some(ids) = index.idents.get(path) {
+            names.extend(ids.iter().cloned());
+        }
+        // Components defined here: dispatch/patch inputs
+        // include their field/action type names.
+        if let Some(comps) = index.comps_by_module.get(path) {
+            for cname in comps {
+                names.insert(cname.clone());
+                if let Some(c) = model.components.get(cname) {
+                    let ty_names = |key: &str, names: &mut FastSet<String>| {
+                        for tok in key.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+                            if !tok.is_empty() {
+                                names.insert(tok.to_string());
+                            }
+                        }
+                    };
+                    for f in &c.fields {
+                        ty_names(&f.ty.key(), &mut names);
+                    }
+                    for a in &c.actions {
+                        for (_, t) in &a.args {
+                            ty_names(&t.key(), &mut names);
+                        }
+                        ty_names(&a.ret.key(), &mut names);
+                    }
+                }
+            }
+        }
+        let mut sorted: Vec<&String> = names.iter().collect();
+        sorted.sort();
+        let mut h = crate::hash::FastHasher::new();
+        h.write_str(env!("RATCHET_EXPANDER_HASH"));
+        for var in [
+            "RATCHET_FRONTEND_SKIP_HELPERS",
+            "RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS",
+            "RATCHET_FRONTEND_TRACE_HELPERS",
+        ] {
+            h.write_u64(std::env::var_os(var).is_some() as u64);
+        }
+        for n in sorted {
+            if let Some(v) = self.per_name.get(n) {
+                h.write_str(n);
+                h.write_u64(*v);
+            }
+        }
+        h.finish()
+    }
+}
+
+fn module_cache_key(
+    index: &ModuleIndex,
+    path: &[String],
+    dep_hash: u64,
+    pure: bool,
+) -> u64 {
+    let mut h = crate::hash::FastHasher::new();
+    h.write_str(STUB_MODULE_CACHE_VERSION);
+    for seg in path {
+        h.write_str(seg);
+    }
+    h.write_u64(dep_hash);
+    h.write_u64(if pure {
+        index.subtree_hash.get(path).copied().unwrap_or(0)
+    } else {
+        index.source_hash.get(path).copied().unwrap_or(0)
+    });
+    h.finish()
+}
+
+fn module_cache_path(cache_dir: &Path, path: &[String]) -> std::path::PathBuf {
+    let name = if path.is_empty() {
+        "root".to_string()
+    } else {
+        path.join("__")
+    };
+    cache_dir
+        .join("stub_modules")
+        .join(format!("v{STUB_MODULE_CACHE_VERSION}_{name}.txt"))
+}
+
+fn read_module_cache(path: &Path, key: u64) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (first, rest) = text.split_once('\n')?;
+    if first == format!("// key {key:016x}") {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_module_cache(path: &Path, key: u64, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let content = format!("// key {key:016x}\n{text}");
+    write_if_changed(path, &content)
+}
+
+/// Derive-expansion cache: ratchet-derive expanders are pure
+/// functions of (kind, attr tokens, item tokens), but the
+/// per-module stub cache key includes the global model shape
+/// hash, so any shape change re-expands every item (Nova
+/// LSQv2: ~25s of clean/signature-miss render). This cache
+/// is keyed per item, so unchanged items hit across shape
+/// changes and across output directories.
+///
+/// Key: hash(kind, attr token text, item token text,
+/// expander source hash from build.rs, cache version). The
+/// item token text includes attrs/cfg/visibility, so context
+/// affecting expansion is in the key; patching after
+/// expansion (model-dependent) still runs every render and
+/// is not cached. Errors are not cached (recomputed so the
+/// diagnostic is exact).
+///
+/// Storage: one aggregate binary file (magic, version,
+/// expander hash, entries, whole-file checksum); corrupt or
+/// stale = empty. Default dir is shared across outputs
+/// ($XDG_CACHE_HOME or ~/.cache, ratchet-frontend/expand),
+/// override RATCHET_FRONTEND_EXPAND_CACHE_DIR, disable
+/// RATCHET_FRONTEND_NO_EXPAND_CACHE=1 (same pattern as
+/// NO_PARSE_CACHE). Concurrent writers merge on save
+/// (temp + rename, last wins; lost entries are just misses).
+const EXPAND_CACHE_VERSION: u32 = 1;
+const EXPAND_CACHE_MAX_BYTES: usize = 256 << 20;
+
+struct ExpandCache {
+    dir: Option<std::path::PathBuf>,
+    map: FastMap<u64, String>,
+    dirty: bool,
+    hits: usize,
+    misses: usize,
+}
+
+fn expand_cache_dir(cache_dir: &Path) -> Option<std::path::PathBuf> {
+    if std::env::var_os("RATCHET_FRONTEND_NO_EXPAND_CACHE").is_some() {
+        return None;
+    }
+    if let Some(d) = std::env::var_os("RATCHET_FRONTEND_EXPAND_CACHE_DIR") {
+        return Some(std::path::PathBuf::from(d));
+    }
+    if let Some(x) = std::env::var_os("XDG_CACHE_HOME") {
+        if !x.is_empty() {
+            return Some(std::path::PathBuf::from(x).join("ratchet-frontend/expand"));
+        }
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        if !h.is_empty() {
+            return Some(std::path::PathBuf::from(h).join(".cache/ratchet-frontend/expand"));
+        }
+    }
+    Some(cache_dir.join("expand"))
+}
+
+impl ExpandCache {
+    fn load(cache_dir: &Path) -> Self {
+        let dir = expand_cache_dir(cache_dir);
+        let map = dir
+            .as_ref()
+            .and_then(|d| Self::read_file(&d.join("expand_cache.bin")))
+            .unwrap_or_default();
+        ExpandCache { dir, map, dirty: false, hits: 0, misses: 0 }
+    }
+
+    fn read_file(path: &Path) -> Option<FastMap<u64, String>> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() > EXPAND_CACHE_MAX_BYTES || bytes.len() < 32 {
+            return None;
+        }
+        let (body, tail) = bytes.split_at(bytes.len() - 8);
+        if crate::hash::fast_hash(body) != u64::from_le_bytes(tail.try_into().ok()?) {
+            return None;
+        }
+        let mut pos = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = body.get(pos..pos + n)?;
+            pos += n;
+            Some(s)
+        };
+        if take(8)? != b"RTEXPND1" {
+            return None;
+        }
+        let version = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        if version != EXPAND_CACHE_VERSION {
+            return None;
+        }
+        if take(16)? != env!("RATCHET_EXPANDER_HASH").as_bytes() {
+            return None;
+        }
+        let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+        let mut map = FastMap::default();
+        map.reserve(count);
+        for _ in 0..count {
+            let key = u64::from_le_bytes(take(8)?.try_into().ok()?);
+            let len = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+            let text = std::str::from_utf8(take(len)?).ok()?.to_string();
+            map.insert(key, text);
+        }
+        if pos != body.len() {
+            return None;
+        }
+        Some(map)
+    }
+
+    fn save(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let Some(dir) = &self.dir else { return };
+        // Merge entries written by a concurrent emit.
+        if let Some(other) = Self::read_file(&dir.join("expand_cache.bin")) {
+            for (k, v) in other {
+                self.map.entry(k).or_insert(v);
+            }
+        }
+        let mut entries: Vec<(&u64, &String)> = self.map.iter().collect();
+        entries.sort_by_key(|(k, _)| **k);
+        let mut buf = Vec::with_capacity(1 << 20);
+        buf.extend_from_slice(b"RTEXPND1");
+        buf.extend_from_slice(&EXPAND_CACHE_VERSION.to_le_bytes());
+        buf.extend_from_slice(env!("RATCHET_EXPANDER_HASH").as_bytes());
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (k, v) in entries {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            buf.extend_from_slice(v.as_bytes());
+            if buf.len() > EXPAND_CACHE_MAX_BYTES {
+                return;
+            }
+        }
+        let sum = crate::hash::fast_hash(&buf);
+        buf.extend_from_slice(&sum.to_le_bytes());
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = dir.join(format!("expand_cache.bin.tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &buf).is_ok() {
+            let _ = std::fs::rename(&tmp, dir.join("expand_cache.bin"));
+        }
+        self.dirty = false;
+    }
+
+    /// Cached expansion text for one item. `item`/`attr` are
+    /// the exact expander inputs; `f` runs on miss only.
+    fn expand(
+        &mut self,
+        kind: &str,
+        attr: &TokenStream,
+        item: &TokenStream,
+        f: impl FnOnce() -> Result<TokenStream, String>,
+    ) -> Result<String, String> {
+        if self.dir.is_none() {
+            return Ok(f()?.to_string());
+        }
+        let mut h = crate::hash::FastHasher::new();
+        h.write_str(kind);
+        h.write_str(env!("RATCHET_EXPANDER_HASH"));
+        h.write_u64(EXPAND_CACHE_VERSION as u64);
+        h.write_str(&attr.to_string());
+        h.write_str(&item.to_string());
+        let key = h.finish();
+        if let Some(text) = self.map.get(&key) {
+            self.hits += 1;
+            return Ok(text.clone());
+        }
+        self.misses += 1;
+        let text = f()?.to_string();
+        self.map.insert(key, text.clone());
+        self.dirty = true;
+        Ok(text)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceManifest {
+    version: u32,
+    tree: bool,
+    tb: bool,
+    paths: Vec<String>,
+    files: Vec<(String, u64)>,
+    generated: Vec<(String, u64)>,
+    objects: Vec<(String, u64)>,
+    /// Frontend codegen/stub version the output was produced
+    /// with; a frontend upgrade must not take the fast path
+    /// and silently keep stale objects/stub.
+    #[serde(default)]
+    frontend_version: String,
+}
+
+fn frontend_version() -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        crate::codegen::CACHE_VERSION,
+        STUB_SIGNATURE_VERSION,
+        std::env::var("RATCHET_FRONTEND_FORCE_FALLBACK").unwrap_or_default(),
+        std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some(),
+        std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
+    )
+}
+
+
+fn file_hash(path: &Path) -> Option<u64> {
+    std::fs::read(path).ok().map(|b| crate::hash::fast_hash(&b))
+}
+
+fn canonical_string(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn manifest_fast_path(out_dir: &Path, tree: bool, tb: bool, paths: &[String]) -> bool {
+    let manifest_path = out_dir.join(".ratchet-cache/source_manifest.json");
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(m) = serde_json::from_str::<SourceManifest>(&text) else {
+        return false;
+    };
+    if m.version != MANIFEST_VERSION
+        || m.tree != tree
+        || m.tb != tb
+        || m.paths != paths
+        || m.frontend_version != frontend_version()
+    {
+        return false;
+    }
+    for (p, h) in &m.files {
+        if file_hash(Path::new(p)) != Some(*h) {
+            return false;
+        }
+    }
+    for (rel, h) in &m.generated {
+        if file_hash(&out_dir.join(rel)) != Some(*h) {
+            return false;
+        }
+    }
+    for (name, size) in &m.objects {
+        match std::fs::metadata(out_dir.join(name)) {
+            Ok(md) if md.len() == *size => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn strip_derive(attrs: &mut Vec<syn::Attribute>, name: &str) -> bool {
@@ -98,7 +1017,7 @@ fn action_wrapper_block(
                 crate::#fname(
                     #self_expr,
                     #(#arg_exprs,)*
-                    &mut __cl_out as *mut _ as *mut u8,
+                    std::ptr::addr_of_mut!(__cl_out) as *mut u8,
                     &crate::__CL_LAYOUTS as *const crate::Layouts,
                 )
             }
@@ -114,9 +1033,35 @@ fn action_wrapper_block(
     }
 }
 
+/// Whether any instantiation of this action fell back to
+/// rustc (fallback set keys are mangled instantiation
+/// names for generic components, the plain name otherwise).
+fn action_has_fallback(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    comp: &crate::model::ComponentDef,
+    action_name: &str,
+) -> bool {
+    if cg
+        .fallback_actions
+        .contains(&format!("{}::{}", comp.name, action_name))
+    {
+        return true;
+    }
+    model
+        .instantiations
+        .iter()
+        .filter(|i| i.comp_name == comp.name)
+        .any(|i| {
+            cg.fallback_actions
+                .contains(&format!("{}::{}", i.mangled, action_name))
+        })
+}
+
 fn patch_cl_impl(
     tokens: TokenStream,
     model: &Model,
+    cg: &codegen::CodegenOutput,
 ) -> Result<TokenStream, String> {
     let mut file: syn::File =
         syn::parse2(tokens).map_err(|e| format!("parse expanded cl_impl: {e}"))?;
@@ -139,6 +1084,9 @@ fn patch_cl_impl(
         let Some(comp) = model.components.get(&comp_name) else {
             continue;
         };
+        if std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some() {
+            continue;
+        }
         if comp.is_generic
             && !model
                 .instantiations
@@ -157,6 +1105,7 @@ fn patch_cl_impl(
                 _ => None,
             })
             .collect();
+        let mut rustc_copies: Vec<syn::ImplItem> = Vec::new();
         for ii in &mut imp.items {
             let syn::ImplItem::Fn(f) = ii else {
                 continue;
@@ -180,6 +1129,26 @@ fn patch_cl_impl(
             };
             if matches!(action.kind, ActionKind::Latency | ActionKind::Probe) {
                 continue;
+            }
+            if !comp.is_generic {
+                if action_has_fallback(model, cg, comp, &action.name) {
+                    // Honest fallback: keep the rustc body.
+                    continue;
+                }
+            } else if action_has_fallback(model, cg, comp, &action.name) {
+                // Some instantiation fell back: retain the
+                // original body under a hidden name so the
+                // dispatch blanket impl can run it when the
+                // compiled-object lookup misses, instead of
+                // panicking.
+                let mut copy = f.clone();
+                copy.attrs.clear();
+                copy.vis = syn::Visibility::Public(syn::token::Pub::default());
+                copy.sig.ident = syn::Ident::new(
+                    &format!("__cl_rustc_{}", action.name),
+                    proc_macro2::Span::call_site(),
+                );
+                rustc_copies.push(syn::ImplItem::Fn(copy));
             }
             if comp.is_generic {
                 let trait_ident = syn::Ident::new(
@@ -213,6 +1182,7 @@ fn patch_cl_impl(
                     .map_err(|e| format!("{}:{}: {}.{}: {e}", action.line, action.col, comp_name, action.name))?;
             }
         }
+        imp.items.extend(rustc_copies);
     }
     Ok(quote!(#file))
 }
@@ -260,27 +1230,78 @@ fn patch_component_expansion(
     Ok(quote!(#file))
 }
 
-fn layout_source(layouts: &LayoutPlan) -> String {
+/// Opaque layout table: compiled objects read fields by
+/// offset, Rust code only passes the pointer. A named-field
+/// struct with tens of thousands of fields (Nova: 30,819)
+/// costs seconds of typeck/metadata in every stub crate;
+/// the array form is layout-identical (repr(C), all usize,
+/// same field order).
+fn layout_struct_source(layouts: &LayoutPlan) -> String {
+    format!(
+        "#[repr(C)]\npub struct Layouts(pub [usize; {}]);\n\n",
+        layouts.fields.len()
+    )
+}
+
+fn layout_static_source(layouts: &LayoutPlan) -> String {
     let mut s = String::new();
-    s.push_str("#[repr(C)]\npub struct Layouts {\n");
+    s.push_str("#[no_mangle]\npub static __CL_LAYOUTS: Layouts = Layouts([\n");
     for f in &layouts.fields {
-        s.push_str(&format!("    pub {}: usize,\n", f.name));
+        s.push_str(&format!("    {},\n", f.expr));
     }
-    s.push_str("}\n\n");
-    s.push_str("pub static __CL_LAYOUTS: Layouts = Layouts {\n");
-    for f in &layouts.fields {
-        s.push_str(&format!("    {}: {},\n", f.name, f.expr));
-    }
-    s.push_str("};\n\n");
+    s.push_str("]);\n\n");
     s
 }
 
-fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<String, String> {
-    let mut out = String::new();
-    for comp in model.components.values() {
-        if comp.module_path != module_path {
-            continue;
+fn layout_source(layouts: &LayoutPlan) -> String {
+    let mut s = layout_struct_source(layouts);
+    s.push_str(&layout_static_source(layouts));
+    s
+}
+
+fn trait_sig(sig: &syn::Signature) -> syn::Signature {
+    let mut sig = sig.clone();
+    for input in &mut sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            let name = match &*pt.pat {
+                syn::Pat::Ident(pi) => pi.ident.clone(),
+                _ => syn::Ident::new("_arg", proc_macro2::Span::call_site()),
+            };
+            pt.pat = Box::new(syn::Pat::Ident(syn::PatIdent {
+                attrs: Vec::new(),
+                by_ref: None,
+                mutability: None,
+                ident: name,
+                subpat: None,
+            }));
         }
+    }
+    sig
+}
+
+fn expr_type_path(cty: &str) -> String {
+    if let Some(pos) = cty.find('<') {
+        format!("{}::{}", &cty[..pos], &cty[pos..])
+    } else {
+        cty.to_string()
+    }
+}
+
+fn generics_no_defaults(g: &syn::Generics) -> syn::Generics {
+    let mut g = g.clone();
+    for p in &mut g.params {
+        match p {
+            syn::GenericParam::Type(t) => t.default = None,
+            syn::GenericParam::Const(c) => c.default = None,
+            _ => {}
+        }
+    }
+    g
+}
+
+fn dispatch_traits_source(model: &Model, comps: &[String]) -> Result<String, String> {
+    let mut out = String::new();
+    for comp in comps.iter().filter_map(|n| model.components.get(n)) {
         if !comp.is_generic
             || !model
                 .instantiations
@@ -293,11 +1314,11 @@ fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<Strin
             &format!("__ClDispatch_{}", comp.name),
             proc_macro2::Span::call_site(),
         );
-        let generics = &comp.generics;
+        let generics = generics_no_defaults(&comp.generics);
         let where_clause = &generics.where_clause;
         let mut methods: Vec<TokenStream> = Vec::new();
         for action in &comp.actions {
-            let mut sig = action.sig.clone();
+            let mut sig = trait_sig(&action.sig);
             sig.ident = syn::Ident::new(
                 &format!("__cl_dispatch_{}", action.name),
                 proc_macro2::Span::call_site(),
@@ -311,15 +1332,24 @@ fn dispatch_traits_source(model: &Model, module_path: &[String]) -> Result<Strin
                 #(#methods)*
             }
         };
-        out.push_str(&tokens.to_string());
+        push_tokens(&mut out, &tokens);
         out.push_str("\n\n");
     }
     Ok(out)
 }
 
-fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
+fn dispatch_lookup_source(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    only: Option<&[String]>,
+) -> Result<String, String> {
     let mut out = String::new();
     for comp in model.components.values() {
+        if let Some(only) = only {
+            if !only.contains(&comp.name) {
+                continue;
+            }
+        }
         if !comp.is_generic {
             continue;
         }
@@ -331,7 +1361,7 @@ fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
         if insts.is_empty() {
             continue;
         }
-        let generics = &comp.generics;
+        let generics = generics_no_defaults(&comp.generics);
         let where_clause = &generics.where_clause;
         for action in &comp.actions {
             let lookup_ident = syn::Ident::new(
@@ -377,6 +1407,12 @@ fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
                 } else {
                     quote!(#(#conds)&&*)
                 };
+                if cg
+                    .fallback_actions
+                    .contains(&format!("{}::{}", inst.mangled, action.name))
+                {
+                    continue;
+                }
                 let fname = syn::Ident::new(
                     &format!("__cl_{}_{}", inst.mangled, action.name),
                     proc_macro2::Span::call_site(),
@@ -399,19 +1435,20 @@ fn dispatch_lookup_source(model: &Model) -> Result<String, String> {
                     #body
                 }
             };
-            out.push_str(&tokens.to_string());
+            push_tokens(&mut out, &tokens);
             out.push_str("\n\n");
         }
     }
     Ok(out)
 }
 
-fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Result<String, String> {
+fn dispatch_blanket_impls_source(
+    model: &Model,
+    comps: &[String],
+    cg: &codegen::CodegenOutput,
+) -> Result<String, String> {
     let mut out = String::new();
-    for comp in model.components.values() {
-        if comp.module_path != module_path {
-            continue;
-        }
+    for comp in comps.iter().filter_map(|n| model.components.get(n)) {
         if !comp.is_generic {
             continue;
         }
@@ -427,7 +1464,7 @@ fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Resul
             proc_macro2::Span::call_site(),
         );
         let comp_ident = syn::Ident::new(&comp.name, proc_macro2::Span::call_site());
-        let generics = &comp.generics;
+        let generics = generics_no_defaults(&comp.generics);
         let where_clause = &generics.where_clause;
         let mut generic_args: Vec<syn::Ident> = Vec::new();
         for p in &generics.params {
@@ -461,10 +1498,42 @@ fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Resul
                 let ty = parse_ty_str(&rust_type(aty, &model.structs))?;
                 arg_exprs.push(quote!(&#ident as *const #ty as *const u8));
             }
+            // When some instantiation fell back, patch_cl_impl
+            // retained the rustc body as __cl_rustc_<action>;
+            // run it on lookup miss instead of panicking.
+            let lookup_bind: TokenStream =
+                if action_has_fallback(model, cg, comp, &action.name) {
+                    let rustc_ident = syn::Ident::new(
+                        &format!("__cl_rustc_{}", action.name),
+                        proc_macro2::Span::call_site(),
+                    );
+                    let arg_idents: Vec<syn::Ident> = action
+                        .args
+                        .iter()
+                        .map(|(n, _)| syn::Ident::new(n, proc_macro2::Span::call_site()))
+                        .collect();
+                    let fallback_call: TokenStream = match action.self_kind {
+                        SelfKind::None => {
+                            quote!(Self::#rustc_ident(#(#arg_idents),*))
+                        }
+                        _ => quote!(self.#rustc_ident(#(#arg_idents),*)),
+                    };
+                    quote! {
+                        let Some(__cl_f) =
+                            crate::#lookup_ident::<#(#generic_args),*>()
+                        else {
+                            return #fallback_call;
+                        };
+                    }
+                } else {
+                    quote! {
+                        let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
+                            .expect("no compiled instantiation for this generic component");
+                    }
+                };
             let call = if action.ret.is_unit() {
                 quote! {
-                    let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
-                        .expect("no compiled instantiation for this generic component");
+                    #lookup_bind
                     let __cl_code = unsafe {
                         __cl_f(
                             #self_expr,
@@ -481,13 +1550,12 @@ fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Resul
                 let ret_ty = parse_ty_str(&rust_type(&action.ret, &model.structs))?;
                 quote! {
                     let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
-                    let __cl_f = crate::#lookup_ident::<#(#generic_args),*>()
-                        .expect("no compiled instantiation for this generic component");
+                    #lookup_bind
                     let __cl_code = unsafe {
                         __cl_f(
                             #self_expr,
                             #(#arg_exprs,)*
-                            &mut __cl_out as *mut _ as *mut u8,
+                            std::ptr::addr_of_mut!(__cl_out) as *mut u8,
                             &crate::__CL_LAYOUTS as *const crate::Layouts,
                         )
                     };
@@ -506,7 +1574,7 @@ fn dispatch_blanket_impls_source(model: &Model, module_path: &[String]) -> Resul
                 #(#methods)*
             }
         };
-        out.push_str(&tokens.to_string());
+        push_tokens(&mut out, &tokens);
         out.push_str("\n\n");
     }
     Ok(out)
@@ -527,7 +1595,7 @@ fn extern_decls_source(model: &Model) -> String {
             params.push("out_ptr: *mut u8".to_string());
             params.push("desc: *const Layouts".to_string());
             s.push_str(&format!(
-                "    fn __cl_{}_{}({}) -> i32;\n",
+                "    pub fn __cl_{}_{}({}) -> i32;\n",
                 comp.name,
                 action.name,
                 params.join(", ")
@@ -535,6 +1603,44 @@ fn extern_decls_source(model: &Model) -> String {
         }
     }
     s.push_str("}\n\n");
+    s
+}
+
+fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    let mut any = false;
+    for ((cname, mname), pm) in &model.plain_methods {
+        if let Some(comp) = model.components.get(cname) {
+            if comp.is_generic {
+                continue;
+            }
+        }
+        if cg
+            .fallback_plain_methods
+            .contains(&format!("{cname}::{mname}"))
+        {
+            continue;
+        }
+        if !any {
+            s.push_str("extern \"C\" {\n");
+            any = true;
+        }
+        let mut params = vec!["self_ptr: *mut u8".to_string()];
+        for i in 0..pm.args.len() {
+            params.push(format!("arg{i}: *mut u8"));
+        }
+        if !pm.ret.is_unit() {
+            params.push("out: *mut u8".to_string());
+        }
+        params.push("desc: *const Layouts".to_string());
+        s.push_str(&format!(
+            "    pub fn __cl_method_{cname}_{mname}({}) -> i32;\n",
+            params.join(", ")
+        ));
+    }
+    if any {
+        s.push_str("}\n\n");
+    }
     s
 }
 
@@ -552,7 +1658,7 @@ fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
         }
         params.push("out_ptr: *mut u8".to_string());
         params.push("desc: *const Layouts".to_string());
-        s.push_str(&format!("    fn {pure}({}) -> i32;\n", params.join(", ")));
+        s.push_str(&format!("    pub fn {pure}({}) -> i32;\n", params.join(", ")));
     }
     s.push_str("}\n\n");
     s
@@ -575,8 +1681,8 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
         if h.is_generic {
             continue;
         }
-        if h.args.iter().any(|(_, t)| matches!(t, Ty::Str | Ty::Unknown))
-            || matches!(h.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Str | Ty::Unknown)
+        if h.args.iter().any(|(_, t)| matches!(t, Ty::Unknown))
+            || matches!(h.ret, Ty::Ref(_) | Ty::RefMut(_) | Ty::Unknown)
         {
             continue;
         }
@@ -588,12 +1694,20 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
                 }
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
@@ -616,8 +1730,13 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 .collect();
             call_args.push("out".to_string());
             call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
+            let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+                format!("    eprintln!(\"helper {wname}\");\n")
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
+                "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n{trace}    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
                 params = params.join(", "),
                 args = call_args.join(", "),
             ));
@@ -633,7 +1752,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("{call};")
         } else {
             let rt = rust_type(&h.ret, &model.structs);
-            format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
+            format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {wname}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
@@ -651,12 +1770,20 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
                 }
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
@@ -674,8 +1801,13 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
                 .collect();
             call_args.push("out".to_string());
             call_args.push("&crate::__CL_LAYOUTS as *const crate::Layouts".to_string());
+            let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+                format!("    eprintln!(\"helper {}\", \"{}\");\n", inst.wrapper_name, inst.wrapper_name)
+            } else {
+                String::new()
+            };
             s.push_str(&format!(
-                "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
+                "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n{trace}    unsafe {{ crate::{pure}({args}) }}\n}}\n\n",
                 name = inst.wrapper_name,
                 params = params.join(", "),
                 args = call_args.join(", "),
@@ -697,7 +1829,7 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
             format!("{call};")
         } else {
             let rt = rust_type(&inst.ret, &model.structs);
-            format!("let r = {call}; unsafe {{ *(out as *mut {rt}) = r; }}")
+            format!("let r = {call}; unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn {name}({params}) -> i32 {{\n    {lets}\n    {body}\n    0\n}}\n\n",
@@ -710,41 +1842,88 @@ fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String 
     s
 }
 
+fn len_has_param(l: &crate::types::ArrayLen) -> bool {
+    matches!(l, crate::types::ArrayLen::Param(_))
+}
+
+fn ty_has_param(ty: &Ty) -> bool {
+    match ty {
+        Ty::Param(_) => true,
+        Ty::Array(e, l) | Ty::PendingBatch(e, l) => ty_has_param(e) || len_has_param(l),
+        Ty::Bits(l) => len_has_param(l),
+        Ty::Slice(e) | Ty::Vec(e) | Ty::VecDeque(e) | Ty::Box(e)
+        | Ty::Option(e) | Ty::Pending(e) | Ty::Next(e)
+        | Ty::Poison(e) | Ty::Probe(e) | Ty::Ref(e) | Ty::RefMut(e) => ty_has_param(e),
+        Ty::Tuple(es) => es.iter().any(ty_has_param),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            ty_has_param(a) || ty_has_param(r)
+        }
+        Ty::StructInst(_, ts, cs) => ts.iter().any(ty_has_param) || cs.iter().any(len_has_param),
+        Ty::EnumInst(_, ts) => ts.iter().any(ty_has_param),
+        _ => false,
+    }
+}
+
 fn wrappers_source(layouts: &LayoutPlan, model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
+    let mut emitted_consts: FastSet<String> = FastSet::default();
+    for (name, _c) in &model.const_items {
+        let name = name.clone();
+        if !emitted_consts.insert(name.clone()) {
+            continue;
+        }
+        let Some(cd) = model.consts.get(&name) else { continue; };
+        if cd.ty.is_scalar() {
+            continue;
+        }
+        let rt = rust_type(&cd.ty, &model.structs);
+        let path = model.const_paths.get(&name).cloned().unwrap_or_else(|| name.clone());
+        let sym = crate::layouts::sanitize(&name);
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_const_{sym}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rt}, {path}); }}\n}}\n\n"
+        ));
+    }
     s.push_str(
         r#"#[no_mangle]
 pub extern "C" fn __cl_u128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
     let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
-    unsafe { *(out as *mut u128) = a.wrapping_div(b); }
+    unsafe { std::ptr::write(out as *mut u128, a.wrapping_div(b)); }
 }
 
 #[no_mangle]
 pub extern "C" fn __cl_u128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = ((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128);
     let b = ((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128);
-    unsafe { *(out as *mut u128) = a.wrapping_rem(b); }
+    unsafe { std::ptr::write(out as *mut u128, a.wrapping_rem(b)); }
 }
 
 #[no_mangle]
 pub extern "C" fn __cl_i128_div(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
     let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
-    unsafe { *(out as *mut i128) = a.wrapping_div(b); }
+    unsafe { std::ptr::write(out as *mut i128, a.wrapping_div(b)); }
 }
 
 #[no_mangle]
 pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out: *mut u8) {
     let a = (((a_hi as u64 as u128) << 64) | (a_lo as u64 as u128)) as i128;
     let b = (((b_hi as u64 as u128) << 64) | (b_lo as u64 as u128)) as i128;
-    unsafe { *(out as *mut i128) = a.wrapping_rem(b); }
+    unsafe { std::ptr::write(out as *mut i128, a.wrapping_rem(b)); }
 }
 
 "#,
     );
     let mut widths: std::collections::BTreeSet<usize> = cg.bits_widths.clone();
     for ty in layouts.types.values() {
+        if ty_has_param(ty) {
+            continue;
+        }
+        if let Ty::Struct(name) = ty {
+            if model.structs.get(name).map(|sd| sd.is_generic).unwrap_or(false) {
+                continue;
+            }
+        }
         if let Ty::Bits(crate::types::ArrayLen::Const(n)) = ty {
             widths.insert(*n);
         }
@@ -753,28 +1932,28 @@ pub extern "C" fn __cl_i128_rem(a_lo: i64, a_hi: i64, b_lo: i64, b_hi: i64, out:
         s.push_str(&format!(
             r#"#[no_mangle]
 pub extern "C" fn __cl_bits_{n}_zero(out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::ZERO; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::ZERO); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_ones(out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::ONES; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::ONES); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_u64(v: i64, out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64(v as u64); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u64(v as u64)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_u128(lo: i64, hi: i64, out: *mut u8) {{
     let v = ((hi as u64 as u128) << 64) | (lo as u64 as u128);
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u128(v); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u128(v)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_from_bool(v: i32, out: *mut u8) {{
-    unsafe {{ *(out as *mut Bits<{n}>) = Bits::<{n}>::from_u64((v != 0) as u64); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, Bits::<{n}>::from_u64((v != 0) as u64)); }}
 }}
 
 #[no_mangle]
@@ -814,66 +1993,66 @@ pub extern "C" fn __cl_bits_{n}_set(ptr: *mut u8, idx: i64, val: i32) -> i32 {{
 pub extern "C" fn __cl_bits_{n}_add(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_add(y); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_add(y)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_sub(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_sub(y); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_sub(y)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_mul(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_mul(y); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_mul(y)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_neg(a: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x.wrapping_neg(); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x.wrapping_neg()); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_and(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x & y; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x & y); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_or(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x | y; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x | y); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_xor(a: *const u8, b: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
     let y = unsafe {{ *(b as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x ^ y; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x ^ y); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_not(a: *const u8, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = !x; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, !x); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_shl(a: *const u8, sh: i64, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x << (sh as usize); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x << (sh as usize)); }}
 }}
 
 #[no_mangle]
 pub extern "C" fn __cl_bits_{n}_shr(a: *const u8, sh: i64, out: *mut u8) {{
     let x = unsafe {{ *(a as *const Bits<{n}>) }};
-    unsafe {{ *(out as *mut Bits<{n}>) = x >> (sh as usize); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{n}>, x >> (sh as usize)); }}
 }}
 
 #[no_mangle]
@@ -896,7 +2075,7 @@ pub extern "C" fn __cl_bits_{n}_cmp(a: *const u8, b: *const u8) -> i32 {{
 pub extern "C" fn __cl_bits_{src}_slice_{dst}(ptr: *const u8, lo: i64, out: *mut u8) -> i32 {{
     if lo < 0 || lo + {dst} as i64 > {src} as i64 {{ return 1; }}
     let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
-    unsafe {{ *(out as *mut Bits<{dst}>) = v.slice::<{dst}>(lo as usize); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v.slice::<{dst}>(lo as usize)); }}
     0
 }}
 
@@ -910,7 +2089,7 @@ pub extern "C" fn __cl_bits_{src}_concat_{m}_{dst}(a: *const u8, b: *const u8, o
     let a = unsafe {{ &*(a as *const Bits<{src}>) }};
     let b = unsafe {{ &*(b as *const Bits<{m}>) }};
     let v: Bits<{dst}> = a.concat::<{m}, {dst}>(*b);
-    unsafe {{ *(out as *mut Bits<{dst}>) = v; }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v); }}
 }}
 "#));
     }
@@ -920,7 +2099,7 @@ pub extern "C" fn __cl_bits_{src}_concat_{m}_{dst}(a: *const u8, b: *const u8, o
             r#"#[no_mangle]
 pub extern "C" fn __cl_bits_{src}_{op}_{dst}(ptr: *const u8, out: *mut u8) {{
     let v = unsafe {{ &*(ptr as *const Bits<{src}>) }};
-    unsafe {{ *(out as *mut Bits<{dst}>) = v.{op}::<{dst}>(); }}
+    unsafe {{ std::ptr::write(out as *mut Bits<{dst}>, v.{op}::<{dst}>()); }}
 }}
 
 "#
@@ -959,7 +2138,7 @@ pub extern "C" fn __cl_pending_{key}_consume(ptr: *mut u8, out: *mut u8) -> i32 
         return 3;
     }}
     let v = slot.consume();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -970,7 +2149,7 @@ pub extern "C" fn __cl_pending_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {
         return 7;
     }}
     let v = slot.peek();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -990,7 +2169,7 @@ pub extern "C" fn __cl_pending_{key}_try_consume(ptr: *mut u8, out: *mut u8) -> 
         return -1;
     }}
     let v = slot.consume();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     1
 }}
 
@@ -1022,7 +2201,7 @@ pub extern "C" fn __cl_next_{key}_peek(ptr: *const u8, out: *mut u8) -> i32 {{
         return 8;
     }}
     let v = slot.peek();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1033,7 +2212,7 @@ pub extern "C" fn __cl_next_{key}_take(ptr: *mut u8, out: *mut u8) -> i32 {{
         return 9;
     }}
     let v = slot.take();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1064,7 +2243,7 @@ pub extern "C" fn __cl_poison_{key}_get(ptr: *const u8, out: *mut u8) -> i32 {{
         return 6;
     }}
     let v = slot.get();
-    unsafe {{ *(out as *mut {t}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {t}, v); }}
     0
 }}
 
@@ -1105,7 +2284,7 @@ pub extern "C" fn __cl_latcaller_{key}_resp_valid(ptr: *const u8) -> i32 {{
 pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
     let v = unsafe {{ &*(ptr as *const LatencyCaller<{at}, {rt}>) }};
     let r = v.resp();
-    unsafe {{ *(out as *mut {rt}) = r; }}
+    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}
 }}
 
 "#
@@ -1123,7 +2302,7 @@ pub extern "C" fn __cl_latcaller_{key}_resp(ptr: *const u8, out: *mut u8) {{
                 let write_ret = if r.is_unit() {
                     String::new()
                 } else {
-                    format!("unsafe {{ *(out as *mut {rt}) = r; }}")
+                    format!("unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
                 };
                 s.push_str(&format!(
                     r#"#[no_mangle]
@@ -1216,7 +2395,7 @@ pub extern "C" fn __cl_batch_{key}_drain(ptr: *mut u8, out: *mut u8) -> i64 {{
     let slot = unsafe {{ &mut *(ptr as *mut PendingBatch<{et}, {n}>) }};
     let mut i = 0usize;
     for v in slot.drain() {{
-        unsafe {{ *(out as *mut {et}).add(i) = v; }}
+        unsafe {{ std::ptr::write((out as *mut {et}).add(i), v); }}
         i += 1;
     }}
     i as i64
@@ -1241,6 +2420,12 @@ pub extern "C" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{
     v.as_ptr() as i64
 }}
 
+#[no_mangle]
+pub extern "C" fn __cl_vec_{key}_clear(ptr: *mut u8) {{
+    let v = unsafe {{ &mut *(ptr as *mut Vec<{et}>) }};
+    v.clear();
+}}
+
 "#
                 ));
             }
@@ -1253,8 +2438,11 @@ pub extern "C" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{
                 if let Some(ed) = ed {
                     for (i, v) in ed.variants.iter().enumerate() {
                         let fields = ed.variant_fields.get(v).map(|f| f.len()).unwrap_or(0);
+                        let named = ed.variant_named.get(v).copied().unwrap_or(false);
                         let pat = if fields == 0 {
                             format!("{eexpr}::{v}")
+                        } else if named {
+                            format!("{eexpr}::{v} {{ .. }}")
                         } else {
                             format!("{eexpr}::{v}({})", vec!["_"; fields].join(", "))
                         };
@@ -1309,7 +2497,7 @@ fn enum_from_tag_source(model: &Model) -> String {
             r#"#[no_mangle]
 pub extern "C" fn __cl_enum_{key}_from_tag(tag: usize, out: *mut u8) -> i32 {{
     let v = {body};
-    unsafe {{ *(out as *mut {rty}) = v; }}
+    unsafe {{ std::ptr::write(out as *mut {rty}, v); }}
     0
 }}
 
@@ -1377,6 +2565,17 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     )
 }
 
+fn formal_prop_kind(attr: &syn::Attribute) -> Option<&'static str> {
+    let name = attr.path().segments.last()?.ident.to_string();
+    match name.as_str() {
+        "invariant" => Some("invariant"),
+        "assert_prop" => Some("assert_prop"),
+        "assume_prop" => Some("assume_prop"),
+        "cover_prop" => Some("cover_prop"),
+        _ => None,
+    }
+}
+
 fn item_has_attr(item: &syn::Item, name: &str) -> bool {
     let attrs: &[syn::Attribute] = match item {
         syn::Item::Struct(x) => &x.attrs,
@@ -1412,14 +2611,16 @@ fn model_has_name(model: &Model, name: &str) -> bool {
         || model.components.contains_key(name)
         || model.consts.contains_key(name)
         || model.helper_fns.contains_key(name)
-        || model.plain_fns.iter().any(|f| f.sig.ident == name)
+        || model.plain_fns.iter().any(|f| f == name)
 }
 
 fn ty_has_missing(model: &Model, ty: &Ty) -> bool {
     match ty {
         Ty::Struct(n) => !model.structs.contains_key(n),
         Ty::Enum(n) => !model.enums.contains_key(n),
-        Ty::CompHandle(n) => !model.components.contains_key(n),
+        // Foreign component handle (single-file emit): the
+        // stub imports it from ratchet_stdlib; not missing.
+        Ty::CompHandle(_) => false,
         Ty::StructInst(n, ts, _) => {
             !model.structs.contains_key(n) || ts.iter().any(|t| ty_has_missing(model, t))
         }
@@ -1445,11 +2646,18 @@ fn component_has_missing(model: &Model, name: &str) -> bool {
         .unwrap_or(true)
 }
 
+fn tokens_of(text: &str) -> Result<TokenStream, String> {
+    text.parse::<TokenStream>()
+        .map_err(|e| format!("parse cached expansion: {e}"))
+}
+
 fn emit_source_item(
     item: &syn::Item,
     model: &Model,
     out: &mut String,
     cg: &codegen::CodegenOutput,
+    index: &ModuleIndex,
+    ec: &mut ExpandCache,
 ) -> Result<(), String> {
     match item {
         syn::Item::Struct(s) if item_has_attr(item, "cl_component") => {
@@ -1462,39 +2670,98 @@ fn emit_source_item(
                 .find(|a| a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false))
                 .map(attr_tokens)
                 .unwrap_or_default();
+            let cl_pos = s
+                .attrs
+                .iter()
+                .position(|a| a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false))
+                .unwrap_or(0);
+            let mut formal_to_strip = Vec::new();
+            for (i, a) in s.attrs.iter().enumerate() {
+                if i < cl_pos {
+                    if let Some(kind) = formal_prop_kind(a) {
+                        // Validation only; result discarded.
+                        // Cached success = empty text.
+                        let a_attr = attr_tokens(a);
+                        let a_item = s.to_token_stream();
+                        ec.expand(
+                            &format!("formal:{kind}"),
+                            &a_attr,
+                            &a_item,
+                            || {
+                                ratchet_derive::expand_formal_attr_item(
+                                    kind,
+                                    a_attr.clone(),
+                                    a_item.clone(),
+                                )
+                                .map(|_| TokenStream::new())
+                                .map_err(|e| format!("expand_{kind} {}: {e}", s.ident))
+                            },
+                        )?;
+                        formal_to_strip.push(i);
+                    }
+                }
+            }
             let mut s2 = s.clone();
-            s2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false));
-            let expanded = ratchet_derive::expand_component_item(attr, s2.to_token_stream())
-                .map_err(|e| format!("expand_component_item {}: {e}", s.ident))?;
-            let patched = patch_component_expansion(expanded, model)?;
-            out.push_str(&patched.to_string());
+            s2.attrs = s
+                .attrs
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    !(a.path().segments.last().map(|s| s.ident == "cl_component").unwrap_or(false)
+                        || formal_to_strip.contains(i))
+                })
+                .map(|(_, a)| a.clone())
+                .collect();
+            let item_ts = s2.to_token_stream();
+            let expanded = ec.expand("component", &attr, &item_ts, || {
+                ratchet_derive::expand_component_item(attr.clone(), item_ts.clone())
+                    .map_err(|e| format!("expand_component_item {}: {e}", s.ident))
+            })?;
+            let has_probe = model
+                .components
+                .get(&s.ident.to_string())
+                .map(|c| c.actions.iter().any(|a| a.kind == ActionKind::Probe))
+                .unwrap_or(false);
+            if has_probe {
+                let patched =
+                    patch_component_expansion(tokens_of(&expanded)?, model)?;
+                push_tokens(out, &patched);
+            } else {
+                out.push_str(&expanded);
+            }
             out.push_str("\n\n");
         }
         syn::Item::Struct(s) => {
             let mut s2 = s.clone();
             let has_trace = strip_derive(&mut s2.attrs, "ClTrace");
-            out.push_str(&s2.to_token_stream().to_string());
+            push_tokens(out, &s2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
                 let mut di: syn::DeriveInput = syn::parse_quote!(#s);
                 di.attrs.clear();
-                let trace = ratchet_derive::expand_trace_derive(&di)
-                    .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))?;
-                out.push_str(&trace.to_string());
+                let di_ts = di.to_token_stream();
+                let trace = ec.expand("trace", &TokenStream::new(), &di_ts, || {
+                    ratchet_derive::expand_trace_derive(&di)
+                        .map_err(|e| format!("expand_trace_derive {}: {e}", s.ident))
+                })?;
+                out.push_str(&trace);
                 out.push_str("\n\n");
             }
         }
         syn::Item::Enum(e) => {
             let mut e2 = e.clone();
             let has_trace = strip_derive(&mut e2.attrs, "ClTrace");
-            out.push_str(&e2.to_token_stream().to_string());
+            push_tokens(out, &e2.to_token_stream());
             out.push_str("\n\n");
             if has_trace {
                 let mut di: syn::DeriveInput = syn::parse_quote!(#e);
                 di.attrs.clear();
-                let trace = ratchet_derive::expand_trace_derive(&di)
-                    .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))?;
-                out.push_str(&trace.to_string());
+                let di_ts = di.to_token_stream();
+                let trace = ec.expand("trace", &TokenStream::new(), &di_ts, || {
+                    ratchet_derive::expand_trace_derive(&di)
+                        .map_err(|err| format!("expand_trace_derive {}: {err}", e.ident))
+                })?;
+                out.push_str(&trace);
                 out.push_str("\n\n");
             }
         }
@@ -1514,18 +2781,44 @@ fn emit_source_item(
                 .unwrap_or_default();
             let mut imp2 = imp.clone();
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_impl").unwrap_or(false));
-            let expanded = ratchet_derive::expand_impl_item(attr, imp2.to_token_stream())
-                .map_err(|e| format!("expand_impl_item: {e}"))?;
-            let patched = patch_cl_impl(expanded, model)?;
-            out.push_str(&patched.to_string());
+            let item_ts = imp2.to_token_stream();
+            let expanded = ec.expand("impl", &attr, &item_ts, || {
+                ratchet_derive::expand_impl_item(attr.clone(), item_ts.clone())
+                    .map_err(|e| format!("expand_impl_item: {e}"))
+            })?;
+            let needs_patch = match &*imp.self_ty {
+                syn::Type::Path(tp) => tp
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|seg| model.components.get(&seg.ident.to_string()))
+                    .map(|c| {
+                        !c.is_generic
+                            || model
+                                .instantiations
+                                .iter()
+                                .any(|i| i.comp_name == c.name)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if needs_patch {
+                let patched = patch_cl_impl(tokens_of(&expanded)?, model, cg)?;
+                push_tokens(out, &patched);
+            } else {
+                out.push_str(&expanded);
+            }
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) if item_has_attr(item, "cl_pure") => {
             let mut imp2 = imp.clone();
             imp2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_pure").unwrap_or(false));
-            let expanded = ratchet_derive::expand_pure_impl(&imp2, &ratchet_derive::PureCtx::default())
-                .map_err(|e| format!("expand_pure_impl: {e}"))?;
-            let mut em: syn::ItemImpl = syn::parse2(expanded)
+            let item_ts = imp2.to_token_stream();
+            let expanded = ec.expand("pure_impl", &TokenStream::new(), &item_ts, || {
+                ratchet_derive::expand_pure_impl(&imp2, &ratchet_derive::PureCtx::default())
+                    .map_err(|e| format!("expand_pure_impl: {e}"))
+            })?;
+            let mut em: syn::ItemImpl = syn::parse2(tokens_of(&expanded)?)
                 .map_err(|e| format!("parse expanded pure impl: {e}"))?;
             let tname = if let syn::Type::Path(tp) = &*em.self_ty {
                 tp.path.segments.last().map(|s| s.ident.to_string())
@@ -1535,63 +2828,74 @@ fn emit_source_item(
             if let Some(tname) = tname {
                 patch_pure_impl(&mut em, &tname, cg);
             }
-            out.push_str(&em.to_token_stream().to_string());
+            push_tokens(out, &em.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Impl(imp) => {
+            let mut patched = imp.clone();
             if imp.trait_.is_none() {
                 if let syn::Type::Path(tp) = &*imp.self_ty {
                     if let Some(seg) = tp.path.segments.last() {
                         let n = seg.ident.to_string();
-                        if !model.structs.contains_key(&n) {
+                        let has_struct_item = index.struct_item_names.contains(&n);
+                        if !model.structs.contains_key(&n) && !has_struct_item {
                             return Ok(());
                         }
                         if model.components.contains_key(&n) && component_has_missing(model, &n) {
                             return Ok(());
                         }
+                        if !model.components.contains_key(&n) {
+                            patch_plain_impl(&mut patched, &n, model, cg);
+                        }
                     }
                 }
             }
-            out.push_str(&imp.to_token_stream().to_string());
+            push_tokens(out, &patched.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) if item_has_attr(item, "spec") => {
-            let expanded = ratchet_derive::expand_spec_item(f.to_token_stream())
-                .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))?;
-            out.push_str(&expanded.to_string());
+            let item_ts = f.to_token_stream();
+            let expanded = ec.expand("spec", &TokenStream::new(), &item_ts, || {
+                ratchet_derive::expand_spec_item(item_ts.clone())
+                    .map_err(|e| format!("expand_spec_item {}: {e}", f.sig.ident))
+            })?;
+            out.push_str(&expanded);
             out.push_str("\n\n");
         }
         syn::Item::Fn(f) => {
-            out.push_str(&f.to_token_stream().to_string());
+            push_tokens(out, &f.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) if item_has_attr(item, "cl_interface") => {
             let mut t2 = t.clone();
             t2.attrs.retain(|a| !a.path().segments.last().map(|s| s.ident == "cl_interface").unwrap_or(false));
-            let expanded = ratchet_derive::expand_interface_item(t2.to_token_stream())
-                .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))?;
-            out.push_str(&expanded.to_string());
+            let item_ts = t2.to_token_stream();
+            let expanded = ec.expand("interface", &TokenStream::new(), &item_ts, || {
+                ratchet_derive::expand_interface_item(item_ts.clone())
+                    .map_err(|e| format!("expand_interface_item {}: {e}", t.ident))
+            })?;
+            out.push_str(&expanded);
             out.push_str("\n\n");
         }
         syn::Item::Trait(t) => {
-            out.push_str(&t.to_token_stream().to_string());
+            push_tokens(out, &t.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Const(c) => {
-            out.push_str(&c.to_token_stream().to_string());
+            push_tokens(out, &c.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Type(t) => {
-            out.push_str(&t.to_token_stream().to_string());
+            push_tokens(out, &t.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Use(u) => {
-            out.push_str(&u.to_token_stream().to_string());
+            push_tokens(out, &u.to_token_stream());
             out.push_str("\n\n");
         }
         syn::Item::Mod(m) => {
             if m.content.is_some() {
-                out.push_str(&m.to_token_stream().to_string());
+                push_tokens(out, &m.to_token_stream());
                 out.push_str("\n\n");
             }
         }
@@ -1600,16 +2904,177 @@ fn emit_source_item(
     Ok(())
 }
 
+fn is_slice_ref_ty(ty: &syn::Type) -> bool {
+    let syn::Type::Reference(r) = ty else {
+        return false;
+    };
+    let mut inner = &*r.elem;
+    loop {
+        match inner {
+            syn::Type::Group(g) => inner = &g.elem,
+            syn::Type::Paren(p) => inner = &p.elem,
+            syn::Type::Slice(_) => return true,
+            _ => return false,
+        }
+    }
+}
+
+// The slot holding the (fat) reference must be materialized
+// via MaybeUninit + ptr::write: both `&__cl_ref as *const _`
+// and `let mut __cl_ref = name; addr_of_mut!(__cl_ref)` let
+// rustc -O elide the stores into the slot entirely (the copy
+// local is otherwise dead; only its address escapes as a raw
+// pointer), so the frontend reads uninitialized stack as the
+// slice ptr/len — release-only "invalid ELF magic" / segfault
+// on load_elf_bytes. Verified by disassembly + minimal repro:
+// addr_of_mut! copy and plain ptr::write inside the argument
+// block both elide (the slot temporary's storage is dead
+// before the call in MIR); write_volatile forces the stores,
+// as does hoisting the slot binding out of the argument.
+fn ref_arg_expr(name: &str, _mutable: bool) -> String {
+    format!(
+        "({{ let mut __cl_slot = std::mem::MaybeUninit::uninit();          std::ptr::write_volatile(__cl_slot.as_mut_ptr(), {name});          __cl_slot.as_mut_ptr() as *mut u8 }})"
+    )
+}
+
+fn slice_ref_arg_expr(name: &str, _mutable: bool) -> String {
+    format!(
+        "({{ let mut __cl_slot = std::mem::MaybeUninit::uninit();          std::ptr::write_volatile(__cl_slot.as_mut_ptr(), {name});          __cl_slot.as_mut_ptr() as *mut u8 }})"
+    )
+}
+
+fn patch_plain_impl(
+    imp: &mut syn::ItemImpl,
+    tname: &str,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+) {
+    if model
+        .components
+        .get(tname)
+        .map(|c| c.is_generic)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    for item in imp.items.iter_mut() {
+        let syn::ImplItem::Fn(f) = item else {
+            continue;
+        };
+        if f.sig.constness.is_some()
+            || f.sig.asyncness.is_some()
+            || f.sig.unsafety.is_some()
+            || !f.sig.generics.params.is_empty()
+        {
+            continue;
+        }
+        let mname = f.sig.ident.to_string();
+        if !model.plain_methods.contains_key(&(tname.to_string(), mname.clone())) {
+            continue;
+        }
+        if cg
+            .fallback_plain_methods
+            .contains(&format!("{tname}::{mname}"))
+        {
+            continue;
+        }
+        let Some(pm) = model.plain_methods.get(&(tname.to_string(), mname.clone())) else {
+            continue;
+        };
+        let mut arg_exprs: Vec<String> = Vec::new();
+        let mut ok = true;
+        for input in &f.sig.inputs {
+            match input {
+                syn::FnArg::Receiver(r) => {
+                    if r.reference.is_some() {
+                        if r.mutability.is_some() {
+                            arg_exprs.push("(self as *mut _) as *mut u8".to_string());
+                        } else {
+                            arg_exprs.push("(self as *const _) as *mut u8".to_string());
+                        }
+                    } else {
+                        arg_exprs.push("std::ptr::addr_of!(self) as *mut u8".to_string());
+                    }
+                }
+                syn::FnArg::Typed(pt) => {
+                    let syn::Pat::Ident(pi) = &*pt.pat else {
+                        ok = false;
+                        break;
+                    };
+                    let name = pi.ident.to_string();
+                    match &*pt.ty {
+                        syn::Type::Reference(r) if r.mutability.is_some() => {
+                            arg_exprs.push(ref_arg_expr(&name, true));
+                        }
+                        syn::Type::Reference(_) => {
+                            arg_exprs.push(ref_arg_expr(&name, false));
+                        }
+                        _ => {
+                            arg_exprs.push(format!("std::ptr::addr_of!({name}) as *mut u8"));
+                        }
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if !f
+            .sig
+            .inputs
+            .iter()
+            .any(|i| matches!(i, syn::FnArg::Receiver(_)))
+        {
+            arg_exprs.insert(0, "std::ptr::null_mut()".to_string());
+        }
+        let sym = syn::Ident::new(
+            &format!("__cl_method_{tname}_{mname}"),
+            proc_macro2::Span::call_site(),
+        );
+        let desc = "&crate::__CL_LAYOUTS as *const crate::Layouts";
+        let body: syn::Block = if pm.ret.is_unit() {
+            arg_exprs.push(desc.to_string());
+            let args_ts: proc_macro2::TokenStream = arg_exprs.join(", ").parse().unwrap();
+            syn::parse_quote!({
+                unsafe {
+                    crate::#sym(#args_ts);
+                }
+            })
+        } else {
+            let syn::ReturnType::Type(_, rty) = &f.sig.output else {
+                continue;
+            };
+            arg_exprs.push("out.as_mut_ptr() as *mut u8".to_string());
+            arg_exprs.push(desc.to_string());
+            let args_ts: proc_macro2::TokenStream = arg_exprs.join(", ").parse().unwrap();
+            syn::parse_quote!({
+                let mut out = std::mem::MaybeUninit::<#rty>::uninit();
+                unsafe {
+                    crate::#sym(#args_ts);
+                }
+                unsafe { out.assume_init() }
+            })
+        };
+        f.block = body;
+    }
+}
+
 fn patch_pure_impl(
     imp: &mut syn::ItemImpl,
     tname: &str,
     cg: &codegen::CodegenOutput,
 ) {
+    if std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some() {
+        return;
+    }
     let module_prefix = format!("impl_{tname}_");
     for item in imp.items.iter_mut() {
         let syn::ImplItem::Fn(f) = item else {
             continue;
         };
+        if f.sig.constness.is_some() {
+            continue;
+        }
         if !f.sig.generics.params.is_empty() {
             continue;
         }
@@ -1639,13 +3104,21 @@ fn patch_pure_impl(
             let name = pi.ident.to_string();
             match &*pt.ty {
                 syn::Type::Reference(r) if r.mutability.is_some() => {
-                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, true));
+                    } else {
+                        arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    }
                 }
                 syn::Type::Reference(_) => {
-                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, false));
+                    } else {
+                        arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    }
                 }
                 _ => {
-                    arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
+                    arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
                 }
             }
         }
@@ -1658,13 +3131,21 @@ fn patch_pure_impl(
             format!("{}, ", arg_exprs.join(", "))
         };
         let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+        let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+            let msg = format!("pure {wname}");
+            quote!(eprintln!(#msg);)
+        } else {
+            quote!()
+        };
         let body: syn::Block = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!({
+                #trace
                 unsafe {
                     crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                 }
             }),
             syn::ReturnType::Type(_, ty) => syn::parse_quote!({
+                #trace
                 let mut out = std::mem::MaybeUninit::<#ty>::uninit();
                 unsafe {
                     crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
@@ -1672,6 +3153,7 @@ fn patch_pure_impl(
                 unsafe { out.assume_init() }
             }),
         };
+        f.sig.constness = None;
         f.block = body;
     }
 }
@@ -1681,6 +3163,9 @@ fn patch_generic_pure_fn(
     module_str: &str,
     cg: &codegen::CodegenOutput,
 ) {
+    if f.sig.constness.is_some() {
+        return;
+    }
     let mut const_params: Vec<String> = Vec::new();
     for p in &f.sig.generics.params {
         match p {
@@ -1704,13 +3189,21 @@ fn patch_generic_pure_fn(
         let aname = pi.ident.to_string();
         match &*pt.ty {
             syn::Type::Reference(r) if r.mutability.is_some() => {
-                arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
+                if is_slice_ref_ty(&pt.ty) {
+                    arg_exprs.push(slice_ref_arg_expr(&aname, true));
+                } else {
+                    arg_exprs.push(format!("({aname} as *mut _) as *mut u8"));
+                }
             }
             syn::Type::Reference(_) => {
-                arg_exprs.push(format!("({aname} as *const _) as *const u8"));
+                if is_slice_ref_ty(&pt.ty) {
+                    arg_exprs.push(slice_ref_arg_expr(&aname, false));
+                } else {
+                    arg_exprs.push(format!("({aname} as *const _) as *const u8"));
+                }
             }
             _ => {
-                arg_exprs.push(format!("(&{aname} as *const _) as *const u8"));
+                arg_exprs.push(format!("std::ptr::addr_of!({aname}) as *const u8"));
             }
         }
     }
@@ -1779,6 +3272,7 @@ fn patch_generic_pure_fn(
         return;
     }
     stmts.extend(orig.stmts.into_iter());
+    f.sig.constness = None;
     f.block = syn::parse_quote!({ #(#stmts)* });
 }
 
@@ -1800,6 +3294,9 @@ fn patch_pure_module(
         let syn::Item::Fn(f) = item else {
             continue;
         };
+        if f.sig.constness.is_some() {
+            continue;
+        }
         if !f.sig.generics.params.is_empty() {
             patch_generic_pure_fn(f, &module_str, cg);
             continue;
@@ -1824,13 +3321,21 @@ fn patch_pure_module(
             let name = pi.ident.to_string();
             match &*pt.ty {
                 syn::Type::Reference(r) if r.mutability.is_some() => {
-                    arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, true));
+                    } else {
+                        arg_exprs.push(format!("({name} as *mut _) as *mut u8"));
+                    }
                 }
                 syn::Type::Reference(_) => {
-                    arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    if is_slice_ref_ty(&pt.ty) {
+                        arg_exprs.push(slice_ref_arg_expr(&name, false));
+                    } else {
+                        arg_exprs.push(format!("({name} as *const _) as *const u8"));
+                    }
                 }
                 _ => {
-                    arg_exprs.push(format!("(&{name} as *const _) as *const u8"));
+                    arg_exprs.push(format!("std::ptr::addr_of!({name}) as *const u8"));
                 }
             }
         }
@@ -1843,13 +3348,21 @@ fn patch_pure_module(
             format!("{}, ", arg_exprs.join(", "))
         };
         let args_ts: proc_macro2::TokenStream = args_str.parse().unwrap();
+        let trace = if std::env::var_os("RATCHET_FRONTEND_TRACE_HELPERS").is_some() {
+            let msg = format!("pure {wname}");
+            quote!(eprintln!(#msg);)
+        } else {
+            quote!()
+        };
         let body: syn::Block = match &f.sig.output {
             syn::ReturnType::Default => syn::parse_quote!({
+                #trace
                 unsafe {
                     crate::#pure(#args_ts std::ptr::null_mut(), &crate::__CL_LAYOUTS as *const crate::Layouts);
                 }
             }),
             syn::ReturnType::Type(_, ty) => syn::parse_quote!({
+                #trace
                 let mut out = std::mem::MaybeUninit::<#ty>::uninit();
                 unsafe {
                     crate::#pure(#args_ts out.as_mut_ptr() as *mut u8, &crate::__CL_LAYOUTS as *const crate::Layouts);
@@ -1857,31 +3370,23 @@ fn patch_pure_module(
                 unsafe { out.assume_init() }
             }),
         };
+        f.sig.constness = None;
         *f.block = body;
     }
 }
 
-fn build_module_item(path: &[String], model: &Model) -> syn::ItemMod {
+fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> syn::ItemMod {
     let name = syn::Ident::new(path.last().map(|s| s.as_str()).unwrap_or("root"), proc_macro2::Span::call_site());
     let mut items: Vec<syn::Item> = Vec::new();
-    for (p, it) in &model.module_items {
-        if p == path {
-            items.push(it.clone());
+    if let Some(idxs) = index.items.get(path) {
+        for &i in idxs {
+            items.push(model.module_items[i].1.clone());
         }
     }
-    let mut children: Vec<String> = Vec::new();
-    for (p, _) in &model.module_items {
-        if p.len() > path.len() && p.starts_with(path) {
-            let c = p[path.len()].clone();
-            if !children.contains(&c) {
-                children.push(c);
-            }
-        }
-    }
-    for c in children {
+    for c in index.children_of(path) {
         let mut cp = path.to_vec();
-        cp.push(c);
-        items.push(syn::Item::Mod(build_module_item(&cp, model)));
+        cp.push(c.clone());
+        items.push(syn::Item::Mod(build_module_item(&cp, model, index)));
     }
     syn::ItemMod {
         attrs: Vec::new(),
@@ -1891,6 +3396,26 @@ fn build_module_item(path: &[String], model: &Model) -> syn::ItemMod {
         ident: name,
         content: Some((syn::token::Brace::default(), items)),
         semi: None,
+    }
+}
+
+fn widen_fields_vis(fields: &mut syn::Fields) {
+    match fields {
+        syn::Fields::Named(named) => {
+            for f in &mut named.named {
+                if matches!(f.vis, syn::Visibility::Inherited) {
+                    f.vis = syn::parse_quote!(pub(crate));
+                }
+            }
+        }
+        syn::Fields::Unnamed(unnamed) => {
+            for f in &mut unnamed.unnamed {
+                if matches!(f.vis, syn::Visibility::Inherited) {
+                    f.vis = syn::parse_quote!(pub(crate));
+                }
+            }
+        }
+        syn::Fields::Unit => {}
     }
 }
 
@@ -1905,6 +3430,7 @@ fn widen_item_vis(item: &mut syn::Item) {
             if matches!(s.vis, syn::Visibility::Inherited) {
                 s.vis = syn::parse_quote!(pub(crate));
             }
+            widen_fields_vis(&mut s.fields);
         }
         syn::Item::Enum(e) => {
             if matches!(e.vis, syn::Visibility::Inherited) {
@@ -1924,6 +3450,14 @@ fn widen_item_vis(item: &mut syn::Item) {
         syn::Item::Trait(t) => {
             if matches!(t.vis, syn::Visibility::Inherited) {
                 t.vis = syn::parse_quote!(pub(crate));
+            }
+        }
+        syn::Item::Use(u) => {
+            // Child modules may re-import through a parent's
+            // private `use` (`use super::BANK_BYTE_EMPTY`);
+            // after the split that crosses crates.
+            if matches!(u.vis, syn::Visibility::Inherited) {
+                u.vis = syn::parse_quote!(pub(crate));
             }
         }
         syn::Item::Impl(imp) => {
@@ -1966,6 +3500,37 @@ fn widen_module_vis(m: &mut syn::ItemMod) {
                         }
                     }
                 }
+                syn::Item::Struct(s) => {
+                    if matches!(s.vis, syn::Visibility::Inherited) {
+                        s.vis = syn::parse_quote!(pub(crate));
+                    }
+                    widen_fields_vis(&mut s.fields);
+                }
+                syn::Item::Enum(e) => {
+                    if matches!(e.vis, syn::Visibility::Inherited) {
+                        e.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Const(c) => {
+                    if matches!(c.vis, syn::Visibility::Inherited) {
+                        c.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Type(t) => {
+                    if matches!(t.vis, syn::Visibility::Inherited) {
+                        t.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Trait(t) => {
+                    if matches!(t.vis, syn::Visibility::Inherited) {
+                        t.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
+                syn::Item::Use(u) => {
+                    if matches!(u.vis, syn::Visibility::Inherited) {
+                        u.vis = syn::parse_quote!(pub(crate));
+                    }
+                }
                 syn::Item::Mod(nested) => widen_module_vis(nested),
                 _ => {}
             }
@@ -1973,68 +3538,153 @@ fn widen_module_vis(m: &mut syn::ItemMod) {
     }
 }
 
+/// A module's own stub text (items + dispatch traits/impls),
+/// without child modules. Cached per module; shared by the
+/// monolithic and split-crate stub layouts.
+fn module_own_text(
+    model: &Model,
+    path: &[String],
+    cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    dep: &DepHashes,
+    index: &ModuleIndex,
+    ec: &mut ExpandCache,
+) -> Result<String, String> {
+    let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, false), false);
+    let cache_path = module_cache_path(cache_dir, path);
+    if let Some(cached) = read_module_cache(&cache_path, key) {
+        return Ok(cached);
+    }
+    let mut own = String::new();
+    let own_idxs: &[usize] = index.items.get(path).map(|v| v.as_slice()).unwrap_or(&[]);
+    for &idx in own_idxs {
+        let item = &model.module_items[idx].1;
+        if path.is_empty() {
+            if let syn::Item::Use(u) = item {
+                let first = match &u.tree {
+                    syn::UseTree::Path(p) => p.ident.to_string(),
+                    _ => String::new(),
+                };
+                if first == "ratchet" {
+                    continue;
+                }
+                if first == "crate" {
+                    let mut leaves = Vec::new();
+                    use_tree_leaves(&u.tree, &mut leaves);
+                    let foreign: Vec<&String> = leaves
+                        .iter()
+                        .filter(|n| *n != "*" && !model_has_name(model, n))
+                        .collect();
+                    if !foreign.is_empty() {
+                        // Single-file emit of a stdlib
+                        // module: crate-root names not in
+                        // the model are foreign components
+                        // (e.g. BypassQueueCL); import
+                        // them from ratchet_stdlib.
+                        let names: Vec<&str> =
+                            foreign.iter().map(|n| n.as_str()).collect();
+                        own.push_str(&format!(
+                            "use ratchet_stdlib::{{{}}};\n\n",
+                            names.join(", ")
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+        if path.is_empty() {
+            emit_source_item(item, model, &mut own, cg, index, ec)?;
+        } else {
+            let mut it = item.clone();
+            widen_item_vis(&mut it);
+            emit_source_item(&it, model, &mut own, cg, index, ec)?;
+        }
+    }
+    let comps: &[String] = index
+        .comps_by_module
+        .get(path)
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    own.push_str(&dispatch_traits_source(model, comps)?);
+    own.push_str(&dispatch_blanket_impls_source(model, comps, cg)?);
+    write_module_cache(&cache_path, key, &own)?;
+    Ok(own)
+}
+
+/// Expanded pure module text. `inner` returns just the
+/// module contents (split layout nests it itself);
+/// otherwise the whole `pub mod pure { ... }` item.
+fn pure_module_text(
+    model: &Model,
+    path: &[String],
+    cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    dep: &DepHashes,
+    index: &ModuleIndex,
+    inner: bool,
+    ec: &mut ExpandCache,
+) -> Result<String, String> {
+    let c = path.last().cloned().unwrap_or_default();
+    let key = module_cache_key(index, path, dep.module_dep_hash(model, index, path, true), true);
+    let mut cache_path = module_cache_path(cache_dir, path);
+    if inner {
+        cache_path.set_extension("inner.txt");
+    }
+    if let Some(cached) = read_module_cache(&cache_path, key) {
+        return Ok(cached);
+    }
+    let m = build_module_item(path, model, index);
+    let item_ts = m.to_token_stream();
+    let expanded = ec.expand("pure", &TokenStream::new(), &item_ts, || {
+        ratchet_derive::expand_pure(&m).map_err(|e| format!("expand_pure {c}: {e}"))
+    })?;
+    let mut em: syn::ItemMod = syn::parse2(tokens_of(&expanded)?)
+        .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
+    patch_pure_module(&mut em, path, model, cg);
+    widen_module_vis(&mut em);
+    let mut text = if inner {
+        let mut t = String::new();
+        if let Some((_, items)) = &em.content {
+            for it in items {
+                push_tokens(&mut t, &it.to_token_stream());
+                t.push_str("\n\n");
+            }
+        }
+        t
+    } else {
+        let mut t = em.to_token_stream().to_string();
+        t.push_str("\n\n");
+        t
+    };
+    text.push('\n');
+    write_module_cache(&cache_path, key, &text)?;
+    Ok(text)
+}
+
 fn emit_module_tree(
     model: &Model,
     path: &[String],
     out: &mut String,
     cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    dep: &DepHashes,
+    index: &ModuleIndex,
+    ec: &mut ExpandCache,
 ) -> Result<(), String> {
-    let mut children: Vec<String> = Vec::new();
-    for (p, _) in &model.module_items {
-        if p.len() > path.len() && p.starts_with(path) {
-            let c = p[path.len()].clone();
-            if !children.contains(&c) {
-                children.push(c);
-            }
-        }
-    }
-    for (p, item) in &model.module_items {
-        if p == path {
-            if path.is_empty() {
-                if let syn::Item::Use(u) = item {
-                    let first = match &u.tree {
-                        syn::UseTree::Path(p) => p.ident.to_string(),
-                        _ => String::new(),
-                    };
-                    if first == "ratchet" {
-                        continue;
-                    }
-                    if first == "crate" {
-                        let mut leaves = Vec::new();
-                        use_tree_leaves(&u.tree, &mut leaves);
-                        if leaves.iter().any(|n| n != "*" && !model_has_name(model, n)) {
-                            continue;
-                        }
-                    }
-                }
-            }
-            if path.is_empty() {
-                emit_source_item(item, model, out, cg)?;
-            } else {
-                let mut it = item.clone();
-                widen_item_vis(&mut it);
-                emit_source_item(&it, model, out, cg)?;
-            }
-        }
-    }
-    out.push_str(&dispatch_traits_source(model, path)?);
-    out.push_str(&dispatch_blanket_impls_source(model, path)?);
+    let children: Vec<String> = index.children_of(path).to_vec();
+    let own = module_own_text(model, path, cg, cache_dir, dep, index, ec)?;
+    out.push_str(&own);
     for c in children {
         let mut cp = path.to_vec();
         cp.push(c.clone());
         if model.pure_paths.contains(&cp) {
-            let m = build_module_item(&cp, model);
-            let expanded = ratchet_derive::expand_pure(&m)
-                .map_err(|e| format!("expand_pure {c}: {e}"))?;
-            let mut em: syn::ItemMod = syn::parse2(expanded)
-                .map_err(|e| format!("parse expanded pure module {c}: {e}"))?;
-            patch_pure_module(&mut em, &cp, model, cg);
-            widen_module_vis(&mut em);
-            out.push_str(&em.to_token_stream().to_string());
-            out.push_str("\n\n");
+            let text = pure_module_text(
+                model, &cp, cg, cache_dir, dep, index, false, ec,
+            )?;
+            out.push_str(&text);
         } else {
             out.push_str(&format!("pub mod {c} {{\n"));
-            emit_module_tree(model, &cp, out, cg)?;
+            emit_module_tree(model, &cp, out, cg, cache_dir, dep, index, ec)?;
             out.push_str("}\n\n");
         }
     }
@@ -2045,27 +3695,58 @@ pub fn emit_stub(
     model: &Model,
     layouts: &LayoutPlan,
     cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
 ) -> Result<String, String> {
-    let mut out = String::new();
-    out.push_str("#![allow(unexpected_cfgs, non_snake_case, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, non_upper_case_globals, clippy::all)]\n\n");
+    let mut out = String::with_capacity(
+        (model.module_items.len() * 4096).clamp(1 << 16, 32 << 20),
+    );
+    out.push_str("#![allow(unexpected_cfgs, non_snake_case, non_camel_case_types, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, unused_braces, unreachable_code, unreachable_patterns, redundant_semicolons, non_upper_case_globals, clippy::all)]\n\n");
+    let has_plain_methods = model
+        .plain_methods
+        .keys()
+        .any(|(c, _)| !model.components.contains_key(c));
+    if has_plain_methods {
+        out.push_str("extern crate ratchet_abi;\n\n");
+    }
     out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
     out.push_str("const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
     out.push_str(&layout_source(layouts));
 
-    emit_module_tree(model, &[], &mut out, cg)?;
-
-    out.push_str(&dispatch_lookup_source(model)?);
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t = Instant::now();
+    let index = ModuleIndex::build(model);
+    let dep = DepHashes::build(model, cg, &index);
+    let mut ec = ExpandCache::load(cache_dir);
+    emit_module_tree(model, &[], &mut out, cg, cache_dir, &dep, &index, &mut ec)?;
+    if timing {
+        eprintln!("timing stub module_tree: {:.3}s", t.elapsed().as_secs_f64());
+    }
+    let t = Instant::now();
+    out.push_str(&dispatch_lookup_source(model, cg, None)?);
     out.push_str(&extern_decls_source(model));
+    out.push_str(&plain_method_extern_decls_source(model, cg));
     out.push_str(&helper_extern_decls_source(cg));
     out.push_str(&wrappers_source(layouts, model, cg));
     out.push_str(&helper_wrappers_source(model, cg));
-    out.push_str(&plain_method_wrappers_source(model));
+    out.push_str(&plain_method_wrappers_source(model, cg));
+    out.push_str(&cl_new_wrappers_source(model, cg));
+    out.push_str(&sim_facade_source(model, cg));
+    out.push_str(&plain_call_shims_source(model, cg));
+    out.push_str(&std_shims_source(layouts, model, cg));
+    out.push_str(&option_helpers_source(cg, model));
+    out.push_str(&result_helpers_source(cg, model));
+    out.push_str(&format_shims_source(cg, model));
     out.push_str(&struct_binop_wrappers_source(model, cg));
     out.push_str(&enum_make_wrappers_source(model, cg));
     out.push_str(&enum_from_tag_source(model));
     out.push_str(&copy_source());
     out.push_str(&fault_message_source(&cg.faults));
+    if timing {
+        eprintln!("timing stub wrappers: {:.3}s", t.elapsed().as_secs_f64());
+        eprintln!("timing expand cache: {} hits, {} misses", ec.hits, ec.misses);
+    }
+    ec.save();
     Ok(out)
 }
 
@@ -2097,13 +3778,32 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
         }
         params.push("out: *mut u8".to_string());
         let _ = key;
+        let ename = match ty {
+            Ty::Enum(n) | Ty::EnumInst(n, _) => Some(n.as_str()),
+            _ => None,
+        };
+        let named = ename
+            .and_then(|n| model.enums.get(n))
+            .map(|ed| ed.variant_named.get(variant).copied().unwrap_or(false))
+            .unwrap_or(false);
+        let field_names: Vec<String> = ename
+            .and_then(|n| model.enums.get(n))
+            .and_then(|ed| ed.variant_field_names.get(variant).cloned())
+            .unwrap_or_default();
         let ctor = if fields.is_empty() {
             format!("{eexpr}::{variant}")
+        } else if named {
+            let named_args: Vec<String> = field_names
+                .iter()
+                .zip(args.iter())
+                .map(|(n, a)| format!("{n}: {a}"))
+                .collect();
+            format!("{eexpr}::{variant} {{ {} }}", named_args.join(", "))
         } else {
             format!("{eexpr}::{variant}({})", args.join(", "))
         };
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_make_{variant}({}) {{\n    {}\n    let v = {ctor};\n    unsafe {{ *(out as *mut {rty}) = v; }}\n}}\n\n",
+            "#[no_mangle]\npub extern \"C\" fn __cl_enum_{tykey}_make_{variant}({}) {{\n    {}\n    let v = {ctor};\n    unsafe {{ std::ptr::write(out as *mut {rty}, v); }}\n}}\n\n",
             params.join(", "),
             lets.join("\n    ")
         ));
@@ -2114,8 +3814,27 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
         let eexpr = enum_expr_path(ty, model);
         let _ = key;
         let binders: Vec<String> = (0..fields.len()).map(|i| format!("f{i}")).collect();
+        let ename = match ty {
+            Ty::Enum(n) | Ty::EnumInst(n, _) => Some(n.as_str()),
+            _ => None,
+        };
+        let named = ename
+            .and_then(|n| model.enums.get(n))
+            .map(|ed| ed.variant_named.get(variant).copied().unwrap_or(false))
+            .unwrap_or(false);
+        let field_names: Vec<String> = ename
+            .and_then(|n| model.enums.get(n))
+            .and_then(|ed| ed.variant_field_names.get(variant).cloned())
+            .unwrap_or_default();
         let pat = if fields.is_empty() {
             format!("{eexpr}::{variant}")
+        } else if named {
+            let named_binders: Vec<String> = field_names
+                .iter()
+                .zip(binders.iter())
+                .map(|(n, b)| format!("{n}: {b}"))
+                .collect();
+            format!("{eexpr}::{variant} {{ {} }}", named_binders.join(", "))
         } else {
             format!("{eexpr}::{variant}({})", binders.join(", "))
         };
@@ -2128,16 +3847,26 @@ fn enum_make_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     s
 }
 
-fn plain_method_wrappers_source(model: &Model) -> String {
+fn plain_method_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
     let mut s = String::new();
     for ((cname, mname), m) in &model.plain_methods {
-        let Some(comp) = model.components.get(cname) else {
-            continue;
-        };
-        if comp.is_generic {
+        let is_fallback = cg.fallback_plain_methods.contains(&format!("{cname}::{mname}"));
+        if !is_fallback {
             continue;
         }
-        let cty = &comp.rust_path;
+        let cty = if let Some(comp) = model.components.get(cname) {
+            if comp.is_generic {
+                continue;
+            }
+            comp.rust_path.clone()
+        } else if let Some(sd) = model.structs.get(cname) {
+            if sd.is_generic {
+                continue;
+            }
+            sd.rust_path.clone()
+        } else {
+            continue;
+        };
         let mut params = vec!["self_ptr: *mut u8".to_string()];
         let mut lets = Vec::new();
         let mut call_args = Vec::new();
@@ -2158,15 +3887,20 @@ fn plain_method_wrappers_source(model: &Model) -> String {
         }
         for (i, (_, ty)) in m.args.iter().enumerate() {
             match ty {
+                // Frontend callers pass arg_ptr: a pointer to
+                // the reference value itself (thin slot or
+                // fat (ptr, len) slot), matching the
+                // frontend-compiled callee ABI. Read the
+                // reference; do not treat arg as the pointee.
                 Ty::Ref(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *const u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    lets.push(format!("let a{i} = unsafe {{ *(arg{i} as *const &{rt}) }};"));
                 }
                 Ty::RefMut(inner) => {
                     let rt = rust_type(inner.as_ref(), &model.structs);
                     params.push(format!("arg{i}: *mut u8"));
-                    lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    lets.push(format!("let a{i} = unsafe {{ *(arg{i} as *mut &mut {rt}) }};"));
                 }
                 _ => {
                     let rt = rust_type(ty, &model.structs);
@@ -2180,18 +3914,456 @@ fn plain_method_wrappers_source(model: &Model) -> String {
         if !is_unit {
             params.push("out: *mut u8".to_string());
         }
-        let call = format!("{cty}::{}({})", mname, call_args.join(", "));
+        params.push("_desc: *const u8".to_string());
+        let call = format!("{}::{}({})", expr_type_path(&cty), mname, call_args.join(", "));
         let body = if is_unit {
             format!("    {call};")
         } else {
             let rt = rust_type(&m.ret, &model.structs);
-            format!("    let r = {call};\n    unsafe {{ *(out as *mut {rt}) = r; }}")
+            format!("    let r = {call};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
         };
         s.push_str(&format!(
             "#[no_mangle]\npub extern \"C\" fn __cl_method_{cname}_{mname}({}) {{\n{}\n{}\n}}\n\n",
             params.join(", "),
             lets.join("\n    "),
             body
+        ));
+    }
+    s
+}
+
+fn cl_new_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    // Shim for derive-generated `cl_new(plain fields...) -> Self`:
+    // frontend-compiled construct bodies call this; the classified
+    // field defaults stay in the derive expansion.
+    let mut s = String::new();
+    for cname in &cg.cl_new_comps {
+        let Some(comp) = model.components.get(cname) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        let plain: Vec<_> = comp
+            .fields
+            .iter()
+            .filter(|f| f.class == crate::model::FieldClass::Plain)
+            .collect();
+        let mut params = Vec::new();
+        let mut lets = Vec::new();
+        let mut call_args = Vec::new();
+        for (i, fd) in plain.iter().enumerate() {
+            let rt = rust_type(&fd.ty, &model.structs);
+            params.push(format!("arg{i}: *const u8"));
+            lets.push(format!(
+                "let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"
+            ));
+            call_args.push(format!("a{i}"));
+        }
+        params.push("out: *mut u8".to_string());
+        params.push("_desc: *const u8".to_string());
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_cl_new_{cname}({}) {{\n    {}\n    let r = {}::cl_new({});\n    unsafe {{ std::ptr::write(out as *mut {cty}, r); }}\n}}\n\n",
+            params.join(", "),
+            lets.join("\n    "),
+            expr_type_path(&cty),
+            call_args.join(", ")
+        ));
+    }
+    s
+}
+
+
+fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    // Exact-instantiation associated-function shims, e.g.
+    // O3Core::<1, 32, 16, 16>::build. Body stays in rustc;
+    // generic arguments were validated at the call site.
+    let mut s = String::new();
+    for (fname, shim) in &cg.plain_call_shims {
+        let mut params = vec!["self_ptr: *mut u8".to_string()];
+        let mut lets = vec!["let _ = self_ptr;".to_string()];
+        let mut call_args = Vec::new();
+        for (i, ty) in shim.args.iter().enumerate() {
+            match ty {
+                Ty::Ref(inner) => {
+                    let rt = rust_type(inner.as_ref(), &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const &{rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &*(arg{i} as *const {rt}) }};"));
+                    }
+                }
+                Ty::RefMut(inner) => {
+                    let rt = rust_type(inner.as_ref(), &model.structs);
+                    params.push(format!("arg{i}: *mut u8"));
+                    if matches!(inner.as_ref(), Ty::Slice(_) | Ty::Str) {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut &mut {rt}) }};"));
+                    } else {
+                        lets.push(format!("let a{i} = unsafe {{ &mut *(arg{i} as *mut {rt}) }};"));
+                    }
+                }
+                _ => {
+                    let rt = rust_type(ty, &model.structs);
+                    params.push(format!("arg{i}: *const u8"));
+                    lets.push(format!(
+                        "let a{i} = unsafe {{ std::ptr::read(arg{i} as *const {rt}) }};"
+                    ));
+                }
+            }
+            call_args.push(format!("a{i}"));
+        }
+        let is_unit = matches!(shim.ret, Ty::Unit);
+        if !is_unit {
+            params.push("out: *mut u8".to_string());
+        }
+        params.push("_desc: *const u8".to_string());
+        let call = format!("{}({})", shim.call_expr, call_args.join(", "));
+        let body = if is_unit {
+            format!("    {call};")
+        } else {
+            let rt = rust_type(&shim.ret, &model.structs);
+            format!("    let r = {call};\n    unsafe {{ std::ptr::write(out as *mut {rt}, r); }}")
+        };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {fname}({}) {{\n{}\n{}\n}}\n\n",
+            params.join(", "),
+            lets.join("\n    "),
+            body
+        ));
+    }
+    s
+}
+
+fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let mut s = String::new();
+    for cname in &cg.sim_add_named {
+        let Some(comp) = model.components.get(cname) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_sim_add_named_{cname}(sim: *mut u8, name: *const u8, comp: *const u8, out: *mut u8) {{\n    unsafe {{\n        let name = std::ptr::read(name as *const String);\n        let comp = std::ptr::read(comp as *const {cty});\n        let h = (*(sim as *mut Sim)).add_named(&name, comp);\n        std::ptr::write(out as *mut CompHandle<{cty}>, h);\n    }}\n}}\n\n"
+        ));
+    }
+    for (name, (caller_ty, comp_name, ref_expr)) in &cg.bind_shims {
+        let Some(comp) = model.components.get(comp_name) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let cty = comp.rust_path.clone();
+        let caller_rty = rust_type(caller_ty, &model.structs);
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {name}(caller: *mut u8, handle: *const u8) {{\n    unsafe {{\n        bind(&mut *(caller as *mut {caller_rty}), &*(handle as *const CompHandle<{cty}>), {ref_expr});\n    }}\n}}\n\n"
+        ));
+    }
+    s
+}
+
+fn std_shims_source(layouts: &LayoutPlan, model: &Model, cg: &CodegenOutput) -> String {
+    let mut s = String::new();
+    for (req, ty) in &cg.std_shims {
+        let Some((kind, key)) = req.split_once(':') else { continue };
+        if ty_has_param(ty) {
+            continue;
+        }
+        let rty = rust_type(ty, &model.structs);
+        match kind {
+            "box_new" => {
+                let Ty::Box(inner) = ty else { continue };
+                let irty = rust_type(inner, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_box_new_{key}(out: *mut u8, value: *const u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::boxed::Box::new(*(value as *const {irty}))); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_new" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::HashMap::default()); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_get" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                // Option<&V> and Option<&mut V> share layout,
+                // so one shim serves get and get_mut.
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_{key}(map: *const u8, key: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{vrty}> = (*(map as *const {rty})).get(&*(key as *const {krty}));\n        std::ptr::write(out as *mut Option<&{vrty}>, v);\n    }}\n}}\n\n"
+                ));
+            }
+            "hashmap_contains_key" => {
+                let Ty::HashMap(k, _) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_contains_key_{key}(map: *const u8, key: *const u8) -> i32 {{\n    unsafe {{ if (*(map as *const {rty})).contains_key(&*(key as *const {krty})) {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+                ));
+            }
+            "hashmap_len" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_len_{key}(map: *const u8) -> i64 {{\n    unsafe {{ (*(map as *const {rty})).len() as i64 }}\n}}\n\n"
+                ));
+            }
+            "hashmap_get_mut" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_get_mut_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<&mut {vrty}> = (*(map as *mut {rty})).get_mut(&*(key as *const {krty})); std::ptr::write(out as *mut Option<&mut {vrty}>, v); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_remove" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_remove_{key}(map: *mut u8, key: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).remove(&*(key as *const {krty})); std::ptr::write(out as *mut Option<{vrty}>, v); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_insert" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_insert_{key}(map: *mut u8, key: *const u8, value: *const u8, out: *mut u8) {{\n    unsafe {{ let v: Option<{vrty}> = (*(map as *mut {rty})).insert(std::ptr::read(key as *const {krty}), std::ptr::read(value as *const {vrty})); std::ptr::write(out as *mut Option<{vrty}>, v); }}\n}}\n\n"
+                ));
+            }
+            "hashmap_clear" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_clear_{key}(map: *mut u8) {{\n    unsafe {{ (*(map as *mut {rty})).clear(); }}\n}}\n\n"
+                ));
+            }
+            "vec_len_data" => {
+                // Layouts source already emits these for types in
+                // the layout plan; only emit for local-only Vecs.
+                if !layouts.types.contains_key(key) {
+                    let Ty::Vec(elem) = ty else { continue };
+                    let et = rust_type(elem, &model.structs);
+                    s.push_str(&format!(
+                        "#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_len(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).len() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_data(ptr: *const u8) -> i64 {{\n    unsafe {{ (*(ptr as *const {rty})).as_ptr() as i64 }}\n}}\n\n#[no_mangle]\npub extern \"C\" fn __cl_vec_{key}_clear(ptr: *mut u8) {{\n    unsafe {{ (*(ptr as *mut {rty})).clear(); }}\n}}\n\n"
+                    ));
+                    let _ = et;
+                }
+            }
+            "sim_declare_external" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_declare_external_{key}(sim: *mut u8, caller: *const u8) {{\n    unsafe {{ (*(sim as *mut Sim)).declare_external(&*(caller as *const {rty})); }}\n}}\n\n"
+                ));
+            }
+            "sim_elaborate" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_elaborate_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(sim as *mut Sim)).elaborate().map_err(|e| e.to_string())); }}\n}}\n\n"
+                ));
+            }
+            "sim_trace_finish" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_sim_trace_finish_{key}(sim: *mut u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(sim as *mut Sim)).trace_finish()); }}\n}}\n\n"
+                ));
+            }
+            "vec_remove" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_remove_{key}(vec: *mut u8, idx: *const u8, out: *mut u8) {{\n    unsafe {{ let v = (*(vec as *mut {rty})).remove(*(idx as *const usize)); std::ptr::write(out as *mut {et}, v); }}\n}}\n\n"
+                ));
+            }
+            "clone" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_clone_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, (*(src as *const {rty})).clone()); }}\n}}\n\n"
+                ));
+            }
+            "string_from_str" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_string_from_str_{key}(fat: *const u8, out: *mut u8) {{\n    unsafe {{ let s = *(fat as *const &str); std::ptr::write(out as *mut String, s.to_string()); }}\n}}\n\n"
+                ));
+            }
+            "string_as_str" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_string_as_str_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ let s: &str = &*(src as *const String); std::ptr::write(out as *mut &str, s); }}\n}}\n\n"
+                ));
+            }
+            "string_as_mut_str" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_string_as_mut_str_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut str = &mut *(src as *mut String); std::ptr::write(out as *mut &mut str, s); }}\n}}\n\n"
+                ));
+            }
+            "vec_as_slice" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_slice_{key}(src: *const u8, out: *mut u8) {{\n    unsafe {{ let s: &[{et}] = &*(src as *const {rty}); std::ptr::write(out as *mut &[{et}], s); }}\n}}\n\n"
+                ));
+            }
+            "vec_as_mut_slice" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let et = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_as_mut_slice_{key}(src: *mut u8, out: *mut u8) {{\n    unsafe {{ let s: &mut [{et}] = &mut *(src as *mut {rty}); std::ptr::write(out as *mut &mut [{et}], s); }}\n}}\n\n"
+                ));
+            }
+            "caller_unbound" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_caller_unbound_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, <{rty}>::unbound()); }}\n}}\n\n"
+                ));
+            }
+            "vec_new" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::vec::Vec::new()); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_new" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_new_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, ::std::collections::VecDeque::new()); }}\n}}\n\n"
+                ));
+            }
+            "vec_push" => {
+                let Ty::Vec(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vec_push_{key}(vec: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vec as *mut {rty})).push(std::ptr::read(elem as *const {erty})); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_push_back" | "vecdeque_push_front" => {
+                let Ty::VecDeque(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                let method = if kind.ends_with("back") { "push_back" } else { "push_front" };
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_{kind}_{key}(vd: *mut u8, elem: *const u8) {{\n    unsafe {{ (*(vd as *mut {rty})).{method}(*(elem as *const {erty})); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_len" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_len_{key}(vd: *const u8) -> i64 {{\n    unsafe {{ (*(vd as *const {rty})).len() as i64 }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_clear" => {
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_clear_{key}(vd: *mut u8) {{\n    unsafe {{ (*(vd as *mut {rty})).clear(); }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_pop_front" => {
+                let Ty::VecDeque(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_pop_front_{key}(vd: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<{erty}> = (*(vd as *mut {rty})).pop_front();\n        std::ptr::write(out as *mut Option<{erty}>, v);\n    }}\n}}\n\n"
+                ));
+            }
+            "vecdeque_front" => {
+                let Ty::VecDeque(elem) = ty else { continue };
+                let erty = rust_type(elem, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_vecdeque_front_{key}(vd: *const u8, out: *mut u8) {{\n    unsafe {{\n        let v: Option<&{erty}> = (*(vd as *const {rty})).front();\n        std::ptr::write(out as *mut Option<&{erty}>, v);\n    }}\n}}\n\n"
+                ));
+            }
+            "hashmap_entry_or_insert_with" => {
+                let Ty::HashMap(k, v) = ty else { continue };
+                let krty = rust_type(k, &model.structs);
+                let vrty = rust_type(v, &model.structs);
+                s.push_str(&format!(
+                    "#[no_mangle]\npub extern \"C\" fn __cl_hashmap_entry_or_insert_with_{key}(map: *mut u8, key: *const u8, init: extern \"C\" fn(*mut u8, *mut u8), ctx: *mut u8, out: *mut u8) {{\n    unsafe {{\n        let m = &mut *(map as *mut {rty});\n        let k = ::std::ptr::read(key as *const {krty});\n        let v = m.entry(k).or_insert_with(|| {{\n            let mut tmp = ::std::mem::MaybeUninit::<{vrty}>::uninit();\n            init(ctx, tmp.as_mut_ptr() as *mut u8);\n            tmp.assume_init()\n        }});\n        std::ptr::write(out as *mut *mut {vrty}, v as *mut {vrty});\n    }}\n}}\n\n"
+                ));
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+fn option_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
+    let mut s = String::new();
+    for (key, elem) in &cg.option_helpers {
+        let erty = rust_type(elem, &model.structs);
+        let opt_ty = format!("Option<{erty}>");
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_none_{key}(out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, None); }}\n}}\n\n"
+        ));
+        if matches!(elem, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(_payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {opt_ty}, Some(())); }}\n}}\n\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_some_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ let v = std::ptr::read(payload as *const {erty}); std::ptr::write(out as *mut {opt_ty}, Some(v)); }}\n}}\n\n"
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_is_some_{key}(opt: *const u8) -> i32 {{\n    unsafe {{ if (*(opt as *const {opt_ty})).is_some() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+        ));
+        if !matches!(elem, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_payload_{key}(opt: *const u8, out: *mut u8) {{\n    unsafe {{ let o = std::ptr::read(opt as *const {opt_ty}); if let Some(v) = o {{ std::ptr::write(out as *mut {erty}, v); }} }}\n}}\n\n"
+            ));
+        }
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_or_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.or(y)); }}\n}}\n\n"
+        ));
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_opt_and_{key}(a: *const u8, b: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(a as *const {opt_ty}); let y = std::ptr::read(b as *const {opt_ty}); std::ptr::write(out as *mut {opt_ty}, x.and(y)); }}\n}}\n\n"
+        ));
+        if elem.is_scalar() {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_eq_{key}(a: *const u8, b: *const u8) -> i32 {{\n    unsafe {{ if *(a as *const {opt_ty}) == *(b as *const {opt_ty}) {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+            ));
+        }
+        if matches!(elem, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, _default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); std::ptr::write(out as *mut (), x.unwrap_or(())); }}\n}}\n\n"
+            ));
+        } else {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_opt_unwrap_or_{key}(opt: *const u8, default: *const u8, out: *mut u8) {{\n    unsafe {{ let x = std::ptr::read(opt as *const {opt_ty}); let d = std::ptr::read(default as *const {erty}); std::ptr::write(out as *mut {erty}, x.unwrap_or(d)); }}\n}}\n\n"
+            ));
+        }
+    }
+    s
+}
+
+fn result_helpers_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
+    let mut s = String::new();
+    for (key, ty) in &cg.result_helpers {
+        let Ty::Result(ok, err) = ty else { continue };
+        let rty = rust_type(ty, &model.structs);
+        let okty = rust_type(ok, &model.structs);
+        let errty = rust_type(err, &model.structs);
+        // Unit payloads have no readable value; construct directly.
+        let ok_read = if matches!(**ok, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {okty})") };
+        let err_read = if matches!(**err, Ty::Unit) { "()".to_string() } else { format!("std::ptr::read(payload as *const {errty})") };
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_ok_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, Ok({ok_read})); }}\n}}\n\n"
+        ));
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_err_{key}(payload: *const u8, out: *mut u8) {{\n    unsafe {{ std::ptr::write(out as *mut {rty}, Err({err_read})); }}\n}}\n\n"
+        ));
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn __cl_res_is_ok_{key}(res: *const u8) -> i32 {{\n    unsafe {{ if (*(res as *const {rty})).is_ok() {{ 1 }} else {{ 0 }} }}\n}}\n\n"
+        ));
+        if !matches!(**ok, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_ok_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let Ok(v) = r {{ std::ptr::write(out as *mut {okty}, v); }} }}\n}}\n\n"
+            ));
+        }
+        if !matches!(**err, Ty::Unit) {
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_res_payload_err_{key}(res: *const u8, out: *mut u8) {{\n    unsafe {{ let r = std::ptr::read(res as *const {rty}); if let Err(v) = r {{ std::ptr::write(out as *mut {errty}, v); }} }}\n}}\n\n"
+            ));
+        }
+    }
+    s
+}
+
+fn format_shims_source(cg: &codegen::CodegenOutput, model: &Model) -> String {
+    let mut s = String::new();
+    for (name, (fmt, arg_tys)) in &cg.format_shims {
+        let params: Vec<String> = arg_tys.iter().enumerate().map(|(i, _)| format!("a{i}: *const u8")).collect();
+        let args: Vec<String> = arg_tys.iter().enumerate().map(|(i, t)| {
+            let rty = rust_type(t, &model.structs);
+            format!("*(a{i} as *const {rty})")
+        }).collect();
+        let mut all_params = params;
+        all_params.push("out: *mut u8".to_string());
+        s.push_str(&format!(
+            "#[no_mangle]\npub extern \"C\" fn {name}({}) {{\n    unsafe {{ std::ptr::write(out as *mut String, format!({fmt:?}{})); }}\n}}\n\n",
+            all_params.join(", "),
+            if args.is_empty() { String::new() } else { format!(", {}", args.join(", ")) }
         ));
     }
     s
@@ -2219,37 +4391,2713 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
             "bitxor" => "^",
             "shl" => "<<",
             "shr" => ">>",
+            "eq" => "==",
+            "ne" => "!=",
             _ => continue,
         };
+        if op == "eq" || op == "ne" {
+            // Borrow rather than ptr::read: equality must not
+            // bitwise-copy (and potentially drop) either side.
+            s.push_str(&format!(
+                "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ &*(a as *const {rt}) }};\n    let b = unsafe {{ &*(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ std::ptr::write(out as *mut bool, v); }}\n}}\n\n"
+            ));
+            continue;
+        }
         s.push_str(&format!(
-            "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ std::ptr::read(a as *const {rt}) }};\n    let b = unsafe {{ std::ptr::read(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ *(out as *mut {rt}) = v; }}\n}}\n\n"
+            "#[no_mangle]\npub extern \"C\" fn __cl_op_{op}_{tykey}(a: *const u8, b: *const u8, out: *mut u8) {{\n    let a = unsafe {{ std::ptr::read(a as *const {rt}) }};\n    let b = unsafe {{ std::ptr::read(b as *const {rt}) }};\n    let v = a {sym} b;\n    unsafe {{ std::ptr::write(out as *mut {rt}, v); }}\n}}\n\n"
         ));
     }
     s
 }
 
+/// Stub signature: exact structural hash of everything
+/// `emit_stub` consumes, except bodies that the stub
+/// replaces with frontend-compiled wrappers. A body-only
+/// edit to a compiled action/plain method/pure helper
+/// therefore leaves the signature unchanged and the 19 MB
+/// stub render (and write) is skipped entirely; any
+/// signature, layout, shim, fallback-body, or
+/// header change re-renders. Blanking is conservative:
+/// a body is excluded only where the corresponding patch
+/// function provably replaces it (mirroring its
+/// conditions); everything else is hashed in full.
+const STUB_SIGNATURE_VERSION: u64 = 15;
+
+#[derive(Serialize, Deserialize)]
+struct StubRecord {
+    sig: u64,
+    stub_hash: u64,
+    stub_len: u64,
+    stdlib: bool,
+    /// Signature prefix (shape/layouts/cg/pure/env) the
+    /// per-file contributions below were computed under.
+    #[serde(default)]
+    prefix: u64,
+    /// (file hash, first module path, item count,
+    /// contribution) per source-file segment, in collect
+    /// order. Reused when prefix and file content are
+    /// unchanged, so a one-file edit rehashes one file's
+    /// items instead of the whole tree.
+    #[serde(default)]
+    files: Vec<(u64, String, usize, u64)>,
+    /// Split-crate layout was used; `generated` lists every
+    /// generated stub file (relpath, hash) and `crates` the
+    /// workspace members with their path dependencies, so a
+    /// signature hit can restore Cargo.tomls and the manifest
+    /// without re-rendering.
+    #[serde(default)]
+    split: bool,
+    #[serde(default)]
+    generated: Vec<(String, u64)>,
+    #[serde(default)]
+    crates: Vec<(String, Vec<String>)>,
+}
+
+fn hash_token_stream(
+    h: &mut crate::hash::FastHasher,
+    ts: TokenStream,
+    scratch: &mut String,
+) {
+    use std::fmt::Write as _;
+    for tt in ts {
+        match tt {
+            proc_macro2::TokenTree::Group(g) => {
+                h.write_u64(g.delimiter() as u64 + 1);
+                hash_token_stream(h, g.stream(), scratch);
+                h.write_u64(0xff);
+            }
+            proc_macro2::TokenTree::Ident(id) => {
+                scratch.clear();
+                let _ = write!(scratch, "{id}");
+                h.write_str(scratch);
+            }
+            proc_macro2::TokenTree::Punct(p) => {
+                h.write_u64(p.as_char() as u64);
+                h.write_u64(p.spacing() as u64);
+            }
+            proc_macro2::TokenTree::Literal(l) => {
+                scratch.clear();
+                let _ = write!(scratch, "{l}");
+                h.write_str(scratch);
+            }
+        }
+    }
+}
+
+fn hash_tokens_of<T: ToTokens>(
+    h: &mut crate::hash::FastHasher,
+    t: &T,
+    scratch: &mut String,
+) {
+    hash_token_stream(h, t.to_token_stream(), scratch);
+}
+
+/// Whether patch_cl_impl / patch_plain_impl /
+/// patch_pure_impl replaces this method's body in the
+/// stub, so the body cannot affect stub text.
+fn body_replaced_in_stub(
+    item: &syn::Item,
+    imp: &syn::ItemImpl,
+    f: &syn::ImplItemFn,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+) -> bool {
+    let tname = match &*imp.self_ty {
+        syn::Type::Path(tp) => match tp.path.segments.last() {
+            Some(seg) => seg.ident.to_string(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    let mname = f.sig.ident.to_string();
+    if item_has_attr(item, "cl_impl") {
+        if std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some() {
+            return false;
+        }
+        let Some(comp) = model.components.get(&tname) else {
+            return false;
+        };
+        if comp.is_generic
+            && !model
+                .instantiations
+                .iter()
+                .any(|i| i.comp_name == comp.name)
+        {
+            return false;
+        }
+        if action_has_fallback(model, cg, comp, &mname) {
+            // Body retained as rustc fallback; it affects
+            // stub text.
+            return false;
+        }
+        return comp.actions.iter().any(|a| {
+            a.name == mname
+                && !matches!(a.kind, ActionKind::Latency | ActionKind::Probe)
+        });
+    }
+    if item_has_attr(item, "cl_pure") {
+        if std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some() {
+            return false;
+        }
+        if f.sig.constness.is_some()
+            || !f.sig.generics.params.is_empty()
+            || f.sig
+                .inputs
+                .iter()
+                .any(|i| matches!(i, syn::FnArg::Receiver(_)))
+        {
+            return false;
+        }
+        // patch_pure_impl also requires every arg pattern to
+        // be a plain ident.
+        if !f.sig.inputs.iter().all(|i| match i {
+            syn::FnArg::Typed(pt) => matches!(&*pt.pat, syn::Pat::Ident(_)),
+            syn::FnArg::Receiver(_) => false,
+        }) {
+            return false;
+        }
+        let wname = format!("__cl_helper_impl_{tname}_{}_{}", mname, f.sig.inputs.len());
+        return cg.compiled_helpers.contains_key(&wname);
+    }
+    if imp.trait_.is_some() || model.components.contains_key(&tname) {
+        return false;
+    }
+    // patch_plain_impl conditions.
+    if model
+        .structs
+        .get(&tname)
+        .map(|s| s.is_generic)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if f.sig.constness.is_some()
+        || f.sig.asyncness.is_some()
+        || f.sig.unsafety.is_some()
+        || !f.sig.generics.params.is_empty()
+    {
+        return false;
+    }
+    if !model
+        .plain_methods
+        .contains_key(&(tname.clone(), mname.clone()))
+    {
+        return false;
+    }
+    if cg
+        .fallback_plain_methods
+        .contains(&format!("{tname}::{mname}"))
+    {
+        return false;
+    }
+    // patch_plain_impl requires plain-ident arg patterns,
+    // and a return type it can name for non-unit methods.
+    if !f.sig.inputs.iter().all(|i| match i {
+        syn::FnArg::Typed(pt) => matches!(&*pt.pat, syn::Pat::Ident(_)),
+        syn::FnArg::Receiver(_) => true,
+    }) {
+        return false;
+    }
+    let pm = &model.plain_methods[&(tname, mname)];
+    pm.ret.is_unit() || matches!(f.sig.output, syn::ReturnType::Type(_, _))
+}
+
+fn hash_item_for_stub(
+    h: &mut crate::hash::FastHasher,
+    path: &[String],
+    item: &syn::Item,
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    scratch: &mut String,
+) {
+    for seg in path {
+        h.write_str(seg);
+    }
+    h.write_u64(0x9e37);
+    // With lazy bodies, fn bodies in items are blank;
+    // hash the recorded body hash instead of the blank
+    // block wherever the body is not replaced in the stub.
+    let body_hash = |h: &mut crate::hash::FastHasher,
+                     sig: &syn::Signature,
+                     block: &syn::Block,
+                     scratch: &mut String| {
+        let pos = sig.ident.span().start();
+        match model
+            .body_hashes
+            .get(&(sig.ident.to_string(), pos.line, pos.column))
+        {
+            Some(entries) => {
+                // Hash all candidates: conservative when a
+                // name+position is shared across containers.
+                let mut hashes: Vec<u64> = entries.iter().map(|(_, hash)| *hash).collect();
+                hashes.sort_unstable();
+                for hash in hashes {
+                    h.write_u64(hash);
+                }
+            }
+            None => hash_tokens_of(h, block, scratch),
+        }
+    };
+    match item {
+        syn::Item::Impl(imp) => {
+            for a in &imp.attrs {
+                hash_tokens_of(h, a, scratch);
+            }
+            hash_tokens_of(h, &imp.generics, scratch);
+            if let Some((bang, trait_path, _)) = &imp.trait_ {
+                h.write_u64(bang.is_some() as u64);
+                hash_tokens_of(h, trait_path, scratch);
+            }
+            hash_tokens_of(h, &imp.self_ty, scratch);
+            for ii in &imp.items {
+                match ii {
+                    syn::ImplItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_of(h, a, scratch);
+                        }
+                        hash_tokens_of(h, &f.vis, scratch);
+                        hash_tokens_of(h, &f.sig, scratch);
+                        if body_replaced_in_stub(item, imp, f, model, cg)
+                            && !model.pure_paths.contains(path)
+                        {
+                            h.write_u64(0xb0d1);
+                        } else {
+                            body_hash(h, &f.sig, &f.block, scratch);
+                        }
+                    }
+                    other => hash_tokens_of(h, other, scratch),
+                }
+            }
+        }
+        syn::Item::Fn(f) => {
+            for a in &f.attrs {
+                hash_tokens_of(h, a, scratch);
+            }
+            hash_tokens_of(h, &f.vis, scratch);
+            hash_tokens_of(h, &f.sig, scratch);
+            body_hash(h, &f.sig, &f.block, scratch);
+        }
+        syn::Item::Trait(t) => {
+            for a in &t.attrs {
+                hash_tokens_of(h, a, scratch);
+            }
+            hash_tokens_of(h, &t.vis, scratch);
+            h.write_str(&t.ident.to_string());
+            hash_tokens_of(h, &t.generics, scratch);
+            for ti in &t.items {
+                match ti {
+                    syn::TraitItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_of(h, a, scratch);
+                        }
+                        hash_tokens_of(h, &f.sig, scratch);
+                        match &f.default {
+                            Some(b) => body_hash(h, &f.sig, b, scratch),
+                            None => h.write_u64(0),
+                        }
+                    }
+                    other => hash_tokens_of(h, other, scratch),
+                }
+            }
+        }
+        syn::Item::Mod(m) => {
+            // Inline mods are normally recursed into
+            // module_items; an unrecursed mod item here may
+            // contain blanked bodies, so hash its structure
+            // plus every recorded body hash in its span is
+            // not available: fall back to full token hash
+            // plus source-hash sensitivity via item count
+            // is unsafe. Instead hash tokens and mark with
+            // a volatile component when lazy.
+            // Inline mods are recursed into module_items
+            // by collect, so a Mod item here has no content
+            // (or is cfg-test/unresolved); token hash is
+            // exact either way.
+            let _ = m;
+            hash_tokens_of(h, item, scratch);
+        }
+        other => hash_tokens_of(h, other, scratch),
+    }
+}
+
+fn stub_signature(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+    cg_json: &str,
+    cached: Option<&StubRecord>,
+) -> (u64, u64, Vec<(u64, String, usize, u64)>) {
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t_sig = Instant::now();
+    let mut h = crate::hash::FastHasher::new();
+    h.write_u64(STUB_SIGNATURE_VERSION);
+    // Header text is part of every generated crate; hashing
+    // it makes allow-list/header edits invalidate the stub
+    // instead of silently keeping the old render.
+    h.write_u64(crate::hash::fast_hash(
+        stub_header(has_plain_methods(model)).as_bytes(),
+    ));
+    h.write_u64(SPLIT_RENDER_CACHE_VERSION);
+    h.write_u64(SPLIT_CHUNK_TARGET as u64);
+    h.write_u64(model_shape_hash(model));
+    for f in &layouts.fields {
+        h.write_str(&f.name);
+        h.write_str(&f.expr);
+    }
+    h.write_bytes(cg_json.as_bytes());
+    let mut pure: Vec<&Vec<String>> = model.pure_paths.iter().collect();
+    pure.sort();
+    for p in pure {
+        for seg in p {
+            h.write_str(seg);
+        }
+        h.write_u64(0x7075);
+    }
+    for var in [
+        "RATCHET_FRONTEND_SKIP_HELPERS",
+        "RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS",
+        "RATCHET_FRONTEND_TRACE_HELPERS",
+    ] {
+        h.write_u64(std::env::var_os(var).is_some() as u64);
+    }
+    let prefix = h.finish();
+    if timing {
+        eprintln!("timing stub signature prefix: {:.3}s", t_sig.elapsed().as_secs_f64());
+    }
+    // Per-file-segment contributions, cached in the stub
+    // record under the same prefix: blanking decisions
+    // depend only on prefix inputs plus the item itself,
+    // so an unchanged file under an unchanged prefix
+    // contributes identically.
+    let cache: std::collections::HashMap<(u64, &str, usize), u64> = match cached {
+        Some(r) if r.prefix == prefix => r
+            .files
+            .iter()
+            .map(|(fh, path, n, c)| ((*fh, path.as_str(), *n), *c))
+            .collect(),
+        _ => Default::default(),
+    };
+    let items = &model.module_items;
+    let mut files: Vec<(u64, String, usize, u64)> = Vec::new();
+    let mut scratch = String::new();
+    let mut i = 0;
+    while i < items.len() {
+        let fid = model.item_files.get(i).copied().unwrap_or(u32::MAX);
+        let mut j = i + 1;
+        while j < items.len() && model.item_files.get(j).copied().unwrap_or(u32::MAX) == fid {
+            j += 1;
+        }
+        let file_hash = model
+            .source_files
+            .get(fid as usize)
+            .map(|(_, fh)| *fh)
+            .unwrap_or(0);
+        let first_path = items[i].0.join("::");
+        let count = j - i;
+        let contrib = match cache.get(&(file_hash, first_path.as_str(), count)) {
+            Some(c) => *c,
+            None => {
+                let mut ch = crate::hash::FastHasher::new();
+                for (path, item) in &items[i..j] {
+                    hash_item_for_stub(&mut ch, path, item, model, cg, &mut scratch);
+                }
+                ch.finish()
+            }
+        };
+        h.write_u64(contrib);
+        files.push((file_hash, first_path, count, contrib));
+        i = j;
+    }
+    (h.finish(), prefix, files)
+}
+
 pub fn emit_crate(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, false)
+    emit_crate_with(model_paths, out_dir, false, false)
 }
 
 pub fn emit_crate_tree(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
-    emit_crate_with(model_paths, out_dir, true)
+    emit_crate_with(model_paths, out_dir, true, false)
 }
 
-fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<(), String> {
-    let model = if tree {
-        crate::model::parse_model_tree(model_paths)?
-    } else {
-        parse_model(model_paths)?
+pub fn emit_crate_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, false, true)
+}
+
+pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), String> {
+    emit_crate_with(model_paths, out_dir, true, true)
+}
+
+// ---- Split stub crates -------------------------------------------
+//
+// The monolithic stub is one rustc invocation over ~20 MB of
+// token soup (Nova): clean build ~260 s, and any shim-body
+// edit (e.g. O3Core::build, a plain-method fallback living in
+// its module) recompiles all of it. Splitting by module into
+// workspace crates lets cargo compile modules in parallel
+// (leaf modules mostly depend only on types/params) and
+// confines an edit to its module crate plus dependents:
+// write_if_changed keeps unchanged crate files' mtimes, so
+// cargo does not even re-fingerprint them.
+//
+// Layout:
+//   retire_m0_iface   Layouts type, extern __CL_LAYOUTS decl,
+//                     fault messages, extern decls for every
+//                     compiled action/method/helper. No deps.
+//   retire_m0_<path>  one crate per module (SCC-merged when
+//                     modules reference each other cyclically),
+//                     contents nested at their original module
+//                     path so super::/self:: keep meaning.
+//   retire_m0_root    crate-root items, if any.
+//   retire_m0_layouts the __CL_LAYOUTS static (size_of init
+//                     references every type, so it depends on
+//                     all module crates; nobody depends on it
+//                     except main, modules use the iface
+//                     extern decl).
+//   retire_m0_wrap    no_mangle wrappers/shims (depend on
+//                     the types they wrap).
+//   retire_m0         main: re-exports preserving the
+//                     monolithic crate's paths, build.rs
+//                     response-file link args, tests.
+//
+// References are rewritten textually (crate::<path> ->
+// <owning crate>::<path>, crate::__cl_* -> iface), skipping
+// string literals and comments. Dependency edges come from
+// the same scan; a reference the scan cannot place (bare
+// intermediate module, root item with no root crate) aborts
+// the split and the caller falls back to the monolith.
+
+const IFACE_CRATE: &str = "retire_m0_iface";
+const LAYOUTS_CRATE: &str = "retire_m0_layouts";
+const WRAP_CRATE: &str = "retire_m0_wrap";
+const ROOT_CRATE: &str = "retire_m0_root";
+
+pub struct SplitCrate {
+    pub name: String,
+    pub text: String,
+    pub deps: std::collections::BTreeSet<String>,
+}
+
+fn stub_header(has_plain_methods: bool) -> String {
+    let mut out = String::new();
+    out.push_str("#![allow(unexpected_cfgs, non_snake_case, non_camel_case_types, dead_code, unused_imports, unused_variables, unused_mut, unused_parens, unused_braces, unreachable_code, unreachable_patterns, redundant_semicolons, non_upper_case_globals, clippy::all)]\n\n");
+    if has_plain_methods {
+        out.push_str("extern crate ratchet_abi;\n\n");
+    }
+    out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out
+}
+
+fn has_plain_methods(model: &Model) -> bool {
+    model
+        .plain_methods
+        .keys()
+        .any(|(c, _)| !model.components.contains_key(c))
+}
+
+/// Module paths that get their own node: own items, pure
+/// modules, or components (dispatch impls). Root excluded.
+fn split_nodes(model: &Model, index: &ModuleIndex) -> Vec<Vec<String>> {
+    let mut nodes: Vec<Vec<String>> = Vec::new();
+    for (path, idxs) in &index.items {
+        if !path.is_empty() && !idxs.is_empty() {
+            nodes.push(path.clone());
+        }
+    }
+    for p in &model.pure_paths {
+        if !nodes.contains(p) {
+            nodes.push(p.clone());
+        }
+    }
+    for p in index.comps_by_module.keys() {
+        if !p.is_empty() && !nodes.contains(p) {
+            nodes.push(p.clone());
+        }
+    }
+    nodes.sort();
+    nodes
+}
+
+struct SplitCtx {
+    nodes: FastSet<Vec<String>>,
+    group_of: FastMap<Vec<String>, usize>,
+    group_crates: Vec<String>,
+    has_root: bool,
+}
+
+impl SplitCtx {
+    /// Longest node path that prefixes `segs`.
+    fn resolve(&self, segs: &[String]) -> Option<(Vec<String>, usize)> {
+        for l in (1..=segs.len()).rev() {
+            let p: Vec<String> = segs[..l].to_vec();
+            if self.nodes.contains(&p) {
+                return Some((p, l));
+            }
+        }
+        None
+    }
+    fn is_intermediate(&self, segs: &[String]) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.len() > segs.len() && n[..segs.len()] == segs[..])
+    }
+}
+
+/// Scan `text` outside strings/comments, calling `f` on each
+/// `crate :: seg (:: seg)*` / `super :: seg` reference.
+/// Returns rewritten text when `rewrite` is set; the callback
+/// returns the replacement (or None to keep) and may record
+/// dependencies. Err aborts the split.
+fn scan_refs(
+    text: &str,
+    mut f: impl FnMut(&str, &[String]) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    while i < b.len() {
+        let c = b[i];
+        // comments
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            let start = i;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let start = i;
+            let mut depth = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // raw string r#*"..."#*
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let start = i;
+                i = j + 1;
+                loop {
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i] == b'"'
+                        && (0..hashes).all(|k| i + 1 + k < b.len() && b[i + 1 + k] == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+                continue;
+            }
+        }
+        // string literal
+        if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // Widen depth-0 private items to pub: a pure
+        // submodule split into its own crate can no longer
+        // see private parent items (consts, use imports).
+        if depth == 0 && (c.is_ascii_alphabetic() || c == b'_') && (i == 0 || !ident(b[i - 1])) {
+            let prev = out.trim_end().chars().last();
+            if matches!(prev, None | Some('}') | Some(';') | Some(']')) {
+                for kw in ["const", "fn", "struct", "enum", "trait", "type", "static", "mod", "union", "use", "async", "unsafe"] {
+                    if text[i..].starts_with(kw)
+                        && !ident(b.get(i + kw.len()).copied().unwrap_or(b' '))
+                    {
+                        // `const` as generic param / `mod` in
+                        // paths are excluded by prev-char rule;
+                        // `use` of std/ratchet re-export is fine.
+                        out.push_str("pub ");
+                        break;
+                    }
+                }
+            }
+        }
+        if c == b'{' {
+            depth += 1;
+        } else if c == b'}' {
+            depth -= 1;
+        }
+        // pub(crate) / pub (crate) -> pub (cross-crate access)
+        if c == b'p'
+            && text[i..].starts_with("pub")
+            && (i == 0 || !ident(b[i - 1]))
+        {
+            let rest = &text[i + 3..];
+            let trimmed = rest.trim_start_matches(' ');
+            if trimmed.starts_with("(crate)") {
+                out.push_str("pub");
+                i += 3 + (rest.len() - trimmed.len()) + "(crate)".len();
+                continue;
+            }
+        }
+        // crate:: / super:: references
+        let kw = if text[i..].starts_with("crate") && (i == 0 || !ident(b[i - 1])) {
+            Some("crate")
+        } else if text[i..].starts_with("super") && (i == 0 || !ident(b[i - 1])) {
+            Some("super")
+        } else {
+            None
+        };
+        if let Some(kw) = kw {
+            let mut j = i + kw.len();
+            // must be followed by :: (not an ident char)
+            let mut k = j;
+            while k < b.len() && b[k] == b' ' {
+                k += 1;
+            }
+            if k + 1 < b.len() && b[k] == b':' && b[k + 1] == b':' {
+                j = k + 2;
+                let mut segs: Vec<String> = Vec::new();
+                loop {
+                    while j < b.len() && b[j] == b' ' {
+                        j += 1;
+                    }
+                    let start = j;
+                    while j < b.len() && ident(b[j]) {
+                        j += 1;
+                    }
+                    if start == j {
+                        break;
+                    }
+                    segs.push(text[start..j].to_string());
+                    let mut k2 = j;
+                    while k2 < b.len() && b[k2] == b' ' {
+                        k2 += 1;
+                    }
+                    if k2 + 1 < b.len() && b[k2] == b':' && b[k2 + 1] == b':' {
+                        // peek: next must be ident (not < for turbofish)
+                        let mut k3 = k2 + 2;
+                        while k3 < b.len() && b[k3] == b' ' {
+                            k3 += 1;
+                        }
+                        if k3 < b.len() && (b[k3].is_ascii_alphabetic() || b[k3] == b'_') {
+                            j = k2 + 2;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if segs.is_empty() {
+                    // crate::{...} / super::{...} brace form:
+                    // callback with empty segs replaces kw::.
+                    let mut k3 = j;
+                    while k3 < b.len() && b[k3] == b' ' {
+                        k3 += 1;
+                    }
+                    if k3 < b.len() && b[k3] == b'{' {
+                        match f(kw, &segs)? {
+                            Some(rep) => out.push_str(&rep),
+                            None => out.push_str(&text[i..j]),
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                if !segs.is_empty() {
+                    match f(kw, &segs)? {
+                        Some(rep) => out.push_str(&rep),
+                        None => out.push_str(&text[i..j]),
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // copy one char (UTF-8 safe: advance by char len)
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    Ok(out)
+}
+
+
+/// `use crate::a::b::c;` / `use super::c as x;` aliases in a
+/// node's text: alias name -> module path. Needed because a
+/// submodule split into its own crate (e.g. `types::pure`)
+/// does not exist under the imported module alias.
+fn use_aliases(text: &str, own: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        // Items are visibility-widened before split
+        // rendering, so imports may read `pub use ...`.
+        let t = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub(super) "))
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t);
+        let Some(rest) = t.strip_prefix("use ") else { continue };
+        let rest = rest.trim_end_matches(';').trim();
+        if rest.contains('*') {
+            continue;
+        }
+        if rest.contains('{') {
+            // `use crate::a::b::{self, X};` binds alias `b`.
+            let inner = rest.split('{').nth(1).unwrap_or("");
+            let has_self = inner
+                .split(',')
+                .any(|x| x.trim() == "self" || x.trim().starts_with("self as "));
+            if !has_self {
+                continue;
+            }
+            let path_part = rest.split('{').next().unwrap_or("").trim().trim_end_matches("::").trim();
+            let segs: Vec<String> = path_part
+                .split("::")
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            if segs.len() < 2 {
+                continue;
+            }
+            let path: Vec<String> = if segs[0] == "crate" {
+                segs[1..].to_vec()
+            } else if segs[0] == "super" && !own.is_empty() {
+                let mut p = own[..own.len() - 1].to_vec();
+                p.extend(segs[1..].iter().cloned());
+                p
+            } else if segs[0] == "self" {
+                let mut p = own.to_vec();
+                p.extend(segs[1..].iter().cloned());
+                p
+            } else {
+                continue;
+            };
+            let name = path.last().cloned().unwrap_or_default();
+            if !name.is_empty() && !out.iter().any(|(n, _)| *n == name) {
+                out.push((name, path));
+            }
+            continue;
+        }
+        let (path_part, alias) = match rest.split_once(" as ") {
+            Some((p, a)) => (p.trim(), Some(a.trim().to_string())),
+            None => (rest, None),
+        };
+        let segs: Vec<String> = path_part
+            .split("::")
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if segs.len() < 2 {
+            continue;
+        }
+        let path: Vec<String> = if segs[0] == "crate" {
+            segs[1..].to_vec()
+        } else if segs[0] == "super" && !own.is_empty() {
+            let mut p = own[..own.len() - 1].to_vec();
+            p.extend(segs[1..].iter().cloned());
+            p
+        } else if segs[0] == "self" {
+            let mut p = own.to_vec();
+            p.extend(segs[1..].iter().cloned());
+            p
+        } else {
+            continue;
+        };
+        let name = alias.unwrap_or_else(|| path.last().cloned().unwrap_or_default());
+        if !name.is_empty() && !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, path));
+        }
+    }
+    out
+}
+
+/// `<alias>::<child>::` references where alias imports a
+/// module whose child submodule is a separate split node.
+/// Returns (alias, child, target node path).
+fn alias_child_refs(
+    ctx: &SplitCtx,
+    own: &[String],
+    text: &str,
+) -> Vec<(String, String, Vec<String>)> {
+    let mut out = Vec::new();
+    for (alias, path) in use_aliases(text, own) {
+        for n in &ctx.nodes {
+            if n.len() == path.len() + 1 && n[..path.len()] == path[..] {
+                let child = n[path.len()].clone();
+                if text.contains(&format!("{alias} :: {child} ::"))
+                    || text.contains(&format!("{alias}::{child}::"))
+                {
+                    out.push((alias.clone(), child, n.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Supplement to `alias_child_refs` (which handles the common
+/// `alias :: child ::` direct-child form): bare alias references
+/// into split descendant modules at any depth, including forms
+/// without a trailing `::` (`use types::pure;`) and `self::`
+/// child references. The scan is word-boundary aware and skips
+/// strings/comments, so it cannot corrupt longer identifiers
+/// that merely contain the alias as a substring.
+
+/// Module aliases imported by a node's text: `use crate::a::b;`,
+/// `use crate::a::b::{self, X};`, `use super::b as c;` where the
+/// target is a split node. Bare references through such an alias
+/// (`b::pure::f`) break when a child module (`b::pure`) was split
+/// into its own crate: the imported `b` module no longer contains
+/// `pure`. Those references are rewritten to the child crate.
+fn imported_module_aliases(
+    ctx: &SplitCtx,
+    own: &[String],
+    text: &str,
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    if !own.is_empty() && ctx.nodes.contains(own) {
+        out.push(("self".to_string(), own.to_vec()));
+    }
+    // Tokenize into idents and punctuation, skipping strings and
+    // comments (module text is token-stream rendered, so spacing
+    // is uniform, but stay robust).
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut toks: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' { i += 1; }
+                i += 1;
+            }
+            i += 1;
+            toks.push("\"\"".to_string());
+            continue;
+        }
+        if ident(c) && !c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && ident(b[i]) { i += 1; }
+            toks.push(text[start..i].to_string());
+            continue;
+        }
+        if c == b':' && i + 1 < b.len() && b[i + 1] == b':' {
+            toks.push("::".to_string());
+            i += 2;
+            continue;
+        }
+        if !c.is_ascii_whitespace() {
+            toks.push((c as char).to_string());
+        }
+        i += 1;
+    }
+    let mut t = 0usize;
+    while t < toks.len() {
+        if toks[t] != "use" {
+            t += 1;
+            continue;
+        }
+        // Parse: use (crate|super|self) (:: seg)* then
+        // `;` | `as alias ;` | `:: { self ... }`.
+        let mut j = t + 1;
+        let base = match toks.get(j).map(|x| x.as_str()) {
+            Some("crate") => Vec::new(),
+            Some("super") => {
+                if own.is_empty() { t += 1; continue; }
+                own[..own.len() - 1].to_vec()
+            }
+            Some("self") => own.to_vec(),
+            _ => { t += 1; continue; }
+        };
+        j += 1;
+        let mut segs: Vec<String> = Vec::new();
+        let mut brace_self = false;
+        let mut alias: Option<String> = None;
+        let mut ok = true;
+        loop {
+            if toks.get(j).map(|x| x.as_str()) != Some("::") {
+                break;
+            }
+            match toks.get(j + 1).map(|x| x.as_str()) {
+                Some("{") => {
+                    // scan brace group for `self`
+                    let mut depth = 0usize;
+                    let mut k = j + 1;
+                    while k < toks.len() {
+                        match toks[k].as_str() {
+                            "{" => depth += 1,
+                            "}" => {
+                                depth -= 1;
+                                if depth == 0 { break; }
+                            }
+                            "self" if depth == 1 => brace_self = true,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    j = k + 1;
+                    break;
+                }
+                Some("*") => { ok = false; break; }
+                Some(seg) if seg.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false) => {
+                    segs.push(seg.to_string());
+                    j += 2;
+                }
+                _ => { ok = false; break; }
+            }
+        }
+        if ok && toks.get(j).map(|x| x.as_str()) == Some("as") {
+            alias = toks.get(j + 1).cloned();
+        }
+        if ok && (brace_self || alias.is_some() || toks.get(j).map(|x| x.as_str()) == Some(";")) {
+            let mut path = base;
+            path.extend(segs);
+            if !path.is_empty() && ctx.nodes.contains(&path) {
+                let name = alias.unwrap_or_else(|| path.last().unwrap().clone());
+                if !out.iter().any(|(n, _)| *n == name) {
+                    out.push((name, path));
+                }
+            }
+        }
+        t += 1;
+    }
+    out
+}
+
+/// Scan for bare `alias :: seg (:: seg)*` references (not
+/// preceded by `::` or `.`), calling `f` with the imported
+/// module path and the following segments; `f` returns a
+/// replacement for the whole `alias::segs` span or None.
+fn scan_alias_refs(
+    text: &str,
+    aliases: &[(String, Vec<String>)],
+    mut f: impl FnMut(&[String], &[String]) -> Option<String>,
+) -> String {
+    if aliases.is_empty() {
+        return text.to_string();
+    }
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && (b[i + 1] == b'/' || b[i + 1] == b'*') {
+            let start = i;
+            if b[i + 1] == b'/' {
+                while i < b.len() && b[i] != b'\n' { i += 1; }
+            } else {
+                let mut depth = 0usize;
+                while i < b.len() {
+                    if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                        depth += 1; i += 2;
+                    } else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                        depth -= 1; i += 2;
+                        if depth == 0 { break; }
+                    } else { i += 1; }
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        // raw string r#*"..."#*
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                let start = i;
+                i = j + 1;
+                loop {
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i] == b'"'
+                        && (0..hashes).all(|k| i + 1 + k < b.len() && b[i + 1 + k] == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&text[start..i]);
+                continue;
+            }
+        }
+        if c == b'"' {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' { i += 1; }
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || c == b'_')
+            && (i == 0 || (!ident(b[i - 1]) && b[i - 1] != b':' && b[i - 1] != b'.'))
+        {
+            let start = i;
+            while i < b.len() && ident(b[i]) { i += 1; }
+            let word = &text[start..i];
+            if let Some((_, path)) = aliases.iter().find(|(n, _)| n == word) {
+                // Parse :: seg (:: seg)*
+                let mut j = i;
+                let mut segs: Vec<String> = Vec::new();
+                loop {
+                    let mut k = j;
+                    while k < b.len() && b[k] == b' ' { k += 1; }
+                    if k + 1 < b.len() && b[k] == b':' && b[k + 1] == b':' {
+                        let mut k2 = k + 2;
+                        while k2 < b.len() && b[k2] == b' ' { k2 += 1; }
+                        if k2 < b.len() && (b[k2].is_ascii_alphabetic() || b[k2] == b'_') {
+                            let s0 = k2;
+                            while k2 < b.len() && ident(b[k2]) { k2 += 1; }
+                            segs.push(text[s0..k2].to_string());
+                            j = k2;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if !segs.is_empty() {
+                    if let Some(rep) = f(path, &segs) {
+                        out.push_str(&rep);
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+
+/// Dependencies of one node's text: node paths referenced,
+/// plus whether iface symbols are used.
+fn node_deps(
+    ctx: &SplitCtx,
+    own: &[String],
+    text: &str,
+) -> Result<(FastSet<Vec<String>>, bool), String> {
+    let mut deps: FastSet<Vec<String>> = FastSet::default();
+    let mut iface = false;
+    scan_refs(text, |kw, segs| {
+        if segs.is_empty() {
+            // brace form: super::{..} = parent items,
+            // crate::{..} = root items
+            if kw == "super" {
+                if own.len() >= 2 {
+                    let parent = own[..own.len() - 1].to_vec();
+                    if ctx.nodes.contains(&parent) {
+                        deps.insert(parent);
+                    }
+                }
+            } else if ctx.has_root && !own.is_empty() {
+                deps.insert(Vec::new());
+            }
+            return Ok(None);
+        }
+        if kw == "super" {
+            if own.len() >= 2 {
+                // super::<item> where the parent module is a
+                // node (pure submodule referencing parent
+                // consts), or super::<sibling module>::...
+                let parent = own[..own.len() - 1].to_vec();
+                let mut sib = parent.clone();
+                sib.push(segs[0].clone());
+                if ctx.nodes.contains(&sib) && sib != own {
+                    deps.insert(sib);
+                } else if ctx.nodes.contains(&parent) {
+                    deps.insert(parent);
+                }
+            }
+            return Ok(None);
+        }
+        let first = segs[0].as_str();
+        if first.starts_with("__cl_")
+            || matches!(
+                first,
+                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
+            )
+        {
+            iface = true;
+            return Ok(None);
+        }
+        match ctx.resolve(segs) {
+            Some((p, _)) => {
+                if p != own {
+                    deps.insert(p);
+                }
+            }
+            None => {
+                if ctx.is_intermediate(segs) {
+                    return Err(format!(
+                        "split: bare intermediate module reference crate::{}",
+                        segs.join("::")
+                    ));
+                }
+                if ctx.has_root {
+                    if !own.is_empty() {
+                        deps.insert(Vec::new());
+                    }
+                } else {
+                    return Err(format!(
+                        "split: root reference crate::{} with no root items",
+                        segs.join("::")
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    })?;
+    for (_, _, target) in alias_child_refs(ctx, own, text) {
+        if target != own {
+            deps.insert(target);
+        }
+    }
+    // Bare alias references into split descendant modules
+    // (`types::pure::f` after `use ...::types;`).
+    let aliases = imported_module_aliases(ctx, own, text);
+    scan_alias_refs(text, &aliases, |path, segs| {
+        let mut full = path.to_vec();
+        full.extend(segs.iter().cloned());
+        if let Some((q, _)) = ctx.resolve(&full) {
+            if q.len() > path.len() && q != own {
+                deps.insert(q);
+            }
+        }
+        None
+    });
+    Ok((deps, iface))
+}
+
+fn rewrite_refs(
+    ctx: &SplitCtx,
+    own: &[String],
+    own_group: Option<usize>,
+    text: &str,
+) -> Result<String, String> {
+    let alias_refs = alias_child_refs(ctx, own, text);
+    let rewritten = scan_refs(text, |kw, segs| {
+        if segs.is_empty() {
+            // super::{..} / crate::{..} brace form
+            if kw == "super" {
+                if own.len() >= 2 {
+                    let parent = own[..own.len() - 1].to_vec();
+                    if ctx.nodes.contains(&parent) {
+                        let g = ctx.group_of[&parent];
+                        if Some(g) != own_group {
+                            return Ok(Some(format!(
+                                "{}::{}::",
+                                ctx.group_crates[g],
+                                parent.join("::")
+                            )));
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            if ctx.has_root && !own.is_empty() {
+                if own_group == Some(ctx.group_of[&Vec::new()]) {
+                    return Ok(Some("crate::".to_string()));
+                }
+                return Ok(Some(format!("{}::", ctx.group_crates[ctx.group_of[&Vec::new()]])));
+            }
+            return Ok(None);
+        }
+        if kw == "super" {
+            if own.len() >= 2 {
+                let parent = own[..own.len() - 1].to_vec();
+                let mut sib = parent.clone();
+                sib.push(segs[0].clone());
+                let target = if ctx.nodes.contains(&sib) {
+                    Some(sib)
+                } else if ctx.nodes.contains(&parent) {
+                    Some(parent)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    let g = ctx.group_of[&target];
+                    if Some(g) == own_group {
+                        return Ok(None); // same crate: super:: still works
+                    }
+                    let rest = if target.len() == own.len() {
+                        &segs[1..]
+                    } else {
+                        &segs[..]
+                    };
+                    let mut rep = format!("{}::{}", ctx.group_crates[g], target.join("::"));
+                    if !rest.is_empty() {
+                        rep.push_str("::");
+                        rep.push_str(&rest.join("::"));
+                    }
+                    return Ok(Some(rep));
+                }
+            }
+            return Ok(None);
+        }
+        let first = segs[0].as_str();
+        if first.starts_with("__cl_lookup_") {
+            // Lookup fns live in the component's own module.
+            if own.is_empty() {
+                return Ok(Some(format!("crate::{}", segs.join("::"))));
+            }
+            return Ok(Some(format!(
+                "crate::{}::{}",
+                own.join("::"),
+                segs.join("::")
+            )));
+        }
+        if first.starts_with("__cl_")
+            || matches!(
+                first,
+                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
+            )
+        {
+            return Ok(Some(format!("{IFACE_CRATE}::{}", segs.join("::"))));
+        }
+        match ctx.resolve(segs) {
+            Some((p, _)) => {
+                let g = ctx.group_of[&p];
+                if Some(g) == own_group {
+                    Ok(Some(format!("crate::{}", segs.join("::"))))
+                } else {
+                    Ok(Some(format!(
+                        "{}::{}",
+                        ctx.group_crates[g],
+                        segs.join("::")
+                    )))
+                }
+            }
+            None => {
+                if ctx.has_root {
+                    if own.is_empty()
+                        || own_group == Some(ctx.group_of[&Vec::new()])
+                    {
+                        Ok(Some(format!("crate::{}", segs.join("::"))))
+                    } else {
+                        Ok(Some(format!("{}::{}", ctx.group_crates[ctx.group_of[&Vec::new()]], segs.join("::"))))
+                    }
+                } else {
+                    Err(format!(
+                        "split: root reference crate::{} with no root items",
+                        segs.join("::")
+                    ))
+                }
+            }
+        }
+    })?;
+    // `<alias>::<child>::` -> owning crate's full path (the
+    // child submodule lives in its own crate, not under the
+    // imported alias).
+    let mut out = rewritten;
+    for (alias, child, target) in alias_refs {
+        let g = ctx.group_of[&target];
+        let prefix = if Some(g) == own_group {
+            format!("crate::{}::", target.join("::"))
+        } else {
+            format!("{}::{}::", ctx.group_crates[g], target.join("::"))
+        };
+        for pat in [format!("{alias} :: {child} ::"), format!("{alias}::{child}::")] {
+            let mut res = String::with_capacity(out.len());
+            let mut start = 0usize;
+            while let Some(pos) = out[start..].find(&pat) {
+                let at = start + pos;
+                let before = out[..at].trim_end();
+                res.push_str(&out[start..at]);
+                if before.ends_with("::") || before.ends_with('.') {
+                    res.push_str(&pat);
+                } else {
+                    res.push_str(&prefix);
+                }
+                start = at + pat.len();
+            }
+            res.push_str(&out[start..]);
+            out = res;
+        }
+    }
+    // Remaining bare alias references into split descendant
+    // modules (deeper than a direct child, or without a
+    // trailing `::`): `types::pure::f` ->
+    // `<types_pure crate>::...::types::pure::f` when the child
+    // module lives in another group. Same-group children stay
+    // nested and need no rewrite.
+    let aliases = imported_module_aliases(ctx, own, text);
+    let out = scan_alias_refs(&out, &aliases, |path, segs| {
+        let mut full = path.to_vec();
+        full.extend(segs.iter().cloned());
+        let (q, qlen) = ctx.resolve(&full)?;
+        if q.len() <= path.len() {
+            return None;
+        }
+        let g = ctx.group_of[&q];
+        if Some(g) == own_group {
+            return None;
+        }
+        let rest = &full[qlen..];
+        let mut rep = format!("{}::{}", ctx.group_crates[g], q.join("::"));
+        if !rest.is_empty() {
+            rep.push_str("::");
+            rep.push_str(&rest.join("::"));
+        }
+        Some(rep)
+    });
+    Ok(out)
+}
+
+/// Child-module names referenced bare (`use gen::...`,
+/// `gen::phased::...`) in a node's text; those need
+/// re-export shims inside the node.
+fn referenced_children(text: &str, children: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for child in children {
+        if text.contains(&format!("self :: {child}"))
+            || text.contains(&format!("self::{child}"))
+        {
+            found.push(child.clone());
+            continue;
+        }
+        // word-boundary `child ::` not preceded by :: or .
+        let pat = format!("{child} ::");
+        let pat2 = format!("{child}::");
+        for p in [&pat, &pat2] {
+            let mut start = 0;
+            while let Some(pos) = text[start..].find(p.as_str()) {
+                let at = start + pos;
+                let before = text[..at].trim_end();
+                if !before.ends_with("::") && !before.ends_with('.') {
+                    if !found.contains(child) {
+                        found.push(child.clone());
+                    }
+                    break;
+                }
+                start = at + p.len();
+            }
+        }
+    }
+    found
+}
+
+fn group_crate_name(group: &[Vec<String>]) -> String {
+    if group.len() == 1 {
+        if group[0].is_empty() {
+            return ROOT_CRATE.to_string();
+        }
+        return format!("retire_m0_{}", group[0].join("_"));
+    }
+    let mut h = crate::hash::FastHasher::new();
+    for p in group {
+        h.write_str(&p.join("::"));
+    }
+    let first = group
+        .iter()
+        .find(|p| !p.is_empty())
+        .map(|p| p.join("_"))
+        .unwrap_or_else(|| "root".to_string());
+    format!("retire_m0_grp_{first}_{:08x}", h.finish() as u32)
+}
+
+
+/// Target size for layout/wrap chunk crates. The monolithic
+/// layouts static (2.5 MB on Nova, deps on ~50 module
+/// crates) and wrap crate (2.2 MB, 5k wrappers) were serial
+/// tails: any module edit recompiled both whole. Contiguous
+/// chunks (wrappers/layout fields are already ordered by
+/// module/type locality) confine a shim edit to the chunk(s)
+/// referencing the edited module, compiled in parallel.
+const SPLIT_CHUNK_TARGET: usize = 256 * 1024;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 9;
+
+/// Split generated source into top-level items. Generated
+/// wrap text is fn items with attributes; the lexer handles
+/// strings/raw strings/comments/char literals and nested
+/// delimiters. An item ends at a depth-0 `}` or `;`.
+fn split_top_level_items(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let mut d = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' { d += 1; i += 2; }
+                else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    d -= 1; i += 2;
+                    if d == 0 { break; }
+                } else { i += 1; }
+            }
+            continue;
+        }
+        if c == b'r' && (i == 0 || !ident(b[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' { hashes += 1; j += 1; }
+            if j < b.len() && b[j] == b'"' {
+                i = j + 1;
+                while i < b.len() {
+                    if b[i] == b'"' && (0..hashes).all(|k| i + 1 + k < b.len() && b[i + 1 + k] == b'#') {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if c == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' { i += 2; continue; }
+                if b[i] == b'"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'\'' {
+            // Char literal vs lifetime: '\'' or 'x' forms.
+            if i + 1 < b.len() && b[i + 1] == b'\\' {
+                i += 2;
+                while i < b.len() && b[i] != b'\'' { i += 1; }
+                i = (i + 1).min(b.len());
+                continue;
+            }
+            if i + 2 < b.len() && b[i + 2] == b'\'' && b[i + 1] != b'\'' {
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'{' | b'(' | b'[' => { depth += 1; saw_open = true; i += 1; }
+            b'}' | b')' | b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 && c == b'}' && saw_open {
+                    // Item may continue with `else`/`where` in
+                    // generated code it does not; but a
+                    // following `;` belongs to the item.
+                    let mut j = i;
+                    while j < b.len() && (b[j] == b' ' || b[j] == b'\n' || b[j] == b'\t' || b[j] == b'\r') { j += 1; }
+                    if j < b.len() && b[j] == b';' {
+                        i = j + 1;
+                    }
+                    let item = text[start..i].trim();
+                    if !item.is_empty() {
+                        items.push(format!("{item}\n\n"));
+                    }
+                    start = i;
+                    saw_open = false;
+                }
+            }
+            b';' if depth == 0 => {
+                i += 1;
+                let item = text[start..i].trim();
+                if !item.is_empty() {
+                    items.push(format!("{item}\n\n"));
+                }
+                start = i;
+                saw_open = false;
+            }
+            _ => { i += 1; }
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        items.push(format!("{tail}\n\n"));
+    }
+    items
+}
+
+/// Group contiguous items into chunks of at least `target`
+/// bytes (last chunk may be smaller; a single oversized
+/// item forms its own chunk).
+fn chunk_contiguous(items: &[String], target: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for it in items {
+        if !cur.is_empty() && cur.len() + it.len() > target {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(it);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+/// Per-crate split-render cache: final crate text + deps,
+/// keyed by everything the render consumed. A shim edit
+/// re-renders only the edited module's group and the
+/// layout/wrap chunks referencing it; every other crate
+/// text is read back instead of re-scanned/rewritten.
+fn split_crate_cache_read(
+    cache_dir: &Path,
+    name: &str,
+    key: u64,
+) -> Option<(String, std::collections::BTreeSet<String>)> {
+    let path = cache_dir.join("split_crates").join(format!("{name}.txt"));
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.splitn(3, '\n');
+    if lines.next()? != format!("// key {key:016x}") {
+        return None;
+    }
+    let deps_line = lines.next()?;
+    let deps = deps_line
+        .strip_prefix("// deps ")?
+        .split(',')
+        .filter(|d| !d.is_empty())
+        .map(|d| d.to_string())
+        .collect();
+    Some((lines.next()?.to_string(), deps))
+}
+
+fn split_crate_cache_write(
+    cache_dir: &Path,
+    name: &str,
+    key: u64,
+    text: &str,
+    deps: &std::collections::BTreeSet<String>,
+) {
+    let dir = cache_dir.join("split_crates");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let content = format!(
+            "// key {key:016x}\n// deps {}\n{text}",
+            deps.iter().cloned().collect::<Vec<_>>().join(",")
+        );
+        let _ = write_if_changed(&dir.join(format!("{name}.txt")), &content);
+    }
+}
+
+fn split_hash(parts: &[u64]) -> u64 {
+    let mut h = crate::hash::FastHasher::new();
+    h.write_u64(SPLIT_RENDER_CACHE_VERSION);
+    for part in parts {
+        h.write_u64(*part);
+    }
+    h.finish()
+}
+
+
+/// Dependency signature of a generated fragment: sorted
+/// module-group crates its `crate::` references resolve to.
+/// Chunking by signature (instead of contiguous ranges)
+/// concentrates each module's layout fields / wrappers into
+/// few chunks, so a shim edit recompiles only those.
+fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
+    let mut groups: Vec<String> = Vec::new();
+    let _ = scan_refs(text, |kw, segs| {
+        if kw == "crate" && !segs.is_empty() {
+            let first = segs[0].as_str();
+            if !first.starts_with("__cl_")
+                && !matches!(first, "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message")
+            {
+                if let Some((path, _)) = ctx.resolve(segs) {
+                    let g = ctx.group_crates[ctx.group_of[&path]].clone();
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                } else if ctx.has_root {
+                    let g = ctx.group_crates[ctx.group_of[&Vec::new()]].clone();
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    });
+    groups.sort();
+    groups.join(",")
+}
+
+/// Emit the split stub: workspace member crates plus the
+/// main crate text. Err means "cannot split safely" and the
+/// caller falls back to the monolithic stub.
+fn emit_split_crates(
+    model: &Model,
+    layouts: &LayoutPlan,
+    cg: &codegen::CodegenOutput,
+    cache_dir: &Path,
+    render_key: u64,
+) -> Result<(Vec<SplitCrate>, String), String> {
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t = Instant::now();
+    let index = ModuleIndex::build(model);
+    let mut ec = ExpandCache::load(cache_dir);
+    let dep = DepHashes::build(model, cg, &index);
+    let nodes = split_nodes(model, &index);
+    if nodes.len() < 8 {
+        return Err(format!("split: only {} module nodes", nodes.len()));
+    }
+    // Own text per node (root included when it has items).
+    let mut texts: FastMap<Vec<String>, String> = FastMap::default();
+    let root_text = module_own_text(model, &[], cg, cache_dir, &dep, &index, &mut ec)?;
+    let has_root = !root_text.trim().is_empty();
+    if has_root {
+        let mut root_text = root_text;
+        let comps: &[String] = index
+            .comps_by_module
+            .get(&Vec::new())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if !comps.is_empty() {
+            let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
+            let lookups = lookups
+                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+            root_text.push_str(&lookups);
+        }
+        texts.insert(Vec::new(), root_text);
+    }
+    for p in &nodes {
+        let mut text = if model.pure_paths.contains(p) {
+            pure_module_text(model, p, cg, cache_dir, &dep, &index, true, &mut ec)?
+        } else {
+            module_own_text(model, p, cg, cache_dir, &dep, &index, &mut ec)?
+        };
+        // Dispatch lookups for this module's generic comps.
+        let comps: &[String] = index
+            .comps_by_module
+            .get(p)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        if !comps.is_empty() {
+            let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
+            // Bare extern names in lookup bodies -> iface.
+            let lookups = lookups
+                .replace("Some (__cl_", &format!("Some ({IFACE_CRATE}::__cl_"))
+                .replace("Some(__cl_", &format!("Some({IFACE_CRATE}::__cl_"));
+            text.push_str(&lookups);
+        }
+        texts.insert(p.clone(), text);
+    }
+    if timing {
+        eprintln!("timing stub split texts: {:.3}s", t.elapsed().as_secs_f64());
+    }
+    let t_deps = Instant::now();
+    let text_hashes: FastMap<Vec<String>, u64> = texts
+        .iter()
+        .map(|(p, t)| (p.clone(), crate::hash::fast_hash(t.as_bytes())))
+        .collect();
+    let mut nodes_sorted = nodes.clone();
+    nodes_sorted.sort();
+    let nodes_hash = {
+        let mut h = crate::hash::FastHasher::new();
+        for n in &nodes_sorted {
+            h.write_str(&n.join("::"));
+        }
+        h.write_u64(has_root as u64);
+        h.finish()
     };
+    // Node dependency cache: deps are a pure function of the
+    // node text + node set; a shim edit rescans one node.
+    let deps_cache_path = cache_dir.join("split_deps.json");
+    let mut deps_cache: std::collections::HashMap<String, Vec<String>> =
+        std::fs::read_to_string(&deps_cache_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+    let mut deps_cache_dirty = false;
+    let mut ctx = SplitCtx {
+        nodes: nodes.iter().cloned().collect(),
+        group_of: FastMap::default(),
+        group_crates: Vec::new(),
+        has_root,
+    };
+    // Dependency graph + SCC merge.
+    let mut all_nodes: Vec<Vec<String>> = texts.keys().cloned().collect();
+    all_nodes.sort();
+    let mut deps: FastMap<Vec<String>, FastSet<Vec<String>>> = FastMap::default();
+    for p in &all_nodes {
+        let deps_key = format!(
+            "{:016x}",
+            split_hash(&[
+                text_hashes[p],
+                nodes_hash,
+                crate::hash::fast_hash_str(&p.join("::")),
+                4, // deps logic version (alias-child refs, pub use)
+            ])
+        );
+        if let Some(cached) = deps_cache.get(&deps_key) {
+            deps.insert(
+                p.clone(),
+                cached
+                    .iter()
+                    .map(|d| {
+                        if d.is_empty() {
+                            Vec::new()
+                        } else {
+                            d.split("::").map(|x| x.to_string()).collect()
+                        }
+                    })
+                    .collect(),
+            );
+            continue;
+        }
+        let (mut d, _iface) = node_deps(&ctx, p, &texts[p])?;
+        // Bare child-module references become re-export
+        // shims, which are dependencies too (parent <-> pure
+        // cycles must SCC-merge, not cycle in cargo).
+        let mut child_names: Vec<String> = Vec::new();
+        for n in &ctx.nodes {
+            if n.len() > p.len() && n[..p.len()] == p[..] {
+                let c = n[p.len()].clone();
+                if !child_names.contains(&c) {
+                    child_names.push(c);
+                }
+            }
+        }
+        for child in referenced_children(&texts[p], &child_names) {
+            let mut cp = p.clone();
+            cp.push(child);
+            if ctx.nodes.contains(&cp) {
+                if cp != *p {
+                    d.insert(cp);
+                }
+            } else {
+                for n in &ctx.nodes {
+                    if n.len() > cp.len() && n[..cp.len()] == cp[..] {
+                        d.insert(n.clone());
+                    }
+                }
+            }
+        }
+        let mut dep_list: Vec<String> = d.iter().map(|x| x.join("::")).collect();
+        dep_list.sort();
+        deps_cache.insert(deps_key, dep_list);
+        deps_cache_dirty = true;
+        deps.insert(p.clone(), d);
+    }
+    if deps_cache_dirty {
+        if let Ok(json) = serde_json::to_string(&deps_cache) {
+            let _ = write_if_changed(&deps_cache_path, &json);
+        }
+    }
+    if timing {
+        eprintln!("timing stub split deps: {:.3}s", t_deps.elapsed().as_secs_f64());
+    }
+    // Tarjan (graph is small: one node per module).
+    let mut idx_of: FastMap<Vec<String>, usize> = FastMap::default();
+    let mut low: FastMap<Vec<String>, usize> = FastMap::default();
+    let mut on_stack: FastSet<Vec<String>> = FastSet::default();
+    let mut stack: Vec<Vec<String>> = Vec::new();
+    let mut groups: Vec<Vec<Vec<String>>> = Vec::new();
+    fn strong(
+        v: &[String],
+        deps: &FastMap<Vec<String>, FastSet<Vec<String>>>,
+        idx_of: &mut FastMap<Vec<String>, usize>,
+        low: &mut FastMap<Vec<String>, usize>,
+        on_stack: &mut FastSet<Vec<String>>,
+        stack: &mut Vec<Vec<String>>,
+        groups: &mut Vec<Vec<Vec<String>>>,
+        counter: &mut usize,
+    ) {
+        idx_of.insert(v.to_vec(), *counter);
+        low.insert(v.to_vec(), *counter);
+        *counter += 1;
+        stack.push(v.to_vec());
+        on_stack.insert(v.to_vec());
+        let mut nbrs: Vec<Vec<String>> = deps
+            .get(v)
+            .map(|d| d.iter().cloned().collect())
+            .unwrap_or_default();
+        nbrs.sort();
+        for w in &nbrs {
+            if !idx_of.contains_key(w) {
+                strong(w, deps, idx_of, low, on_stack, stack, groups, counter);
+                let lw = low[w];
+                let lv = low[v];
+                low.insert(v.to_vec(), lv.min(lw));
+            } else if on_stack.contains(w) {
+                let iw = idx_of[w];
+                let lv = low[v];
+                low.insert(v.to_vec(), lv.min(iw));
+            }
+        }
+        if low[v] == idx_of[v] {
+            let mut scc = Vec::new();
+            loop {
+                let w = stack.pop().unwrap();
+                on_stack.remove(&w);
+                let done = w == v;
+                scc.push(w);
+                if done {
+                    break;
+                }
+            }
+            scc.sort();
+            groups.push(scc);
+        }
+    }
+    let mut counter = 0usize;
+    for v in &all_nodes {
+        if !idx_of.contains_key(v) {
+            strong(
+                v,
+                &deps,
+                &mut idx_of,
+                &mut low,
+                &mut on_stack,
+                &mut stack,
+                &mut groups,
+                &mut counter,
+            );
+        }
+    }
+    groups.sort();
+    for (gi, g) in groups.iter().enumerate() {
+        for p in g {
+            ctx.group_of.insert(p.clone(), gi);
+        }
+        ctx.group_crates.push(group_crate_name(g));
+    }
+    if timing {
+        eprintln!(
+            "timing stub split: {} nodes, {} groups, largest {}",
+            all_nodes.len(),
+            groups.len(),
+            groups.iter().map(|g| g.len()).max().unwrap_or(0)
+        );
+    }
+    let header = stub_header(has_plain_methods(model));
+    let header_hash = crate::hash::fast_hash(header.as_bytes());
+    let mapping_hash = {
+        let mut h = crate::hash::FastHasher::new();
+        for c in &ctx.group_crates {
+            h.write_str(c);
+        }
+        h.write_u64(nodes_hash);
+        h.finish()
+    };
+    let t_groups = Instant::now();
+    let mut crates: Vec<SplitCrate> = Vec::new();
+    // iface (render-cached: inputs are the signature prefix)
+    let iface_key = split_hash(&[render_key, header_hash, layouts.fields.len() as u64]);
+    if let Some((text, deps)) = split_crate_cache_read(cache_dir, IFACE_CRATE, iface_key) {
+        crates.push(SplitCrate { name: IFACE_CRATE.to_string(), text, deps });
+    } else {
+    let mut iface_text = header.clone();
+    iface_text.push_str(&layout_struct_source(layouts));
+    iface_text.push_str("extern \"C\" {\n    pub static __CL_LAYOUTS: Layouts;\n}\n\n");
+    iface_text.push_str("pub const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
+    iface_text.push_str("pub const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
+    iface_text.push_str(&extern_decls_source(model));
+    iface_text.push_str(&plain_method_extern_decls_source(model, cg));
+    iface_text.push_str(&helper_extern_decls_source(cg));
+    iface_text.push_str(&fault_message_source(&cg.faults));
+    split_crate_cache_write(cache_dir, IFACE_CRATE, iface_key, &iface_text, &Default::default());
+    crates.push(SplitCrate {
+        name: IFACE_CRATE.to_string(),
+        text: iface_text,
+        deps: Default::default(),
+    });
+    }
+    // module groups
+    for (gi, g) in groups.iter().enumerate() {
+        let group_key = {
+            let mut parts = vec![mapping_hash, header_hash];
+            for p in g {
+                parts.push(crate::hash::fast_hash_str(&p.join("::")));
+                parts.push(text_hashes[p]);
+            }
+            split_hash(&parts)
+        };
+        if let Some((text, deps)) =
+            split_crate_cache_read(cache_dir, &ctx.group_crates[gi], group_key)
+        {
+            crates.push(SplitCrate {
+                name: ctx.group_crates[gi].clone(),
+                text,
+                deps,
+            });
+            continue;
+        }
+        let mut cdeps: std::collections::BTreeSet<String> = Default::default();
+        cdeps.insert(IFACE_CRATE.to_string());
+        for p in g {
+            for d in &deps[p] {
+                let dg = ctx.group_of[d];
+                if dg != gi {
+                    cdeps.insert(ctx.group_crates[dg].clone());
+                }
+            }
+        }
+        // Nested tree of this group's paths.
+        fn emit_tree(
+            ctx: &SplitCtx,
+            texts: &FastMap<Vec<String>, String>,
+            group: &[Vec<String>],
+            gi: usize,
+            prefix: &[String],
+            cdeps: &mut std::collections::BTreeSet<String>,
+        ) -> Result<String, String> {
+            let mut out = String::new();
+            if group.contains(&prefix.to_vec()) {
+                let raw = &texts[prefix];
+                out.push_str(&format!("use {IFACE_CRATE}::Layouts;\n"));
+                out.push_str(&rewrite_refs(ctx, prefix, Some(gi), raw)?);
+                // Child-module shims for bare child references.
+                let mut child_names: Vec<String> = Vec::new();
+                for n in &ctx.nodes {
+                    if n.len() > prefix.len() && n[..prefix.len()] == prefix[..] {
+                        let c = n[prefix.len()].clone();
+                        if !child_names.contains(&c) {
+                            child_names.push(c);
+                        }
+                    }
+                }
+                for child in referenced_children(raw, &child_names) {
+                    let mut cp = prefix.to_vec();
+                    cp.push(child.clone());
+                    if ctx.nodes.contains(&cp) && ctx.group_of[&cp] != gi {
+                        out.push_str(&format!(
+                            "pub use {}::{} as {};\n",
+                            ctx.group_crates[ctx.group_of[&cp]],
+                            cp.join("::"),
+                            child
+                        ));
+                        cdeps.insert(ctx.group_crates[ctx.group_of[&cp]].clone());
+                    } else if !ctx.nodes.contains(&cp) {
+                        // Intermediate child: nested shim mods
+                        // re-exporting descendant nodes in other
+                        // groups (gen::phased::pure style paths).
+                        fn shim_tree(
+                            ctx: &SplitCtx,
+                            prefix: &[String],
+                            gi: usize,
+                            cdeps: &mut std::collections::BTreeSet<String>,
+                        ) -> String {
+                            let mut out = String::new();
+                            if ctx.nodes.contains(prefix)
+                                && ctx.group_of[prefix] != gi
+                            {
+                                out.push_str(&format!(
+                                    "pub use {}::{}::*;\n",
+                                    ctx.group_crates[ctx.group_of[prefix]],
+                                    prefix.join("::")
+                                ));
+                                cdeps.insert(
+                                    ctx.group_crates[ctx.group_of[prefix]].clone(),
+                                );
+                            }
+                            let mut child_segs: Vec<String> = Vec::new();
+                            for n in &ctx.nodes {
+                                if n.len() > prefix.len()
+                                    && n[..prefix.len()] == prefix[..]
+                                {
+                                    let c = n[prefix.len()].clone();
+                                    if !child_segs.contains(&c) {
+                                        child_segs.push(c);
+                                    }
+                                }
+                            }
+                            child_segs.sort();
+                            for seg in child_segs {
+                                let mut cp = prefix.to_vec();
+                                cp.push(seg.clone());
+                                let inner = shim_tree(ctx, &cp, gi, cdeps);
+                                if !inner.is_empty() {
+                                    out.push_str(&format!(
+                                        "pub mod {seg} {{\n{inner}}}\n"
+                                    ));
+                                }
+                            }
+                            out
+                        }
+                        let inner = shim_tree(ctx, &cp, gi, cdeps);
+                        if !inner.is_empty() {
+                            out.push_str(&format!("pub mod {child} {{\n{inner}}}\n"));
+                        }
+                    }
+                }
+            }
+            // Children in this group, nested.
+            let mut child_segs: Vec<String> = Vec::new();
+            for p in group {
+                if p.len() > prefix.len() && p[..prefix.len()] == prefix[..] {
+                    let c = p[prefix.len()].clone();
+                    if !child_segs.contains(&c) {
+                        child_segs.push(c);
+                    }
+                }
+            }
+            child_segs.sort();
+            for seg in child_segs {
+                let mut cp = prefix.to_vec();
+                cp.push(seg.clone());
+                let inner = emit_tree(ctx, texts, group, gi, &cp, cdeps)?;
+                out.push_str(&format!("pub mod {seg} {{\n{inner}}}\n\n"));
+            }
+            Ok(out)
+        }
+        let body = emit_tree(&ctx, &texts, g, gi, &[], &mut cdeps)?;
+        let text = format!("{header}{body}");
+        split_crate_cache_write(cache_dir, &ctx.group_crates[gi], group_key, &text, &cdeps);
+        crates.push(SplitCrate {
+            name: ctx.group_crates[gi].clone(),
+            text,
+            deps: cdeps,
+        });
+    }
+    if timing {
+        eprintln!("timing stub split groups: {:.3}s", t_groups.elapsed().as_secs_f64());
+    }
+    // Layouts: contiguous field chunks + tiny assembly
+    // crate. Each chunk depends only on the module crates
+    // its exprs reference, so a shim edit recompiles the
+    // chunk(s) naming the edited module plus the assembly
+    // (const loop, no type refs), in parallel.
+    let t_layouts = Instant::now();
+    let root_crate = if has_root {
+        Some(ctx.group_crates[ctx.group_of[&Vec::new()]].clone())
+    } else {
+        None
+    };
+    let layout_total: usize = layouts.fields.iter().map(|f| f.expr.len() + 6).sum();
+    if layout_total < SPLIT_CHUNK_TARGET * 2 {
+        let layouts_raw = layout_static_source(layouts);
+        let key = split_hash(&[
+            crate::hash::fast_hash(layouts_raw.as_bytes()),
+            mapping_hash,
+            header_hash,
+        ]);
+        if let Some((text, deps)) = split_crate_cache_read(cache_dir, LAYOUTS_CRATE, key) {
+            crates.push(SplitCrate { name: LAYOUTS_CRATE.to_string(), text, deps });
+        } else {
+            let (lay_deps_nodes, _) =
+                node_deps(&ctx, &["__layouts__".to_string()], &layouts_raw)?;
+            let mut lay_deps: std::collections::BTreeSet<String> = Default::default();
+            lay_deps.insert(IFACE_CRATE.to_string());
+            for d in &lay_deps_nodes {
+                lay_deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let lay_root_use = match &root_crate {
+                Some(rc) => {
+                    lay_deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{lay_root_use}{}",
+                rewrite_refs(&ctx, &["__layouts__".to_string()], None, &layouts_raw)?
+            );
+            split_crate_cache_write(cache_dir, LAYOUTS_CRATE, key, &text, &lay_deps);
+            crates.push(SplitCrate {
+                name: LAYOUTS_CRATE.to_string(),
+                text,
+                deps: lay_deps,
+            });
+        }
+    } else {
+        // Group fields by dependency signature, then chunk
+        // signature groups by expr bytes. Chunk values are
+        // in grouped order; an index array maps each value
+        // back to its layout slot in the assembly crate.
+        let mut by_sig: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, f) in layouts.fields.iter().enumerate() {
+            by_sig.entry(ref_signature(&ctx, &f.expr)).or_default().push(i);
+        }
+        let mut ranges: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut bytes = 0usize;
+        for (_sig, idxs) in by_sig {
+            for i in idxs {
+                bytes += layouts.fields[i].expr.len() + 16;
+                cur.push(i);
+                if bytes >= SPLIT_CHUNK_TARGET {
+                    ranges.push(std::mem::take(&mut cur));
+                    bytes = 0;
+                }
+            }
+        }
+        if !cur.is_empty() {
+            ranges.push(cur);
+        }
+        let mut assembly_deps: std::collections::BTreeSet<String> = Default::default();
+        assembly_deps.insert(IFACE_CRATE.to_string());
+        let mut assembly = format!("{header}use {IFACE_CRATE}::Layouts;\n");
+        for (ci, idxs) in ranges.iter().enumerate() {
+            let name = format!("{LAYOUTS_CRATE}_{ci}");
+            assembly_deps.insert(name.clone());
+            assembly.push_str(&format!(
+                "use {name}::{{__CL_LAYOUTS_CHUNK_{ci}, __CL_LAYOUTS_IDX_{ci}}};\n"
+            ));
+            let mut raw = format!(
+                "pub const __CL_LAYOUTS_CHUNK_{ci}: [usize; {}] = [\n",
+                idxs.len()
+            );
+            for &i in idxs {
+                raw.push_str(&format!("    {},\n", layouts.fields[i].expr));
+            }
+            raw.push_str("];\n");
+            raw.push_str(&format!(
+                "pub const __CL_LAYOUTS_IDX_{ci}: [usize; {}] = [",
+                idxs.len()
+            ));
+            for &i in idxs {
+                raw.push_str(&format!("{i},"));
+            }
+            raw.push_str("];\n\n");
+            let key = split_hash(&[
+                crate::hash::fast_hash(raw.as_bytes()),
+                mapping_hash,
+                header_hash,
+            ]);
+            if let Some((text, deps)) = split_crate_cache_read(cache_dir, &name, key) {
+                crates.push(SplitCrate { name, text, deps });
+                continue;
+            }
+            let (dep_nodes, _) = node_deps(&ctx, &["__layouts__".to_string()], &raw)?;
+            let mut deps: std::collections::BTreeSet<String> = Default::default();
+            deps.insert(IFACE_CRATE.to_string());
+            for d in &dep_nodes {
+                deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let root_use = match &root_crate {
+                Some(rc) => {
+                    deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
+                rewrite_refs(&ctx, &["__layouts__".to_string()], None, &raw)?
+            );
+            split_crate_cache_write(cache_dir, &name, key, &text, &deps);
+            crates.push(SplitCrate { name, text, deps });
+        }
+        assembly.push_str(&format!(
+            "const fn __cl_build_layouts() -> [usize; {}] {{\n    let mut out = [0usize; {}];\n",
+            layouts.fields.len(),
+            layouts.fields.len()
+        ));
+        for (ci, idxs) in ranges.iter().enumerate() {
+            assembly.push_str(&format!(
+                "    {{ let mut i = 0; while i < {} {{ out[__CL_LAYOUTS_IDX_{ci}[i]] = __CL_LAYOUTS_CHUNK_{ci}[i]; i += 1; }} }}\n",
+                idxs.len()
+            ));
+        }
+        assembly.push_str("    out\n}\n");
+        assembly.push_str(
+            "#[no_mangle]\npub static __CL_LAYOUTS: Layouts = Layouts(__cl_build_layouts());\n",
+        );
+        crates.push(SplitCrate {
+            name: LAYOUTS_CRATE.to_string(),
+            text: assembly,
+            deps: assembly_deps,
+        });
+    }
+    if timing {
+        eprintln!("timing stub split layouts: {:.3}s", t_layouts.elapsed().as_secs_f64());
+    }
+    // Wrappers: contiguous item chunks (see layouts). Non-fn
+    // items (types/impls/consts other wrappers may name
+    // bare) go to a base chunk every fn chunk glob-imports.
+    let t_wrap = Instant::now();
+    let mut wrap_raw = String::new();
+    wrap_raw.push_str(&wrappers_source(layouts, model, cg));
+    wrap_raw.push_str(&helper_wrappers_source(model, cg));
+    wrap_raw.push_str(&plain_method_wrappers_source(model, cg));
+    wrap_raw.push_str(&cl_new_wrappers_source(model, cg));
+    wrap_raw.push_str(&sim_facade_source(model, cg));
+    wrap_raw.push_str(&plain_call_shims_source(model, cg));
+    wrap_raw.push_str(&std_shims_source(layouts, model, cg));
+    wrap_raw.push_str(&option_helpers_source(cg, model));
+    wrap_raw.push_str(&result_helpers_source(cg, model));
+    wrap_raw.push_str(&format_shims_source(cg, model));
+    wrap_raw.push_str(&struct_binop_wrappers_source(model, cg));
+    wrap_raw.push_str(&enum_make_wrappers_source(model, cg));
+    wrap_raw.push_str(&enum_from_tag_source(model));
+    wrap_raw.push_str(&copy_source());
+    let mut wrap_crate_names: Vec<String> = Vec::new();
+    if wrap_raw.len() < SPLIT_CHUNK_TARGET * 2 {
+        wrap_crate_names.push(WRAP_CRATE.to_string());
+        let key = split_hash(&[
+            crate::hash::fast_hash(wrap_raw.as_bytes()),
+            mapping_hash,
+            header_hash,
+        ]);
+        if let Some((text, deps)) = split_crate_cache_read(cache_dir, WRAP_CRATE, key) {
+            crates.push(SplitCrate { name: WRAP_CRATE.to_string(), text, deps });
+        } else {
+            let (dep_nodes, _) = node_deps(&ctx, &["__wrap__".to_string()], &wrap_raw)?;
+            let mut deps: std::collections::BTreeSet<String> = Default::default();
+            deps.insert(IFACE_CRATE.to_string());
+            for d in &dep_nodes {
+                deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let root_use = match &root_crate {
+                Some(rc) => {
+                    deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
+                rewrite_refs(&ctx, &["__wrap__".to_string()], None, &wrap_raw)?
+            );
+            split_crate_cache_write(cache_dir, WRAP_CRATE, key, &text, &deps);
+            crates.push(SplitCrate {
+                name: WRAP_CRATE.to_string(),
+                text,
+                deps,
+            });
+        }
+    } else {
+        let items = split_top_level_items(&wrap_raw);
+        let is_fn_item = |it: &str| {
+            let mut t = it.trim_start();
+            while t.starts_with('#') {
+                match t.find('\n') {
+                    Some(n) => t = t[n + 1..].trim_start(),
+                    None => break,
+                }
+            }
+            t.starts_with("pub extern \"C\" fn ")
+                || t.starts_with("pub fn ")
+                || t.starts_with("fn ")
+                || t.starts_with("pub unsafe fn ")
+                || t.starts_with("unsafe fn ")
+        };
+        let base_items: Vec<String> = items.iter().filter(|it| !is_fn_item(it)).cloned().collect();
+        let fn_items: Vec<String> = items.into_iter().filter(|it| is_fn_item(it)).collect();
+        let has_base = !base_items.is_empty();
+        let base_name = format!("{WRAP_CRATE}_base");
+        let mut chunks: Vec<(String, String, bool)> = Vec::new();
+        if has_base {
+            chunks.push((base_name.clone(), base_items.concat(), false));
+        }
+        // Group fn items by dependency signature, then chunk
+        // signature groups by bytes (see layouts).
+        let mut by_sig: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for it in fn_items {
+            by_sig.entry(ref_signature(&ctx, &it)).or_default().push(it);
+        }
+        let mut grouped: Vec<String> = Vec::new();
+        for (_sig, items) in by_sig {
+            grouped.extend(items);
+        }
+        for (ci, chunk) in chunk_contiguous(&grouped, SPLIT_CHUNK_TARGET)
+            .into_iter()
+            .enumerate()
+        {
+            chunks.push((format!("{WRAP_CRATE}_{ci}"), chunk, has_base));
+        }
+        for (name, raw, use_base) in chunks {
+            wrap_crate_names.push(name.clone());
+            let key = split_hash(&[
+                crate::hash::fast_hash(raw.as_bytes()),
+                mapping_hash,
+                header_hash,
+                use_base as u64,
+            ]);
+            if let Some((text, deps)) = split_crate_cache_read(cache_dir, &name, key) {
+                crates.push(SplitCrate { name, text, deps });
+                continue;
+            }
+            let (dep_nodes, _) = node_deps(&ctx, &["__wrap__".to_string()], &raw)?;
+            let mut deps: std::collections::BTreeSet<String> = Default::default();
+            deps.insert(IFACE_CRATE.to_string());
+            for d in &dep_nodes {
+                deps.insert(ctx.group_crates[ctx.group_of[d]].clone());
+            }
+            let mut root_use = match &root_crate {
+                Some(rc) => {
+                    deps.insert(rc.clone());
+                    format!("use {rc}::*;\n")
+                }
+                None => String::new(),
+            };
+            if use_base {
+                deps.insert(base_name.clone());
+                root_use.push_str(&format!("use {base_name}::*;\n"));
+            }
+            let text = format!(
+                "{header}use {IFACE_CRATE}::Layouts;\n{root_use}{}",
+                rewrite_refs(&ctx, &["__wrap__".to_string()], None, &raw)?
+            );
+            split_crate_cache_write(cache_dir, &name, key, &text, &deps);
+            crates.push(SplitCrate { name, text, deps });
+        }
+    }
+    if timing {
+        eprintln!("timing stub split wrap: {:.3}s", t_wrap.elapsed().as_secs_f64());
+    }
+    // main crate: re-export tree preserving monolithic paths
+    let mut main = header.clone();
+    main.push_str(&format!(
+        "pub use {IFACE_CRATE}::{{Layouts, __cl_fault_message}};\n"
+    ));
+    main.push_str(&format!("pub use {LAYOUTS_CRATE}::__CL_LAYOUTS;\n"));
+    for name in &wrap_crate_names {
+        main.push_str(&format!("pub use {name}::*;\n"));
+    }
+    if has_root {
+        let rg = ctx.group_of[&Vec::new()];
+        main.push_str(&format!("pub use {}::*;\n", ctx.group_crates[rg]));
+    }
+    fn main_tree(
+        ctx: &SplitCtx,
+        prefix: &[String],
+    ) -> String {
+        let mut out = String::new();
+        let mut child_segs: Vec<String> = Vec::new();
+        for n in &ctx.nodes {
+            if n.len() > prefix.len() && n[..prefix.len()] == prefix[..] {
+                let c = n[prefix.len()].clone();
+                if !child_segs.contains(&c) {
+                    child_segs.push(c);
+                }
+            }
+        }
+        child_segs.sort();
+        for seg in child_segs {
+            let mut cp = prefix.to_vec();
+            cp.push(seg.clone());
+            let inner = main_tree(ctx, &cp);
+            if ctx.nodes.contains(&cp) {
+                let gc = &ctx.group_crates[ctx.group_of[&cp]];
+                if inner.is_empty() {
+                    out.push_str(&format!("pub use {gc}::{} as {seg};\n", cp.join("::")));
+                } else {
+                    out.push_str(&format!(
+                        "pub mod {seg} {{\npub use {gc}::{}::*;\n{inner}}}\n",
+                        cp.join("::")
+                    ));
+                }
+            } else {
+                out.push_str(&format!("pub mod {seg} {{\n{inner}}}\n"));
+            }
+        }
+        out
+    }
+    main.push_str(&main_tree(&ctx, &[]));
+    if timing {
+        eprintln!(
+            "timing stub split render: {:.3}s ({} crates)",
+            t.elapsed().as_secs_f64(),
+            crates.len() + 1
+        );
+        eprintln!("timing expand cache: {} hits, {} misses", ec.hits, ec.misses);
+    }
+    ec.save();
+    Ok((crates, main))
+}
+
+fn emit_crate_with(
+    model_paths: &[&Path],
+    out_dir: &Path,
+    tree: bool,
+    tb_mode: bool,
+) -> Result<(), String> {
+    let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
+    let t0 = Instant::now();
+    let path_strings: Vec<String> = model_paths.iter().map(|p| canonical_string(p)).collect();
+    if manifest_fast_path(out_dir, tree, tb_mode, &path_strings) {
+        if timing {
+            eprintln!("timing manifest: {:.3}s (hit)", t0.elapsed().as_secs_f64());
+        }
+        return Ok(());
+    }
+    let cache_dir_early = out_dir.join(".ratchet-cache");
+    let _ = std::fs::create_dir_all(&cache_dir_early);
+    let model = crate::model::parse_model_cached(model_paths, tree, tb_mode, &cache_dir_early)?;
+    let model = if model.body_lookup_failed {
+        if timing {
+            eprintln!("timing parse cache: ambiguous body lookup, full reparse");
+        }
+        crate::model::parse_model_full_cached(model_paths, tree, tb_mode, &cache_dir_early)?
+    } else {
+        model
+    };
+    if timing {
+        eprintln!("timing parse: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+    let t1 = Instant::now();
     let layouts = LayoutPlan::build(&model);
+    if timing {
+        eprintln!("timing layouts: {:.3}s", t1.elapsed().as_secs_f64());
+    }
     std::fs::create_dir_all(out_dir.join("src"))
         .map_err(|e| format!("mkdir src: {e}"))?;
     std::fs::create_dir_all(out_dir.join("tests"))
         .map_err(|e| format!("mkdir tests: {e}"))?;
-    let cg = codegen::emit_object(&model, &layouts, out_dir)?;
-    let stub = emit_stub(&model, &layouts, &cg)?;
-    std::fs::write(out_dir.join("src/lib.rs"), stub).map_err(|e| format!("write lib.rs: {e}"))?;
+    let t2 = Instant::now();
+    let (cg, objects_changed) = codegen::emit_object(&model, &layouts, out_dir)?;
+    if timing {
+        eprintln!("timing codegen: {:.3}s", t2.elapsed().as_secs_f64());
+    }
+    let t3 = Instant::now();
+    let cache_dir = out_dir.join(".ratchet-cache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
+    let cg_json = serde_json::to_string(&cg).map_err(|e| format!("serialize codegen output: {e}"))?;
+    // Signature skip: if everything the stub depends on is
+    // unchanged (body-only edit to compiled code), the
+    // existing src/lib.rs is already exact; skip the render
+    // and the write. The record's stub hash/length are
+    // trusted at the same level as the meta index's object
+    // sizes; a same-length tampered lib.rs is not detected
+    // until the signature changes.
+    let record_path = cache_dir.join("stub_record.json");
+    let record: Option<StubRecord> = std::fs::read_to_string(&record_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let (sig, sig_prefix, sig_files) =
+        stub_signature(&model, &layouts, &cg, &cg_json, record.as_ref());
+    let lib_rs = out_dir.join("src/lib.rs");
+    let want_split = tree && std::env::var_os("RATCHET_FRONTEND_NO_SPLIT").is_none();
+    let sig_hit = record.as_ref().map(|r| {
+        r.sig == sig
+            && std::fs::metadata(&lib_rs)
+                .map(|md| md.len() == r.stub_len)
+                .unwrap_or(false)
+            && r.generated
+                .iter()
+                .all(|(rel, h)| file_hash(&out_dir.join(rel)) == Some(*h))
+    }).unwrap_or(false);
+    // (main lib hash, stdlib dep needed, generated stub files,
+    // split crates with deps; empty crates = monolithic)
+    let (_stub_hash, stub_stdlib, stub_generated, split_crates): (
+        u64,
+        bool,
+        Vec<(String, u64)>,
+        Vec<(String, Vec<String>)>,
+    ) = if sig_hit {
+        let r = record.as_ref().unwrap();
+        let generated = if r.generated.is_empty() {
+            vec![("src/lib.rs".to_string(), r.stub_hash)]
+        } else {
+            r.generated.clone()
+        };
+        (r.stub_hash, r.stdlib, generated, r.crates.clone())
+    } else {
+        // Header-only model: stub rendering needs real
+        // fallback bodies and derive expansion inputs, so
+        // re-parse fully for the render. This is the
+        // signature-miss path, already dominated by the
+        // stub render itself.
+        let full_model;
+        let render_model = if model.lazy_bodies {
+            full_model =
+                crate::model::parse_model_full_cached(model_paths, tree, tb_mode, &cache_dir)?;
+            &full_model
+        } else {
+            &model
+        };
+        let split_attempt = if want_split {
+            match emit_split_crates(render_model, &layouts, &cg, &cache_dir, sig_prefix) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    if timing {
+                        eprintln!("timing stub split fallback: {e}");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((crates, main_text)) = split_attempt {
+            let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/ratchet")
+                .canonicalize()
+                .map_err(|e| format!("canonicalize ratchet path: {e}"))?;
+            let stdlib_path = ratchet_path
+                .parent()
+                .map(|p| p.join("ratchet-stdlib"))
+                .unwrap_or_else(|| ratchet_path.clone());
+            let abi_path = ratchet_path
+                .parent()
+                .map(|p| p.join("ratchet-abi"))
+                .unwrap_or_else(|| ratchet_path.clone());
+            let plain = has_plain_methods(render_model);
+            let mut generated: Vec<(String, u64)> = Vec::new();
+            let mut crate_deps: Vec<(String, Vec<String>)> = Vec::new();
+            let mut stdlib = main_text.contains("ratchet_stdlib");
+            // Remove stale crate dirs from a previous layout.
+            let crates_dir = out_dir.join("crates");
+            if let Ok(rd) = std::fs::read_dir(&crates_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !crates.iter().any(|c| c.name == name) {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+            for c in &crates {
+                let dir = crates_dir.join(&c.name);
+                std::fs::create_dir_all(dir.join("src"))
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+                // write_if_changed: unchanged module crates
+                // keep their mtime, so cargo leaves them (and
+                // their dependents' fingerprints) alone.
+                write_if_changed(&dir.join("src/lib.rs"), &c.text)?;
+                generated.push((
+                    format!("crates/{}/src/lib.rs", c.name),
+                    crate::hash::fast_hash(c.text.as_bytes()),
+                ));
+                let mut toml = format!(
+                    "[package]\nname = \"{0}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nname = \"{0}\"\npath = \"src/lib.rs\"\n\n[dependencies]\nratchet = {{ path = \"{1}\" }}\n",
+                    c.name,
+                    ratchet_path.display()
+                );
+                if plain {
+                    toml.push_str(&format!(
+                        "ratchet-abi = {{ path = \"{}\" }}\n",
+                        abi_path.display()
+                    ));
+                }
+                if c.text.contains("ratchet_stdlib") {
+                    stdlib = true;
+                    toml.push_str(&format!(
+                        "ratchet-stdlib = {{ path = \"{}\" }}\n",
+                        stdlib_path.display()
+                    ));
+                }
+                for dep in &c.deps {
+                    toml.push_str(&format!("{dep} = {{ path = \"../{dep}\" }}\n"));
+                }
+                write_if_changed(&dir.join("Cargo.toml"), &toml)?;
+                generated.push((
+                    format!("crates/{}/Cargo.toml", c.name),
+                    crate::hash::fast_hash(toml.as_bytes()),
+                ));
+                crate_deps.push((c.name.clone(), c.deps.iter().cloned().collect()));
+            }
+            write_if_changed(&lib_rs, &main_text)?;
+            let stub_hash = crate::hash::fast_hash(main_text.as_bytes());
+            generated.push(("src/lib.rs".to_string(), stub_hash));
+            let rec = StubRecord {
+                sig,
+                stub_hash,
+                stub_len: main_text.len() as u64,
+                stdlib,
+                prefix: sig_prefix,
+                files: sig_files,
+                split: true,
+                generated: generated.clone(),
+                crates: crate_deps.clone(),
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = write_if_changed(&record_path, &json);
+            }
+            (stub_hash, stdlib, generated, crate_deps)
+        } else {
+            // Monolithic stub. Remove any split layout left
+            // by a previous emit so stale crates cannot be
+            // picked up by the oracle/manifest.
+            let _ = std::fs::remove_dir_all(out_dir.join("crates"));
+            let stub_key = format!(
+                "stub_{:016x}_{:016x}.rs",
+                model.source_hash,
+                crate::hash::fast_hash_str(&format!("4|{cg_json}"))
+            );
+            let stub_cache = cache_dir.join(&stub_key);
+            let stub = if stub_cache.exists() {
+                std::fs::read_to_string(&stub_cache)
+                    .map_err(|e| format!("read stub cache {}: {e}", stub_cache.display()))?
+            } else {
+                let stub = emit_stub(render_model, &layouts, &cg, &cache_dir)?;
+                std::fs::write(&stub_cache, &stub)
+                    .map_err(|e| format!("write stub cache {}: {e}", stub_cache.display()))?;
+                stub
+            };
+            if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("stub_") && name.ends_with(".rs") && name != stub_key {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            let stub_hash = crate::hash::fast_hash(stub.as_bytes());
+            write_if_changed(&lib_rs, &stub)?;
+            let stdlib = stub.contains("ratchet_stdlib");
+            let generated = vec![("src/lib.rs".to_string(), stub_hash)];
+            let rec = StubRecord {
+                sig,
+                stub_hash,
+                stub_len: stub.len() as u64,
+                stdlib,
+                prefix: sig_prefix,
+                files: sig_files,
+                split: false,
+                generated: generated.clone(),
+                crates: Vec::new(),
+            };
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = write_if_changed(&record_path, &json);
+            }
+            (stub_hash, stdlib, generated, Vec::new())
+        }
+    };
+    if timing {
+        eprintln!("timing stub: {:.3}s (signature {})", t3.elapsed().as_secs_f64(), sig_hit);
+    }
 
     let ratchet_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/ratchet")
@@ -2259,8 +7107,23 @@ fn emit_crate_with(model_paths: &[&Path], out_dir: &Path, tree: bool) -> Result<
         .parent()
         .map(|p| p.join("ratchet-stdlib"))
         .unwrap_or_else(|| ratchet_path.clone());
-    let cargo_toml = format!(
-        r#"[package]
+    let stdlib_dep = if stub_stdlib {
+        format!("ratchet-stdlib = {{ path = \"{}\" }}\n", stdlib_path.display())
+    } else {
+        String::new()
+    };
+    let abi_path = ratchet_path
+        .parent()
+        .map(|p| p.join("ratchet-abi"))
+        .unwrap_or_else(|| ratchet_path.clone());
+    let abi_dep = if has_plain_methods(&model) {
+        format!("ratchet-abi = {{ path = \"{}\" }}\n", abi_path.display())
+    } else {
+        String::new()
+    };
+    let cargo_toml = if split_crates.is_empty() {
+        format!(
+            r#"[package]
 name = "retire_m0"
 version = "0.1.0"
 edition = "2021"
@@ -2269,38 +7132,135 @@ edition = "2021"
 name = "retire_m0"
 path = "src/lib.rs"
 
+# Generated stub: no DWARF in the fast path (token-soup
+# line info is useless and debuginfo dominates stub
+# build/link time). Override with CARGO_PROFILE_DEV_DEBUG.
+[profile.dev]
+debug = false
+
 [dependencies]
 ratchet = {{ path = "{}" }}
-ratchet-stdlib = {{ path = "{}" }}
-
-[workspace]
+{}{}[workspace]
 "#,
-        ratchet_path.display(),
-        stdlib_path.display()
-    );
-    std::fs::write(out_dir.join("Cargo.toml"), cargo_toml)
-        .map_err(|e| format!("write Cargo.toml: {e}"))?;
+            ratchet_path.display(),
+            stdlib_dep,
+            abi_dep
+        )
+    } else {
+        let members: Vec<String> = split_crates
+            .iter()
+            .map(|(n, _)| format!("\"crates/{n}\""))
+            .collect();
+        let mut deps = String::new();
+        for (n, _) in &split_crates {
+            deps.push_str(&format!("{n} = {{ path = \"crates/{n}\" }}\n"));
+        }
+        format!(
+            r#"[package]
+name = "retire_m0"
+version = "0.1.0"
+edition = "2021"
 
-    let build_rs = r#"fn main() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let dir = std::path::Path::new(&manifest_dir);
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let p = entry.unwrap().path();
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+[lib]
+name = "retire_m0"
+path = "src/lib.rs"
+
+# Generated stub workspace: one crate per module so cargo
+# compiles modules in parallel and a shim-body edit only
+# recompiles its module crate plus dependents. No DWARF in
+# the fast path; override with CARGO_PROFILE_DEV_DEBUG.
+[workspace]
+members = [{}]
+resolver = "2"
+
+[profile.dev]
+debug = false
+
+[dependencies]
+ratchet = {{ path = "{}" }}
+{}{}{}"#,
+            members.join(", "),
+            ratchet_path.display(),
+            stdlib_dep,
+            abi_dep,
+            deps
+        )
+    };
+    write_if_changed(&out_dir.join("Cargo.toml"), &cargo_toml)?;
+
+    // Response-file linking: build.rs emits one stable link
+    // arg and never reruns on object changes, so a body-only
+    // edit (stub byte-identical, one .o changed) relinks the
+    // test binary instead of recompiling the stub crate.
+    // objects.rsp is rewritten only when the object list
+    // changes; emit touches test sources when object contents
+    // change (see touch_relink_sources).
+    let mut object_names: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("model_") && name.ends_with(".o") {
-                println!("cargo:rerun-if-changed={}", p.display());
-                println!("cargo:rustc-link-arg={}", p.display());
+                object_names.push(name);
             }
         }
     }
+    object_names.sort();
+    let out_abs = out_dir
+        .canonicalize()
+        .unwrap_or_else(|_| out_dir.to_path_buf());
+    let rsp: String = object_names
+        .iter()
+        .map(|name| rsp_quote(&out_abs.join(name)))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if object_names.is_empty() { "" } else { "\n" };
+    write_if_changed(&out_dir.join("objects.rsp"), &rsp)?;
+    let build_rs = r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let rsp = std::path::Path::new(&manifest_dir).join("objects.rsp");
+    println!("cargo:rustc-link-arg=-Wl,@{}", rsp.display());
 }
 "#;
-    std::fs::write(out_dir.join("build.rs"), build_rs)
-        .map_err(|e| format!("write build.rs: {e}"))?;
+    write_if_changed(&out_dir.join("build.rs"), build_rs)?;
+    if objects_changed {
+        touch_relink_sources(out_dir);
+    }
 
     let tb = tests_source(&model);
-    std::fs::write(out_dir.join("tests/m0.rs"), tb)
-        .map_err(|e| format!("write tests/m0.rs: {e}"))?;
+    write_if_changed(&out_dir.join("tests/m0.rs"), &tb)?;
+    let mut objects: Vec<(String, u64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(out_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("model_") && name.ends_with(".o") {
+                if let Ok(md) = e.metadata() {
+                    objects.push((name, md.len()));
+                }
+            }
+        }
+    }
+    objects.sort();
+    let manifest = SourceManifest {
+        version: MANIFEST_VERSION,
+        tree,
+        tb: tb_mode,
+        paths: path_strings,
+        files: model.source_files.clone(),
+        generated: {
+            let mut g = stub_generated.clone();
+            g.push(("Cargo.toml".to_string(), crate::hash::fast_hash(cargo_toml.as_bytes())));
+            g.push(("build.rs".to_string(), crate::hash::fast_hash(build_rs.as_bytes())));
+            g.push(("objects.rsp".to_string(), crate::hash::fast_hash(rsp.as_bytes())));
+            g.push(("tests/m0.rs".to_string(), crate::hash::fast_hash(tb.as_bytes())));
+            g
+        },
+        objects,
+        frontend_version: frontend_version(),
+    };
+    let manifest_json = serde_json::to_string(&manifest)
+        .map_err(|e| format!("serialize source manifest: {e}"))?;
+    write_if_changed(&cache_dir.join("source_manifest.json"), &manifest_json)?;
     Ok(())
 }
 

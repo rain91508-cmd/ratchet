@@ -1941,3 +1941,71 @@ Coverage counts: proven 52, Unknown 0, prove-only
 miter-refused 0, SV-emission-refused 0,
 encode-refused 0; total 60. Original tables
 unrewritten.
+
+## Remaining-8 closure addendum (2026-12-27)
+
+Attack on the last non-proven classes after Unknown
+reached 0: prove-only 3 (ChiselArbiterCL,
+PrimArbiterFixedCL, ArbiterCL -- both original engines
+prove, BMC base Unknown under load), z3-only 4
+(SerDivCL, UpConverterCL, PacketDispatcherCL,
+PacketFifoCL -- z3 prove + BMC, cvc5 Unknown),
+harness-only 1 (SyncFifoBufferedCL -- induction FAIL,
+BMC-clean, invariant gap). Counted legs in
+`unknowns_c3_remaining8` (env-gated
+`RATCHET_FORMAL_REM8=1`), full miter, lean slang
+script (`sby_config_slang_min`), prove-4, BMC-6,
+mutant = negated `corr_io` BMC-6, original
+60 s/engine cap, any two independent engines
+(bitwuzla+boolector), load ~2-4:
+
+| component | prove-4 bitwuzla | prove-4 boolector | BMC-6 | mutant |
+|---|---|---|---|---|
+| ChiselArbiterCL | PASS 0.9 s | PASS 1.0 s | PASS 1.4 s | FAIL 0.8 s |
+| PrimArbiterFixedCL | PASS 1.0 s | PASS 1.0 s | PASS 1.4 s | FAIL 0.9 s |
+| ArbiterCL | PASS 1.2 s | PASS 1.1 s | PASS 1.5 s | FAIL 0.9 s |
+| SerDivCL | PASS 6.7 s | PASS 9.0 s | PASS 15.7 s | FAIL 5.0 s |
+| UpConverterCL | PASS 0.7 s | PASS 0.7 s | PASS 0.8 s | FAIL 0.7 s |
+| PacketDispatcherCL | PASS 2.1 s | PASS 1.9 s | PASS 2.7 s | FAIL 1.5 s |
+| PacketFifoCL | PASS 4.4 s | PASS 2.9 s | PASS 1.6 s | FAIL 1.1 s |
+| SyncFifoBufferedCL | PASS 2.0 s | PASS 1.8 s | PASS 0.8 s | FAIL 0.7 s |
+
+No decomposition was needed for the first seven: their
+tabled classes were z3/cvc5-and-load artifacts of the
+original sweep, not cone walls -- under the any-two
+ruling the full miter proves in seconds. UpConverterCL
+and PacketFifoCL keep their refused-class invariants;
+the other five need none.
+
+SyncFifoBufferedCL (corpus point DEPTH=4, T=u64)
+closes with a strengthened boundary invariant
+(`sync_fifo_buffered_invariant` in
+`tests/unknowns_sliced.rs`, mirrored in `tests/c3.rs`
+`invariant_for`): inner FIFO depth 3
+head/tail/inner_level relation
+(`tail = (head + inner_level) % 3`), occupied inner
+entries Poison-initialized, the unused fourth storage
+slot never initialized, output register initialized
+when `out_valid`, pending claims riding their guards
+(push presented only inner-not-full, pop only
+`out_valid`, neither consumed at the post-ONCE
+boundary). Init holds (checked in the counted test);
+per-clause step preservation pair-required z3+cvc5,
+13/13 clauses UNSAT at the 20 s cap
+(`unknowns_c3_unknown5_invariant_gate` with
+`RATCHET_FORMAL_UNK5_INV_TARGETS=SyncFifoBufferedCL`).
+Differential controls in the counted test: the same
+miter without the invariant FAILs induction
+(bitwuzla 1.7 s, basecase PASS -- the harness-only
+gap), so the invariant is load-bearing and the lean
+script does not mask assertions; SerDivCL, the
+largest cone, also proves under the opt-full script
+(bitwuzla PASS 10.7 s), so the verdict is not a
+lean-script artifact.
+
+Coverage counts: proven 52 -> 60, Unknown 0,
+prove-only 3 -> 0, z3-only 4 -> 0, bitwuzla-only 0,
+harness-only 1 -> 0, miter-refused 0,
+SV-emission-refused 0, encode-refused 0; total 60.
+Every corpus component is now any-two proven. Original
+tables unrewritten.
