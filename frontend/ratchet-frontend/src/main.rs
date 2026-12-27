@@ -4,6 +4,7 @@ mod hash;
 mod layouts;
 mod model;
 mod parse_cache;
+mod resident;
 mod stub;
 mod types;
 
@@ -21,7 +22,183 @@ fn usage() -> ! {
     eprintln!("       ratchet-frontend emit-tree-tb <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend run-tree-tb  <lib.rs> <out_dir>");
     eprintln!("       ratchet-frontend check <model.rs> [extra.rs]");
+    eprintln!("       ratchet-frontend serve <emit-cmd> <model.rs> <out_dir> [extra.rs]");
+    eprintln!("       ratchet-frontend watch <emit-cmd> <model.rs> <out_dir> [extra.rs]");
     std::process::exit(2);
+}
+
+/// One emit of an emit-* command (shared by one-shot,
+/// serve, and watch). `check` is not an emit command.
+fn emit_cmd(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> Result<(), String> {
+    match cmd {
+        "emit" => {
+            check::check_paths(paths)?;
+            stub::emit_crate(paths, out_dir)
+        }
+        "emit-tree" => {
+            check::check_paths(paths)?;
+            stub::emit_crate_tree(paths, out_dir)
+        }
+        "emit-tb" => stub::emit_crate_tb(paths, out_dir),
+        "emit-tree-tb" => stub::emit_crate_tree_tb(paths, out_dir),
+        _ => Err(format!("unknown emit command `{cmd}` (want emit|emit-tree|emit-tb|emit-tree-tb)")),
+    }
+}
+
+fn one_line(msg: &str) -> String {
+    msg.replace(['\n', '\r'], " ")
+}
+
+/// Emit once, converting panics to errors so a resident
+/// session survives a bad edit. Returns elapsed ms.
+fn emit_resident(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> Result<u128, String> {
+    let t = Instant::now();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        emit_cmd(cmd, paths, out_dir)
+    }));
+    match r {
+        Ok(Ok(())) => Ok(t.elapsed().as_millis()),
+        Ok(Err(e)) => Err(e),
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                s.to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "panic".to_string()
+            };
+            Err(format!("panic: {msg}"))
+        }
+    }
+}
+
+/// Resident session: emit once, print `ready ok <ms>` (or
+/// `ready error <msg>`), then serve line commands on
+/// stdin, one reply line each on stdout:
+///   emit        re-emit            -> ok <ms> | error <msg>
+///   emit force  clear stat caches, re-emit
+///   ping                           -> pong
+///   quit | exit                    -> bye (exit 0)
+/// EOF also exits 0. Errors never kill the session.
+fn serve(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> ! {
+    use std::io::{BufRead, Write};
+    resident::set_enabled(true);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    match emit_resident(cmd, paths, out_dir) {
+        Ok(ms) => {
+            let _ = writeln!(out, "ready ok {ms}");
+        }
+        Err(e) => {
+            let _ = writeln!(out, "ready error {}", one_line(&e));
+        }
+    }
+    let _ = out.flush();
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        match line.trim() {
+            "emit" | "emit force" => {
+                if line.trim() == "emit force" {
+                    resident::clear_stat_caches();
+                }
+                match emit_resident(cmd, paths, out_dir) {
+                    Ok(ms) => {
+                        let _ = writeln!(out, "ok {ms}");
+                    }
+                    Err(e) => {
+                        let _ = writeln!(out, "error {}", one_line(&e));
+                    }
+                }
+            }
+            "ping" => {
+                let _ = writeln!(out, "pong");
+            }
+            "quit" | "exit" => {
+                let _ = writeln!(out, "bye");
+                let _ = out.flush();
+                std::process::exit(0);
+            }
+            "" => continue,
+            other => {
+                let _ = writeln!(out, "error unknown command `{}`", one_line(other));
+            }
+        }
+        let _ = out.flush();
+    }
+    std::process::exit(0);
+}
+
+/// Watch mode: resident emit, then poll the manifest's
+/// source files (mtime+len) and re-emit on change,
+/// printing `ok <ms>` / `error <msg>` per emit. Runs
+/// until killed. Poll interval:
+/// RATCHET_FRONTEND_WATCH_MS (default 100).
+fn watch(cmd: &str, paths: &[&std::path::Path], out_dir: &std::path::Path) -> ! {
+    use std::io::Write;
+    resident::set_enabled(true);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let poll_ms: u64 = std::env::var("RATCHET_FRONTEND_WATCH_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let snapshot = |out_dir: &std::path::Path| -> Vec<(String, u64, std::time::SystemTime)> {
+        let manifest = out_dir.join(".ratchet-cache/source_manifest.json");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            return Vec::new();
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Vec::new();
+        };
+        let mut snap = Vec::new();
+        if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
+            for f in files {
+                if let Some(p) = f.get(0).and_then(|p| p.as_str()) {
+                    let md = std::fs::metadata(p).ok();
+                    snap.push((
+                        p.to_string(),
+                        md.as_ref().map(|m| m.len()).unwrap_or(0),
+                        md.and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                    ));
+                }
+            }
+        }
+        snap
+    };
+    match emit_resident(cmd, paths, out_dir) {
+        Ok(ms) => {
+            let _ = writeln!(out, "ready ok {ms}");
+        }
+        Err(e) => {
+            let _ = writeln!(out, "ready error {}", one_line(&e));
+        }
+    }
+    let _ = out.flush();
+    let mut snap = snapshot(out_dir);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        let now = snapshot(out_dir);
+        // Empty snapshot (no manifest yet, e.g. first emit
+        // failed): retry emit each poll until it succeeds.
+        if now == snap && !now.is_empty() {
+            continue;
+        }
+        // Debounce: wait one more interval so a burst of
+        // saves lands as one emit.
+        std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        match emit_resident(cmd, paths, out_dir) {
+            Ok(ms) => {
+                let _ = writeln!(out, "ok {ms}");
+            }
+            Err(e) => {
+                let _ = writeln!(out, "error {}", one_line(&e));
+            }
+        }
+        let _ = out.flush();
+        snap = snapshot(out_dir);
+    }
 }
 
 fn main() {
@@ -36,6 +213,22 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/retire_m0"));
     let extra = args.get(4).map(PathBuf::from);
+
+    if cmd == "serve" || cmd == "watch" {
+        let emit = args.get(2).map(String::as_str).unwrap_or("");
+        let model = args.get(3).map(PathBuf::from).unwrap_or_else(|| usage());
+        let out_dir = args.get(4).map(PathBuf::from).unwrap_or_else(|| usage());
+        let extra = args.get(5).map(PathBuf::from);
+        let mut paths: Vec<&std::path::Path> = vec![model.as_path()];
+        if let Some(e) = &extra {
+            paths.push(e.as_path());
+        }
+        if cmd == "serve" {
+            serve(emit, &paths, &out_dir);
+        } else {
+            watch(emit, &paths, &out_dir);
+        }
+    }
 
     let mut paths: Vec<&std::path::Path> = vec![model.as_path()];
     if let Some(e) = &extra {

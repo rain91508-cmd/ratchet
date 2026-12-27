@@ -91,9 +91,96 @@ pub struct BodyEntry {
     pub info: BodyInfo,
 }
 
+#[derive(Clone)]
 pub struct FileFragment {
     pub header_src: String,
     pub bodies: Vec<(BodyKey, BodyEntry)>,
+}
+
+// Resident-session memos (serve/watch only; see
+// resident.rs): fragments and parsed header items keyed
+// by the same content hashes as the disk fragment cache,
+// so a warm session emit skips fragment file reads and
+// header syn parses for unchanged files.
+thread_local! {
+    static FRAG_MEMO: std::cell::RefCell<crate::hash::FastMap<(PathBuf, PathBuf, u64), Rc<FileFragment>>> =
+        std::cell::RefCell::new(crate::hash::FastMap::default());
+    static HEADER_ITEMS_MEMO: std::cell::RefCell<crate::hash::FastMap<(PathBuf, u64), Rc<Vec<syn::Item>>>> =
+        std::cell::RefCell::new(crate::hash::FastMap::default());
+}
+
+pub fn load_fragment_memo(cache_dir: &Path, canon: &Path, file_hash: u64) -> Option<FileFragment> {
+    if !crate::resident::enabled() {
+        return load_fragment(cache_dir, canon, file_hash);
+    }
+    let key = (cache_dir.to_path_buf(), canon.to_path_buf(), file_hash);
+    if let Some(f) = FRAG_MEMO.with(|m| m.borrow().get(&key).cloned()) {
+        return Some((*f).clone());
+    }
+    let frag = load_fragment(cache_dir, canon, file_hash)?;
+    FRAG_MEMO.with(|m| {
+        m.borrow_mut().insert(key, Rc::new(frag.clone()));
+    });
+    Some(frag)
+}
+
+pub fn note_fragment(cache_dir: &Path, canon: &Path, file_hash: u64, frag: &FileFragment) {
+    if crate::resident::enabled() {
+        FRAG_MEMO.with(|m| {
+            m.borrow_mut().insert(
+                (cache_dir.to_path_buf(), canon.to_path_buf(), file_hash),
+                Rc::new(frag.clone()),
+            );
+        });
+    }
+}
+
+thread_local! {
+    static HEADER_TOKEN_HASH_MEMO: std::cell::RefCell<crate::hash::FastMap<(PathBuf, u64), u64>> =
+        std::cell::RefCell::new(crate::hash::FastMap::default());
+}
+
+/// Token hash of header items: whitespace-insensitive, so
+/// a body edit that only changes blanked-body length keeps
+/// the same header hash (header_src itself does not).
+/// Memoized per (canon, header_src hash) in resident mode;
+/// only the edited file recomputes.
+pub fn header_token_hash(canon: &Path, header_src: &str, items: &[syn::Item]) -> u64 {
+    let src_key = (canon.to_path_buf(), fast_hash(header_src.as_bytes()));
+    if crate::resident::enabled() {
+        if let Some(h) = HEADER_TOKEN_HASH_MEMO.with(|m| m.borrow().get(&src_key).copied()) {
+            return h;
+        }
+    }
+    let mut h = FastHasher::new();
+    for item in items {
+        h.write_str(&item.to_token_stream().to_string());
+    }
+    let v = h.finish();
+    if crate::resident::enabled() {
+        HEADER_TOKEN_HASH_MEMO.with(|m| {
+            m.borrow_mut().insert(src_key, v);
+        });
+    }
+    v
+}
+
+/// Parsed header items for (canon, header_src), memoized
+/// in resident mode. None = header parse failed (caller
+/// falls back to full parse, as before).
+pub fn header_items(canon: &Path, header_src: &str) -> Option<Vec<syn::Item>> {
+    if crate::resident::enabled() {
+        let key = (canon.to_path_buf(), fast_hash(header_src.as_bytes()));
+        if let Some(items) = HEADER_ITEMS_MEMO.with(|m| m.borrow().get(&key).cloned()) {
+            return Some((*items).clone());
+        }
+        let file = syn::parse_file(header_src).ok()?;
+        HEADER_ITEMS_MEMO.with(|m| {
+            m.borrow_mut().insert(key, Rc::new(file.items.clone()));
+        });
+        return Some(file.items);
+    }
+    syn::parse_file(header_src).ok().map(|f| f.items)
 }
 
 pub fn cache_enabled() -> bool {

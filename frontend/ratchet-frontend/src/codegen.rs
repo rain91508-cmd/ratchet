@@ -12382,8 +12382,40 @@ struct CacheIndex {
     dirty: bool,
 }
 
+thread_local! {
+    static RESIDENT_INDEX: std::cell::RefCell<Option<(std::path::PathBuf, CacheIndex)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn resident_index_take(cache_dir: &Path) -> Option<CacheIndex> {
+    RESIDENT_INDEX.with(|m| {
+        let mut slot = m.borrow_mut();
+        if slot.as_ref().map(|(d, _)| d.as_path()) == Some(cache_dir) {
+            slot.take().map(|(_, idx)| idx)
+        } else {
+            None
+        }
+    })
+}
+
+fn resident_index_put(cache_dir: &Path, idx: CacheIndex) {
+    RESIDENT_INDEX.with(|m| {
+        *m.borrow_mut() = Some((cache_dir.to_path_buf(), idx));
+    });
+}
+
 impl CacheIndex {
     fn load(cache_dir: &Path) -> CacheIndex {
+        // Resident session: keep the parsed index in memory
+        // between emits (1.4 MB JSON on Nova) instead of
+        // re-reading/re-parsing it. Ownership moves out on
+        // load and back on save; an emit that errors before
+        // save just falls back to the disk copy next time.
+        if crate::resident::enabled() {
+            if let Some(idx) = resident_index_take(cache_dir) {
+                return idx;
+            }
+        }
         let path = cache_dir.join("meta_index.json");
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(f) = serde_json::from_str::<CacheIndexFile>(&text) {
@@ -12424,6 +12456,19 @@ impl CacheIndex {
             if std::fs::write(&tmp, text).is_ok() {
                 let _ = std::fs::rename(&tmp, cache_dir.join("meta_index.json"));
             }
+        }
+    }
+
+    /// Resident session: hand the index back to the memo
+    /// after save (disk copy already written by save()).
+    fn resident_stash(&mut self, cache_dir: &Path) {
+        if crate::resident::enabled() {
+            let idx = CacheIndex {
+                parts: std::mem::take(&mut self.parts),
+                objects: std::mem::take(&mut self.objects),
+                dirty: false,
+            };
+            resident_index_put(cache_dir, idx);
         }
     }
 }
@@ -12715,6 +12760,7 @@ fn context_hash(model: &Model) -> u64 {
 /// whole module map for name resolution. Disable with
 /// RATCHET_FRONTEND_NO_CTX_NARROW=1 (global hash, the
 /// oracle clean side).
+#[derive(Clone)]
 struct DepCtx {
     closure: FastMap<String, u64>,
     layout_token: FastMap<String, u64>,
@@ -13097,6 +13143,36 @@ fn dep_closure_hashes(
 }
 
 impl DepCtx {
+    /// Resident-session memo: dep-ctx derives from header
+    /// text + instantiation sets (layouts derive from the
+    /// same), so a body-only edit reuses it instead of
+    /// paying the ~0.2s closure build. Disabled-narrowing
+    /// mode (global hash includes bodies) never memoizes.
+    fn build_memo(model: &Model, layouts: &LayoutPlan) -> DepCtx {
+        if crate::resident::enabled()
+            && std::env::var_os("RATCHET_FRONTEND_NO_CTX_NARROW").is_none()
+        {
+            thread_local! {
+                static MEMO: std::cell::RefCell<Option<(u64, u64, DepCtx)>> =
+                    const { std::cell::RefCell::new(None) };
+            }
+            let key = (model.header_hash, model.instantiation_hash());
+            let hit = MEMO.with(|m| {
+                m.borrow()
+                    .as_ref()
+                    .filter(|(h, i, _)| (*h, *i) == key)
+                    .map(|(_, _, d)| d.clone())
+            });
+            if let Some(d) = hit {
+                return d;
+            }
+            let d = DepCtx::build(model, layouts);
+            MEMO.with(|m| *m.borrow_mut() = Some((key.0, key.1, d.clone())));
+            return d;
+        }
+        DepCtx::build(model, layouts)
+    }
+
     fn build(model: &Model, layouts: &LayoutPlan) -> DepCtx {
         use std::fmt::Write as _;
         if std::env::var_os("RATCHET_FRONTEND_NO_CTX_NARROW").is_some() {
@@ -14738,7 +14814,7 @@ pub fn emit_object(
     let cache_dir = out_dir.join(".ratchet-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
     let index = CacheIndex::load(&cache_dir);
-    let dep = DepCtx::build(model, layouts);
+    let dep = DepCtx::build_memo(model, layouts);
     if timing { eprintln!("timing codegen dep-ctx: {:.3}s", t_cg.elapsed().as_secs_f64()); }
     let jobs = frontend_jobs();
     if timing { eprintln!("timing codegen jobs: {jobs}"); }
@@ -15031,6 +15107,7 @@ pub fn emit_object(
         }
     }
     ec.index.save(&cache_dir, &ec.expected_objects);
+    ec.index.resident_stash(&cache_dir);
     Ok((ec.global, ec.objects_changed))
 }
 
