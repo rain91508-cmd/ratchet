@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "11";
+const STUB_MODULE_CACHE_VERSION: &str = "12";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -884,12 +884,20 @@ struct SourceManifest {
 
 fn frontend_version() -> String {
     format!(
-        "{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{:016x}:{}:{}:{}:{}",
         crate::codegen::CACHE_VERSION,
         STUB_SIGNATURE_VERSION,
+        SPLIT_RENDER_CACHE_VERSION,
+        STUB_MODULE_CACHE_VERSION,
+        // Header text (extern decls etc.) is in every
+        // generated crate; a header change must invalidate
+        // the manifest fast path.
+        crate::hash::fast_hash(stub_header(true).as_bytes())
+            ^ crate::hash::fast_hash(stub_header(false).as_bytes()),
         std::env::var("RATCHET_FRONTEND_FORCE_FALLBACK").unwrap_or_default(),
         std::env::var_os("RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS").is_some(),
         std::env::var_os("RATCHET_FRONTEND_SKIP_HELPERS").is_some(),
+        std::env::var_os("RATCHET_FRONTEND_NO_DECL_CHUNK").is_some(),
     )
 }
 
@@ -1012,7 +1020,7 @@ fn action_wrapper_block(
         Ok(syn::parse_quote!({
             let __cl_code = #call;
             if __cl_code != 0 {
-                panic!("{}", crate::__cl_fault_message(__cl_code));
+                unsafe { crate::__cl_fault_panic(__cl_code) }
             }
         }))
     } else {
@@ -1031,7 +1039,7 @@ fn action_wrapper_block(
             let mut __cl_out = std::mem::MaybeUninit::<#ret_ty>::uninit();
             let __cl_code = #call;
             if __cl_code != 0 {
-                panic!("{}", crate::__cl_fault_message(__cl_code));
+                unsafe { crate::__cl_fault_panic(__cl_code) }
             }
             unsafe { __cl_out.assume_init() }
         }))
@@ -1548,7 +1556,7 @@ fn dispatch_blanket_impls_source(
                         )
                     };
                     if __cl_code != 0 {
-                        panic!("{}", crate::__cl_fault_message(__cl_code));
+                        unsafe { crate::__cl_fault_panic(__cl_code) }
                     }
                 }
             } else {
@@ -1565,7 +1573,7 @@ fn dispatch_blanket_impls_source(
                         )
                     };
                     if __cl_code != 0 {
-                        panic!("{}", crate::__cl_fault_message(__cl_code));
+                        unsafe { crate::__cl_fault_panic(__cl_code) }
                     }
                     unsafe { __cl_out.assume_init() }
                 }
@@ -1585,13 +1593,47 @@ fn dispatch_blanket_impls_source(
     Ok(out)
 }
 
-fn extern_decls_source(model: &Model) -> String {
-    let mut s = String::new();
-    s.push_str("extern \"C\" {\n");
+/// One extern decl line plus its owning module key, used
+/// to chunk the decl crate(s) by owner in the split stub.
+pub struct DeclItem {
+    pub name: String,
+    pub owner: String,
+    pub line: String,
+}
+
+fn decl_owner_module(model: &Model, type_name: &str) -> String {
+    if let Some(comp) = model.components.get(type_name) {
+        if !comp.module_path.is_empty() {
+            return comp.module_path.join("_");
+        }
+    }
+    if let Some(st) = model.structs.get(type_name) {
+        // rust_path is crate::<module>::<Type> (or bare).
+        let segs: Vec<&str> = st
+            .rust_path
+            .trim_start_matches("crate::")
+            .split("::")
+            .collect();
+        if segs.len() > 1 {
+            return segs[..segs.len() - 1].join("_");
+        }
+    }
+    // Specialized names carry __<args> suffixes; the base
+    // type name is the stable owner.
+    type_name.split("__").next().unwrap_or(type_name).to_string()
+}
+
+fn action_decl_items(model: &Model) -> Vec<DeclItem> {
+    let mut items = Vec::new();
     for comp in model.components.values() {
         if comp.is_generic {
             continue;
         }
+        let owner = if comp.module_path.is_empty() {
+            comp.name.clone()
+        } else {
+            comp.module_path.join("_")
+        };
         for action in &comp.actions {
             let mut params = vec!["self_ptr: *mut u8".to_string()];
             for (i, _) in action.args.iter().enumerate() {
@@ -1599,21 +1641,19 @@ fn extern_decls_source(model: &Model) -> String {
             }
             params.push("out_ptr: *mut u8".to_string());
             params.push("desc: *const Layouts".to_string());
-            s.push_str(&format!(
-                "    pub fn __cl_{}_{}({}) -> i32;\n",
-                comp.name,
-                action.name,
-                params.join(", ")
-            ));
+            let name = format!("__cl_{}_{}", comp.name, action.name);
+            items.push(DeclItem {
+                line: format!("    pub fn {name}({}) -> i32;\n", params.join(", ")),
+                name,
+                owner: owner.clone(),
+            });
         }
     }
-    s.push_str("}\n\n");
-    s
+    items
 }
 
-fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
-    let mut s = String::new();
-    let mut any = false;
+fn method_decl_items(model: &Model, cg: &codegen::CodegenOutput) -> Vec<DeclItem> {
+    let mut items = Vec::new();
     for ((cname, mname), pm) in &model.plain_methods {
         if let Some(comp) = model.components.get(cname) {
             if comp.is_generic {
@@ -1626,10 +1666,6 @@ fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) 
         {
             continue;
         }
-        if !any {
-            s.push_str("extern \"C\" {\n");
-            any = true;
-        }
         let mut params = vec!["self_ptr: *mut u8".to_string()];
         for i in 0..pm.args.len() {
             params.push(format!("arg{i}: *mut u8"));
@@ -1638,23 +1674,32 @@ fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) 
             params.push("out: *mut u8".to_string());
         }
         params.push("desc: *const Layouts".to_string());
-        s.push_str(&format!(
-            "    pub fn __cl_method_{cname}_{mname}({}) -> i32;\n",
-            params.join(", ")
-        ));
+        let name = format!("__cl_method_{cname}_{mname}");
+        items.push(DeclItem {
+            line: format!("    pub fn {name}({}) -> i32;\n", params.join(", ")),
+            name,
+            owner: decl_owner_module(model, cname),
+        });
     }
-    if any {
-        s.push_str("}\n\n");
-    }
-    s
+    items
 }
 
-fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
-    let mut s = String::new();
-    if cg.compiled_helpers.is_empty() {
-        return s;
-    }
-    s.push_str("extern \"C\" {\n");
+fn helper_decl_items(
+    model: Option<&Model>,
+    cg: &codegen::CodegenOutput,
+    module_paths: &[Vec<String>],
+) -> Vec<DeclItem> {
+    let mut items = Vec::new();
+    // Helper decl names embed the defining module path
+    // (underscored) as a prefix; recover the owner by
+    // longest module-path prefix match.
+    let mut prefixes: Vec<String> = module_paths
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| p.join("_"))
+        .collect();
+    prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    prefixes.dedup();
     for (wrapper, argc) in &cg.compiled_helpers {
         let pure = codegen::pure_fn_name(wrapper);
         let mut params = Vec::new();
@@ -1663,10 +1708,77 @@ fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
         }
         params.push("out_ptr: *mut u8".to_string());
         params.push("desc: *const Layouts".to_string());
-        s.push_str(&format!("    pub fn {pure}({}) -> i32;\n", params.join(", ")));
+        let rest = pure.strip_prefix("__cl_pure_").unwrap_or(&pure);
+        let owner = if let Some(impl_ty) = rest.strip_prefix("impl_") {
+            let ty = impl_ty.split('_').next().unwrap_or(impl_ty);
+            match model {
+                Some(m) => decl_owner_module(m, ty),
+                None => ty.to_string(),
+            }
+        } else {
+            prefixes
+                .iter()
+                .find(|pre| {
+                    rest.len() > pre.len()
+                        && rest.starts_with(pre.as_str())
+                        && rest.as_bytes()[pre.len()] == b'_'
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    rest.split('_').next().unwrap_or(rest).to_string()
+                })
+        };
+        items.push(DeclItem {
+            line: format!("    pub fn {pure}({}) -> i32;\n", params.join(", ")),
+            name: pure,
+            owner,
+        });
+    }
+    items
+}
+
+pub fn decl_items(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    module_paths: &[Vec<String>],
+) -> Vec<DeclItem> {
+    let mut items = action_decl_items(model);
+    items.extend(method_decl_items(model, cg));
+    items.extend(helper_decl_items(Some(model), cg, module_paths));
+    items
+}
+
+fn extern_block(items: &[DeclItem]) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("extern \"C\" {\n");
+    for it in items {
+        s.push_str(&it.line);
     }
     s.push_str("}\n\n");
     s
+}
+
+fn extern_decls_source(model: &Model) -> String {
+    // Monolithic stub: one extern block per kind, as before.
+    let actions = action_decl_items(model);
+    if actions.is_empty() {
+        // Preserve the historical empty block.
+        return "extern \"C\" {\n}\n\n".to_string();
+    }
+    extern_block(&actions)
+}
+
+fn plain_method_extern_decls_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
+    let items = method_decl_items(model, cg);
+    extern_block(&items)
+}
+
+fn helper_extern_decls_source(cg: &codegen::CodegenOutput) -> String {
+    // Owner is unused in the monolithic stub.
+    let items = helper_decl_items(None, cg, &[]);
+    extern_block(&items)
 }
 
 fn helper_wrappers_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
@@ -2556,6 +2668,13 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     for (code, msg) in standard {
         arms.push_str(&format!("        {code} => {msg:?},\n"));
     }
+    // Dynamic arms sorted by code and deduped: the table
+    // text depends only on the fault set, not on entry
+    // compile/merge order. (Same code with a different
+    // message is rejected in codegen::emit_object.)
+    let mut dynamic: Vec<&(i32, String)> = dynamic.iter().collect();
+    dynamic.sort();
+    dynamic.dedup();
     for (code, msg) in dynamic {
         arms.push_str(&format!("        {code} => {msg:?},\n"));
     }
@@ -2564,6 +2683,21 @@ fn fault_message_source(dynamic: &[(i32, String)]) -> String {
     match code {{
 {arms}        _ => "CL hard error: unknown fault",
     }}
+}}
+
+/// Panic with the fault message for `code`. Exported as
+/// the plain symbol `__cl_fault_panic` so generated
+/// wrappers in other crates can declare it `extern "C-unwind"`
+/// (unwinding, so the panic propagates like a Rust panic)
+/// instead of depending on the fault crate: a fault-table
+/// change then recompiles only this crate and the main
+/// crate, not every module crate with a wrapper. The
+/// Rust name differs so the extern declaration in the
+/// shared stub header does not clash with the definition
+/// in the fault crate itself.
+#[export_name = "__cl_fault_panic"]
+pub extern "C-unwind" fn __cl_fault_panic_impl(code: i32) -> ! {{
+    panic!("{{}}", __cl_fault_message(code))
 }}
 
 "#
@@ -3721,6 +3855,7 @@ pub fn emit_stub(
         out.push_str("extern crate ratchet_abi;\n\n");
     }
     out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    out.push_str("extern \"C-unwind\" { fn __cl_fault_panic(code: i32) -> !; }\n\n");
     out.push_str("const fn __cl_align_up(n: usize, a: usize) -> usize {\n    if a <= 1 { n } else { (n + a - 1) & !(a - 1) }\n}\n");
     out.push_str("const fn __cl_max(a: usize, b: usize) -> usize {\n    if a > b { a } else { b }\n}\n\n");
     out.push_str(&layout_source(layouts));
@@ -4433,7 +4568,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 16;
+const STUB_SIGNATURE_VERSION: u64 = 18;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -4896,6 +5031,7 @@ fn stub_signature(
         "RATCHET_FRONTEND_SKIP_HELPERS",
         "RATCHET_FRONTEND_SKIP_COMPONENT_ACTIONS",
         "RATCHET_FRONTEND_TRACE_HELPERS",
+        "RATCHET_FRONTEND_NO_DECL_CHUNK",
     ] {
         h.write_u64(std::env::var_os(var).is_some() as u64);
     }
@@ -4981,9 +5117,13 @@ pub fn emit_crate_tree_tb(model_paths: &[&Path], out_dir: &Path) -> Result<(), S
 // Layout:
 //   retire_m0_iface   Layouts type + extern __CL_LAYOUTS decl
 //                     only (stable unless layout count moves).
-//   retire_m0_iface_decl  extern decls for every compiled
-//                     action/method/helper. Depends on iface.
-//   retire_m0_fault   fault messages. No deps.
+//   retire_m0_iface_decl[_<chunk>]  extern decls for
+//                     compiled actions/methods/helpers,
+//                     chunked by owning module (see
+//                     decl_chunk_plan). Depends on iface.
+//   retire_m0_fault   fault messages + __cl_fault_panic
+//                     symbol. No deps; only main depends
+//                     on it (wrappers declare it extern).
 //                     Splitting decl/fault out of iface keeps
 //                     layout/wrap chunks (Layouts-only users)
 //                     out of decl/fault-change rebuilds.
@@ -5030,6 +5170,10 @@ fn stub_header(has_plain_methods: bool) -> String {
         out.push_str("extern crate ratchet_abi;\n\n");
     }
     out.push_str("use ratchet::{bind, bind_latency, Bits, Caller, CompHandle, Const, LatencyCaller, Next, Pending, PendingBatch, Poison, Probe, Sim, TraceValue, const_lit, specialize};\n\n");
+    // Fault panic entry point, defined in the fault crate
+    // (see fault_message_source). Declared extern in every
+    // crate so wrappers need no fault-crate dependency.
+    out.push_str("extern \"C-unwind\" { fn __cl_fault_panic(code: i32) -> !; }\n\n");
     out
 }
 
@@ -5068,6 +5212,8 @@ struct SplitCtx {
     group_of: FastMap<Vec<String>, usize>,
     group_crates: Vec<String>,
     has_root: bool,
+    /// Extern decl name -> decl chunk crate holding it.
+    decl_crate_of: FastMap<String, String>,
 }
 
 impl SplitCtx {
@@ -5710,7 +5856,7 @@ fn node_deps(
         if first.starts_with("__cl_")
             || matches!(
                 first,
-                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_message" | "__cl_align_up" | "__cl_max"
+                "__CL_LAYOUTS" | "Layouts" | "__cl_fault_panic" | "__cl_align_up" | "__cl_max"
             )
         {
             iface = true;
@@ -5842,13 +5988,20 @@ fn rewrite_refs(
                 segs.join("::")
             )));
         }
-        if first == "__cl_fault_message" {
-            return Ok(Some(format!("{FAULT_CRATE}::{}", segs.join("::"))));
+        if first == "__cl_fault_panic" {
+            // Extern decl in every crate root (stub header);
+            // no fault-crate dependency.
+            return Ok(Some(format!("crate::{}", segs.join("::"))));
         }
         if first.starts_with("__cl_")
             && !matches!(first, "__cl_align_up" | "__cl_max")
         {
-            return Ok(Some(format!("{DECL_CRATE}::{}", segs.join("::"))));
+            let dc = ctx
+                .decl_crate_of
+                .get(first)
+                .map(|c| c.as_str())
+                .unwrap_or(DECL_CRATE);
+            return Ok(Some(format!("{dc}::{}", segs.join("::"))));
         }
         if matches!(
             first,
@@ -6013,7 +6166,7 @@ const SPLIT_CHUNK_TARGET: usize = 128 * 1024;
 /// a shim edit then recompiled ~300 KB layout/wrap chunks
 /// that referenced the edited module in only a few items).
 const SPLIT_CHUNK_SMALL_TARGET: usize = 16 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 10;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 12;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -6173,16 +6326,124 @@ fn pack_signature_groups<T>(
     chunks
 }
 
-/// Add decl/fault deps iff the final crate text actually
+/// Decl chunking plan: chunk crate name -> decl lines,
+/// plus decl name -> chunk crate. Decls are grouped by
+/// owning module; small owners hash into a fixed number
+/// of bins (stable under decl additions: only the edited
+/// owner's bin file changes), and an owner larger than
+/// the bin target (Nova's isa pure helpers, ~900 decls)
+/// is split by decl-name hash into sub-chunks. A decl
+/// change then recompiles one chunk plus only the crates
+/// referencing that chunk's decls, instead of every
+/// decl-dependent crate (84 on Nova, 175 with transitive
+/// dependents). Small models keep the single decl crate.
+struct DeclPlan {
+    chunks: Vec<(String, Vec<String>)>,
+    crate_of: FastMap<String, String>,
+    mapping_hash: u64,
+}
+
+const DECL_CHUNK_TARGET: usize = 12 * 1024;
+const DECL_CHUNK_MIN_TOTAL: usize = 64 * 1024;
+
+fn decl_chunk_plan(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+    nodes: &[Vec<String>],
+) -> DeclPlan {
+    let items = decl_items(model, cg, nodes);
+    let total: usize = items.iter().map(|it| it.line.len()).sum();
+    let chunked = total >= DECL_CHUNK_MIN_TOTAL
+        && std::env::var_os("RATCHET_FRONTEND_NO_DECL_CHUNK").is_none();
+    let mut owner_bytes: FastMap<&str, usize> = FastMap::default();
+    for it in &items {
+        *owner_bytes.entry(it.owner.as_str()).or_default() += it.line.len();
+    }
+    let bins = (total / DECL_CHUNK_TARGET).clamp(4, 32) as u64;
+    let mut by_chunk: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut crate_of: FastMap<String, String> = FastMap::default();
+    for it in &items {
+        let chunk = if !chunked {
+            DECL_CRATE.to_string()
+        } else if owner_bytes[it.owner.as_str()] > DECL_CHUNK_TARGET * 2 {
+            let subs = (owner_bytes[it.owner.as_str()] / DECL_CHUNK_TARGET).max(1) as u64;
+            let sub = crate::hash::fast_hash_str(&it.name) % subs;
+            format!(
+                "{DECL_CRATE}_o{:08x}_{sub}",
+                crate::hash::fast_hash_str(&it.owner) as u32
+            )
+        } else {
+            let bin = crate::hash::fast_hash_str(&it.owner) % bins;
+            format!("{DECL_CRATE}_{bin}")
+        };
+        crate_of.insert(it.name.clone(), chunk.clone());
+        by_chunk.entry(chunk).or_default().push(it.line.clone());
+    }
+    if by_chunk.is_empty() {
+        by_chunk.insert(DECL_CRATE.to_string(), Vec::new());
+    }
+    let mut h = crate::hash::FastHasher::new();
+    let mut names: Vec<(&String, &String)> = crate_of.iter().collect();
+    names.sort();
+    for (n, c) in names {
+        h.write_str(n);
+        h.write_str(c);
+    }
+    DeclPlan {
+        chunks: by_chunk.into_iter().collect(),
+        crate_of,
+        mapping_hash: h.finish(),
+    }
+}
+
+/// Dispatch lookup bodies name action decls bare:
+/// `Some(__cl_<Comp>_<action>)` -> chunk-qualified.
+fn rewrite_decl_lookups(text: &str, crate_of: &FastMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let cand = ["Some (__cl_", "Some(__cl_"]
+            .iter()
+            .filter_map(|pat| rest.find(pat).map(|pos| (pos, pat.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, pat_len)) = cand else {
+            out.push_str(rest);
+            return out;
+        };
+        let name_start = pos + pat_len - "__cl_".len();
+        let name_len = rest[name_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let name = &rest[name_start..name_start + name_len];
+        let chunk = crate_of.get(name).map(|c| c.as_str()).unwrap_or(DECL_CRATE);
+        out.push_str(&rest[..name_start]);
+        out.push_str(chunk);
+        out.push_str("::");
+        rest = &rest[name_start..];
+    }
+}
+
+/// Add decl deps iff the final crate text actually
 /// references them (rewritten references are crate-qualified,
 /// so a substring check is exact up to string literals,
-/// which can only add a harmless extra dep).
+/// which can only add a harmless extra dep). Fault
+/// references are extern (see fault_message_source), so
+/// no crate depends on the fault crate except main.
 fn add_decl_fault_deps(text: &str, deps: &mut std::collections::BTreeSet<String>) {
-    if text.contains(&format!("{DECL_CRATE}::")) {
-        deps.insert(DECL_CRATE.to_string());
-    }
-    if text.contains(&format!("{FAULT_CRATE}::")) {
-        deps.insert(FAULT_CRATE.to_string());
+    // Decl chunk crates: retire_m0_iface_decl[_<chunk>]:: refs.
+    let mut rest = text;
+    while let Some(pos) = rest.find(DECL_CRATE) {
+        let tail = &rest[pos + DECL_CRATE.len()..];
+        let suffix_len = tail
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if tail[suffix_len..].starts_with("::") {
+            deps.insert(format!("{DECL_CRATE}{}", &tail[..suffix_len]));
+        }
+        rest = &rest[pos + DECL_CRATE.len()..];
     }
 }
 
@@ -6252,7 +6513,7 @@ fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
             // Decl/fault users group apart from no-dep items,
             // so a decl/fault change recompiles only chunks
             // that actually reference them.
-            if first == "__cl_fault_message" {
+            if first == "__cl_fault_panic" {
                 if !groups.iter().any(|g| g == "@fault") {
                     groups.push("@fault".to_string());
                 }
@@ -6260,8 +6521,15 @@ fn ref_signature(ctx: &SplitCtx, text: &str) -> String {
                 && !matches!(first, "__cl_align_up" | "__cl_max")
                 && !first.starts_with("__cl_lookup_")
             {
-                if !groups.iter().any(|g| g == "@decl") {
-                    groups.push("@decl".to_string());
+                // Group by the decl chunk(s) referenced, so
+                // wrap/layout chunks concentrate on few decl
+                // chunks instead of unioning all of them.
+                let g = match ctx.decl_crate_of.get(first) {
+                    Some(c) => format!("@{c}"),
+                    None => "@decl".to_string(),
+                };
+                if !groups.contains(&g) {
+                    groups.push(g);
                 }
             } else if !matches!(first, "__CL_LAYOUTS" | "Layouts") {
                 if let Some((path, _)) = ctx.resolve(segs) {
@@ -6291,7 +6559,7 @@ fn emit_split_crates(
     layouts: &LayoutPlan,
     cg: &codegen::CodegenOutput,
     cache_dir: &Path,
-    render_key: u64,
+    _render_key: u64,
 ) -> Result<(Vec<SplitCrate>, String), String> {
     let timing = std::env::var_os("RATCHET_FRONTEND_TIMING").is_some();
     let t = Instant::now();
@@ -6302,6 +6570,7 @@ fn emit_split_crates(
     if nodes.len() < 8 {
         return Err(format!("split: only {} module nodes", nodes.len()));
     }
+    let decl_plan = decl_chunk_plan(model, cg, &nodes);
     // Own text per node (root included when it has items).
     let mut texts: FastMap<Vec<String>, String> = FastMap::default();
     let root_text = module_own_text(model, &[], cg, cache_dir, &dep, &index, &mut ec)?;
@@ -6315,9 +6584,7 @@ fn emit_split_crates(
             .unwrap_or(&[]);
         if !comps.is_empty() {
             let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
-            let lookups = lookups
-                .replace("Some (__cl_", &format!("Some ({DECL_CRATE}::__cl_"))
-                .replace("Some(__cl_", &format!("Some({DECL_CRATE}::__cl_"));
+            let lookups = rewrite_decl_lookups(&lookups, &decl_plan.crate_of);
             root_text.push_str(&lookups);
         }
         texts.insert(Vec::new(), root_text);
@@ -6337,9 +6604,7 @@ fn emit_split_crates(
         if !comps.is_empty() {
             let lookups = dispatch_lookup_source(model, cg, Some(comps))?;
             // Bare extern names in lookup bodies -> iface.
-            let lookups = lookups
-                .replace("Some (__cl_", &format!("Some ({DECL_CRATE}::__cl_"))
-                .replace("Some(__cl_", &format!("Some({DECL_CRATE}::__cl_"));
+            let lookups = rewrite_decl_lookups(&lookups, &decl_plan.crate_of);
             text.push_str(&lookups);
         }
         texts.insert(p.clone(), text);
@@ -6376,6 +6641,7 @@ fn emit_split_crates(
         group_of: FastMap::default(),
         group_crates: Vec::new(),
         has_root,
+        decl_crate_of: decl_plan.crate_of.clone(),
     };
     // Dependency graph + SCC merge.
     let mut all_nodes: Vec<Vec<String>> = texts.keys().cloned().collect();
@@ -6540,6 +6806,7 @@ fn emit_split_crates(
             h.write_str(c);
         }
         h.write_u64(nodes_hash);
+        h.write_u64(decl_plan.mapping_hash);
         h.finish()
     };
     let t_groups = Instant::now();
@@ -6562,25 +6829,30 @@ fn emit_split_crates(
             deps: Default::default(),
         });
     }
-    // extern decls (render-cached: inputs are the signature
-    // prefix, as the old combined iface was)
-    let decl_key = split_hash(&[render_key, header_hash]);
-    if let Some((text, deps)) = split_crate_cache_read(cache_dir, DECL_CRATE, decl_key) {
-        crates.push(SplitCrate { name: DECL_CRATE.to_string(), text, deps });
-    } else {
-        let mut decl_text = header.clone();
-        decl_text.push_str(&format!("use {IFACE_CRATE}::Layouts;\n\n"));
-        decl_text.push_str(&extern_decls_source(model));
-        decl_text.push_str(&plain_method_extern_decls_source(model, cg));
-        decl_text.push_str(&helper_extern_decls_source(cg));
-        let deps: std::collections::BTreeSet<String> =
-            [IFACE_CRATE.to_string()].into_iter().collect();
-        split_crate_cache_write(cache_dir, DECL_CRATE, decl_key, &decl_text, &deps);
-        crates.push(SplitCrate {
-            name: DECL_CRATE.to_string(),
-            text: decl_text,
-            deps,
-        });
+    // extern decls, chunked by owner (see decl_chunk_plan):
+    // a decl change recompiles only its chunk plus the
+    // crates referencing that chunk's decls.
+    for (name, lines) in &decl_plan.chunks {
+        let body = format!("extern \"C\" {{\n{}}}\n\n", lines.concat());
+        let decl_key = split_hash(&[
+            header_hash,
+            crate::hash::fast_hash(body.as_bytes()),
+        ]);
+        if let Some((text, deps)) = split_crate_cache_read(cache_dir, name, decl_key) {
+            crates.push(SplitCrate { name: name.clone(), text, deps });
+        } else {
+            let mut decl_text = header.clone();
+            decl_text.push_str(&format!("use {IFACE_CRATE}::Layouts;\n\n"));
+            decl_text.push_str(&body);
+            let deps: std::collections::BTreeSet<String> =
+                [IFACE_CRATE.to_string()].into_iter().collect();
+            split_crate_cache_write(cache_dir, name, decl_key, &decl_text, &deps);
+            crates.push(SplitCrate {
+                name: name.clone(),
+                text: decl_text,
+                deps,
+            });
+        }
     }
     // fault messages
     let fault_src = fault_message_source(&cg.faults);
@@ -7296,10 +7568,13 @@ fn emit_crate_with(
             // by a previous emit so stale crates cannot be
             // picked up by the oracle/manifest.
             let _ = std::fs::remove_dir_all(out_dir.join("crates"));
+            // Key includes the stub signature (header,
+            // shape, layouts, cg): a header/wrapper change
+            // must not serve a stale cached stub.
             let stub_key = format!(
-                "stub_{:016x}_{:016x}.rs",
+                "stub_{sig:016x}_{:016x}_{:016x}.rs",
                 model.source_hash,
-                crate::hash::fast_hash_str(&format!("4|{cg_json}"))
+                crate::hash::fast_hash_str(&cg_json)
             );
             let stub_cache = cache_dir.join(&stub_key);
             let stub = if stub_cache.exists() {

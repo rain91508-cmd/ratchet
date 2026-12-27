@@ -31,6 +31,23 @@ fn guide_sva_and_ltl_examples() {
 }
 
 #[test]
+fn guide_repetition_examples() {
+    let rep = ratchet::sva! {
+        census(req, ack, grant, busy, done);
+        opt: assert property (@(posedge clk) req ##1 ack[*0:1] ##1 done);
+        run: cover property (@(posedge clk) busy[*2:4]);
+        both: cover property (@(posedge clk) (req ##1 ack) and busy[*2]);
+        resp: assert property (@(posedge clk) (req ##1 ack) |-> grant);
+        eventually_done: assert property (@(posedge clk) req ##[*] done);
+        two_grants: cover property (@(posedge clk) grant[=2]);
+    };
+    assert_eq!(rep.len(), 6);
+    assert!(!rep[0].prop.is_liveness());
+    assert!(rep[4].prop.is_liveness(), "##[*] is liveness");
+    assert!(rep[5].prop.is_liveness(), "[=2] is liveness");
+}
+
+#[test]
 fn guide_sysfn_examples() {
     let sys = ratchet::sva! {
         census(req, grant, count, busy);

@@ -68,11 +68,13 @@ fn goto_range_evaluator() {
         Some(false),
         "cycle-bounded [->2 within 4] false where IEEE [->2:4] ends at 7"
     );
-    // Non-consecutive range: any cycle with count 2..=4.
+    // Non-consecutive range: ends after the 2nd a,
+    // count through the end within 2..=4 (never on the
+    // 2nd occurrence cycle itself; IEEE).
     let ncr = Prop::NonConsecutiveRange(Box::new(leaf("a")), 2, 4);
     assert_eq!(
         ncr.match_ends(&trace, 0).0,
-        BTreeSet::from([7, 8, 9, 10, 11, 12])
+        BTreeSet::from([8, 9, 10, 11, 12])
     );
     assert_eq!(
         Prop::NonConsecutive(Box::new(leaf("a")), 2, 4).eval(&trace, 0),

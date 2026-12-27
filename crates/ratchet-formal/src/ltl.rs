@@ -51,6 +51,23 @@
 //! may reset upward on an occurrence tick (the
 //! decrease leg only constrains non-occurrence ticks),
 //! which is exactly a per-occurrence countdown.
+//!
+//! Unbounded non-consecutive `occurrence[=count]` /
+//! `occurrence[=count:$]` (2026-12-27) discharges by
+//! the same legs (`prove_nonconsecutive_ranked`):
+//! `count` occurrences eventually happen, and the
+//! match may end at the count-th occurrence cycle
+//! (exactly-count form) or any cycle at/after it
+//! (at-least form), so the match ends. Unbounded
+//! delay `##[*] goal` / `##[+] goal` is the
+//! eventually form over the goal sequence's match
+//! start and discharges through
+//! `prove_eventually_ranked` when the goal is a
+//! one-tick expression; unbounded consecutive
+//! repetition `p[+]` / `p[*m:$]` has no ranking
+//! discharge here (it can decide false early, and
+//! its match-end existence is the bounded `p[*m]`
+//! question) -- native SVA emission is its route.
 
 use crate::smt::{check_both, Expr, Query, SolverResult};
 use crate::ts::TransitionSystem;
@@ -276,6 +293,38 @@ pub fn prove_goto_ranked(
         proof.obligations.push(obligation("goto-count-positive", |q| {
             q.assert(Expr::Bool(true));
         }));
+    }
+    proof
+}
+
+/// Discharge unbounded non-consecutive
+/// `occurrence[=count]` (exactly count occurrences,
+/// match may end at/after the count-th and before any
+/// further occurrence) or `occurrence[=count:$]`
+/// (at least count) from every `inv` state by ranking
+/// function: the `prove_goto_ranked` legs. Soundness:
+/// `count` occurrences eventually happen from every
+/// `inv` state, so a match ending at the count-th
+/// occurrence cycle exists in both forms. `count ==
+/// 0` is a named not-proven leg, never vacuous.
+pub fn prove_nonconsecutive_ranked(
+    ts: &TransitionSystem,
+    inv: &Expr,
+    occurrence: &Expr,
+    count: u32,
+    rank: &Expr,
+    fair: &Expr,
+    fair_name: Option<&str>,
+) -> LivenessProof {
+    let mut proof =
+        prove_eventually_ranked(ts, inv, occurrence, rank, fair, fair_name);
+    if count == 0 {
+        proof.obligations.push(obligation(
+            "nonconsecutive-count-positive",
+            |q| {
+                q.assert(Expr::Bool(true));
+            },
+        ));
     }
     proof
 }

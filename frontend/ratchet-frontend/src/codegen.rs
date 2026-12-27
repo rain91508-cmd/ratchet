@@ -178,9 +178,15 @@ struct Shared<'a> {
     layouts: &'a LayoutPlan,
     externs: FastMap<String, FuncId>,
     faults: Vec<(i32, String)>,
-    next_assert_code: i32,
+    /// Stable fault-code identity of the entry being
+    /// compiled (action/plain method/helper instance).
+    /// Dynamic fault codes hash this plus kind and the
+    /// ordinal within the entry, so adding/removing other
+    /// entries never renumbers this entry's faults.
+    fault_identity: String,
+    assert_ordinal: u32,
     oob_codes: FastMap<usize, i32>,
-    next_oob_code: i32,
+    oob_ordinal: u32,
     bits_widths: BTreeSet<usize>,
     bits_slices: BTreeSet<(usize, usize)>,
     bits_exts: BTreeSet<(usize, usize, bool)>,
@@ -809,6 +815,39 @@ fn emit_dynamic_fault(
     builder.ins().return_(&[code]);
     state.terminated = true;
     switch_block(builder, state, ok_block);
+}
+
+/// Allocate a dynamic fault code for `msg` in the entry
+/// being compiled. The code is a pure function of the
+/// entry identity, fault kind, and ordinal within the
+/// entry: it does not depend on which other entries exist
+/// or on compile order, so cached objects stay valid and
+/// the fault table only gains/loses the edited entry's
+/// arms. Codes live in [1_000_000, 2_000_000_000), clear
+/// of the fixed standard codes. Distinct faults collide
+/// only on a ~31-bit hash collision; emit_object detects
+/// a same-code/different-message collision and fails
+/// loudly instead of silently mapping to the wrong
+/// message (renaming the entry or editing the site
+/// rehashes it).
+fn alloc_fault(shared: &mut Shared, kind: &str, msg: String) -> i32 {
+    let ordinal = if kind == "oob" {
+        let o = shared.oob_ordinal;
+        shared.oob_ordinal += 1;
+        o
+    } else {
+        let o = shared.assert_ordinal;
+        shared.assert_ordinal += 1;
+        o
+    };
+    let mut h = crate::hash::FastHasher::new();
+    h.write_str("fault-v1");
+    h.write_str(&shared.fault_identity);
+    h.write_str(kind);
+    h.write_u64(ordinal as u64);
+    let code = 1_000_000 + (h.finish() % 1_999_000_000) as i32;
+    shared.faults.push((code, msg));
+    code
 }
 
 fn free_guard(builder: &mut FunctionBuilder, module: &mut ObjectModule, shared: &mut Shared, guard: Value) -> Result<(), String> {
@@ -2174,15 +2213,13 @@ fn get_oob_code(shared: &mut Shared, ty: &Ty) -> i32 {
     if let Some(c) = shared.oob_codes.get(&len) {
         return *c;
     }
-    let code = shared.next_oob_code;
-    shared.next_oob_code += 1;
-    shared.oob_codes.insert(len, code);
     let msg = if matches!(ty, Ty::Vec(_) | Ty::PendingBatch(_, _) | Ty::Slice(_)) {
         "index out of bounds: the len is dynamic but the index is out of range".to_string()
     } else {
         format!("index out of bounds: the len is {len} but the index is out of range")
     };
-    shared.faults.push((code, msg));
+    let code = alloc_fault(shared, "oob", msg);
+    shared.oob_codes.insert(len, code);
     code
 }
 
@@ -6869,9 +6906,7 @@ fn lower_method_call(
             },
             _ => "expect failed".to_string(),
         };
-        let code = shared.next_assert_code;
-        shared.next_assert_code += 1;
-        shared.faults.push((code, msg));
+        let code = alloc_fault(shared, "assert", msg);
         match &recv_ty {
             Ty::Result(ok, _) => {
                 let ok = (**ok).clone();
@@ -9345,8 +9380,6 @@ fn lower_macro(
             let msg_expr = it.next();
             let cond = lower_expr(builder, module, shared, state, &cond_expr, Some(&Ty::Bool))?;
             let cv = load_scalar(builder, &cond)?;
-            let code = shared.next_assert_code;
-            shared.next_assert_code += 1;
             let msg = match msg_expr {
                 Some(syn::Expr::Lit(l)) => match &l.lit {
                     syn::Lit::Str(s) => s.value(),
@@ -9355,7 +9388,7 @@ fn lower_macro(
                 Some(_) => "assertion failed".to_string(),
                 None => format!("assertion failed: {}", quote::quote!(#cond_expr)),
             };
-            shared.faults.push((code, msg));
+            let code = alloc_fault(shared, "assert", msg);
             let is_false = builder.ins().icmp_imm_s(IntCC::Equal, cv, 0);
             emit_cond_fault(builder, state, is_false, code);
             Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
@@ -9383,8 +9416,6 @@ fn lower_macro(
             });
             let cond = lower_expr(builder, module, shared, state, &eq_expr, Some(&Ty::Bool))?;
             let cv = load_scalar(builder, &cond)?;
-            let code = shared.next_assert_code;
-            shared.next_assert_code += 1;
             let msg = match msg_expr {
                 Some(syn::Expr::Lit(l)) => match &l.lit {
                     syn::Lit::Str(s) => s.value(),
@@ -9398,19 +9429,17 @@ fn lower_macro(
                     quote::quote!(#right)
                 ),
             };
-            shared.faults.push((code, msg));
+            let code = alloc_fault(shared, "assert", msg);
             let is_false = builder.ins().icmp_imm_s(IntCC::Equal, cv, 0);
             emit_cond_fault(builder, state, is_false, code);
             Ok(Val { ty: Ty::Unit, kind: ValKind::Unit })
         }
         "panic" => {
-            let code = shared.next_assert_code;
-            shared.next_assert_code += 1;
             let msg = match syn::parse2::<syn::LitStr>(mac.tokens.clone()) {
                 Ok(s) => s.value(),
                 Err(_) => "explicit panic".to_string(),
             };
-            shared.faults.push((code, msg));
+            let code = alloc_fault(shared, "assert", msg);
             let fault_block = new_block(builder, state);
             let after_block = new_block(builder, state);
             builder.ins().jump(fault_block, &[]);
@@ -12311,7 +12340,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "24";
+pub(crate) const CACHE_VERSION: &str = "25";
 
 
 
@@ -12548,20 +12577,14 @@ fn materialized_action(action: &ActionDef) -> Result<std::borrow::Cow<'_, Action
     }
 }
 
-fn plain_method_cache_key(
-    pm: &PlainMethodDef,
-    ctx: u64,
-    next_assert: i32,
-    next_oob: i32,
-) -> String {
+fn plain_method_cache_key(pm: &PlainMethodDef, ctx: u64) -> String {
     use std::fmt::Write as _;
-    // Fault-code counters are part of the key: cached fault
-    // codes in the part are only valid for the counter state
-    // they were allocated under.
+    // Fault codes are a pure function of entry identity
+    // (see alloc_fault), so the key needs no counter state.
     let mut s = format!(
-        "plain|{}|{}|{}|{}|{:?}|{}|{}|{}|",
+        "plain|{}|{}|{}|{}|{:?}|{}|",
         CACHE_VERSION, ctx, pm.comp, pm.name, pm.self_kind,
-        pm.ret.key(), next_assert, next_oob
+        pm.ret.key()
     );
     for (n, t) in &pm.args {
         let _ = write!(s, "{}:{},", n, t.key());
@@ -12667,16 +12690,6 @@ fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
 
-fn bump_counters(next_assert: &mut i32, next_oob: &mut i32, faults: &[(i32, String)]) {
-    for (code, _) in faults {
-        if *code >= 4000 {
-            *next_assert = (*next_assert).max(*code + 1);
-        } else if *code >= 2000 && *code < 3000 {
-            *next_oob = (*next_oob).max(*code + 1);
-        }
-    }
-}
-
 fn merge_output(global: &mut CodegenOutput, part: CodegenOutput) {
     global.faults.extend(part.faults);
     global.bits_widths.extend(part.bits_widths);
@@ -12733,8 +12746,6 @@ fn compile_one_action(
     comp: &ComponentDef,
     action: &ActionDef,
     fctx: &mut FunctionBuilderContext,
-    next_assert: i32,
-    next_oob: i32,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
     let obj_builder = ObjectBuilder::new(isa.clone(), "model", default_libcall_names())
         .map_err(|e| format!("object builder: {e}"))?;
@@ -12744,9 +12755,10 @@ fn compile_one_action(
         layouts,
         externs: FastMap::default(),
         faults: Vec::new(),
-        next_assert_code: next_assert,
+        fault_identity: format!("action:{}::{}", comp.name, action.name),
+        assert_ordinal: 0,
         oob_codes: FastMap::default(),
-        next_oob_code: next_oob,
+        oob_ordinal: 0,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
         bits_exts: BTreeSet::new(),
@@ -13011,8 +13023,6 @@ fn compile_one_helper(
     type_subst: FastMap<String, Ty>,
     const_values: FastMap<String, i128>,
     const_types: FastMap<String, Ty>,
-    next_assert: i32,
-    next_oob: i32,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
     // Materialize lazy body on cache miss.
     let helper_owned;
@@ -13034,9 +13044,10 @@ fn compile_one_helper(
         layouts,
         externs: FastMap::default(),
         faults: Vec::new(),
-        next_assert_code: next_assert,
+        fault_identity: format!("helper:{fname}"),
+        assert_ordinal: 0,
         oob_codes: FastMap::default(),
-        next_oob_code: next_oob,
+        oob_ordinal: 0,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
         bits_exts: BTreeSet::new(),
@@ -13102,8 +13113,6 @@ fn compile_one_plain_method(
     layouts: &LayoutPlan,
     pm: &PlainMethodDef,
     fctx: &mut FunctionBuilderContext,
-    next_assert: i32,
-    next_oob: i32,
 ) -> Result<(Vec<u8>, CodegenOutput), String> {
     let comp = if let Some(c) = model.components.get(&pm.comp) {
         let mut c = c.clone();
@@ -13182,9 +13191,10 @@ fn compile_one_plain_method(
         layouts,
         externs: FastMap::default(),
         faults: Vec::new(),
-        next_assert_code: next_assert,
+        fault_identity: format!("plain:{}::{}", pm.comp, pm.name),
+        assert_ordinal: 0,
         oob_codes: FastMap::default(),
-        next_oob_code: next_oob,
+        oob_ordinal: 0,
         bits_widths: BTreeSet::new(),
         bits_slices: BTreeSet::new(),
         bits_exts: BTreeSet::new(),
@@ -13307,8 +13317,6 @@ enum JobKind {
 #[derive(Clone)]
 struct Job {
     kind: JobKind,
-    base_assert: i32,
-    base_oob: i32,
     stack: usize,
     retry_stack: bool,
 }
@@ -13333,7 +13341,7 @@ fn run_job_once(
                 .ok_or_else(|| format!("worker model: unknown action {idx}"))?;
             let mut fctx = FunctionBuilderContext::new();
             compile_one_action(
-                isa, model, layouts, comp, action, &mut fctx, job.base_assert, job.base_oob,
+                isa, model, layouts, comp, action, &mut fctx,
             )
         }
         JobKind::Plain { cname, mname } => {
@@ -13343,7 +13351,7 @@ fn run_job_once(
                 .ok_or_else(|| format!("worker model: unknown plain method {cname}::{mname}"))?;
             let mut fctx = FunctionBuilderContext::new();
             compile_one_plain_method(
-                isa, model, layouts, pm, &mut fctx, job.base_assert, job.base_oob,
+                isa, model, layouts, pm, &mut fctx,
             )
         }
         JobKind::Helper { module, name, line, col, fname, args, ret } => {
@@ -13375,8 +13383,6 @@ fn run_job_once(
                 FastMap::default(),
                 FastMap::default(),
                 FastMap::default(),
-                job.base_assert,
-                job.base_oob,
             )
         }
         JobKind::Instance { inst, fname } => {
@@ -13401,8 +13407,6 @@ fn run_job_once(
                 type_subst,
                 const_values,
                 const_types,
-                job.base_assert,
-                job.base_oob,
             )
         }
     }
@@ -13600,20 +13604,13 @@ impl Drop for Pool {
 }
 
 /// One section entry in exact serial order. Bookkeeping
-/// (cache keys, fault-code bases, merge order, fallback
-/// sets) is always done serially on the main thread in
-/// entry order; only the compile of cache misses may run
-/// in parallel.
-///
-/// Fault codes are allocated from running counters, so a
-/// parallel compile cannot know its serial base up front.
-/// Misses compile speculatively with the initial bases
-/// (4000/2000); the serial walk then computes each
-/// entry's true base from fault counts, and entries with
-/// faults whose base differs recompile (in parallel) with
-/// the true base. Entries without faults, or whose base
-/// already matches, keep the speculative object. The
-/// result is byte-identical to the serial compile.
+/// (merge order, fallback sets, duplicate skipping) is
+/// always done serially on the main thread in entry
+/// order; only the compile of cache misses may run in
+/// parallel. Fault codes are a pure function of entry
+/// identity (see alloc_fault), so a parallel compile
+/// needs no serial state and its object is byte-identical
+/// to the serial compile.
 struct Entry {
     fname: Option<String>,
     key: Option<String>,
@@ -13623,9 +13620,6 @@ struct Entry {
     /// (is_action, name) fallback-set insertion on failure.
     fallback: Option<(bool, String)>,
     warn_label: Option<String>,
-    /// Plain-method identity: cache key includes the
-    /// fault counters, so it is computed in the walk.
-    plain: Option<(String, String)>,
     init: EntryInit,
 }
 
@@ -13657,8 +13651,6 @@ struct EmitCtx<'a> {
     source: Option<&'a ModelSource>,
     pool: Option<Pool>,
     global: CodegenOutput,
-    next_assert: i32,
-    next_oob: i32,
     expected_objects: FastSet<String>,
     objects_changed: bool,
 }
@@ -13689,7 +13681,7 @@ impl EmitCtx<'_> {
         }
     }
 
-    fn process(&mut self, mut entries: Vec<Entry>, allow_spawn: bool) -> Result<(), String> {
+    fn process(&mut self, entries: Vec<Entry>, allow_spawn: bool) -> Result<(), String> {
         let n = entries.len();
         let miss_idx: Vec<usize> = (0..n)
             .filter(|&i| matches!(entries[i].init, EntryInit::Miss(_)))
@@ -13698,34 +13690,39 @@ impl EmitCtx<'_> {
             && self.source.is_some()
             && ((self.pool.is_some() && miss_idx.len() >= 8)
                 || (allow_spawn && miss_idx.len() >= 1024));
-        let mut finals: Vec<Option<Final>> = (0..n).map(|_| None).collect();
-        // Speculative results for misses (parallel path):
-        // (outcome, final stack size).
-        let mut spec: FastMap<usize, JobOutcome> = FastMap::default();
-        if parallel {
+        // Compile misses (parallel when worthwhile, else
+        // serial in entry order). Results are identical
+        // either way: fault codes depend only on entry
+        // identity, not on compile order.
+        let mut compiled: FastMap<usize, JobOutcome> = FastMap::default();
+        if !miss_idx.is_empty() {
             let jobs: Vec<Job> = miss_idx
                 .iter()
                 .map(|&i| match &entries[i].init {
-                    EntryInit::Miss(job) => {
-                        let mut job = job.clone();
-                        job.base_assert = 4000;
-                        job.base_oob = 2000;
-                        job
-                    }
+                    EntryInit::Miss(job) => job.clone(),
                     _ => unreachable!(),
                 })
                 .collect();
-            let outcomes = self.run_misses(jobs);
+            let outcomes = if parallel {
+                self.run_misses(jobs)
+            } else {
+                jobs.iter()
+                    .map(|job| run_job(&self.isa, self.model, self.layouts, job))
+                    .collect()
+            };
             for (&i, outcome) in miss_idx.iter().zip(outcomes) {
-                spec.insert(i, outcome);
+                compiled.insert(i, outcome);
             }
         }
-        // Serial walk: skip duplicates, assign fault bases,
-        // plain-method cache keys/checks, collect the
-        // correction list.
+        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() && parallel {
+            eprintln!("timing codegen batch: {} misses", miss_idx.len());
+        }
+        // Serial walk: skip duplicates (a wrapper already
+        // compiled successfully earlier in this or a prior
+        // section), assign finals in entry order.
+        let mut finals: Vec<Option<Final>> = (0..n).map(|_| None).collect();
         let mut compiled_set: FastSet<String> =
             self.global.compiled_helpers.keys().cloned().collect();
-        let mut corrections: Vec<usize> = Vec::new();
         for i in 0..n {
             if let Some((wrapper, _)) = &entries[i].wrapper {
                 if compiled_set.contains(wrapper) {
@@ -13740,152 +13737,25 @@ impl EmitCtx<'_> {
                     finals[i] = Some(Final::Failed(e.clone(), true));
                 }
                 EntryInit::Cached(bytes, part) => {
-                    bump_counters(&mut self.next_assert, &mut self.next_oob, &part.faults);
                     if let Some((wrapper, _)) = &entries[i].wrapper {
                         compiled_set.insert(wrapper.clone());
                     }
                     finals[i] = Some(Final::Cached(bytes.clone(), part.clone()));
                 }
-                EntryInit::Miss(job) => {
-                    let job = job.clone();
-                    let base_assert = self.next_assert;
-                    let base_oob = self.next_oob;
-                    // Plain-method cache check under the
-                    // true key (serial: before compiling;
-                    // parallel: speculative result is
-                    // discarded on hit/failure).
-                    if let Some((cname, mname)) = entries[i].plain.clone() {
-                        let pm = &self.model.plain_methods[&(cname, mname)];
-                        let key =
-                            plain_method_cache_key(pm, self.ctx, base_assert, base_oob);
-                        let fname = entries[i].fname.clone().unwrap();
-                        match cache_load(
-                            &mut self.index,
-                            &self.cache_dir,
-                            self.out_dir,
-                            &key,
-                            &fname,
-                        )? {
-                            CacheLoad::Hit(bytes, part) => {
-                                entries[i].key = Some(key);
-                                bump_counters(
-                                    &mut self.next_assert,
-                                    &mut self.next_oob,
-                                    &part.faults,
-                                );
-                                finals[i] = Some(Final::Cached(Some(bytes), part));
-                                continue;
-                            }
-                            CacheLoad::InPlace(part) => {
-                                entries[i].key = Some(key);
-                                bump_counters(
-                                    &mut self.next_assert,
-                                    &mut self.next_oob,
-                                    &part.faults,
-                                );
-                                finals[i] = Some(Final::Cached(None, part));
-                                continue;
-                            }
-                            CacheLoad::Failed(e) => {
-                                entries[i].key = Some(key);
-                                finals[i] = Some(Final::Failed(e, true));
-                                continue;
-                            }
-                            CacheLoad::Miss => {
-                                entries[i].key = Some(key);
-                            }
-                        }
-                    }
-                    let outcome = if parallel {
-                        spec.remove(&i).unwrap()
-                    } else {
-                        let mut job = job;
-                        job.base_assert = base_assert;
-                        job.base_oob = base_oob;
-                        run_job(&self.isa, self.model, self.layouts, &job)
-                    };
+                EntryInit::Miss(_) => {
+                    let outcome = compiled.remove(&i).unwrap();
                     match outcome.0 {
                         Ok((bytes, part)) => {
-                            // Advance counters by the faults
-                            // this entry allocates at its
-                            // serial base (speculative codes
-                            // are offset from 4000/2000).
-                            // Serial compiles already used
-                            // the true bases; speculative
-                            // parallel compiles used
-                            // 4000/2000 and need shifting.
-                            let shifted: Vec<(i32, String)> = if parallel {
-                                part.faults
-                                    .iter()
-                                    .map(|(c, m)| {
-                                        let actual = if *c >= 4000 {
-                                            base_assert + (*c - 4000)
-                                        } else if *c >= 2000 && *c < 3000 {
-                                            base_oob + (*c - 2000)
-                                        } else {
-                                            *c
-                                        };
-                                        (actual, m.clone())
-                                    })
-                                    .collect()
-                            } else {
-                                part.faults.clone()
-                            };
-                            bump_counters(
-                                &mut self.next_assert,
-                                &mut self.next_oob,
-                                &shifted,
-                            );
                             if let Some((wrapper, _)) = &entries[i].wrapper {
                                 compiled_set.insert(wrapper.clone());
                             }
-                            let needs_correction = parallel
-                                && part.faults.iter().any(|(c, _)| {
-                                    (*c >= 4000 && base_assert != 4000)
-                                        || (*c >= 2000 && *c < 3000 && base_oob != 2000)
-                                });
-                            if needs_correction {
-                                // Stash true bases + stack in
-                                // the job for the correction
-                                // batch; final filled below.
-                                if let EntryInit::Miss(job) = &mut entries[i].init {
-                                    job.base_assert = base_assert;
-                                    job.base_oob = base_oob;
-                                    job.stack = outcome.1;
-                                }
-                                corrections.push(i);
-                            } else {
-                                finals[i] = Some(Final::Compiled(bytes, part));
-                            }
+                            finals[i] = Some(Final::Compiled(bytes, part));
                         }
                         Err(e) => {
                             finals[i] = Some(Final::Failed(e, false));
                         }
                     }
                 }
-            }
-        }
-        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() && parallel {
-            eprintln!(
-                "timing codegen batch: {} misses, {} corrections",
-                miss_idx.len(),
-                corrections.len()
-            );
-        }
-        if !corrections.is_empty() {
-            let jobs: Vec<Job> = corrections
-                .iter()
-                .map(|&i| match &entries[i].init {
-                    EntryInit::Miss(job) => job.clone(),
-                    _ => unreachable!(),
-                })
-                .collect();
-            let outcomes = self.run_misses(jobs);
-            for (&i, outcome) in corrections.iter().zip(outcomes) {
-                finals[i] = Some(match outcome.0 {
-                    Ok((bytes, part)) => Final::Compiled(bytes, part),
-                    Err(e) => Final::Failed(e, false),
-                });
             }
         }
         // Merge walk, serial order.
@@ -14018,8 +13888,6 @@ pub fn emit_object(
             cl_new_comps: BTreeSet::new(),
             plain_call_shims: BTreeMap::new(),
         },
-        next_assert: 4000,
-        next_oob: 2000,
         expected_objects: FastSet::default(),
         objects_changed: false,
     };
@@ -14049,7 +13917,6 @@ pub fn emit_object(
                     wrapper: None,
                     fallback: Some((true, name)),
                     warn_label: None,
-                    plain: None,
                     init: EntryInit::ForceFallback,
                 });
                 continue;
@@ -14062,8 +13929,6 @@ pub fn emit_object(
                 CacheLoad::Failed(e) => EntryInit::FailedCache(e),
                 CacheLoad::Miss => EntryInit::Miss(Job {
                     kind: JobKind::Action { comp: comp.name.clone(), idx },
-                    base_assert: 4000,
-                    base_oob: 2000,
                     stack: STACK_SIZE,
                     retry_stack: true,
                 }),
@@ -14074,7 +13939,6 @@ pub fn emit_object(
                 wrapper: None,
                 fallback: Some((true, name.clone())),
                 warn_label: Some(format!("action fallback: {name}")),
-                plain: None,
                 init,
             });
         }
@@ -14084,15 +13948,6 @@ pub fn emit_object(
 
     let t_sec = std::time::Instant::now();
     let mut entries: Vec<Entry> = Vec::new();
-    // Plain-method cache keys include the fault counters,
-    // so cache checks run in the serial walk. The scan
-    // here only finds where checking can stop being
-    // predictive (first miss); entries from there on are
-    // all treated as misses and checked in the walk under
-    // their true keys.
-    let mut scan_assert = ec.next_assert;
-    let mut scan_oob = ec.next_oob;
-    let mut tail = false;
     for ((cname, mname), pm) in &model.plain_methods {
         if let Some(comp) = model.components.get(cname) {
             if comp.is_generic {
@@ -14107,62 +13962,28 @@ pub fn emit_object(
                 wrapper: None,
                 fallback: Some((false, name)),
                 warn_label: None,
-                plain: None,
                 init: EntryInit::ForceFallback,
             });
             continue;
         }
         let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
-        let init = if tail {
-            EntryInit::Miss(Job {
+        let key = plain_method_cache_key(pm, ctx);
+        let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
+            CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
+            CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
+            CacheLoad::Failed(e) => EntryInit::FailedCache(e),
+            CacheLoad::Miss => EntryInit::Miss(Job {
                 kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
-                base_assert: 4000,
-                base_oob: 2000,
                 stack: STACK_SIZE,
                 retry_stack: true,
-            })
-        } else {
-            let key = plain_method_cache_key(pm, ctx, scan_assert, scan_oob);
-            match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
-                CacheLoad::Hit(bytes, part) => {
-                    bump_counters(&mut scan_assert, &mut scan_oob, &part.faults);
-                    EntryInit::Cached(Some(bytes), part)
-                }
-                CacheLoad::InPlace(part) => {
-                    bump_counters(&mut scan_assert, &mut scan_oob, &part.faults);
-                    EntryInit::Cached(None, part)
-                }
-                CacheLoad::Failed(_) => {
-                    // Walk re-checks under the true key and
-                    // reproduces the failure exactly.
-                    tail = true;
-                    EntryInit::Miss(Job {
-                        kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
-                        base_assert: 4000,
-                        base_oob: 2000,
-                        stack: STACK_SIZE,
-                        retry_stack: true,
-                    })
-                }
-                CacheLoad::Miss => {
-                    tail = true;
-                    EntryInit::Miss(Job {
-                        kind: JobKind::Plain { cname: cname.clone(), mname: mname.clone() },
-                        base_assert: 4000,
-                        base_oob: 2000,
-                        stack: STACK_SIZE,
-                        retry_stack: true,
-                    })
-                }
-            }
+            }),
         };
         entries.push(Entry {
             fname: Some(fname),
-            key: None,
+            key: Some(key),
             wrapper: None,
             fallback: Some((false, name.clone())),
             warn_label: Some(format!("tb fallback: {name}")),
-            plain: Some((cname.clone(), mname.clone())),
             init,
         });
     }
@@ -14224,8 +14045,6 @@ pub fn emit_object(
                     args: h.args.clone(),
                     ret: h.ret.clone(),
                 },
-                base_assert: 4000,
-                base_oob: 2000,
                 stack: STACK_SIZE,
                 retry_stack: false,
             }),
@@ -14236,7 +14055,6 @@ pub fn emit_object(
             wrapper: Some((wrapper, h.args.len())),
             fallback: None,
             warn_label: None,
-            plain: None,
             init,
         });
     }
@@ -14282,8 +14100,6 @@ pub fn emit_object(
                 CacheLoad::Failed(e) => EntryInit::FailedCache(e),
                 CacheLoad::Miss => EntryInit::Miss(Job {
                     kind: JobKind::Instance { inst: inst.clone(), fname },
-                    base_assert: 4000,
-                    base_oob: 2000,
                     stack: STACK_SIZE,
                     retry_stack: false,
                 }),
@@ -14294,7 +14110,6 @@ pub fn emit_object(
                 wrapper: Some((inst.wrapper_name.clone(), inst.args.len())),
                 fallback: None,
                 warn_label: None,
-                plain: None,
                 init,
             });
         }
@@ -14311,6 +14126,20 @@ pub fn emit_object(
             if name.starts_with("model_") && name.ends_with(".o") && !ec.expected_objects.contains(&name) {
                 if std::fs::remove_file(e.path()).is_ok() {
                     ec.objects_changed = true;
+                }
+            }
+        }
+    }
+    // Same-code/different-message faults would map to the
+    // wrong panic message; fail loudly (see alloc_fault).
+    {
+        let mut by_code: FastMap<i32, &str> = FastMap::default();
+        for (code, msg) in &ec.global.faults {
+            if let Some(prev) = by_code.insert(*code, msg.as_str()) {
+                if prev != msg.as_str() {
+                    return Err(format!(
+                        "fault code collision: code {code} maps to both {prev:?} and {msg:?}; rename one entry or edit one fault site to rehash"
+                    ));
                 }
             }
         }
