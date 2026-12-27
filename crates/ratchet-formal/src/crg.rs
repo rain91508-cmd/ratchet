@@ -1301,6 +1301,17 @@ fn input_rand_var(
 /// Compile a window-0 assume property to a one-tick expression
 /// (strip the `@0` cycle suffix from the monitor compiler).
 fn prop_tick_expr(ts: &TransitionSystem, p: &Prop) -> Res<Expr> {
+    prop_tick_expr_kind(ts, p, false)
+}
+
+/// Cover-directed form: the decided-true (hit) condition,
+/// so a `disable iff` cover target is not satisfied by
+/// the abort condition itself.
+fn prop_tick_hit_expr(ts: &TransitionSystem, p: &Prop) -> Res<Expr> {
+    prop_tick_expr_kind(ts, p, true)
+}
+
+fn prop_tick_expr_kind(ts: &TransitionSystem, p: &Prop, hit: bool) -> Res<Expr> {
     match p.window() {
         Some(0) => {}
         Some(w) => {
@@ -1314,7 +1325,12 @@ fn prop_tick_expr(ts: &TransitionSystem, p: &Prop) -> Res<Expr> {
             ))
         }
     }
-    let e = p.compile_at(ts, 0, 1).map_err(CrgError::Refused)?;
+    let e = if hit {
+        p.compile_hit_at(ts, 0, 1)
+    } else {
+        p.compile_at(ts, 0, 1)
+    }
+    .map_err(CrgError::Refused)?;
     Ok(e.rename(&|n| n.strip_suffix("@0").unwrap_or(n).to_string()))
 }
 
@@ -1596,7 +1612,7 @@ impl Campaign {
     /// One cycle directed at a window-0 cover property
     /// (cover-directed generation for ).
     pub fn step_cover_prop(&mut self, p: &Prop) -> Res<StepRecord> {
-        let expr = prop_tick_expr(&self.ts, p)?;
+        let expr = prop_tick_hit_expr(&self.ts, p)?;
         self.step_directed(Some(("cover-prop".into(), expr)))
     }
 

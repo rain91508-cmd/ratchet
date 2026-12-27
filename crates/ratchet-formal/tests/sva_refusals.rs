@@ -1,0 +1,513 @@
+//! SVA named-refusal catalogue (2026-12-27 syntax
+//! audit): every IEEE 1800 construct outside the sva!
+//! fragment refuses naming the construct and the
+//! supported alternative — never a generic parse error,
+//! never silently dropped. Differential table: each
+//! missing construct beside its supported near-miss
+//! (positive controls below), so a refusal that starts
+//! swallowing supported syntax, or a supported form
+//! that starts refusing, fails here. Silent-drop
+//! regressions pinned: $past/$rose extra arguments,
+//! ternary in parentheses, leaf .matched/.ended were
+//! accepted with tokens dropped before this landing.
+
+use std::collections::BTreeSet;
+
+fn expand(src: &str) -> Result<String, String> {
+    let ts: proc_macro2::TokenStream = src.parse().expect("tokenizes");
+    ratchet_derive::expand_sva(ts)
+        .map(|out| out.to_string())
+        .map_err(|e| e.to_string())
+}
+
+const CENSUS: &str = "census(req, grant, busy, done, count, reset, clk2, i, x, a, b, c); ";
+
+#[test]
+fn sva_missing_constructs_refuse_by_name() {
+    // (source after census, construct needle)
+    let cases: &[(&str, &str)] = &[
+        // Assertion statements & declarations.
+        (
+            "restrict property (@(posedge clk) req);",
+            "restrict property",
+        ),
+        ("cover sequence (@(posedge clk) req);", "cover sequence"),
+        ("assert (req);", "immediate assert"),
+        ("assume (req);", "immediate assume"),
+        ("cover (req);", "immediate cover"),
+        ("assert #0 (req);", "deferred assert #0"),
+        ("assert final (req);", "deferred assert final"),
+        (
+            "assert property (@(posedge clk) req) else $error;",
+            "action block",
+        ),
+        ("cover property (@(posedge clk) req) grant;", "action block"),
+        ("expect (@(posedge clk) req);", "expect statement"),
+        ("property p; req; endproperty", "property declaration"),
+        ("property p(a); req; endproperty", "property declaration"),
+        ("sequence s(a); req; endsequence", "sequence ports"),
+        (
+            "sequence s; local int x; req; endsequence",
+            "local variable",
+        ),
+        ("sequence s; int x; req; endsequence", "local variable"),
+        ("sequence s; var int x; req; endsequence", "local variable"),
+        ("sequence s; req; endsequence : s", "endsequence label"),
+        (
+            "sequence handshake; req ##1 grant; endsequence \
+             assert property (@(posedge clk) handshake(req));",
+            "sequence instance with actuals",
+        ),
+        (
+            "assert property (@(posedge clk) (req ##1 grant, x = count));",
+            "match item",
+        ),
+        ("let x = req;", "let declaration"),
+        ("checker c; endchecker", "checker declaration"),
+        (
+            "default clocking @(posedge clk); endclocking",
+            "default clocking",
+        ),
+        ("default disable iff (reset);", "default clocking"),
+        ("bind dut mon m();", "bind directive"),
+        // Clocking.
+        ("assert property (req);", "omitted clocking"),
+        (
+            "sequence handshake; req ##1 grant; endsequence \
+             assert property (@(handshake) req);",
+            "sequence as event control",
+        ),
+        (
+            "assert property (@(negedge clk) req);",
+            "clocking other than @(posedge clk)",
+        ),
+        (
+            "assert property (@(posedge clk) req ##1 @(posedge clk2) grant);",
+            "multi-clock",
+        ),
+        (
+            "assert property (@(posedge clk) @(posedge clk) req);",
+            "multi-clock",
+        ),
+        // Sequence operators.
+        ("assert property (@(posedge clk) req ##[*] grant);", "##[*]"),
+        ("assert property (@(posedge clk) req ##[+] grant);", "##[+]"),
+        (
+            "assert property (@(posedge clk) req ##[1:$] grant);",
+            "##[m:$] unbounded delay",
+        ),
+        (
+            "assert property (@(posedge clk) req[*0]);",
+            "[*0] empty-match",
+        ),
+        ("assert property (@(posedge clk) req[+]);", "[+] unbounded"),
+        (
+            "assert property (@(posedge clk) req[*+]);",
+            "[*+] unbounded",
+        ),
+        (
+            "assert property (@(posedge clk) req[*1:$]);",
+            "[*m:$] unbounded repetition range",
+        ),
+        (
+            "assert property (@(posedge clk) req[*2:4]);",
+            "[*m:n] repetition range",
+        ),
+        (
+            "assert property (@(posedge clk) req[=2]);",
+            "unbounded [=n] non-consecutive",
+        ),
+        (
+            "assert property (@(posedge clk) req[=2:$]);",
+            "unbounded [=n] non-consecutive",
+        ),
+        (
+            "assert property (@(posedge clk) req and grant);",
+            "`and` operator",
+        ),
+        (
+            "assert property (@(posedge clk) req or grant);",
+            "`or` operator",
+        ),
+        (
+            "sequence handshake; req ##1 grant; endsequence \
+             assert property (@(posedge clk) handshake.ended);",
+            ".ended sequence method",
+        ),
+        (
+            "assert property (@(posedge clk) (req ##1 grant).ended);",
+            ".ended sequence method",
+        ),
+        (
+            "assert property (@(posedge clk) req.ended);",
+            ".ended sequence method",
+        ),
+        (
+            "assert property (@(posedge clk) req.matched);",
+            ".matched sequence method",
+        ),
+        (
+            "assert property (@(posedge clk) req.triggered);",
+            ".triggered on a bare leaf",
+        ),
+        (
+            "assert property (@(posedge clk) req ##N grant);",
+            "constant-expression/parameter bound",
+        ),
+        (
+            "assert property (@(posedge clk) req ##(1+1) grant);",
+            "constant-expression bound",
+        ),
+        (
+            "assert property (@(posedge clk) req[*N]);",
+            "constant-expression/parameter bound",
+        ),
+        // Property operators.
+        (
+            "assert property (@(posedge clk) not req);",
+            "not property operator",
+        ),
+        (
+            "assert property (@(posedge clk) req implies grant);",
+            "`implies` operator",
+        ),
+        (
+            "assert property (@(posedge clk) req iff grant);",
+            "`iff` operator",
+        ),
+        (
+            "assert property (@(posedge clk) if (req) grant else busy);",
+            "property if-else",
+        ),
+        (
+            "assert property (@(posedge clk) case (req) 1: grant; endcase);",
+            "property case",
+        ),
+        (
+            "assert property (@(posedge clk) req #-# grant);",
+            "#-# followed-by",
+        ),
+        (
+            "assert property (@(posedge clk) req #=# grant);",
+            "#=# followed-by",
+        ),
+        (
+            "assert property (@(posedge clk) nexttime req);",
+            "nexttime operator",
+        ),
+        (
+            "assert property (@(posedge clk) s_nexttime [2] req);",
+            "s_nexttime operator",
+        ),
+        (
+            "assert property (@(posedge clk) always [1:3] req);",
+            "always [m:n] ranged always",
+        ),
+        (
+            "assert property (@(posedge clk) s_always [1:3] req);",
+            "s_always",
+        ),
+        ("assert property (@(posedge clk) s_always req);", "s_always"),
+        (
+            "assert property (@(posedge clk) eventually [1:3] req);",
+            "weak eventually",
+        ),
+        (
+            "assert property (@(posedge clk) eventually req);",
+            "weak eventually",
+        ),
+        (
+            "assert property (@(posedge clk) s_eventually [1:3] req);",
+            "s_eventually [m:n] ranged eventually",
+        ),
+        (
+            "assert property (@(posedge clk) busy until_with done);",
+            "until_with operator",
+        ),
+        (
+            "assert property (@(posedge clk) busy s_until_with done);",
+            "s_until_with operator",
+        ),
+        (
+            "assert property (@(posedge clk) accept_on (reset) req);",
+            "accept_on abort",
+        ),
+        (
+            "assert property (@(posedge clk) reject_on (reset) req);",
+            "reject_on abort",
+        ),
+        (
+            "assert property (@(posedge clk) sync_accept_on (reset) req);",
+            "sync_accept_on abort",
+        ),
+        (
+            "assert property (@(posedge clk) sync_reject_on (reset) req);",
+            "sync_reject_on abort",
+        ),
+        (
+            "assert property (@(posedge clk) req |-> disable iff (reset) grant);",
+            "nested disable iff",
+        ),
+        (
+            "assert property (@(posedge clk) strong(req));",
+            "strong(sequence)",
+        ),
+        (
+            "assert property (@(posedge clk) weak(req));",
+            "weak(sequence)",
+        ),
+        (
+            "assert property (@(posedge clk) local req);",
+            "local variable",
+        ),
+        (
+            "assert property (@(posedge clk) untyped req);",
+            "local variable",
+        ),
+        // Sampled-value & system functions.
+        (
+            "assert property (@(posedge clk) $past(req, 2));",
+            "$past(expr, n, enable, clock)",
+        ),
+        (
+            "assert property (@(posedge clk) $past(req, 2, busy));",
+            "$past(expr, n, enable, clock)",
+        ),
+        (
+            "assert property (@(posedge clk) $rose(req, clk));",
+            "$rose(expr, clock) clock argument",
+        ),
+        (
+            "assert property (@(posedge clk) $stable(count, clk));",
+            "$stable(expr, clock) clock argument",
+        ),
+        (
+            "assert property (@(posedge clk) $onehot(count, clk));",
+            "$onehot(expr, clock) clock argument",
+        ),
+        (
+            "assert property (@(posedge clk) $sampled(req));",
+            "$sampled sampled-value",
+        ),
+        (
+            "assert property (@(posedge clk) $global_clock);",
+            "$global_clock",
+        ),
+        (
+            "assert property (@(posedge clk) $inferred_clock);",
+            "$inferred_clock",
+        ),
+        (
+            "assert property (@(posedge clk) $inferred_disable);",
+            "$inferred_disable",
+        ),
+        ("$asserton;", "$asserton assertion control"),
+        (
+            "assert property (@(posedge clk) $assertkill);",
+            "$assertkill assertion control",
+        ),
+        (
+            "assert property (@(posedge clk) $error);",
+            "$error action-block",
+        ),
+        // Boolean / arithmetic expression breadth.
+        (
+            "assert property (@(posedge clk) count & 1 == 1);",
+            "bitwise/reduction &",
+        ),
+        (
+            "assert property (@(posedge clk) count | 1 == 1);",
+            "bitwise/reduction |",
+        ),
+        (
+            "assert property (@(posedge clk) count ^ 1 == 1);",
+            "bitwise/reduction ^",
+        ),
+        (
+            "assert property (@(posedge clk) ~req);",
+            "bitwise ~ operator",
+        ),
+        (
+            "assert property (@(posedge clk) &count == 1);",
+            "bitwise/reduction &",
+        ),
+        (
+            "assert property (@(posedge clk) |count == 1);",
+            "bitwise/reduction |",
+        ),
+        (
+            "assert property (@(posedge clk) ^count == 1);",
+            "bitwise/reduction ^",
+        ),
+        (
+            "assert property (@(posedge clk) (count & 1) + 1 == 2);",
+            "bitwise/reduction &",
+        ),
+        (
+            "assert property (@(posedge clk) count << 1 == 2);",
+            "shift << operator",
+        ),
+        (
+            "assert property (@(posedge clk) count >> 1 == 2);",
+            "shift >> operator",
+        ),
+        (
+            "assert property (@(posedge clk) count <<< 1 == 2);",
+            "shift << operator",
+        ),
+        (
+            "assert property (@(posedge clk) (req ? grant : busy));",
+            "ternary ?: operator",
+        ),
+        (
+            "assert property (@(posedge clk) count == (req ? 1 : 2) + 1);",
+            "ternary ?: operator",
+        ),
+        (
+            "assert property (@(posedge clk) count inside {1, 2});",
+            "inside set-membership",
+        ),
+        (
+            "assert property (@(posedge clk) count === 1);",
+            "case equality ===",
+        ),
+        (
+            "assert property (@(posedge clk) count !== 1);",
+            "case inequality !==",
+        ),
+        (
+            "assert property (@(posedge clk) count ==? 1);",
+            "wildcard equality ==?",
+        ),
+        (
+            "assert property (@(posedge clk) count !=? 1);",
+            "wildcard inequality !=?",
+        ),
+        (
+            "assert property (@(posedge clk) {req, grant} == 1);",
+            "concatenation/replication/streaming",
+        ),
+        (
+            "assert property (@(posedge clk) {2{req}} == 1);",
+            "concatenation/replication/streaming",
+        ),
+        (
+            "assert property (@(posedge clk) count[7:0] == 1);",
+            "part select x[hi:lo]",
+        ),
+        (
+            "assert property (@(posedge clk) count[i +: 4] == 1);",
+            "indexed part select",
+        ),
+        (
+            "assert property (@(posedge clk) count[i -: 4] == 1);",
+            "indexed part select",
+        ),
+        (
+            "assert property (@(posedge clk) count[i] == 1);",
+            "variable/constant-expression index",
+        ),
+        (
+            "assert property (@(posedge clk) foo(req));",
+            "function call / property instance `foo(..)`",
+        ),
+        (
+            "assert property (@(posedge clk) foo(req) + 1 == 2);",
+            "function call `foo(..)` in a predicate",
+        ),
+        ("assert property (@(posedge clk) \"hi\");", "string literal"),
+        (
+            "assert property (@(posedge clk) count == 4'b1010);",
+            "sized based literal",
+        ),
+        (
+            "assert property (@(posedge clk) count == 'b1010);",
+            "based literal or cast",
+        ),
+    ];
+    let mut messages = BTreeSet::new();
+    for (src, needle) in cases {
+        let err = expand(&format!("{CENSUS}{src}")).expect_err(&format!("must refuse: {src}"));
+        assert!(
+            err.contains(needle),
+            "{src}\n  error: {err}\n  needle: {needle}"
+        );
+        assert!(
+            err.contains("outside the supported fragment") || err.contains("named refusal"),
+            "{src}: refusal must be named, got: {err}"
+        );
+        messages.insert(err);
+    }
+    // Distinctness mutation control: constructs must not
+    // collapse into one generic message. Spelling variants
+    // of one construct (local/int/var, .ended forms,
+    // bitwise positions) share a message by design.
+    assert!(
+        messages.len() >= 90,
+        "refusal messages collapsed: {} distinct for {} cases",
+        messages.len(),
+        cases.len()
+    );
+    println!(
+        "sva named refusals: {} constructs, {} distinct messages",
+        cases.len(),
+        messages.len()
+    );
+}
+
+#[test]
+fn sva_supported_near_misses_still_parse() {
+    // Differential positive controls: the supported
+    // spelling beside each refused construct.
+    let ok: &[&str] = &[
+        "assert property (@(posedge clk) req && grant);",
+        "assert property (@(posedge clk) req || grant);",
+        "assert property (@(posedge clk) !req);",
+        "assert property (@(posedge clk) req -> grant);",
+        "assert property (@(posedge clk) req |-> grant);",
+        "assert property (@(posedge clk) req |=> grant);",
+        "assert property (@(posedge clk) req ##1 grant);",
+        "assert property (@(posedge clk) req ##[1:4] grant);",
+        "assert property (@(posedge clk) req[*2]);",
+        "assert property (@(posedge clk) req[->2]);",
+        "assert property (@(posedge clk) req[->2:$]);",
+        "assert property (@(posedge clk) $past(req) |-> grant);",
+        "assert property (@(posedge clk) $rose(req) |-> grant);",
+        "assert property (@(posedge clk) $stable(count));",
+        "assert property (@(posedge clk) $onehot(count));",
+        "assert property (@(posedge clk) $countones(count) <= 1);",
+        "assert property (@(posedge clk) count[3] == 1);",
+        "assert property (@(posedge clk) count == 4);",
+        "assert property (@(posedge clk) count + 1 == 2);",
+        "assert property (@(posedge clk) x != 0 && count / x == 3);",
+        "assert property (@(posedge clk) count != 1 && count <= 4);",
+        "assert property (@(posedge clk) always s_eventually grant);",
+        "assert property (@(posedge clk) busy s_until done);",
+        "assert property (@(posedge clk) busy until done);",
+        "assert property (@(posedge clk) busy throughout grant[*2]);",
+        "assert property (@(posedge clk) req[*2] intersect grant[*2]);",
+        "assert property (@(posedge clk) req within grant[*4]);",
+        "cover property (@(posedge clk) first_match(req ##[0:2] grant));",
+        "sequence handshake; req ##1 grant; endsequence \
+         cover property (@(posedge clk) handshake.triggered);",
+        "assert property (@(posedge clk) (req).triggered |-> grant);",
+        "p1: assert property (@(posedge clk) req |-> grant);",
+        "weak: assert property (@(posedge clk) busy until done);",
+        "assume property (@(posedge clk) always !reset);",
+        "spec room(x) = x > 0; \
+         assert property (@(posedge clk) room(count));",
+        "assert property (@(posedge clk) forall(k, 0..2, count > k));",
+    ];
+    for src in ok {
+        expand(&format!("{CENSUS}{src}"))
+            .unwrap_or_else(|e| panic!("supported form refused: {src}: {e}"));
+    }
+    // A census leaf shadows the keyword table.
+    expand(
+        "census(eventually, and, req); \
+         assert property (@(posedge clk) eventually |-> req); \
+         assert property (@(posedge clk) and |-> req);",
+    )
+    .expect("census leaf named like a keyword still parses");
+    println!("sva supported near-misses: {} parse", ok.len());
+}

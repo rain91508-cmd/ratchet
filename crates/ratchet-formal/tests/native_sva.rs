@@ -102,8 +102,9 @@ fn native_sva_emission_text_and_refusals() {
     assert!(out.sv.contains("cycle_count < 32'd1"), "{}", out.sv);
     assert_eq!(out.past, 1);
 
-    // DisableIf spells (c or p), never disable iff (c):
-    // evaluator aborts only at the attempt cycle.
+    // DisableIf spells the actual SVA disable iff,
+    // merged with the rst guard: async abort at any
+    // attempt cycle through the deciding cycle.
     let p = named(
         PropKind::Assert,
         "p_disable",
@@ -113,8 +114,12 @@ fn native_sva_emission_text_and_refusals() {
         ),
     );
     let out = emit_native_sva("chk", &p, &binds).unwrap();
-    assert!(out.property.contains("|->"), "{}", out.property);
-    assert!(!out.sv.contains("disable iff (rst || (leaf_c"), "{}", out.sv);
+    assert!(out.property.contains("##2"), "{}", out.property);
+    assert!(
+        out.sv.contains("disable iff (rst || (") && out.sv.contains("leaf_c"),
+        "{}",
+        out.sv
+    );
 
     // Refusals by name.
     let nested = named(
@@ -323,12 +328,13 @@ fn native_sva_monitor_differential() {
             ],
         },
         Case {
-            // DisableIf aborts only at the attempt cycle:
-            // c rising mid-attempt (cycle 1) does not save
-            // attempt 0, whose b at cycle 2 is low.
+            // DisableIf async abort: c rising mid-attempt
+            // (cycle 1) aborts attempt 0, whose b at
+            // cycle 2 is low -- no failure there (old
+            // attempt-cycle implication failed at 2).
             named: named(
                 PropKind::Assert,
-                "disable_attempt_only",
+                "disable_mid_attempt",
                 Prop::DisableIf(
                     Box::new(leaf("c")),
                     Box::new(Prop::Delay(2, Box::new(leaf("b")))),
@@ -341,6 +347,28 @@ fn native_sva_monitor_differential() {
                 [0, 1, 0, 0],
                 [0, 1, 0, 0],
                 [0, 0, 0, 0],
+            ],
+        },
+        Case {
+            // Cover disable: attempt 0 would hit at
+            // cycle 2 but c at cycle 1 aborts it (no
+            // hit; old cover `(c or p)` hit on c).
+            // Attempts 2 and 3 hit at cycles 4 and 5.
+            named: named(
+                PropKind::Cover,
+                "cover_disable",
+                Prop::DisableIf(
+                    Box::new(leaf("c")),
+                    Box::new(Prop::Delay(2, Box::new(leaf("b")))),
+                ),
+            ),
+            rows: vec![
+                [0, 0, 0, 0],
+                [0, 0, 1, 0],
+                [0, 1, 0, 0],
+                [0, 0, 0, 0],
+                [0, 1, 0, 0],
+                [0, 1, 0, 0],
             ],
         },
         Case {
@@ -628,7 +656,7 @@ fn native_sva_monitor_differential() {
     // Planted exact cycles: overlap attempt 0 decides at
     // cycle 1; arithmetic attempt 1 decides at cycle 1.
     assert!(sva_fail[0].contains(&1), "overlap planted fail cycle: {:?}", sva_fail[0]);
-    assert!(sva_fail[7].contains(&1), "arith planted fail cycle: {:?}", sva_fail[7]);
+    assert!(sva_fail[8].contains(&1), "arith planted fail cycle: {:?}", sva_fail[8]);
 }
 
 /// Generated-SV integration: BypassQueueCL emission with

@@ -83,7 +83,7 @@ fn tail_evaluator_exact_semantics() {
     assert_eq!(leaf("count").eval(&rows, 1), Some(true));
     assert_eq!(Prop::isunknown("count").eval(&rows, 1), Some(false));
 
-    // triggered(goto a[->2:4]): match ends at 3 (starts
+    // triggered(goto a[->2 within 4]): match ends at 3 (starts
     // 0,1), 6 (starts 2,3), 7 (starts 4,5,6). Attempts
     // 0..2 undecided (pre-trace starts, window 4); the
     // match ending at 3 decides cycle 3 true anyway.
@@ -114,7 +114,7 @@ fn tail_evaluator_exact_semantics() {
     assert_eq!(goto.eval(&rows, 4), Some(true));
     assert_eq!(trig_goto.eval(&rows, 4), Some(false));
 
-    // Non-consecutive end set is wider: a[=2:4] from
+    // Non-consecutive end set is wider: a[=2 within 4] from
     // start 0 may end at 4 (after the 2nd a at 3, before
     // the 3rd at 6), so .triggered fires at 4 where the
     // goto form does not. Mutation control for
@@ -209,7 +209,7 @@ fn tail_surfaces_and_refusals() {
         census(a, b, count);
         sequence handshake; a ##2 b; endsequence
         h: cover property (@(posedge clk) handshake.triggered);
-        g: assert property (@(posedge clk) a[->2:4].triggered |-> b);
+        g: assert property (@(posedge clk) a[->2 within 4].triggered |-> b);
         p: assert property (@(posedge clk) (a ##1 b).triggered);
         u: assert property (@(posedge clk) !$isunknown(count));
         f: cover property (@(posedge clk) first_match(##[0:4] a).triggered);
@@ -309,7 +309,7 @@ fn tail_smt_differential_and_refusals() {
             vec![],
             true,
         ),
-        // triggered(goto a[->2:4]) at t=4: a at 2 and 4
+        // triggered(goto a[->2 within 4]) at t=4: a at 2 and 4
         // ends a match at 4 (starts 0 and 2).
         (
             Prop::triggered(Prop::Goto(Box::new(leaf("a")), 2, 4)),

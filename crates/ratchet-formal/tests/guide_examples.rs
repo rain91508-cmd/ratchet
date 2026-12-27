@@ -21,9 +21,11 @@ fn guide_sva_and_ltl_examples() {
         weak: assert property (@(posedge clk) busy until done);
         g2: assert property (@(posedge clk) grant[->2:4]);
         g3: assert property (@(posedge clk) req |-> grant[->2]);
-        th: assert property (@(posedge clk) busy throughout grant[->2:4]);
+        th: assert property (@(posedge clk) busy throughout grant[->2 within 4]);
+        resp2: assert property (@(posedge clk) disable iff (reset) req |-> ##[1:4] grant);
     };
-    assert_eq!(props.len(), 9);
+    assert_eq!(props.len(), 10);
+    assert!(props[9].prop.contains_disable());
     assert!(props[2].prop.is_liveness());
     assert!(props[7].prop.is_liveness(), "unbounded goto is liveness");
 }
@@ -46,7 +48,7 @@ fn guide_tail_examples() {
         sequence handshake; req ##1 grant; endsequence
         done: cover property (@(posedge clk) handshake.triggered);
         known: assert property (@(posedge clk) !$isunknown(count));
-        arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+        arb2: assert property (@(posedge clk) grant[->2 within 4].triggered |-> busy);
     };
     assert_eq!(tail.len(), 3);
 }

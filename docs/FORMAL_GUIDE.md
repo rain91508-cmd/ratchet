@@ -42,9 +42,14 @@ skip-with-lines; `RATCHET_FORMAL_REQUIRE_SOLVERS=1` (or
 
 ## SVA properties (`sva!`)
 
-Primary surface is near-verbatim SVA. Leaves are census
-names, validated against the encoded component; unknown or
-out-of-fragment leaves refuse by name.
+Primary surface is near-verbatim SVA for the single-clock
+concurrent fragment — not IEEE 1800 syntax-equivalent
+(2026-12-27 syntax audit). Leaves are census names,
+validated against the encoded component; unknown or
+out-of-fragment leaves refuse by name, and every IEEE
+construct outside the fragment refuses naming the
+construct and the supported alternative (catalogue
+below; differential table `tests/sva_refusals.rs`).
 
 ```rust
 let props = ratchet::sva! {
@@ -57,7 +62,8 @@ let props = ratchet::sva! {
     weak: assert property (@(posedge clk) busy until done);
     g2: assert property (@(posedge clk) grant[->2:4]);
     g3: assert property (@(posedge clk) req |-> grant[->2]);
-    th: assert property (@(posedge clk) busy throughout grant[->2:4]);
+    th: assert property (@(posedge clk) busy throughout grant[->2 within 4]);
+    resp2: assert property (@(posedge clk) disable iff (reset) req |-> ##[1:4] grant);
 };
 ```
 
@@ -95,13 +101,15 @@ let sys = ratchet::sva! {
     arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
 };
 ```
-SVA breadth (bounded): goto `a[->2:4]` (match ends at the
-2nd `a` within 4 cycles), non-consecutive `a[=2:4]` (may
-end after the 2nd `a`, before a 3rd), `seq intersect seq`
+SVA breadth (bounded): cycle-bounded goto
+`a[->2 within 4]` (match ends at the 2nd `a` within 4
+cycles; Ratchet spelling), non-consecutive
+`a[=2 within 4]` (may end after the 2nd `a`, before a
+3rd), `seq intersect seq`
 (common match end), `e throughout seq` (`e` on every match
 cycle), `inner within outer`, `first_match(seq)` (earliest
-end only). Combinators: `goto(p, n, bound)`,
-`nonconsecutive(p, n, bound)`, `intersect(a, b)`,
+end only). Combinators: `goto(p, n, bound)` / `goto_within(p, n, bound)`,
+`nonconsecutive(p, n, bound)` / `nonconsecutive_within(p, n, bound)`, `intersect(a, b)`,
 `throughout(e, seq)`, `within(a, b)`, `first_match(seq)`.
 Count 0, bound > 64, liveness/property-form sequence
 operands, and temporal `throughout` expressions refuse by
@@ -111,6 +119,20 @@ expands bounded breadth to the deciding-cycle `$past`
 formula (variable-length `intersect`, needed to cap a
 goto end idiomatically, is Verilator-unsupported,
 checked), truth-exact at attempt+window.
+
+IEEE occurrence-range goto `a[->2:4]` (combinator
+`goto_range(p, lo, hi)`) ends at the 2nd, 3rd, or 4th
+`a` whenever they come; non-consecutive `a[=2:4]`
+(`nonconsecutive_range(p, lo, hi)`) may end on any cycle
+whose `a` count so far is 2..=4. The colon form is the
+IEEE count range, never a cycle bound (the cycle-bounded
+form spells `[->n within bound]`, above). Ranges are
+liveness like unbounded goto: three-valued evaluator,
+monitor RTL / SMT refuse by name, native SVA spells
+`[->lo:hi]` / `[=lo:hi]` natively over a boolean
+operand, ranking discharge via `prove_goto_ranked` at
+count `lo`. Empty range, lo 0, and hi > 64 refuse by
+name.
 
 Unbounded goto `a[->2]` / `a[->2:$]` (combinator
 `goto_unbounded(p, n)`) is liveness: the match ends at
@@ -125,9 +147,9 @@ pending attempt does not fail at `$finish` — an SVA
 sequence property is weak, matching the evaluator,
 while the ranking discharge proves the match ends).
 Unbounded non-consecutive `[=n]`/`[=n:$]` still refuses
-by name naming the bounded spelling, as do
+by name naming the range spelling, as do
 `intersect`/`throughout`/`within`/`first_match`/
-`.triggered` over an unbounded-goto operand (they need
+`.triggered` over an unbounded/range operand (they need
 a bounded match end).
 
 SVA tail: `$isunknown(x)` (any bit X/Z, IEEE 1800) and
@@ -143,7 +165,7 @@ those routes; monitor RTL and native SVA spell
 witness X). Combinator `isunknown(x)`; non-leaf
 arguments refuse by name. `.triggered` spellings:
 `handshake.triggered` (named sequence), `(a ##1
-b).triggered`, `a[->2:4].triggered`,
+b).triggered`, `a[->2 within 4].triggered`,
 `first_match(seq).triggered`, combinator
 `triggered(seq)`. Attempts before cycle `window(seq)`
 are undecided (pre-trace match starts may end there);
@@ -162,17 +184,79 @@ let tail = ratchet::sva! {
     sequence handshake; req ##1 grant; endsequence
     done: cover property (@(posedge clk) handshake.triggered);
     known: assert property (@(posedge clk) !$isunknown(count));
-    arb2: assert property (@(posedge clk) grant[->2:4].triggered |-> busy);
+    arb2: assert property (@(posedge clk) grant[->2 within 4].triggered |-> busy);
 };
 ```
+
+Named-refusal catalogue (outside the fragment, refused
+by name at macro time, never silently dropped):
+statement forms — `restrict property`, `cover sequence`,
+immediate/deferred (`#0`/`final`) assertions, action
+blocks (`else $error`), `expect`, `property` declarations
+and ports, sequence ports/instances with actuals, local
+variables, match items `(seq, x = expr)`, `let`,
+`checker`, `default clocking`/`default disable iff`,
+`bind` in the surface, `$asserton`-family control tasks;
+clocking — omitted/default clock, non-`@(posedge clk)`
+edges, nested/multi-clock events, sequence event
+control `@(seq)`; sequence operators — `##[*]`/`##[+]`/
+`##[m:$]`, `[*0]`/`[+]`/`[*+]`/`[*m:n]`/`[*m:$]`,
+unbounded `[=n]`/`[=n:$]`, sequence `and`/`or`,
+`.matched`/`.ended`, constant-expression/parameter
+delay and repetition bounds (integer literals only);
+property operators — `not`/`and`/`or`/`implies`/`iff`
+(use `!`/`&&`/`||`/`->`), property `if`/`case`,
+followed-by `#-#`/`#=#`, `nexttime`/`s_nexttime`,
+ranged `always [m:n]`/`s_eventually [m:n]`, weak
+`eventually`, `s_always`, `until_with`/`s_until_with`,
+abort family `accept_on`/`reject_on`/`sync_*`,
+`strong(seq)`/`weak(seq)`, nested `disable iff`;
+system functions — `$past(expr, n, enable, clock)`
+arguments, sampled-value clock arguments, `$sampled`,
+`$global_clock`, `$inferred_clock`/`$inferred_disable`,
+unknown `$name` functions/tasks; expression breadth —
+bitwise/reduction `& | ^ ~`, shifts, ternary `?:`,
+`inside {}`, case/wildcard equality `=== !== ==? !=?`,
+concatenation/replication/streaming `{..}`, part and
+indexed part selects, variable/constant-expression
+indices, function calls (in-block `spec` calls only),
+string and sized based literals. `x[3]` is the const
+family index, not an IEEE bit select. Cast and
+unsized-literal spellings that do not tokenize as Rust
+macro input (`int'(x)`, `'0`) fail at Rust lexing before
+the macro runs; spellings that reach the macro
+(`4'b1010`, `'b1010`) refuse by name. A census leaf
+named like a keyword (`eventually`, `and`) shadows the
+refusal table and still parses as a leaf.
+
+`disable iff (c) p` (combinator `disable_if(c, p)`) is
+true asynchronous abort, IEEE 1800 semantics: if the
+boolean condition `c` holds at any cycle from the attempt
+start through the cycle `p` decides (inclusive), the
+attempt is aborted — evaluator undecided (never a pass,
+never a cover hit), SMT/monitor neither bad nor hit,
+native SVA spells the actual `disable iff`. A disable
+after `p` has decided does not retroactively abort it.
+The condition must be a boolean (window-0) expression; a
+temporal/liveness/nested-disable condition refuses by
+name. SMT `compile_at` is the not-false form (aborted
+attempts do not fail assert/assume); `compile_hit_at` is
+the decided-true cover-hit form. Native route boundaries,
+named: nested disable refuses (IEEE disable is a
+property_spec form; evaluator/SMT/monitor support the
+nested combinator), and a disable over a deciding-cycle
+expansion body (bounded until with boolean sides, bounded
+goto/non-consecutive/intersect/throughout/within/
+first_match) refuses because that SVA attempt stays
+pending until attempt+window — monitor/SMT/evaluator are
+exact for those bodies. SMT/monitor disable expansion
+caps the body window at 128, named; evaluator/native
+have no cap.
 
 Emission routes: monitor RTL (portable, yosys/SymbiYosys
 form, differentially gated) and native SVA checker modules
 + `bind` (preferred external-tool form, opt-in, DUT text
-byte-identical prefix; Verilator-differential). Exact attempt
-semantics are spelled where SVA differs (e.g. `disable_if`
-as implication, since SVA `disable iff` aborts at any attempt
-cycle).
+byte-identical prefix; Verilator-differential).
 
 ## Full LTL (liveness)
 
