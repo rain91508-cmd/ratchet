@@ -126,6 +126,37 @@
 //! `iff(a, b)`, `pif(c, p, q)`, `nexttime(n, p)`,
 //! `s_nexttime(n, p)`, `until_with(a, b)`,
 //! `s_until_with(a, b)`; case is sva!-surface + AST.
+//! Abort / strength / ranged (2026-12-27 syntax audit):
+//! `accept_on (c) p` / `reject_on (c) p` /
+//! `sync_accept_on (c) p` / `sync_reject_on (c) p` --
+//! abort with a pass (accept) or fail (reject) verdict
+//! if the boolean condition holds at any cycle from the
+//! attempt start through p's deciding cycle inclusive
+//! (abort wins at the deciding cycle; after the decision
+//! it does not retroactively change the verdict --
+//! checked under Verilator 5.055). Async vs sync differ
+//! only between ticks, which the cycle-row model does
+//! not carry (named boundary): both evaluate c on cycle
+//! rows here, native SVA spells the distinct forms for
+//! tools that see asynchronous signals. `strong(seq)` /
+//! `weak(seq)`: the sequence must match; at trace end an
+//! unmatched strong fails and an unmatched weak passes
+//! (a decided no-match fails both). Ranged
+//! `always [m:n] p` (weak) / `s_always [m:n] p`
+//! (strong: the n-th tick must exist), `always [m:$] p`,
+//! `eventually [m:n] p` (weak: passes if time ends
+//! first) / `s_eventually [m:n] p` /
+//! `s_eventually [m:$] p`. IEEE-illegal ranges refuse by
+//! name: `s_always [m:$]` and `eventually [m:$]` (weak
+//! eventually must be bounded; checked under Verilator,
+//! IEEE 1800 16.12.11/16.12.13). Bounded ranged forms
+//! have a finite window (SMT/monitor exact, weak/strong
+//! agree inside the unroll); unbounded ranged and
+//! liveness operands are liveness (monitor/SMT refuse
+//! by name, native spells them; Verilator 5.055 rejects
+//! `strong(...)` and `eventually [..]` /
+//! `s_eventually [..]`, checked, so those native texts
+//! are for external formal tools).
 //! Statement forms (2026-12-27 syntax audit):
 //! `restrict property` (formal-only assume: ignored in
 //! simulation evaluation, legality constraint in SMT /
@@ -169,8 +200,26 @@
 //! native are exact at the bound width -- the same shape
 //! as the `$isunknown` boundary. A signed sized literal
 //! compared against a leaf-width-dependent side is
-//! likewise evaluator-undecided. Concatenation, `inside`,
-//! and case/wildcard equality stay refused by name.
+//! likewise evaluator-undecided. Concatenation
+//! `{a, b}` / replication `{n{a}}` (2026-12-27) is a
+//! width-carrying form: operand widths sum, an unsized
+//! constant operand refuses by name (IEEE), streaming
+//! `{>>{..}}` refuses by name; the evaluator is exact
+//! when every operand width is static (sized literal /
+//! select / cast / nested concat) and undecided for a
+//! bare-leaf operand (trace rows carry no leaf width),
+//! while SMT/monitor/native are exact at the bound
+//! width. `x inside {v, [lo:hi]}` desugars to the
+//! equality/range disjunction (native emission spells
+//! the expansion). Case equality `===`/`!==` is
+//! `==`/`!=` in this 2-state model (named boundary,
+//! like `$isunknown`); wildcard equality `==?`/`!=?`
+//! takes a pattern literal with x/z/? digits and
+//! desugars to the masked comparison (a known pattern
+//! MSB also pins the bits above the pattern width to
+//! zero; a wildcard MSB leaves them free). A pattern
+//! literal outside `==?`/`!=?`/`inside` refuses by
+//! name.
 //! Refused loudly: unknown combinators and
 //! out-of-fragment operands are parse errors / named
 //! refusals, never dropped.
@@ -233,6 +282,11 @@ pub enum PropExpr {
     /// cycles later; the sva! surface spells the
     /// capture, never this node directly.
     Past(Box<PropExpr>, u32),
+    /// Concatenation `{a, b, ..}` (replication
+    /// `{n{a}}` expands to n copies at parse): operand
+    /// widths sum; each operand contributes its low
+    /// width bits, first operand most significant.
+    Concat(Vec<PropExpr>),
 }
 
 impl PropExpr {
@@ -259,6 +313,11 @@ impl PropExpr {
                 out.insert(name.clone());
             }
             PropExpr::Past(e, _) => e.leaves(out),
+            PropExpr::Concat(v) => {
+                for e in v {
+                    e.leaves(out);
+                }
+            }
             PropExpr::Bin(_, a, b) => {
                 a.leaves(out);
                 b.leaves(out);
@@ -279,6 +338,52 @@ impl PropExpr {
                     masked
                 }
             }
+        }
+    }
+    /// Width known without a census binding (sized
+    /// literal, select, cast, nested concat, and the
+    /// fixed-width forms over them). A bare leaf and an
+    /// unsized constant have no static width.
+    pub fn static_width(&self) -> Option<u32> {
+        match self {
+            PropExpr::SizedConst(_, w, _) => Some(*w),
+            PropExpr::Select(_, _, w) => Some(*w),
+            PropExpr::Typed(_, _, w) => Some(*w),
+            PropExpr::CountOnes(_) => Some(32),
+            PropExpr::Reduce(..) => Some(1),
+            PropExpr::Concat(v) => {
+                let mut total = 0u32;
+                for e in v {
+                    total = total.checked_add(e.static_width()?)?;
+                }
+                Some(total)
+            }
+            PropExpr::Neg(e) | PropExpr::BitNot(e) | PropExpr::Past(e, _) => {
+                e.static_width()
+            }
+            PropExpr::Ternary(_, a, b) => {
+                if matches!(&**a, PropExpr::Const(0 | 1))
+                    && matches!(&**b, PropExpr::Const(0 | 1))
+                {
+                    return Some(1);
+                }
+                match (a.static_width(), b.static_width()) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) if sv_const_fold(b).is_some() => Some(x),
+                    (None, Some(y)) if sv_const_fold(a).is_some() => Some(y),
+                    _ => None,
+                }
+            }
+            PropExpr::Bin(op, a, b) => match *op {
+                "<<" | ">>" | ">>>" => a.static_width(),
+                _ => match (a.static_width(), b.static_width()) {
+                    (Some(x), Some(y)) => Some(x.max(y)),
+                    (Some(x), None) if sv_const_fold(b).is_some() => Some(x),
+                    (None, Some(y)) if sv_const_fold(a).is_some() => Some(y),
+                    _ => None,
+                },
+            },
+            PropExpr::Leaf(_) | PropExpr::Const(_) => None,
         }
     }
     /// Concrete evaluation; None on division by zero (the
@@ -379,6 +484,26 @@ impl PropExpr {
             // History needs the trace; eval_hist handles
             // it. A bare row has no past: undecided.
             PropExpr::Past(_, _) => None,
+            PropExpr::Concat(v) => {
+                // Exact only when every operand width is
+                // static; a bare-leaf operand's width is
+                // bound-route knowledge (module doc).
+                let mut acc: u128 = 0;
+                for e in v {
+                    let w = e.static_width()?;
+                    if w == 0 || w > 128 {
+                        return None;
+                    }
+                    let x = e.eval(row, Some((false, w)))? as u128;
+                    let mask = if w >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << w) - 1
+                    };
+                    acc = (acc << w) | (x & mask);
+                }
+                Some(Self::wrap(acc as i128, ctx))
+            }
             PropExpr::Bin(op, a, b) => {
                 // (~x & const) is exact without the leaf
                 // width: the mask bounds the result bits.
@@ -606,6 +731,23 @@ impl PropExpr {
                 };
                 Some(Self::wrap((shifted & mask) as i128, ctx))
             }
+            PropExpr::Concat(v) => {
+                let mut acc: u128 = 0;
+                for e in v {
+                    let w = e.static_width()?;
+                    if w == 0 || w > 128 {
+                        return None;
+                    }
+                    let x = e.eval_hist(rows, t, Some((false, w)))? as u128;
+                    let mask = if w >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << w) - 1
+                    };
+                    acc = (acc << w) | (x & mask);
+                }
+                Some(Self::wrap(acc as i128, ctx))
+            }
             _ => self.eval(rows.get(t)?, ctx),
         }
     }
@@ -623,6 +765,9 @@ impl PropExpr {
             }
             PropExpr::Select(base, lo, _) => {
                 base.past_depth().max(lo.past_depth())
+            }
+            PropExpr::Concat(v) => {
+                v.iter().map(|e| e.past_depth()).max().unwrap_or(0)
             }
             _ => 0,
         }
@@ -675,6 +820,35 @@ impl SysFn {
     }
 }
 
+/// Abort operator kind (IEEE 1800 16.12.14):
+/// `accept_on` / `sync_accept_on` abort with a pass
+/// verdict, `reject_on` / `sync_reject_on` with a fail
+/// verdict. Async vs sync differ only between ticks
+/// (named boundary in the module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbortKind {
+    AcceptOn,
+    RejectOn,
+    SyncAcceptOn,
+    SyncRejectOn,
+}
+
+impl AbortKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AbortKind::AcceptOn => "accept_on",
+            AbortKind::RejectOn => "reject_on",
+            AbortKind::SyncAcceptOn => "sync_accept_on",
+            AbortKind::SyncRejectOn => "sync_reject_on",
+        }
+    }
+    /// Verdict an abort produces: accept passes,
+    /// reject fails.
+    pub fn verdict(&self) -> bool {
+        matches!(self, AbortKind::AcceptOn | AbortKind::SyncAcceptOn)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prop {
     /// Leaf comparison: leaf <op> const, op in ==,!=,<,<=,>,>=;
@@ -702,6 +876,23 @@ pub enum Prop {
     /// a |=> b : a at t implies b at t+1.
     NonOverlap(Box<Prop>, Box<Prop>),
     DisableIf(Box<Prop>, Box<Prop>),
+    /// Abort family: `accept_on (c) p` etc. (see
+    /// `AbortKind`); c is a boolean (window-0) condition.
+    Abort(AbortKind, Box<Prop>, Box<Prop>),
+    /// `strong(seq)` (true) / `weak(seq)` (false): the
+    /// sequence must match; unmatched at trace end,
+    /// strong fails and weak passes.
+    SeqStrength(bool, Box<Prop>),
+    /// Ranged always: `always [m:n] p` (strong=false),
+    /// `s_always [m:n] p` (strong=true), `always [m:$] p`
+    /// (n=None, weak only -- `s_always [m:$]` is
+    /// IEEE-illegal and refuses by name in breadth_error).
+    RangedAlways(u32, Option<u32>, bool, Box<Prop>),
+    /// Ranged eventually: `eventually [m:n] p`
+    /// (strong=false, weak), `s_eventually [m:n] p`,
+    /// `s_eventually [m:$] p` (n=None, strong only --
+    /// `eventually [m:$]` is IEEE-illegal).
+    RangedEventually(u32, Option<u32>, bool, Box<Prop>),
     Always(Box<Prop>),
     /// Full LTL: F p, strong (p must occur). SVA
     /// `s_eventually p`.
@@ -882,6 +1073,34 @@ impl Prop {
     pub fn s_until_with(a: Prop, b: Prop) -> Prop {
         Prop::StrongUntilWith(Box::new(a), Box::new(b))
     }
+    pub fn accept_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::AcceptOn, Box::new(c), Box::new(p))
+    }
+    pub fn reject_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::RejectOn, Box::new(c), Box::new(p))
+    }
+    pub fn sync_accept_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::SyncAcceptOn, Box::new(c), Box::new(p))
+    }
+    pub fn sync_reject_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::SyncRejectOn, Box::new(c), Box::new(p))
+    }
+    pub fn strong_seq(seq: Prop) -> Prop {
+        Prop::SeqStrength(true, Box::new(seq))
+    }
+    pub fn weak_seq(seq: Prop) -> Prop {
+        Prop::SeqStrength(false, Box::new(seq))
+    }
+    /// `always [m:n] p` (weak) / `s_always [m:n] p`
+    /// (strong=true).
+    pub fn ranged_always(m: u32, n: u32, strong: bool, p: Prop) -> Prop {
+        Prop::RangedAlways(m, Some(n), strong, Box::new(p))
+    }
+    /// `eventually [m:n] p` (weak) /
+    /// `s_eventually [m:n] p` (strong=true).
+    pub fn ranged_eventually(m: u32, n: u32, strong: bool, p: Prop) -> Prop {
+        Prop::RangedEventually(m, Some(n), strong, Box::new(p))
+    }
     pub fn cmp(name: &str, op: &'static str, value: i128) -> Prop {
         Prop::Leaf {
             name: name.into(),
@@ -919,6 +1138,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
             Prop::Until(a, b, _)
@@ -931,6 +1153,7 @@ impl Prop {
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1015,6 +1238,13 @@ impl Prop {
                 }
             }
             Prop::DisableIf(c, p) => Some(c.window()?.max(p.window()?)),
+            Prop::Abort(_, c, p) => Some(c.window()?.max(p.window()?)),
+            Prop::SeqStrength(_, p) => p.window(),
+            Prop::RangedAlways(m, n, _, p)
+            | Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => p.window().map(|w| w + (*n).max(*m)),
+                None => None,
+            },
             Prop::Always(_)
             | Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
@@ -1389,6 +1619,78 @@ impl Prop {
             | Prop::StrongEventually(p)
             | Prop::StrongAlways(p) => p.breadth_error(),
             Prop::And(v) | Prop::Or(v) => v.iter().find_map(|p| p.breadth_error()),
+            Prop::Abort(kind, c, p) => {
+                if c.window() != Some(0)
+                    || c.is_liveness()
+                    || c.contains_disable()
+                    || c.contains_always()
+                {
+                    return Some(format!(
+                        "{} condition is not a boolean expression (named refusal; temporal/liveness/disable condition has no abort meaning)",
+                        kind.name()
+                    ));
+                }
+                if !matches!(p.as_ref(), Prop::Always(_)) && p.contains_always() {
+                    return Some(format!(
+                        "{} over nested always (named refusal; only a top-level always unwraps per attempt)",
+                        kind.name()
+                    ));
+                }
+                c.breadth_error().or_else(|| p.breadth_error())
+            }
+            Prop::SeqStrength(strong, seq) => {
+                let name = if *strong { "strong" } else { "weak" };
+                if !seq_ok(seq) {
+                    return Some(format!(
+                        "{name}(sequence) operand is not a sequence (named refusal; {name} takes a sequence expression, not a property form)"
+                    ));
+                }
+                seq.breadth_error()
+            }
+            Prop::RangedAlways(m, n, strong, p)
+            | Prop::RangedEventually(m, n, strong, p) => {
+                let always = matches!(self, Prop::RangedAlways(..));
+                let name = match (always, *strong) {
+                    (true, true) => "s_always",
+                    (true, false) => "always",
+                    (false, true) => "s_eventually",
+                    (false, false) => "eventually",
+                };
+                match n {
+                    Some(n) => {
+                        if n < m {
+                            return Some(format!(
+                                "{name} [{m}:{n}] empty range (named refusal; m <= n)"
+                            ));
+                        }
+                        if *n > 128 {
+                            return Some(format!(
+                                "{name} [{m}:{n}] range end exceeds the named expansion cap 128 (refused by name)"
+                            ));
+                        }
+                    }
+                    None => {
+                        if always && *strong {
+                            return Some(
+                                "s_always [m:$] unbounded strong always (named refusal; IEEE 1800 16.12.11 requires a bounded range for s_always -- spell always [m:$] or always)"
+                                    .into(),
+                            );
+                        }
+                        if !always && !*strong {
+                            return Some(
+                                "eventually [m:$] unbounded weak eventually (named refusal; IEEE 1800 16.12.13 requires a bounded range for weak eventually -- spell s_eventually [m:$] or eventually [m:n])"
+                                    .into(),
+                            );
+                        }
+                        if *m > 128 {
+                            return Some(format!(
+                                "{name} [{m}:$] range start exceeds the named expansion cap 128 (refused by name)"
+                            ));
+                        }
+                    }
+                }
+                p.breadth_error()
+            }
             Prop::DisableIf(c, p) => {
                 if c.window() != Some(0)
                     || c.is_liveness()
@@ -1464,6 +1766,7 @@ impl Prop {
                         PropExpr::Select(base, lo, _) => {
                             has_div(base) || has_div(lo)
                         }
+                        PropExpr::Concat(v) => v.iter().any(has_div),
                         _ => false,
                     }
                 }
@@ -1522,6 +1825,33 @@ impl Prop {
                         PropExpr::Bin(_, a, b) => {
                             expr_error(a).or_else(|| expr_error(b))
                         }
+                        PropExpr::Concat(v) => {
+                            if v.is_empty() {
+                                return Some(
+                                    "empty concatenation {} (named refusal)"
+                                        .into(),
+                                );
+                            }
+                            if let Some(w) = e.static_width() {
+                                if w > 128 {
+                                    return Some(format!(
+                                        "concatenation width {w} exceeds 128 (named refusal)"
+                                    ));
+                                }
+                            }
+                            for operand in v {
+                                if matches!(operand, PropExpr::Const(_)) {
+                                    return Some(
+                                        "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal; named refusal)"
+                                            .into(),
+                                    );
+                                }
+                                if let Some(err) = expr_error(operand) {
+                                    return Some(err);
+                                }
+                            }
+                            None
+                        }
                         PropExpr::Neg(x)
                         | PropExpr::Typed(x, ..)
                         | PropExpr::BitNot(x)
@@ -1553,7 +1883,9 @@ impl Prop {
             | Prop::GotoUnbounded(..)
             | Prop::NonConsecutiveUnbounded(..)
             | Prop::Repeat(_, _, None)
-            | Prop::Concat(_, _, None, _) => true,
+            | Prop::Concat(_, _, None, _)
+            | Prop::RangedAlways(_, None, ..)
+            | Prop::RangedEventually(_, None, ..) => true,
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
             | Prop::Next(p)
@@ -1567,6 +1899,9 @@ impl Prop {
             | Prop::Repeat(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.is_liveness(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
             Prop::Until(a, b, _)
@@ -1575,6 +1910,7 @@ impl Prop {
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1617,6 +1953,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_disable(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_disable()),
             Prop::Until(a, b, _)
@@ -1628,6 +1967,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1642,6 +1982,63 @@ impl Prop {
             Prop::Case(_, items, default) => {
                 items.iter().any(|(_, p)| p.contains_disable())
                     || default.as_ref().is_some_and(|q| q.contains_disable())
+            }
+        }
+    }
+
+    /// True when the property contains an abort operator
+    /// (`accept_on` family) anywhere.
+    pub fn contains_abort(&self) -> bool {
+        match self {
+            Prop::Abort(..) => true,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
+            | Prop::Repeat(p, ..)
+            | Prop::NonConsecutiveUnbounded(p, ..)
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
+            | Prop::NextTime(_, _, p) => p.contains_abort(),
+            Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_abort()),
+            Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::SeqAnd(a, b)
+            | Prop::SeqOr(a, b)
+            | Prop::Within(a, b) => a.contains_abort() || b.contains_abort(),
+            Prop::Concat(a, _, _, b) => a.contains_abort() || b.contains_abort(),
+            Prop::If(c, p, q) => {
+                c.contains_abort()
+                    || p.contains_abort()
+                    || q.as_ref().is_some_and(|q| q.contains_abort())
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| p.contains_abort())
+                    || default.as_ref().is_some_and(|q| q.contains_abort())
             }
         }
     }
@@ -1669,6 +2066,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_always(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_always()),
             Prop::Until(a, b, _)
@@ -1681,6 +2081,7 @@ impl Prop {
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1741,11 +2142,7 @@ impl Prop {
                     matches!(e, PropExpr::SizedConst(_, _, true))
                 }
                 fn width_known(e: &PropExpr) -> bool {
-                    sv_const_fold(e).is_some()
-                        || matches!(
-                            e,
-                            PropExpr::Typed(..) | PropExpr::Select(..)
-                        )
+                    sv_const_fold(e).is_some() || e.static_width().is_some()
                 }
                 if (signed_sized(lhs) && !width_known(rhs))
                     || (signed_sized(rhs) && !width_known(lhs))
@@ -1924,6 +2321,159 @@ impl Prop {
                     }
                 }
                 decision.map(|(v, _)| v)
+            }
+            Prop::Abort(kind, c, p) => {
+                // Abort with a verdict: c at any cycle
+                // from the attempt start through p's
+                // deciding cycle inclusive produces the
+                // accept (pass) / reject (fail) verdict,
+                // winning over p at the deciding cycle;
+                // c after the decision does not
+                // retroactively change it. Mirrors the
+                // disable-if decision scan.
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let mut decision: Option<(bool, usize)> = None;
+                if matches!(p.as_ref(), Prop::Always(_)) {
+                    for d in t..rows.len() {
+                        if p.eval_inner(&rows[..=d], t, false) == Some(false) {
+                            decision = Some((false, d));
+                            break;
+                        }
+                    }
+                    if decision.is_none() && p.eval(rows, t) == Some(true) {
+                        decision = Some((true, rows.len() - 1));
+                    }
+                } else {
+                    for d in t..rows.len() {
+                        if let Some(v) = p.eval_inner(&rows[..=d], t, false) {
+                            decision = Some((v, d));
+                            break;
+                        }
+                    }
+                    if decision.is_none() {
+                        if let Some(v) = p.eval(rows, t) {
+                            decision = Some((v, rows.len() - 1));
+                        }
+                    }
+                }
+                let last = decision.map(|(_, d)| d).unwrap_or(rows.len() - 1);
+                for k in t..=last {
+                    match c.eval_inner(rows, k, final_trace) {
+                        Some(true) => return Some(kind.verdict()),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                decision.map(|(v, _)| v)
+            }
+            Prop::SeqStrength(strong, seq) => {
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                match seq.eval_inner(rows, t, final_trace) {
+                    Some(v) => Some(v),
+                    None => {
+                        // Unmatched at trace end: strong
+                        // fails, weak passes -- but only
+                        // when the undecided verdict is
+                        // because time ran out (window past
+                        // the trace end, or a liveness
+                        // sequence), not an unknown operand
+                        // inside the trace.
+                        let ran_out = seq.is_liveness()
+                            || match seq.window() {
+                                Some(w) => t + w as usize >= rows.len(),
+                                None => true,
+                            };
+                        if final_trace && ran_out && t < rows.len() {
+                            Some(!*strong)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            Prop::RangedAlways(m, n, strong, p) => {
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let end = n.map(|n| t + n as usize);
+                let mut undecided = false;
+                let mut k = t + *m as usize;
+                loop {
+                    if let Some(e) = end {
+                        if k > e {
+                            break;
+                        }
+                    }
+                    if k >= rows.len() {
+                        // Time ended inside the range:
+                        // weak passes (p held on every
+                        // tick that occurred), strong
+                        // fails; a prefix is undecided.
+                        // Unbounded always never confirms.
+                        if end.is_none() || undecided {
+                            return None;
+                        }
+                        return if final_trace {
+                            Some(!*strong)
+                        } else {
+                            None
+                        };
+                    }
+                    match p.eval_inner(rows, k, final_trace) {
+                        Some(false) => return Some(false),
+                        None => undecided = true,
+                        Some(true) => {}
+                    }
+                    k += 1;
+                }
+                if undecided {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            Prop::RangedEventually(m, n, strong, p) => {
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let end = n.map(|n| t + n as usize);
+                let mut undecided = false;
+                let mut k = t + *m as usize;
+                loop {
+                    if let Some(e) = end {
+                        if k > e {
+                            break;
+                        }
+                    }
+                    if k >= rows.len() {
+                        // Time ended before p occurred in
+                        // range: weak passes, strong
+                        // fails; a prefix is undecided.
+                        if undecided {
+                            return None;
+                        }
+                        return if final_trace {
+                            Some(!*strong)
+                        } else {
+                            None
+                        };
+                    }
+                    match p.eval_inner(rows, k, final_trace) {
+                        Some(true) => return Some(true),
+                        None => undecided = true,
+                        Some(false) => {}
+                    }
+                    k += 1;
+                }
+                if undecided {
+                    None
+                } else {
+                    Some(false)
+                }
             }
             Prop::Past(p) => {
                 if t == 0 {
@@ -3356,6 +3906,12 @@ impl Prop {
                         .compile_hit_at(ts, t, depth);
                 }
             }
+            Prop::Abort(kind, c, p) => {
+                if let Prop::Always(inner) = p.as_ref() {
+                    return Prop::Abort(*kind, c.clone(), inner.clone())
+                        .compile_hit_at(ts, t, depth);
+                }
+            }
             _ => {}
         }
         let w = self.window().ok_or_else(|| {
@@ -3654,6 +4210,99 @@ impl Prop {
                 }
                 (Expr::or(true_terms), Expr::or(false_terms))
             }
+            Prop::Abort(kind, c, p) => {
+                // Abort with a verdict, decision-time
+                // exact: the abort verdict decides at the
+                // first cycle k where c holds and p had
+                // not decided before k; p's own verdict
+                // decides at its first decision cycle d
+                // only if c is false on every cycle t..=d.
+                let w = p.window().ok_or_else(|| {
+                    "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        .to_string()
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "{} body window {w} exceeds the named expansion cap 128 (refused by name; evaluator/native SVA have no cap)",
+                        kind.name()
+                    ));
+                }
+                let scan_end = horizon.min(t + w as usize);
+                let mut abort_terms = Vec::new();
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for d in t..=scan_end {
+                    let (pt, pf) = p.compile_decided(ts, t, d, depth)?;
+                    let (pt_prev, pf_prev) = if d == t {
+                        (Expr::Bool(false), Expr::Bool(false))
+                    } else {
+                        p.compile_decided(ts, t, d - 1, depth)?
+                    };
+                    let mut no_abort = Vec::new();
+                    for k in t..=d {
+                        no_abort.push(c.compile_decided(ts, k, k, depth)?.1);
+                    }
+                    let first = Expr::and(vec![
+                        pt_prev.clone().not(),
+                        pf_prev.clone().not(),
+                        Expr::and(no_abort),
+                    ]);
+                    true_terms.push(Expr::and(vec![pt, first.clone()]));
+                    false_terms.push(Expr::and(vec![pf, first]));
+                    // Abort at cycle d: c holds there and
+                    // p had not decided before d.
+                    let ct = c.compile_decided(ts, d, d, depth)?.0;
+                    abort_terms.push(Expr::and(vec![
+                        ct,
+                        pt_prev.not(),
+                        pf_prev.not(),
+                    ]));
+                }
+                let abort_e = Expr::or(abort_terms);
+                if kind.verdict() {
+                    true_terms.push(abort_e);
+                } else {
+                    false_terms.push(abort_e);
+                }
+                (Expr::or(true_terms), Expr::or(false_terms))
+            }
+            Prop::SeqStrength(_, seq) => {
+                // Inside the unroll the sequence either
+                // matches or not; weak/strong differ only
+                // at trace end. A liveness sequence
+                // refuses by name in the recursion.
+                seq.compile_decided(ts, t, horizon, depth)?
+            }
+            Prop::RangedAlways(m, n, _, p) => match n {
+                Some(n) => pair_and(
+                    (*m..=*n)
+                        .map(|k| {
+                            p.compile_decided(ts, t + k as usize, horizon, depth)
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
+            Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => pair_or(
+                    (*m..=*n)
+                        .map(|k| {
+                            p.compile_decided(ts, t + k as usize, horizon, depth)
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
             Prop::Past(p) => {
                 if t == 0 {
                     return Err("$past at attempt cycle 0 has no history".into());
@@ -4995,7 +5644,7 @@ impl Prop {
         // assert/assume), which stays exact under
         // Not/And/Or/temporal nesting where a boolean
         // `c or p` spelling would not.
-        if self.contains_disable() {
+        if self.contains_disable() || self.contains_abort() {
             match self {
                 // Top-level always unwraps per attempt in
                 // the match below.
@@ -5028,6 +5677,37 @@ impl Prop {
                     }
                     let w = self.window().ok_or_else(|| {
                         "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string()
+                    })?;
+                    let (_, false_e) =
+                        self.compile_decided(ts, t, t + w as usize, depth)?;
+                    return Ok(false_e.not());
+                }
+                Prop::Abort(kind, c, p) => {
+                    if let Prop::Always(inner) = p.as_ref() {
+                        let w = inner.window().ok_or_else(|| {
+                            "liveness property inside always has no finite monitor/SMT window (refused by name)"
+                                .to_string()
+                        })? as usize;
+                        if depth <= w {
+                            return Err(
+                                "always: unroll depth within property window".into()
+                            );
+                        }
+                        return Ok(Expr::and(
+                            (t..depth - w)
+                                .map(|tt| {
+                                    Prop::Abort(*kind, c.clone(), inner.clone())
+                                        .compile_inner(ts, tt, depth)
+                                })
+                                .collect::<Result<_, _>>()?,
+                        ));
+                    }
+                    if let Some(e) = self.breadth_error() {
+                        return Err(e);
+                    }
+                    let w = self.window().ok_or_else(|| {
+                        "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
                             .to_string()
                     })?;
                     let (_, false_e) =
@@ -5327,13 +6007,16 @@ impl Prop {
                     let y = adjust_sized(bool_to_bv(y), b, &x);
                     // Widen branches so a mathematical
                     // constant branch is not resized down
-                    // to a leaf width by ite coercion.
+                    // to a leaf width by ite coercion; a
+                    // width context (cast / concat operand)
+                    // is the widen target instead of 128.
+                    let target = ctx.map(|(_, w)| w).unwrap_or(128);
                     let widen = |e: Expr, signed: bool| match e.sort() {
-                        Sort::Bv(w) if w < 128 => {
+                        Sort::Bv(w) if w < target => {
                             if signed {
-                                e.sext(128)
+                                e.sext(target)
                             } else {
-                                e.zext(128)
+                                e.zext(target)
                             }
                         }
                         _ => e,
@@ -5418,6 +6101,135 @@ impl Prop {
                         )
                     })?;
                     compile_arith(inner, ts, back, ctx, depth)
+                }
+                PropExpr::Concat(v) => {
+                    if v.is_empty() {
+                        return Err(
+                            "empty concatenation {} (named refusal)".to_string()
+                        );
+                    }
+                    // Operand width at the binding: leaf
+                    // sort width, else the static width
+                    // algebra (max for arithmetic/bitwise,
+                    // lhs for shifts). An unsized constant
+                    // operand refuses by name (IEEE).
+                    fn bound_width(
+                        e: &PropExpr,
+                        ts: &TransitionSystem,
+                    ) -> Result<u32, String> {
+                        if let Some(w) = e.static_width() {
+                            return Ok(w);
+                        }
+                        match e {
+                            PropExpr::Leaf(name) => {
+                                let leaf = ts.leaves.get(name).ok_or_else(|| {
+                                    format!(
+                                        "property leaf `{name}` is not in the census"
+                                    )
+                                })?;
+                                match leaf.sort() {
+                                    Sort::Bool => Ok(1),
+                                    Sort::Bv(w) => Ok(w),
+                                    Sort::Int => Err(format!(
+                                        "concatenation operand leaf `{name}` is Int-sorted and has no width (named refusal; concat needs Bool/BV leaves)"
+                                    )),
+                                }
+                            }
+                            PropExpr::Const(_) => Err(
+                                "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal; named refusal)"
+                                    .to_string(),
+                            ),
+                            PropExpr::Neg(x)
+                            | PropExpr::BitNot(x)
+                            | PropExpr::Past(x, _) => bound_width(x, ts),
+                            PropExpr::Ternary(_, a, b) => {
+                                match (bound_width(a, ts), bound_width(b, ts)) {
+                                    (Ok(x), Ok(y)) => Ok(x.max(y)),
+                                    (Ok(x), Err(_))
+                                        if sv_const_fold(b).is_some() =>
+                                    {
+                                        Ok(x)
+                                    }
+                                    (Err(_), Ok(y))
+                                        if sv_const_fold(a).is_some() =>
+                                    {
+                                        Ok(y)
+                                    }
+                                    (Err(e), _) => Err(e),
+                                    (_, Err(e)) => Err(e),
+                                }
+                            }
+                            PropExpr::Bin(op, a, b) => match *op {
+                                "<<" | ">>" | ">>>" => bound_width(a, ts),
+                                _ => match (bound_width(a, ts), bound_width(b, ts)) {
+                                    (Ok(x), Ok(y)) => Ok(x.max(y)),
+                                    (Ok(x), Err(_))
+                                        if sv_const_fold(b).is_some() =>
+                                    {
+                                        Ok(x)
+                                    }
+                                    (Err(_), Ok(y))
+                                        if sv_const_fold(a).is_some() =>
+                                    {
+                                        Ok(y)
+                                    }
+                                    (Err(e), _) => Err(e),
+                                    (_, Err(e)) => Err(e),
+                                },
+                            },
+                            PropExpr::Concat(inner) => {
+                                let mut total = 0u32;
+                                for operand in inner {
+                                    total += bound_width(operand, ts)?;
+                                }
+                                Ok(total)
+                            }
+                            other => other.static_width().ok_or_else(|| {
+                                "concatenation operand has no known width (named refusal)"
+                                    .to_string()
+                            }),
+                        }
+                    }
+                    let mut acc: Option<Expr> = None;
+                    let mut total = 0u32;
+                    for operand in v {
+                        let w = bound_width(operand, ts)?;
+                        if w == 0 || total + w > 128 {
+                            return Err(format!(
+                                "concatenation width {} exceeds 128 (named refusal)",
+                                total + w
+                            ));
+                        }
+                        let (expr, _) = compile_arith(
+                            operand,
+                            ts,
+                            t,
+                            Some((false, w)),
+                            depth,
+                        )?;
+                        let expr = bool_to_bv(expr);
+                        let expr = match expr.sort() {
+                            Sort::Bv(xw) if xw > w => {
+                                Expr::Extract(Box::new(expr), w - 1, 0)
+                            }
+                            Sort::Bv(xw) if xw < w => expr.zext(w),
+                            Sort::Bv(_) => expr,
+                            _ => {
+                                return Err(
+                                    "concatenation operand is Int-sorted and has no width (named refusal; concat needs Bool/BV leaves)"
+                                        .to_string(),
+                                )
+                            }
+                        };
+                        total += w;
+                        acc = Some(match acc {
+                            None => expr,
+                            Some(prev) => {
+                                Expr::Concat(Box::new(prev), Box::new(expr))
+                            }
+                        });
+                    }
+                    Ok((acc.expect("non-empty"), ctx.or(Some((false, total)))))
                 }
                 PropExpr::Bin(op, a, b) => {
                     let (x, cx) = compile_arith(a, ts, t, ctx, depth)?;
@@ -5724,6 +6536,36 @@ impl Prop {
                 // unreachable in practice.
                 unreachable!("disable iff compiles via compile_decided")
             }
+            Prop::Abort(..) => {
+                unreachable!("abort operators compile via compile_decided")
+            }
+            Prop::SeqStrength(_, seq) => seq.compile_inner(ts, t, depth)?,
+            Prop::RangedAlways(m, n, _, p) => match n {
+                Some(n) => Expr::and(
+                    (*m..=*n)
+                        .map(|k| p.compile_inner(ts, t + k as usize, depth))
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
+            Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => Expr::or(
+                    (*m..=*n)
+                        .map(|k| p.compile_inner(ts, t + k as usize, depth))
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -6138,6 +6980,57 @@ fn parse_prop_inner(
                 "overlap" => Ok(Prop::Overlap(prop_arg(0)?, prop_arg(1)?)),
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
+                "accept_on" | "reject_on" | "sync_accept_on"
+                | "sync_reject_on" => {
+                    let kind = match fname.as_str() {
+                        "accept_on" => AbortKind::AcceptOn,
+                        "reject_on" => AbortKind::RejectOn,
+                        "sync_accept_on" => AbortKind::SyncAcceptOn,
+                        _ => AbortKind::SyncRejectOn,
+                    };
+                    let prop = Prop::Abort(kind, prop_arg(0)?, prop_arg(1)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "strong_seq" | "weak_seq" => {
+                    let prop =
+                        Prop::SeqStrength(fname == "strong_seq", prop_arg(0)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "ranged_always" | "ranged_eventually" => {
+                    // ranged_always(m, n, strong, p) with
+                    // strong a 0/1 literal; n = -1 spells
+                    // the unbounded [m:$] range.
+                    if args.len() != 4 {
+                        return Err(format!(
+                            "{fname}(m, n, strong, p) takes 4 arguments, got {} (named refusal)",
+                            args.len()
+                        ));
+                    }
+                    let m = const_int(args[0])?;
+                    let n = const_int(args[1])?;
+                    let strong = const_int(args[2])? != 0;
+                    if m < 0 || n < -1 {
+                        return Err(format!(
+                            "{fname} range [{m}:{n}] is negative (named refusal; n = -1 spells [m:$])"
+                        ));
+                    }
+                    let n = if n < 0 { None } else { Some(n as u32) };
+                    let prop = if fname == "ranged_always" {
+                        Prop::RangedAlways(m as u32, n, strong, prop_arg(3)?)
+                    } else {
+                        Prop::RangedEventually(m as u32, n, strong, prop_arg(3)?)
+                    };
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
                 "always" => Ok(Prop::Always(prop_arg(0)?)),
                 "s_eventually" => Ok(Prop::StrongEventually(prop_arg(0)?)),
                 "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
@@ -6671,6 +7564,11 @@ impl NamedProp {
                         "disable iff in immediate/deferred {kind} expression (named refusal; disable iff is a concurrent property_spec form)"
                     ));
                 }
+                if self.prop.contains_abort() {
+                    return Err(format!(
+                        "abort operator (accept_on/reject_on/sync_*) in immediate/deferred {kind} expression (named refusal; abort operators are concurrent property forms)"
+                    ));
+                }
                 fn has_triggered(p: &Prop) -> bool {
                     match p {
                         Prop::Triggered(_) => true,
@@ -6692,6 +7590,9 @@ impl NamedProp {
                         | Prop::Repeat(q, ..)
                         | Prop::NonConsecutiveUnbounded(q, ..)
                         | Prop::FirstMatch(q)
+                        | Prop::SeqStrength(_, q)
+                        | Prop::RangedAlways(_, _, _, q)
+                        | Prop::RangedEventually(_, _, _, q)
                         | Prop::NextTime(_, _, q) => has_triggered(q),
                         Prop::And(v) | Prop::Or(v) => v.iter().any(has_triggered),
                         Prop::Until(a, b, _)
@@ -6704,6 +7605,7 @@ impl NamedProp {
                         | Prop::Overlap(a, b)
                         | Prop::NonOverlap(a, b)
                         | Prop::DisableIf(a, b)
+                        | Prop::Abort(_, a, b)
                         | Prop::Intersect(a, b)
                         | Prop::Throughout(a, b)
                         | Prop::Within(a, b)
@@ -6760,6 +7662,15 @@ impl NamedProp {
                     Prop::If(..) => Some("property if"),
                     Prop::Case(..) => Some("property case"),
                     Prop::DisableIf(..) => Some("disable iff"),
+                    Prop::Abort(kind, ..) => Some(kind.name()),
+                    Prop::SeqStrength(true, _) => Some("strong(sequence)"),
+                    Prop::SeqStrength(false, _) => Some("weak(sequence)"),
+                    Prop::RangedAlways(_, _, true, _) => Some("s_always [m:n]"),
+                    Prop::RangedAlways(..) => Some("always [m:n]"),
+                    Prop::RangedEventually(_, _, true, _) => {
+                        Some("s_eventually [m:n]")
+                    }
+                    Prop::RangedEventually(..) => Some("eventually [m:n]"),
                     Prop::Always(_) | Prop::StrongAlways(_) => Some("always"),
                     Prop::StrongEventually(_) => Some("s_eventually"),
                     Prop::StrongUntil(..) => Some("s_until"),
@@ -6821,6 +7732,14 @@ impl NamedProp {
                 match p.as_ref() {
                     Prop::Always(inner) => {
                         Prop::DisableIf(c.clone(), inner.clone())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Prop::Abort(kind, c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+                match p.as_ref() {
+                    Prop::Always(inner) => {
+                        Prop::Abort(*kind, c.clone(), inner.clone())
                     }
                     _ => unreachable!(),
                 }
@@ -7126,6 +8045,9 @@ enum SvTok {
     Ident(String),
     Int(i128),
     Sized(i128, u32, bool),
+    /// Wildcard pattern literal `4'b10x?`: (known-bit
+    /// value, known-bit mask, width).
+    Pattern(u128, u128, u32),
     Punct(&'static str),
 }
 
@@ -7170,8 +8092,76 @@ fn sv_based_literal(
         .chars()
         .any(|c| matches!(c, 'x' | 'X' | 'z' | 'Z' | '?'))
     {
-        return Err(format!(
-            "sized based literal `{digits}` with x/z digits (4-state; named refusal)"
+        // Wildcard pattern literal, admitted only as a
+        // ==?/!=?/inside operand (the parser refuses it
+        // elsewhere by name).
+        if signed {
+            return Err(
+                "signed wildcard pattern literal (named refusal; spell an unsigned pattern)"
+                    .to_string(),
+            );
+        }
+        if base == 10 {
+            return Err(format!(
+                "decimal based literal `{digits}` with x/z digits (named refusal; wildcard patterns spell in binary/octal/hex)"
+            ));
+        }
+        let width = match width {
+            Some(w) => {
+                if !(1..=128).contains(&w) {
+                    return Err(format!(
+                        "sized based literal width {w} outside 1..=128 (named refusal)"
+                    ));
+                }
+                w as u32
+            }
+            None => 32,
+        };
+        let bits_per_digit = match base {
+            2 => 1,
+            8 => 3,
+            _ => 4,
+        };
+        let mut value: u128 = 0;
+        let mut mask: u128 = 0;
+        let mut digit_bits = 0u32;
+        let mut first_wild = false;
+        for c in digits.chars().filter(|c| *c != '_') {
+            let wild = matches!(c, 'x' | 'X' | 'z' | 'Z' | '?');
+            if digit_bits == 0 {
+                first_wild = wild;
+            }
+            let digit = if wild {
+                0
+            } else {
+                c.to_digit(base).ok_or_else(|| {
+                    format!(
+                        "sized based literal digit outside its base in `{digits}` (named refusal)"
+                    )
+                })? as u128
+            };
+            value = (value << bits_per_digit) | digit;
+            mask = (mask << bits_per_digit)
+                | if wild {
+                    0
+                } else {
+                    (1u128 << bits_per_digit) - 1
+                };
+            digit_bits += bits_per_digit;
+        }
+        let width_mask = if width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << width) - 1
+        };
+        if digit_bits < width && !first_wild {
+            // Left pad with known zeros.
+            mask |= width_mask ^ ((1u128 << digit_bits) - 1);
+        }
+        return Ok(SvTok::Pattern(
+            value & width_mask,
+            mask & width_mask,
+            width,
         ));
     }
     let clean: String = digits.chars().filter(|c| *c != '_').collect();
@@ -7302,13 +8292,13 @@ fn sv_lex(text: &str) -> Result<Vec<SvTok>, String> {
         }
         let rest: String = chars[i..].iter().take(3).collect();
         let (tok, len): (&'static str, usize) = if rest.starts_with("===") {
-            return Err("case equality === operator (4-state; use ==; named refusal)".into());
+            ("===", 3)
         } else if rest.starts_with("!==") {
-            return Err("case inequality !== operator (4-state; use !=; named refusal)".into());
+            ("!==", 3)
         } else if rest.starts_with("==?") {
-            return Err("wildcard equality ==? operator (4-state; use ==; named refusal)".into());
+            ("==?", 3)
         } else if rest.starts_with("!=?") {
-            return Err("wildcard inequality !=? operator (4-state; use !=; named refusal)".into());
+            ("!=?", 3)
         } else if rest.starts_with(">>>") {
             (">>>", 3)
         } else if rest.starts_with("<<<") {
@@ -7445,6 +8435,20 @@ fn sv_const_fold(e: &PropExpr) -> Option<i128> {
         PropExpr::Const(v) => Some(*v),
         PropExpr::SizedConst(v, _, _) => Some(*v),
         PropExpr::Neg(x) => sv_const_fold(x).map(|v| -v),
+        PropExpr::Concat(v) => {
+            let mut acc: u128 = 0;
+            for operand in v {
+                let w = operand.static_width()?;
+                let x = sv_const_fold(operand)? as u128;
+                let mask = if w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                acc = (acc << w) | (x & mask);
+            }
+            Some(acc as i128)
+        }
         PropExpr::Bin(op, a, b) => {
             let (x, y) = (sv_const_fold(a)?, sv_const_fold(b)?);
             Some(match *op {
@@ -7505,6 +8509,9 @@ fn subst_prop_expr(
             Box::new(subst_prop_expr(base, subst)),
             Box::new(subst_prop_expr(lo, subst)),
             *w,
+        ),
+        PropExpr::Concat(v) => PropExpr::Concat(
+            v.iter().map(|x| subst_prop_expr(x, subst)).collect(),
         ),
         _ => e.clone(),
     }
@@ -7594,7 +8601,7 @@ impl SvExprParser<'_> {
         if self.pos != self.toks.len() {
             if self.peek_ident() == Some("inside") {
                 return Err(
-                    "inside set-membership operator (use comparison chains; named refusal)"
+                    "inside {..} trailing/malformed set-membership (spell e inside {..}; named refusal)"
                         .into(),
                 );
             }
@@ -7693,6 +8700,11 @@ impl SvExprParser<'_> {
                             PropExpr::Select(base, lo, _) => {
                                 conds(base, out);
                                 conds(lo, out);
+                            }
+                            PropExpr::Concat(v) => {
+                                for operand in v {
+                                    conds(operand, out);
+                                }
                             }
                             _ => {}
                         }
@@ -7820,13 +8832,90 @@ impl SvExprParser<'_> {
         Ok(lhs)
     }
 
+    /// Wildcard comparison desugaring: `(e & mask) ==
+    /// value`. A known pattern MSB pins the bits above
+    /// the pattern width to zero (mask extends to 128);
+    /// a wildcard MSB leaves them free (IEEE ==? sign/
+    /// x-extension of the pattern to the operand width).
+    fn wildcard_cmp(
+        e: PropExpr,
+        value: u128,
+        mask: u128,
+        width: u32,
+        neg: bool,
+    ) -> Prop {
+        let msb_known = width > 0 && (mask >> (width - 1)) & 1 == 1;
+        let full_mask = if msb_known && width < 128 {
+            mask | (u128::MAX << width)
+        } else {
+            mask
+        };
+        Prop::ArithCmp {
+            lhs: PropExpr::Bin(
+                "&",
+                Box::new(e),
+                Box::new(PropExpr::SizedConst(full_mask as i128, 128, false)),
+            ),
+            op: if neg { "!=" } else { "==" },
+            rhs: PropExpr::SizedConst(value as i128, width, false),
+        }
+    }
+
     fn parse_equality(&mut self) -> Result<SvVal, String> {
+        // Pattern literal on the left: `4'b10x? ==? count`.
+        if let Some(SvTok::Pattern(value, mask, width)) = self.peek().cloned() {
+            self.pos += 1;
+            let neg = if self.eat_punct("==?") {
+                false
+            } else if self.eat_punct("!=?") {
+                true
+            } else {
+                return Err(
+                    "wildcard pattern literal outside ==?/!=?/inside (named refusal; x/z/? digits are don't-care bits, not a value)"
+                        .into(),
+                );
+            };
+            let rhs = self.parse_relational()?;
+            return Ok(SvVal::Prop(Self::wildcard_cmp(
+                rhs.into_expr(),
+                value,
+                mask,
+                width,
+                neg,
+            )));
+        }
         let mut lhs = self.parse_relational()?;
         loop {
-            let op = if self.eat_punct("==") {
+            // ===/!== are ==/!= in this 2-state model
+            // (named boundary, module doc).
+            let op = if self.eat_punct("===") || self.eat_punct("==") {
                 "=="
-            } else if self.eat_punct("!=") {
+            } else if self.eat_punct("!==") || self.eat_punct("!=") {
                 "!="
+            } else if self.peek_punct("==?") || self.peek_punct("!=?") {
+                let neg = self.eat_punct("!=?");
+                if !neg {
+                    self.pos += 1; // ==?
+                }
+                match self.peek().cloned() {
+                    Some(SvTok::Pattern(value, mask, width)) => {
+                        self.pos += 1;
+                        lhs = SvVal::Prop(Self::wildcard_cmp(
+                            lhs.into_expr(),
+                            value,
+                            mask,
+                            width,
+                            neg,
+                        ));
+                        continue;
+                    }
+                    _ => {
+                        return Err(
+                            "wildcard equality ==?/!=? requires a pattern literal with x/z/? digits on one side (named refusal)"
+                                .into(),
+                        )
+                    }
+                }
             } else {
                 break;
             };
@@ -7843,6 +8932,76 @@ impl SvExprParser<'_> {
     fn parse_relational(&mut self) -> Result<SvVal, String> {
         let mut lhs = self.parse_shift()?;
         loop {
+            // `e inside {v, [lo:hi], pattern}` desugars
+            // to the equality/range/masked disjunction.
+            // A leaf named `inside` is the operator only
+            // before a brace set.
+            if self.peek_ident() == Some("inside")
+                && matches!(
+                    self.toks.get(self.pos + 1),
+                    Some(SvTok::Punct("{"))
+                )
+            {
+                self.pos += 2;
+                let e = lhs.into_expr();
+                let mut terms = Vec::new();
+                if self.peek_punct("}") {
+                    return Err(
+                        "inside {} with an empty set (named refusal)".into()
+                    );
+                }
+                loop {
+                    if let Some(SvTok::Pattern(value, mask, width)) =
+                        self.peek().cloned()
+                    {
+                        self.pos += 1;
+                        terms.push(Self::wildcard_cmp(
+                            e.clone(),
+                            value,
+                            mask,
+                            width,
+                            false,
+                        ));
+                    } else if self.eat_punct("[") {
+                        let lo = self.parse_shift()?.into_expr();
+                        self.expect_punct(":", "inside range [lo:hi]")?;
+                        let hi = self.parse_shift()?.into_expr();
+                        self.expect_punct("]", "inside range [lo:hi]")?;
+                        terms.push(Prop::And(vec![
+                            Prop::ArithCmp {
+                                lhs: e.clone(),
+                                op: ">=",
+                                rhs: lo,
+                            },
+                            Prop::ArithCmp {
+                                lhs: e.clone(),
+                                op: "<=",
+                                rhs: hi,
+                            },
+                        ]));
+                    } else {
+                        let item = self.parse_implies()?.into_expr();
+                        terms.push(Prop::ArithCmp {
+                            lhs: e.clone(),
+                            op: "==",
+                            rhs: item,
+                        });
+                    }
+                    if self.eat_punct(",") {
+                        if self.peek_punct("}") {
+                            return Err(
+                                "inside {..} trailing comma (named refusal)"
+                                    .into(),
+                            );
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_punct("}", "inside {..} set")?;
+                lhs = SvVal::Prop(Prop::Or(terms));
+                continue;
+            }
             let op = if self.eat_punct("<=") {
                 "<="
             } else if self.eat_punct(">=") {
@@ -8128,9 +9287,14 @@ impl SvExprParser<'_> {
                 match name.as_str() {
                     "true" => return Ok(SvVal::Prop(Prop::And(vec![]))),
                     "false" => return Ok(SvVal::Prop(Prop::Or(vec![]))),
-                    "inside" => {
+                    "inside"
+                        if matches!(
+                            self.toks.get(self.pos),
+                            Some(SvTok::Punct("{"))
+                        ) =>
+                    {
                         return Err(
-                            "inside set-membership operator (use comparison chains; named refusal)"
+                            "inside {..} without a left operand (named refusal; spell e inside {..})"
                                 .into(),
                         )
                     }
@@ -8203,14 +9367,104 @@ impl SvExprParser<'_> {
                     .to_string();
                 Ok(SvVal::Expr(PropExpr::Leaf(leaf)))
             }
-            Some(SvTok::Punct("{")) => Err(
-                "concatenation/replication/streaming {..} expression (named refusal)"
+            Some(SvTok::Pattern(..)) => Err(
+                "wildcard pattern literal outside ==?/!=?/inside (named refusal; x/z/? digits are don't-care bits, not a value)"
                     .into(),
             ),
+            Some(SvTok::Punct("{")) => {
+                self.pos += 1;
+                // Streaming concatenation {>>{..}} /
+                // {<<{..}} stays refused by name.
+                if self.peek_punct(">>") || self.peek_punct("<<") {
+                    return Err(
+                        "streaming concatenation {>>{..}}/{<<{..}} (named refusal)"
+                            .into(),
+                    );
+                }
+                if self.peek_punct("}") {
+                    return Err(
+                        "empty concatenation {} (named refusal)".into()
+                    );
+                }
+                let operands = self.parse_concat_operands()?;
+                self.expect_punct("}", "concatenation {..}")?;
+                if operands.is_empty() {
+                    return Err(
+                        "concatenation {..} with no operands after replication expansion (named refusal)"
+                            .into(),
+                    );
+                }
+                Ok(SvVal::Expr(PropExpr::Concat(operands)))
+            }
             other => Err(format!(
                 "expected an operand in arithmetic predicate, got {other:?} (named refusal)"
             )),
         }
+    }
+
+    /// Concatenation operand list after `{`, up to the
+    /// closing `}` (not consumed). Replication
+    /// `{n{..}}` expands to n copies (count cap 64,
+    /// expanded operand cap 256, named refusals).
+    fn parse_concat_operands(&mut self) -> Result<Vec<PropExpr>, String> {
+        let mut operands = Vec::new();
+        loop {
+            let replication = match (
+                self.peek().cloned(),
+                self.toks.get(self.pos + 1),
+            ) {
+                (Some(SvTok::Int(n)), Some(SvTok::Punct("{"))) => Some(n),
+                _ => None,
+            };
+            if let Some(n) = replication {
+                if !(0..=64).contains(&n) {
+                    return Err(format!(
+                        "replication count {n} outside 0..=64 (named refusal)"
+                    ));
+                }
+                self.pos += 2;
+                if self.peek_punct("}") {
+                    return Err(
+                        "replication {n{}} with an empty operand list (named refusal)"
+                            .into(),
+                    );
+                }
+                let inner = self.parse_concat_operands()?;
+                self.expect_punct("}", "replication {n{..}}")?;
+                if operands.len() + inner.len() * n as usize > 256 {
+                    return Err(
+                        "replication expansion exceeds 256 operands (named refusal)"
+                            .into(),
+                    );
+                }
+                for _ in 0..n {
+                    operands.extend(inner.iter().cloned());
+                }
+            } else {
+                let operand = self.parse_implies()?.into_expr();
+                if matches!(operand, PropExpr::Const(_))
+                    || (sv_const_fold(&operand).is_some()
+                        && operand.static_width().is_none())
+                {
+                    return Err(
+                        "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal; named refusal)"
+                            .into(),
+                    );
+                }
+                operands.push(operand);
+            }
+            if self.eat_punct(",") {
+                if self.peek_punct("}") {
+                    return Err(
+                        "concatenation {..} trailing comma (named refusal)"
+                            .into(),
+                    );
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(operands)
     }
 
     fn parse_leaf_path(&mut self) -> Result<String, String> {

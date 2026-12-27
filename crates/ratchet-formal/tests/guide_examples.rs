@@ -86,6 +86,20 @@ fn guide_property_ops_examples() {
 }
 
 #[test]
+fn guide_abort_ranged_examples() {
+    let abort_ranged = ratchet::sva! {
+        census(reset, req, grant, busy);
+        a1: assert property (@(posedge clk) accept_on (reset) req ##1 grant);
+        a2: assert property (@(posedge clk) sync_reject_on (reset) busy);
+        a3: assert property (@(posedge clk) weak(req ##1 grant));
+        a4: assert property (@(posedge clk) s_always [1:3] grant);
+        a5: assert property (@(posedge clk) eventually [0:4] grant);
+    };
+    assert_eq!(abort_ranged.len(), 5);
+    assert!(abort_ranged[0].prop.contains_abort());
+}
+
+#[test]
 fn guide_stmt_examples() {
     let stmt = ratchet::sva! {
         census(req, grant, reset);
@@ -110,8 +124,11 @@ fn guide_expr_examples() {
         e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
         e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
         e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+        e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+        e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
+        e7: cover property (@(posedge clk) count ==? 4'b10??);
     };
-    assert_eq!(expr.len(), 4);
+    assert_eq!(expr.len(), 7);
 }
 
 #[test]
@@ -161,6 +178,26 @@ fn guide_crg_and_coverage_examples() {
     row.insert("count".to_string(), 2u128);
     row.insert("enq_called".to_string(), 1u128);
     g.sample(&row).expect("sample");
+    // Runtime collection switch + JSON export (guide text).
+    g.set_enabled(false);
+    g.sample(&row).expect("disabled sample is a no-op");
+    assert_eq!(g.report().samples, 1);
+    g.set_enabled(true);
+    let json = g.export_json();
+    assert!(json.contains("\"schema\":\"ratchet.coverage/1\""));
+    assert!(json.contains("\"count\":1"));
+    let path = std::env::temp_dir().join(format!(
+        "ratchet-guide-coverage-{}.json",
+        std::process::id()
+    ));
+    g.export_json_to(&path).expect("export json");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), json);
+    let _ = std::fs::remove_file(&path);
+    // Consolidating the same run twice doubles counts.
+    let merged = ratchet_formal::coverage::merge_coverage_json(&[&json, &json])
+        .expect("merge runs");
+    assert!(merged.contains("\"samples\":2"));
+    assert!(merged.contains("\"id\":\"bypass_cg/count_cp/cnt_2\""));
 }
 
 #[test]

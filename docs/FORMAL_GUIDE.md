@@ -304,6 +304,51 @@ let ops = ratchet::sva! {
 };
 ```
 
+Abort, strength, and ranged operators: `accept_on (c) p`
+/ `reject_on (c) p` / `sync_accept_on (c) p` /
+`sync_reject_on (c) p` abort with a pass (accept) or fail
+(reject) verdict if the boolean condition `c` holds at
+any cycle from the attempt start through `p`'s deciding
+cycle inclusive — abort wins at the deciding cycle, and
+after the decision it does not retroactively change the
+verdict (checked under Verilator). Async vs sync differ
+only between ticks, which the cycle-row model does not
+carry (named boundary): both evaluate `c` on cycle rows
+in evaluator/SMT/monitor, native SVA spells the distinct
+forms. `strong(seq)` / `weak(seq)`: the sequence must
+match; a decided no-match fails both, unmatched at trace
+end strong fails and weak passes. Ranged `always [m:n] p`
+(weak) / `s_always [m:n] p` (strong: the n-th tick must
+exist), `always [m:$] p`, `eventually [m:n] p` (weak:
+passes if time ends first) / `s_eventually [m:n] p` /
+`s_eventually [m:$] p`; IEEE-illegal `s_always [m:$]` and
+`eventually [m:$]`, bare `s_always p` / `eventually p`,
+and empty ranges refuse by name. Combinators:
+`accept_on(c, p)` family, `strong_seq(seq)`,
+`weak_seq(seq)`, `ranged_always(m, n, strong, p)` /
+`ranged_eventually(m, n, strong, p)` (`n = -1` spells
+`[m:$]`, `strong` is 0/1). Bounded forms are exact on
+evaluator/SMT/monitor/native (weak/strong agree inside
+the unroll); unbounded ranged, liveness abort bodies,
+and `strong`/`weak` over a liveness sequence refuse
+SMT/monitor by name (native/evaluator routes). Native
+boundaries, named: Verilator 5.055 rejects `strong(...)`
+and `eventually [..]` / `s_eventually [..]` (checked), so
+those native texts are for external formal tools; abort
+or strong/weak over a deciding-cycle expansion body
+refuses native by name (monitor/SMT/evaluator exact).
+
+```rust
+let abort_ranged = ratchet::sva! {
+    census(reset, req, grant, busy);
+    a1: assert property (@(posedge clk) accept_on (reset) req ##1 grant);
+    a2: assert property (@(posedge clk) sync_reject_on (reset) busy);
+    a3: assert property (@(posedge clk) weak(req ##1 grant));
+    a4: assert property (@(posedge clk) s_always [1:3] grant);
+    a5: assert property (@(posedge clk) eventually [0:4] grant);
+};
+```
+
 Statement forms: `restrict property` (formal-only
 directive: ignored in simulation evaluation — never a
 violation, no action block — and a legality constraint
@@ -382,8 +427,25 @@ under `& const`, a select, or a cast for `~x`) while
 SMT/monitor/native are exact at the bound width; a
 signed sized literal compared against a leaf is likewise
 evaluator-undecided and exact on the bound routes.
-Concatenation/replication/streaming, `inside`, and
-case/wildcard equality stay refused by name.
+Concatenation `{a, b}` and replication `{n{a}}` are
+width-carrying: operand widths sum (leaf width at the
+binding, static width for sized literals/selects/casts),
+an unsized constant operand refuses by name (IEEE), and
+streaming `{>>{..}}`/`{<<{..}}` refuses by name; the
+evaluator is exact when every operand width is static
+and undecided for a bare-leaf operand, SMT/monitor/
+native exact at the bound width. `e inside {v, [lo:hi]}`
+desugars to the equality/range disjunction (native
+emission spells the expansion; a pattern item
+`4'b10xx` matches don't-care bits). Case equality
+`===`/`!==` is `==`/`!=` in this 2-state model (named
+boundary, like `$isunknown`); wildcard equality
+`==?`/`!=?` takes a pattern literal with x/z/? digits
+on one side and desugars to the masked comparison — a
+known pattern MSB also pins the bits above the pattern
+width to zero, a wildcard MSB leaves them free. A
+pattern literal outside `==?`/`!=?`/`inside` refuses by
+name.
 
 ```rust
 let expr = ratchet::sva! {
@@ -392,6 +454,9 @@ let expr = ratchet::sva! {
     e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
     e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
     e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+    e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+    e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
+    e7: cover property (@(posedge clk) count ==? 4'b10??);
 };
 ```
 
@@ -457,17 +522,16 @@ control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
 constant-expression/parameter delay and repetition
 bounds (integer literals only); property operators —
-followed-by `#-#`/`#=#`, ranged `always [m:n]`/
-`s_eventually [m:n]`, weak `eventually`, `s_always`,
-abort family `accept_on`/`reject_on`/`sync_*`,
-`strong(seq)`/`weak(seq)`, nested `disable iff` in the
-sva! surface;
+followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
+`eventually [m:$]`, bare `s_always p` / `eventually p`,
+nested `disable iff` in the sva! surface;
 system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-`inside {}`, case/wildcard equality `=== !== ==? !=?`,
-concatenation/replication/streaming `{..}`, bitwise
+streaming concatenation `{>>{..}}`, unsized constant
+concat operands, pattern literals outside
+`==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;
 expression position only), function calls (in-block
 `spec` calls only), string literals, sized literals
@@ -513,7 +577,7 @@ byte-identical prefix; Verilator-differential).
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA
-`s_always` is bounded-range only and refuses by name),
+`s_always` is bounded-range only, `s_always [m:n] p`),
 `a s_until b` (strong U), `a until b` (weak W), unrestricted
 nesting — `always s_eventually grant` is fairness.
 
@@ -643,6 +707,62 @@ g.add_cross(Cross::new("enq_x_count", &["enq_cp", "count_cp"]))?;
 Illegal bins are checked before ignore bins; overlapping
 regular bins and duplicate labels/values refuse by name.
 Cover-directed campaigns close bins by construction.
+
+Collection is a runtime option, on by default
+(`g.set_enabled(false)` / `Covergroup::new(..).with_enabled(false)`,
+`g.enabled()` reads it). While off, `sample`/`sample_trace`
+return immediately — no leaf lookup, classify, counts, or
+illegal-bin check — and `run_cover_directed` degrades to a
+plain campaign for the same cycles (no targeting). Toggling
+never clears counts already collected; re-enabling resumes
+from them. Rows seen while off are never retro-counted.
+
+`g.report()` carries per-bin hit counts (`point_details`:
+every bin incl. zero-count, ignore/illegal bins;
+`cross_details`: every regular combination with its count)
+next to the hit/total summary. Every level — group,
+coverpoint, bin, cross, combination — carries its full
+hierarchical `path` (e.g. `["cg","x_cp","lo"]`,
+combinations `["cg","x_x_y","lo","off"]`) and a stable
+`id`: percent-encoded path components joined by `/`
+(`cg/x_cp/lo`; a `/` or space inside a name encodes, so ids
+never alias a different path, and the same definition
+yields the same ids every run). `g.export_json()` /
+`report.to_json()` serialize schema `ratchet.coverage/1`
+(id/path/name, enabled, samples, illegal_hits,
+totals/percents, per-bin and per-combination counts; bin
+lo/hi as decimal strings so u128 bounds stay exact), and
+`g.export_json_to(path)` writes it to a file. No UCIS or
+other external format is emitted.
+
+Multiple runs of the same covergroup consolidate into one
+full test-run report: samples/illegal_hits and every
+per-bin/per-combination count sum, hit/total/percents
+recompute from counts, `enabled` is true when any run had
+collection on. Definition mismatch (group id, leaf,
+weight, bin/combo sets or bounds), wrong schema, or
+malformed JSON refuses by name — never a partial merge.
+In-process: `merge_coverage_json(&[&run_a, &run_b])` (or
+`merge_reports` over `CoverReport`s). As a separate
+provided tool:
+
+```sh
+ratchet-coverage-merge -o merged.json run-a.json run-b.json
+ratchet-coverage-merge run-a.json run-b.json > merged.json
+cat run-a.json | ratchet-coverage-merge - run-b.json
+```
+
+(`cargo run -p ratchet-formal --bin ratchet-coverage-merge
+-- ...` from a checkout; `-` reads stdin, no `-o` writes
+stdout, refusals exit 2 with the named reason on stderr.)
+
+```rust
+g.set_enabled(false);          // collection off
+g.sample(&row)?;               // no-op: nothing counted
+g.set_enabled(true);           // resume, counts preserved
+let json = g.export_json();    // ratchet.coverage/1
+g.export_json_to("coverage.json")?;
+```
 
 ## Counterexample waveforms (FST)
 

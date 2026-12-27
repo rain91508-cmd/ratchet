@@ -202,26 +202,28 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) req #=# grant);",
             "#=# followed-by",
         ),
+        // Abort / strength / ranged landed 2026-12-27;
+        // IEEE-illegal and malformed forms refuse.
+        ("assert property (@(posedge clk) s_always req);", "s_always without a bounded range"),
         (
-            "assert property (@(posedge clk) always [1:3] req);",
-            "always [m:n] ranged always",
-        ),
-        (
-            "assert property (@(posedge clk) s_always [1:3] req);",
-            "s_always",
-        ),
-        ("assert property (@(posedge clk) s_always req);", "s_always"),
-        (
-            "assert property (@(posedge clk) eventually [1:3] req);",
-            "weak eventually",
+            "assert property (@(posedge clk) s_always [1:$] req);",
+            "s_always [m:$] unbounded strong always",
         ),
         (
             "assert property (@(posedge clk) eventually req);",
-            "weak eventually",
+            "eventually without a range",
         ),
         (
-            "assert property (@(posedge clk) s_eventually [1:3] req);",
-            "s_eventually [m:n] ranged eventually",
+            "assert property (@(posedge clk) eventually [1:$] req);",
+            "eventually [m:$] unbounded weak eventually",
+        ),
+        (
+            "assert property (@(posedge clk) always [3:1] req);",
+            "bad always range bounds",
+        ),
+        (
+            "assert property (@(posedge clk) always [2] req);",
+            "always [m] single-bound range",
         ),
         // Cheap property operators landed 2026-12-27;
         // their malformed forms refuse by name.
@@ -258,32 +260,20 @@ fn sva_missing_constructs_refuse_by_name() {
             "else outside a property if",
         ),
         (
-            "assert property (@(posedge clk) accept_on (reset) req);",
-            "accept_on abort",
+            "assert property (@(posedge clk) accept_on (reset));",
+            "expected predicate",
         ),
         (
-            "assert property (@(posedge clk) reject_on (reset) req);",
-            "reject_on abort",
-        ),
-        (
-            "assert property (@(posedge clk) sync_accept_on (reset) req);",
-            "sync_accept_on abort",
-        ),
-        (
-            "assert property (@(posedge clk) sync_reject_on (reset) req);",
-            "sync_reject_on abort",
+            "assert property (@(posedge clk) eventually [1:2:3] req);",
+            "trailing tokens in eventually",
         ),
         (
             "assert property (@(posedge clk) req |-> disable iff (reset) grant);",
             "nested disable iff",
         ),
         (
-            "assert property (@(posedge clk) strong(req));",
-            "strong(sequence)",
-        ),
-        (
-            "assert property (@(posedge clk) weak(req));",
-            "weak(sequence)",
+            "assert property (@(posedge clk) s_always [-1:2] req);",
+            "bad s_always range bounds",
         ),
         (
             "assert property (@(posedge clk) local req);",
@@ -340,36 +330,17 @@ fn sva_missing_constructs_refuse_by_name() {
             "$error action-block",
         ),
         // Boolean / arithmetic expression breadth:
-        // bitwise/shift/ternary/select/sized-literal forms
+        // bitwise/shift/ternary/select/sized-literal and
+        // concat/replication/inside/case/wildcard forms
         // are supported (near-misses below); the remaining
         // expression constructs refuse by name.
         (
-            "assert property (@(posedge clk) count inside {1, 2});",
-            "inside set-membership",
+            "assert property (@(posedge clk) {>>{count}} == 1);",
+            "streaming concatenation",
         ),
         (
-            "assert property (@(posedge clk) count === 1);",
-            "case equality ===",
-        ),
-        (
-            "assert property (@(posedge clk) count !== 1);",
-            "case inequality !==",
-        ),
-        (
-            "assert property (@(posedge clk) count ==? 1);",
-            "wildcard equality ==?",
-        ),
-        (
-            "assert property (@(posedge clk) count !=? 1);",
-            "wildcard inequality !=?",
-        ),
-        (
-            "assert property (@(posedge clk) {req, grant} == 1);",
-            "concatenation/replication/streaming",
-        ),
-        (
-            "assert property (@(posedge clk) {2{req}} == 1);",
-            "concatenation/replication/streaming",
+            "assert property (@(posedge clk) {1, req} == 1);",
+            "unsized constant operand",
         ),
         (
             "assert property (@(posedge clk) (req ##1 grant) & busy);",
@@ -390,7 +361,7 @@ fn sva_missing_constructs_refuse_by_name() {
         ("assert property (@(posedge clk) \"hi\");", "string literal"),
         (
             "assert property (@(posedge clk) count == 4'bx101);",
-            "x/z digits",
+            "x/z digits (4-state; pattern digits",
         ),
         (
             "assert property (@(posedge clk) count == 129'b1);",
@@ -423,7 +394,7 @@ fn sva_missing_constructs_refuse_by_name() {
     // of one construct (local/int/var, .ended forms)
     // share a message by design.
     assert!(
-        messages.len() >= 85,
+        messages.len() >= 80,
         "refusal messages collapsed: {} distinct for {} cases",
         messages.len(),
         cases.len()
@@ -503,6 +474,18 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) s_nexttime [2] req);",
         "assert property (@(posedge clk) busy until_with done);",
         "assert property (@(posedge clk) busy s_until_with done);",
+        "assert property (@(posedge clk) accept_on (reset) req ##1 grant);",
+        "assert property (@(posedge clk) reject_on (reset) req ##1 grant);",
+        "assert property (@(posedge clk) sync_accept_on (reset) req);",
+        "assert property (@(posedge clk) sync_reject_on (reset) req);",
+        "assert property (@(posedge clk) strong(req ##1 grant));",
+        "assert property (@(posedge clk) weak(req[->2]));",
+        "assert property (@(posedge clk) always [1:3] req);",
+        "assert property (@(posedge clk) s_always [1:3] req);",
+        "assert property (@(posedge clk) always [1:$] req);",
+        "assert property (@(posedge clk) eventually [1:3] req);",
+        "assert property (@(posedge clk) s_eventually [1:3] req);",
+        "assert property (@(posedge clk) s_eventually [1:$] req);",
         "restrict property (@(posedge clk) req |-> grant);",
         "cover sequence (@(posedge clk) req ##1 grant) $display(\"hit\");",
         "assert (req || grant) $info(\"ok\") else $error(\"bad\");",
@@ -533,6 +516,14 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) count == 4'b1010);",
         "assert property (@(posedge clk) count == 'b1010);",
         "assert property (@(posedge clk) count == 4'sb1111);",
+        "assert property (@(posedge clk) {count[3:2], req} == 3'b101);",
+        "assert property (@(posedge clk) {2{req}} == 2'b11);",
+        "assert property (@(posedge clk) count inside {1, [3:5], 9});",
+        "assert property (@(posedge clk) count inside {4'b10xx});",
+        "assert property (@(posedge clk) count === 1);",
+        "assert property (@(posedge clk) count !== 1);",
+        "assert property (@(posedge clk) count ==? 4'b10??);",
+        "assert property (@(posedge clk) count !=? 4'b10xx);",
         "sequence hs(sequence a, sequence b = grant); a ##1 b; endsequence \
          assert property (@(posedge clk) hs(req));",
         "sequence hs(sequence a, sequence b); a ##1 b; endsequence : hs \

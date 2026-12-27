@@ -2,7 +2,8 @@
 //! SystemVerilog covergroups — coverpoints over property
 //! leaves, bins (ranges/values), ignore_bins, illegal_bins,
 //! crosses (with ignore/illegal combinations), collection over
-//! campaign traces, reporting, and cover-directed generation
+//! campaign traces (runtime on/off, default on), reporting
+//! with per-bin counts and JSON export, and cover-directed generation
 //! targets. See docs/FORMAL_CRG.md for the feature ledger.
 //!
 //! Semantics choices (named, SV-aligned where the surface
@@ -183,17 +184,181 @@ impl Cross {
     }
 }
 
+/// Per-bin hit count for one regular/ignore/illegal bin.
+/// `count` is the number of samples classified into the bin
+/// (0 for a bin never hit; ignore/illegal bins are never
+/// counted, so their counts stay 0 by construction).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BinCount {
+    /// Stable id: percent-encoded path components joined
+    /// by `/` (see `stable_id`).
+    pub id: String,
+    /// Hierarchical path: [group, coverpoint, bin].
+    pub path: Vec<String>,
+    pub name: String,
+    pub lo: u128,
+    pub hi: u128,
+    pub count: u64,
+}
+
+/// Detailed per-coverpoint report: every declared bin with
+/// its hit count, in declaration order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoverpointReport {
+    pub id: String,
+    /// Hierarchical path: [group, coverpoint].
+    pub path: Vec<String>,
+    pub name: String,
+    pub leaf: String,
+    pub weight: u64,
+    pub hit: usize,
+    pub total: usize,
+    pub bins: Vec<BinCount>,
+    pub ignore_bins: Vec<BinCount>,
+    pub illegal_bins: Vec<BinCount>,
+}
+
+/// Per-combination hit count for one cross combination
+/// (`bins` = bin name per point, in cross point order).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrossComboCount {
+    pub id: String,
+    /// Hierarchical path: [group, cross, bin...].
+    pub path: Vec<String>,
+    pub bins: Vec<String>,
+    pub count: u64,
+}
+
+/// Detailed per-cross report: every regular combination
+/// (product of regular bins minus ignore/illegal combos)
+/// with its hit count, in declaration enumeration order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrossReport {
+    pub id: String,
+    /// Hierarchical path: [group, cross].
+    pub path: Vec<String>,
+    pub name: String,
+    pub points: Vec<String>,
+    pub weight: u64,
+    pub hit: usize,
+    pub total: usize,
+    pub combos: Vec<CrossComboCount>,
+    pub ignore_combos: Vec<Vec<String>>,
+    pub illegal_combos: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CoverReport {
+    /// Stable id of the covergroup (percent-encoded name).
+    pub id: String,
+    /// Hierarchical path: [group].
+    pub path: Vec<String>,
+    /// Covergroup name.
+    pub name: String,
+    /// Whether collection was enabled when the report was
+    /// taken (disabled = no samples were counted while off).
+    pub enabled: bool,
     pub samples: u64,
-    /// (name, hit, total, weighted pct contribution name)
+    pub illegal_hits: u64,
+    /// (name, hit, total) per coverpoint, declaration order.
     pub points: Vec<(String, usize, usize)>,
     pub crosses: Vec<(String, usize, usize)>,
+    /// Per-bin counts, parallel to `points`/`crosses`.
+    pub point_details: Vec<CoverpointReport>,
+    pub cross_details: Vec<CrossReport>,
     pub hit: usize,
     pub total: usize,
     /// Weight-averaged coverage percent (SV covergroup
     /// `get_coverage` shape).
     pub weighted_pct: f64,
+}
+
+/// Stable hierarchical id: each path component
+/// percent-encoded (unreserved `A-Za-z0-9._-` kept, every
+/// other UTF-8 byte `%XX`), joined by `/`. Deterministic
+/// from names alone — same definition, same id, every run;
+/// a `/` inside a name can never alias a path boundary.
+pub fn stable_id(components: &[&str]) -> String {
+    let mut out = String::new();
+    for (i, comp) in components.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        for b in comp.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn json_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_bin(b: &BinCount, out: &mut String) {
+    out.push_str("{\"id\":");
+    json_escape(&b.id, out);
+    out.push_str(",\"path\":");
+    json_str_list(&b.path, out);
+    out.push_str(",\"name\":");
+    json_escape(&b.name, out);
+    // lo/hi are u128: strings, so no JSON parser loses
+    // precision above 2^53.
+    out.push_str(&format!(
+        ",\"lo\":\"{}\",\"hi\":\"{}\",\"count\":{}}}",
+        b.lo, b.hi, b.count
+    ));
+}
+
+fn json_bins(bins: &[BinCount], out: &mut String) {
+    out.push('[');
+    for (i, b) in bins.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_bin(b, out);
+    }
+    out.push(']');
+}
+
+fn json_str_list(items: &[String], out: &mut String) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_escape(item, out);
+    }
+    out.push(']');
+}
+
+fn json_combo_list(combos: &[Vec<String>], out: &mut String) {
+    out.push('[');
+    for (i, combo) in combos.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_str_list(combo, out);
+    }
+    out.push(']');
 }
 
 impl CoverReport {
@@ -219,7 +384,96 @@ impl CoverReport {
         for (name, hit, total) in &self.crosses {
             s.push_str(&format!("  cross {name}: {hit}/{total}\n"));
         }
+        if !self.enabled {
+            s.push_str("  (collection disabled)\n");
+        }
         s
+    }
+
+    /// Machine-readable export, schema `ratchet.coverage/1`:
+    /// covergroup name/enabled/samples/illegal_hits, totals
+    /// and percents, per-coverpoint bins (name, lo/hi as
+    /// decimal strings, hit count incl. zeros, ignore and
+    /// illegal bins), and per-cross combinations with hit
+    /// counts. Hand-rolled: no new dependency.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"schema\":\"ratchet.coverage/1\",\"id\":");
+        json_escape(&self.id, &mut out);
+        out.push_str(",\"path\":");
+        json_str_list(&self.path, &mut out);
+        out.push_str(",\"name\":");
+        json_escape(&self.name, &mut out);
+        out.push_str(&format!(
+            ",\"enabled\":{},\"samples\":{},\"illegal_hits\":{},\"hit\":{},\"total\":{},\"pct\":{:.4},\"weighted_pct\":{:.4},\"coverpoints\":[",
+            self.enabled,
+            self.samples,
+            self.illegal_hits,
+            self.hit,
+            self.total,
+            self.pct(),
+            self.weighted_pct
+        ));
+        for (i, p) in self.point_details.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            json_escape(&p.id, &mut out);
+            out.push_str(",\"path\":");
+            json_str_list(&p.path, &mut out);
+            out.push_str(",\"name\":");
+            json_escape(&p.name, &mut out);
+            out.push_str(",\"leaf\":");
+            json_escape(&p.leaf, &mut out);
+            out.push_str(&format!(
+                ",\"weight\":{},\"hit\":{},\"total\":{},\"bins\":",
+                p.weight, p.hit, p.total
+            ));
+            json_bins(&p.bins, &mut out);
+            out.push_str(",\"ignore_bins\":");
+            json_bins(&p.ignore_bins, &mut out);
+            out.push_str(",\"illegal_bins\":");
+            json_bins(&p.illegal_bins, &mut out);
+            out.push('}');
+        }
+        out.push_str("],\"crosses\":[");
+        for (i, c) in self.cross_details.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            json_escape(&c.id, &mut out);
+            out.push_str(",\"path\":");
+            json_str_list(&c.path, &mut out);
+            out.push_str(",\"name\":");
+            json_escape(&c.name, &mut out);
+            out.push_str(",\"points\":");
+            json_str_list(&c.points, &mut out);
+            out.push_str(&format!(
+                ",\"weight\":{},\"hit\":{},\"total\":{},\"combos\":[",
+                c.weight, c.hit, c.total
+            ));
+            for (j, combo) in c.combos.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"id\":");
+                json_escape(&combo.id, &mut out);
+                out.push_str(",\"path\":");
+                json_str_list(&combo.path, &mut out);
+                out.push_str(",\"bins\":");
+                json_str_list(&combo.bins, &mut out);
+                out.push_str(&format!(",\"count\":{}}}", combo.count));
+            }
+            out.push_str("],\"ignore_combos\":");
+            json_combo_list(&c.ignore_combos, &mut out);
+            out.push_str(",\"illegal_combos\":");
+            json_combo_list(&c.illegal_combos, &mut out);
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
     }
 }
 
@@ -239,6 +493,11 @@ pub struct Covergroup {
     cross_hits: BTreeMap<String, BTreeMap<Vec<String>, u64>>,
     pub samples: u64,
     pub illegal_hits: u64,
+    /// Runtime collection switch (default on, preserving
+    /// historical behavior). Off: `sample`/`sample_trace`
+    /// return immediately — no leaf lookup, no classify, no
+    /// counts, no illegal-bin check.
+    enabled: bool,
 }
 
 impl Covergroup {
@@ -251,7 +510,26 @@ impl Covergroup {
             cross_hits: BTreeMap::new(),
             samples: 0,
             illegal_hits: 0,
+            enabled: true,
         }
+    }
+
+    /// Whether coverage collection is currently on.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Runtime on/off switch. Turning collection off does
+    /// not clear counts already collected; turning it back
+    /// on resumes counting from them.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Builder form of `set_enabled`.
+    pub fn with_enabled(mut self, enabled: bool) -> Covergroup {
+        self.enabled = enabled;
+        self
     }
     pub fn add_point(&mut self, p: Coverpoint) -> Res<()> {
         p.validate()?;
@@ -324,6 +602,11 @@ impl Covergroup {
     /// Sample one cycle's leaf row. Illegal bin/combination
     /// hits are named errors (and counted in `illegal_hits`).
     pub fn sample(&mut self, row: &BTreeMap<String, u128>) -> Res<()> {
+        if !self.enabled {
+            // Collection off: no sampling overhead or counts
+            // (row is not even inspected).
+            return Ok(());
+        }
         self.samples += 1;
         let mut bin_of: BTreeMap<String, Option<String>> = BTreeMap::new();
         for p in &self.points {
@@ -404,7 +687,12 @@ impl Covergroup {
 
     pub fn report(&self) -> CoverReport {
         let mut report = CoverReport {
+            id: stable_id(&[&self.name]),
+            path: vec![self.name.clone()],
+            name: self.name.clone(),
+            enabled: self.enabled,
             samples: self.samples,
+            illegal_hits: self.illegal_hits,
             ..Default::default()
         };
         let mut weighted_sum = 0.0;
@@ -413,6 +701,31 @@ impl Covergroup {
             let hit = self.point_hits[&p.name].len();
             let total = p.bins.len();
             report.points.push((p.name.clone(), hit, total));
+            let counts = &self.point_hits[&p.name];
+            let detail = |bins: &[Bin]| -> Vec<BinCount> {
+                bins.iter()
+                    .map(|b| BinCount {
+                        id: stable_id(&[&self.name, &p.name, &b.name]),
+                        path: vec![self.name.clone(), p.name.clone(), b.name.clone()],
+                        name: b.name.clone(),
+                        lo: b.lo,
+                        hi: b.hi,
+                        count: counts.get(&b.name).copied().unwrap_or(0),
+                    })
+                    .collect()
+            };
+            report.point_details.push(CoverpointReport {
+                id: stable_id(&[&self.name, &p.name]),
+                path: vec![self.name.clone(), p.name.clone()],
+                name: p.name.clone(),
+                leaf: p.leaf.clone(),
+                weight: p.weight,
+                hit,
+                total,
+                bins: detail(&p.bins),
+                ignore_bins: detail(&p.ignore_bins),
+                illegal_bins: detail(&p.illegal_bins),
+            });
             report.hit += hit;
             report.total += total;
             weighted_sum += p.weight as f64 * hit as f64 / total as f64;
@@ -422,6 +735,61 @@ impl Covergroup {
             let hit = self.cross_hits[&c.name].len();
             let total = self.cross_total(c);
             report.crosses.push((c.name.clone(), hit, total));
+            // Enumerate every regular combination in
+            // declaration order, count 0 when never hit.
+            let point_bins: Vec<Vec<&Bin>> = c
+                .points
+                .iter()
+                .map(|name| {
+                    self.points
+                        .iter()
+                        .find(|p| &p.name == name)
+                        .unwrap()
+                        .bins
+                        .iter()
+                        .collect()
+                })
+                .collect();
+            let mut combos: Vec<Vec<String>> = vec![Vec::new()];
+            for bins in &point_bins {
+                let mut next = Vec::new();
+                for prefix in &combos {
+                    for bin in bins {
+                        let mut combo = prefix.clone();
+                        combo.push(bin.name.clone());
+                        next.push(combo);
+                    }
+                }
+                combos = next;
+            }
+            let combo_counts = combos
+                .into_iter()
+                .filter(|names| {
+                    !c.ignore_combos.contains(names) && !c.illegal_combos.contains(names)
+                })
+                .map(|names| {
+                    let mut path = vec![self.name.clone(), c.name.clone()];
+                    path.extend(names.iter().cloned());
+                    CrossComboCount {
+                        id: stable_id(&path.iter().map(|x| x.as_str()).collect::<Vec<_>>()),
+                        path,
+                        count: self.cross_hits[&c.name].get(&names).copied().unwrap_or(0),
+                        bins: names,
+                    }
+                })
+                .collect();
+            report.cross_details.push(CrossReport {
+                id: stable_id(&[&self.name, &c.name]),
+                path: vec![self.name.clone(), c.name.clone()],
+                name: c.name.clone(),
+                points: c.points.clone(),
+                weight: c.weight,
+                hit,
+                total,
+                combos: combo_counts,
+                ignore_combos: c.ignore_combos.clone(),
+                illegal_combos: c.illegal_combos.clone(),
+            });
             report.hit += hit;
             report.total += total;
             if total > 0 {
@@ -435,6 +803,17 @@ impl Covergroup {
             100.0
         };
         report
+    }
+
+    /// JSON export of the current report
+    /// (`CoverReport::to_json`, schema `ratchet.coverage/1`).
+    pub fn export_json(&self) -> String {
+        self.report().to_json()
+    }
+
+    /// Write the JSON export to `path` (created/truncated).
+    pub fn export_json_to(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.export_json())
     }
 
     fn bin_expr(&self, ts: &TransitionSystem, point: &Coverpoint, bin: &Bin) -> Expr {
@@ -525,4 +904,511 @@ impl Covergroup {
         }
         Ok(out)
     }
+}
+
+// ---------- merge / consolidate run JSON ----------
+
+/// Minimal JSON value for reading back `ratchet.coverage/1`
+/// exports (hand-rolled, no new dependency). Only the
+/// shapes the exporter emits need to round-trip; anything
+/// else is a named refusal, never a silent partial merge.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn err(&self, what: &str) -> CrgError {
+        CrgError::Refused(format!(
+            "coverage JSON merge refused: {what} at byte {}",
+            self.pos
+        ))
+    }
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+    fn peek(&mut self) -> Res<u8> {
+        self.ws();
+        self.bytes
+            .get(self.pos)
+            .copied()
+            .ok_or_else(|| self.err("unexpected end of input"))
+    }
+    fn expect(&mut self, b: u8) -> Res<()> {
+        if self.peek()? == b {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(self.err(&format!("expected `{}`", b as char)))
+        }
+    }
+    fn literal(&mut self, lit: &str, value: Json) -> Res<Json> {
+        if self.bytes[self.pos..].starts_with(lit.as_bytes()) {
+            self.pos += lit.len();
+            Ok(value)
+        } else {
+            Err(self.err("bad literal"))
+        }
+    }
+    fn string(&mut self) -> Res<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let b = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| self.err("unterminated string"))?;
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| self.err("unterminated escape"))?;
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| self.err("short \\u escape"))?;
+                            let text =
+                                std::str::from_utf8(hex).map_err(|_| self.err("bad \\u escape"))?;
+                            let mut code = u32::from_str_radix(text, 16)
+                                .map_err(|_| self.err("bad \\u escape"))?;
+                            self.pos += 4;
+                            // Surrogate pair.
+                            if (0xd800..0xdc00).contains(&code)
+                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u".as_slice())
+                            {
+                                let hex2 = self
+                                    .bytes
+                                    .get(self.pos + 2..self.pos + 6)
+                                    .ok_or_else(|| self.err("short surrogate"))?;
+                                let lo = u32::from_str_radix(
+                                    std::str::from_utf8(hex2)
+                                        .map_err(|_| self.err("bad surrogate"))?,
+                                    16,
+                                )
+                                .map_err(|_| self.err("bad surrogate"))?;
+                                if (0xdc00..0xe000).contains(&lo) {
+                                    code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+                                    self.pos += 6;
+                                }
+                            }
+                            out.push(
+                                char::from_u32(code)
+                                    .ok_or_else(|| self.err("bad \\u codepoint"))?,
+                            );
+                        }
+                        _ => return Err(self.err("bad escape")),
+                    }
+                }
+                _ => {
+                    // Reassemble one UTF-8 char.
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while end < self.bytes.len() && (self.bytes[end] & 0xc0) == 0x80 {
+                        end += 1;
+                    }
+                    let text = std::str::from_utf8(&self.bytes[start..end])
+                        .map_err(|_| self.err("invalid UTF-8 in string"))?;
+                    out.push_str(text);
+                    self.pos = end;
+                }
+            }
+        }
+    }
+    fn number(&mut self) -> Res<Json> {
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+            )
+        {
+            self.pos += 1;
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| self.err("bad number"))?;
+        text.parse::<f64>()
+            .map(Json::Num)
+            .map_err(|_| self.err("bad number"))
+    }
+    fn value(&mut self) -> Res<Json> {
+        match self.peek()? {
+            b'{' => {
+                self.pos += 1;
+                let mut obj = Vec::new();
+                if self.peek()? == b'}' {
+                    self.pos += 1;
+                    return Ok(Json::Obj(obj));
+                }
+                loop {
+                    let key = self.string()?;
+                    self.expect(b':')?;
+                    let val = self.value()?;
+                    obj.push((key, val));
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Ok(Json::Obj(obj));
+                        }
+                        _ => return Err(self.err("expected `,` or `}`")),
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut arr = Vec::new();
+                if self.peek()? == b']' {
+                    self.pos += 1;
+                    return Ok(Json::Arr(arr));
+                }
+                loop {
+                    arr.push(self.value()?);
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Ok(Json::Arr(arr));
+                        }
+                        _ => return Err(self.err("expected `,` or `]`")),
+                    }
+                }
+            }
+            b'"' => Ok(Json::Str(self.string()?)),
+            b't' => self.literal("true", Json::Bool(true)),
+            b'f' => self.literal("false", Json::Bool(false)),
+            b'n' => self.literal("null", Json::Null),
+            _ => self.number(),
+        }
+    }
+}
+
+fn parse_json(text: &str) -> Res<Json> {
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.value()?;
+    parser.ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.err("trailing data after JSON value"));
+    }
+    Ok(value)
+}
+
+fn merge_refused(what: String) -> CrgError {
+    CrgError::Refused(format!("coverage JSON merge refused: {what}"))
+}
+
+fn jfield<'a>(obj: &'a Json, key: &str) -> Res<&'a Json> {
+    match obj {
+        Json::Obj(fields) => fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .ok_or_else(|| merge_refused(format!("missing field `{key}`"))),
+        _ => Err(merge_refused(format!("expected object for `{key}`"))),
+    }
+}
+
+fn jstr(obj: &Json, key: &str) -> Res<String> {
+    match jfield(obj, key)? {
+        Json::Str(s) => Ok(s.clone()),
+        _ => Err(merge_refused(format!("field `{key}` is not a string"))),
+    }
+}
+
+fn jbool(obj: &Json, key: &str) -> Res<bool> {
+    match jfield(obj, key)? {
+        Json::Bool(b) => Ok(*b),
+        _ => Err(merge_refused(format!("field `{key}` is not a bool"))),
+    }
+}
+
+fn ju64(obj: &Json, key: &str) -> Res<u64> {
+    match jfield(obj, key)? {
+        Json::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => Ok(*n as u64),
+        _ => Err(merge_refused(format!(
+            "field `{key}` is not a non-negative integer"
+        ))),
+    }
+}
+
+fn jarr<'a>(obj: &'a Json, key: &str) -> Res<&'a [Json]> {
+    match jfield(obj, key)? {
+        Json::Arr(items) => Ok(items),
+        _ => Err(merge_refused(format!("field `{key}` is not an array"))),
+    }
+}
+
+fn jstr_list(obj: &Json, key: &str) -> Res<Vec<String>> {
+    jarr(obj, key)?
+        .iter()
+        .map(|item| match item {
+            Json::Str(s) => Ok(s.clone()),
+            _ => Err(merge_refused(format!("field `{key}` holds a non-string"))),
+        })
+        .collect()
+}
+
+fn jbin(obj: &Json) -> Res<BinCount> {
+    let lo: u128 = jstr(obj, "lo")?
+        .parse()
+        .map_err(|_| merge_refused("bin `lo` is not a decimal u128".into()))?;
+    let hi: u128 = jstr(obj, "hi")?
+        .parse()
+        .map_err(|_| merge_refused("bin `hi` is not a decimal u128".into()))?;
+    Ok(BinCount {
+        id: jstr(obj, "id")?,
+        path: jstr_list(obj, "path")?,
+        name: jstr(obj, "name")?,
+        lo,
+        hi,
+        count: ju64(obj, "count")?,
+    })
+}
+
+fn jbins(obj: &Json, key: &str) -> Res<Vec<BinCount>> {
+    jarr(obj, key)?.iter().map(jbin).collect()
+}
+
+fn report_from_json(text: &str) -> Res<CoverReport> {
+    let root = parse_json(text)?;
+    let schema = jstr(&root, "schema")?;
+    if schema != "ratchet.coverage/1" {
+        return Err(merge_refused(format!(
+            "schema `{schema}` is not `ratchet.coverage/1`"
+        )));
+    }
+    let mut report = CoverReport {
+        id: jstr(&root, "id")?,
+        path: jstr_list(&root, "path")?,
+        name: jstr(&root, "name")?,
+        enabled: jbool(&root, "enabled")?,
+        samples: ju64(&root, "samples")?,
+        illegal_hits: ju64(&root, "illegal_hits")?,
+        ..Default::default()
+    };
+    for p in jarr(&root, "coverpoints")? {
+        report.point_details.push(CoverpointReport {
+            id: jstr(p, "id")?,
+            path: jstr_list(p, "path")?,
+            name: jstr(p, "name")?,
+            leaf: jstr(p, "leaf")?,
+            weight: ju64(p, "weight")?,
+            hit: ju64(p, "hit")? as usize,
+            total: ju64(p, "total")? as usize,
+            bins: jbins(p, "bins")?,
+            ignore_bins: jbins(p, "ignore_bins")?,
+            illegal_bins: jbins(p, "illegal_bins")?,
+        });
+    }
+    for c in jarr(&root, "crosses")? {
+        let mut combos = Vec::new();
+        for combo in jarr(c, "combos")? {
+            combos.push(CrossComboCount {
+                id: jstr(combo, "id")?,
+                path: jstr_list(combo, "path")?,
+                bins: jstr_list(combo, "bins")?,
+                count: ju64(combo, "count")?,
+            });
+        }
+        let combo_lists = |key: &str| -> Res<Vec<Vec<String>>> {
+            jarr(c, key)?
+                .iter()
+                .map(|item| match item {
+                    Json::Arr(names) => names
+                        .iter()
+                        .map(|n| match n {
+                            Json::Str(s) => Ok(s.clone()),
+                            _ => Err(merge_refused(format!("`{key}` holds a non-string"))),
+                        })
+                        .collect(),
+                    _ => Err(merge_refused(format!("`{key}` holds a non-array"))),
+                })
+                .collect()
+        };
+        report.cross_details.push(CrossReport {
+            id: jstr(c, "id")?,
+            path: jstr_list(c, "path")?,
+            name: jstr(c, "name")?,
+            points: jstr_list(c, "points")?,
+            weight: ju64(c, "weight")?,
+            hit: ju64(c, "hit")? as usize,
+            total: ju64(c, "total")? as usize,
+            combos,
+            ignore_combos: combo_lists("ignore_combos")?,
+            illegal_combos: combo_lists("illegal_combos")?,
+        });
+    }
+    recompute_totals(&mut report);
+    Ok(report)
+}
+
+/// Recompute hit/total/weighted fields from per-bin counts
+/// (single source of truth after a merge).
+fn recompute_totals(report: &mut CoverReport) {
+    report.points.clear();
+    report.crosses.clear();
+    report.hit = 0;
+    report.total = 0;
+    let mut weighted_sum = 0.0;
+    let mut weight_total = 0.0;
+    for p in &mut report.point_details {
+        p.hit = p.bins.iter().filter(|b| b.count > 0).count();
+        p.total = p.bins.len();
+        report.points.push((p.name.clone(), p.hit, p.total));
+        report.hit += p.hit;
+        report.total += p.total;
+        if p.total > 0 {
+            weighted_sum += p.weight as f64 * p.hit as f64 / p.total as f64;
+            weight_total += p.weight as f64;
+        }
+    }
+    for c in &mut report.cross_details {
+        c.hit = c.combos.iter().filter(|b| b.count > 0).count();
+        c.total = c.combos.len();
+        report.crosses.push((c.name.clone(), c.hit, c.total));
+        report.hit += c.hit;
+        report.total += c.total;
+        if c.total > 0 {
+            weighted_sum += c.weight as f64 * c.hit as f64 / c.total as f64;
+            weight_total += c.weight as f64;
+        }
+    }
+    report.weighted_pct = if weight_total > 0.0 {
+        weighted_sum / weight_total * 100.0
+    } else {
+        100.0
+    };
+}
+
+fn same_bin_definition(a: &[BinCount], b: &[BinCount]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id && x.path == y.path && x.name == y.name && x.lo == y.lo && x.hi == y.hi
+        })
+}
+
+/// Consolidate coverage reports from multiple runs of the
+/// same covergroup definition: samples/illegal_hits and
+/// every per-bin/per-combination count sum, hit/total and
+/// percents recompute from counts, `enabled` is true when
+/// any input run had collection on. Definition mismatch
+/// (group id, leaf, weight, bin/combo sets or bounds) is a
+/// named refusal — never a silent partial merge.
+pub fn merge_reports(reports: &[CoverReport]) -> Res<CoverReport> {
+    let Some(first) = reports.first() else {
+        return Err(merge_refused("no input reports".into()));
+    };
+    let mut merged = first.clone();
+    for other in &reports[1..] {
+        if other.id != merged.id || other.path != merged.path {
+            return Err(merge_refused(format!(
+                "covergroup id `{}` does not match `{}`",
+                other.id, merged.id
+            )));
+        }
+        merged.samples += other.samples;
+        merged.illegal_hits += other.illegal_hits;
+        merged.enabled |= other.enabled;
+        if other.point_details.len() != merged.point_details.len()
+            || other.cross_details.len() != merged.cross_details.len()
+        {
+            return Err(merge_refused(
+                "coverpoint/cross count differs between runs".into(),
+            ));
+        }
+        for (dst, src) in merged
+            .point_details
+            .iter_mut()
+            .zip(other.point_details.iter())
+        {
+            if dst.id != src.id
+                || dst.leaf != src.leaf
+                || dst.weight != src.weight
+                || !same_bin_definition(&dst.bins, &src.bins)
+                || !same_bin_definition(&dst.ignore_bins, &src.ignore_bins)
+                || !same_bin_definition(&dst.illegal_bins, &src.illegal_bins)
+            {
+                return Err(merge_refused(format!(
+                    "coverpoint `{}` definition differs between runs",
+                    dst.id
+                )));
+            }
+            for (d, s) in dst.bins.iter_mut().zip(src.bins.iter()) {
+                d.count += s.count;
+            }
+        }
+        for (dst, src) in merged
+            .cross_details
+            .iter_mut()
+            .zip(other.cross_details.iter())
+        {
+            if dst.id != src.id
+                || dst.points != src.points
+                || dst.weight != src.weight
+                || dst.ignore_combos != src.ignore_combos
+                || dst.illegal_combos != src.illegal_combos
+                || dst.combos.len() != src.combos.len()
+                || dst
+                    .combos
+                    .iter()
+                    .zip(src.combos.iter())
+                    .any(|(d, s)| d.id != s.id || d.path != s.path || d.bins != s.bins)
+            {
+                return Err(merge_refused(format!(
+                    "cross `{}` definition differs between runs",
+                    dst.id
+                )));
+            }
+            for (d, s) in dst.combos.iter_mut().zip(src.combos.iter()) {
+                d.count += s.count;
+            }
+        }
+    }
+    recompute_totals(&mut merged);
+    Ok(merged)
+}
+
+/// Consolidate multiple run exports (`ratchet.coverage/1`
+/// JSON texts) into one full test-run coverage JSON.
+/// Order-independent for counts; see `merge_reports` for
+/// the refusal rules.
+pub fn merge_coverage_json(inputs: &[&str]) -> Res<String> {
+    if inputs.is_empty() {
+        return Err(merge_refused("no input JSON documents".into()));
+    }
+    let reports: Vec<CoverReport> = inputs
+        .iter()
+        .map(|text| report_from_json(text))
+        .collect::<Res<Vec<_>>>()?;
+    Ok(merge_reports(&reports)?.to_json())
 }

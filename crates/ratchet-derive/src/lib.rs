@@ -10250,16 +10250,8 @@ impl SvaParser {
             return None;
         }
         let construct = match name {
-            "eventually" => "weak eventually operator (use s_eventually, or bounded ##[m:n])".to_string(),
-            "accept_on" => "accept_on abort operator".to_string(),
-            "reject_on" => "reject_on abort operator".to_string(),
-            "sync_accept_on" => "sync_accept_on abort operator".to_string(),
-            "sync_reject_on" => "sync_reject_on abort operator".to_string(),
             "disable" => "nested disable iff (only at the property_spec start, after @(posedge clk))".to_string(),
-            "strong" => "strong(sequence) (bounded forms are strong at match end; unbounded spells s_eventually / [->n])".to_string(),
-            "weak" => "weak(sequence) (bounded forms spell ##[m:n] / [*n])".to_string(),
-            "s_always" => "s_always (bounded-range only in IEEE 1800; use always for unbounded G)".to_string(),
-            "inside" => "inside set-membership operator (use comparison chains)".to_string(),
+            "inside" => "inside {..} without a left operand (spell e inside {..})".to_string(),
             "local" | "untyped" | "var" => {
                 "sequence/property local variable declaration here (declare locals at the sequence/property head)".to_string()
             }
@@ -10351,7 +10343,7 @@ impl SvaParser {
                     if g.delimiter() == proc_macro2::Delimiter::Brace)
                 {
                     return Some(self.refused(
-                        "concatenation/replication/streaming {..} expression",
+                        "concatenation/inside {..} here (expression position only)",
                     ));
                 }
                 return None;
@@ -11085,39 +11077,180 @@ impl SvaParser {
         }
         Ok(cur)
     }
+    /// `[m:n]` / `[m:$]` bracket group after a ranged
+    /// operator; returns (m, Some(n) / None for $).
+    fn range_bracket(
+        &mut self,
+        name: &str,
+    ) -> syn::Result<(u32, Option<u32>)> {
+        let mut sub = match self.next() {
+            Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket =>
+            {
+                SvaParser {
+                    toks: g.stream().into_iter().collect(),
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
+                }
+            }
+            _ => unreachable!(),
+        };
+        let m = sub.int_lit()?;
+        if !sub.eat_punct(':') {
+            return Err(self.refused(&format!(
+                "{name} [m] single-bound range (spell {name} [m:n] p or {name} [m:$] p)"
+            )));
+        }
+        let n = if sub.eat_punct('$') {
+            None
+        } else {
+            Some(sub.int_lit()?)
+        };
+        if sub.peek().is_some() {
+            return Err(sub.trailing_refusal(name));
+        }
+        if m < 0 || n.is_some_and(|n| n < m) {
+            return Err(self.err(format!(
+                "sva!: bad {name} range bounds {m}:{n:?} (named refusal)"
+            )));
+        }
+        Ok((m as u32, n.map(|n| n as u32)))
+    }
+
     fn unary(&mut self) -> syn::Result<TokenStream2> {
         if self.eat_punct('!') {
             let inner = self.unary()?;
             return Ok(quote!(::ratchet_formal::prop::Prop::Not(Box::new(#inner))));
         }
-        // Full-LTL prefixes: `s_eventually p`, `always p`
-        // (unbounded G; SVA `s_always` is bounded-range
-        // only and stays refused in this surface).
-        if self.eat_ident("s_eventually") {
-            if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
-                if g.delimiter() == proc_macro2::Delimiter::Bracket)
-            {
-                return Err(self.refused(
-                    "s_eventually [m:n] ranged eventually (use ##[m:n] delay, or s_eventually unbounded)",
-                ));
+        // Full-LTL + ranged prefixes: `s_eventually p`,
+        // `always p` (unbounded G), ranged
+        // `always [m:n] p` / `s_always [m:n] p` /
+        // `always [m:$] p`, `eventually [m:n] p` /
+        // `s_eventually [m:n] p` / `s_eventually [m:$] p`.
+        // IEEE-illegal `s_always [m:$]` and
+        // `eventually [m:$]` refuse by name here (and in
+        // breadth_error for combinator-built props).
+        for (name, always_op, strong) in [
+            ("s_eventually", false, true),
+            ("eventually", false, false),
+            ("s_always", true, true),
+            ("always", true, false),
+        ] {
+            if !self.peek_operator(name) {
+                continue;
             }
-            let inner = self.unary()?;
-            return Ok(quote!(
-                ::ratchet_formal::prop::Prop::StrongEventually(Box::new(#inner))
-            ));
+            // A bound leaf named e.g. `always` with no
+            // operand/range following stays a leaf
+            // (peek_operator); `eventually`/`s_always`
+            // without a range refuse by name below.
+            self.pos += 1;
+            let bracket = matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket);
+            if !bracket {
+                match name {
+                    "s_eventually" => {
+                        let inner = self.unary()?;
+                        return Ok(quote!(
+                            ::ratchet_formal::prop::Prop::StrongEventually(Box::new(#inner))
+                        ));
+                    }
+                    "always" => {
+                        let inner = self.unary()?;
+                        return Ok(quote!(
+                            ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
+                        ));
+                    }
+                    "eventually" => {
+                        return Err(self.refused(
+                            "eventually without a range (weak eventually spells eventually [m:n] p; unbounded spells s_eventually p)",
+                        ));
+                    }
+                    _ => {
+                        return Err(self.refused(
+                            "s_always without a bounded range (IEEE 1800 16.12.11: s_always [m:n] p; unbounded G spells always p)",
+                        ));
+                    }
+                }
+            }
+            let (m, n) = self.range_bracket(name)?;
+            match (name, n) {
+                ("s_always", None) => {
+                    return Err(self.refused(
+                        "s_always [m:$] unbounded strong always (IEEE 1800 16.12.11 requires a bounded range; spell always [m:$] p)",
+                    ));
+                }
+                ("eventually", None) => {
+                    return Err(self.refused(
+                        "eventually [m:$] unbounded weak eventually (IEEE 1800 16.12.13 requires a bounded range; spell s_eventually [m:$] p)",
+                    ));
+                }
+                _ => {}
+            }
+            let inner = self.seq_expr()?;
+            let n_tok = match n {
+                Some(n) => quote!(Some(#n)),
+                None => quote!(None),
+            };
+            return Ok(if always_op {
+                quote!(
+                    ::ratchet_formal::prop::Prop::RangedAlways(
+                        #m, #n_tok, #strong, Box::new(#inner)
+                    )
+                )
+            } else {
+                quote!(
+                    ::ratchet_formal::prop::Prop::RangedEventually(
+                        #m, #n_tok, #strong, Box::new(#inner)
+                    )
+                )
+            });
         }
-        if self.eat_ident("always") {
-            if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
-                if g.delimiter() == proc_macro2::Delimiter::Bracket)
-            {
-                return Err(self.refused(
-                    "always [m:n] ranged always (use bounded repetition [*n] / ##[m:n])",
+        // Abort family: `accept_on (c) p` etc. The
+        // condition group is a boolean expression; the
+        // body is a sequence expression (prefix
+        // precedence, like `not`).
+        for (name, kind) in [
+            ("accept_on", "AcceptOn"),
+            ("reject_on", "RejectOn"),
+            ("sync_accept_on", "SyncAcceptOn"),
+            ("sync_reject_on", "SyncRejectOn"),
+        ] {
+            if self.peek_operator(name) {
+                self.pos += 1;
+                let mut sub = self.group()?;
+                let cond = sub.bool_expr()?;
+                if sub.peek().is_some() {
+                    return Err(sub.trailing_refusal(name));
+                }
+                let inner = self.seq_expr()?;
+                let kind = syn::Ident::new(kind, proc_macro2::Span::call_site());
+                return Ok(quote!(
+                    ::ratchet_formal::prop::Prop::Abort(
+                        ::ratchet_formal::prop::AbortKind::#kind,
+                        Box::new(#cond),
+                        Box::new(#inner)
+                    )
                 ));
             }
-            let inner = self.unary()?;
-            return Ok(quote!(
-                ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
-            ));
+        }
+        // strong(seq) / weak(seq).
+        for (name, strong) in [("strong", true), ("weak", false)] {
+            if self.peek_operator(name) {
+                self.pos += 1;
+                let mut sub = self.group()?;
+                let inner = sub.prop()?;
+                if sub.peek().is_some() {
+                    return Err(sub.trailing_refusal(name));
+                }
+                return Ok(quote!(
+                    ::ratchet_formal::prop::Prop::SeqStrength(
+                        #strong, Box::new(#inner)
+                    )
+                ));
+            }
         }
         // Cheap property operators (2026-12-27): prefix
         // not / nexttime / s_nexttime / if / case. The
@@ -11193,7 +11326,8 @@ impl SvaParser {
         }
         // Expression-prefix operators (bitwise ~,
         // reduction & | ^ ~& ~| ~^, sized/unsized based
-        // literal) are arithmetic-predicate primaries.
+        // literal, concatenation {..}) are
+        // arithmetic-predicate primaries.
         if matches!(
             self.peek(),
             Some(proc_macro2::TokenTree::Punct(punct))
@@ -11201,6 +11335,11 @@ impl SvaParser {
         ) || (self.peek_punct('&') && self.punct_at(1) != Some('&'))
             || (self.peek_punct('|')
                 && !matches!(self.punct_at(1), Some('|') | Some('-') | Some('=')))
+            || matches!(
+                self.peek(),
+                Some(proc_macro2::TokenTree::Group(g))
+                    if g.delimiter() == proc_macro2::Delimiter::Brace
+            )
         {
             return self.primary();
         }
@@ -11963,9 +12102,15 @@ impl SvaParser {
                         ) {
                             return false;
                         }
+                        if id.to_string() == "inside" {
+                            has = true;
+                        }
                     }
                     proc_macro2::TokenTree::Group(inner) => {
-                        if group_has_expr(&inner) {
+                        if inner.delimiter()
+                            == proc_macro2::Delimiter::Brace
+                            || group_has_expr(&inner)
+                        {
                             has = true;
                         }
                     }
@@ -12056,7 +12201,10 @@ impl SvaParser {
             }
             match &self.toks[i] {
                 proc_macro2::TokenTree::Group(g) => {
-                    if g.delimiter() == proc_macro2::Delimiter::Bracket {
+                    if g.delimiter() == proc_macro2::Delimiter::Brace {
+                        // Concatenation / inside set.
+                        has_arith = true;
+                    } else if g.delimiter() == proc_macro2::Delimiter::Bracket {
                         let inner: Vec<_> =
                             g.stream().into_iter().collect();
                         let first = inner.first();
@@ -12203,6 +12351,16 @@ impl SvaParser {
                             }
                         }
                         '=' | '!' => {
+                            // ===/!==/==?/!=? are arithmetic
+                            // predicate operators.
+                            if punct_at(&self.toks, i + 1) == Some('=')
+                                && matches!(
+                                    punct_at(&self.toks, i + 2),
+                                    Some('=') | Some('?')
+                                )
+                            {
+                                has_arith = true;
+                            }
                             let mut j = i + 1;
                             if punct_at(&self.toks, j) == Some('=') {
                                 j += 1;
@@ -12226,6 +12384,12 @@ impl SvaParser {
                         }
                         _ => i += 1,
                     }
+                }
+                proc_macro2::TokenTree::Ident(id) => {
+                    if id.to_string() == "inside" && i > self.pos {
+                        has_arith = true;
+                    }
+                    i += 1;
                 }
                 _ => i += 1,
             }
@@ -12401,15 +12565,45 @@ impl SvaParser {
     /// signedness, e.g. `(x as i32) / 2`).
     /// Token-level named refusals inside a collected
     /// arithmetic predicate: constructs outside the
-    /// expression fragment (concat, case/wildcard
-    /// equality, function calls, system functions,
-    /// malformed sized literals) refuse by name at macro
-    /// time; bitwise/shift/ternary/select/sized-literal
-    /// forms are in the fragment (2026-12-27).
+    /// expression fragment (streaming concat, function
+    /// calls, system functions, malformed sized
+    /// literals) refuse by name at macro time;
+    /// bitwise/shift/ternary/select/sized-literal and
+    /// concat/inside/case/wildcard forms are in the
+    /// fragment (2026-12-27). A pattern literal's x/z
+    /// digits are admitted only in a predicate carrying
+    /// ==?/!=?/inside (the runtime parser pins the
+    /// exact position by name).
     fn check_arith_tokens(
         &self,
         toks: &[proc_macro2::TokenTree],
     ) -> syn::Result<()> {
+        self.check_arith_tokens_ctx(toks, false)
+    }
+    fn check_arith_tokens_ctx(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+        wildcard_ctx: bool,
+    ) -> syn::Result<()> {
+        fn has_wildcard(toks: &[proc_macro2::TokenTree]) -> bool {
+            let punct_at = |i: usize| match toks.get(i) {
+                Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
+                _ => None,
+            };
+            toks.iter().enumerate().any(|(i, t)| match t {
+                proc_macro2::TokenTree::Ident(id) => id.to_string() == "inside",
+                proc_macro2::TokenTree::Punct(punct) => {
+                    matches!(punct.as_char(), '=' | '!')
+                        && punct_at(i + 1) == Some('=')
+                        && punct_at(i + 2) == Some('?')
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    has_wildcard(&g.stream().into_iter().collect::<Vec<_>>())
+                }
+                _ => false,
+            })
+        }
+        let wildcard_ctx = wildcard_ctx || has_wildcard(toks);
         let punct_at = |i: usize| match toks.get(i) {
             Some(proc_macro2::TokenTree::Punct(p)) => Some(p.as_char()),
             _ => None,
@@ -12428,8 +12622,17 @@ impl SvaParser {
                         continue;
                     }
                     if !prev_dot {
-                        if let Some(e) = self.keyword_refusal(&name) {
-                            return Err(e);
+                        let inside_op = name == "inside"
+                            && matches!(
+                                toks.get(i + 1),
+                                Some(proc_macro2::TokenTree::Group(g))
+                                    if g.delimiter()
+                                        == proc_macro2::Delimiter::Brace
+                            );
+                        if !inside_op {
+                            if let Some(e) = self.keyword_refusal(&name) {
+                                return Err(e);
+                            }
                         }
                         // Function call: ident + paren group,
                         // not an in-block spec (the local
@@ -12450,20 +12653,66 @@ impl SvaParser {
                     prev_dot = false;
                 }
                 proc_macro2::TokenTree::Group(g) => {
-                    match g.delimiter() {
-                        proc_macro2::Delimiter::Brace => {
+                    let inner: Vec<_> = g.stream().into_iter().collect();
+                    if g.delimiter() == proc_macro2::Delimiter::Brace {
+                        // Streaming concatenation
+                        // {>>{..}}/{<<{..}} refuses by
+                        // name; plain concat/replication
+                        // and inside sets are in fragment.
+                        let streaming = matches!(
+                            (inner.first(), inner.get(1)),
+                            (
+                                Some(proc_macro2::TokenTree::Punct(a)),
+                                Some(proc_macro2::TokenTree::Punct(b)),
+                            ) if a.as_char() == b.as_char()
+                                && matches!(a.as_char(), '>' | '<')
+                        );
+                        if streaming {
                             return Err(self.refused(
-                                "concatenation/replication/streaming {..} expression",
+                                "streaming concatenation {>>{..}}/{<<{..}}",
                             ));
                         }
-                        // Bracket groups are selects or the
-                        // const family index; the expression
-                        // parser validates their form.
-                        proc_macro2::Delimiter::Bracket => {}
-                        _ => {}
+                        // Unsized constant concat operand
+                        // refuses at macro time (an inside
+                        // set's literal items are fine).
+                        let inside_set = i > 0
+                            && matches!(
+                                &toks[i - 1],
+                                proc_macro2::TokenTree::Ident(id)
+                                    if id.to_string() == "inside"
+                            );
+                        if !inside_set {
+                            let mut operand: Vec<&proc_macro2::TokenTree> =
+                                Vec::new();
+                            let mut operands = Vec::new();
+                            for t in &inner {
+                                if matches!(t, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',') {
+                                    operands.push(std::mem::take(&mut operand));
+                                } else {
+                                    operand.push(t);
+                                }
+                            }
+                            operands.push(operand);
+                            for operand in operands {
+                                let bare_literal = match operand.as_slice() {
+                                    [proc_macro2::TokenTree::Literal(_)] => {
+                                        true
+                                    }
+                                    [
+                                        proc_macro2::TokenTree::Punct(punct),
+                                        proc_macro2::TokenTree::Literal(_),
+                                    ] => punct.as_char() == '-',
+                                    _ => false,
+                                };
+                                if bare_literal {
+                                    return Err(self.refused(
+                                        "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal)",
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    let inner: Vec<_> = g.stream().into_iter().collect();
-                    self.check_arith_tokens(&inner)?;
+                    self.check_arith_tokens_ctx(&inner, wildcard_ctx)?;
                     prev_dot = false;
                     prev_quote = false;
                 }
@@ -12509,11 +12758,13 @@ impl SvaParser {
                                         "based literal or cast (use a sized based literal like 4'b1010; casts spell (x as u8))",
                                     ));
                                 }
-                                if digits.chars().any(|ch| {
-                                    matches!(ch, 'x' | 'X' | 'z' | 'Z' | '?')
-                                }) {
+                                if !wildcard_ctx
+                                    && digits.chars().any(|ch| {
+                                        matches!(ch, 'x' | 'X' | 'z' | 'Z' | '?')
+                                    })
+                                {
                                     return Err(self.refused(
-                                        "sized based literal with x/z digits (4-state)",
+                                        "sized based literal with x/z digits (4-state; pattern digits belong in ==?/!=?/inside)",
                                     ));
                                 }
                             }
@@ -12533,18 +12784,6 @@ impl SvaParser {
                         continue;
                     }
                     let construct = match (c, punct_at(i + 1), punct_at(i + 2)) {
-                        ('=', Some('='), Some('=')) => Some(
-                            "case equality === operator (4-state; use ==)",
-                        ),
-                        ('!', Some('='), Some('=')) => Some(
-                            "case inequality !== operator (4-state; use !=)",
-                        ),
-                        ('=', Some('='), Some('?')) => Some(
-                            "wildcard equality ==? operator (4-state; use ==)",
-                        ),
-                        ('!', Some('='), Some('?')) => Some(
-                            "wildcard inequality !=? operator (4-state; use !=)",
-                        ),
                         ('@', _, _) => Some(
                             "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only)",
                         ),
@@ -12588,7 +12827,7 @@ impl SvaParser {
                 let mut prev_dot = false;
                 let mut prev_as = false;
                 let mut prev_quote = false;
-                for t in toks {
+                for (idx, t) in toks.iter().enumerate() {
                     match t {
                         proc_macro2::TokenTree::Ident(id) => {
                             let name = id.to_string();
@@ -12598,8 +12837,16 @@ impl SvaParser {
                                 prev_as = false;
                                 continue;
                             }
+                            let inside_op = name == "inside"
+                                && matches!(
+                                    toks.get(idx + 1),
+                                    Some(proc_macro2::TokenTree::Group(g))
+                                        if g.delimiter()
+                                            == proc_macro2::Delimiter::Brace
+                                );
                             if !prev_dot
                                 && !prev_as
+                                && !inside_op
                                 && name != "as"
                                 && name != "true"
                                 && name != "false"
@@ -12643,8 +12890,107 @@ impl SvaParser {
         }
         let mut stack = self.spec_stack.clone();
         let expanded = self.expand_spec_tokens(&collected, &mut stack)?;
-        let text: TokenStream2 = expanded.into_iter().collect();
-        let text = text.to_string();
+        // Pattern ? digits tokenize as separate puncts
+        // (`4'b10??` -> 4 ' b10 ? ?); in a wildcard
+        // predicate join them back onto the based
+        // literal so the runtime lexer reads one
+        // pattern. A ternary ? in the same predicate
+        // after a based literal would join too and
+        // refuse by name there (named boundary).
+        let text = {
+            fn has_wildcard(toks: &[proc_macro2::TokenTree]) -> bool {
+                let punct_at = |i: usize| match toks.get(i) {
+                    Some(proc_macro2::TokenTree::Punct(p)) => {
+                        Some(p.as_char())
+                    }
+                    _ => None,
+                };
+                toks.iter().enumerate().any(|(i, t)| match t {
+                    proc_macro2::TokenTree::Ident(id) => {
+                        id.to_string() == "inside"
+                    }
+                    proc_macro2::TokenTree::Punct(punct) => {
+                        matches!(punct.as_char(), '=' | '!')
+                            && punct_at(i + 1) == Some('=')
+                            && punct_at(i + 2) == Some('?')
+                    }
+                    proc_macro2::TokenTree::Group(g) => has_wildcard(
+                        &g.stream().into_iter().collect::<Vec<_>>(),
+                    ),
+                    _ => false,
+                })
+            }
+            fn render(
+                toks: &[proc_macro2::TokenTree],
+                wildcard: bool,
+            ) -> String {
+                let mut out = String::new();
+                let mut prev_quote = false;
+                let mut prev_pattern = false;
+                for t in toks {
+                    match t {
+                        proc_macro2::TokenTree::Group(g) => {
+                            let (open, close) = match g.delimiter() {
+                                proc_macro2::Delimiter::Parenthesis => {
+                                    ("(", ")")
+                                }
+                                proc_macro2::Delimiter::Brace => {
+                                    ("{", "}")
+                                }
+                                proc_macro2::Delimiter::Bracket => {
+                                    ("[", "]")
+                                }
+                                proc_macro2::Delimiter::None => ("", ""),
+                            };
+                            out.push_str(open);
+                            out.push_str(&render(
+                                &g.stream().into_iter().collect::<Vec<_>>(),
+                                wildcard,
+                            ));
+                            out.push_str(close);
+                            out.push(' ');
+                            prev_quote = false;
+                            prev_pattern = false;
+                        }
+                        proc_macro2::TokenTree::Punct(punct)
+                            if wildcard
+                                && punct.as_char() == '?'
+                                && prev_pattern =>
+                        {
+                            out.push('?');
+                        }
+                        proc_macro2::TokenTree::Ident(id) if prev_quote => {
+                            out.push_str(&id.to_string());
+                            prev_pattern = true;
+                            prev_quote = false;
+                        }
+                        other => {
+                            out.push_str(&other.to_string());
+                            // No space after punctuation:
+                            // joint operators (==, &&, <<)
+                            // must stay joint for the
+                            // runtime lexer.
+                            if !matches!(
+                                other,
+                                proc_macro2::TokenTree::Punct(_)
+                            ) {
+                                out.push(' ');
+                            }
+                            prev_quote = matches!(
+                                other,
+                                proc_macro2::TokenTree::Punct(punct)
+                                    if punct.as_char() == '\''
+                            );
+                            if !prev_quote {
+                                prev_pattern = false;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            render(&expanded, has_wildcard(&expanded))
+        };
         check_sva_division_guards(&text).map_err(|e| self.err(e))?;
         let base = quote!({
             match ::ratchet_formal::prop::parse_prop_str(
