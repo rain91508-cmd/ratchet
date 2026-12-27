@@ -12345,7 +12345,7 @@ fn lower_match_arm(
     Ok(())
 }
 
-pub(crate) const CACHE_VERSION: &str = "26";
+pub(crate) const CACHE_VERSION: &str = "27";
 
 
 
@@ -12678,6 +12678,884 @@ fn context_hash(model: &Model) -> u64 {
         let _ = write!(s, "G{}|{}|{:?}|", k, g.is_enum, g.params);
     }
     crate::hash::fast_hash_str(&s)
+}
+
+/// Per-entry dependency context for codegen cache keys.
+///
+/// Previously every entry key included the global
+/// `context_hash` (all structs/enums/consts/components/
+/// instantiations/helpers/aliases), so editing one const
+/// invalidated all 2,391 Nova objects (const-edit emit
+/// 22.1s, helpers alone 1,643 misses). Now each entry's
+/// key hashes only the model entries it can reference:
+/// identifiers in its body, names in its signature types,
+/// and the transitive closure of definitions those names
+/// resolve to (struct/enum fields, component fields and
+/// actions, helper/plain signatures, consts, assoc consts,
+/// instantiations, aliases), plus layout-plan entries
+/// (key, descriptor index, expr) for the selected names
+/// and type keys — layout indices are embedded in objects
+/// as descriptor offsets, so an index shift must
+/// invalidate exactly the entries that may load it — plus
+/// the entry module's name-resolution map.
+///
+/// Definitions are registered under every name an entry
+/// could reference them by (bare and qualified last
+/// segment, component name for its plain methods and
+/// instantiations, base name for struct instantiations),
+/// mirroring the stub patch-cache DepHashes. The residual
+/// stale-hit risk is the same class as that cache: a
+/// model entry affecting an object's lowering without
+/// being named (transitively) by the entry's body or
+/// signature types would be missed. Mitigations: closure
+/// expansion through every registered definition's field/
+/// signature/return types and assoc-const/probe/generic-
+/// default expressions, layout entries selected by name
+/// pieces as well as exact type-key prefixes, and the
+/// whole module map for name resolution. Disable with
+/// RATCHET_FRONTEND_NO_CTX_NARROW=1 (global hash, the
+/// oracle clean side).
+struct DepCtx {
+    closure: FastMap<String, u64>,
+    layout_token: FastMap<String, u64>,
+    layout_prefix: FastMap<String, u64>,
+    module_maps: FastMap<Vec<String>, u64>,
+    global: u64,
+    disabled: bool,
+}
+
+fn dep_text_tokens(s: &str, names: &mut FastSet<String>) {
+    for tok in s.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if !tok.is_empty() {
+            names.insert(tok.to_string());
+        }
+    }
+}
+
+fn dep_ty_refs(ty: &Ty, names: &mut FastSet<String>, keys: &mut FastSet<String>) {
+    // Memoized: field/signature types repeat across the
+    // whole model, and key/token allocation dominated
+    // DepCtx build. Pure function of the type.
+    thread_local! {
+        static MEMO: std::cell::RefCell<FastMap<Ty, (Vec<String>, Vec<String>)>> =
+            std::cell::RefCell::new(FastMap::default());
+    }
+    let hit = MEMO.with(|m| m.borrow().get(ty).cloned());
+    if let Some((ns, ks)) = hit {
+        names.extend(ns);
+        keys.extend(ks);
+        return;
+    }
+    let mut ns = FastSet::default();
+    let mut ks = FastSet::default();
+    dep_ty_refs_uncached(ty, &mut ns, &mut ks);
+    MEMO.with(|m| {
+        m.borrow_mut().insert(
+            ty.clone(),
+            (
+                ns.iter().cloned().collect(),
+                ks.iter().cloned().collect(),
+            ),
+        );
+    });
+    names.extend(ns);
+    keys.extend(ks);
+}
+
+fn dep_ty_refs_uncached(ty: &Ty, names: &mut FastSet<String>, keys: &mut FastSet<String>) {
+    keys.insert(ty.key());
+    dep_text_tokens(&ty.key(), names);
+    match ty {
+        Ty::Struct(n) | Ty::Enum(n) | Ty::CompHandle(n) | Ty::Param(n) | Ty::Opaque(n) => {
+            names.insert(n.clone());
+            if let Some(bare) = n.rsplit("::").next() {
+                names.insert(bare.to_string());
+            }
+        }
+        Ty::StructInst(n, ts, cs) => {
+            names.insert(n.clone());
+            if let Some(bare) = n.rsplit("::").next() {
+                names.insert(bare.to_string());
+            }
+            for t in ts {
+                dep_ty_refs_uncached(t, names, keys);
+            }
+            for c in cs {
+                if let ArrayLen::Param(p) = c {
+                    names.insert(p.clone());
+                }
+            }
+        }
+        Ty::EnumInst(n, ts) => {
+            names.insert(n.clone());
+            if let Some(bare) = n.rsplit("::").next() {
+                names.insert(bare.to_string());
+            }
+            for t in ts {
+                dep_ty_refs_uncached(t, names, keys);
+            }
+        }
+        Ty::Array(e, l) | Ty::PendingBatch(e, l) => {
+            dep_ty_refs_uncached(e, names, keys);
+            if let ArrayLen::Param(p) = l {
+                names.insert(p.clone());
+            }
+        }
+        Ty::Bits(l) => {
+            if let ArrayLen::Param(p) = l {
+                names.insert(p.clone());
+            }
+        }
+        Ty::Slice(e)
+        | Ty::Vec(e)
+        | Ty::VecDeque(e)
+        | Ty::Box(e)
+        | Ty::Option(e)
+        | Ty::Pending(e)
+        | Ty::Next(e)
+        | Ty::Poison(e)
+        | Ty::Probe(e)
+        | Ty::Ref(e)
+        | Ty::RefMut(e) => dep_ty_refs_uncached(e, names, keys),
+        Ty::Tuple(es) => {
+            for e in es {
+                dep_ty_refs_uncached(e, names, keys);
+            }
+        }
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            dep_ty_refs_uncached(a, names, keys);
+            dep_ty_refs_uncached(r, names, keys);
+        }
+        _ => {}
+    }
+}
+
+fn dep_expr_refs<T: quote::ToTokens>(node: &T, names: &mut FastSet<String>) {
+    fn walk(ts: proc_macro2::TokenStream, names: &mut FastSet<String>) {
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Group(g) => walk(g.stream(), names),
+                proc_macro2::TokenTree::Ident(id) => {
+                    names.insert(id.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(node.to_token_stream(), names);
+}
+
+struct DepBuilder {
+    acc: FastMap<String, crate::hash::FastHasher>,
+    refs: FastMap<String, FastSet<String>>,
+    ty_keys: FastMap<String, FastSet<String>>,
+}
+
+impl DepBuilder {
+    fn add(&mut self, name: &str, text: &str, refs: &FastSet<String>, keys: &FastSet<String>) {
+        self.acc.entry(name.to_string()).or_default().write_str(text);
+        self.refs
+            .entry(name.to_string())
+            .or_default()
+            .extend(refs.iter().cloned());
+        self.ty_keys
+            .entry(name.to_string())
+            .or_default()
+            .extend(keys.iter().cloned());
+    }
+    fn add_bare(&mut self, name: &str, text: &str, refs: &FastSet<String>, keys: &FastSet<String>) {
+        self.add(name, text, refs, keys);
+        if let Some(bare) = name.rsplit("::").next() {
+            if bare != name {
+                self.add(bare, text, refs, keys);
+            }
+        }
+    }
+}
+
+fn dep_layout_name_hash(
+    h: &mut crate::hash::FastHasher,
+    name: &str,
+    layout_token: &FastMap<String, u64>,
+) {
+    for tok in name.split(|c: char| !c.is_alphanumeric()) {
+        if !tok.is_empty() {
+            if let Some(v) = layout_token.get(tok) {
+                h.write_str(tok);
+                h.write_u64(*v);
+            }
+        }
+    }
+}
+
+fn dep_layout_ty_hash(
+    h: &mut crate::hash::FastHasher,
+    key: &str,
+    layout_token: &FastMap<String, u64>,
+    layout_prefix: &FastMap<String, u64>,
+) {
+    h.write_str(key);
+    dep_layout_name_hash(h, key, layout_token);
+    // Wrapper types lowering may form around a selected
+    // type.
+    for prefix in [
+        format!("ty.{key}."),
+        format!("ty.o_{key}."),
+        format!("ty.o_r_{key}."),
+        format!("ty.p_{key}."),
+        format!("ty.n_{key}."),
+        format!("ty.pr_{key}."),
+        format!("ty.z_{key}."),
+        format!("ty.v_{key}."),
+        format!("ty.sl_{key}."),
+        format!("ty.box_{key}."),
+        format!("ty.vd_{key}."),
+        format!("ty.r_{key}."),
+        format!("ty.rm_{key}."),
+    ] {
+        if let Some(v) = layout_prefix.get(&prefix) {
+            h.write_str(&prefix);
+            h.write_u64(*v);
+        }
+    }
+}
+
+/// Transitive closure hash per name, computed once via
+/// SCC condensation: a component's closure reaches most
+/// of the model, so per-entry closure walks cost seconds
+/// (571 Nova actions, 7.5s at 0 misses). Each SCC hash
+/// covers its members' definition hashes, layout entries
+/// for member names and their type keys, and successor
+/// SCC hashes.
+fn dep_closure_hashes(
+    per_name: &FastMap<String, u64>,
+    refs: &FastMap<String, FastSet<String>>,
+    ty_keys: &FastMap<String, FastSet<String>>,
+    layout_token: &FastMap<String, u64>,
+    layout_prefix: &FastMap<String, u64>,
+) -> FastMap<String, u64> {
+    let mut names: Vec<String> = Vec::new();
+    let mut id: FastMap<String, u32> = FastMap::default();
+    let intern = |names: &mut Vec<String>, id: &mut FastMap<String, u32>, n: &str| -> u32 {
+        if let Some(v) = id.get(n) {
+            return *v;
+        }
+        let v = names.len() as u32;
+        names.push(n.to_string());
+        id.insert(n.to_string(), v);
+        v
+    };
+    for n in per_name.keys() {
+        intern(&mut names, &mut id, n);
+    }
+    for (n, rs) in refs {
+        intern(&mut names, &mut id, n);
+        for r in rs {
+            intern(&mut names, &mut id, r);
+        }
+    }
+    let n = names.len();
+    let mut edges: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut redges: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (name, rs) in refs {
+        let from = id[name.as_str()];
+        for r in rs {
+            let to = id[r.as_str()];
+            edges[from as usize].push(to);
+            redges[to as usize].push(from);
+        }
+    }
+    // Kosaraju, iterative (graph is ~10k nodes).
+    let mut visited = vec![false; n];
+    let mut order: Vec<u32> = Vec::with_capacity(n);
+    for start in 0..n as u32 {
+        if visited[start as usize] {
+            continue;
+        }
+        let mut stack: Vec<(u32, usize)> = vec![(start, 0)];
+        visited[start as usize] = true;
+        while let Some(&(v, i)) = stack.last() {
+            if i < edges[v as usize].len() {
+                let to = edges[v as usize][i];
+                stack.last_mut().unwrap().1 += 1;
+                if !visited[to as usize] {
+                    visited[to as usize] = true;
+                    stack.push((to, 0));
+                }
+            } else {
+                order.push(v);
+                stack.pop();
+            }
+        }
+    }
+    let mut scc_of = vec![u32::MAX; n];
+    let mut sccs: Vec<Vec<u32>> = Vec::new();
+    for &start in order.iter().rev() {
+        if scc_of[start as usize] != u32::MAX {
+            continue;
+        }
+        let sid = sccs.len() as u32;
+        let mut members = Vec::new();
+        let mut stack = vec![start];
+        scc_of[start as usize] = sid;
+        while let Some(v) = stack.pop() {
+            members.push(v);
+            for &to in &redges[v as usize] {
+                if scc_of[to as usize] == u32::MAX {
+                    scc_of[to as usize] = sid;
+                    stack.push(to);
+                }
+            }
+        }
+        sccs.push(members);
+    }
+    let nscc = sccs.len();
+    let mut succ: Vec<Vec<u32>> = vec![Vec::new(); nscc];
+    for (from, tos) in edges.iter().enumerate() {
+        let sf = scc_of[from];
+        for &to in tos {
+            let st = scc_of[to as usize];
+            if st != sf {
+                succ[sf as usize].push(st);
+            }
+        }
+    }
+    for s in succ.iter_mut() {
+        s.sort_unstable();
+        s.dedup();
+    }
+    let mut name_layout_memo: FastMap<String, u64> = FastMap::default();
+    let mut ty_layout_memo: FastMap<String, u64> = FastMap::default();
+    let mut scc_hash = vec![0u64; nscc];
+    let mut done = vec![false; nscc];
+    for start in 0..nscc as u32 {
+        if done[start as usize] {
+            continue;
+        }
+        let mut stack: Vec<(u32, bool)> = vec![(start, false)];
+        while let Some((sid, expanded)) = stack.pop() {
+            if done[sid as usize] {
+                continue;
+            }
+            if !expanded {
+                stack.push((sid, true));
+                for &st in &succ[sid as usize] {
+                    if !done[st as usize] {
+                        stack.push((st, false));
+                    }
+                }
+                continue;
+            }
+            let mut members: Vec<&String> =
+                sccs[sid as usize].iter().map(|&v| &names[v as usize]).collect();
+            members.sort();
+            let mut h = crate::hash::FastHasher::new();
+            for name in members {
+                h.write_str(name);
+                h.write_u64(per_name.get(name).copied().unwrap_or(0));
+                let nl = match name_layout_memo.get(name) {
+                    Some(v) => *v,
+                    None => {
+                        let mut lh = crate::hash::FastHasher::new();
+                        dep_layout_name_hash(&mut lh, name, layout_token);
+                        let v = lh.finish();
+                        name_layout_memo.insert(name.clone(), v);
+                        v
+                    }
+                };
+                h.write_u64(nl);
+                if let Some(keys) = ty_keys.get(name) {
+                    let mut keys: Vec<&String> = keys.iter().collect();
+                    keys.sort();
+                    for k in keys {
+                        let tl = match ty_layout_memo.get(k) {
+                            Some(v) => *v,
+                            None => {
+                                let mut lh = crate::hash::FastHasher::new();
+                                dep_layout_ty_hash(&mut lh, k, layout_token, layout_prefix);
+                                let v = lh.finish();
+                                ty_layout_memo.insert(k.clone(), v);
+                                v
+                            }
+                        };
+                        h.write_u64(tl);
+                    }
+                }
+            }
+            for &st in &succ[sid as usize] {
+                h.write_u64(scc_hash[st as usize]);
+            }
+            scc_hash[sid as usize] = h.finish();
+            done[sid as usize] = true;
+        }
+    }
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name, scc_hash[scc_of[i] as usize]))
+        .collect()
+}
+
+impl DepCtx {
+    fn build(model: &Model, layouts: &LayoutPlan) -> DepCtx {
+        use std::fmt::Write as _;
+        if std::env::var_os("RATCHET_FRONTEND_NO_CTX_NARROW").is_some() {
+            let global = context_hash(model);
+            return DepCtx {
+                closure: FastMap::default(),
+                layout_token: FastMap::default(),
+                layout_prefix: FastMap::default(),
+                module_maps: FastMap::default(),
+                global,
+                disabled: true,
+            };
+        }
+        let t_dep = std::time::Instant::now();
+        let mut b = DepBuilder {
+            acc: FastMap::default(),
+            refs: FastMap::default(),
+            ty_keys: FastMap::default(),
+        };
+        let mut s = String::new();
+        for (name, sd) in &model.structs {
+            s.clear();
+            let _ = write!(s, "S{}|{}|{}|{}|{}|{}|{}|", sd.is_component, sd.rust_name, sd.rust_path, sd.is_generic, sd.type_params.join(","), sd.const_params.join(","), { let g = &sd.generics; quote::quote!(#g) });
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            dep_expr_refs(&sd.generics, &mut refs);
+            for f in &sd.fields {
+                let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+                dep_ty_refs(&f.ty, &mut refs, &mut keys);
+                if let Some(e) = &f.probe_expr {
+                    let _ = write!(s, "pe{};", quote::quote!(#e));
+                    dep_expr_refs(e, &mut refs);
+                }
+                if let Some(e) = &f.probe_target {
+                    let _ = write!(s, "pt{};", quote::quote!(#e));
+                    dep_expr_refs(e, &mut refs);
+                }
+            }
+            b.add_bare(name, &s, &refs, &keys);
+        }
+        for (name, ed) in &model.enums {
+            s.clear();
+            let _ = write!(s, "E{}|{}|{}|", ed.rust_path, ed.is_generic, ed.type_params.join(","));
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            for v in &ed.variants {
+                let _ = write!(s, "{v};");
+                refs.insert(v.clone());
+            }
+            for (v, ts) in &ed.variant_fields {
+                let _ = write!(s, "{v}:");
+                for t in ts {
+                    let _ = write!(s, "{},", t.key());
+                    dep_ty_refs(t, &mut refs, &mut keys);
+                }
+            }
+            let _ = write!(s, "|{:?}|{:?}", ed.variant_named, ed.variant_field_names);
+            b.add_bare(name, &s, &refs, &keys);
+        }
+        for (name, c) in &model.consts {
+            s.clear();
+            let _ = write!(s, "C{}:{}:{};", name, c.ty.key(), c.value);
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            dep_ty_refs(&c.ty, &mut refs, &mut keys);
+            b.add_bare(name, &s, &refs, &keys);
+        }
+        for (name, p) in &model.const_paths {
+            let mut refs = FastSet::default();
+            dep_text_tokens(p, &mut refs);
+            b.add_bare(name, p, &refs, &FastSet::default());
+        }
+        for ((cname, aname), (ty, expr)) in &model.assoc_consts {
+            s.clear();
+            let _ = write!(s, "AC{}::{}:{}:{};", cname, aname, ty.key(), quote::quote!(#expr));
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            dep_ty_refs(ty, &mut refs, &mut keys);
+            dep_expr_refs(expr, &mut refs);
+            b.add(cname, &s, &refs, &keys);
+            b.add(aname, &s, &refs, &keys);
+        }
+        for (name, c) in &model.components {
+            s.clear();
+            let _ = write!(s, "K{}|{}|{}|{}|{}|{}|{}|{}|", c.module_path.join("::"), c.rust_path, c.rust_name, c.synth, c.is_generic, c.type_params.join(","), c.const_params.join(","), { let g = &c.generics; quote::quote!(#g) });
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            dep_expr_refs(&c.generics, &mut refs);
+            for f in &c.fields {
+                let _ = write!(s, "{}:{}:{:?};", f.name, f.ty.key(), f.class);
+                dep_ty_refs(&f.ty, &mut refs, &mut keys);
+                if let Some(e) = &f.probe_expr {
+                    let _ = write!(s, "pe{};", quote::quote!(#e));
+                    dep_expr_refs(e, &mut refs);
+                }
+                if let Some(e) = &f.probe_target {
+                    let _ = write!(s, "pt{};", quote::quote!(#e));
+                    dep_expr_refs(e, &mut refs);
+                }
+            }
+            for (n, t) in &c.const_param_types {
+                let _ = write!(s, "{}:{},", n, t.key());
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            for (n, t, v) in &c.const_args {
+                let _ = write!(s, "{}:{}={},", n, t.key(), v);
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            for (n, t) in &c.type_args {
+                let _ = write!(s, "{}:{},", n, t.key());
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            for a in &c.actions {
+                let _ = write!(s, "{}:{:?}:{:?}:{}:{};", a.name, a.kind, a.self_kind, a.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), a.ret.key());
+                for (_, t) in &a.args {
+                    dep_ty_refs(t, &mut refs, &mut keys);
+                }
+                dep_ty_refs(&a.ret, &mut refs, &mut keys);
+            }
+            b.add_bare(name, &s, &refs, &keys);
+            if c.rust_name != *name {
+                b.add(&c.rust_name, &s, &refs, &keys);
+            }
+        }
+        for inst in &model.instantiations {
+            s.clear();
+            let _ = write!(s, "I{}|{}|{}|", inst.comp_name, inst.mangled, inst.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","));
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            refs.insert(inst.comp_name.clone());
+            for t in &inst.type_args {
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            for (n, t, v) in &inst.const_args {
+                let _ = write!(s, "{}:{}={},", n, t.key(), v);
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            b.add(&inst.comp_name, &s, &refs, &keys);
+            b.add(&inst.mangled, &s, &refs, &keys);
+        }
+        for si in &model.struct_instantiations {
+            s.clear();
+            let _ = write!(s, "SI{}|{}|{}|{:?};", si.base, si.mangled, si.type_args.iter().map(|t| t.key()).collect::<Vec<_>>().join(","), si.const_args);
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            refs.insert(si.base.clone());
+            for t in &si.type_args {
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            b.add_bare(&si.base, &s, &refs, &keys);
+            b.add(&si.mangled, &s, &refs, &keys);
+        }
+        let mut add_helper = |b: &mut DepBuilder, name: &str, h: &HelperDef| {
+            s.clear();
+            let _ = write!(s, "H{:?}|{}|{}|{}|{}|{:?}|", h.module, h.is_generic, h.is_pure, h.ret.key(), h.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), h.generic_order);
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            dep_ty_refs(&h.ret, &mut refs, &mut keys);
+            for (_, t) in &h.args {
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            for (n, t) in &h.const_param_types {
+                let _ = write!(s, "{}:{},", n, t.key());
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            b.add(name, &s, &refs, &keys);
+        };
+        for (name, h) in &model.helper_fns {
+            add_helper(&mut b, name, h);
+        }
+        for (name, hs) in &model.helper_overloads {
+            for h in hs {
+                add_helper(&mut b, name, h);
+            }
+        }
+        for f in &model.plain_fns {
+            b.add(f, "F;", &FastSet::default(), &FastSet::default());
+        }
+        for ((cname, mname), pm) in &model.plain_methods {
+            s.clear();
+            let _ = write!(s, "PM{}:{:?}:{}:{};", mname, pm.self_kind, pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), pm.ret.key());
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            refs.insert(mname.clone());
+            for (_, t) in &pm.args {
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            dep_ty_refs(&pm.ret, &mut refs, &mut keys);
+            b.add(cname, &s, &refs, &keys);
+            b.add(mname, &s, &refs, &keys);
+        }
+        for ((cname, mname), pm) in &model.generic_plain_methods {
+            s.clear();
+            // No body hash: the specialized plain method's
+            // own key covers its body; other entries only
+            // depend on the signature (a shim-body edit
+            // otherwise invalidates every O3Core referrer).
+            let _ = write!(s, "GPM{}:{:?}:{}:{};", mname, pm.self_kind, pm.args.iter().map(|(n, t)| format!("{n}:{}", t.key())).collect::<Vec<_>>().join(","), pm.ret.key());
+            let mut refs = FastSet::default();
+            let mut keys = FastSet::default();
+            refs.insert(mname.clone());
+            for (_, t) in &pm.args {
+                dep_ty_refs(t, &mut refs, &mut keys);
+            }
+            dep_ty_refs(&pm.ret, &mut refs, &mut keys);
+            b.add(cname, &s, &refs, &keys);
+            b.add(mname, &s, &refs, &keys);
+        }
+        for (name, g) in &model.generic_structs {
+            s.clear();
+            let _ = write!(s, "G{}|{:?}|", g.is_enum, g.params);
+            let mut refs = FastSet::default();
+            for d in g.defaults.iter().flatten() {
+                let _ = write!(s, "{};", quote::quote!(#d));
+                dep_expr_refs(d, &mut refs);
+            }
+            for d in g.type_defaults.iter().flatten() {
+                let _ = write!(s, "{};", quote::quote!(#d));
+                dep_expr_refs(d, &mut refs);
+            }
+            b.add_bare(name, &s, &refs, &FastSet::default());
+        }
+        for (name, target) in &model.type_aliases {
+            let mut refs = FastSet::default();
+            dep_text_tokens(target, &mut refs);
+            b.add_bare(name, target, &refs, &FastSet::default());
+        }
+        for t in &model.type_items {
+            s.clear();
+            let _ = write!(s, "TI{};", quote::quote!(#t));
+            let mut refs = FastSet::default();
+            dep_expr_refs(t, &mut refs);
+            b.add(&t.ident.to_string(), &s, &refs, &FastSet::default());
+        }
+        for (name, a) in &model.alias_defs {
+            s.clear();
+            let _ = write!(s, "AL{}|{}|{}|{:?}|{};", a.module_path.join("::"), a.rust_path, a.target_name, a.params, a.ambiguous);
+            let mut refs = FastSet::default();
+            refs.insert(a.target_name.clone());
+            b.add_bare(name, &s, &refs, &FastSet::default());
+        }
+        for name in &model.skipped {
+            b.add(name, "SKIP;", &FastSet::default(), &FastSet::default());
+        }
+        // Layout plan: descriptor index + expr per key,
+        // registered under underscore pieces of the key
+        // (entry names are split the same way at lookup)
+        // and under the exact `ty.<key>.` prefix.
+        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
+            eprintln!("timing dep-ctx defs: {:.3}s", t_dep.elapsed().as_secs_f64());
+        }
+        let mut layout_token: FastMap<String, crate::hash::FastHasher> = FastMap::default();
+        let mut layout_prefix: FastMap<String, crate::hash::FastHasher> = FastMap::default();
+        let mut layout_entries: Vec<(&String, &usize)> = layouts.index.iter().collect();
+        layout_entries.sort();
+        for (key, idx) in layout_entries {
+            let expr = &layouts.fields[*idx].expr;
+            let entry_hash = crate::hash::fast_hash_str(&format!("L{key}={idx}:{expr};"));
+            for tok in key.split(|c: char| !c.is_alphanumeric()) {
+                if !tok.is_empty() {
+                    match layout_token.get_mut(tok) {
+                        Some(h) => h.write_u64(entry_hash),
+                        None => {
+                            let mut h = crate::hash::FastHasher::new();
+                            h.write_u64(entry_hash);
+                            layout_token.insert(tok.to_string(), h);
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = key.strip_prefix("ty.") {
+                if let Some(dot) = rest.find('.') {
+                    // Type keys contain no '.', so the first
+                    // dot ends the type key.
+                    let prefix = format!("ty.{}.", &rest[..dot]);
+                    layout_prefix.entry(prefix).or_default().write_u64(entry_hash);
+                }
+            }
+        }
+        let mut module_maps: FastMap<Vec<String>, u64> = FastMap::default();
+        for (path, map) in &model.module_maps {
+            let mut entries: Vec<(&String, &String)> = map.iter().collect();
+            entries.sort();
+            let mut h = crate::hash::FastHasher::new();
+            for (k, v) in entries {
+                h.write_str(k);
+                h.write_str(v);
+            }
+            module_maps.insert(path.clone(), h.finish());
+        }
+        let per_name: FastMap<String, u64> =
+            b.acc.into_iter().map(|(k, h)| (k, h.finish())).collect();
+        let layout_token: FastMap<String, u64> = layout_token
+            .into_iter()
+            .map(|(k, h)| (k, h.finish()))
+            .collect();
+        let layout_prefix: FastMap<String, u64> = layout_prefix
+            .into_iter()
+            .map(|(k, h)| (k, h.finish()))
+            .collect();
+        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
+            eprintln!("timing dep-ctx layout+maps: {:.3}s", t_dep.elapsed().as_secs_f64());
+        }
+        let closure = dep_closure_hashes(
+            &per_name,
+            &b.refs,
+            &b.ty_keys,
+            &layout_token,
+            &layout_prefix,
+        );
+        DepCtx {
+            closure,
+            layout_token,
+            layout_prefix,
+            module_maps,
+            global: 0,
+            disabled: false,
+        }
+    }
+
+    /// Dependency hash for one entry: closure over `names`
+    /// (body idents + signature names), layout entries for
+    /// the selected names/type keys, and the name maps of
+    /// `module_paths`.
+    fn entry_hash(
+        &self,
+        module_paths: &[Vec<String>],
+        mut names: FastSet<String>,
+        tys: &[Ty],
+    ) -> u64 {
+        if self.disabled {
+            return self.global;
+        }
+        let mut ty_keys: FastSet<String> = FastSet::default();
+        for t in tys {
+            dep_ty_refs(t, &mut names, &mut ty_keys);
+        }
+        let mut sorted: Vec<&String> = names.iter().collect();
+        sorted.sort();
+        let mut h = crate::hash::FastHasher::new();
+        for p in module_paths {
+            for seg in p {
+                h.write_str(seg);
+            }
+            h.write_u64(self.module_maps.get(p).copied().unwrap_or(0));
+        }
+        for n in sorted {
+            h.write_str(n);
+            match self.closure.get(n) {
+                Some(v) => h.write_u64(*v),
+                None => dep_layout_name_hash(&mut h, n, &self.layout_token),
+            }
+        }
+        let mut keys: Vec<&String> = ty_keys.iter().collect();
+        keys.sort();
+        for k in keys {
+            dep_layout_ty_hash(&mut h, k, &self.layout_token, &self.layout_prefix);
+        }
+        h.finish()
+    }
+}
+
+/// Body identifiers for dep selection: fragment idents
+/// when lazy, else collected from the materialized body.
+fn body_idents(info: &Option<crate::model::BodyInfo>, body: &syn::Block) -> FastSet<String> {
+    match info {
+        Some(info) => info.idents.iter().cloned().collect(),
+        None => {
+            let mut names = FastSet::default();
+            dep_expr_refs(body, &mut names);
+            names
+        }
+    }
+}
+
+fn plain_method_module_path(model: &Model, pm: &PlainMethodDef) -> Vec<String> {
+    if let Some(c) = model.components.get(&pm.comp) {
+        return c.module_path.clone();
+    }
+    // Mirror compile_one_plain_method: derive from the
+    // struct's rust path, dropping `crate::` and the type
+    // name.
+    let Some(sd) = model.structs.get(&pm.comp) else {
+        return Vec::new();
+    };
+    let segs: Vec<String> = sd.rust_path.split("::").map(|x| x.to_string()).collect();
+    if segs.len() >= 2 && segs[0] == "crate" {
+        segs[1..segs.len() - 1].to_vec()
+    } else if !segs.is_empty() {
+        segs[..segs.len() - 1].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn helper_module_paths(h: &HelperDef) -> Vec<Vec<String>> {
+    // Mirror compile_helper_fn's module derivation,
+    // including the pure-parent fallback; include both
+    // paths so either name map is covered.
+    let path: Vec<String> = h
+        .module
+        .as_deref()
+        .unwrap_or("")
+        .trim_start_matches("crate::")
+        .split("::")
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_string())
+        .collect();
+    let mut out = vec![path.clone()];
+    if path.last().map(|x| x.as_str()) == Some("pure") && path.len() > 1 {
+        out.push(path[..path.len() - 1].to_vec());
+    }
+    if path.len() == 1 && path[0] == "pure" {
+        out.push(Vec::new());
+    }
+    out
+}
+
+fn action_dep_hash(dep: &DepCtx, comp: &ComponentDef, action: &ActionDef) -> u64 {
+    let mut names = body_idents(&action.body_info, &action.body);
+    names.insert(comp.name.clone());
+    names.insert(action.name.clone());
+    let mut tys: Vec<Ty> = action.args.iter().map(|(_, t)| t.clone()).collect();
+    tys.push(action.ret.clone());
+    dep.entry_hash(std::slice::from_ref(&comp.module_path), names, &tys)
+}
+
+fn plain_dep_hash(dep: &DepCtx, model: &Model, pm: &PlainMethodDef) -> u64 {
+    let mut names = body_idents(&pm.body_info, &pm.body);
+    names.insert(pm.comp.clone());
+    names.insert(pm.name.clone());
+    let mut tys: Vec<Ty> = pm.args.iter().map(|(_, t)| t.clone()).collect();
+    tys.push(pm.ret.clone());
+    let path = plain_method_module_path(model, pm);
+    dep.entry_hash(std::slice::from_ref(&path), names, &tys)
+}
+
+fn helper_dep_hash(
+    dep: &DepCtx,
+    h: &HelperDef,
+    concrete_args: &[(String, Ty)],
+    concrete_ret: &Ty,
+    type_args: &[(String, Ty)],
+    extra_names: &[String],
+) -> u64 {
+    let mut names = match &h.body {
+        Some(body) => body_idents(&h.body_info, body),
+        None => FastSet::default(),
+    };
+    names.insert(h.name.clone());
+    for n in extra_names {
+        dep_text_tokens(n, &mut names);
+    }
+    let mut tys: Vec<Ty> = concrete_args.iter().map(|(_, t)| t.clone()).collect();
+    tys.push(concrete_ret.clone());
+    for (_, t) in type_args {
+        tys.push(t.clone());
+    }
+    dep.entry_hash(&helper_module_paths(h), names, &tys)
 }
 
 fn action_cache_key(comp: &ComponentDef, action: &ActionDef, ctx: u64) -> String {
@@ -13656,7 +14534,6 @@ struct EmitCtx<'a> {
     index: CacheIndex,
     cache_dir: std::path::PathBuf,
     out_dir: &'a Path,
-    ctx: u64,
     jobs: usize,
     source: Option<&'a ModelSource>,
     pool: Option<Pool>,
@@ -13724,7 +14601,7 @@ impl EmitCtx<'_> {
                 compiled.insert(i, outcome);
             }
         }
-        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() && parallel {
+        if std::env::var_os("RATCHET_FRONTEND_TIMING").is_some() {
             eprintln!("timing codegen batch: {} misses", miss_idx.len());
         }
         // Serial walk: skip duplicates (a wrapper already
@@ -13861,8 +14738,8 @@ pub fn emit_object(
     let cache_dir = out_dir.join(".ratchet-cache");
     std::fs::create_dir_all(&cache_dir).map_err(|e| format!("mkdir cache: {e}"))?;
     let index = CacheIndex::load(&cache_dir);
-    let ctx = context_hash(model);
-    if timing { eprintln!("timing codegen ctx-hash: {:.3}s", t_cg.elapsed().as_secs_f64()); }
+    let dep = DepCtx::build(model, layouts);
+    if timing { eprintln!("timing codegen dep-ctx: {:.3}s", t_cg.elapsed().as_secs_f64()); }
     let jobs = frontend_jobs();
     if timing { eprintln!("timing codegen jobs: {jobs}"); }
     let mut ec = EmitCtx {
@@ -13872,7 +14749,6 @@ pub fn emit_object(
         index,
         cache_dir: cache_dir.clone(),
         out_dir,
-        ctx,
         jobs,
         source,
         pool: None,
@@ -13931,7 +14807,7 @@ pub fn emit_object(
                 });
                 continue;
             }
-            let key = action_cache_key(comp, action, ctx);
+            let key = action_cache_key(comp, action, action_dep_hash(&dep, comp, action));
             let fname = format!("model_{}_{}.o", safe_name(&comp.name), safe_name(&action.name));
             let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
                 CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
@@ -13977,7 +14853,7 @@ pub fn emit_object(
             continue;
         }
         let fname = format!("model_method_{}_{}.o", safe_name(cname), safe_name(mname));
-        let key = plain_method_cache_key(pm, ctx);
+        let key = plain_method_cache_key(pm, plain_dep_hash(&dep, model, pm));
         let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &fname)? {
             CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
             CacheLoad::InPlace(part) => EntryInit::Cached(None, part),
@@ -14039,7 +14915,7 @@ pub fn emit_object(
             continue;
         }
         let fname = pure_fn_name(&wrapper);
-        let key = helper_cache_key(ctx, h, &h.args, &h.ret, &[], &[]);
+        let key = helper_cache_key(helper_dep_hash(&dep, h, &h.args, &h.ret, &[], &[]), h, &h.args, &h.ret, &[], &[]);
         let obj_name = format!("model_helper_{}.o", safe_name(&wrapper));
         let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
             CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
@@ -14102,7 +14978,7 @@ pub fn emit_object(
                 continue;
             }
             let fname = pure_fn_name(&inst.wrapper_name);
-            let key = helper_cache_key(ctx, h, &inst.args, &inst.ret, &inst.type_args, &inst.const_args);
+            let key = helper_cache_key(helper_dep_hash(&dep, h, &inst.args, &inst.ret, &inst.type_args, &inst.turbofish), h, &inst.args, &inst.ret, &inst.type_args, &inst.const_args);
             let obj_name = format!("model_helper_{}.o", safe_name(&inst.wrapper_name));
             let init = match cache_load(&mut ec.index, &cache_dir, out_dir, &key, &obj_name)? {
                 CacheLoad::Hit(bytes, part) => EntryInit::Cached(Some(bytes), part),
