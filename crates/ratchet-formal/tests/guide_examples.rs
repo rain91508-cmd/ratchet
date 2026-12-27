@@ -93,8 +93,11 @@ fn guide_expr_examples() {
         e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
         e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
         e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+        e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+        e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
+        e7: cover property (@(posedge clk) count ==? 4'b10??);
     };
-    assert_eq!(expr.len(), 4);
+    assert_eq!(expr.len(), 7);
 }
 
 #[test]

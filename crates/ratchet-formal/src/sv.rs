@@ -1067,6 +1067,98 @@ fn arith_cmp_expr(
                     arith(inner, by_leaf, leaf_expr, ctx, off - *n as i64, native)
                 }
             }
+            PropExpr::Concat(v) => {
+                if v.is_empty() {
+                    return Err(
+                        "empty concatenation {} (named refusal)".to_string()
+                    );
+                }
+                // Operand width at the binding, mirroring
+                // the SMT compiler's bound_width.
+                fn bound_width(
+                    e: &PropExpr,
+                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                ) -> Result<u32, String> {
+                    if let Some(w) = e.static_width() {
+                        return Ok(w);
+                    }
+                    match e {
+                        PropExpr::Leaf(name) => by_leaf
+                            .get(name.as_str())
+                            .map(|b| b.width)
+                            .ok_or_else(|| {
+                                format!(
+                                    "leaf `{name}` has no binding (refused by name)"
+                                )
+                            }),
+                        PropExpr::Const(_) => Err(
+                            "unsized constant operand in concatenation {..} (IEEE requires sized operands; spell a sized literal; named refusal)"
+                                .to_string(),
+                        ),
+                        PropExpr::Neg(x)
+                        | PropExpr::BitNot(x)
+                        | PropExpr::Past(x, _) => bound_width(x, by_leaf),
+                        PropExpr::Ternary(_, a, b)
+                        | PropExpr::Bin(_, a, b)
+                            if !matches!(
+                                e,
+                                PropExpr::Bin("<<" | ">>" | ">>>", ..)
+                            ) =>
+                        {
+                            match (bound_width(a, by_leaf), bound_width(b, by_leaf)) {
+                                (Ok(x), Ok(y)) => Ok(x.max(y)),
+                                (Ok(x), Err(_)) => Ok(x),
+                                (Err(_), Ok(y)) => Ok(y),
+                                (Err(e), _) => Err(e),
+                            }
+                        }
+                        PropExpr::Bin(_, a, _) => bound_width(a, by_leaf),
+                        PropExpr::Concat(inner) => {
+                            let mut total = 0u32;
+                            for operand in inner {
+                                total += bound_width(operand, by_leaf)?;
+                            }
+                            Ok(total)
+                        }
+                        other => other.static_width().ok_or_else(|| {
+                            "concatenation operand has no known width (named refusal)"
+                                .to_string()
+                        }),
+                    }
+                }
+                let mut parts = Vec::new();
+                let mut total = 0u32;
+                for operand in v {
+                    let w = bound_width(operand, by_leaf)?;
+                    if w == 0 || total + w > 128 {
+                        return Err(format!(
+                            "concatenation width {} exceeds 128 (named refusal)",
+                            total + w
+                        ));
+                    }
+                    let (x, xw, _) = arith(
+                        operand,
+                        by_leaf,
+                        leaf_expr,
+                        Some((false, w)),
+                        off,
+                        native,
+                    )?;
+                    // Resize to the operand width: a cast
+                    // truncates a wider mathematical form
+                    // (shift amount wider than the lhs) and
+                    // zero-extends a narrower one, matching
+                    // the SMT extract/zext.
+                    let x = if xw != w {
+                        format!("{w}'({x})")
+                    } else {
+                        x
+                    };
+                    parts.push(x);
+                    total += w;
+                }
+                Ok((format!("({{{}}})", parts.join(", ")), total, false))
+            }
             PropExpr::Bin(bop, a, b) => {
                 let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
                 let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
@@ -2819,11 +2911,13 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
             sva_check_no_division(base)?;
             sva_check_no_division(lo)
         }
+        PropExpr::Concat(v) => {
+            v.iter().try_for_each(sva_check_no_division)
+        }
         PropExpr::Leaf(_)
         | PropExpr::Const(_)
         | PropExpr::SizedConst(..)
         | PropExpr::CountOnes(_) => Ok(()),
-        PropExpr::Leaf(_) | PropExpr::Const(_) | PropExpr::CountOnes(_) => Ok(()),
     }
 }
 
@@ -3567,6 +3661,11 @@ fn sva_translate(
                             base = expr_text(base)?,
                             lo = expr_text(lo)?
                         )
+                    }
+                    PropExpr::Concat(v) => {
+                        let parts: Result<Vec<_>, _> =
+                            v.iter().map(expr_text).collect();
+                        format!("({{{}}})", parts?.join(", "))
                     }
                     PropExpr::Bin(op, a, b) => {
                         if matches!(*op, "/" | "%") {

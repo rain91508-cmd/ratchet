@@ -317,8 +317,25 @@ under `& const`, a select, or a cast for `~x`) while
 SMT/monitor/native are exact at the bound width; a
 signed sized literal compared against a leaf is likewise
 evaluator-undecided and exact on the bound routes.
-Concatenation/replication/streaming, `inside`, and
-case/wildcard equality stay refused by name.
+Concatenation `{a, b}` and replication `{n{a}}` are
+width-carrying: operand widths sum (leaf width at the
+binding, static width for sized literals/selects/casts),
+an unsized constant operand refuses by name (IEEE), and
+streaming `{>>{..}}`/`{<<{..}}` refuses by name; the
+evaluator is exact when every operand width is static
+and undecided for a bare-leaf operand, SMT/monitor/
+native exact at the bound width. `e inside {v, [lo:hi]}`
+desugars to the equality/range disjunction (native
+emission spells the expansion; a pattern item
+`4'b10xx` matches don't-care bits). Case equality
+`===`/`!==` is `==`/`!=` in this 2-state model (named
+boundary, like `$isunknown`); wildcard equality
+`==?`/`!=?` takes a pattern literal with x/z/? digits
+on one side and desugars to the masked comparison — a
+known pattern MSB also pins the bits above the pattern
+width to zero, a wildcard MSB leaves them free. A
+pattern literal outside `==?`/`!=?`/`inside` refuses by
+name.
 
 ```rust
 let expr = ratchet::sva! {
@@ -327,6 +344,9 @@ let expr = ratchet::sva! {
     e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
     e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
     e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+    e5: cover property (@(posedge clk) {count[3:2], mask[1:0]} == 4'b1010);
+    e6: assert property (@(posedge clk) count inside {0, [3:5], 8, 10, 15});
+    e7: cover property (@(posedge clk) count ==? 4'b10??);
 };
 ```
 
@@ -402,8 +422,9 @@ system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
-`inside {}`, case/wildcard equality `=== !== ==? !=?`,
-concatenation/replication/streaming `{..}`, bitwise
+streaming concatenation `{>>{..}}`, unsized constant
+concat operands, pattern literals outside
+`==?`/`!=?`/`inside`, bitwise
 operators in sequence/property position (`seq & p`;
 expression position only), function calls (in-block
 `spec` calls only), string literals, sized literals
