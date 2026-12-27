@@ -10163,6 +10163,13 @@ struct SvaParser {
     /// specs are declared in-block with the same expansion
     /// semantics (substitution, cycle/depth refusal).
     specs: std::collections::HashMap<String, (Vec<String>, Vec<proc_macro2::TokenTree>)>,
+    /// In-block IEEE `let` declarations (2026-12-27):
+    /// name -> declaration (formals + expression body,
+    /// no locals). Expansion is formal substitution +
+    /// ordinary parse, identical to the inline spelling
+    /// in boolean/sequence/property and arithmetic
+    /// position alike.
+    lets: std::collections::HashMap<String, SvaDecl>,
     spec_stack: Vec<String>,
     /// In-block `parameter`/`localparam` constant
     /// declarations (2026-12-27 const-expr bounds):
@@ -10254,6 +10261,7 @@ impl SvaParser {
         self.census.iter().any(|c| c == name)
             || self.sequences.contains_key(name)
             || self.specs.contains_key(name)
+            || self.lets.contains_key(name)
             || self.params.contains_key(name)
     }
     fn keyword_refusal(&self, name: &str) -> Option<Error> {
@@ -10277,9 +10285,10 @@ impl SvaParser {
             "property" => "property declaration/formal inside a property (declare properties at sva! block level; property formals belong in a declaration header)".to_string(),
             "restrict" => "restrict property directive here (statement level only)".to_string(),
             "expect" => "expect statement here (statement level only)".to_string(),
-            "let" => "let declaration (use an in-block spec)".to_string(),
+            "let" => "let declaration here (declare lets at sva! block level)".to_string(),
+            "clocking" => "clocking declaration here (statement level only)".to_string(),
             "checker" => "checker declaration".to_string(),
-            "default" => "default clocking / default disable iff declaration (clock is explicit @(posedge clk))".to_string(),
+            "default" => "default clocking / default disable iff declaration here (statement level only)".to_string(),
             "bind" => "bind directive in sva! (bind is native-emission output only)".to_string(),
             "else" => "else outside a property if / action block (property if spells if (c) p else q; action else follows the statement body)".to_string(),
             "endproperty" | "endsequence" | "endchecker" | "endclocking"
@@ -10432,6 +10441,7 @@ impl SvaParser {
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
                     specs: self.specs.clone(),
+                    lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
                 })
@@ -10634,6 +10644,7 @@ impl SvaParser {
                             census: self.census.clone(),
                             sequences: self.sequences.clone(),
                             specs: self.specs.clone(),
+                            lets: self.lets.clone(),
                             spec_stack: self.spec_stack.clone(),
                             params: self.params.clone(),
                         };
@@ -11260,6 +11271,7 @@ impl SvaParser {
             cond.census = self.census.clone();
             cond.sequences = self.sequences.clone();
             cond.specs = self.specs.clone();
+            cond.lets = self.lets.clone();
             cond.spec_stack = self.spec_stack.clone();
             let cond = cond.prop()?;
             let then = self.prop()?;
@@ -11454,6 +11466,7 @@ impl SvaParser {
                             census: self.census.clone(),
                             sequences: self.sequences.clone(),
                             specs: self.specs.clone(),
+                            lets: self.lets.clone(),
                             spec_stack: self.spec_stack.clone(),
                             params: self.params.clone(),
                         },
@@ -11586,6 +11599,7 @@ impl SvaParser {
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
                     specs: self.specs.clone(),
+                    lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
                 }
@@ -11773,6 +11787,7 @@ impl SvaParser {
                         census: self.census.clone(),
                         sequences: self.sequences.clone(),
                         specs: self.specs.clone(),
+                        lets: self.lets.clone(),
                         spec_stack: self.spec_stack.clone(),
                         params: self.params.clone(),
                     },
@@ -11808,6 +11823,7 @@ impl SvaParser {
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
             sub.specs = self.specs.clone();
+            sub.lets = self.lets.clone();
             sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
             if sub.peek().is_some() {
@@ -11915,6 +11931,24 @@ impl SvaParser {
                 return self.maybe_repetition(trig);
             }
         }
+        // `.triggered` on a let: a let is an expression,
+        // not a sequence; refuse by name.
+        if let Some(proc_macro2::TokenTree::Ident(id)) = self.peek() {
+            let name = id.to_string();
+            if self.lets.contains_key(&name)
+                && matches!(self.toks.get(self.pos + 1),
+                    Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '.')
+                && matches!(self.toks.get(self.pos + 2),
+                    Some(proc_macro2::TokenTree::Ident(m))
+                        if m.to_string() == "triggered"
+                            || m.to_string() == "matched"
+                            || m.to_string() == "ended")
+            {
+                return Err(self.refused(&format!(
+                    ".triggered on let `{name}` (a let is an expression, not a sequence)"
+                )));
+            }
+        }
         // Tier 2 arithmetic comparison predicate (value
         // specs, ghost/state leaf arithmetic, guarded
         // division). $system functions, quantification, and
@@ -11965,7 +11999,7 @@ impl SvaParser {
             };
             let skip = matches!(
                 first_ident.as_deref(),
-                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually" | "always" | "first_match" | "intersect" | "throughout" | "within" | "not" | "and" | "or" | "implies" | "iff" | "until_with" | "s_until_with" | "nexttime" | "s_nexttime" | "eventually" | "accept_on" | "reject_on" | "sync_accept_on" | "sync_reject_on" | "if" | "case" | "disable" | "s_always" | "inside" | "local" | "untyped" | "var" | "restrict" | "expect" | "let" | "checker" | "default" | "bind")
+                Some("forall" | "exists" | "strong" | "weak" | "s_until" | "until" | "s_eventually" | "always" | "first_match" | "intersect" | "throughout" | "within" | "not" | "and" | "or" | "implies" | "iff" | "until_with" | "s_until_with" | "nexttime" | "s_nexttime" | "eventually" | "accept_on" | "reject_on" | "sync_accept_on" | "sync_reject_on" | "if" | "case" | "disable" | "s_always" | "inside" | "local" | "untyped" | "var" | "restrict" | "expect" | "let" | "checker" | "default" | "clocking" | "bind")
             );
             if !skip {
                 if let Some(end) = self.scan_arith() {
@@ -11973,12 +12007,23 @@ impl SvaParser {
                     // before a boolean boundary is not
                     // arithmetic (the arithmetic was in a
                     // later conjunct).
-                    let lone_ref = end == self.pos + 1
+                    // A lone brace group is a concat /
+                    // streaming expression predicate
+                    // (`{<<{count}}` nonzero), not a
+                    // reference.
+                    let lone_brace = matches!(
+                        self.peek(),
+                        Some(proc_macro2::TokenTree::Group(g))
+                            if g.delimiter()
+                                == proc_macro2::Delimiter::Brace
+                    );
+                    let lone_ref = (end == self.pos + 1 && !lone_brace)
                         || (first_ident
                             .as_ref()
                             .is_some_and(|n| {
                                 self.sequences.contains_key(n)
                                     || self.specs.contains_key(n)
+                                    || self.lets.contains_key(n)
                             })
                             && matches!(
                                 self.toks.get(self.pos + 1),
@@ -11986,7 +12031,11 @@ impl SvaParser {
                                     if g.delimiter()
                                         == proc_macro2::Delimiter::Parenthesis
                             )
-                            && end == self.pos + 2);
+                            && end == self.pos + 2)
+                        || (first_ident
+                            .as_ref()
+                            .is_some_and(|n| self.lets.contains_key(n))
+                            && end == self.pos + 1);
                     if !lone_ref {
                         return self.arith_primary(end);
                     }
@@ -12126,6 +12175,7 @@ impl SvaParser {
                                     census: self.census.clone(),
                                     sequences: self.sequences.clone(),
                                     specs: self.specs.clone(),
+                                    lets: self.lets.clone(),
                                     spec_stack: self.spec_stack.clone(),
                                     params: self.params.clone(),
                                 };
@@ -12176,6 +12226,7 @@ impl SvaParser {
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
             sub.specs = self.specs.clone();
+            sub.lets = self.lets.clone();
             sub.spec_stack = self.spec_stack.clone();
             // Pure leaf path? ident (.ident | [lit])*
             fn leaf_path_toks(
@@ -12416,6 +12467,7 @@ impl SvaParser {
             sub.census = self.census.clone();
             sub.sequences = self.sequences.clone();
             sub.specs = self.specs.clone();
+            sub.lets = self.lets.clone();
             sub.spec_stack = self.spec_stack.clone();
             let inner = sub.prop()?;
             if sub.peek().is_some() {
@@ -12504,7 +12556,7 @@ impl SvaParser {
         if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
             if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
         {
-            if self.sequences.contains_key(&name) {
+            if self.sequences.contains_key(&name) || self.lets.contains_key(&name) {
                 let arg_toks: Vec<proc_macro2::TokenTree> = match self.next() {
                     Some(proc_macro2::TokenTree::Group(g)) => {
                         g.stream().into_iter().collect()
@@ -12516,12 +12568,16 @@ impl SvaParser {
                 } else {
                     Self::split_commas(&arg_toks)
                 };
-                let inner = self.expand_decl(&name, Some(actuals))?;
+                let inner = if self.lets.contains_key(&name) {
+                    self.expand_let(&name, Some(actuals))?
+                } else {
+                    self.expand_decl(&name, Some(actuals))?
+                };
                 let inner = self.maybe_triggered(inner)?;
                 return self.maybe_repetition(inner);
             }
             return Err(self.refused(&format!(
-                "function call / undeclared property instance `{name}(..)` (only in-block spec calls, forall/exists, and declared sequence/property instances)"
+                "function call / undeclared property instance `{name}(..)` (only in-block spec/let calls, forall/exists, and declared sequence/property instances)"
             )));
         }
         // field path a.b.c, with Tier 2 family index a[0].b
@@ -12620,6 +12676,7 @@ impl SvaParser {
                         census: self.census.clone(),
                         sequences: self.sequences.clone(),
                         specs: self.specs.clone(),
+                        lets: self.lets.clone(),
                         spec_stack: self.spec_stack.clone(),
                         params: self.params.clone(),
                     },
@@ -12641,6 +12698,10 @@ impl SvaParser {
         // defaulted.
         if leaf == name && self.sequences.contains_key(&name) {
             let inner = self.expand_decl(&name, None)?;
+            return self.maybe_repetition(inner);
+        }
+        if leaf == name && self.lets.contains_key(&name) {
+            let inner = self.expand_let(&name, None)?;
             return self.maybe_repetition(inner);
         }
         // census validation (root ident)
@@ -12785,19 +12846,34 @@ impl SvaParser {
         }
         let mut spec_cmp = false;
         if let Some(proc_macro2::TokenTree::Ident(id)) = self.toks.get(self.pos) {
-            if self.specs.contains_key(&id.to_string())
+            let idname = id.to_string();
+            let call_form = (self.specs.contains_key(&idname)
+                || self.lets.contains_key(&idname))
                 && matches!(self.toks.get(self.pos + 1),
                     Some(proc_macro2::TokenTree::Group(g))
-                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
-            {
-                if let Some(c) = punct_at(&self.toks, self.pos + 2) {
-                    if matches!(
-                        c,
-                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%'
-                            | '&' | '|' | '^' | '?'
-                    ) {
-                        spec_cmp = true;
-                    }
+                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis);
+            let bare_let = self.lets.contains_key(&idname) && !call_form;
+            let op_at = if call_form {
+                punct_at(&self.toks, self.pos + 2)
+            } else if bare_let {
+                punct_at(&self.toks, self.pos + 1)
+            } else {
+                None
+            };
+            if let Some(c) = op_at {
+                if matches!(
+                    c,
+                    '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%'
+                        | '&' | '|' | '^' | '?'
+                ) && !(c == '&'
+                    && punct_at(&self.toks, self.pos + 2) == Some('&'))
+                    && !(c == '|'
+                        && matches!(
+                            punct_at(&self.toks, self.pos + 2),
+                            Some('|') | Some('-') | Some('=')
+                        ))
+                {
+                    spec_cmp = true;
                 }
             }
         }
@@ -12895,6 +12971,7 @@ impl SvaParser {
                                 census: self.census.clone(),
                                 sequences: self.sequences.clone(),
                                 specs: self.specs.clone(),
+                                lets: self.lets.clone(),
                                 spec_stack: self.spec_stack.clone(),
                                 params: self.params.clone(),
                             };
@@ -13099,6 +13176,64 @@ impl SvaParser {
             match &toks[i] {
                 proc_macro2::TokenTree::Ident(id) if !prev_dot => {
                     let name = id.to_string();
+                    // Let reference in arithmetic position:
+                    // instance `room(2)` / `room(.n(2))` or
+                    // bare `total` (all formals defaulted).
+                    // Substitute formals, recurse, wrap in
+                    // parentheses so precedence is exact.
+                    if self.lets.contains_key(&name) {
+                        if stack.iter().any(|n| n == &name) {
+                            return Err(self.err(format!(
+                                "sva!: recursive let `{name}` (expansion cycle {} -> {name}; named refusal)",
+                                stack.join(" -> ")
+                            )));
+                        }
+                        if stack.len() >= 16 {
+                            return Err(self.err(format!(
+                                "sva!: let expansion depth cap 16 exceeded at `{name}` (named refusal)"
+                            )));
+                        }
+                        let decl = self.lets.get(&name).cloned().unwrap();
+                        let (actuals, consumed) = match toks.get(i + 1) {
+                            Some(proc_macro2::TokenTree::Group(g))
+                                if g.delimiter()
+                                    == proc_macro2::Delimiter::Parenthesis =>
+                            {
+                                let arg_toks: Vec<_> =
+                                    g.stream().into_iter().collect();
+                                let actuals = if arg_toks.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    Self::split_commas(&arg_toks)
+                                };
+                                (Some(actuals), 2usize)
+                            }
+                            _ => (None, 1usize),
+                        };
+                        let args =
+                            self.resolve_actuals(&name, &decl, actuals)?;
+                        let mut expanded = Vec::new();
+                        self.substitute_formals(
+                            &name,
+                            &decl.body,
+                            &decl.formals,
+                            &args,
+                            &mut expanded,
+                        )?;
+                        stack.push(name.clone());
+                        let expanded =
+                            self.expand_spec_tokens(&expanded, stack)?;
+                        stack.pop();
+                        out.push(proc_macro2::TokenTree::Group(
+                            proc_macro2::Group::new(
+                                proc_macro2::Delimiter::Parenthesis,
+                                expanded.into_iter().collect(),
+                            ),
+                        ));
+                        i += consumed;
+                        prev_dot = false;
+                        continue;
+                    }
                     let is_call = self.specs.contains_key(&name)
                         && matches!(toks.get(i + 1),
                             Some(proc_macro2::TokenTree::Group(g))
@@ -13329,13 +13464,14 @@ impl SvaParser {
                         if name != "__ratchet_past"
                             && !sampled_fn
                             && !self.specs.contains_key(&name)
+                            && !self.lets.contains_key(&name)
                             && matches!(toks.get(i + 1),
                                 Some(proc_macro2::TokenTree::Group(g))
                                     if g.delimiter()
                                         == proc_macro2::Delimiter::Parenthesis)
                         {
                             return Err(self.refused(&format!(
-                                "function call `{name}(..)` in a predicate (only in-block spec calls)"
+                                "function call `{name}(..)` in a predicate (only in-block spec/let calls)"
                             )));
                         }
                     }
@@ -13593,6 +13729,7 @@ impl SvaParser {
                     String,
                     (Vec<String>, Vec<proc_macro2::TokenTree>),
                 >,
+                lets: &std::collections::HashMap<String, SvaDecl>,
                 params: &std::collections::HashMap<String, i128>,
             ) -> Option<String> {
                 let mut prev_dot = false;
@@ -13632,6 +13769,7 @@ impl SvaParser {
                                 && name != "false"
                                 && name != "__ratchet_past"
                                 && !specs.contains_key(&name)
+                                && !lets.contains_key(&name)
                                 && !params.contains_key(&name)
                                 && !census.contains(&name)
                             {
@@ -13690,7 +13828,7 @@ impl SvaParser {
                                     inner
                                 };
                                 if let Some(bad) =
-                                    scan(&scan_toks, census, specs, params)
+scan(&scan_toks, census, specs, lets, params)
                                 {
                                     return Some(bad);
                                 }
@@ -13717,7 +13855,7 @@ impl SvaParser {
                 None
             }
             if let Some(bad) =
-                scan(&collected, &self.census, &self.specs, &self.params)
+                scan(&collected, &self.census, &self.specs, &self.lets, &self.params)
             {
                 return Err(self.err(format!(
                     "sva!: leaf `{bad}` is not in the declared census ({}) — unknown leaf",
@@ -14553,23 +14691,17 @@ impl SvaParser {
     /// Expand a sequence/property instance (or bare
     /// reference, actuals=None) by formal substitution
     /// + local lowering, then parse as a property.
-    fn expand_decl(
-        &mut self,
+    /// Resolve instance actuals against formals:
+    /// positional, named `.formal(expr)` / `.formal()`,
+    /// empty positional = default, defaults. Shared by
+    /// sequence/property instances and let expansion
+    /// (property and arithmetic position alike).
+    fn resolve_actuals(
+        &self,
         name: &str,
+        decl: &SvaDecl,
         actuals: Option<Vec<Vec<proc_macro2::TokenTree>>>,
-    ) -> syn::Result<TokenStream2> {
-        if self.spec_stack.iter().any(|n| n == name) {
-            return Err(self.err(format!(
-                "sva!: recursive sequence/property `{name}` (expansion cycle {} -> {name}; named refusal)",
-                self.spec_stack.join(" -> ")
-            )));
-        }
-        if self.spec_stack.len() >= 16 {
-            return Err(self.err(format!(
-                "sva!: sequence/property expansion depth cap 16 exceeded at `{name}` (named refusal)"
-            )));
-        }
-        let decl = self.sequences.get(name).cloned().unwrap();
+    ) -> syn::Result<Vec<Vec<proc_macro2::TokenTree>>> {
         // Resolve actuals: positional, named .formal(expr)
         // / .formal(), defaults.
         let mut bound: Vec<Option<Vec<proc_macro2::TokenTree>>> =
@@ -14657,85 +14789,138 @@ impl SvaParser {
                 }
             }
         }
+        Ok(args)
+    }
+
+    /// Substitute formals in a declaration body
+    /// (leaf-path actuals bare, compound
+    /// parenthesized; field access on a compound
+    /// actual refuses by name).
+    fn substitute_formals(
+        &self,
+        decl_name: &str,
+        toks: &[proc_macro2::TokenTree],
+        formals: &[SvaFormal],
+        args: &[Vec<proc_macro2::TokenTree>],
+        out: &mut Vec<proc_macro2::TokenTree>,
+    ) -> syn::Result<()> {
+        let mut prev_dot = false;
+        for (idx, t) in toks.iter().enumerate() {
+            match t {
+                proc_macro2::TokenTree::Ident(id) if !prev_dot => {
+                    let idname = id.to_string();
+                    if let Some(k) =
+                        formals.iter().position(|f| f.name == idname)
+                    {
+                        let arg = &args[k];
+                        let bare = arg.len() == 1
+                            || arg.iter().all(|a| match a {
+                                proc_macro2::TokenTree::Ident(_) => true,
+                                proc_macro2::TokenTree::Punct(punct) => {
+                                    punct.as_char() == '.'
+                                }
+                                _ => false,
+                            });
+                        let field_after = matches!(toks.get(idx + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '.');
+                        if field_after && !bare {
+                            return Err(self.refused(&format!(
+                                "field access on compound actual for formal `{idname}` of `{decl_name}`"
+                            )));
+                        }
+                        if bare {
+                            out.extend(arg.iter().cloned());
+                        } else {
+                            out.push(proc_macro2::TokenTree::Group(
+                                proc_macro2::Group::new(
+                                    proc_macro2::Delimiter::Parenthesis,
+                                    arg.iter().cloned().collect(),
+                                ),
+                            ));
+                        }
+                    } else {
+                        out.push(t.clone());
+                    }
+                    prev_dot = false;
+                }
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner: Vec<_> =
+                        g.stream().into_iter().collect();
+                    let mut sub_out = Vec::new();
+                    self.substitute_formals(
+                        decl_name, &inner, formals, args,
+                        &mut sub_out,
+                    )?;
+                    out.push(proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            sub_out.into_iter().collect(),
+                        ),
+                    ));
+                    prev_dot = false;
+                }
+                proc_macro2::TokenTree::Punct(punct) => {
+                    prev_dot = punct.as_char() == '.';
+                    out.push(t.clone());
+                }
+                other => {
+                    prev_dot = false;
+                    out.push(other.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_decl(
+        &mut self,
+        name: &str,
+        actuals: Option<Vec<Vec<proc_macro2::TokenTree>>>,
+    ) -> syn::Result<TokenStream2> {
+        self.expand_decl_kind(name, actuals, false)
+    }
+
+    /// Expand an IEEE `let` reference (bare or instance)
+    /// by the same formal substitution as a sequence
+    /// instance; the body is an expression, so the
+    /// expansion is identical to the inline spelling.
+    fn expand_let(
+        &mut self,
+        name: &str,
+        actuals: Option<Vec<Vec<proc_macro2::TokenTree>>>,
+    ) -> syn::Result<TokenStream2> {
+        self.expand_decl_kind(name, actuals, true)
+    }
+
+    fn expand_decl_kind(
+        &mut self,
+        name: &str,
+        actuals: Option<Vec<Vec<proc_macro2::TokenTree>>>,
+        is_let: bool,
+    ) -> syn::Result<TokenStream2> {
+        if self.spec_stack.iter().any(|n| n == name) {
+            return Err(self.err(format!(
+                "sva!: recursive {} `{name}` (expansion cycle {} -> {name}; named refusal)",
+                if is_let { "let" } else { "sequence/property" },
+                self.spec_stack.join(" -> ")
+            )));
+        }
+        if self.spec_stack.len() >= 16 {
+            return Err(self.err(format!(
+                "sva!: {} expansion depth cap 16 exceeded at `{name}` (named refusal)",
+                if is_let { "let" } else { "sequence/property" }
+            )));
+        }
+        let decl = if is_let {
+            self.lets.get(name).cloned().unwrap()
+        } else {
+            self.sequences.get(name).cloned().unwrap()
+        };
+        let args = self.resolve_actuals(name, &decl, actuals)?;
         // Substitute formals (leaf-path actuals bare,
         // compound parenthesized; field root after a
         // compound actual refuses by name).
-        fn substitute(
-            parser: &SvaParser,
-            decl_name: &str,
-            toks: &[proc_macro2::TokenTree],
-            formals: &[SvaFormal],
-            args: &[Vec<proc_macro2::TokenTree>],
-            out: &mut Vec<proc_macro2::TokenTree>,
-        ) -> syn::Result<()> {
-            let mut prev_dot = false;
-            for (idx, t) in toks.iter().enumerate() {
-                match t {
-                    proc_macro2::TokenTree::Ident(id) if !prev_dot => {
-                        let idname = id.to_string();
-                        if let Some(k) =
-                            formals.iter().position(|f| f.name == idname)
-                        {
-                            let arg = &args[k];
-                            let bare = arg.len() == 1
-                                || arg.iter().all(|a| match a {
-                                    proc_macro2::TokenTree::Ident(_) => true,
-                                    proc_macro2::TokenTree::Punct(punct) => {
-                                        punct.as_char() == '.'
-                                    }
-                                    _ => false,
-                                });
-                            let field_after = matches!(toks.get(idx + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '.');
-                            if field_after && !bare {
-                                return Err(parser.refused(&format!(
-                                    "field access on compound actual for formal `{idname}` of `{decl_name}`"
-                                )));
-                            }
-                            if bare {
-                                out.extend(arg.iter().cloned());
-                            } else {
-                                out.push(proc_macro2::TokenTree::Group(
-                                    proc_macro2::Group::new(
-                                        proc_macro2::Delimiter::Parenthesis,
-                                        arg.iter().cloned().collect(),
-                                    ),
-                                ));
-                            }
-                        } else {
-                            out.push(t.clone());
-                        }
-                        prev_dot = false;
-                    }
-                    proc_macro2::TokenTree::Group(g) => {
-                        let inner: Vec<_> =
-                            g.stream().into_iter().collect();
-                        let mut sub_out = Vec::new();
-                        substitute(
-                            parser, decl_name, &inner, formals, args,
-                            &mut sub_out,
-                        )?;
-                        out.push(proc_macro2::TokenTree::Group(
-                            proc_macro2::Group::new(
-                                g.delimiter(),
-                                sub_out.into_iter().collect(),
-                            ),
-                        ));
-                        prev_dot = false;
-                    }
-                    proc_macro2::TokenTree::Punct(punct) => {
-                        prev_dot = punct.as_char() == '.';
-                        out.push(t.clone());
-                    }
-                    other => {
-                        prev_dot = false;
-                        out.push(other.clone());
-                    }
-                }
-            }
-            Ok(())
-        }
         let mut expanded = Vec::new();
-        substitute(self, name, &decl.body, &decl.formals, &args, &mut expanded)?;
+        self.substitute_formals(name, &decl.body, &decl.formals, &args, &mut expanded)?;
         let expanded = self.transform_locals(name, &decl, &expanded)?;
         let mut sub = SvaParser {
             toks: expanded,
@@ -14743,6 +14928,7 @@ impl SvaParser {
             census: self.census.clone(),
             sequences: self.sequences.clone(),
             specs: self.specs.clone(),
+            lets: self.lets.clone(),
             spec_stack: {
                 let mut st = self.spec_stack.clone();
                 st.push(name.to_string());
@@ -14754,7 +14940,13 @@ impl SvaParser {
         if sub.peek().is_some() {
             return Err(sub.trailing_refusal(&format!(
                 "expanded {} `{name}`",
-                if decl.property { "property" } else { "sequence" }
+                if is_let {
+                    "let"
+                } else if decl.property {
+                    "property"
+                } else {
+                    "sequence"
+                }
             )));
         }
         Ok(inner)
@@ -14870,6 +15062,7 @@ impl SvaParser {
             census: self.census.clone(),
             sequences: self.sequences.clone(),
             specs: self.specs.clone(),
+            lets: self.lets.clone(),
             spec_stack: {
                 let mut st = self.spec_stack.clone();
                 st.push(name.to_string());
@@ -14947,6 +15140,7 @@ impl SvaParser {
                             census: self.census.clone(),
                             sequences: self.sequences.clone(),
                             specs: self.specs.clone(),
+                            lets: self.lets.clone(),
                             spec_stack: self.spec_stack.clone(),
                             params: self.params.clone(),
                         };
@@ -15066,6 +15260,7 @@ impl SvaParser {
                 census: self.census.clone(),
                 sequences: self.sequences.clone(),
                 specs: self.specs.clone(),
+                lets: self.lets.clone(),
                 spec_stack: self.spec_stack.clone(),
                 params: self.params.clone(),
             };
@@ -15142,6 +15337,7 @@ impl SvaParser {
                     census: self.census.clone(),
                     sequences: self.sequences.clone(),
                     specs: self.specs.clone(),
+                    lets: self.lets.clone(),
                     spec_stack: self.spec_stack.clone(),
                     params: self.params.clone(),
                 },
@@ -15626,6 +15822,9 @@ impl SvaParser {
                             if let Some((_, body)) = p.specs.get(&name) {
                                 scan(p, body, kind, depth + 1)?;
                             }
+                            if let Some(decl) = p.lets.get(&name) {
+                                scan(p, &decl.body, kind, depth + 1)?;
+                            }
                         }
                         prev_punct = None;
                     }
@@ -15648,10 +15847,24 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         census: Vec::new(),
         sequences: std::collections::HashMap::new(),
         specs: std::collections::HashMap::new(),
+        lets: std::collections::HashMap::new(),
         spec_stack: Vec::new(),
         params: std::collections::HashMap::new(),
     };
     let mut out: Vec<TokenStream2> = Vec::new();
+    // Default clocking / clocking blocks / default
+    // disable (2026-12-27): sugar over the single tick.
+    // A default clocking lets later concurrent
+    // statements omit `@(posedge clk)`; a named
+    // clocking block may be spelled `@name` /
+    // `@(name)` in the clock position; a default
+    // disable applies to later concurrent statements
+    // without an explicit `disable iff` (explicit
+    // overrides, IEEE 1800 16.15, Verilator-checked).
+    let mut default_clocking = false;
+    let mut clockings: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut default_disable: Option<Vec<proc_macro2::TokenTree>> = None;
     while p.peek().is_some() {
         if p.eat_punct(';') {
             continue;
@@ -15739,6 +15952,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     || p.census.contains(&name)
                     || p.sequences.contains_key(&name)
                     || p.specs.contains_key(&name)
+                    || p.lets.contains_key(&name)
+                    || clockings.contains(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` shadows an existing binding (named refusal)"
@@ -15761,6 +15976,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     census: p.census.clone(),
                     sequences: p.sequences.clone(),
                     specs: p.specs.clone(),
+                    lets: p.lets.clone(),
                     spec_stack: p.spec_stack.clone(),
                     params: p.params.clone(),
                 };
@@ -15771,6 +15987,280 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                     )));
                 }
                 p.params.insert(name, v);
+            }
+            continue;
+        }
+
+        // IEEE let declaration (2026-12-27):
+        // `let name[(formals)] = expression;` — formals
+        // as sequence/property ports (typed/untyped/
+        // sequence/property, defaults, named/empty
+        // actuals, bare reference when all defaulted).
+        // Expansion is formal substitution + ordinary
+        // parse, identical to the inline spelling in
+        // boolean/sequence/property and arithmetic
+        // position. A label spelled `let:` stays a
+        // statement label.
+        if p.peek_ident("let")
+            && !matches!(p.toks.get(p.pos + 1),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == ':')
+        {
+            p.pos += 1;
+            let name = match p.next() {
+                Some(proc_macro2::TokenTree::Ident(id)) => id.to_string(),
+                _ => {
+                    return Err(p.err(
+                        "sva!: let name expected in sva! DSL (named refusal)"
+                            .into(),
+                    ))
+                }
+            };
+            if p.lets.contains_key(&name)
+                || p.census.contains(&name)
+                || p.sequences.contains_key(&name)
+                || p.specs.contains_key(&name)
+                || p.params.contains_key(&name)
+                || clockings.contains(&name)
+            {
+                return Err(p.err(format!(
+                    "sva!: let `{name}` shadows an existing binding (named refusal)"
+                )));
+            }
+            let formals = if matches!(p.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Parenthesis)
+            {
+                let arg_toks: Vec<proc_macro2::TokenTree> = match p.next() {
+                    Some(proc_macro2::TokenTree::Group(g)) => {
+                        g.stream().into_iter().collect()
+                    }
+                    _ => unreachable!(),
+                };
+                p.parse_formals(&arg_toks, &name)?
+            } else {
+                Vec::new()
+            };
+            if !p.eat_punct('=')
+                || matches!(p.peek(), Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == '=')
+            {
+                return Err(p.err(format!(
+                    "sva!: let `{name}` needs `= <expression>` (named refusal)"
+                )));
+            }
+            let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
+            while let Some(t) = p.peek().cloned() {
+                if matches!(&t, proc_macro2::TokenTree::Punct(punct)
+                    if punct.as_char() == ';')
+                {
+                    break;
+                }
+                body.push(p.next().unwrap());
+            }
+            p.expect_punct(';')?;
+            if body.is_empty() {
+                return Err(p.err(format!(
+                    "sva!: let `{name}` body is empty (named refusal)"
+                )));
+            }
+            let decl = SvaDecl {
+                property: false,
+                formals,
+                locals: Vec::new(),
+                body,
+            };
+            p.lets.insert(name.clone(), decl);
+            // Validate at the declaration (dummy actuals,
+            // as sequence/property declarations) so a
+            // malformed or recursive body refuses here,
+            // not at first use.
+            {
+                let decl = p.lets.get(&name).cloned().unwrap();
+                let mut validator = SvaParser {
+                    toks: Vec::new(),
+                    pos: 0,
+                    census: {
+                        let mut c = p.census.clone();
+                        c.extend(decl.formals.iter().map(|f| f.name.clone()));
+                        c
+                    },
+                    sequences: p.sequences.clone(),
+                    specs: p.specs.clone(),
+                    lets: p.lets.clone(),
+                    spec_stack: Vec::new(),
+                    params: p.params.clone(),
+                };
+                let dummy: Vec<Vec<proc_macro2::TokenTree>> = decl
+                    .formals
+                    .iter()
+                    .map(|f| match &f.default {
+                        Some(d) => d.clone(),
+                        None if f.kind == "data" => {
+                            vec![proc_macro2::TokenTree::Literal(
+                                proc_macro2::Literal::i64_unsuffixed(1),
+                            )]
+                        }
+                        None => vec![proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(
+                                &f.name,
+                                proc_macro2::Span::call_site(),
+                            ),
+                        )],
+                    })
+                    .collect();
+                validator.expand_let(&name, Some(dummy))?;
+            }
+            continue;
+        }
+        // Clocking / default clocking / default disable
+        // declarations (2026-12-27). Labels spelled
+        // `default:` / `clocking:` stay statement labels.
+        if (p.peek_ident("default") || p.peek_ident("clocking"))
+            && !matches!(p.toks.get(p.pos + 1),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if punct.as_char() == ':')
+        {
+            let is_default = p.eat_ident("default");
+            if is_default && p.peek_ident("disable") {
+                // `default disable iff <expr>;` (the
+                // parenthesized spelling is an ordinary
+                // parenthesized expression here).
+                if default_disable.is_some() {
+                    return Err(p.refused(
+                        "second default disable iff declaration (only one per sva! block; IEEE 1800 16.15)",
+                    ));
+                }
+                p.pos += 1;
+                p.expect_ident("iff")?;
+                let mut body: Vec<proc_macro2::TokenTree> = Vec::new();
+                while let Some(t) = p.peek().cloned() {
+                    if matches!(&t, proc_macro2::TokenTree::Punct(punct)
+                        if punct.as_char() == ';')
+                    {
+                        break;
+                    }
+                    body.push(p.next().unwrap());
+                }
+                p.expect_punct(';')?;
+                if body.is_empty() {
+                    return Err(p.err(
+                        "sva!: default disable iff with no expression (named refusal)"
+                            .into(),
+                    ));
+                }
+                // Validate the condition now.
+                {
+                    let mut sub = SvaParser {
+                        toks: body.clone(),
+                        pos: 0,
+                        census: p.census.clone(),
+                        sequences: p.sequences.clone(),
+                        specs: p.specs.clone(),
+                        lets: p.lets.clone(),
+                        spec_stack: Vec::new(),
+                        params: p.params.clone(),
+                    };
+                    sub.prop()?;
+                    if sub.peek().is_some() {
+                        return Err(sub
+                            .trailing_refusal("default disable iff expression"));
+                    }
+                }
+                default_disable = Some(body);
+                continue;
+            }
+            if !p.eat_ident("clocking") {
+                return Err(p.trailing_refusal(
+                    "default declaration (expected `default clocking` or `default disable iff`)",
+                ));
+            }
+            if is_default && default_clocking {
+                return Err(p.refused(
+                    "second default clocking block (only one per sva! block; IEEE 1800 14.12)",
+                ));
+            }
+            // Optional clocking name, then the event.
+            let mut cb_name: Option<String> = None;
+            if let Some(proc_macro2::TokenTree::Ident(id)) = p.peek().cloned() {
+                cb_name = Some(id.to_string());
+                p.pos += 1;
+            }
+            if let Some(name) = &cb_name {
+                if clockings.contains(name)
+                    || p.census.contains(name)
+                    || p.sequences.contains_key(name)
+                    || p.specs.contains_key(name)
+                    || p.lets.contains_key(name)
+                    || p.params.contains_key(name)
+                {
+                    return Err(p.err(format!(
+                        "sva!: clocking `{name}` shadows an existing binding (named refusal)"
+                    )));
+                }
+            }
+            if !p.eat_punct('@') {
+                return Err(p.trailing_refusal(
+                    "clocking declaration (expected `@(posedge clk)`)",
+                ));
+            }
+            let mut clock = p.group()?;
+            if !(clock.eat_ident("posedge")
+                && clock.eat_ident("clk")
+                && clock.peek().is_none())
+            {
+                return Err(p.refused(
+                    "clocking block event other than @(posedge clk) (single-tick)",
+                ));
+            }
+            p.expect_punct(';')?;
+            // Clocking items (input/output skews, signal
+            // lists) are outside the fragment: the tick
+            // has no skew/sampling model. Refuse by name.
+            let mut items: Vec<proc_macro2::TokenTree> = Vec::new();
+            loop {
+                match p.peek().cloned() {
+                    None => {
+                        return Err(p.err(
+                            "sva!: clocking declaration (expected endclocking; named refusal)"
+                                .into(),
+                        ))
+                    }
+                    Some(proc_macro2::TokenTree::Ident(id))
+                        if id.to_string() == "endclocking" =>
+                    {
+                        p.pos += 1;
+                        break;
+                    }
+                    Some(t) => {
+                        items.push(t);
+                        p.pos += 1;
+                    }
+                }
+            }
+            if !items.is_empty() {
+                return Err(p.refused(
+                    "clocking block items (input/output skews and signal lists; the single tick has no skew model)",
+                ));
+            }
+            if p.eat_punct(':') {
+                match p.next() {
+                    Some(proc_macro2::TokenTree::Ident(id))
+                        if Some(id.to_string()) == cb_name => {}
+                    other => {
+                        return Err(p.err(format!(
+                            "sva!: endclocking label {:?} does not match clocking {:?} (named refusal)",
+                            other.map(|t| t.to_string()),
+                            cb_name
+                        )))
+                    }
+                }
+            }
+            p.eat_punct(';');
+            if let Some(name) = cb_name {
+                clockings.insert(name);
+            }
+            if is_default {
+                default_clocking = true;
             }
             continue;
         }
@@ -15812,6 +16302,15 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 body.push(p.next().unwrap());
             }
             p.expect_punct(';')?;
+            if p.lets.contains_key(&name)
+                || p.sequences.contains_key(&name)
+                || p.params.contains_key(&name)
+                || clockings.contains(&name)
+            {
+                return Err(p.err(format!(
+                    "sva!: spec `{name}` shadows an existing binding (named refusal)"
+                )));
+            }
             if p.specs.insert(name.clone(), (params, body)).is_some() {
                 return Err(p.err(format!(
                     "sva!: spec `{name}` defined twice (named refusal)"
@@ -15837,7 +16336,11 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                         )))
                     }
                 };
-                if p.sequences.contains_key(&name) || p.specs.contains_key(&name)
+                if p.sequences.contains_key(&name)
+                    || p.specs.contains_key(&name)
+                    || p.lets.contains_key(&name)
+                    || p.params.contains_key(&name)
+                    || clockings.contains(&name)
                 {
                     return Err(p.err(format!(
                         "sva!: {kw} `{name}` defined twice (named refusal)"
@@ -16036,6 +16539,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                         },
                         sequences: p.sequences.clone(),
                         specs: p.specs.clone(),
+                        lets: p.lets.clone(),
                         spec_stack: Vec::new(),
                         params: p.params.clone(),
                     };
@@ -16191,6 +16695,7 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
         sub.census = p.census.clone();
         sub.sequences = p.sequences.clone();
         sub.specs = p.specs.clone();
+        sub.lets = p.lets.clone();
         sub.spec_stack = p.spec_stack.clone();
         let immediate = matches!(form, "Immediate" | "DeferredZero" | "DeferredFinal");
         let mut disable: Option<TokenStream2> = None;
@@ -16198,25 +16703,52 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
             // Boolean window-0 expression only.
             p.check_immediate_tokens(&sub.toks.clone(), &kind_lower)?;
         } else {
-            // @(posedge clk) — canonical clock, checked.
-            if !sub.eat_punct('@') {
-                return Err(p.refused(
-                    "omitted clocking event / default clocking (explicit @(posedge clk) required)",
-                ));
-            }
-            let mut clock = sub.group()?;
-            if clock.toks.len() == 1 {
-                if let Some(proc_macro2::TokenTree::Ident(id)) = clock.peek() {
-                    if p.sequences.contains_key(&id.to_string()) {
+            // Clock: explicit `@(posedge clk)`, a declared
+            // clocking block `@cb` / `@(cb)`, or omitted
+            // under a default clocking declaration.
+            if sub.eat_punct('@') {
+                if let Some(proc_macro2::TokenTree::Ident(id)) =
+                    sub.peek().cloned()
+                {
+                    // @cb form.
+                    let cb = id.to_string();
+                    if !clockings.contains(&cb) {
                         return Err(p.refused(&format!(
-                            "sequence as event control @({id}) (multi-clock/event control; single-tick @(posedge clk) only)"
+                            "clocking event @{cb} (no clocking block `{cb}` declared; single-tick @(posedge clk) only)"
                         )));
                     }
+                    sub.pos += 1;
+                } else {
+                    let mut clock = sub.group()?;
+                    if clock.toks.len() == 1 {
+                        if let Some(proc_macro2::TokenTree::Ident(id)) =
+                            clock.peek()
+                        {
+                            let cb = id.to_string();
+                            if clockings.contains(&cb) {
+                                // @(cb): declared clocking block.
+                                clock.pos += 1;
+                            } else if p.sequences.contains_key(&cb) {
+                                return Err(p.refused(&format!(
+                                    "sequence as event control @({cb}) (multi-clock/event control; single-tick @(posedge clk) only)"
+                                )));
+                            }
+                        }
+                    }
+                    if clock.peek().is_some()
+                        && !(clock.eat_ident("posedge")
+                            && clock.eat_ident("clk")
+                            && clock.peek().is_none())
+                    {
+                        return Err(p.refused(
+                            "clocking other than @(posedge clk) (single-tick)",
+                        ));
+                    }
                 }
-            }
-            if !(clock.eat_ident("posedge") && clock.eat_ident("clk") && clock.peek().is_none())
-            {
-                return Err(p.refused("clocking other than @(posedge clk) (single-tick)"));
+            } else if !default_clocking {
+                return Err(p.refused(
+                    "omitted clocking event (explicit @(posedge clk) required, or declare a default clocking block)",
+                ));
             }
             // disable iff (expr); cover sequence takes
             // no disable (IEEE cover sequence form).
@@ -16231,12 +16763,38 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                 dsub.census = sub.census.clone();
                 dsub.sequences = sub.sequences.clone();
                 dsub.specs = sub.specs.clone();
+                dsub.lets = sub.lets.clone();
                 dsub.spec_stack = sub.spec_stack.clone();
                 let d = dsub.prop()?;
                 if dsub.peek().is_some() {
                     return Err(dsub.trailing_refusal("disable iff (..) expression"));
                 }
                 disable = Some(d);
+            }
+            // Default disable: applies when the statement
+            // carries no explicit disable iff (explicit
+            // overrides). Cover sequence takes the
+            // default too (it has no explicit form).
+            if disable.is_none() {
+                if let Some(body) = &default_disable {
+                    let mut dsub = SvaParser {
+                        toks: body.clone(),
+                        pos: 0,
+                        census: sub.census.clone(),
+                        sequences: sub.sequences.clone(),
+                        specs: sub.specs.clone(),
+                        lets: sub.lets.clone(),
+                        spec_stack: sub.spec_stack.clone(),
+                        params: sub.params.clone(),
+                    };
+                    let d = dsub.prop()?;
+                    if dsub.peek().is_some() {
+                        return Err(dsub.trailing_refusal(
+                            "default disable iff expression",
+                        ));
+                    }
+                    disable = Some(d);
+                }
             }
             if form == "Sequence" {
                 // Property-form operand scan.

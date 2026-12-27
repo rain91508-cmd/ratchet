@@ -109,13 +109,45 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) (req ##1 grant, x = count));",
             "match item",
         ),
-        ("let x = req;", "let declaration"),
         ("checker c; endchecker", "checker declaration"),
+        // Let / clocking / default clocking / default
+        // disable landed 2026-12-27; remaining
+        // boundaries refuse by name.
+        ("let r = r && req;", "recursive let"),
+        ("let x = req;", "shadows an existing binding"),
         (
-            "default clocking @(posedge clk); endclocking",
-            "default clocking",
+            "let r = req; cover property (@(posedge clk) r.triggered);",
+            ".triggered on let",
         ),
-        ("default disable iff (reset);", "default clocking"),
+        (
+            "let r(n) = count < n; assert property (@(posedge clk) r);",
+            "has no actual and no default",
+        ),
+        (
+            "default clocking @(posedge clk); endclocking \
+             default clocking @(posedge clk); endclocking",
+            "second default clocking",
+        ),
+        (
+            "default disable iff (reset); default disable iff (req);",
+            "second default disable iff",
+        ),
+        (
+            "clocking cb @(posedge clk); input #1 req; endclocking",
+            "clocking block items",
+        ),
+        (
+            "clocking cb @(negedge clk); endclocking",
+            "clocking block event other than @(posedge clk)",
+        ),
+        (
+            "assert property (@cb req);",
+            "no clocking block `cb` declared",
+        ),
+        (
+            "clocking cb @(posedge clk); endclocking : other",
+            "does not match clocking",
+        ),
         ("bind dut mon m();", "bind directive"),
         // Clocking.
         ("assert property (req);", "omitted clocking"),
@@ -547,6 +579,8 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) {<<4{count, count}} == 8'hab);",
         "assert property (@(posedge clk) {<<byte{count, count}} == 8'hab);",
         "assert property (@(posedge clk) {<<(2+2){count, count}} == 8'hab);",
+        "assert property (@(posedge clk) {<<{count}});",
+        "assert property (@(posedge clk) case ({<<4{count, count}}) 8'hab: req; default: grant; endcase);",
         "assert property (@(posedge clk) count inside {1, [3:5], 9});",
         "assert property (@(posedge clk) count inside {4'b10xx});",
         "assert property (@(posedge clk) count === 1);",
@@ -561,6 +595,19 @@ fn sva_supported_near_misses_still_parse() {
          assert property (@(posedge clk) p(grant));",
         "sequence pipe; local int v; (req, v = count) ##2 (count == v); endsequence \
          assert property (@(posedge clk) pipe);",
+        // Let / clocking / defaults landed 2026-12-27.
+        "let ready = req && grant; assert property (@(posedge clk) ready |-> grant);",
+        "let room(n = 4) = count < n; assert property (@(posedge clk) room |-> grant);",
+        "let room(n = 4) = count < n; assert property (@(posedge clk) room(.n(2)) |-> grant);",
+        "let total = count + 1; assert property (@(posedge clk) total == 3);",
+        "default clocking @(posedge clk); endclocking assert property (req |-> grant);",
+        "default clocking cb @(posedge clk); endclocking : cb assert property (@cb req);",
+        "clocking cb @(posedge clk); endclocking assert property (@(cb) req);",
+        "default disable iff (reset); assert property (@(posedge clk) req |-> grant);",
+        "default disable iff reset; assert property (@(posedge clk) disable iff (!reset) req);",
+        "let: assert property (@(posedge clk) req);",
+        "default: assert property (@(posedge clk) req);",
+        "clocking: assert property (@(posedge clk) req);",
     ];
     for src in ok {
         expand(&format!("{CENSUS}{src}"))

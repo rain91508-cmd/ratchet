@@ -166,6 +166,21 @@ fn guide_ports_examples() {
 }
 
 #[test]
+fn guide_let_clocking_examples() {
+    let let_clocking = ratchet::sva! {
+        census(req, grant, count, reset);
+        let ready = req && grant;
+        let room(n = 4) = count < n;
+        default clocking cb @(posedge clk); endclocking
+        default disable iff (reset);
+        p1: assert property (ready |-> ##1 grant);
+        p2: assert property (@cb room(2) |-> grant);
+        p3: assert property (disable iff (!reset) req |-> grant);
+    };
+    assert_eq!(let_clocking.len(), 3);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;
