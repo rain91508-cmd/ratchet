@@ -4181,6 +4181,613 @@ fn plain_call_shims_source(model: &Model, cg: &codegen::CodegenOutput) -> String
     s
 }
 
+/// Concrete (monomorphized-type) build/cl_new wrappers,
+/// generated into the defining module's split crate.
+///
+/// A generic `build`/`construct`/`cl_new` at one exact
+/// instantiation is otherwise monomorphized in whichever
+/// downstream crate first calls it: Nova's whole
+/// `O3Core::build` cascade (35 components' construct/cl_new
+/// plus subsystem builds and binds) landed in the single
+/// wrap crate holding the plaincall shim (~36 s unit, the
+/// clean-build tail). A non-generic wrapper in the defining
+/// module crate forces that instantiation to be codegened
+/// there; downstream generic call sites then reuse the
+/// upstream symbol instead of re-instantiating (verified
+/// against rustc: downstream reference becomes undefined
+/// import, not a local copy). With wrappers at every level
+/// (plaincall, subsystem build, construct, cl_new) the
+/// cascade distributes across module crates and compiles
+/// in parallel. Semantics are unchanged: the wrapper body
+/// is exactly the generic call at the same instantiation,
+/// and call sites are not rewritten.
+///
+/// Fallback: any wrapper whose signature types are not
+/// fully concrete/known is skipped, leaving the current
+/// downstream instantiation. `covered` names the extern
+/// plaincall/cl_new shims whose instantiation is pinned
+/// upstream, so wrap packing need not isolate them.
+fn concrete_ty_ok(model: &Model, ty: &Ty) -> bool {
+    match ty {
+        Ty::Unit | Ty::Bool | Ty::Int(_) | Ty::Float(_) | Ty::Str | Ty::String => true,
+        Ty::Struct(n) => model
+            .structs
+            .get(n)
+            .map(|sd| sd.rust_path.starts_with("crate::") || sd.rust_path.starts_with("::"))
+            .unwrap_or(false),
+        Ty::StructInst(n, ts, cs) => {
+            model.structs.contains_key(n)
+                && ts.iter().all(|t| concrete_ty_ok(model, t))
+                && cs.iter().all(|c| matches!(c, crate::types::ArrayLen::Const(_)))
+        }
+        Ty::Enum(n) => model.enums.contains_key(n),
+        Ty::EnumInst(n, ts) => {
+            model.enums.contains_key(n) && ts.iter().all(|t| concrete_ty_ok(model, t))
+        }
+        Ty::CompHandle(n) => {
+            model.structs.contains_key(n) || model.components.contains_key(n)
+        }
+        Ty::Opaque(n) => {
+            // Only names the header imports from ratchet
+            // (qualified in qualify_concrete_types) or
+            // already-qualified paths are safe inside a
+            // module node, whose own imports are unknown.
+            matches!(
+                n.trim(),
+                "Sim" | "CompHandle" | "Caller" | "LatencyCaller" | "Pending"
+                    | "PendingBatch" | "Bits" | "Next" | "Poison" | "Probe"
+            ) || n.trim_start().starts_with("::")
+        }
+        Ty::Array(e, l) | Ty::PendingBatch(e, l) => {
+            concrete_ty_ok(model, e) && matches!(l, crate::types::ArrayLen::Const(_))
+        }
+        Ty::Bits(l) => matches!(l, crate::types::ArrayLen::Const(_)),
+        Ty::Slice(e)
+        | Ty::Vec(e)
+        | Ty::Option(e)
+        | Ty::Pending(e)
+        | Ty::Next(e)
+        | Ty::Poison(e)
+        | Ty::Probe(e)
+        | Ty::Box(e)
+        | Ty::VecDeque(e)
+        | Ty::Ref(e)
+        | Ty::RefMut(e) => concrete_ty_ok(model, e),
+        Ty::Tuple(es) => es.iter().all(|t| concrete_ty_ok(model, t)),
+        Ty::Caller(a, r) | Ty::LatencyCaller(a, r) | Ty::HashMap(a, r) | Ty::Result(a, r) => {
+            concrete_ty_ok(model, a) && concrete_ty_ok(model, r)
+        }
+        Ty::Param(_) | Ty::Unknown => false,
+    }
+}
+
+/// Qualify bare ratchet type names in a generated type
+/// string: module nodes do not necessarily import them
+/// (the header `use ratchet::{...}` is crate-root only).
+fn qualify_concrete_types(s: &str) -> String {
+    const NAMES: &[&str] = &[
+        "Sim",
+        "CompHandle",
+        "PendingBatch",
+        "Pending",
+        "LatencyCaller",
+        "Caller",
+        "Bits",
+        "Next",
+        "Poison",
+        "Probe",
+    ];
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let mut matched = false;
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &s[start..i];
+            let prev_ok = start == 0
+                || !(b[start - 1].is_ascii_alphanumeric()
+                    || b[start - 1] == b'_'
+                    || b[start - 1] == b':');
+            if prev_ok && NAMES.contains(&word) {
+                out.push_str("::ratchet::");
+            }
+            out.push_str(word);
+            matched = true;
+        }
+        if !matched {
+            // Push one full char (type strings are ASCII in
+            // practice, but stay UTF-8 safe).
+            let ch_len = s[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
+fn concrete_wrapper_fn(
+    model: &Model,
+    name: &str,
+    args: &[Ty],
+    ret: &Ty,
+    call_expr: &str,
+) -> Option<String> {
+    if args.iter().any(|t| ty_has_param(t) || !concrete_ty_ok(model, t))
+        || ty_has_param(ret)
+        || !concrete_ty_ok(model, ret)
+    {
+        return None;
+    }
+    let params: Vec<String> = args
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            format!(
+                "a{i}: {}",
+                qualify_concrete_types(&rust_type(t, &model.structs))
+            )
+        })
+        .collect();
+    let arg_names: Vec<String> = (0..args.len()).map(|i| format!("a{i}")).collect();
+    let call = format!("{call_expr}({})", arg_names.join(", "));
+    if matches!(ret, Ty::Unit) {
+        Some(format!(
+            "#[doc(hidden)]\n#[inline(never)]\npub fn {name}({}) {{\n    {call};\n}}\n\n",
+            params.join(", ")
+        ))
+    } else {
+        Some(format!(
+            "#[doc(hidden)]\n#[inline(never)]\npub fn {name}({}) -> {} {{\n    {call}\n}}\n\n",
+            params.join(", "),
+            qualify_concrete_types(&rust_type(ret, &model.structs))
+        ))
+    }
+}
+
+fn module_of_rust_path(rust_path: &str) -> Option<Vec<String>> {
+    let rest = rust_path.strip_prefix("crate::")?;
+    let rest = rest.split('<').next()?;
+    let mut segs: Vec<String> = rest.split("::").map(|s| s.to_string()).collect();
+    if segs.len() < 2 {
+        return Some(Vec::new());
+    }
+    segs.pop();
+    Some(segs)
+}
+
+fn sanitize_ident(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+/// Substitute type/const params in a plain-method
+/// signature, including variants `model::subst_ty`
+/// leaves untouched (CompHandle names, enum/box/map
+/// payloads). Unsubstituted params remain and the
+/// caller's concrete check rejects the wrapper.
+fn subst_concrete_ty(
+    ty: &Ty,
+    type_map: &FastMap<String, Ty>,
+    const_map: &FastMap<String, i128>,
+) -> Ty {
+    let base = crate::model::subst_ty(ty, type_map, const_map);
+    match &base {
+        Ty::EnumInst(n, ts) => Ty::EnumInst(
+            n.clone(),
+            ts.iter()
+                .map(|t| subst_concrete_ty(t, type_map, const_map))
+                .collect(),
+        ),
+        Ty::Box(e) => Ty::Box(Box::new(subst_concrete_ty(e, type_map, const_map))),
+        Ty::VecDeque(e) => {
+            Ty::VecDeque(Box::new(subst_concrete_ty(e, type_map, const_map)))
+        }
+        Ty::HashMap(k, v) => Ty::HashMap(
+            Box::new(subst_concrete_ty(k, type_map, const_map)),
+            Box::new(subst_concrete_ty(v, type_map, const_map)),
+        ),
+        Ty::Result(o, e) => Ty::Result(
+            Box::new(subst_concrete_ty(o, type_map, const_map)),
+            Box::new(subst_concrete_ty(e, type_map, const_map)),
+        ),
+        _ => base,
+    }
+}
+
+fn concrete_wrappers(
+    model: &Model,
+    cg: &codegen::CodegenOutput,
+) -> (FastMap<Vec<String>, String>, FastSet<String>) {
+    let mut by_module: FastMap<Vec<String>, String> = FastMap::default();
+    let mut covered: FastSet<String> = FastSet::default();
+    if std::env::var_os("RATCHET_FRONTEND_NO_CONCRETE_WRAPPERS").is_some() {
+        return (by_module, covered);
+    }
+    let mut seen: FastSet<String> = FastSet::default();
+    let mut add = |by_module: &mut FastMap<Vec<String>, String>,
+                   module: Vec<String>,
+                   name: String,
+                   text: String| {
+        if seen.insert(name) {
+            by_module.entry(module).or_default().push_str(&text);
+        }
+    };
+    // cl_new at each collected component instantiation.
+    for cname in &cg.cl_new_comps {
+        let Some(comp) = model.components.get(cname) else { continue };
+        if comp.is_generic {
+            continue;
+        }
+        let args: Vec<Ty> = comp
+            .fields
+            .iter()
+            .filter(|f| f.class == crate::model::FieldClass::Plain)
+            .map(|f| f.ty.clone())
+            .collect();
+        // Ret type is the component itself; rust_type of
+        // the mangled struct name may not resolve, so pass
+        // the component rust_path through a Struct ty only
+        // when it does, else build the fn text manually.
+        let name = format!("__cl_concrete_{}_cl_new", sanitize_ident(cname));
+        let call = format!("{}::cl_new", expr_type_path(&comp.rust_path));
+        let text = if model.structs.contains_key(cname) {
+            concrete_wrapper_fn(model, &name, &args, &Ty::Struct(cname.clone()), &call)
+        } else if args
+            .iter()
+            .all(|t| !ty_has_param(t) && concrete_ty_ok(model, t))
+        {
+            let params: Vec<String> = args
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    format!(
+                        "a{i}: {}",
+                        qualify_concrete_types(&rust_type(t, &model.structs))
+                    )
+                })
+                .collect();
+            let arg_names: Vec<String> =
+                (0..args.len()).map(|i| format!("a{i}")).collect();
+            Some(format!(
+                "#[doc(hidden)]\n#[inline(never)]\npub fn {name}({}) -> {} {{\n    {call}({})\n}}\n\n",
+                params.join(", "),
+                qualify_concrete_types(&comp.rust_path),
+                arg_names.join(", ")
+            ))
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            covered.insert(format!("__cl_cl_new_{cname}"));
+            add(&mut by_module, comp.module_path.clone(), name, text);
+        }
+    }
+    // Plaincall shims (exact-instantiation associated fns
+    // whose body stays in rustc, e.g. O3Core::build).
+    for (fname, shim) in &cg.plain_call_shims {
+        let Some(rest) = shim.call_expr.strip_prefix("crate::") else {
+            continue;
+        };
+        // Module = path before the type segment: before
+        // `::<args>::method`, or before `::Type::method`.
+        let module = if let Some(pos) = rest.find("::<") {
+            let mut segs: Vec<String> =
+                rest[..pos].split("::").map(|s| s.to_string()).collect();
+            segs.pop();
+            segs
+        } else {
+            let mut segs: Vec<String> =
+                rest.split("::").map(|s| s.to_string()).collect();
+            if segs.len() < 2 {
+                continue;
+            }
+            segs.pop();
+            segs.pop();
+            segs
+        };
+        let name = format!(
+            "__cl_concrete_{}",
+            sanitize_ident(fname.trim_start_matches("__cl_"))
+        );
+        if let Some(text) =
+            concrete_wrapper_fn(model, &name, &shim.args, &shim.ret, &shim.call_expr)
+        {
+            covered.insert(fname.clone());
+            add(&mut by_module, module, name, text);
+        }
+    }
+    // build/construct/construct_default plain methods on
+    // non-generic types and specialized components.
+    const BUILD_METHODS: &[&str] = &["build", "construct", "construct_default"];
+    for ((cname, mname), pm) in &model.plain_methods {
+        if !BUILD_METHODS.contains(&mname.as_str())
+            || !matches!(pm.self_kind, SelfKind::None)
+            || !pm.sig.generics.params.is_empty()
+            || pm.sig.asyncness.is_some()
+            || pm.sig.unsafety.is_some()
+        {
+            continue;
+        }
+        let (module, rust_path) = if let Some(comp) = model.components.get(cname) {
+            if comp.is_generic {
+                continue;
+            }
+            (comp.module_path.clone(), comp.rust_path.clone())
+        } else if let Some(sd) = model.structs.get(cname) {
+            if sd.is_generic {
+                continue;
+            }
+            let Some(module) = module_of_rust_path(&sd.rust_path) else {
+                continue;
+            };
+            (module, sd.rust_path.clone())
+        } else {
+            continue;
+        };
+        let args: Vec<Ty> = pm.args.iter().map(|(_, t)| t.clone()).collect();
+        let call = format!("{}::{mname}", expr_type_path(&rust_path));
+        let name = format!(
+            "__cl_concrete_{}_{mname}",
+            sanitize_ident(cname)
+        );
+        if let Some(text) = concrete_wrapper_fn(model, &name, &args, &pm.ret, &call) {
+            add(&mut by_module, module, name, text);
+        }
+    }
+    // build/construct/construct_default on generic struct
+    // instantiations (subsystem composites: FrontendV2,
+    // O3Control, IEW, LsqV2Core, ...).
+    for si in &model.struct_instantiations {
+        let Some(sd) = model.structs.get(&si.base) else { continue };
+        if !sd.is_generic {
+            continue;
+        }
+        let Some(module) = module_of_rust_path(&sd.rust_path) else {
+            continue;
+        };
+        // Generic argument strings in declaration order.
+        let mut generic_strs: Vec<String> = Vec::new();
+        let mut ti = 0usize;
+        let mut ci = 0usize;
+        let mut ok = true;
+        for param in &sd.generics.params {
+            match param {
+                syn::GenericParam::Type(_) => {
+                    let Some(t) = si.type_args.get(ti) else {
+                        ok = false;
+                        break;
+                    };
+                    if ty_has_param(t) || !concrete_ty_ok(model, t) {
+                        ok = false;
+                        break;
+                    }
+                    generic_strs.push(qualify_concrete_types(&rust_type(t, &model.structs)));
+                    ti += 1;
+                }
+                syn::GenericParam::Const(cp) => {
+                    let Some(v) = si.const_args.get(ci) else {
+                        ok = false;
+                        break;
+                    };
+                    let is_bool = matches!(&cp.ty, syn::Type::Path(tp) if tp.path.is_ident("bool"));
+                    generic_strs.push(if is_bool {
+                        if *v != 0 { "true".to_string() } else { "false".to_string() }
+                    } else {
+                        v.to_string()
+                    });
+                    ci += 1;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || ti != si.type_args.len() || ci != si.const_args.len() {
+            continue;
+        }
+        let type_map: FastMap<String, Ty> = sd
+            .type_params
+            .iter()
+            .cloned()
+            .zip(si.type_args.iter().cloned())
+            .collect();
+        let const_map: FastMap<String, i128> = sd
+            .const_params
+            .iter()
+            .cloned()
+            .zip(si.const_args.iter().copied())
+            .collect();
+        for mname in BUILD_METHODS {
+            let Some(pm) = model
+                .generic_plain_methods
+                .get(&(si.base.clone(), mname.to_string()))
+            else {
+                continue;
+            };
+            if !matches!(pm.self_kind, SelfKind::None)
+                || !pm.sig.generics.params.is_empty()
+                || pm.sig.asyncness.is_some()
+                || pm.sig.unsafety.is_some()
+            {
+                continue;
+            }
+            let subst = |ty: &Ty| -> Ty {
+                let t = subst_concrete_ty(ty, &type_map, &const_map);
+                let t = match &t {
+                    Ty::Struct(n) if n == &si.base || n == "Self" => {
+                        Ty::Struct(si.mangled.clone())
+                    }
+                    other => other.clone(),
+                };
+                crate::model::rewrite_ty_struct_insts(&t, &model.structs)
+            };
+            let args: Vec<Ty> = pm.args.iter().map(|(_, t)| subst(t)).collect();
+            let ret = subst(&pm.ret);
+            let call = if generic_strs.is_empty() {
+                format!("{}::{mname}", sd.rust_path)
+            } else {
+                format!("{}::<{}>::{mname}", sd.rust_path, generic_strs.join(", "))
+            };
+            let name = format!(
+                "__cl_concrete_{}_{mname}",
+                sanitize_ident(&si.mangled)
+            );
+            if let Some(text) = concrete_wrapper_fn(model, &name, &args, &ret, &call) {
+                add(&mut by_module, module.clone(), name, text);
+            }
+        }
+    }
+    // Callee ref/bind and Sim::add_named instantiations:
+    // the other half of a build body. `bind(...)` and
+    // `Type::action_ref()` / `sim.add_named(...)` are
+    // generic over the component/req/resp types, so a
+    // subsystem build monomorphizes ~150 of them in its
+    // own crate (Nova LSQ subsystem build: parent crate
+    // 6 s -> 27 s once the build itself moved there).
+    // Concrete wrappers in the component's module crate
+    // pin each instantiation there; build bodies reuse
+    // the upstream symbols. Same fallback discipline:
+    // unknown/non-concrete req/resp types are skipped.
+    fn ty_contains_ref(ty: &Ty) -> bool {
+        match ty {
+            Ty::Ref(_) | Ty::RefMut(_) | Ty::Slice(_) | Ty::Str => true,
+            Ty::Array(e, _)
+            | Ty::Vec(e)
+            | Ty::Option(e)
+            | Ty::Pending(e)
+            | Ty::Next(e)
+            | Ty::Poison(e)
+            | Ty::Probe(e)
+            | Ty::Box(e)
+            | Ty::VecDeque(e)
+            | Ty::PendingBatch(e, _) => ty_contains_ref(e),
+            Ty::Tuple(es) => es.iter().any(ty_contains_ref),
+            Ty::Caller(a, r)
+            | Ty::LatencyCaller(a, r)
+            | Ty::HashMap(a, r)
+            | Ty::Result(a, r) => ty_contains_ref(a) || ty_contains_ref(r),
+            Ty::StructInst(_, ts, _) | Ty::EnumInst(_, ts) => {
+                ts.iter().any(ty_contains_ref)
+            }
+            _ => false,
+        }
+    }
+    // Family callee actions (`#[callee(family)]`, ref fn
+    // takes an index) by (base component, action), from
+    // the cl_impl items' attributes.
+    let mut family_actions: FastSet<(String, String)> = FastSet::default();
+    for imp in &model.cl_impls {
+        let syn::Type::Path(tp) = &*imp.self_ty else { continue };
+        let Some(seg) = tp.path.segments.last() else { continue };
+        let base = seg.ident.to_string();
+        for item in &imp.items {
+            let syn::ImplItem::Fn(f) = item else { continue };
+            let is_family = f.attrs.iter().any(|a| {
+                a.path()
+                    .segments
+                    .last()
+                    .map(|s| s.ident == "callee")
+                    .unwrap_or(false)
+                    && attr_tokens(a)
+                        .to_string()
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|tok| tok == "family")
+            });
+            if is_family {
+                family_actions.insert((base.clone(), f.sig.ident.to_string()));
+            }
+        }
+    }
+    let base_of_mangled: FastMap<String, String> = model
+        .instantiations
+        .iter()
+        .map(|i| (i.mangled.clone(), i.comp_name.clone()))
+        .collect();
+    for (cname, comp) in &model.components {
+        if comp.is_generic || !comp.rust_path.starts_with("crate::") {
+            continue;
+        }
+        let base = base_of_mangled
+            .get(cname)
+            .cloned()
+            .unwrap_or_else(|| cname.clone());
+        let comp_ty = qualify_concrete_types(&comp.rust_path);
+        let comp_expr = expr_type_path(&comp.rust_path);
+        // add_named::<Comp>
+        {
+            let name = format!("__cl_concrete_{}_add_named", sanitize_ident(cname));
+            let text = format!(
+                "#[doc(hidden)]\n#[inline(never)]\npub fn {name}(sim: &mut ::ratchet::Sim, name: &str, comp: {comp_ty}) -> ::ratchet::CompHandle<{comp_ty}> {{\n    sim.add_named(name, comp)\n}}\n\n"
+            );
+            add(&mut by_module, comp.module_path.clone(), name, text);
+        }
+        for action in &comp.actions {
+            if !matches!(action.kind, ActionKind::Callee)
+                || !action.sig.generics.params.is_empty()
+            {
+                continue;
+            }
+            let family = family_actions.contains(&(base.clone(), action.name.clone()));
+            let call_args: &[(String, Ty)] = if family {
+                if action.args.is_empty() {
+                    continue;
+                }
+                &action.args[1..]
+            } else {
+                &action.args[..]
+            };
+            let req = match call_args.len() {
+                0 => Ty::Unit,
+                1 => call_args[0].1.clone(),
+                _ => Ty::Tuple(call_args.iter().map(|(_, t)| t.clone()).collect()),
+            };
+            let ret = action.ret.clone();
+            if ty_has_param(&req)
+                || ty_has_param(&ret)
+                || !concrete_ty_ok(model, &req)
+                || !concrete_ty_ok(model, &ret)
+                || ty_contains_ref(&req)
+                || ty_contains_ref(&ret)
+            {
+                continue;
+            }
+            let req_s = qualify_concrete_types(&rust_type(&req, &model.structs));
+            let ret_s = qualify_concrete_types(&rust_type(&ret, &model.structs));
+            let ref_name = format!(
+                "__cl_concrete_{}_{}_ref",
+                sanitize_ident(cname),
+                sanitize_ident(&action.name)
+            );
+            let (idx_param, idx_arg) = if family {
+                ("idx: usize", "idx")
+            } else {
+                ("", "")
+            };
+            let text = format!(
+                "#[doc(hidden)]\n#[inline(never)]\npub fn {ref_name}({idx_param}) -> ::ratchet::MethodRef<{comp_ty}, {req_s}, {ret_s}> {{\n    {comp_expr}::{}_ref({idx_arg})\n}}\n\n",
+                action.name
+            );
+            add(&mut by_module, comp.module_path.clone(), ref_name, text);
+            let bind_name = format!(
+                "__cl_concrete_{}_{}_bind",
+                sanitize_ident(cname),
+                sanitize_ident(&action.name)
+            );
+            let text = format!(
+                "#[doc(hidden)]\n#[inline(never)]\npub fn {bind_name}(caller: &mut ::ratchet::Caller<{req_s}, {ret_s}>, comp: &::ratchet::CompHandle<{comp_ty}>, m: ::ratchet::MethodRef<{comp_ty}, {req_s}, {ret_s}>) {{\n    ::ratchet::bind(caller, comp, m);\n}}\n\n"
+            );
+            add(&mut by_module, comp.module_path.clone(), bind_name, text);
+        }
+    }
+    (by_module, covered)
+}
+
 fn sim_facade_source(model: &Model, cg: &codegen::CodegenOutput) -> String {
     let mut s = String::new();
     for cname in &cg.sim_add_named {
@@ -4568,7 +5175,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 19;
+const STUB_SIGNATURE_VERSION: u64 = 20;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6182,8 +6789,11 @@ const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
 /// chunk holds at most a couple, letting cargo compile the
 /// instantiations in parallel and start each when its own
 /// deps are ready instead of after the whole bin's deps.
+/// Items whose instantiation is pinned upstream by a
+/// concrete wrapper (see concrete_wrappers) are cheap
+/// extern bridges and are not weighted.
 const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 13;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 14;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -6626,6 +7236,18 @@ fn emit_split_crates(
             text.push_str(&lookups);
         }
         texts.insert(p.clone(), text);
+    }
+    // Concrete build/cl_new wrappers in defining module
+    // crates (see concrete_wrappers). Appended after the
+    // module cache read, before text hashes/deps, so
+    // dependency scanning and group cache keys cover them.
+    // Wrappers for modules that are not split nodes are
+    // skipped (fallback: downstream instantiation).
+    let (concrete_by_module, concrete_covered) = concrete_wrappers(model, cg);
+    for (module, text) in &concrete_by_module {
+        if let Some(node_text) = texts.get_mut(module) {
+            node_text.push_str(text);
+        }
     }
     if timing {
         eprintln!("timing stub split texts: {:.3}s", t.elapsed().as_secs_f64());
@@ -7271,8 +7893,22 @@ fn emit_split_crates(
         for (ci, items) in pack_signature_groups(
             by_sig,
             |it| {
+                // Expensive only when this item itself
+                // monomorphizes the generic shim/constructor;
+                // a concrete wrapper in the defining module
+                // crate pins the instantiation upstream and
+                // this item is a cheap extern bridge.
+                let expensive = ["__cl_plaincall_", "__cl_cl_new_"].iter().any(|pat| {
+                    it.match_indices(pat).any(|(pos, _)| {
+                        let name: String = it[pos..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        !concrete_covered.contains(&name)
+                    })
+                });
                 it.len()
-                    + if it.contains("__cl_plaincall_") || it.contains("__cl_cl_new_") {
+                    + if expensive {
                         WRAP_EXPENSIVE_ITEM_WEIGHT
                     } else {
                         0
