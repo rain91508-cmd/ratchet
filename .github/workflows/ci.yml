@@ -14,6 +14,19 @@ jobs:
       # runner installs it on first cargo invocation.
       - name: Test (pinned stable)
         run: cargo test --locked
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release frontend
+        working-directory: frontend
+        run: cargo build --release --locked -p ratchet-frontend
+      - name: Frontend benchmark
+        run: |
+          python3 scripts/frontend-bench.py --check \
+            --max-stdlib-clean 10 --max-stdlib-warm 4 \
+            --max-pipeline-clean 2 --max-pipeline-warm 1
+
   driver:
     runs-on: ubuntu-latest
     steps:
