@@ -187,12 +187,16 @@ fn sva_missing_constructs_refuse_by_name() {
             "constant-expression/parameter bound",
         ),
         (
-            "assert property (@(posedge clk) req ##(1+1) grant);",
-            "constant-expression bound",
-        ),
-        (
             "assert property (@(posedge clk) req[*N]);",
             "constant-expression/parameter bound",
+        ),
+        (
+            "parameter [7:0] LAT = 2; assert property (@(posedge clk) req);",
+            "packed-dimension parameter declaration",
+        ),
+        (
+            "assert property (@(posedge clk) req |-> ##[1:4/0] grant);",
+            "division by zero in a constant-expression bound",
         ),
         (
             "assert property (@(posedge clk) req #-# grant);",
@@ -230,10 +234,6 @@ fn sva_missing_constructs_refuse_by_name() {
         (
             "assert property (@(posedge clk) nexttime [-1] req);",
             "negative nexttime",
-        ),
-        (
-            "assert property (@(posedge clk) nexttime [1+1] req);",
-            "nexttime [n]",
         ),
         (
             "assert property (@(posedge clk) if (req ##1 grant) busy);",
@@ -418,6 +418,10 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) req |-> grant);",
         "assert property (@(posedge clk) req |=> grant);",
         "assert property (@(posedge clk) req ##1 grant);",
+        // Const-expr / parameter bounds landed 2026-12-27.
+        "assert property (@(posedge clk) req ##(1+1) grant);",
+        "parameter int LAT = 2; assert property (@(posedge clk) req ##[1:LAT] grant);",
+        "assert property (@(posedge clk) nexttime [1+1] req);",
         "assert property (@(posedge clk) req ##[1:4] grant);",
         "assert property (@(posedge clk) req[*2]);",
         "assert property (@(posedge clk) req[*2:4]);",
