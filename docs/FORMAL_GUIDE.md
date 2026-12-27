@@ -76,6 +76,33 @@ bounded until/eventually, in-block
 `forall(i, lo..hi, pred)` unrolled. Assert = bad stays 0,
 cover = SAT hit, assume = per-cycle legality.
 
+Bounds are IEEE constant expressions, evaluated at macro
+time: delay `##[1:LAT]`, repetition `[*1:LAT]`,
+goto/non-consecutive, ranged `always [0:LAT]`,
+`nexttime [LAT]`, quantifier ranges, and family indices
+accept arithmetic/bitwise/shift/comparison/ternary
+expressions over literals (decimal/hex/binary/octal and
+based, e.g. `4'd6`), `$clog2`, and parameters declared
+in-block — `parameter int LAT = 2;` /
+`localparam HI = LAT * 3;` (later assignments may use
+earlier ones) — or passed as sequence/property formal
+actuals. The macro cannot see Rust const items or const
+generics, so an undeclared identifier in a bound refuses
+by name; division by zero, overflow, and x/z digits
+refuse by name too. A parameter name also substitutes
+in select/replication bounds inside arithmetic
+predicates.
+
+```rust
+let cb = ratchet::sva! {
+    census(req, grant, busy);
+    parameter int LAT = 1 + 1;
+    localparam HI = LAT * 3;
+    resp: assert property (@(posedge clk) req |-> ##[1:HI] grant);
+    run: cover property (@(posedge clk) busy[*LAT:HI - 2]);
+};
+```
+
 Sampled-value system functions over a census leaf, exact
 IEEE 1800 semantics: `$rose(x)`/`$fell(x)` test the leaf's
 least significant bit against the previous cycle,
@@ -544,8 +571,8 @@ clocking — omitted/default clock, non-`@(posedge clk)`
 edges, nested/multi-clock events, sequence event
 control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
-constant-expression/parameter delay and repetition
-bounds (integer literals only); property operators —
+undeclared parameter bounds (declare
+`parameter`/`localparam` in-block); property operators —
 followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
