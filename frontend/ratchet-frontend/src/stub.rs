@@ -80,7 +80,7 @@ fn touch_relink_sources(out_dir: &Path) {
 }
 
 const MANIFEST_VERSION: u32 = 7;
-const STUB_MODULE_CACHE_VERSION: &str = "10";
+const STUB_MODULE_CACHE_VERSION: &str = "11";
 
 fn model_shape_hash(model: &Model) -> u64 {
     use std::fmt::Write as _;
@@ -293,8 +293,13 @@ impl ModuleIndex {
                 }
             }
             let h = hashers.entry(path.clone()).or_default();
-            hash_tokens_of(h, item, &mut scratch);
-            collect_idents(item.to_token_stream(), idents.entry(path.clone()).or_default());
+            hash_item_source(
+                h,
+                item,
+                model,
+                &mut scratch,
+                idents.entry(path.clone()).or_default(),
+            );
             if let syn::Item::Struct(s) = item {
                 struct_item_names.insert(s.ident.to_string());
             }
@@ -3375,20 +3380,24 @@ fn patch_pure_module(
     }
 }
 
-fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> syn::ItemMod {
+fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> Result<syn::ItemMod, String> {
     let name = syn::Ident::new(path.last().map(|s| s.as_str()).unwrap_or("root"), proc_macro2::Span::call_site());
     let mut items: Vec<syn::Item> = Vec::new();
     if let Some(idxs) = index.items.get(path) {
         for &i in idxs {
-            items.push(model.module_items[i].1.clone());
+            let mut it = model.module_items[i].1.clone();
+            if model.lazy_bodies {
+                model.fill_item_bodies(&mut it)?;
+            }
+            items.push(it);
         }
     }
     for c in index.children_of(path) {
         let mut cp = path.to_vec();
         cp.push(c.clone());
-        items.push(syn::Item::Mod(build_module_item(&cp, model, index)));
+        items.push(syn::Item::Mod(build_module_item(&cp, model, index)?));
     }
-    syn::ItemMod {
+    Ok(syn::ItemMod {
         attrs: Vec::new(),
         mod_token: syn::token::Mod::default(),
         vis: syn::parse_quote!(pub),
@@ -3396,7 +3405,7 @@ fn build_module_item(path: &[String], model: &Model, index: &ModuleIndex) -> syn
         ident: name,
         content: Some((syn::token::Brace::default(), items)),
         semi: None,
-    }
+    })
 }
 
 fn widen_fields_vis(fields: &mut syn::Fields) {
@@ -3592,10 +3601,13 @@ fn module_own_text(
                 }
             }
         }
+        let mut it = item.clone();
+        if model.lazy_bodies {
+            model.fill_item_bodies(&mut it)?;
+        }
         if path.is_empty() {
-            emit_source_item(item, model, &mut own, cg, index, ec)?;
+            emit_source_item(&it, model, &mut own, cg, index, ec)?;
         } else {
-            let mut it = item.clone();
             widen_item_vis(&mut it);
             emit_source_item(&it, model, &mut own, cg, index, ec)?;
         }
@@ -3633,7 +3645,7 @@ fn pure_module_text(
     if let Some(cached) = read_module_cache(&cache_path, key) {
         return Ok(cached);
     }
-    let m = build_module_item(path, model, index);
+    let m = build_module_item(path, model, index)?;
     let item_ts = m.to_token_stream();
     let expanded = ec.expand("pure", &TokenStream::new(), &item_ts, || {
         ratchet_derive::expand_pure(&m).map_err(|e| format!("expand_pure {c}: {e}"))
@@ -4490,6 +4502,133 @@ fn hash_tokens_of<T: ToTokens>(
     scratch: &mut String,
 ) {
     hash_token_stream(h, t.to_token_stream(), scratch);
+}
+
+fn hash_tokens_idents_of<T: ToTokens>(
+    h: &mut crate::hash::FastHasher,
+    t: &T,
+    scratch: &mut String,
+    idents: &mut FastSet<String>,
+) {
+    let ts = t.to_token_stream();
+    collect_idents(ts.clone(), idents);
+    hash_token_stream(h, ts, scratch);
+}
+
+/// Module source hash + identifier set for the patch
+/// cache, exact under lazy bodies: fn bodies contribute
+/// their recorded body hash and body identifiers instead
+/// of the blank header block, so a header-only model
+/// keys identically to the full model (when bodies are
+/// registered; unregistered bodies hash their tokens).
+fn hash_item_source(
+    h: &mut crate::hash::FastHasher,
+    item: &syn::Item,
+    model: &Model,
+    scratch: &mut String,
+    idents: &mut FastSet<String>,
+) {
+    fn body(
+        h: &mut crate::hash::FastHasher,
+        sig: &syn::Signature,
+        block: &syn::Block,
+        model: &Model,
+        scratch: &mut String,
+        idents: &mut FastSet<String>,
+    ) {
+        let pos = sig.ident.span().start();
+        match model
+            .bodies
+            .get(&(sig.ident.to_string(), pos.line, pos.column))
+        {
+            Some(entries) => {
+                let mut hashes: Vec<u64> =
+                    entries.iter().map(|e| e.info.hash).collect();
+                hashes.sort_unstable();
+                hashes.dedup();
+                for hash in hashes {
+                    h.write_u64(hash);
+                }
+                for e in entries {
+                    idents.extend(e.info.idents.iter().cloned());
+                }
+            }
+            None => hash_tokens_idents_of(h, block, scratch, idents),
+        }
+    }
+    match item {
+        syn::Item::Fn(f) => {
+            for a in &f.attrs {
+                hash_tokens_idents_of(h, a, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &f.vis, scratch, idents);
+            hash_tokens_idents_of(h, &f.sig, scratch, idents);
+            body(h, &f.sig, &f.block, model, scratch, idents);
+        }
+        syn::Item::Impl(imp) => {
+            for a in &imp.attrs {
+                hash_tokens_idents_of(h, a, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &imp.generics, scratch, idents);
+            if let Some((bang, trait_path, _)) = &imp.trait_ {
+                h.write_u64(bang.is_some() as u64);
+                hash_tokens_idents_of(h, trait_path, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &imp.self_ty, scratch, idents);
+            for ii in &imp.items {
+                match ii {
+                    syn::ImplItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_idents_of(h, a, scratch, idents);
+                        }
+                        hash_tokens_idents_of(h, &f.vis, scratch, idents);
+                        hash_tokens_idents_of(h, &f.sig, scratch, idents);
+                        body(h, &f.sig, &f.block, model, scratch, idents);
+                    }
+                    other => hash_tokens_idents_of(h, other, scratch, idents),
+                }
+            }
+        }
+        syn::Item::Trait(tr) => {
+            for a in &tr.attrs {
+                hash_tokens_idents_of(h, a, scratch, idents);
+            }
+            hash_tokens_idents_of(h, &tr.vis, scratch, idents);
+            idents.insert(tr.ident.to_string());
+            h.write_str(&tr.ident.to_string());
+            hash_tokens_idents_of(h, &tr.generics, scratch, idents);
+            for ti in &tr.items {
+                match ti {
+                    syn::TraitItem::Fn(f) => {
+                        for a in &f.attrs {
+                            hash_tokens_idents_of(h, a, scratch, idents);
+                        }
+                        hash_tokens_idents_of(h, &f.sig, scratch, idents);
+                        match &f.default {
+                            Some(b) => body(h, &f.sig, b, model, scratch, idents),
+                            None => h.write_u64(0),
+                        }
+                    }
+                    other => hash_tokens_idents_of(h, other, scratch, idents),
+                }
+            }
+        }
+        syn::Item::Mod(m) => match &m.content {
+            Some((_, items)) => {
+                for a in &m.attrs {
+                    hash_tokens_idents_of(h, a, scratch, idents);
+                }
+                hash_tokens_idents_of(h, &m.vis, scratch, idents);
+                idents.insert(m.ident.to_string());
+                h.write_str(&m.ident.to_string());
+                for it in items {
+                    hash_item_source(h, it, model, scratch, idents);
+                }
+            }
+            None => hash_tokens_idents_of(h, item, scratch, idents),
+        },
+        other => hash_tokens_idents_of(h, other, scratch, idents),
+    }
 }
 
 /// Whether patch_cl_impl / patch_plain_impl /
@@ -7029,13 +7168,20 @@ fn emit_crate_with(
         };
         (r.stub_hash, r.stdlib, generated, r.crates.clone())
     } else {
-        // Header-only model: stub rendering needs real
-        // fallback bodies and derive expansion inputs, so
-        // re-parse fully for the render. This is the
-        // signature-miss path, already dominated by the
-        // stub render itself.
+        // Header-only model: stub rendering materializes
+        // bodies per module on module-cache miss (module
+        // keys/idents are body-hash based), so the first
+        // model renders directly. Full re-parse only when
+        // a blank body cannot be materialized
+        // unambiguously, or when disabled for comparison.
         let full_model;
-        let render_model = if model.lazy_bodies {
+        let lazy_render = model.lazy_bodies
+            && std::env::var_os("RATCHET_FRONTEND_NO_LAZY_RENDER").is_none()
+            && model.bodies_fillable();
+        if timing && model.lazy_bodies {
+            eprintln!("timing stub lazy render: {lazy_render}");
+        }
+        let render_model = if model.lazy_bodies && !lazy_render {
             full_model =
                 crate::model::parse_model_full_cached(model_paths, tree, tb_mode, &cache_dir)?;
             &full_model
