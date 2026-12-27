@@ -244,6 +244,8 @@ fn c3_g1_binding_refusals() {
         kind: PropKind::Assert,
         name: Some("p".into()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     let e = emit_monitor("mon", &named, &[]).err().unwrap();
     assert!(e.contains("no binding"), "{e}");
@@ -583,6 +585,8 @@ fn assert_prop(name: &str, prop: Prop) -> NamedProp {
         kind: PropKind::Assert,
         name: Some(name.to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     }
 }
 
@@ -667,6 +671,8 @@ fn c3_g1_monitor_differential() {
             Box::new(Prop::leaf("deq_called")),
             Box::new(Prop::cmp("count", ">=", 2)),
         ),
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     let directed: Vec<Vec<(&str, u128)>> = vec![
         enq(1),

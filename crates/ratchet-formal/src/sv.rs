@@ -66,7 +66,7 @@
 //! evaluator's `None` verdict.
 
 use crate::encode::Encoded;
-use crate::prop::{NamedProp, Prop, PropKind};
+use crate::prop::{NamedProp, Prop, PropKind, StmtForm};
 use crate::smt::{Expr, Sort};
 use ratchet_sv::{LeafClass, PortGroup, PortKind, PortSlice, VersionSignal};
 use std::collections::BTreeMap;
@@ -886,13 +886,20 @@ fn arith_cmp_expr(
     op: &str,
     rhs: &crate::prop::PropExpr,
     by_leaf: &BTreeMap<&str, &BoundLeaf>,
-    leaf_expr: &dyn Fn(&str) -> Result<String, String>,
+    // Leaf expression at attempt-relative offset; the
+    // native-SVA caller ignores the offset and `Past`
+    // spells `$past(.., n)` instead (native=true).
+    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
+    base: i64,
+    native: bool,
 ) -> Result<String, String> {
     fn arith(
         e: &crate::prop::PropExpr,
         by_leaf: &BTreeMap<&str, &BoundLeaf>,
-        leaf_expr: &dyn Fn(&str) -> Result<String, String>,
+        leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
         ctx: Option<(bool, u32)>,
+        off: i64,
+        native: bool,
     ) -> Result<(String, u32, bool), String> {
         use crate::prop::PropExpr;
         match e {
@@ -900,7 +907,7 @@ fn arith_cmp_expr(
                 let b = by_leaf.get(name.as_str()).ok_or_else(|| {
                     format!("leaf `{name}` has no binding (refused by name)")
                 })?;
-                Ok((leaf_expr(name)?, b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
+                Ok((leaf_expr(name, off)?, b.width, ctx.map(|(s, _)| s).unwrap_or(false)))
             }
             PropExpr::CountOnes(name) => {
                 if !by_leaf.contains_key(name.as_str()) {
@@ -912,7 +919,7 @@ fn arith_cmp_expr(
                 // monitor evaluates it on the attempt-relative
                 // leaf value, native SVA on the sampled leaf.
                 Ok((
-                    format!("$countones({})", leaf_expr(name)?),
+                    format!("$countones({})", leaf_expr(name, off)?),
                     ctx.map(|(_, w)| w).unwrap_or(32),
                     false,
                 ))
@@ -922,28 +929,170 @@ fn arith_cmp_expr(
                 Ok((lit(*v as u128, w), w, ctx.map(|(s, _)| s).unwrap_or(false)))
             }
             PropExpr::Neg(inner) => {
-                let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx)?;
+                let (x, w, signed) =
+                    arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
                 Ok((format!("(-{x})"), w, signed))
             }
             PropExpr::Typed(inner, signed, w) => {
-                let (x, _, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)))?;
-                Ok((x, *w, *signed))
+                let (x, xw, _) = arith(inner, by_leaf, leaf_expr, Some((*signed, *w)), off, native)?;
+                let text = if xw != *w {
+                    format!("{w}'({x})")
+                } else {
+                    x
+                };
+                Ok((text, *w, *signed))
+            }
+            PropExpr::SizedConst(v, w, signed) => {
+                let mask = if *w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                let text = if *signed {
+                    format!("{w}'sh{:x}", (*v as u128) & mask)
+                } else {
+                    lit(*v as u128, *w)
+                };
+                Ok((text, *w, *signed))
+            }
+            PropExpr::BitNot(inner) => {
+                let (x, w, signed) = arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                let text = match ctx {
+                    Some((_, cw)) if cw != w => format!("{cw}'(~{x})"),
+                    _ => format!("(~{x})"),
+                };
+                Ok((text, ctx.map(|(_, cw)| cw).unwrap_or(w), signed))
+            }
+            PropExpr::Reduce(op, inner) => {
+                let (x, _, _) = arith(inner, by_leaf, leaf_expr, None, off, native)?;
+                Ok((format!("({op}{x})"), 1, false))
+            }
+            PropExpr::Ternary(c, a, b) => {
+                fn bool_text(
+                    prop: &Prop,
+                    by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                    leaf_expr: &dyn Fn(&str, i64) -> Result<String, String>,
+                    off: i64,
+                    native: bool,
+                ) -> Result<String, String> {
+                    Ok(match prop {
+                        Prop::Leaf { name, op, value } => {
+                            let bound = by_leaf.get(name.as_str()).ok_or_else(|| {
+                                format!(
+                                    "leaf `{name}` has no binding (refused by name)"
+                                )
+                            })?;
+                            leaf_cmp_expr(
+                                op,
+                                *value,
+                                &format!("({})", leaf_expr(name, off)?),
+                                bound.width,
+                            )?
+                        }
+                        Prop::ArithCmp { lhs, op, rhs } => {
+                            arith_cmp_expr(lhs, op, rhs, by_leaf, leaf_expr, off, native)?
+                        }
+                        Prop::Not(p) => {
+                            format!("(!{})", bool_text(p, by_leaf, leaf_expr, off, native)?)
+                        }
+                        Prop::And(v) => {
+                            let parts: Result<Vec<_>, _> = v
+                                .iter()
+                                .map(|p| bool_text(p, by_leaf, leaf_expr, off, native))
+                                .collect();
+                            format!("({})", parts?.join(" && "))
+                        }
+                        Prop::Or(v) => {
+                            let parts: Result<Vec<_>, _> = v
+                                .iter()
+                                .map(|p| bool_text(p, by_leaf, leaf_expr, off, native))
+                                .collect();
+                            format!("({})", parts?.join(" || "))
+                        }
+                        Prop::Implies(a, b) => format!(
+                            "(!{} || {})",
+                            bool_text(a, by_leaf, leaf_expr, off, native)?,
+                            bool_text(b, by_leaf, leaf_expr, off, native)?
+                        ),
+                        Prop::Iff(a, b) => format!(
+                            "({} == {})",
+                            bool_text(a, by_leaf, leaf_expr, off, native)?,
+                            bool_text(b, by_leaf, leaf_expr, off, native)?
+                        ),
+                        _ => {
+                            return Err(
+                                "ternary ?: condition is not a boolean expression (named refusal; temporal/liveness/sampled-value condition)"
+                                    .to_string(),
+                            )
+                        }
+                    })
+                }
+                let cond = bool_text(c, by_leaf, leaf_expr, off, native)?;
+                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
+                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
+                Ok((
+                    format!("({cond} ? {x} : {y})"),
+                    wx.max(wy),
+                    sx && sy,
+                ))
+            }
+            PropExpr::Select(base, lo, width) => {
+                if *width == 0 || *width > 128 {
+                    return Err(format!(
+                        "select width {width} outside 1..=128 (named refusal)"
+                    ));
+                }
+                let (x, _, _) = arith(base, by_leaf, leaf_expr, None, off, native)?;
+                let (lo_text, _, _) = arith(lo, by_leaf, leaf_expr, None, off, native)?;
+                let mask = if *width >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << width) - 1
+                };
+                Ok((
+                    format!(
+                        "((($signed({lo_text}) < 0) ? ($unsigned({x}) << $unsigned(-({lo_text}))) : ($unsigned({x}) >> $unsigned({lo_text}))) & {})",
+                        lit(mask, *width)
+                    ),
+                    *width,
+                    false,
+                ))
+            }
+            PropExpr::Past(inner, n) => {
+                if native {
+                    let (x, w, signed) =
+                        arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                    Ok((format!("$past({x}, {n})"), w, signed))
+                } else {
+                    arith(inner, by_leaf, leaf_expr, ctx, off - *n as i64, native)
+                }
             }
             PropExpr::Bin(bop, a, b) => {
-                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx)?;
-                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx)?;
+                let (x, wx, sx) = arith(a, by_leaf, leaf_expr, ctx, off, native)?;
+                let (y, wy, sy) = arith(b, by_leaf, leaf_expr, ctx, off, native)?;
                 let signed = sx || sy;
                 let (x, y) = if signed {
                     (format!("$signed({x})"), format!("$signed({y})"))
                 } else {
                     (x, y)
                 };
-                Ok((format!("({x} {bop} {y})"), wx.max(wy), signed))
+                // Mathematical arithmetic, matching the
+                // SMT compiler: resize operands to 128
+                // (or the cast width) so leaf-width
+                // truncation never leaks into the result.
+                let target = ctx
+                    .map(|(_, w)| w)
+                    .unwrap_or(128)
+                    .max(wx)
+                    .max(wy);
+                let x = format!("{target}'({x})");
+                let y = format!("{target}'({y})");
+                Ok((format!("({x} {bop} {y})"), target, signed))
             }
         }
     }
-    let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None)?;
-    let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None)?;
+    let (x, _, sx) = arith(lhs, by_leaf, leaf_expr, None, base, native)?;
+    let (y, _, sy) = arith(rhs, by_leaf, leaf_expr, None, base, native)?;
     let (x, y) = if sx || sy {
         (format!("$signed({x})"), format!("$signed({y})"))
     } else {
@@ -966,7 +1115,10 @@ pub struct Monitor {
 
 fn past_depth(prop: &Prop) -> u32 {
     match prop {
-        Prop::Leaf { .. } | Prop::ArithCmp { .. } => 0,
+        Prop::Leaf { .. } => 0,
+        Prop::ArithCmp { lhs, rhs, .. } => {
+            lhs.past_depth().max(rhs.past_depth())
+        }
         Prop::SysFn(kind, _) => {
             if kind.needs_history() {
                 1
@@ -1011,11 +1163,21 @@ fn past_depth(prop: &Prop) -> u32 {
         Prop::If(c, p, q) => past_depth(c)
             .max(past_depth(p))
             .max(q.as_ref().map(|q| past_depth(q)).unwrap_or(0)),
-        Prop::Case(_, items, default) => items
-            .iter()
-            .map(|(_, p)| past_depth(p))
-            .max()
-            .unwrap_or(0)
+        Prop::Case(e, items, default) => e
+            .past_depth()
+            .max(
+                items
+                    .iter()
+                    .map(|(vs, p)| {
+                        vs.iter()
+                            .map(|v| v.past_depth())
+                            .max()
+                            .unwrap_or(0)
+                            .max(past_depth(p))
+                    })
+                    .max()
+                    .unwrap_or(0),
+            )
             .max(default.as_ref().map(|q| past_depth(q)).unwrap_or(0)),
     }
 }
@@ -1070,6 +1232,9 @@ pub fn emit_monitor(
     named: &NamedProp,
     bindings: &[BoundLeaf],
 ) -> Result<Monitor, String> {
+    named
+        .validate_form()
+        .map_err(|e| format!("monitor: {e}"))?;
     let prop = &named.prop;
     if let Some(e) = prop.breadth_error() {
         return Err(format!("monitor: {e}"));
@@ -1428,7 +1593,9 @@ pub fn emit_monitor(
                 op,
                 rhs,
                 by_leaf,
-                &|name| Ok(leaf_at(name, d)),
+                &|name, off| Ok(leaf_at(name, off)),
+                d,
+                false,
             )?,
             Prop::Not(p) => format!("(!{})", prop_expr(p, d, by_leaf, leaf_at)?),
             Prop::And(v) => {
@@ -1518,7 +1685,9 @@ pub fn emit_monitor(
                             "==",
                             v,
                             by_leaf,
-                            &|name| Ok(leaf_at(name, d)),
+                            &|name, off| Ok(leaf_at(name, off)),
+                            d,
+                            false,
                         )?);
                     }
                     out = format!(
@@ -2307,14 +2476,23 @@ pub fn emit_monitor(
         (holds.clone(), format!("(!{holds})"), holds)
     };
 
-    let kind_name = match named.kind {
-        PropKind::Assert => "assert",
-        PropKind::Assume => "assume",
-        PropKind::Cover => "cover",
+    let kind_name = named.kind.name();
+    let form_name = match named.form {
+        StmtForm::Property => "property",
+        StmtForm::Sequence => "sequence",
+        StmtForm::Immediate => "immediate",
+        StmtForm::DeferredZero => "deferred #0",
+        StmtForm::DeferredFinal => "deferred final",
     };
+    if named.kind == PropKind::Expect && past > 0 {
+        return Err(
+            "monitor: expect with $past/sampled-value history refused by name (the single attempt at cycle 0 has no history; evaluator verdict is undecided, native SVA disable guard aborts it)"
+                .to_string(),
+        );
+    }
     let mut sv = String::new();
     sv.push_str(&format!(
-        "// ratchet-formal monitor (C3): {kind_name} property{}. Plain RTL;\n\
+        "// ratchet-formal monitor (C3): {kind_name} {form_name}{}. Plain RTL;\n\
          // attempt t is decided at cycle t+{window}; bad/hit are combinational\n\
          // during the deciding cycle. Statements under RATCHET_FORMAL_ASSERT.\n",
         named
@@ -2400,25 +2578,54 @@ pub fn emit_monitor(
         "    assign attempt_valid = (cycle_count >= 32'd{hist});\n"
     ));
     sv.push_str(&format!("    wire holds = {holds};\n"));
+    // Expect is the single attempt at cycle 0: bad/hit
+    // gate to its deciding cycle only.
+    let expect_gate = if named.kind == PropKind::Expect {
+        format!(" && (cycle_count == 32'd{window})")
+    } else {
+        String::new()
+    };
     sv.push_str(&format!(
-        "    assign bad = attempt_valid && {bad_expr};\n"
+        "    assign bad = attempt_valid{expect_gate} && {bad_expr};\n"
     ));
     sv.push_str(&format!(
-        "    assign hit = attempt_valid && {hit_expr};\n"
+        "    assign hit = attempt_valid{expect_gate} && {hit_expr};\n"
     ));
     sv.push_str("`ifdef RATCHET_FORMAL_ASSERT\n");
     match named.kind {
-        PropKind::Assert => {
-            sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) assert (!bad);\n    end\n")
-        }
-        PropKind::Assume => {
+        // Restrict is formal-only: assume in the formal
+        // monitor (ignored in simulation routes).
+        PropKind::Assume | PropKind::Restrict => {
             sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) assume (!bad);\n    end\n")
         }
         PropKind::Cover => {
             sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) cover (hit);\n    end\n")
         }
+        PropKind::Assert | PropKind::Expect => {
+            sv.push_str("    always_ff @(posedge clk) begin\n        if (!rst) assert (!bad);\n    end\n")
+        }
     }
-    sv.push_str("`endif\nendmodule\n`default_nettype wire\n");
+    sv.push_str("`endif\n");
+    // Action-block execution in simulation, opt-in so
+    // formal synthesis never sees severity calls.
+    if let Some(action) = &named.action {
+        sv.push_str("`ifdef RATCHET_MONITOR_ACTION\n");
+        sv.push_str("    always_ff @(posedge clk) begin\n");
+        if let Some(pass) = &action.pass {
+            sv.push_str(&format!(
+                "        if (!rst && hit) {};\n",
+                pass.to_sv()
+            ));
+        }
+        if let Some(fail) = &action.fail {
+            sv.push_str(&format!(
+                "        if (!rst && bad) {};\n",
+                fail.to_sv()
+            ));
+        }
+        sv.push_str("    end\n`endif\n");
+    }
+    sv.push_str("endmodule\n`default_nettype wire\n");
     Ok(Monitor {
         sv,
         module: module.to_string(),
@@ -2581,9 +2788,41 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
             sva_check_no_division(a)?;
             sva_check_no_division(b)
         }
-        PropExpr::Neg(inner) | PropExpr::Typed(inner, ..) => {
-            sva_check_no_division(inner)
+        PropExpr::Neg(inner)
+        | PropExpr::Typed(inner, ..)
+        | PropExpr::BitNot(inner)
+        | PropExpr::Reduce(_, inner)
+        | PropExpr::Past(inner, _) => sva_check_no_division(inner),
+        PropExpr::Ternary(c, a, b) => {
+            fn cond_div(p: &Prop) -> Result<(), String> {
+                match p {
+                    Prop::ArithCmp { lhs, rhs, .. } => {
+                        sva_check_no_division(lhs)?;
+                        sva_check_no_division(rhs)
+                    }
+                    Prop::Not(p) => cond_div(p),
+                    Prop::And(v) | Prop::Or(v) => {
+                        v.iter().try_for_each(cond_div)
+                    }
+                    Prop::Implies(a, b) | Prop::Iff(a, b) => {
+                        cond_div(a)?;
+                        cond_div(b)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            cond_div(c)?;
+            sva_check_no_division(a)?;
+            sva_check_no_division(b)
         }
+        PropExpr::Select(base, lo, _) => {
+            sva_check_no_division(base)?;
+            sva_check_no_division(lo)
+        }
+        PropExpr::Leaf(_)
+        | PropExpr::Const(_)
+        | PropExpr::SizedConst(..)
+        | PropExpr::CountOnes(_) => Ok(()),
         PropExpr::Leaf(_) | PropExpr::Const(_) | PropExpr::CountOnes(_) => Ok(()),
     }
 }
@@ -2610,9 +2849,15 @@ fn sva_bool_expr(
         Prop::ArithCmp { lhs, op, rhs } => {
             sva_check_no_division(lhs)?;
             sva_check_no_division(rhs)?;
-            Some(arith_cmp_expr(lhs, op, rhs, by_leaf, &|name| {
-                Ok(format!("leaf_{}", sanitize(name)))
-            })?)
+            Some(arith_cmp_expr(
+                lhs,
+                op,
+                rhs,
+                by_leaf,
+                &|name, _off| Ok(format!("leaf_{}", sanitize(name))),
+                0,
+                true,
+            )?)
         }
         Prop::Not(p) => sva_bool_expr(p, by_leaf)?.map(|x| format!("(!{x})")),
         Prop::And(v) => {
@@ -3249,8 +3494,79 @@ fn sva_translate(
                     PropExpr::Const(v) => format!("{v}"),
                     PropExpr::Neg(x) => format!("(-{})", expr_text(x)?),
                     PropExpr::Typed(x, _, _) => expr_text(x)?,
+                    PropExpr::Past(x, n) => {
+                        format!("$past({}, {n})", expr_text(x)?)
+                    }
                     PropExpr::CountOnes(name) => {
                         format!("$countones(leaf_{})", sanitize(name))
+                    }
+                    PropExpr::SizedConst(v, w, signed) => {
+                        let mask = if *w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        if *signed {
+                            format!("{w}'sh{:x}", (*v as u128) & mask)
+                        } else {
+                            format!("{w}'h{:x}", (*v as u128) & mask)
+                        }
+                    }
+                    PropExpr::BitNot(x) => format!("(~{})", expr_text(x)?),
+                    PropExpr::Reduce(op, x) => {
+                        format!("({op}{})", expr_text(x)?)
+                    }
+                    PropExpr::Ternary(c, a, b) => {
+                        fn cond_text(p: &Prop) -> Result<String, String> {
+                            Ok(match p {
+                                Prop::Leaf { name, op, value } => format!(
+                                    "(leaf_{} {op} {value})",
+                                    sanitize(name)
+                                ),
+                                Prop::ArithCmp { lhs, op, rhs } => format!(
+                                    "({} {op} {})",
+                                    expr_text(lhs)?,
+                                    expr_text(rhs)?
+                                ),
+                                Prop::Not(p) => {
+                                    format!("(!{})", cond_text(p)?)
+                                }
+                                Prop::And(v) => {
+                                    let parts: Result<Vec<_>, _> =
+                                        v.iter().map(cond_text).collect();
+                                    format!("({})", parts?.join(" && "))
+                                }
+                                Prop::Or(v) => {
+                                    let parts: Result<Vec<_>, _> =
+                                        v.iter().map(cond_text).collect();
+                                    format!("({})", parts?.join(" || "))
+                                }
+                                _ => {
+                                    return Err(
+                                        "native SVA: ternary ?: condition in property case expression is not boolean (named refusal)"
+                                            .to_string(),
+                                    )
+                                }
+                            })
+                        }
+                        format!(
+                            "({} ? {} : {})",
+                            cond_text(c)?,
+                            expr_text(a)?,
+                            expr_text(b)?
+                        )
+                    }
+                    PropExpr::Select(base, lo, width) => {
+                        let mask = if *width >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << width) - 1
+                        };
+                        format!(
+                            "((($signed({lo}) < 0) ? ($unsigned({base}) << $unsigned(-({lo}))) : ($unsigned({base}) >> $unsigned({lo}))) & {width}'h{mask:x})",
+                            base = expr_text(base)?,
+                            lo = expr_text(lo)?
+                        )
                     }
                     PropExpr::Bin(op, a, b) => {
                         if matches!(*op, "/" | "%") {
@@ -3447,6 +3763,9 @@ pub fn emit_native_sva(
     named: &NamedProp,
     bindings: &[BoundLeaf],
 ) -> Result<NativeSva, String> {
+    named
+        .validate_form()
+        .map_err(|e| format!("native SVA: {e}"))?;
     // Top-level disable extraction: `disable iff (c) p`,
     // `always disable_if(c, p)`, and
     // `disable_if(c, always p)` all unwrap to per-attempt
@@ -3623,11 +3942,7 @@ pub fn emit_native_sva(
         None => None,
     };
     let property = sva_translate(effective, &by_leaf, named.kind)?.text().to_string();
-    let kind_name = match named.kind {
-        PropKind::Assert => "assert",
-        PropKind::Assume => "assume",
-        PropKind::Cover => "cover",
-    };
+    let kind_name = named.kind.name();
     let label = {
         let raw = named.name.as_deref().unwrap_or(module);
         let s = sanitize(raw);
@@ -3713,18 +4028,136 @@ pub fn emit_native_sva(
         Some(cond) => format!("{base_disable} || ({cond})"),
         None => base_disable,
     };
-    sv.push_str(&format!(
-        "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n"
-    ));
-    match named.kind {
-        PropKind::Cover => {
+    // Action-block statements merged with the report
+    // displays: pass block on decided-true/hit, fail
+    // block on decided-false. Deferred immediate
+    // actions are single subroutine calls (no
+    // begin/end, IEEE 1800 16.4); pass+else deferred
+    // is Verilator-5.055-unparseable (checked), the
+    // text is for external tools there.
+    let user_pass = named
+        .action
+        .as_ref()
+        .and_then(|a| a.pass.as_ref())
+        .map(|a| format!("            {};\n", a.to_sv()))
+        .unwrap_or_default();
+    let user_fail = named
+        .action
+        .as_ref()
+        .and_then(|a| a.fail.as_ref())
+        .map(|a| format!("            {};\n", a.to_sv()))
+        .unwrap_or_default();
+    let pass_block = format!(
+        "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_PASS {label} cyc=%0d\", cycle_count);\n`endif\n{user_pass}        end"
+    );
+    let hit_block = format!(
+        "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_HIT {label} cyc=%0d\", cycle_count);\n`endif\n{user_pass}        end"
+    );
+    let fail_block = format!(
+        "begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_FAIL {label} cyc=%0d\", cycle_count);\n`endif\n{user_fail}        end"
+    );
+    match (named.kind, named.form) {
+        (PropKind::Restrict, _) => {
+            // Formal-only directive, no action block.
             sv.push_str(&format!(
-                "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_HIT {label} cyc=%0d\", cycle_count);\n`endif\n        end;\n"
+                "    {label}: restrict property (@(posedge clk) disable iff ({disable}) {property});\n"
             ));
         }
-        PropKind::Assert | PropKind::Assume => {
+        (PropKind::Expect, _) => {
             sv.push_str(&format!(
-                "        begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_PASS {label} cyc=%0d\", cycle_count);\n`endif\n        end else begin\n`ifdef RATCHET_NATIVE_SVA_REPORT\n            $display(\"RATCHET_SVA_FAIL {label} cyc=%0d\", cycle_count);\n`endif\n        end;\n"
+                "    initial begin\n        {label}: expect (@(posedge clk) disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n    end\n"
+            ));
+        }
+        (PropKind::Cover, StmtForm::Sequence) => {
+            // No disable iff in cover sequence form:
+            // rst/history guard as a ##0 antecedent.
+            // Bounded sequences spell the deciding-cycle
+            // $past formula (hit at attempt+window, the
+            // monitor convention): SVA sequence `and`
+            // operand start semantics differ from the
+            // evaluator And match-end semantics (checked
+            // Verilator 5.055: `a and ##1 b` hits where
+            // the evaluator does not), so the translated
+            // sequence text is not exact here. Liveness
+            // sequences (unbounded goto) spell natively
+            // and hit at the match end.
+            let guard = if past > 0 {
+                format!("(!rst && (cycle_count >= 32'd{past}))")
+            } else {
+                "(!rst)".to_string()
+            };
+            let seq_text = if liveness {
+                property.clone()
+            } else {
+                let w = window as i64;
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    terms.push(sva_seq_end_formula(
+                        effective, 0, o, w, &by_leaf, named.kind,
+                    )?);
+                }
+                let formula = format!("({})", terms.join(" || "));
+                if w == 0 {
+                    formula
+                } else {
+                    format!("(##{w} {formula})")
+                }
+            };
+            sv.push_str(&format!(
+                "    {label}: cover sequence (@(posedge clk) {guard} ##0 {seq_text})\n{hit_block};\n"
+            ));
+        }
+        (_, f) if f.is_immediate() => {
+            let deferred = match f {
+                StmtForm::DeferredZero => " #0",
+                StmtForm::DeferredFinal => " final",
+                _ => "",
+            };
+            let guard = if past > 0 {
+                format!("!rst && (cycle_count >= 32'd{past})")
+            } else {
+                "!rst".to_string()
+            };
+            if f == StmtForm::Immediate {
+                match named.kind {
+                    PropKind::Cover => {
+                        sv.push_str(&format!(
+                            "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: cover ({property})\n{hit_block};\n        end\n    end\n"
+                        ));
+                    }
+                    _ => {
+                        sv.push_str(&format!(
+                            "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: {kind_name} ({property})\n{pass_block} else {fail_block};\n        end\n    end\n"
+                        ));
+                    }
+                }
+            } else {
+                // Deferred: single-call actions only.
+                let pass_call = named
+                    .action
+                    .as_ref()
+                    .and_then(|a| a.pass.as_ref())
+                    .map(|a| format!(" {}", a.to_sv()))
+                    .unwrap_or_default();
+                let fail_call = named
+                    .action
+                    .as_ref()
+                    .and_then(|a| a.fail.as_ref())
+                    .map(|a| format!(" else {}", a.to_sv()))
+                    .unwrap_or_default();
+                sv.push_str(&format!(
+                    "    always @(posedge clk) begin\n        if ({guard}) begin\n            {label}: {kind_name}{deferred} ({property}){pass_call}{fail_call};\n        end\n    end\n"
+                ));
+            }
+        }
+        (PropKind::Cover, _) => {
+            sv.push_str(&format!(
+                "    {label}: cover property (@(posedge clk) disable iff ({disable}) {property})\n{hit_block};\n"
+            ));
+        }
+        _ => {
+            sv.push_str(&format!(
+                "    {label}: {kind_name} property (@(posedge clk) disable iff ({disable}) {property})\n{pass_block} else {fail_block};\n"
             ));
         }
     }

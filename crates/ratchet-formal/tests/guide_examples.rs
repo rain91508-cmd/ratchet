@@ -69,6 +69,53 @@ fn guide_property_ops_examples() {
 }
 
 #[test]
+fn guide_stmt_examples() {
+    let stmt = ratchet::sva! {
+        census(req, grant, reset);
+        r1: restrict property (@(posedge clk) req |-> ##[1:4] grant);
+        cs: cover sequence (@(posedge clk) req ##1 grant) $display("hit");
+        ia: assert (req || grant) $info("ok") else $error("bad");
+        d0: assert #0 (req || reset) else $warning("d0");
+        ap: assert property (@(posedge clk) req |-> ##1 grant)
+            begin $info("pass"); end else begin $error("fail"); end
+        ex: expect (@(posedge clk) req ##[1:3] grant) $display("expass") else $error("exfail");
+    };
+    assert_eq!(stmt.len(), 6);
+    assert_eq!(stmt[0].kind, ratchet_formal::prop::PropKind::Restrict);
+    assert_eq!(stmt[5].kind, ratchet_formal::prop::PropKind::Expect);
+}
+
+#[test]
+fn guide_expr_examples() {
+    let expr = ratchet::sva! {
+        census(req, grant, count, i, mask);
+        e1: assert property (@(posedge clk) (count & mask) == 4'b0010);
+        e2: cover property (@(posedge clk) (req ? count[3:2] : count[i +: 2]) == 2'b10);
+        e3: assert property (@(posedge clk) ((count << 1) & 8'h10) != 0 |-> ^count);
+        e4: assert property (@(posedge clk) &count |-> count == 4'hf);
+    };
+    assert_eq!(expr.len(), 4);
+}
+
+#[test]
+fn guide_ports_examples() {
+    let ports = ratchet::sva! {
+        census(req, grant, data, out_data);
+        sequence hs(sequence a, sequence b = grant);
+            a ##1 b;
+        endsequence
+        property pipe;
+            local int x;
+            (req, x = data) |-> ##2 (out_data == x);
+        endproperty
+        p1: assert property (@(posedge clk) hs(req));
+        p2: assert property (@(posedge clk) pipe);
+        p3: cover property (@(posedge clk) hs(req, grant).triggered);
+    };
+    assert_eq!(ports.len(), 3);
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

@@ -42,6 +42,8 @@ fn named(name: &str, kind: PropKind, prop: Prop) -> NamedProp {
         kind,
         name: Some(name.to_string()),
         prop,
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     }
 }
 

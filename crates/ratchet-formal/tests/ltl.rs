@@ -156,6 +156,8 @@ fn ltl_surface_and_refusals() {
         kind: PropKind::Assert,
         name: Some("resp".into()),
         prop: props[0].prop.clone(),
+        form: ratchet_formal::prop::StmtForm::Property,
+        action: None,
     };
     let e = emit_monitor("mon", &named, &binds).err().unwrap();
     assert!(e.contains("liveness"), "{e}");
@@ -327,6 +329,8 @@ fn ltl_native_sva_text_and_verilator() {
                     Box::new(leaf("req")),
                     Box::new(Prop::StrongEventually(Box::new(leaf("grant")))),
                 ),
+                form: ratchet_formal::prop::StmtForm::Property,
+                action: None,
             },
             "s_eventually",
         ),
@@ -337,6 +341,8 @@ fn ltl_native_sva_text_and_verilator() {
                 prop: Prop::StrongAlways(Box::new(Prop::StrongEventually(
                     Box::new(leaf("grant")),
                 ))),
+                form: ratchet_formal::prop::StmtForm::Property,
+                action: None,
             },
             "always (s_eventually",
         ),
@@ -345,6 +351,8 @@ fn ltl_native_sva_text_and_verilator() {
                 kind: PropKind::Assert,
                 name: Some("until_p".into()),
                 prop: Prop::StrongUntil(Box::new(leaf("busy")), Box::new(leaf("done"))),
+                form: ratchet_formal::prop::StmtForm::Property,
+                action: None,
             },
             "s_until",
         ),
@@ -353,6 +361,8 @@ fn ltl_native_sva_text_and_verilator() {
                 kind: PropKind::Assert,
                 name: Some("wuntil_p".into()),
                 prop: Prop::WeakUntil(Box::new(leaf("busy")), Box::new(leaf("done"))),
+                form: ratchet_formal::prop::StmtForm::Property,
+                action: None,
             },
             "until",
         ),
