@@ -349,6 +349,38 @@ let abort_ranged = ratchet::sva! {
 };
 ```
 
+Followed-by (IEEE 1800 16.12.9): `seq #-# p` starts
+the property `p` at a `seq` match end, `seq #=# p`
+the cycle after. It is the existential dual of
+implication — true iff some match end has `p` holding
+there; no `seq` match is false, never vacuous
+(equivalently `not (seq |-> not p)`, where implication
+requires `p` at every match end). The left operand
+must be a sequence (a property-form or empty-match
+left operand refuses by name); the right operand is
+any property, and the operators are right-associative
+with `|->`/`|=>` (`a |-> b #-# c |-> d` is
+`a |-> (b #-# (c |-> d))`). Combinators
+`followed_by(seq, p)` / `followed_by_next(seq, p)`.
+Bounded forms are exact on evaluator/SMT/monitor and
+native emission is the deciding-cycle expansion
+(Verilator 5.055 rejects a sequence antecedent of
+followed-by, checked); a liveness sequence or
+property refuses SMT/monitor by name and native
+spells `seq #-# p` / `seq #=# p` for external formal
+tools. A disable/abort over a bounded followed-by
+refuses native by name (deciding-cycle expansion
+body; monitor/SMT/evaluator exact).
+
+```rust
+let followed = ratchet::sva! {
+    census(req, grant, busy, done);
+    f1: assert property (@(posedge clk) req ##1 grant #-# busy);
+    f2: assert property (@(posedge clk) req #=# grant);
+    f3: cover property (@(posedge clk) req |-> grant #-# busy |-> done);
+};
+```
+
 Statement forms: `restrict property` (formal-only
 directive: ignored in simulation evaluation — never a
 violation, no action block — and a legality constraint
@@ -522,7 +554,7 @@ control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
 constant-expression/parameter delay and repetition
 bounds (integer literals only); property operators —
-followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
+IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
 system functions — `$past(expr, n, enable, clock)`
@@ -562,7 +594,8 @@ nested combinator), and a disable over a deciding-cycle
 expansion body (bounded until with boolean sides, bounded
 goto/non-consecutive/intersect/throughout/within/
 first_match, bounded repetition/concatenation/sequence
-and-or, bounded sequence implication) refuses because
+and-or, bounded sequence implication, bounded
+followed-by) refuses because
 that SVA attempt stays
 pending until attempt+window — monitor/SMT/evaluator are
 exact for those bodies. SMT/monitor disable expansion

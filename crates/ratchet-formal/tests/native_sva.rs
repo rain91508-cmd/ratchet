@@ -553,6 +553,61 @@ fn native_sva_monitor_differential() {
                 [0, 0, 0, 5],
             ],
         },
+        Case {
+            // Followed-by over a multi-end sequence:
+            // (a ##[1:2] b) #-# c, existential match end
+            // (c at the first end only passes attempt 0;
+            // no-match attempts fail, never vacuous).
+            named: named(
+                PropKind::Assert,
+                "followed_by_seq",
+                Prop::followed_by(
+                    Prop::Concat(Box::new(leaf("a")), 1, Some(2), Box::new(leaf("b"))),
+                    leaf("c"),
+                ),
+            ),
+            rows: vec![
+                [1, 0, 0, 0],
+                [0, 1, 1, 0],
+                [0, 1, 0, 0],
+                [0, 0, 0, 0],
+                [1, 0, 0, 0],
+                [0, 0, 1, 0],
+                [0, 0, 0, 0],
+            ],
+        },
+        Case {
+            // Non-overlapping followed-by, boolean
+            // sequence: a #=# b.
+            named: named(
+                PropKind::Assert,
+                "followed_by_next_bool",
+                Prop::followed_by_next(leaf("a"), leaf("b")),
+            ),
+            rows: vec![
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [1, 1, 0, 0],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ],
+        },
+        Case {
+            // Followed-by cover: a #-# b hits only on a
+            // match with b at the match end.
+            named: named(
+                PropKind::Cover,
+                "followed_by_cover",
+                Prop::followed_by(leaf("a"), leaf("b")),
+            ),
+            rows: vec![
+                [1, 1, 0, 0],
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [1, 1, 0, 0],
+                [0, 0, 0, 0],
+            ],
+        },
     ];
     let binds = bindings();
     let cycles = cases.iter().map(|c| c.rows.len()).max().unwrap() + 4;

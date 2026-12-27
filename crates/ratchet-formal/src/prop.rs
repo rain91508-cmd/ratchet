@@ -875,6 +875,14 @@ pub enum Prop {
     Overlap(Box<Prop>, Box<Prop>),
     /// a |=> b : a at t implies b at t+1.
     NonOverlap(Box<Prop>, Box<Prop>),
+    /// Followed-by (IEEE 1800 16.12.9): `seq #-# p`
+    /// (overlap=true, p starts at a seq match end) /
+    /// `seq #=# p` (overlap=false, p starts the cycle
+    /// after a match end). Existential dual of
+    /// implication: true iff some seq match end has p
+    /// holding there -- no seq match is false, never
+    /// vacuous (equivalently `not (seq |-> not p)`).
+    FollowedBy(bool, Box<Prop>, Box<Prop>),
     DisableIf(Box<Prop>, Box<Prop>),
     /// Abort family: `accept_on (c) p` etc. (see
     /// `AbortKind`); c is a boolean (window-0) condition.
@@ -1061,6 +1069,14 @@ impl Prop {
     pub fn iff(a: Prop, b: Prop) -> Prop {
         Prop::Iff(Box::new(a), Box::new(b))
     }
+    /// `seq #-# p`: overlapping followed-by.
+    pub fn followed_by(seq: Prop, p: Prop) -> Prop {
+        Prop::FollowedBy(true, Box::new(seq), Box::new(p))
+    }
+    /// `seq #=# p`: non-overlapping followed-by.
+    pub fn followed_by_next(seq: Prop, p: Prop) -> Prop {
+        Prop::FollowedBy(false, Box::new(seq), Box::new(p))
+    }
     pub fn nexttime(n: u32, p: Prop) -> Prop {
         Prop::NextTime(n, false, Box::new(p))
     }
@@ -1152,6 +1168,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -1236,6 +1253,10 @@ impl Prop {
                 } else {
                     Some(a.window()?.max(b.window()? + 1))
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                let shift = if *overlap { 0 } else { 1 };
+                Some(a.window()? + shift + b.window()?)
             }
             Prop::DisableIf(c, p) => Some(c.window()?.max(p.window()?)),
             Prop::Abort(_, c, p) => Some(c.window()?.max(p.window()?)),
@@ -1733,6 +1754,20 @@ impl Prop {
                 }
                 a.breadth_error().or_else(|| b.breadth_error())
             }
+            Prop::FollowedBy(overlap, a, b) => {
+                let op = if *overlap { "#-#" } else { "#=#" };
+                if !seq_ok(a) {
+                    return Some(format!(
+                        "followed-by {op} left operand is not a sequence (named refusal; IEEE 1800 16.12.9 followed-by takes a sequence expression on the left and a property on the right -- property forms have no match end)"
+                    ));
+                }
+                if a.admits_empty() {
+                    return Some(format!(
+                        "followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                    ));
+                }
+                a.breadth_error().or_else(|| b.breadth_error())
+            }
             Prop::Implies(a, b) | Prop::Iff(a, b) => {
                 a.breadth_error().or_else(|| b.breadth_error())
             }
@@ -1909,6 +1944,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -1967,6 +2003,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
@@ -2024,6 +2061,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
@@ -2080,6 +2118,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::FollowedBy(_, a, b)
             | Prop::DisableIf(a, b)
             | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
@@ -2263,6 +2302,32 @@ impl Prop {
                         Some(true) => b.eval_inner(rows, t + shift, final_trace),
                         None => None,
                     }
+                }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Existential match end: true iff p holds
+                // at (overlap) / the cycle after (non-
+                // overlap) some seq match end. No match
+                // decided is false; a possible future
+                // match or undecided p at a match end is
+                // undecided. Dual of implication.
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                let shift = if *overlap { 0 } else { 1 };
+                let (ends, _empty, undecided) = a.match_ends2(rows, t);
+                let mut und = undecided;
+                for end in ends {
+                    match b.eval_inner(rows, end + shift, final_trace) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => und = true,
+                    }
+                }
+                if und {
+                    None
+                } else {
+                    Some(false)
                 }
             }
             Prop::DisableIf(c, p) => {
@@ -4052,6 +4117,46 @@ impl Prop {
                         Expr::and(vec![at, bf]),
                     )
                 }
+            }
+            Prop::FollowedBy(overlap, a, b) => {
+                // Existential dual of the implication pair
+                // above: decided true iff some match end
+                // has p decided true there; decided false
+                // iff every offset is decided no-match or
+                // p decided false there.
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    let (et, ef) = a.compile_match_end_decided(
+                        ts,
+                        t,
+                        t + o as usize,
+                        horizon,
+                        depth,
+                    )?;
+                    let (bt, bf) = b.compile_decided(
+                        ts,
+                        t + o as usize + shift,
+                        horizon,
+                        depth,
+                    )?;
+                    terms.push((
+                        Expr::and(vec![et, bt]),
+                        Expr::or(vec![ef, bf]),
+                    ));
+                }
+                pair_or(terms)
             }
             Prop::Implies(a, b) => {
                 let (at, af) = a.compile_decided(ts, t, horizon, depth)?;
@@ -6479,6 +6584,34 @@ impl Prop {
                     )
                 }
             }
+            Prop::FollowedBy(overlap, a, b) => {
+                let op = if *overlap { "#-#" } else { "#=#" };
+                let shift = if *overlap { 0 } else { 1 };
+                if a.admits_empty() {
+                    return Err(format!(
+                        "followed-by {op} sequence admits the empty match (named refusal; IEEE 1800 followed-by sequences must not admit an empty match -- put [*0:hi] inside a concatenation)"
+                    ));
+                }
+                let w = a.window().ok_or_else(|| {
+                    format!(
+                        "followed-by {op} sequence is liveness (unbounded goto/repetition/delay/non-consecutive) with no finite SMT window (refused by name; native SVA emission or ranking discharge in crate::ltl)"
+                    )
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "followed-by {op} sequence window {w} exceeds the named expansion cap 128 (refused by name)"
+                    ));
+                }
+                // Some match end with p holding there.
+                let mut terms = Vec::new();
+                for o in 0..=w {
+                    terms.push(Expr::and(vec![
+                        a.compile_match_end(ts, t, o, depth)?,
+                        b.compile_inner(ts, t + o as usize + shift, depth)?,
+                    ]));
+                }
+                Expr::or(terms)
+            }
             Prop::Implies(a, b) => Expr::implies(
                 a.compile_inner(ts, t, depth)?,
                 b.compile_inner(ts, t, depth)?,
@@ -6980,6 +7113,17 @@ fn parse_prop_inner(
                 "overlap" => Ok(Prop::Overlap(prop_arg(0)?, prop_arg(1)?)),
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
+                "followed_by" | "followed_by_next" => {
+                    let prop = Prop::FollowedBy(
+                        fname == "followed_by",
+                        prop_arg(0)?,
+                        prop_arg(1)?,
+                    );
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
                 "accept_on" | "reject_on" | "sync_accept_on"
                 | "sync_reject_on" => {
                     let kind = match fname.as_str() {
@@ -7604,6 +7748,7 @@ impl NamedProp {
                         | Prop::Iff(a, b)
                         | Prop::Overlap(a, b)
                         | Prop::NonOverlap(a, b)
+                        | Prop::FollowedBy(_, a, b)
                         | Prop::DisableIf(a, b)
                         | Prop::Abort(_, a, b)
                         | Prop::Intersect(a, b)
@@ -7657,6 +7802,8 @@ impl NamedProp {
                 match p {
                     Prop::Overlap(..) => Some("|-> implication"),
                     Prop::NonOverlap(..) => Some("|=> implication"),
+                    Prop::FollowedBy(true, ..) => Some("#-# followed-by"),
+                    Prop::FollowedBy(false, ..) => Some("#=# followed-by"),
                     Prop::Implies(..) => Some("implies"),
                     Prop::Iff(..) => Some("iff"),
                     Prop::If(..) => Some("property if"),

@@ -10308,8 +10308,7 @@ impl SvaParser {
             (Some('@'), _) => {
                 "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only)"
             }
-            (Some('#'), Some('-')) => "#-# followed-by operator (use |-> with ## delay)",
-            (Some('#'), Some('=')) => "#=# followed-by operator (use |=>)",
+            (Some('#'), Some('-')) | (Some('#'), Some('=')) => return None,
             (Some('&'), Some('&')) | (Some('|'), Some('|')) => return None,
             (Some('&'), _) => "bitwise & here (expression position only; sequence/property conjunction spells and / &&)",
             (Some('|'), Some('-')) | (Some('|'), Some('=')) => return None,
@@ -10522,12 +10521,69 @@ impl SvaParser {
 
     // Property precedence (2026-12-27 cheap property
     // ops): not/nexttime/if/case prefix > until family
-    // > and > or > implies/iff > |->/|=>. `and` binds
+    // > and > or > implies/iff > |->/|=>/#-#/#=# (the
+    // last four right-associative: `a |-> b #-# c |-> d`
+    // is `a |-> (b #-# (c |-> d))`). `and` binds
     // tighter than `implies` (checked under Verilator:
     // `a implies b and c` with a=0,c=0 hits, so it is
     // `a implies (b and c)`).
     fn prop(&mut self) -> syn::Result<TokenStream2> {
         let lhs = self.prop_implies()?;
+        // #-# / #=# followed-by: '#' '-' '#' or
+        // '#' '=' '#'. Left operand must be a sequence:
+        // a property-form left operand (implication,
+        // implies, liveness, ...) refuses by name here;
+        // the formal crate's breadth_error is the same
+        // check for programmatically built properties.
+        if self.peek_punct('#')
+            && matches!(self.punct_at(1), Some('-') | Some('='))
+            && self.punct_at(2) == Some('#')
+        {
+            let overlap = self.punct_at(1) == Some('-');
+            let op = if overlap { "#-#" } else { "#=#" };
+            let lhs_text = lhs.to_string();
+            let property_lhs = [
+                "Overlap",
+                "NonOverlap",
+                "FollowedBy",
+                "Implies",
+                "Iff",
+                "DisableIf",
+                "Abort",
+                "SeqStrength",
+                "RangedAlways",
+                "RangedEventually",
+                "StrongEventually",
+                "StrongAlways",
+                "StrongUntil",
+                "WeakUntil",
+                "UntilWith",
+                "StrongUntilWith",
+                "NextTime",
+                ":: If",
+                ":: Case",
+                ":: Always",
+            ]
+            .iter()
+            .any(|k| lhs_text.contains(k));
+            if property_lhs {
+                return Err(self.refused(&format!(
+                    "followed-by {op} left operand is not a sequence (IEEE 1800 16.12.9 followed-by takes a sequence expression on the left and a property on the right)"
+                )));
+            }
+            self.pos += 3;
+            let rhs = self.prop()?;
+            let overlap_ts = if overlap {
+                quote!(true)
+            } else {
+                quote!(false)
+            };
+            return Ok(quote!(::ratchet_formal::prop::Prop::FollowedBy(
+                #overlap_ts,
+                Box::new(#lhs),
+                Box::new(#rhs)
+            )));
+        }
         // |-> / |=> : '|' '-' '>' or '|' '=' '>'
         if self.peek_punct('|') {
             let save = self.pos;
@@ -10560,7 +10616,8 @@ impl SvaParser {
         let text = ts.to_string();
         let property = [
             "StrongEventually", "StrongAlways", "StrongUntil",
-            "WeakUntil", "Overlap", "NonOverlap", "DisableIf",
+            "WeakUntil", "Overlap", "NonOverlap", "FollowedBy",
+            "DisableIf",
             "Implies", "Iff", "UntilWith", "Nexttime", ":: If",
             ":: Case", ":: Always",
         ]
@@ -10931,8 +10988,16 @@ impl SvaParser {
         // is the attempt cycle itself.
         if self.peek_punct('#')
             && matches!(self.punct_at(1), Some('-') | Some('='))
+            && self.punct_at(2) == Some('#')
         {
-            return Err(self.construct_refusal().unwrap());
+            let op = if self.punct_at(1) == Some('-') {
+                "#-#"
+            } else {
+                "#=#"
+            };
+            return Err(self.refused(&format!(
+                "followed-by {op} without a left sequence operand (spell seq {op} property)"
+            )));
         }
         let mut cur = if self.peek_punct('#') {
             quote!(::ratchet_formal::prop::Prop::And(vec![]))
@@ -10943,8 +11008,12 @@ impl SvaParser {
             if !self.peek_punct('#') {
                 break;
             }
-            if matches!(self.punct_at(1), Some('-') | Some('=')) {
-                return Err(self.construct_refusal().unwrap());
+            if matches!(self.punct_at(1), Some('-') | Some('='))
+                && self.punct_at(2) == Some('#')
+            {
+                // Followed-by infix: handled at prop()
+                // level, above the sequence.
+                break;
             }
             self.pos += 1;
             if !self.eat_punct('#') {
@@ -14666,6 +14735,8 @@ impl SvaParser {
                             (Some('#'), '#') => Some("## delay"),
                             (Some('|'), '-') => Some("|-> implication"),
                             (Some('|'), '=') => Some("|=> implication"),
+                            (Some('#'), '-') => Some("#-# followed-by"),
+                            (Some('#'), '=') => Some("#=# followed-by"),
                             (Some('['), '*') => Some("[*n] repetition"),
                             (Some('['), '-') => Some("[->n] goto repetition"),
                             (Some('['), '=') => {
@@ -15250,6 +15321,8 @@ pub fn expand_sva(input: TokenStream2) -> syn::Result<TokenStream2> {
                                 let what = match (prev, c) {
                                     (Some('|'), '-') => Some("|-> implication"),
                                     (Some('|'), '=') => Some("|=> implication"),
+                                    (Some('#'), '-') => Some("#-# followed-by"),
+                                    (Some('#'), '=') => Some("#=# followed-by"),
                                     _ => None,
                                 };
                                 if let Some(what) = what {
