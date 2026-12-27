@@ -94,12 +94,36 @@ name, and `$onehot`/`$countones` on an Int-sorted leaf
 refuse in SMT compilation (no width; Bool/BV leaves are
 exact in evaluator, SMT, monitor, and native SVA).
 
+`$past(expr[, n[, enable[, @(posedge clk)]]])` and
+`$sampled(expr)` (IEEE 1800 16.9.3), in boolean and
+arithmetic position (`$past(count, 2) == 3`): depth `n`
+is a literal 0..=128 (empty = 1; `n = 0` is `$sampled`),
+fixed history exact on every route, undecided before
+cycle `n`. `$sampled` is the identity in the cycle model
+(census leaves are sampled at the tick). The `enable`
+gating expression counts only ticks where it was true,
+strictly before the evaluation cycle — unbounded
+history search, so the evaluator and native SVA
+spelling are exact and SMT/monitor compilation refuse
+by name (attempts before `n` enabled ticks are
+undecided in the evaluator; native `$past` returns `x`
+there in a 4-state tool, and Verilator 5.055 rejects
+the enable argument, checked — native enable text is
+for external formal tools). The clock argument must
+spell `@(posedge clk)` exactly (also accepted on
+`$rose`/`$fell`/`$stable`/`$changed`); any other clock,
+a constant-expression depth, and extra arguments
+refuse by name. Combinators: `Prop::past_n(p, n)`,
+`Prop::past_enabled(p, n, enable)`, `Prop::sampled(p)`.
+
 ```rust
 let sys = ratchet::sva! {
     census(req, grant, count, busy);
     edge: assert property (@(posedge clk) $rose(req) |-> ##[1:4] busy);
     quiet: assert property (@(posedge clk) $fell(req) |=> $stable(count));
     arb: assert property (@(posedge clk) $onehot0(grant) && $countones(grant) <= 1);
+    prev: assert property (@(posedge clk) $past(count, 2) == $sampled(count));
+    gated: assert property (@(posedge clk) busy |-> $past(req, 1, busy));
 };
 ```
 SVA breadth (bounded): cycle-bounded goto
@@ -525,8 +549,8 @@ bounds (integer literals only); property operators —
 followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
 `eventually [m:$]`, bare `s_always p` / `eventually p`,
 nested `disable iff` in the sva! surface;
-system functions — `$past(expr, n, enable, clock)`
-arguments, sampled-value clock arguments, `$sampled`,
+system functions — non-`@(posedge clk)` sampled-value
+clock arguments, constant-expression `$past` depth,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
 unknown `$name` functions/tasks; expression breadth —
 streaming concatenation `{>>{..}}`, unsized constant

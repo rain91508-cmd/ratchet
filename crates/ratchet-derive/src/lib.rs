@@ -11427,7 +11427,45 @@ impl SvaParser {
         // division). $system functions, quantification, and
         // bare sequence/spec-predicate references keep the
         // existing paths.
-        if !self.peek_punct('$') {
+        // $past/$sampled in arithmetic position
+        // ($past(count, 2) == 3): route to the arithmetic
+        // predicate parser when an operator follows the
+        // argument group; boolean position keeps the
+        // sampled-value function path below.
+        let sampled_arith = self.peek_punct('$')
+            && matches!(
+                self.toks.get(self.pos + 1),
+                Some(proc_macro2::TokenTree::Ident(id))
+                    if matches!(id.to_string().as_str(), "past" | "sampled")
+            )
+            && matches!(
+                self.toks.get(self.pos + 2),
+                Some(proc_macro2::TokenTree::Group(g))
+                    if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+            )
+            && matches!(
+                self.toks.get(self.pos + 3),
+                Some(proc_macro2::TokenTree::Punct(punct))
+                    if matches!(
+                        punct.as_char(),
+                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/'
+                            | '%' | '&' | '|' | '^' | '?'
+                    )
+            )
+            && !matches!(
+                (
+                    self.toks.get(self.pos + 3),
+                    self.toks.get(self.pos + 4),
+                ),
+                (
+                    Some(proc_macro2::TokenTree::Punct(a)),
+                    Some(proc_macro2::TokenTree::Punct(b)),
+                ) if (a.as_char() == '&' && b.as_char() == '&')
+                    || (a.as_char() == '|' && b.as_char() == '|')
+                    || (a.as_char() == '|' && b.as_char() == '-')
+                    || (a.as_char() == '|' && b.as_char() == '=')
+            );
+        if !self.peek_punct('$') || sampled_arith {
             let first_ident = match self.peek() {
                 Some(proc_macro2::TokenTree::Ident(id)) => Some(id.to_string()),
                 _ => None,
@@ -11484,11 +11522,10 @@ impl SvaParser {
             // ($global_clock, $asserton take none).
             if !matches!(
                 fname.as_str(),
-                "past" | "rose" | "fell" | "stable" | "changed" | "onehot"
-                    | "onehot0" | "countones" | "isunknown"
+                "past" | "sampled" | "rose" | "fell" | "stable" | "changed"
+                    | "onehot" | "onehot0" | "countones" | "isunknown"
             ) {
                 let construct = match fname.as_str() {
-                    "sampled" => "$sampled sampled-value function (census leaves are already sampled at the tick)".to_string(),
                     "global_clock" => "$global_clock (single-tick @(posedge clk) only)".to_string(),
                     "inferred_clock" => "$inferred_clock (clock is explicit @(posedge clk))".to_string(),
                     "inferred_disable" => "$inferred_disable (disable is explicit)".to_string(),
@@ -11505,22 +11542,137 @@ impl SvaParser {
                 return Err(self.refused(&construct));
             }
             let mut sub = self.group()?;
-            // Extra arguments ($past depth/enable/clock,
-            // sampled-value clock argument) refuse by name;
+            // $past(expr[, n[, enable[, @(posedge clk)]]]),
+            // $sampled(expr), and the sampled-value clock
+            // argument of $rose/$fell/$stable/$changed.
+            // Extra/malformed arguments refuse by name;
             // they were silently dropped before 2026-12-27.
+            let clock_ok = |toks: &[proc_macro2::TokenTree]| -> bool {
+                match toks {
+                    [
+                        proc_macro2::TokenTree::Punct(at),
+                        proc_macro2::TokenTree::Group(g),
+                    ] if at.as_char() == '@'
+                        && g.delimiter()
+                            == proc_macro2::Delimiter::Parenthesis =>
+                    {
+                        let inner: Vec<_> =
+                            g.stream().into_iter().collect();
+                        matches!(
+                            inner.as_slice(),
+                            [
+                                proc_macro2::TokenTree::Ident(a),
+                                proc_macro2::TokenTree::Ident(b),
+                            ] if a.to_string() == "posedge"
+                                && b.to_string() == "clk"
+                        )
+                    }
+                    _ => false,
+                }
+            };
+            let mut past_depth: u32 = 1;
+            let mut past_enable: Option<TokenStream2> = None;
             if sub.toks.iter().any(|t| {
                 matches!(t, proc_macro2::TokenTree::Punct(punct)
                     if punct.as_char() == ',')
             }) {
-                let construct = if fname == "past" {
-                    "$past(expr, n, enable, clock) depth/enable/clock arguments (only $past(expr), one cycle)"
-                        .to_string()
-                } else {
-                    format!(
-                        "${fname}(expr, clock) clock argument (single-tick @(posedge clk) only)"
-                    )
-                };
-                return Err(self.refused(&construct));
+                let args = Self::split_commas(&sub.toks);
+                match fname.as_str() {
+                    "past" => {
+                        if args.len() > 4 {
+                            return Err(self.refused(
+                                "$past(expr, n, enable, clock, ..) too many arguments",
+                            ));
+                        }
+                        if let Some(depth_toks) = args.get(1) {
+                            if !depth_toks.is_empty() {
+                                let neg = matches!(
+                                    depth_toks.first(),
+                                    Some(proc_macro2::TokenTree::Punct(punct))
+                                        if punct.as_char() == '-'
+                                );
+                                let lit = match depth_toks.as_slice() {
+                                    [proc_macro2::TokenTree::Literal(l)] => {
+                                        Some(l.to_string())
+                                    }
+                                    [
+                                        proc_macro2::TokenTree::Punct(_),
+                                        proc_macro2::TokenTree::Literal(l),
+                                    ] if neg => Some(l.to_string()),
+                                    _ => None,
+                                };
+                                let Some(lit) = lit else {
+                                    return Err(self.refused(
+                                        "$past depth is not an integer literal (constant-expression depth)",
+                                    ));
+                                };
+                                let v: i128 =
+                                    lit.trim_end_matches(|c: char| {
+                                        c.is_ascii_alphabetic() || c == '_'
+                                    })
+                                    .parse()
+                                    .map_err(|_| {
+                                        self.refused(
+                                            "$past depth is not an integer literal (constant-expression depth)",
+                                        )
+                                    })?;
+                                let v = if neg { -v } else { v };
+                                if !(0..=128).contains(&v) {
+                                    return Err(self.refused(&format!(
+                                        "$past(expr, {v}) depth outside 0..=128"
+                                    )));
+                                }
+                                past_depth = v as u32;
+                            }
+                        }
+                        if let Some(en_toks) = args.get(2) {
+                            if !en_toks.is_empty() {
+                                let mut en_sub = SvaParser {
+                                    toks: en_toks.clone(),
+                                    pos: 0,
+                                    census: self.census.clone(),
+                                    sequences: self.sequences.clone(),
+                                    specs: self.specs.clone(),
+                                    spec_stack: self.spec_stack.clone(),
+                                };
+                                let en = en_sub.prop()?;
+                                if en_sub.peek().is_some() {
+                                    return Err(en_sub
+                                        .trailing_refusal("$past enable"));
+                                }
+                                past_enable = Some(en);
+                            }
+                        }
+                        if let Some(clock_toks) = args.get(3) {
+                            if !clock_toks.is_empty()
+                                && !clock_ok(clock_toks)
+                            {
+                                return Err(self.refused(
+                                    "$past clock argument is not @(posedge clk) (single-tick clock only)",
+                                ));
+                            }
+                        }
+                        sub.toks = args.into_iter().next().unwrap_or_default();
+                    }
+                    "sampled" => {
+                        return Err(self.refused(
+                            "$sampled(expr, ..) extra argument (IEEE $sampled takes one argument, no clock argument)",
+                        ));
+                    }
+                    "rose" | "fell" | "stable" | "changed" => {
+                        if args.len() != 2 || !clock_ok(&args[1]) {
+                            return Err(self.refused(&format!(
+                                "${fname}(expr, clock) clock argument is not @(posedge clk) (single-tick clock only)"
+                            )));
+                        }
+                        sub.toks = args.into_iter().next().unwrap_or_default();
+                    }
+                    _ => {
+                        return Err(self.refused(&format!(
+                            "${fname}(expr, ..) extra argument (no clock argument in IEEE for ${fname})"
+                        )));
+                    }
+                }
             }
             if sub.toks.is_empty() {
                 return Err(self.refused(&format!(
@@ -11709,7 +11861,21 @@ impl SvaParser {
                 return Err(sub.trailing_refusal(&format!("${fname}(..) argument")));
             }
             return Ok(match fname.as_str() {
-                "past" => quote!(::ratchet_formal::prop::Prop::Past(Box::new(#inner))),
+                "past" => match past_enable {
+                    Some(en) => quote!(
+                        ::ratchet_formal::prop::Prop::past_enabled(
+                            #inner, #past_depth, #en
+                        )
+                    ),
+                    None => quote!(
+                        ::ratchet_formal::prop::Prop::past_n(
+                            #inner, #past_depth
+                        )
+                    ),
+                },
+                "sampled" => quote!(
+                    ::ratchet_formal::prop::Prop::sampled(#inner)
+                ),
                 "rose" => quote!(::ratchet_formal::prop::Prop::And(vec![
                     #inner.clone(),
                     ::ratchet_formal::prop::Prop::Not(Box::new(
@@ -12391,6 +12557,12 @@ impl SvaParser {
                     if id.to_string() == "inside" && i > self.pos {
                         has_arith = true;
                     }
+                    if matches!(id.to_string().as_str(), "past" | "sampled")
+                        && punct_at(&self.toks, i.wrapping_sub(1)) == Some('$')
+                        && i > self.pos
+                    {
+                        has_arith = true;
+                    }
                     i += 1;
                 }
                 _ => i += 1,
@@ -12612,10 +12784,20 @@ impl SvaParser {
         };
         let mut prev_dot = false;
         let mut prev_quote = false;
+        let mut prev_dollar = false;
         for (i, t) in toks.iter().enumerate() {
             match t {
                 proc_macro2::TokenTree::Ident(id) => {
                     let name = id.to_string();
+                    // $past/$sampled/$countones are the
+                    // sampled-value functions allowed in
+                    // arithmetic position.
+                    let sampled_fn = prev_dollar
+                        && matches!(
+                            name.as_str(),
+                            "past" | "sampled" | "countones"
+                        );
+                    prev_dollar = false;
                     // Based-literal specifier (b1010, hff,
                     // sb1111) after a quote is not a leaf.
                     if prev_quote {
@@ -12631,7 +12813,7 @@ impl SvaParser {
                                     if g.delimiter()
                                         == proc_macro2::Delimiter::Brace
                             );
-                        if !inside_op {
+                        if !inside_op && !sampled_fn {
                             if let Some(e) = self.keyword_refusal(&name) {
                                 return Err(e);
                             }
@@ -12641,6 +12823,7 @@ impl SvaParser {
                         // capture lowering __ratchet_past is
                         // generated, never user-spelled).
                         if name != "__ratchet_past"
+                            && !sampled_fn
                             && !self.specs.contains_key(&name)
                             && matches!(toks.get(i + 1),
                                 Some(proc_macro2::TokenTree::Group(g))
@@ -12714,9 +12897,20 @@ impl SvaParser {
                             }
                         }
                     }
-                    self.check_arith_tokens_ctx(&inner, wildcard_ctx)?;
+                    // @(posedge clk) clock argument:
+                    // posedge/clk are not leaves/keywords.
+                    let clock_group = i > 0
+                        && matches!(
+                            &toks[i - 1],
+                            proc_macro2::TokenTree::Punct(punct)
+                                if punct.as_char() == '@'
+                        );
+                    if !clock_group {
+                        self.check_arith_tokens_ctx(&inner, wildcard_ctx)?;
+                    }
                     prev_dot = false;
                     prev_quote = false;
+                    prev_dollar = false;
                 }
                 proc_macro2::TokenTree::Punct(punct) => {
                     let c = punct.as_char();
@@ -12785,15 +12979,48 @@ impl SvaParser {
                         prev_dot = false;
                         continue;
                     }
+                    // $past/$sampled/$countones and the
+                    // exact $past clock argument
+                    // @(posedge clk) are in fragment; the
+                    // runtime parser validates placement.
+                    let sampled_dollar = c == '$'
+                        && matches!(
+                            toks.get(i + 1),
+                            Some(proc_macro2::TokenTree::Ident(id))
+                                if matches!(
+                                    id.to_string().as_str(),
+                                    "past" | "sampled" | "countones"
+                                )
+                        );
+                    let clock_arg = c == '@'
+                        && matches!(
+                            toks.get(i + 1),
+                            Some(proc_macro2::TokenTree::Group(g))
+                                if g.delimiter()
+                                    == proc_macro2::Delimiter::Parenthesis
+                                    && {
+                                        let inner: Vec<_> =
+                                            g.stream().into_iter().collect();
+                                        matches!(
+                                            inner.as_slice(),
+                                            [
+                                                proc_macro2::TokenTree::Ident(a),
+                                                proc_macro2::TokenTree::Ident(b),
+                                            ] if a.to_string() == "posedge"
+                                                && b.to_string() == "clk"
+                                        )
+                                    }
+                        );
                     let construct = match (c, punct_at(i + 1), punct_at(i + 2)) {
-                        ('@', _, _) => Some(
+                        ('@', _, _) if !clock_arg => Some(
                             "nested clocking event / multi-clock sequence (single-tick @(posedge clk) only)",
                         ),
-                        ('$', _, _) => Some(
+                        ('$', _, _) if !sampled_dollar => Some(
                             "system function/task in an arithmetic predicate",
                         ),
                         _ => None,
                     };
+                    prev_dollar = c == '$';
                     if let Some(construct) = construct {
                         return Err(self.refused(construct));
                     }
@@ -12807,6 +13034,7 @@ impl SvaParser {
                     }
                     prev_dot = false;
                     prev_quote = false;
+                    prev_dollar = false;
                 }
             }
         }
@@ -12829,6 +13057,8 @@ impl SvaParser {
                 let mut prev_dot = false;
                 let mut prev_as = false;
                 let mut prev_quote = false;
+                let mut prev_dollar = false;
+                let mut prev_at = false;
                 for (idx, t) in toks.iter().enumerate() {
                     match t {
                         proc_macro2::TokenTree::Ident(id) => {
@@ -12846,9 +13076,16 @@ impl SvaParser {
                                         if g.delimiter()
                                             == proc_macro2::Delimiter::Brace
                                 );
+                            let sampled_fn = prev_dollar
+                                && matches!(
+                                    name.as_str(),
+                                    "past" | "sampled" | "countones"
+                                );
+                            prev_dollar = false;
                             if !prev_dot
                                 && !prev_as
                                 && !inside_op
+                                && !sampled_fn
                                 && name != "as"
                                 && name != "true"
                                 && name != "false"
@@ -12862,17 +13099,28 @@ impl SvaParser {
                             prev_dot = false;
                         }
                         proc_macro2::TokenTree::Group(g) => {
-                            let inner: Vec<_> = g.stream().into_iter().collect();
-                            if let Some(bad) = scan(&inner, census, specs) {
-                                return Some(bad);
+                            // @(posedge clk) clock argument
+                            // idents are not census leaves.
+                            if !prev_at {
+                                let inner: Vec<_> =
+                                    g.stream().into_iter().collect();
+                                if let Some(bad) =
+                                    scan(&inner, census, specs)
+                                {
+                                    return Some(bad);
+                                }
                             }
+                            prev_at = false;
                             prev_dot = false;
                             prev_as = false;
+                            prev_dollar = false;
                         }
                         proc_macro2::TokenTree::Punct(punct) => {
                             prev_dot = punct.as_char() == '.';
                             prev_quote = punct.as_char() == '\'';
                             prev_as = false;
+                            prev_dollar = punct.as_char() == '$';
+                            prev_at = punct.as_char() == '@';
                         }
                         _ => {
                             prev_dot = false;

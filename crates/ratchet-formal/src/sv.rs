@@ -1058,6 +1058,18 @@ fn arith_cmp_expr(
                     false,
                 ))
             }
+            PropExpr::PastEnabled(inner, n, en) => {
+                if native {
+                    let (x, w, signed) =
+                        arith(inner, by_leaf, leaf_expr, ctx, off, native)?;
+                    let en_text = sva_bool_expr(en, by_leaf)?.ok_or_else(|| {
+                        "native SVA: $past enable is not a boolean expression (named refusal)".to_string()
+                    })?;
+                    Ok((format!("$past({x}, {n}, {en_text})"), w, signed))
+                } else {
+                    Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into())
+                }
+            }
             PropExpr::Past(inner, n) => {
                 if native {
                     let (x, w, signed) =
@@ -1097,7 +1109,10 @@ fn arith_cmp_expr(
                         ),
                         PropExpr::Neg(x)
                         | PropExpr::BitNot(x)
-                        | PropExpr::Past(x, _) => bound_width(x, by_leaf),
+                        | PropExpr::Past(x, _)
+                        | PropExpr::PastEnabled(x, ..) => {
+                            bound_width(x, by_leaf)
+                        }
                         PropExpr::Ternary(_, a, b)
                         | PropExpr::Bin(_, a, b)
                             if !matches!(
@@ -1219,6 +1234,13 @@ fn past_depth(prop: &Prop) -> u32 {
             }
         }
         Prop::Past(p) => 1 + past_depth(p),
+        // Enabled search is unbounded; no fixed cycle
+        // guard can disable undecided attempts (native
+        // $past returns x there in a 4-state tool --
+        // named boundary; monitor refuses by name).
+        Prop::PastEnabled(p, _, en) => {
+            past_depth(p).max(past_depth(en))
+        }
         // .triggered inspects match starts up to
         // window(seq) cycles back, plus the sequence's
         // own history at the earliest start.
@@ -1528,6 +1550,7 @@ pub fn emit_monitor(
                     format!("({})", conj.join(" && "))
                 }
             }
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if end != d {
                     "1'b0".to_string()
@@ -2160,6 +2183,7 @@ pub fn emit_monitor(
                     )
                 }
             },
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -2544,6 +2568,7 @@ pub fn emit_monitor(
                     )
                 }
             }
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => {
                 if end != d {
                     ("1'b0".into(), "1'b1".into())
@@ -3374,6 +3399,7 @@ pub fn emit_monitor(
                     )
                 }
             },
+            Prop::PastEnabled(..) => return Err("monitor: $past(expr, n, enable) gating expression has unbounded history search (refused by name; evaluator and native SVA are exact)".into()),
             Prop::Past(p) => prop_pair(p, d - 1, horizon, by_leaf, leaf_at)?,
             // Monitor attempt semantics: always unwraps
             // per attempt (top-level in emit_monitor,
@@ -3811,6 +3837,27 @@ fn sva_check_no_division(e: &crate::prop::PropExpr) -> Result<(), String> {
         | PropExpr::BitNot(inner)
         | PropExpr::Reduce(_, inner)
         | PropExpr::Past(inner, _) => sva_check_no_division(inner),
+        PropExpr::PastEnabled(inner, _, en) => {
+            sva_check_no_division(inner)?;
+            fn en_div(p: &Prop) -> Result<(), String> {
+                match p {
+                    Prop::ArithCmp { lhs, rhs, .. } => {
+                        sva_check_no_division(lhs)?;
+                        sva_check_no_division(rhs)
+                    }
+                    Prop::Not(p) => en_div(p),
+                    Prop::And(v) | Prop::Or(v) => {
+                        v.iter().try_for_each(en_div)
+                    }
+                    Prop::Implies(a, b) | Prop::Iff(a, b) => {
+                        en_div(a)?;
+                        en_div(b)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            en_div(en)
+        }
         PropExpr::Ternary(c, a, b) => {
             fn cond_div(p: &Prop) -> Result<(), String> {
                 match p {
@@ -3937,6 +3984,15 @@ fn sva_bool_expr(
                     )
                 }
             }
+        }
+        Prop::PastEnabled(p, n, en) => {
+            let x = sva_bool_expr(p, by_leaf)?.ok_or_else(|| {
+                "native SVA: temporal $past refused by name (only $past of a boolean expression)".to_string()
+            })?;
+            let en_text = sva_bool_expr(en, by_leaf)?.ok_or_else(|| {
+                "native SVA: $past enable is not a boolean expression (named refusal)".to_string()
+            })?;
+            Some(format!("$past({x}, {n}, {en_text})"))
         }
         _ => None,
     })
@@ -4177,6 +4233,20 @@ fn sva_seq_end_formula(
                     conj.push(prop_at(a, j, window, by_leaf, kind)?);
                 }
                 format!("({})", conj.join(" && "))
+            }
+        }
+        Prop::PastEnabled(..) => {
+            if end != d {
+                "1'b0".to_string()
+            } else {
+                match bool_at(prop, d, window, by_leaf)? {
+                    Some(x) => x,
+                    None => {
+                        return Err(
+                            "native SVA: temporal $past as sequence operand (named refusal)".into(),
+                        )
+                    }
+                }
             }
         }
         Prop::Past(p) => {
@@ -4985,6 +5055,13 @@ fn sva_deciding_pair_formula(
         Prop::Past(p) => {
             sva_deciding_pair_formula(p, d - 1, window, by_leaf, kind)?
         }
+        Prop::PastEnabled(..) => {
+            // Boolean fragment: bool_at above handles it;
+            // reaching here means a temporal operand.
+            return Err(
+                "native SVA: temporal $past refused by name (only $past of a boolean expression)".into(),
+            );
+        }
         Prop::Goto(..)
         | Prop::NonConsecutive(..)
         | Prop::Repeat(..)
@@ -5261,6 +5338,7 @@ fn sva_translate(
         Prop::Case(e, items, default) => {
             fn expr_text(
                 e: &crate::prop::PropExpr,
+                by_leaf: &BTreeMap<&str, &BoundLeaf>,
             ) -> Result<String, String> {
                 use crate::prop::PropExpr;
                 Ok(match e {
@@ -5268,10 +5346,17 @@ fn sva_translate(
                         format!("leaf_{}", sanitize(name))
                     }
                     PropExpr::Const(v) => format!("{v}"),
-                    PropExpr::Neg(x) => format!("(-{})", expr_text(x)?),
-                    PropExpr::Typed(x, _, _) => expr_text(x)?,
+                    PropExpr::Neg(x) => format!("(-{})", expr_text(x, by_leaf)?),
+                    PropExpr::Typed(x, _, _) => expr_text(x, by_leaf)?,
                     PropExpr::Past(x, n) => {
-                        format!("$past({}, {n})", expr_text(x)?)
+                        format!("$past({}, {n})", expr_text(x, by_leaf)?)
+                    }
+                    PropExpr::PastEnabled(x, n, en) => {
+                        let en_text = sva_bool_expr(en, by_leaf)?
+                            .ok_or_else(|| {
+                                "native SVA: $past enable is not a boolean expression (named refusal)".to_string()
+                            })?;
+                        format!("$past({}, {n}, {en_text})", expr_text(x, by_leaf)?)
                     }
                     PropExpr::CountOnes(name) => {
                         format!("$countones(leaf_{})", sanitize(name))
@@ -5288,12 +5373,12 @@ fn sva_translate(
                             format!("{w}'h{:x}", (*v as u128) & mask)
                         }
                     }
-                    PropExpr::BitNot(x) => format!("(~{})", expr_text(x)?),
+                    PropExpr::BitNot(x) => format!("(~{})", expr_text(x, by_leaf)?),
                     PropExpr::Reduce(op, x) => {
-                        format!("({op}{})", expr_text(x)?)
+                        format!("({op}{})", expr_text(x, by_leaf)?)
                     }
                     PropExpr::Ternary(c, a, b) => {
-                        fn cond_text(p: &Prop) -> Result<String, String> {
+                        fn cond_text(p: &Prop, by_leaf: &BTreeMap<&str, &BoundLeaf>) -> Result<String, String> {
                             Ok(match p {
                                 Prop::Leaf { name, op, value } => format!(
                                     "(leaf_{} {op} {value})",
@@ -5301,20 +5386,20 @@ fn sva_translate(
                                 ),
                                 Prop::ArithCmp { lhs, op, rhs } => format!(
                                     "({} {op} {})",
-                                    expr_text(lhs)?,
-                                    expr_text(rhs)?
+                                    expr_text(lhs, by_leaf)?,
+                                    expr_text(rhs, by_leaf)?
                                 ),
                                 Prop::Not(p) => {
-                                    format!("(!{})", cond_text(p)?)
+                                    format!("(!{})", cond_text(p, by_leaf)?)
                                 }
                                 Prop::And(v) => {
                                     let parts: Result<Vec<_>, _> =
-                                        v.iter().map(cond_text).collect();
+                                        v.iter().map(|x| cond_text(x, by_leaf)).collect();
                                     format!("({})", parts?.join(" && "))
                                 }
                                 Prop::Or(v) => {
                                     let parts: Result<Vec<_>, _> =
-                                        v.iter().map(cond_text).collect();
+                                        v.iter().map(|x| cond_text(x, by_leaf)).collect();
                                     format!("({})", parts?.join(" || "))
                                 }
                                 _ => {
@@ -5327,9 +5412,9 @@ fn sva_translate(
                         }
                         format!(
                             "({} ? {} : {})",
-                            cond_text(c)?,
-                            expr_text(a)?,
-                            expr_text(b)?
+                            cond_text(c, by_leaf)?,
+                            expr_text(a, by_leaf)?,
+                            expr_text(b, by_leaf)?
                         )
                     }
                     PropExpr::Select(base, lo, width) => {
@@ -5340,13 +5425,13 @@ fn sva_translate(
                         };
                         format!(
                             "((($signed({lo}) < 0) ? ($unsigned({base}) << $unsigned(-({lo}))) : ($unsigned({base}) >> $unsigned({lo}))) & {width}'h{mask:x})",
-                            base = expr_text(base)?,
-                            lo = expr_text(lo)?
+                            base = expr_text(base, by_leaf)?,
+                            lo = expr_text(lo, by_leaf)?
                         )
                     }
                     PropExpr::Concat(v) => {
                         let parts: Result<Vec<_>, _> =
-                            v.iter().map(expr_text).collect();
+                            v.iter().map(|x| expr_text(x, by_leaf)).collect();
                         format!("({{{}}})", parts?.join(", "))
                     }
                     PropExpr::Bin(op, a, b) => {
@@ -5358,16 +5443,16 @@ fn sva_translate(
                         }
                         format!(
                             "({} {op} {})",
-                            expr_text(a)?,
-                            expr_text(b)?
+                            expr_text(a, by_leaf)?,
+                            expr_text(b, by_leaf)?
                         )
                     }
                 })
             }
-            let mut text = format!("(case ({})", expr_text(e)?);
+            let mut text = format!("(case ({})", expr_text(e, by_leaf)?);
             for (values, p) in items {
                 let vals: Result<Vec<_>, _> =
-                    values.iter().map(expr_text).collect();
+                    values.iter().map(|x| expr_text(x, by_leaf)).collect();
                 let fp = sva_translate(p, by_leaf, kind)?;
                 text.push_str(&format!(
                     " {}: {};",
@@ -5683,7 +5768,7 @@ fn sva_translate(
                     .to_string(),
             )
         }
-        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::Past(_) | Prop::SysFn(..) => {
+        Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::Past(_) | Prop::PastEnabled(..) | Prop::SysFn(..) => {
             unreachable!("boolean fragment handled above")
         }
     })
@@ -5750,7 +5835,8 @@ pub fn emit_native_sva(
             | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
-            Prop::Until(a, b, _)
+            Prop::PastEnabled(a, _, b)
+            | Prop::Until(a, b, _)
             | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::UntilWith(a, b)
@@ -5875,7 +5961,8 @@ pub fn emit_native_sva(
             Prop::And(v) | Prop::Or(v) => {
                 v.iter().any(|p| contains_deciding_expansion(p, by_leaf))
             }
-            Prop::StrongUntil(a, b)
+            Prop::PastEnabled(a, _, b)
+            | Prop::StrongUntil(a, b)
             | Prop::WeakUntil(a, b)
             | Prop::UntilWith(a, b)
             | Prop::StrongUntilWith(a, b)

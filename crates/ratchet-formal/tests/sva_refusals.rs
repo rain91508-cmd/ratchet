@@ -285,28 +285,28 @@ fn sva_missing_constructs_refuse_by_name() {
         ),
         // Sampled-value & system functions.
         (
-            "assert property (@(posedge clk) $past(req, 2));",
-            "$past(expr, n, enable, clock)",
+            "assert property (@(posedge clk) $past(req, -1));",
+            "depth outside 0..=128",
         ),
         (
-            "assert property (@(posedge clk) $past(req, 2, busy));",
-            "$past(expr, n, enable, clock)",
+            "assert property (@(posedge clk) $past(req, 2, busy, @(negedge clk)));",
+            "clock argument is not @(posedge clk)",
         ),
         (
             "assert property (@(posedge clk) $rose(req, clk));",
-            "$rose(expr, clock) clock argument",
+            "clock argument is not @(posedge clk)",
         ),
         (
             "assert property (@(posedge clk) $stable(count, clk));",
-            "$stable(expr, clock) clock argument",
+            "clock argument is not @(posedge clk)",
         ),
         (
             "assert property (@(posedge clk) $onehot(count, clk));",
-            "$onehot(expr, clock) clock argument",
+            "extra argument",
         ),
         (
-            "assert property (@(posedge clk) $sampled(req));",
-            "$sampled sampled-value",
+            "assert property (@(posedge clk) $sampled(req, @(posedge clk)));",
+            "$sampled(expr, ..) extra argument",
         ),
         (
             "assert property (@(posedge clk) $global_clock);",
@@ -438,6 +438,12 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) req[->2]);",
         "assert property (@(posedge clk) req[->2:$]);",
         "assert property (@(posedge clk) $past(req) |-> grant);",
+        "assert property (@(posedge clk) $past(req, 2) |-> grant);",
+        "assert property (@(posedge clk) $past(req, 1, busy) |-> grant);",
+        "assert property (@(posedge clk) $past(count, 2) == 3);",
+        "assert property (@(posedge clk) $sampled(req) |-> grant);",
+        "assert property (@(posedge clk) $sampled(count) == 3);",
+        "assert property (@(posedge clk) $rose(req, @(posedge clk)));",
         "assert property (@(posedge clk) $rose(req) |-> grant);",
         "assert property (@(posedge clk) $stable(count));",
         "assert property (@(posedge clk) $onehot(count));",
