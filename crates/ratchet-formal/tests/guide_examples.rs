@@ -86,6 +86,20 @@ fn guide_property_ops_examples() {
 }
 
 #[test]
+fn guide_abort_ranged_examples() {
+    let abort_ranged = ratchet::sva! {
+        census(reset, req, grant, busy);
+        a1: assert property (@(posedge clk) accept_on (reset) req ##1 grant);
+        a2: assert property (@(posedge clk) sync_reject_on (reset) busy);
+        a3: assert property (@(posedge clk) weak(req ##1 grant));
+        a4: assert property (@(posedge clk) s_always [1:3] grant);
+        a5: assert property (@(posedge clk) eventually [0:4] grant);
+    };
+    assert_eq!(abort_ranged.len(), 5);
+    assert!(abort_ranged[0].prop.contains_abort());
+}
+
+#[test]
 fn guide_stmt_examples() {
     let stmt = ratchet::sva! {
         census(req, grant, reset);

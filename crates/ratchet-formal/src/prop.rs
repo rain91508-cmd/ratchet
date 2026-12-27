@@ -126,6 +126,37 @@
 //! `iff(a, b)`, `pif(c, p, q)`, `nexttime(n, p)`,
 //! `s_nexttime(n, p)`, `until_with(a, b)`,
 //! `s_until_with(a, b)`; case is sva!-surface + AST.
+//! Abort / strength / ranged (2026-12-27 syntax audit):
+//! `accept_on (c) p` / `reject_on (c) p` /
+//! `sync_accept_on (c) p` / `sync_reject_on (c) p` --
+//! abort with a pass (accept) or fail (reject) verdict
+//! if the boolean condition holds at any cycle from the
+//! attempt start through p's deciding cycle inclusive
+//! (abort wins at the deciding cycle; after the decision
+//! it does not retroactively change the verdict --
+//! checked under Verilator 5.055). Async vs sync differ
+//! only between ticks, which the cycle-row model does
+//! not carry (named boundary): both evaluate c on cycle
+//! rows here, native SVA spells the distinct forms for
+//! tools that see asynchronous signals. `strong(seq)` /
+//! `weak(seq)`: the sequence must match; at trace end an
+//! unmatched strong fails and an unmatched weak passes
+//! (a decided no-match fails both). Ranged
+//! `always [m:n] p` (weak) / `s_always [m:n] p`
+//! (strong: the n-th tick must exist), `always [m:$] p`,
+//! `eventually [m:n] p` (weak: passes if time ends
+//! first) / `s_eventually [m:n] p` /
+//! `s_eventually [m:$] p`. IEEE-illegal ranges refuse by
+//! name: `s_always [m:$]` and `eventually [m:$]` (weak
+//! eventually must be bounded; checked under Verilator,
+//! IEEE 1800 16.12.11/16.12.13). Bounded ranged forms
+//! have a finite window (SMT/monitor exact, weak/strong
+//! agree inside the unroll); unbounded ranged and
+//! liveness operands are liveness (monitor/SMT refuse
+//! by name, native spells them; Verilator 5.055 rejects
+//! `strong(...)` and `eventually [..]` /
+//! `s_eventually [..]`, checked, so those native texts
+//! are for external formal tools).
 //! Statement forms (2026-12-27 syntax audit):
 //! `restrict property` (formal-only assume: ignored in
 //! simulation evaluation, legality constraint in SMT /
@@ -789,6 +820,35 @@ impl SysFn {
     }
 }
 
+/// Abort operator kind (IEEE 1800 16.12.14):
+/// `accept_on` / `sync_accept_on` abort with a pass
+/// verdict, `reject_on` / `sync_reject_on` with a fail
+/// verdict. Async vs sync differ only between ticks
+/// (named boundary in the module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbortKind {
+    AcceptOn,
+    RejectOn,
+    SyncAcceptOn,
+    SyncRejectOn,
+}
+
+impl AbortKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AbortKind::AcceptOn => "accept_on",
+            AbortKind::RejectOn => "reject_on",
+            AbortKind::SyncAcceptOn => "sync_accept_on",
+            AbortKind::SyncRejectOn => "sync_reject_on",
+        }
+    }
+    /// Verdict an abort produces: accept passes,
+    /// reject fails.
+    pub fn verdict(&self) -> bool {
+        matches!(self, AbortKind::AcceptOn | AbortKind::SyncAcceptOn)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prop {
     /// Leaf comparison: leaf <op> const, op in ==,!=,<,<=,>,>=;
@@ -816,6 +876,23 @@ pub enum Prop {
     /// a |=> b : a at t implies b at t+1.
     NonOverlap(Box<Prop>, Box<Prop>),
     DisableIf(Box<Prop>, Box<Prop>),
+    /// Abort family: `accept_on (c) p` etc. (see
+    /// `AbortKind`); c is a boolean (window-0) condition.
+    Abort(AbortKind, Box<Prop>, Box<Prop>),
+    /// `strong(seq)` (true) / `weak(seq)` (false): the
+    /// sequence must match; unmatched at trace end,
+    /// strong fails and weak passes.
+    SeqStrength(bool, Box<Prop>),
+    /// Ranged always: `always [m:n] p` (strong=false),
+    /// `s_always [m:n] p` (strong=true), `always [m:$] p`
+    /// (n=None, weak only -- `s_always [m:$]` is
+    /// IEEE-illegal and refuses by name in breadth_error).
+    RangedAlways(u32, Option<u32>, bool, Box<Prop>),
+    /// Ranged eventually: `eventually [m:n] p`
+    /// (strong=false, weak), `s_eventually [m:n] p`,
+    /// `s_eventually [m:$] p` (n=None, strong only --
+    /// `eventually [m:$]` is IEEE-illegal).
+    RangedEventually(u32, Option<u32>, bool, Box<Prop>),
     Always(Box<Prop>),
     /// Full LTL: F p, strong (p must occur). SVA
     /// `s_eventually p`.
@@ -996,6 +1073,34 @@ impl Prop {
     pub fn s_until_with(a: Prop, b: Prop) -> Prop {
         Prop::StrongUntilWith(Box::new(a), Box::new(b))
     }
+    pub fn accept_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::AcceptOn, Box::new(c), Box::new(p))
+    }
+    pub fn reject_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::RejectOn, Box::new(c), Box::new(p))
+    }
+    pub fn sync_accept_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::SyncAcceptOn, Box::new(c), Box::new(p))
+    }
+    pub fn sync_reject_on(c: Prop, p: Prop) -> Prop {
+        Prop::Abort(AbortKind::SyncRejectOn, Box::new(c), Box::new(p))
+    }
+    pub fn strong_seq(seq: Prop) -> Prop {
+        Prop::SeqStrength(true, Box::new(seq))
+    }
+    pub fn weak_seq(seq: Prop) -> Prop {
+        Prop::SeqStrength(false, Box::new(seq))
+    }
+    /// `always [m:n] p` (weak) / `s_always [m:n] p`
+    /// (strong=true).
+    pub fn ranged_always(m: u32, n: u32, strong: bool, p: Prop) -> Prop {
+        Prop::RangedAlways(m, Some(n), strong, Box::new(p))
+    }
+    /// `eventually [m:n] p` (weak) /
+    /// `s_eventually [m:n] p` (strong=true).
+    pub fn ranged_eventually(m: u32, n: u32, strong: bool, p: Prop) -> Prop {
+        Prop::RangedEventually(m, Some(n), strong, Box::new(p))
+    }
     pub fn cmp(name: &str, op: &'static str, value: i128) -> Prop {
         Prop::Leaf {
             name: name.into(),
@@ -1033,6 +1138,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.leaves(out),
             Prop::And(v) | Prop::Or(v) => v.iter().for_each(|p| p.leaves(out)),
             Prop::Until(a, b, _)
@@ -1045,6 +1153,7 @@ impl Prop {
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1129,6 +1238,13 @@ impl Prop {
                 }
             }
             Prop::DisableIf(c, p) => Some(c.window()?.max(p.window()?)),
+            Prop::Abort(_, c, p) => Some(c.window()?.max(p.window()?)),
+            Prop::SeqStrength(_, p) => p.window(),
+            Prop::RangedAlways(m, n, _, p)
+            | Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => p.window().map(|w| w + (*n).max(*m)),
+                None => None,
+            },
             Prop::Always(_)
             | Prop::StrongEventually(_)
             | Prop::StrongAlways(_)
@@ -1503,6 +1619,78 @@ impl Prop {
             | Prop::StrongEventually(p)
             | Prop::StrongAlways(p) => p.breadth_error(),
             Prop::And(v) | Prop::Or(v) => v.iter().find_map(|p| p.breadth_error()),
+            Prop::Abort(kind, c, p) => {
+                if c.window() != Some(0)
+                    || c.is_liveness()
+                    || c.contains_disable()
+                    || c.contains_always()
+                {
+                    return Some(format!(
+                        "{} condition is not a boolean expression (named refusal; temporal/liveness/disable condition has no abort meaning)",
+                        kind.name()
+                    ));
+                }
+                if !matches!(p.as_ref(), Prop::Always(_)) && p.contains_always() {
+                    return Some(format!(
+                        "{} over nested always (named refusal; only a top-level always unwraps per attempt)",
+                        kind.name()
+                    ));
+                }
+                c.breadth_error().or_else(|| p.breadth_error())
+            }
+            Prop::SeqStrength(strong, seq) => {
+                let name = if *strong { "strong" } else { "weak" };
+                if !seq_ok(seq) {
+                    return Some(format!(
+                        "{name}(sequence) operand is not a sequence (named refusal; {name} takes a sequence expression, not a property form)"
+                    ));
+                }
+                seq.breadth_error()
+            }
+            Prop::RangedAlways(m, n, strong, p)
+            | Prop::RangedEventually(m, n, strong, p) => {
+                let always = matches!(self, Prop::RangedAlways(..));
+                let name = match (always, *strong) {
+                    (true, true) => "s_always",
+                    (true, false) => "always",
+                    (false, true) => "s_eventually",
+                    (false, false) => "eventually",
+                };
+                match n {
+                    Some(n) => {
+                        if n < m {
+                            return Some(format!(
+                                "{name} [{m}:{n}] empty range (named refusal; m <= n)"
+                            ));
+                        }
+                        if *n > 128 {
+                            return Some(format!(
+                                "{name} [{m}:{n}] range end exceeds the named expansion cap 128 (refused by name)"
+                            ));
+                        }
+                    }
+                    None => {
+                        if always && *strong {
+                            return Some(
+                                "s_always [m:$] unbounded strong always (named refusal; IEEE 1800 16.12.11 requires a bounded range for s_always -- spell always [m:$] or always)"
+                                    .into(),
+                            );
+                        }
+                        if !always && !*strong {
+                            return Some(
+                                "eventually [m:$] unbounded weak eventually (named refusal; IEEE 1800 16.12.13 requires a bounded range for weak eventually -- spell s_eventually [m:$] or eventually [m:n])"
+                                    .into(),
+                            );
+                        }
+                        if *m > 128 {
+                            return Some(format!(
+                                "{name} [{m}:$] range start exceeds the named expansion cap 128 (refused by name)"
+                            ));
+                        }
+                    }
+                }
+                p.breadth_error()
+            }
             Prop::DisableIf(c, p) => {
                 if c.window() != Some(0)
                     || c.is_liveness()
@@ -1695,7 +1883,9 @@ impl Prop {
             | Prop::GotoUnbounded(..)
             | Prop::NonConsecutiveUnbounded(..)
             | Prop::Repeat(_, _, None)
-            | Prop::Concat(_, _, None, _) => true,
+            | Prop::Concat(_, _, None, _)
+            | Prop::RangedAlways(_, None, ..)
+            | Prop::RangedEventually(_, None, ..) => true,
             Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
             Prop::Not(p)
             | Prop::Next(p)
@@ -1709,6 +1899,9 @@ impl Prop {
             | Prop::Repeat(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.is_liveness(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.is_liveness()),
             Prop::Until(a, b, _)
@@ -1717,6 +1910,7 @@ impl Prop {
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1759,6 +1953,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_disable(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_disable()),
             Prop::Until(a, b, _)
@@ -1770,6 +1967,7 @@ impl Prop {
             | Prop::Iff(a, b)
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -1784,6 +1982,63 @@ impl Prop {
             Prop::Case(_, items, default) => {
                 items.iter().any(|(_, p)| p.contains_disable())
                     || default.as_ref().is_some_and(|q| q.contains_disable())
+            }
+        }
+    }
+
+    /// True when the property contains an abort operator
+    /// (`accept_on` family) anywhere.
+    pub fn contains_abort(&self) -> bool {
+        match self {
+            Prop::Abort(..) => true,
+            Prop::Leaf { .. } | Prop::ArithCmp { .. } | Prop::SysFn(..) => false,
+            Prop::Not(p)
+            | Prop::Next(p)
+            | Prop::Delay(_, p)
+            | Prop::DelayRange(_, _, p)
+            | Prop::Eventually(_, p)
+            | Prop::Always(p)
+            | Prop::StrongEventually(p)
+            | Prop::StrongAlways(p)
+            | Prop::Past(p)
+            | Prop::Goto(p, ..)
+            | Prop::GotoRange(p, ..)
+            | Prop::GotoUnbounded(p, ..)
+            | Prop::NonConsecutive(p, ..)
+            | Prop::NonConsecutiveRange(p, ..)
+            | Prop::Repeat(p, ..)
+            | Prop::NonConsecutiveUnbounded(p, ..)
+            | Prop::FirstMatch(p)
+            | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
+            | Prop::NextTime(_, _, p) => p.contains_abort(),
+            Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_abort()),
+            Prop::Until(a, b, _)
+            | Prop::StrongUntil(a, b)
+            | Prop::WeakUntil(a, b)
+            | Prop::UntilWith(a, b)
+            | Prop::StrongUntilWith(a, b)
+            | Prop::Implies(a, b)
+            | Prop::Iff(a, b)
+            | Prop::Overlap(a, b)
+            | Prop::NonOverlap(a, b)
+            | Prop::DisableIf(a, b)
+            | Prop::Intersect(a, b)
+            | Prop::Throughout(a, b)
+            | Prop::SeqAnd(a, b)
+            | Prop::SeqOr(a, b)
+            | Prop::Within(a, b) => a.contains_abort() || b.contains_abort(),
+            Prop::Concat(a, _, _, b) => a.contains_abort() || b.contains_abort(),
+            Prop::If(c, p, q) => {
+                c.contains_abort()
+                    || p.contains_abort()
+                    || q.as_ref().is_some_and(|q| q.contains_abort())
+            }
+            Prop::Case(_, items, default) => {
+                items.iter().any(|(_, p)| p.contains_abort())
+                    || default.as_ref().is_some_and(|q| q.contains_abort())
             }
         }
     }
@@ -1811,6 +2066,9 @@ impl Prop {
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => p.contains_always(),
             Prop::And(v) | Prop::Or(v) => v.iter().any(|p| p.contains_always()),
             Prop::Until(a, b, _)
@@ -1823,6 +2081,7 @@ impl Prop {
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -2062,6 +2321,159 @@ impl Prop {
                     }
                 }
                 decision.map(|(v, _)| v)
+            }
+            Prop::Abort(kind, c, p) => {
+                // Abort with a verdict: c at any cycle
+                // from the attempt start through p's
+                // deciding cycle inclusive produces the
+                // accept (pass) / reject (fail) verdict,
+                // winning over p at the deciding cycle;
+                // c after the decision does not
+                // retroactively change it. Mirrors the
+                // disable-if decision scan.
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let mut decision: Option<(bool, usize)> = None;
+                if matches!(p.as_ref(), Prop::Always(_)) {
+                    for d in t..rows.len() {
+                        if p.eval_inner(&rows[..=d], t, false) == Some(false) {
+                            decision = Some((false, d));
+                            break;
+                        }
+                    }
+                    if decision.is_none() && p.eval(rows, t) == Some(true) {
+                        decision = Some((true, rows.len() - 1));
+                    }
+                } else {
+                    for d in t..rows.len() {
+                        if let Some(v) = p.eval_inner(&rows[..=d], t, false) {
+                            decision = Some((v, d));
+                            break;
+                        }
+                    }
+                    if decision.is_none() {
+                        if let Some(v) = p.eval(rows, t) {
+                            decision = Some((v, rows.len() - 1));
+                        }
+                    }
+                }
+                let last = decision.map(|(_, d)| d).unwrap_or(rows.len() - 1);
+                for k in t..=last {
+                    match c.eval_inner(rows, k, final_trace) {
+                        Some(true) => return Some(kind.verdict()),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                decision.map(|(v, _)| v)
+            }
+            Prop::SeqStrength(strong, seq) => {
+                if self.breadth_error().is_some() {
+                    return None;
+                }
+                match seq.eval_inner(rows, t, final_trace) {
+                    Some(v) => Some(v),
+                    None => {
+                        // Unmatched at trace end: strong
+                        // fails, weak passes -- but only
+                        // when the undecided verdict is
+                        // because time ran out (window past
+                        // the trace end, or a liveness
+                        // sequence), not an unknown operand
+                        // inside the trace.
+                        let ran_out = seq.is_liveness()
+                            || match seq.window() {
+                                Some(w) => t + w as usize >= rows.len(),
+                                None => true,
+                            };
+                        if final_trace && ran_out && t < rows.len() {
+                            Some(!*strong)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            Prop::RangedAlways(m, n, strong, p) => {
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let end = n.map(|n| t + n as usize);
+                let mut undecided = false;
+                let mut k = t + *m as usize;
+                loop {
+                    if let Some(e) = end {
+                        if k > e {
+                            break;
+                        }
+                    }
+                    if k >= rows.len() {
+                        // Time ended inside the range:
+                        // weak passes (p held on every
+                        // tick that occurred), strong
+                        // fails; a prefix is undecided.
+                        // Unbounded always never confirms.
+                        if end.is_none() || undecided {
+                            return None;
+                        }
+                        return if final_trace {
+                            Some(!*strong)
+                        } else {
+                            None
+                        };
+                    }
+                    match p.eval_inner(rows, k, final_trace) {
+                        Some(false) => return Some(false),
+                        None => undecided = true,
+                        Some(true) => {}
+                    }
+                    k += 1;
+                }
+                if undecided {
+                    None
+                } else {
+                    Some(true)
+                }
+            }
+            Prop::RangedEventually(m, n, strong, p) => {
+                if self.breadth_error().is_some() || t >= rows.len() {
+                    return None;
+                }
+                let end = n.map(|n| t + n as usize);
+                let mut undecided = false;
+                let mut k = t + *m as usize;
+                loop {
+                    if let Some(e) = end {
+                        if k > e {
+                            break;
+                        }
+                    }
+                    if k >= rows.len() {
+                        // Time ended before p occurred in
+                        // range: weak passes, strong
+                        // fails; a prefix is undecided.
+                        if undecided {
+                            return None;
+                        }
+                        return if final_trace {
+                            Some(!*strong)
+                        } else {
+                            None
+                        };
+                    }
+                    match p.eval_inner(rows, k, final_trace) {
+                        Some(true) => return Some(true),
+                        None => undecided = true,
+                        Some(false) => {}
+                    }
+                    k += 1;
+                }
+                if undecided {
+                    None
+                } else {
+                    Some(false)
+                }
             }
             Prop::Past(p) => {
                 if t == 0 {
@@ -3494,6 +3906,12 @@ impl Prop {
                         .compile_hit_at(ts, t, depth);
                 }
             }
+            Prop::Abort(kind, c, p) => {
+                if let Prop::Always(inner) = p.as_ref() {
+                    return Prop::Abort(*kind, c.clone(), inner.clone())
+                        .compile_hit_at(ts, t, depth);
+                }
+            }
             _ => {}
         }
         let w = self.window().ok_or_else(|| {
@@ -3792,6 +4210,99 @@ impl Prop {
                 }
                 (Expr::or(true_terms), Expr::or(false_terms))
             }
+            Prop::Abort(kind, c, p) => {
+                // Abort with a verdict, decision-time
+                // exact: the abort verdict decides at the
+                // first cycle k where c holds and p had
+                // not decided before k; p's own verdict
+                // decides at its first decision cycle d
+                // only if c is false on every cycle t..=d.
+                let w = p.window().ok_or_else(|| {
+                    "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                        .to_string()
+                })?;
+                if w > 128 {
+                    return Err(format!(
+                        "{} body window {w} exceeds the named expansion cap 128 (refused by name; evaluator/native SVA have no cap)",
+                        kind.name()
+                    ));
+                }
+                let scan_end = horizon.min(t + w as usize);
+                let mut abort_terms = Vec::new();
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for d in t..=scan_end {
+                    let (pt, pf) = p.compile_decided(ts, t, d, depth)?;
+                    let (pt_prev, pf_prev) = if d == t {
+                        (Expr::Bool(false), Expr::Bool(false))
+                    } else {
+                        p.compile_decided(ts, t, d - 1, depth)?
+                    };
+                    let mut no_abort = Vec::new();
+                    for k in t..=d {
+                        no_abort.push(c.compile_decided(ts, k, k, depth)?.1);
+                    }
+                    let first = Expr::and(vec![
+                        pt_prev.clone().not(),
+                        pf_prev.clone().not(),
+                        Expr::and(no_abort),
+                    ]);
+                    true_terms.push(Expr::and(vec![pt, first.clone()]));
+                    false_terms.push(Expr::and(vec![pf, first]));
+                    // Abort at cycle d: c holds there and
+                    // p had not decided before d.
+                    let ct = c.compile_decided(ts, d, d, depth)?.0;
+                    abort_terms.push(Expr::and(vec![
+                        ct,
+                        pt_prev.not(),
+                        pf_prev.not(),
+                    ]));
+                }
+                let abort_e = Expr::or(abort_terms);
+                if kind.verdict() {
+                    true_terms.push(abort_e);
+                } else {
+                    false_terms.push(abort_e);
+                }
+                (Expr::or(true_terms), Expr::or(false_terms))
+            }
+            Prop::SeqStrength(_, seq) => {
+                // Inside the unroll the sequence either
+                // matches or not; weak/strong differ only
+                // at trace end. A liveness sequence
+                // refuses by name in the recursion.
+                seq.compile_decided(ts, t, horizon, depth)?
+            }
+            Prop::RangedAlways(m, n, _, p) => match n {
+                Some(n) => pair_and(
+                    (*m..=*n)
+                        .map(|k| {
+                            p.compile_decided(ts, t + k as usize, horizon, depth)
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
+            Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => pair_or(
+                    (*m..=*n)
+                        .map(|k| {
+                            p.compile_decided(ts, t + k as usize, horizon, depth)
+                        })
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
             Prop::Past(p) => {
                 if t == 0 {
                     return Err("$past at attempt cycle 0 has no history".into());
@@ -5133,7 +5644,7 @@ impl Prop {
         // assert/assume), which stays exact under
         // Not/And/Or/temporal nesting where a boolean
         // `c or p` spelling would not.
-        if self.contains_disable() {
+        if self.contains_disable() || self.contains_abort() {
             match self {
                 // Top-level always unwraps per attempt in
                 // the match below.
@@ -5166,6 +5677,37 @@ impl Prop {
                     }
                     let w = self.window().ok_or_else(|| {
                         "liveness property (s_eventually/s_always/s_until/weak_until/unbounded goto [->n]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string()
+                    })?;
+                    let (_, false_e) =
+                        self.compile_decided(ts, t, t + w as usize, depth)?;
+                    return Ok(false_e.not());
+                }
+                Prop::Abort(kind, c, p) => {
+                    if let Prop::Always(inner) = p.as_ref() {
+                        let w = inner.window().ok_or_else(|| {
+                            "liveness property inside always has no finite monitor/SMT window (refused by name)"
+                                .to_string()
+                        })? as usize;
+                        if depth <= w {
+                            return Err(
+                                "always: unroll depth within property window".into()
+                            );
+                        }
+                        return Ok(Expr::and(
+                            (t..depth - w)
+                                .map(|tt| {
+                                    Prop::Abort(*kind, c.clone(), inner.clone())
+                                        .compile_inner(ts, tt, depth)
+                                })
+                                .collect::<Result<_, _>>()?,
+                        ));
+                    }
+                    if let Some(e) = self.breadth_error() {
+                        return Err(e);
+                    }
+                    let w = self.window().ok_or_else(|| {
+                        "liveness property inside abort operator has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
                             .to_string()
                     })?;
                     let (_, false_e) =
@@ -5994,6 +6536,36 @@ impl Prop {
                 // unreachable in practice.
                 unreachable!("disable iff compiles via compile_decided")
             }
+            Prop::Abort(..) => {
+                unreachable!("abort operators compile via compile_decided")
+            }
+            Prop::SeqStrength(_, seq) => seq.compile_inner(ts, t, depth)?,
+            Prop::RangedAlways(m, n, _, p) => match n {
+                Some(n) => Expr::and(
+                    (*m..=*n)
+                        .map(|k| p.compile_inner(ts, t + k as usize, depth))
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (always [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
+            Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => Expr::or(
+                    (*m..=*n)
+                        .map(|k| p.compile_inner(ts, t + k as usize, depth))
+                        .collect::<Result<_, _>>()?,
+                ),
+                None => {
+                    return Err(
+                        "liveness property (s_eventually [m:$]) has no finite monitor/SMT window (refused by name; discharge by ranking function in crate::ltl or native SVA emission to an external formal tool)"
+                            .to_string(),
+                    )
+                }
+            },
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -6408,6 +6980,57 @@ fn parse_prop_inner(
                 "overlap" => Ok(Prop::Overlap(prop_arg(0)?, prop_arg(1)?)),
                 "nonoverlap" => Ok(Prop::NonOverlap(prop_arg(0)?, prop_arg(1)?)),
                 "disable_if" => Ok(Prop::DisableIf(prop_arg(0)?, prop_arg(1)?)),
+                "accept_on" | "reject_on" | "sync_accept_on"
+                | "sync_reject_on" => {
+                    let kind = match fname.as_str() {
+                        "accept_on" => AbortKind::AcceptOn,
+                        "reject_on" => AbortKind::RejectOn,
+                        "sync_accept_on" => AbortKind::SyncAcceptOn,
+                        _ => AbortKind::SyncRejectOn,
+                    };
+                    let prop = Prop::Abort(kind, prop_arg(0)?, prop_arg(1)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "strong_seq" | "weak_seq" => {
+                    let prop =
+                        Prop::SeqStrength(fname == "strong_seq", prop_arg(0)?);
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
+                "ranged_always" | "ranged_eventually" => {
+                    // ranged_always(m, n, strong, p) with
+                    // strong a 0/1 literal; n = -1 spells
+                    // the unbounded [m:$] range.
+                    if args.len() != 4 {
+                        return Err(format!(
+                            "{fname}(m, n, strong, p) takes 4 arguments, got {} (named refusal)",
+                            args.len()
+                        ));
+                    }
+                    let m = const_int(args[0])?;
+                    let n = const_int(args[1])?;
+                    let strong = const_int(args[2])? != 0;
+                    if m < 0 || n < -1 {
+                        return Err(format!(
+                            "{fname} range [{m}:{n}] is negative (named refusal; n = -1 spells [m:$])"
+                        ));
+                    }
+                    let n = if n < 0 { None } else { Some(n as u32) };
+                    let prop = if fname == "ranged_always" {
+                        Prop::RangedAlways(m as u32, n, strong, prop_arg(3)?)
+                    } else {
+                        Prop::RangedEventually(m as u32, n, strong, prop_arg(3)?)
+                    };
+                    match prop.breadth_error() {
+                        Some(e) => Err(e),
+                        None => Ok(prop),
+                    }
+                }
                 "always" => Ok(Prop::Always(prop_arg(0)?)),
                 "s_eventually" => Ok(Prop::StrongEventually(prop_arg(0)?)),
                 "s_always" => Ok(Prop::StrongAlways(prop_arg(0)?)),
@@ -6941,6 +7564,11 @@ impl NamedProp {
                         "disable iff in immediate/deferred {kind} expression (named refusal; disable iff is a concurrent property_spec form)"
                     ));
                 }
+                if self.prop.contains_abort() {
+                    return Err(format!(
+                        "abort operator (accept_on/reject_on/sync_*) in immediate/deferred {kind} expression (named refusal; abort operators are concurrent property forms)"
+                    ));
+                }
                 fn has_triggered(p: &Prop) -> bool {
                     match p {
                         Prop::Triggered(_) => true,
@@ -6962,6 +7590,9 @@ impl NamedProp {
                         | Prop::Repeat(q, ..)
                         | Prop::NonConsecutiveUnbounded(q, ..)
                         | Prop::FirstMatch(q)
+                        | Prop::SeqStrength(_, q)
+                        | Prop::RangedAlways(_, _, _, q)
+                        | Prop::RangedEventually(_, _, _, q)
                         | Prop::NextTime(_, _, q) => has_triggered(q),
                         Prop::And(v) | Prop::Or(v) => v.iter().any(has_triggered),
                         Prop::Until(a, b, _)
@@ -6974,6 +7605,7 @@ impl NamedProp {
                         | Prop::Overlap(a, b)
                         | Prop::NonOverlap(a, b)
                         | Prop::DisableIf(a, b)
+                        | Prop::Abort(_, a, b)
                         | Prop::Intersect(a, b)
                         | Prop::Throughout(a, b)
                         | Prop::Within(a, b)
@@ -7030,6 +7662,15 @@ impl NamedProp {
                     Prop::If(..) => Some("property if"),
                     Prop::Case(..) => Some("property case"),
                     Prop::DisableIf(..) => Some("disable iff"),
+                    Prop::Abort(kind, ..) => Some(kind.name()),
+                    Prop::SeqStrength(true, _) => Some("strong(sequence)"),
+                    Prop::SeqStrength(false, _) => Some("weak(sequence)"),
+                    Prop::RangedAlways(_, _, true, _) => Some("s_always [m:n]"),
+                    Prop::RangedAlways(..) => Some("always [m:n]"),
+                    Prop::RangedEventually(_, _, true, _) => {
+                        Some("s_eventually [m:n]")
+                    }
+                    Prop::RangedEventually(..) => Some("eventually [m:n]"),
                     Prop::Always(_) | Prop::StrongAlways(_) => Some("always"),
                     Prop::StrongEventually(_) => Some("s_eventually"),
                     Prop::StrongUntil(..) => Some("s_until"),
@@ -7091,6 +7732,14 @@ impl NamedProp {
                 match p.as_ref() {
                     Prop::Always(inner) => {
                         Prop::DisableIf(c.clone(), inner.clone())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Prop::Abort(kind, c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+                match p.as_ref() {
+                    Prop::Always(inner) => {
+                        Prop::Abort(*kind, c.clone(), inner.clone())
                     }
                     _ => unreachable!(),
                 }

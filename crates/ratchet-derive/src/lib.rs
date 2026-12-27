@@ -10250,15 +10250,7 @@ impl SvaParser {
             return None;
         }
         let construct = match name {
-            "eventually" => "weak eventually operator (use s_eventually, or bounded ##[m:n])".to_string(),
-            "accept_on" => "accept_on abort operator".to_string(),
-            "reject_on" => "reject_on abort operator".to_string(),
-            "sync_accept_on" => "sync_accept_on abort operator".to_string(),
-            "sync_reject_on" => "sync_reject_on abort operator".to_string(),
             "disable" => "nested disable iff (only at the property_spec start, after @(posedge clk))".to_string(),
-            "strong" => "strong(sequence) (bounded forms are strong at match end; unbounded spells s_eventually / [->n])".to_string(),
-            "weak" => "weak(sequence) (bounded forms spell ##[m:n] / [*n])".to_string(),
-            "s_always" => "s_always (bounded-range only in IEEE 1800; use always for unbounded G)".to_string(),
             "inside" => "inside {..} without a left operand (spell e inside {..})".to_string(),
             "local" | "untyped" | "var" => {
                 "sequence/property local variable declaration here (declare locals at the sequence/property head)".to_string()
@@ -11085,39 +11077,180 @@ impl SvaParser {
         }
         Ok(cur)
     }
+    /// `[m:n]` / `[m:$]` bracket group after a ranged
+    /// operator; returns (m, Some(n) / None for $).
+    fn range_bracket(
+        &mut self,
+        name: &str,
+    ) -> syn::Result<(u32, Option<u32>)> {
+        let mut sub = match self.next() {
+            Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket =>
+            {
+                SvaParser {
+                    toks: g.stream().into_iter().collect(),
+                    pos: 0,
+                    census: self.census.clone(),
+                    sequences: self.sequences.clone(),
+                    specs: self.specs.clone(),
+                    spec_stack: self.spec_stack.clone(),
+                }
+            }
+            _ => unreachable!(),
+        };
+        let m = sub.int_lit()?;
+        if !sub.eat_punct(':') {
+            return Err(self.refused(&format!(
+                "{name} [m] single-bound range (spell {name} [m:n] p or {name} [m:$] p)"
+            )));
+        }
+        let n = if sub.eat_punct('$') {
+            None
+        } else {
+            Some(sub.int_lit()?)
+        };
+        if sub.peek().is_some() {
+            return Err(sub.trailing_refusal(name));
+        }
+        if m < 0 || n.is_some_and(|n| n < m) {
+            return Err(self.err(format!(
+                "sva!: bad {name} range bounds {m}:{n:?} (named refusal)"
+            )));
+        }
+        Ok((m as u32, n.map(|n| n as u32)))
+    }
+
     fn unary(&mut self) -> syn::Result<TokenStream2> {
         if self.eat_punct('!') {
             let inner = self.unary()?;
             return Ok(quote!(::ratchet_formal::prop::Prop::Not(Box::new(#inner))));
         }
-        // Full-LTL prefixes: `s_eventually p`, `always p`
-        // (unbounded G; SVA `s_always` is bounded-range
-        // only and stays refused in this surface).
-        if self.eat_ident("s_eventually") {
-            if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
-                if g.delimiter() == proc_macro2::Delimiter::Bracket)
-            {
-                return Err(self.refused(
-                    "s_eventually [m:n] ranged eventually (use ##[m:n] delay, or s_eventually unbounded)",
-                ));
+        // Full-LTL + ranged prefixes: `s_eventually p`,
+        // `always p` (unbounded G), ranged
+        // `always [m:n] p` / `s_always [m:n] p` /
+        // `always [m:$] p`, `eventually [m:n] p` /
+        // `s_eventually [m:n] p` / `s_eventually [m:$] p`.
+        // IEEE-illegal `s_always [m:$]` and
+        // `eventually [m:$]` refuse by name here (and in
+        // breadth_error for combinator-built props).
+        for (name, always_op, strong) in [
+            ("s_eventually", false, true),
+            ("eventually", false, false),
+            ("s_always", true, true),
+            ("always", true, false),
+        ] {
+            if !self.peek_operator(name) {
+                continue;
             }
-            let inner = self.unary()?;
-            return Ok(quote!(
-                ::ratchet_formal::prop::Prop::StrongEventually(Box::new(#inner))
-            ));
+            // A bound leaf named e.g. `always` with no
+            // operand/range following stays a leaf
+            // (peek_operator); `eventually`/`s_always`
+            // without a range refuse by name below.
+            self.pos += 1;
+            let bracket = matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket);
+            if !bracket {
+                match name {
+                    "s_eventually" => {
+                        let inner = self.unary()?;
+                        return Ok(quote!(
+                            ::ratchet_formal::prop::Prop::StrongEventually(Box::new(#inner))
+                        ));
+                    }
+                    "always" => {
+                        let inner = self.unary()?;
+                        return Ok(quote!(
+                            ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
+                        ));
+                    }
+                    "eventually" => {
+                        return Err(self.refused(
+                            "eventually without a range (weak eventually spells eventually [m:n] p; unbounded spells s_eventually p)",
+                        ));
+                    }
+                    _ => {
+                        return Err(self.refused(
+                            "s_always without a bounded range (IEEE 1800 16.12.11: s_always [m:n] p; unbounded G spells always p)",
+                        ));
+                    }
+                }
+            }
+            let (m, n) = self.range_bracket(name)?;
+            match (name, n) {
+                ("s_always", None) => {
+                    return Err(self.refused(
+                        "s_always [m:$] unbounded strong always (IEEE 1800 16.12.11 requires a bounded range; spell always [m:$] p)",
+                    ));
+                }
+                ("eventually", None) => {
+                    return Err(self.refused(
+                        "eventually [m:$] unbounded weak eventually (IEEE 1800 16.12.13 requires a bounded range; spell s_eventually [m:$] p)",
+                    ));
+                }
+                _ => {}
+            }
+            let inner = self.seq_expr()?;
+            let n_tok = match n {
+                Some(n) => quote!(Some(#n)),
+                None => quote!(None),
+            };
+            return Ok(if always_op {
+                quote!(
+                    ::ratchet_formal::prop::Prop::RangedAlways(
+                        #m, #n_tok, #strong, Box::new(#inner)
+                    )
+                )
+            } else {
+                quote!(
+                    ::ratchet_formal::prop::Prop::RangedEventually(
+                        #m, #n_tok, #strong, Box::new(#inner)
+                    )
+                )
+            });
         }
-        if self.eat_ident("always") {
-            if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
-                if g.delimiter() == proc_macro2::Delimiter::Bracket)
-            {
-                return Err(self.refused(
-                    "always [m:n] ranged always (use bounded repetition [*n] / ##[m:n])",
+        // Abort family: `accept_on (c) p` etc. The
+        // condition group is a boolean expression; the
+        // body is a sequence expression (prefix
+        // precedence, like `not`).
+        for (name, kind) in [
+            ("accept_on", "AcceptOn"),
+            ("reject_on", "RejectOn"),
+            ("sync_accept_on", "SyncAcceptOn"),
+            ("sync_reject_on", "SyncRejectOn"),
+        ] {
+            if self.peek_operator(name) {
+                self.pos += 1;
+                let mut sub = self.group()?;
+                let cond = sub.bool_expr()?;
+                if sub.peek().is_some() {
+                    return Err(sub.trailing_refusal(name));
+                }
+                let inner = self.seq_expr()?;
+                let kind = syn::Ident::new(kind, proc_macro2::Span::call_site());
+                return Ok(quote!(
+                    ::ratchet_formal::prop::Prop::Abort(
+                        ::ratchet_formal::prop::AbortKind::#kind,
+                        Box::new(#cond),
+                        Box::new(#inner)
+                    )
                 ));
             }
-            let inner = self.unary()?;
-            return Ok(quote!(
-                ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
-            ));
+        }
+        // strong(seq) / weak(seq).
+        for (name, strong) in [("strong", true), ("weak", false)] {
+            if self.peek_operator(name) {
+                self.pos += 1;
+                let mut sub = self.group()?;
+                let inner = sub.prop()?;
+                if sub.peek().is_some() {
+                    return Err(sub.trailing_refusal(name));
+                }
+                return Ok(quote!(
+                    ::ratchet_formal::prop::Prop::SeqStrength(
+                        #strong, Box::new(#inner)
+                    )
+                ));
+            }
         }
         // Cheap property operators (2026-12-27): prefix
         // not / nexttime / s_nexttime / if / case. The

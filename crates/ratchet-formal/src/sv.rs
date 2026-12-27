@@ -1239,6 +1239,9 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Repeat(p, ..)
         | Prop::NonConsecutiveUnbounded(p, ..)
         | Prop::FirstMatch(p)
+        | Prop::SeqStrength(_, p)
+        | Prop::RangedAlways(_, _, _, p)
+        | Prop::RangedEventually(_, _, _, p)
         | Prop::NextTime(_, _, p) => past_depth(p),
         Prop::And(v) | Prop::Or(v) => v.iter().map(past_depth).max().unwrap_or(0),
         Prop::Until(a, b, _)
@@ -1251,6 +1254,7 @@ fn past_depth(prop: &Prop) -> u32 {
         | Prop::Overlap(a, b)
         | Prop::NonOverlap(a, b)
         | Prop::DisableIf(a, b)
+        | Prop::Abort(_, a, b)
         | Prop::Intersect(a, b)
         | Prop::Throughout(a, b)
         | Prop::Within(a, b)
@@ -1290,6 +1294,12 @@ fn monitor_window(prop: &Prop) -> Result<u32, String> {
         // disable iff over always unwraps per attempt,
         // like top-level always itself.
         Prop::DisableIf(_, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+            match p.as_ref() {
+                Prop::Always(inner) => monitor_window(inner),
+                _ => unreachable!(),
+            }
+        }
+        Prop::Abort(_, _, p) if matches!(p.as_ref(), Prop::Always(_)) => {
             match p.as_ref() {
                 Prop::Always(inner) => monitor_window(inner),
                 _ => unreachable!(),
@@ -2105,6 +2115,51 @@ pub fn emit_monitor(
                 let (_, bad) = prop_pair(prop, d, d + w, by_leaf, leaf_at)?;
                 format!("(!{bad})")
             }
+            Prop::Abort(_, _, _) => {
+                // Not-false form of the abort pair, like
+                // disable iff above.
+                let w = prop.window().ok_or_else(|| {
+                    "monitor: abort operator over unbounded property has no finite window (refused by name)"
+                        .to_string()
+                })? as i64;
+                let (_, bad) = prop_pair(prop, d, d + w, by_leaf, leaf_at)?;
+                format!("(!{bad})")
+            }
+            Prop::SeqStrength(_, seq) => {
+                // Bounded sequence: weak/strong agree at
+                // the monitor deciding cycle. A liveness
+                // sequence refuses in the recursion /
+                // monitor window.
+                prop_expr(seq, d, by_leaf, leaf_at)?
+            }
+            Prop::RangedAlways(m, n, _, p) => match n {
+                Some(n) => {
+                    let parts: Result<Vec<_>, _> = (*m..=*n)
+                        .map(|k| prop_expr(p, d + k as i64, by_leaf, leaf_at))
+                        .collect();
+                    format!("({})", parts?.join(" && "))
+                }
+                None => {
+                    return Err(
+                        "monitor: always [m:$] is liveness with no finite window (refused by name; native SVA emission or ranking discharge)"
+                            .into(),
+                    )
+                }
+            },
+            Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => {
+                    let parts: Result<Vec<_>, _> = (*m..=*n)
+                        .map(|k| prop_expr(p, d + k as i64, by_leaf, leaf_at))
+                        .collect();
+                    format!("({})", parts?.join(" || "))
+                }
+                None => {
+                    return Err(
+                        "monitor: s_eventually [m:$] is liveness with no finite window (refused by name; native SVA emission or ranking discharge)"
+                            .into(),
+                    )
+                }
+            },
             Prop::Past(p) => {
                 if p.admits_empty() {
                     return Err(
@@ -3221,6 +3276,104 @@ pub fn emit_monitor(
                 }
                 (bool_or(true_terms), bool_or(false_terms))
             }
+            Prop::Abort(kind, c, p) => {
+                // Abort with a verdict, decision-time
+                // exact (mirrors Prop::compile_decided).
+                let w = match p.window() {
+                    Some(w) => {
+                        if w > 128 {
+                            return Err(format!(
+                                "monitor: {} body window {w} exceeds the named expansion cap 128 (refused by name; evaluator/native SVA have no cap)",
+                                kind.name()
+                            ));
+                        }
+                        w as i64
+                    }
+                    None => {
+                        return Err(format!(
+                            "monitor: {} over unbounded property has no finite window (refused by name; native SVA emission or ranking discharge)",
+                            kind.name()
+                        ))
+                    }
+                };
+                let scan_end = horizon.min(d + w);
+                let mut abort_terms = Vec::new();
+                let mut true_terms = Vec::new();
+                let mut false_terms = Vec::new();
+                for dd in d..=scan_end {
+                    let (pt, pf) = prop_pair(p, d, dd, by_leaf, leaf_at)?;
+                    let (pt_prev, pf_prev) = if dd == d {
+                        ("1'b0".to_string(), "1'b0".to_string())
+                    } else {
+                        prop_pair(p, d, dd - 1, by_leaf, leaf_at)?
+                    };
+                    let mut no_abort = Vec::new();
+                    for k in d..=dd {
+                        no_abort.push(prop_pair(c, k, k, by_leaf, leaf_at)?.1);
+                    }
+                    let first = bool_and(vec![
+                        format!("(!{pt_prev})"),
+                        format!("(!{pf_prev})"),
+                        bool_and(no_abort),
+                    ]);
+                    true_terms.push(bool_and(vec![pt, first.clone()]));
+                    false_terms.push(bool_and(vec![pf, first]));
+                    let ct = prop_pair(c, dd, dd, by_leaf, leaf_at)?.0;
+                    abort_terms.push(bool_and(vec![
+                        ct,
+                        format!("(!{pt_prev})"),
+                        format!("(!{pf_prev})"),
+                    ]));
+                }
+                let abort_e = bool_or(abort_terms);
+                if kind.verdict() {
+                    true_terms.push(abort_e);
+                } else {
+                    false_terms.push(abort_e);
+                }
+                (bool_or(true_terms), bool_or(false_terms))
+            }
+            Prop::SeqStrength(_, seq) => {
+                prop_pair(seq, d, horizon, by_leaf, leaf_at)?
+            }
+            Prop::RangedAlways(m, n, _, p) => match n {
+                Some(n) => {
+                    let mut true_terms = Vec::new();
+                    let mut false_terms = Vec::new();
+                    for k in *m..=*n {
+                        let (a, b) =
+                            prop_pair(p, d + k as i64, horizon, by_leaf, leaf_at)?;
+                        true_terms.push(a);
+                        false_terms.push(b);
+                    }
+                    (bool_and(true_terms), bool_or(false_terms))
+                }
+                None => {
+                    return Err(
+                        "monitor: always [m:$] is liveness with no finite window (refused by name)"
+                            .into(),
+                    )
+                }
+            },
+            Prop::RangedEventually(m, n, _, p) => match n {
+                Some(n) => {
+                    let mut true_terms = Vec::new();
+                    let mut false_terms = Vec::new();
+                    for k in *m..=*n {
+                        let (a, b) =
+                            prop_pair(p, d + k as i64, horizon, by_leaf, leaf_at)?;
+                        true_terms.push(a);
+                        false_terms.push(b);
+                    }
+                    (bool_or(true_terms), bool_and(false_terms))
+                }
+                None => {
+                    return Err(
+                        "monitor: s_eventually [m:$] is liveness with no finite window (refused by name)"
+                            .into(),
+                    )
+                }
+            },
             Prop::Past(p) => prop_pair(p, d - 1, horizon, by_leaf, leaf_at)?,
             // Monitor attempt semantics: always unwraps
             // per attempt (top-level in emit_monitor,
@@ -3299,9 +3452,20 @@ pub fn emit_monitor(
                 _ => unreachable!(),
             }
         }
+        Prop::Abort(kind, c, p) if matches!(p.as_ref(), Prop::Always(_)) => {
+            match p.as_ref() {
+                Prop::Always(inner) => {
+                    effective_owned =
+                        Prop::Abort(*kind, c.clone(), inner.clone());
+                    &effective_owned
+                }
+                _ => unreachable!(),
+            }
+        }
         p => p,
     };
-    let (holds, bad_expr, hit_expr) = if effective.contains_disable() {
+    let (holds, bad_expr, hit_expr) =
+        if effective.contains_disable() || effective.contains_abort() {
         let (hit, bad) =
             prop_pair(effective, 0, window as i64, &by_leaf, &leaf_at)?;
         (format!("(!{bad})"), bad, hit)
@@ -5241,6 +5405,88 @@ fn sva_translate(
             };
             SvaForm::Prop(format!("({} {op} {})", fa.text(), fb.text()))
         }
+        Prop::Abort(akind, c, p) => {
+            let cond = sva_bool_expr(c, by_leaf)?.ok_or_else(|| {
+                format!(
+                    "native SVA: {} condition is not a boolean SVA expression (named refusal; evaluator/SMT/monitor accept the window-0 condition)",
+                    akind.name()
+                )
+            })?;
+            let f = sva_translate(p, by_leaf, kind)?;
+            SvaForm::Prop(format!("({} ({cond}) {})", akind.name(), f.text()))
+        }
+        Prop::SeqStrength(strong, seq) => {
+            // Verilator 5.055 rejects strong(...) in
+            // assert (checked); weak(...) it accepts.
+            // Sequence and/or operands spell the SVA
+            // sequence operators (match-end semantics
+            // agree with And/Or here); a deciding-cycle
+            // expansion operand (bounded goto etc.)
+            // refuses by name -- its ##window formula
+            // inside strong/weak would change the
+            // end-of-time verdict.
+            fn seq_text(
+                seq: &Prop,
+                by_leaf: &BTreeMap<&str, &BoundLeaf>,
+                kind: PropKind,
+            ) -> Result<String, String> {
+                match seq {
+                    Prop::And(v) | Prop::Or(v) => {
+                        let op = if matches!(seq, Prop::And(_)) {
+                            " and "
+                        } else {
+                            " or "
+                        };
+                        let parts: Result<Vec<_>, _> = v
+                            .iter()
+                            .map(|p| seq_text(p, by_leaf, kind))
+                            .collect();
+                        Ok(format!("({})", parts?.join(op)))
+                    }
+                    Prop::Goto(..)
+                    | Prop::NonConsecutive(..)
+                    | Prop::Intersect(..)
+                    | Prop::Throughout(..)
+                    | Prop::Within(..)
+                    | Prop::FirstMatch(_) => Err(
+                        "native SVA: strong/weak over a deciding-cycle expansion sequence (bounded goto/non-consecutive/intersect/throughout/within/first_match) refused by name (the ##window expansion inside strong/weak would change the end-of-time verdict; evaluator/SMT/monitor are exact)"
+                            .to_string(),
+                    ),
+                    _ => {
+                        let f = sva_translate(seq, by_leaf, kind)?;
+                        if f.is_seq() || matches!(f, SvaForm::Bool(_)) {
+                            Ok(f.text().to_string())
+                        } else {
+                            Err(
+                                "native SVA: strong/weak(sequence) operand does not translate as a sequence (named refusal; evaluator/SMT/monitor accept the bounded sequence)"
+                                    .to_string(),
+                            )
+                        }
+                    }
+                }
+            }
+            let text = seq_text(seq, by_leaf, kind)?;
+            let name = if *strong { "strong" } else { "weak" };
+            SvaForm::Prop(format!("({name}({text}))"))
+        }
+        Prop::RangedAlways(m, n, strong, p) => {
+            let f = sva_translate(p, by_leaf, kind)?;
+            let name = if *strong { "s_always" } else { "always" };
+            match n {
+                Some(n) => SvaForm::Prop(format!("({name} [{m}:{n}] {})", f.text())),
+                None => SvaForm::Prop(format!("({name} [{m}:$] {})", f.text())),
+            }
+        }
+        Prop::RangedEventually(m, n, strong, p) => {
+            // Verilator 5.055 rejects eventually [..] /
+            // s_eventually [..] (checked).
+            let f = sva_translate(p, by_leaf, kind)?;
+            let name = if *strong { "s_eventually" } else { "eventually" };
+            match n {
+                Some(n) => SvaForm::Prop(format!("({name} [{m}:{n}] {})", f.text())),
+                None => SvaForm::Prop(format!("({name} [{m}:$] {})", f.text())),
+            }
+        }
         Prop::DisableIf(..) => {
             // Top-level disable is extracted by
             // emit_native_sva into the actual SVA
@@ -5470,6 +5716,12 @@ pub fn emit_native_sva(
             Prop::Always(inner) => (Some(c.as_ref()), inner.as_ref()),
             p => (Some(c.as_ref()), p),
         },
+        // Abort over always stays a per-attempt abort
+        // property: sva_translate spells it directly, so
+        // no extraction; the Always inside is unwrapped
+        // by contains_always refusal below unless the
+        // abort is under a top-level always (handled by
+        // the Always arm leaving Abort as effective).
         p => (None, p),
     };
     fn contains_always(prop: &Prop) -> bool {
@@ -5493,6 +5745,9 @@ pub fn emit_native_sva(
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::FirstMatch(p)
             | Prop::Triggered(p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::NextTime(_, _, p) => contains_always(p),
             Prop::And(v) | Prop::Or(v) => v.iter().any(contains_always),
             Prop::Until(a, b, _)
@@ -5505,6 +5760,7 @@ pub fn emit_native_sva(
             | Prop::Overlap(a, b)
             | Prop::NonOverlap(a, b)
             | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b)
             | Prop::Intersect(a, b)
             | Prop::Throughout(a, b)
             | Prop::Within(a, b)
@@ -5612,6 +5868,9 @@ pub fn emit_native_sva(
             | Prop::NonConsecutiveRange(p, ..)
             | Prop::NonConsecutiveUnbounded(p, ..)
             | Prop::NextTime(_, _, p)
+            | Prop::SeqStrength(_, p)
+            | Prop::RangedAlways(_, _, _, p)
+            | Prop::RangedEventually(_, _, _, p)
             | Prop::Triggered(p) => contains_deciding_expansion(p, by_leaf),
             Prop::And(v) | Prop::Or(v) => {
                 v.iter().any(|p| contains_deciding_expansion(p, by_leaf))
@@ -5622,7 +5881,8 @@ pub fn emit_native_sva(
             | Prop::StrongUntilWith(a, b)
             | Prop::Implies(a, b)
             | Prop::Iff(a, b)
-            | Prop::DisableIf(a, b) => {
+            | Prop::DisableIf(a, b)
+            | Prop::Abort(_, a, b) => {
                 contains_deciding_expansion(a, by_leaf)
                     || contains_deciding_expansion(b, by_leaf)
             }
@@ -5651,6 +5911,12 @@ pub fn emit_native_sva(
                 })
             }
         }
+    }
+    if effective.contains_abort() && contains_deciding_expansion(effective, &by_leaf) {
+        return Err(
+            "native SVA: abort operator (accept_on/reject_on/sync_*) over a deciding-cycle expansion body (bounded until with boolean sides, bounded goto/non-consecutive/intersect/throughout/within/first_match) refused by name (the SVA attempt stays pending until attempt+window, so an abort after the logical decision would change the verdict there but not in the evaluator; monitor/SMT/evaluator are exact for this body)"
+                .to_string(),
+        );
     }
     if disable_cond.is_some() && contains_deciding_expansion(effective, &by_leaf) {
         return Err(

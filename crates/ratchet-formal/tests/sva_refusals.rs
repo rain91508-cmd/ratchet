@@ -202,26 +202,28 @@ fn sva_missing_constructs_refuse_by_name() {
             "assert property (@(posedge clk) req #=# grant);",
             "#=# followed-by",
         ),
+        // Abort / strength / ranged landed 2026-12-27;
+        // IEEE-illegal and malformed forms refuse.
+        ("assert property (@(posedge clk) s_always req);", "s_always without a bounded range"),
         (
-            "assert property (@(posedge clk) always [1:3] req);",
-            "always [m:n] ranged always",
-        ),
-        (
-            "assert property (@(posedge clk) s_always [1:3] req);",
-            "s_always",
-        ),
-        ("assert property (@(posedge clk) s_always req);", "s_always"),
-        (
-            "assert property (@(posedge clk) eventually [1:3] req);",
-            "weak eventually",
+            "assert property (@(posedge clk) s_always [1:$] req);",
+            "s_always [m:$] unbounded strong always",
         ),
         (
             "assert property (@(posedge clk) eventually req);",
-            "weak eventually",
+            "eventually without a range",
         ),
         (
-            "assert property (@(posedge clk) s_eventually [1:3] req);",
-            "s_eventually [m:n] ranged eventually",
+            "assert property (@(posedge clk) eventually [1:$] req);",
+            "eventually [m:$] unbounded weak eventually",
+        ),
+        (
+            "assert property (@(posedge clk) always [3:1] req);",
+            "bad always range bounds",
+        ),
+        (
+            "assert property (@(posedge clk) always [2] req);",
+            "always [m] single-bound range",
         ),
         // Cheap property operators landed 2026-12-27;
         // their malformed forms refuse by name.
@@ -258,32 +260,20 @@ fn sva_missing_constructs_refuse_by_name() {
             "else outside a property if",
         ),
         (
-            "assert property (@(posedge clk) accept_on (reset) req);",
-            "accept_on abort",
+            "assert property (@(posedge clk) accept_on (reset));",
+            "expected predicate",
         ),
         (
-            "assert property (@(posedge clk) reject_on (reset) req);",
-            "reject_on abort",
-        ),
-        (
-            "assert property (@(posedge clk) sync_accept_on (reset) req);",
-            "sync_accept_on abort",
-        ),
-        (
-            "assert property (@(posedge clk) sync_reject_on (reset) req);",
-            "sync_reject_on abort",
+            "assert property (@(posedge clk) eventually [1:2:3] req);",
+            "trailing tokens in eventually",
         ),
         (
             "assert property (@(posedge clk) req |-> disable iff (reset) grant);",
             "nested disable iff",
         ),
         (
-            "assert property (@(posedge clk) strong(req));",
-            "strong(sequence)",
-        ),
-        (
-            "assert property (@(posedge clk) weak(req));",
-            "weak(sequence)",
+            "assert property (@(posedge clk) s_always [-1:2] req);",
+            "bad s_always range bounds",
         ),
         (
             "assert property (@(posedge clk) local req);",
@@ -484,6 +474,18 @@ fn sva_supported_near_misses_still_parse() {
         "assert property (@(posedge clk) s_nexttime [2] req);",
         "assert property (@(posedge clk) busy until_with done);",
         "assert property (@(posedge clk) busy s_until_with done);",
+        "assert property (@(posedge clk) accept_on (reset) req ##1 grant);",
+        "assert property (@(posedge clk) reject_on (reset) req ##1 grant);",
+        "assert property (@(posedge clk) sync_accept_on (reset) req);",
+        "assert property (@(posedge clk) sync_reject_on (reset) req);",
+        "assert property (@(posedge clk) strong(req ##1 grant));",
+        "assert property (@(posedge clk) weak(req[->2]));",
+        "assert property (@(posedge clk) always [1:3] req);",
+        "assert property (@(posedge clk) s_always [1:3] req);",
+        "assert property (@(posedge clk) always [1:$] req);",
+        "assert property (@(posedge clk) eventually [1:3] req);",
+        "assert property (@(posedge clk) s_eventually [1:3] req);",
+        "assert property (@(posedge clk) s_eventually [1:$] req);",
         "restrict property (@(posedge clk) req |-> grant);",
         "cover sequence (@(posedge clk) req ##1 grant) $display(\"hit\");",
         "assert (req || grant) $info(\"ok\") else $error(\"bad\");",

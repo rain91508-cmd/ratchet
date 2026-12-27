@@ -566,7 +566,7 @@ fn g3_sva_dsl_refusals() {
         ("census(a,b); assert property (@(posedge clk) a[=0] |-> b);", "count"),
         ("census(a,b); assert property (@(negedge clk) a |-> b);", "posedge clk"),
         ("census(a); assert property (@(posedge clk) unknown_leaf);", "unknown_leaf"),
-        ("census(a,b); assert property (@(posedge clk) strong(a));", "strong"),
+        ("census(a,b); assert property (@(posedge clk) s_always [1:$] a);", "s_always"),
     ] {
         let err = ratchet_derive::expand_sva(src.parse().unwrap())
             .expect_err("must refuse");

@@ -304,6 +304,51 @@ let ops = ratchet::sva! {
 };
 ```
 
+Abort, strength, and ranged operators: `accept_on (c) p`
+/ `reject_on (c) p` / `sync_accept_on (c) p` /
+`sync_reject_on (c) p` abort with a pass (accept) or fail
+(reject) verdict if the boolean condition `c` holds at
+any cycle from the attempt start through `p`'s deciding
+cycle inclusive — abort wins at the deciding cycle, and
+after the decision it does not retroactively change the
+verdict (checked under Verilator). Async vs sync differ
+only between ticks, which the cycle-row model does not
+carry (named boundary): both evaluate `c` on cycle rows
+in evaluator/SMT/monitor, native SVA spells the distinct
+forms. `strong(seq)` / `weak(seq)`: the sequence must
+match; a decided no-match fails both, unmatched at trace
+end strong fails and weak passes. Ranged `always [m:n] p`
+(weak) / `s_always [m:n] p` (strong: the n-th tick must
+exist), `always [m:$] p`, `eventually [m:n] p` (weak:
+passes if time ends first) / `s_eventually [m:n] p` /
+`s_eventually [m:$] p`; IEEE-illegal `s_always [m:$]` and
+`eventually [m:$]`, bare `s_always p` / `eventually p`,
+and empty ranges refuse by name. Combinators:
+`accept_on(c, p)` family, `strong_seq(seq)`,
+`weak_seq(seq)`, `ranged_always(m, n, strong, p)` /
+`ranged_eventually(m, n, strong, p)` (`n = -1` spells
+`[m:$]`, `strong` is 0/1). Bounded forms are exact on
+evaluator/SMT/monitor/native (weak/strong agree inside
+the unroll); unbounded ranged, liveness abort bodies,
+and `strong`/`weak` over a liveness sequence refuse
+SMT/monitor by name (native/evaluator routes). Native
+boundaries, named: Verilator 5.055 rejects `strong(...)`
+and `eventually [..]` / `s_eventually [..]` (checked), so
+those native texts are for external formal tools; abort
+or strong/weak over a deciding-cycle expansion body
+refuses native by name (monitor/SMT/evaluator exact).
+
+```rust
+let abort_ranged = ratchet::sva! {
+    census(reset, req, grant, busy);
+    a1: assert property (@(posedge clk) accept_on (reset) req ##1 grant);
+    a2: assert property (@(posedge clk) sync_reject_on (reset) busy);
+    a3: assert property (@(posedge clk) weak(req ##1 grant));
+    a4: assert property (@(posedge clk) s_always [1:3] grant);
+    a5: assert property (@(posedge clk) eventually [0:4] grant);
+};
+```
+
 Statement forms: `restrict property` (formal-only
 directive: ignored in simulation evaluation — never a
 violation, no action block — and a legality constraint
@@ -477,11 +522,9 @@ control `@(seq)`; sequence operators — `[*+]` (not IEEE;
 use `[*]`/`[+]`), `.matched`/`.ended`,
 constant-expression/parameter delay and repetition
 bounds (integer literals only); property operators —
-followed-by `#-#`/`#=#`, ranged `always [m:n]`/
-`s_eventually [m:n]`, weak `eventually`, `s_always`,
-abort family `accept_on`/`reject_on`/`sync_*`,
-`strong(seq)`/`weak(seq)`, nested `disable iff` in the
-sva! surface;
+followed-by `#-#`/`#=#`, IEEE-illegal `s_always [m:$]` /
+`eventually [m:$]`, bare `s_always p` / `eventually p`,
+nested `disable iff` in the sva! surface;
 system functions — `$past(expr, n, enable, clock)`
 arguments, sampled-value clock arguments, `$sampled`,
 `$global_clock`, `$inferred_clock`/`$inferred_disable`,
@@ -534,7 +577,7 @@ byte-identical prefix; Verilator-differential).
 ## Full LTL (liveness)
 
 `s_eventually p` (F), `always p` (G, nestable; SVA
-`s_always` is bounded-range only and refuses by name),
+`s_always` is bounded-range only, `s_always [m:n] p`),
 `a s_until b` (strong U), `a until b` (weak W), unrestricted
 nesting — `always s_eventually grant` is fairness.
 
