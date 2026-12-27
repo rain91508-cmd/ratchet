@@ -1626,6 +1626,13 @@ impl Campaign {
         group: &mut crate::coverage::Covergroup,
         max_cycles: usize,
     ) -> Res<crate::coverage::CoverReport> {
+        if !group.enabled() {
+            // Collection off: no targeting or sampling
+            // overhead; plain campaign for the same cycles,
+            // counts untouched.
+            self.run(max_cycles)?;
+            return Ok(group.report());
+        }
         group.validate(&self.ts)?;
         for _ in 0..max_cycles {
             let targets = group.uncovered_targets(&self.ts)?;

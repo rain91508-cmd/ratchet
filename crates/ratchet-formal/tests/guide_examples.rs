@@ -144,6 +144,26 @@ fn guide_crg_and_coverage_examples() {
     row.insert("count".to_string(), 2u128);
     row.insert("enq_called".to_string(), 1u128);
     g.sample(&row).expect("sample");
+    // Runtime collection switch + JSON export (guide text).
+    g.set_enabled(false);
+    g.sample(&row).expect("disabled sample is a no-op");
+    assert_eq!(g.report().samples, 1);
+    g.set_enabled(true);
+    let json = g.export_json();
+    assert!(json.contains("\"schema\":\"ratchet.coverage/1\""));
+    assert!(json.contains("\"count\":1"));
+    let path = std::env::temp_dir().join(format!(
+        "ratchet-guide-coverage-{}.json",
+        std::process::id()
+    ));
+    g.export_json_to(&path).expect("export json");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), json);
+    let _ = std::fs::remove_file(&path);
+    // Consolidating the same run twice doubles counts.
+    let merged = ratchet_formal::coverage::merge_coverage_json(&[&json, &json])
+        .expect("merge runs");
+    assert!(merged.contains("\"samples\":2"));
+    assert!(merged.contains("\"id\":\"bypass_cg/count_cp/cnt_2\""));
 }
 
 #[test]
