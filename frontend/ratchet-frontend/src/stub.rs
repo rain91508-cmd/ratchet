@@ -4568,7 +4568,7 @@ fn struct_binop_wrappers_source(model: &Model, cg: &CodegenOutput) -> String {
 /// a body is excluded only where the corresponding patch
 /// function provably replaces it (mirroring its
 /// conditions); everything else is hashed in full.
-const STUB_SIGNATURE_VERSION: u64 = 18;
+const STUB_SIGNATURE_VERSION: u64 = 19;
 
 #[derive(Serialize, Deserialize)]
 struct StubRecord {
@@ -6166,7 +6166,24 @@ const SPLIT_CHUNK_TARGET: usize = 128 * 1024;
 /// a shim edit then recompiled ~300 KB layout/wrap chunks
 /// that referenced the edited module in only a few items).
 const SPLIT_CHUNK_SMALL_TARGET: usize = 16 * 1024;
-const SPLIT_RENDER_CACHE_VERSION: u64 = 12;
+/// Layout fields are cheap const exprs: packing their small
+/// signature groups into 16 KB bins made 66 tiny crates on
+/// Nova (rustc startup + metadata per crate dominated their
+/// clean-build cost). 64 KB bins nearly halve the count; a
+/// shim/signature edit recompiles one somewhat larger chunk,
+/// still well under a second with incremental reuse.
+const LAYOUTS_CHUNK_SMALL_TARGET: usize = 64 * 1024;
+/// Wrap items that instantiate a generic shim/constructor
+/// (`__cl_plaincall_*`, `__cl_cl_new_*`) cost orders of
+/// magnitude more rustc time than their byte size suggests
+/// (Nova: a 16 KB wrap bin holding O3Core::build plus eight
+/// cl_new wrappers took 29 s, the clean-build tail, while
+/// every other crate finished by ~76 s). Weight them so a
+/// chunk holds at most a couple, letting cargo compile the
+/// instantiations in parallel and start each when its own
+/// deps are ready instead of after the whole bin's deps.
+const WRAP_EXPENSIVE_ITEM_WEIGHT: usize = 64 * 1024;
+const SPLIT_RENDER_CACHE_VERSION: u64 = 13;
 
 /// Split generated source into top-level items. Generated
 /// wrap text is fn items with attributes; the lexer handles
@@ -6290,13 +6307,14 @@ fn split_top_level_items(text: &str) -> Vec<String> {
 fn pack_signature_groups<T>(
     groups: std::collections::BTreeMap<String, Vec<T>>,
     size: impl Fn(&T) -> usize,
+    small_target: usize,
 ) -> Vec<Vec<T>> {
     let mut chunks: Vec<Vec<T>> = Vec::new();
     let mut bin: Vec<T> = Vec::new();
     let mut bin_bytes = 0usize;
     for (_sig, items) in groups {
         let total: usize = items.iter().map(&size).sum();
-        if total >= SPLIT_CHUNK_SMALL_TARGET {
+        if total >= small_target {
             let mut cur: Vec<T> = Vec::new();
             let mut cur_bytes = 0usize;
             for it in items {
@@ -6312,7 +6330,7 @@ fn pack_signature_groups<T>(
                 chunks.push(cur);
             }
         } else {
-            if !bin.is_empty() && bin_bytes + total > SPLIT_CHUNK_SMALL_TARGET {
+            if !bin.is_empty() && bin_bytes + total > small_target {
                 chunks.push(std::mem::take(&mut bin));
                 bin_bytes = 0;
             }
@@ -7080,7 +7098,11 @@ fn emit_split_crates(
         for (i, f) in layouts.fields.iter().enumerate() {
             by_sig.entry(ref_signature(&ctx, &f.expr)).or_default().push(i);
         }
-        let ranges = pack_signature_groups(by_sig, |&i| layouts.fields[i].expr.len() + 16);
+        let ranges = pack_signature_groups(
+            by_sig,
+            |&i| layouts.fields[i].expr.len() + 16,
+            LAYOUTS_CHUNK_SMALL_TARGET,
+        );
         let mut assembly_deps: std::collections::BTreeSet<String> = Default::default();
         assembly_deps.insert(IFACE_CRATE.to_string());
         let mut assembly = format!("{header}use {IFACE_CRATE}::Layouts;\n");
@@ -7246,9 +7268,20 @@ fn emit_split_crates(
         for it in fn_items {
             by_sig.entry(ref_signature(&ctx, &it)).or_default().push(it);
         }
-        for (ci, items) in pack_signature_groups(by_sig, |it| it.len())
-            .into_iter()
-            .enumerate()
+        for (ci, items) in pack_signature_groups(
+            by_sig,
+            |it| {
+                it.len()
+                    + if it.contains("__cl_plaincall_") || it.contains("__cl_cl_new_") {
+                        WRAP_EXPENSIVE_ITEM_WEIGHT
+                    } else {
+                        0
+                    }
+            },
+            SPLIT_CHUNK_SMALL_TARGET,
+        )
+        .into_iter()
+        .enumerate()
         {
             chunks.push((format!("{WRAP_CRATE}_{ci}"), items.concat(), has_base));
         }
@@ -7675,6 +7708,40 @@ ratchet = {{ path = "{}" }}
         for (n, _) in &split_crates {
             deps.push_str(&format!("{n} = {{ path = \"crates/{n}\" }}\n"));
         }
+        // Per-package incremental overrides: writing
+        // incremental artifacts for ~250 generated crates
+        // costs ~20% of a clean build (Nova 90s -> 73s with
+        // incremental off everywhere), but incremental reuse
+        // is what makes a shim edit cheap (the plaincall
+        // crate's generic instantiation is ~30s cold, ~4s
+        // incremental). Keep incremental only where reuse
+        // pays: wrap crates holding plaincall/cl_new generic
+        // instantiations, and large module crates whose own
+        // recompile is expensive. Everything else (decl,
+        // layouts, small modules, cheap wraps) builds
+        // without incremental artifacts.
+        let mut overrides = String::new();
+        if std::env::var_os("RATCHET_FRONTEND_NO_PROFILE_OVERRIDES").is_none() {
+            for (n, _) in &split_crates {
+                let lib = out_dir.join("crates").join(n).join("src/lib.rs");
+                let keep = if n.contains("_wrap") {
+                    std::fs::read_to_string(&lib)
+                        .map(|t| {
+                            t.contains("__cl_plaincall_") || t.contains("__cl_cl_new_")
+                        })
+                        .unwrap_or(true)
+                } else {
+                    std::fs::metadata(&lib)
+                        .map(|md| md.len() > 256 * 1024)
+                        .unwrap_or(true)
+                };
+                if !keep {
+                    overrides.push_str(&format!(
+                        "\n[profile.dev.package.{n}]\nincremental = false\n"
+                    ));
+                }
+            }
+        }
         format!(
             r#"[package]
 name = "retire_m0"
@@ -7689,17 +7756,21 @@ path = "src/lib.rs"
 # compiles modules in parallel and a shim-body edit only
 # recompiles its module crate plus dependents. No DWARF in
 # the fast path; override with CARGO_PROFILE_DEV_DEBUG.
+# Per-package incremental=false overrides below keep clean
+# builds fast while wrap/large crates retain incremental
+# reuse for shim edits.
 [workspace]
 members = [{}]
 resolver = "2"
 
 [profile.dev]
 debug = false
-
+{}
 [dependencies]
 ratchet = {{ path = "{}" }}
 {}{}{}"#,
             members.join(", "),
+            overrides,
             ratchet_path.display(),
             stdlib_dep,
             abi_dep,
