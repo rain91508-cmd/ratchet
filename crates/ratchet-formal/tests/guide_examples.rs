@@ -54,6 +54,21 @@ fn guide_tail_examples() {
 }
 
 #[test]
+fn guide_property_ops_examples() {
+    let ops = ratchet::sva! {
+        census(req, grant, busy, done, mode);
+        p1: assert property (@(posedge clk) req implies grant);
+        p2: assert property (@(posedge clk) if (req) ##[1:4] grant else not busy);
+        p3: assert property (@(posedge clk) case (mode) 1: grant; 2, 3: busy; default: not req; endcase);
+        p4: assert property (@(posedge clk) busy until_with done);
+        p5: assert property (@(posedge clk) req |-> nexttime [2] grant);
+        p6: assert property (@(posedge clk) req and busy or done iff grant);
+    };
+    assert_eq!(ops.len(), 6);
+    assert!(ops[3].prop.is_liveness(), "until_with is liveness");
+}
+
+#[test]
 fn guide_crg_and_coverage_examples() {
     if !solver_gate("guide_crg_and_coverage_examples") {
         return;

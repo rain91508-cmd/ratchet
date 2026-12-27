@@ -10205,22 +10205,11 @@ impl SvaParser {
             return None;
         }
         let construct = match name {
-            "not" => "not property operator (use !p)".to_string(),
-            "and" => "sequence/property `and` operator (use && over boolean operands; sequence match-end `and` is outside)".to_string(),
-            "or" => "sequence/property `or` operator (use || over boolean operands; sequence match-end `or` is outside)".to_string(),
-            "implies" => "property `implies` operator (use -> over boolean operands, or |->)".to_string(),
-            "iff" => "property `iff` operator (use (a -> b) && (b -> a))".to_string(),
-            "until_with" => "until_with operator (use until / s_until)".to_string(),
-            "s_until_with" => "s_until_with operator (use s_until / until)".to_string(),
-            "nexttime" => "nexttime operator (use ##1)".to_string(),
-            "s_nexttime" => "s_nexttime operator (use ##n; strong form via s_eventually)".to_string(),
             "eventually" => "weak eventually operator (use s_eventually, or bounded ##[m:n])".to_string(),
             "accept_on" => "accept_on abort operator".to_string(),
             "reject_on" => "reject_on abort operator".to_string(),
             "sync_accept_on" => "sync_accept_on abort operator".to_string(),
             "sync_reject_on" => "sync_reject_on abort operator".to_string(),
-            "if" => "property if-else (use (c -> p) && (!c -> q))".to_string(),
-            "case" => "property case (use implication chains)".to_string(),
             "disable" => "nested disable iff (only at the property_spec start, after @(posedge clk))".to_string(),
             "strong" => "strong(sequence) (bounded forms are strong at match end; unbounded spells s_eventually / [->n])".to_string(),
             "weak" => "weak(sequence) (bounded forms spell ##[m:n] / [*n])".to_string(),
@@ -10244,6 +10233,7 @@ impl SvaParser {
             "checker" => "checker declaration".to_string(),
             "default" => "default clocking / default disable iff declaration (clock is explicit @(posedge clk))".to_string(),
             "bind" => "bind directive in sva! (bind is native-emission output only)".to_string(),
+            "else" => "else outside a property if (action blocks are outside; property if spells if (c) p else q)".to_string(),
             "endproperty" | "endsequence" | "endchecker" | "endclocking"
             | "endcase" => {
                 format!("{name} declaration terminator here (unmatched or missing `;`)")
@@ -10363,6 +10353,12 @@ impl SvaParser {
     /// refuses by name instead of surfacing as generic
     /// trailing tokens at the statement level.
     fn check_infix_refusal(&self) -> syn::Result<()> {
+        // else/endcase are consumed by the enclosing
+        // property if/case parser, not refused here;
+        // stray ones refuse at statement trailing check.
+        if self.peek_ident("else") || self.peek_ident("endcase") {
+            return Ok(());
+        }
         match self.construct_refusal() {
             Some(e) => Err(e),
             None => Ok(()),
@@ -10448,44 +10444,52 @@ impl SvaParser {
     // Full LTL (2026-12-25): `busy s_until done`,
     // `busy until done` (weak), prefix `s_eventually p`
     // and `always p` (unbounded G) in unary().
-    fn prop(&mut self) -> syn::Result<TokenStream2> {
-        let mut lhs = self.seq_expr()?;
-        // SVA breadth infix: intersect / throughout / within.
-        loop {
-            let ctor = if self.eat_ident("intersect") {
-                "Intersect"
-            } else if self.eat_ident("throughout") {
-                "Throughout"
-            } else if self.eat_ident("within") {
-                "Within"
-            } else {
-                break;
-            };
-            let rhs = self.seq_expr()?;
-            let ctor = syn::Ident::new(ctor, proc_macro2::Span::call_site());
-            lhs = quote!(::ratchet_formal::prop::Prop::#ctor(
-                Box::new(#lhs),
-                Box::new(#rhs)
-            ));
+    /// Is the peeked ident the named property operator?
+    /// A census/sequence/spec name shadows the operator
+    /// when it cannot be one here (a leaf named `not`
+    /// before `|->` is a leaf; `not req` is negation).
+    fn peek_operator(&self, name: &str) -> bool {
+        if !self.peek_ident(name) {
+            return false;
         }
-        if self.peek_ident("s_until") || self.peek_ident("until") {
-            let strong = self.eat_ident("s_until");
-            if !strong {
-                self.expect_ident("until")?;
+        if !self.bound_name(name) {
+            return true;
+        }
+        // Bound name: operator only if an operand follows
+        // (for if/case, the parenthesized condition /
+        // scrutinee group).
+        match self.toks.get(self.pos + 1) {
+            Some(proc_macro2::TokenTree::Ident(_))
+            | Some(proc_macro2::TokenTree::Literal(_)) => {
+                !matches!(name, "if" | "case")
             }
-            let rhs = self.prop()?;
-            return Ok(if strong {
-                quote!(::ratchet_formal::prop::Prop::StrongUntil(
-                    Box::new(#lhs),
-                    Box::new(#rhs)
-                ))
-            } else {
-                quote!(::ratchet_formal::prop::Prop::WeakUntil(
-                    Box::new(#lhs),
-                    Box::new(#rhs)
-                ))
-            });
+            Some(proc_macro2::TokenTree::Group(g)) => {
+                g.delimiter() == proc_macro2::Delimiter::Parenthesis
+            }
+            Some(proc_macro2::TokenTree::Punct(punct)) => {
+                matches!(punct.as_char(), '!' | '$' | '#')
+                    && !matches!(name, "if" | "case")
+            }
+            _ => false,
         }
+    }
+    fn eat_operator(&mut self, name: &str) -> bool {
+        if self.peek_operator(name) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Property precedence (2026-12-27 cheap property
+    // ops): not/nexttime/if/case prefix > until family
+    // > and > or > implies/iff > |->/|=>. `and` binds
+    // tighter than `implies` (checked under Verilator:
+    // `a implies b and c` with a=0,c=0 hits, so it is
+    // `a implies (b and c)`).
+    fn prop(&mut self) -> syn::Result<TokenStream2> {
+        let lhs = self.prop_implies()?;
         // |-> / |=> : '|' '-' '>' or '|' '=' '>'
         if self.peek_punct('|') {
             let save = self.pos;
@@ -10509,6 +10513,312 @@ impl SvaParser {
         }
         self.check_infix_refusal()?;
         Ok(lhs)
+    }
+
+    fn prop_or(&mut self) -> syn::Result<TokenStream2> {
+        let mut lhs = self.prop_and()?;
+        while self.eat_operator("or") {
+            let rhs = self.prop_and()?;
+            lhs = quote!(::ratchet_formal::prop::Prop::Or(vec![#lhs, #rhs]));
+        }
+        Ok(lhs)
+    }
+
+    fn prop_and(&mut self) -> syn::Result<TokenStream2> {
+        let mut lhs = self.prop_until()?;
+        while self.eat_operator("and") {
+            let rhs = self.prop_until()?;
+            lhs = quote!(::ratchet_formal::prop::Prop::And(vec![#lhs, #rhs]));
+        }
+        Ok(lhs)
+    }
+
+    fn prop_implies(&mut self) -> syn::Result<TokenStream2> {
+        let mut lhs = self.prop_or()?;
+        loop {
+            let ctor = if self.eat_operator("implies") {
+                "Implies"
+            } else if self.eat_operator("iff") {
+                "Iff"
+            } else {
+                break;
+            };
+            let rhs = self.prop_or()?;
+            let ctor = syn::Ident::new(ctor, proc_macro2::Span::call_site());
+            lhs = quote!(::ratchet_formal::prop::Prop::#ctor(
+                Box::new(#lhs),
+                Box::new(#rhs)
+            ));
+        }
+        Ok(lhs)
+    }
+
+    fn prop_until(&mut self) -> syn::Result<TokenStream2> {
+        let lhs = self.seq_breadth()?;
+        let ctor = if self.eat_operator("s_until_with") {
+            Some("StrongUntilWith")
+        } else if self.eat_operator("until_with") {
+            Some("UntilWith")
+        } else if self.eat_operator("s_until") {
+            Some("StrongUntil")
+        } else if self.eat_operator("until") {
+            Some("WeakUntil")
+        } else {
+            None
+        };
+        match ctor {
+            Some(ctor) => {
+                let rhs = self.prop_until()?;
+                let ctor =
+                    syn::Ident::new(ctor, proc_macro2::Span::call_site());
+                Ok(quote!(::ratchet_formal::prop::Prop::#ctor(
+                    Box::new(#lhs),
+                    Box::new(#rhs)
+                )))
+            }
+            None => Ok(lhs),
+        }
+    }
+
+    fn seq_breadth(&mut self) -> syn::Result<TokenStream2> {
+        let mut lhs = self.seq_expr()?;
+        // SVA breadth infix: intersect / throughout / within.
+        loop {
+            let ctor = if self.eat_ident("intersect") {
+                "Intersect"
+            } else if self.eat_ident("throughout") {
+                "Throughout"
+            } else if self.eat_ident("within") {
+                "Within"
+            } else {
+                break;
+            };
+            let rhs = self.seq_expr()?;
+            let ctor = syn::Ident::new(ctor, proc_macro2::Span::call_site());
+            lhs = quote!(::ratchet_formal::prop::Prop::#ctor(
+                Box::new(#lhs),
+                Box::new(#rhs)
+            ));
+        }
+        Ok(lhs)
+    }
+
+    /// Validate + render a property-case scrutinee/item
+    /// arithmetic expression: census roots, no division
+    /// (named refusal), in-block value specs expanded.
+    fn case_expr_text(
+        &self,
+        toks: &[proc_macro2::TokenTree],
+    ) -> syn::Result<String> {
+        if toks.is_empty() {
+            return Err(self.refused(
+                "property case with an empty scrutinee/item expression",
+            ));
+        }
+        self.check_arith_tokens(toks)?;
+        if toks.iter().any(|t| {
+            matches!(t, proc_macro2::TokenTree::Punct(punct)
+                if matches!(punct.as_char(), '/' | '%'))
+        }) {
+            return Err(self.refused(
+                "division/remainder in property case expression/item (guarded division has no case spelling)",
+            ));
+        }
+        if !self.census.is_empty() {
+            let mut prev_dot = false;
+            let mut prev_as = false;
+            for t in toks {
+                match t {
+                    proc_macro2::TokenTree::Ident(id) => {
+                        let name = id.to_string();
+                        if !prev_dot
+                            && !prev_as
+                            && name != "as"
+                            && name != "true"
+                            && name != "false"
+                            && !self.specs.contains_key(&name)
+                            && !self.census.contains(&name)
+                        {
+                            return Err(self.err(format!(
+                                "sva!: leaf `{name}` is not in the declared census ({}) — unknown leaf",
+                                self.census.join(", ")
+                            )));
+                        }
+                        prev_as = name == "as";
+                        prev_dot = false;
+                    }
+                    proc_macro2::TokenTree::Punct(punct) => {
+                        prev_dot = punct.as_char() == '.';
+                        prev_as = false;
+                    }
+                    _ => {
+                        prev_dot = false;
+                        prev_as = false;
+                    }
+                }
+            }
+        }
+        let mut stack = self.spec_stack.clone();
+        let expanded = self.expand_spec_tokens(toks, &mut stack)?;
+        let text: TokenStream2 = expanded.into_iter().collect();
+        Ok(text.to_string())
+    }
+
+    /// `if (c) p [else q]` / `case (e) v: p; default: q;
+    /// endcase` prefix property (unary() entry).
+    fn prop_if_case(&mut self) -> syn::Result<TokenStream2> {
+        if self.eat_operator("if") {
+            let mut cond = self.group()?;
+            // Temporal condition refuses by name at macro
+            // time (the condition must be boolean).
+            let temporal = cond.toks.iter().any(|t| match t {
+                proc_macro2::TokenTree::Punct(punct) => {
+                    punct.as_char() == '#'
+                }
+                proc_macro2::TokenTree::Ident(id) => matches!(
+                    id.to_string().as_str(),
+                    "s_eventually" | "always" | "until" | "s_until"
+                        | "until_with" | "s_until_with" | "nexttime"
+                        | "s_nexttime" | "intersect" | "throughout"
+                        | "within"
+                ),
+                _ => false,
+            });
+            if temporal {
+                return Err(self.refused(
+                    "property if with a temporal condition (condition must be a boolean expression)",
+                ));
+            }
+            cond.census = self.census.clone();
+            cond.sequences = self.sequences.clone();
+            cond.specs = self.specs.clone();
+            cond.spec_stack = self.spec_stack.clone();
+            let cond = cond.prop()?;
+            let then = self.prop()?;
+            let els = if self.eat_ident("else") {
+                let q = self.prop()?;
+                quote!(Some(Box::new(#q)))
+            } else {
+                quote!(None)
+            };
+            return Ok(quote!(::ratchet_formal::prop::Prop::If(
+                Box::new(#cond),
+                Box::new(#then),
+                #els
+            )));
+        }
+        // case (e) items endcase; caller checked peek.
+        self.expect_ident("case")?;
+        let scrutinee = self.group()?;
+        let scrutinee_text = self.case_expr_text(&scrutinee.toks)?;
+        let mut items: Vec<TokenStream2> = Vec::new();
+        let mut default: Option<TokenStream2> = None;
+        loop {
+            if self.eat_ident("endcase") {
+                break;
+            }
+            if self.peek().is_none() {
+                return Err(self.refused(
+                    "property case without endcase",
+                ));
+            }
+            if self.eat_ident("default") {
+                if default.is_some() {
+                    return Err(self.refused(
+                        "property case with two default items",
+                    ));
+                }
+                self.expect_punct(':')?;
+                let branch = self.prop()?;
+                default = Some(branch);
+                if !self.eat_punct(';') && !self.peek_ident("endcase") {
+                    return Err(self.refused(
+                        "property case item without a terminating `;`",
+                    ));
+                }
+                continue;
+            }
+            // Item values up to the top-level ':'.
+            let mut item_toks: Vec<proc_macro2::TokenTree> = Vec::new();
+            loop {
+                match self.peek() {
+                    Some(proc_macro2::TokenTree::Punct(punct))
+                        if punct.as_char() == ':' =>
+                    {
+                        self.pos += 1;
+                        break;
+                    }
+                    Some(proc_macro2::TokenTree::Punct(punct))
+                        if punct.as_char() == ';' =>
+                    {
+                        return Err(self.refused(
+                            "property case item without a `:` before its property",
+                        ));
+                    }
+                    Some(_) => {
+                        item_toks.push(self.next().unwrap());
+                    }
+                    None => {
+                        return Err(self.refused(
+                            "property case without endcase",
+                        ));
+                    }
+                }
+            }
+            // Split values on top-level commas.
+            let mut values: Vec<Vec<proc_macro2::TokenTree>> = Vec::new();
+            let mut cur: Vec<proc_macro2::TokenTree> = Vec::new();
+            for t in item_toks {
+                if matches!(&t, proc_macro2::TokenTree::Punct(punct)
+                    if punct.as_char() == ',')
+                {
+                    values.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(t);
+                }
+            }
+            values.push(cur);
+            let mut value_exprs: Vec<TokenStream2> = Vec::new();
+            for v in &values {
+                let text = self.case_expr_text(v)?;
+                value_exprs.push(quote!({
+                    match ::ratchet_formal::prop::parse_case_expr_str(#text) {
+                        Ok(e) => e,
+                        Err(e) => panic!(
+                            "sva! property case item refused: {e}"
+                        ),
+                    }
+                }));
+            }
+            let branch = self.prop()?;
+            if !self.eat_punct(';') && !self.peek_ident("endcase") {
+                return Err(self.refused(
+                    "property case item without a terminating `;`",
+                ));
+            }
+            items.push(quote!((vec![#(#value_exprs),*], #branch)));
+        }
+        if items.is_empty() && default.is_none() {
+            return Err(self.refused(
+                "property case with no items and no default",
+            ));
+        }
+        let default = match default {
+            Some(q) => quote!(Some(Box::new(#q))),
+            None => quote!(None),
+        };
+        Ok(quote!(::ratchet_formal::prop::Prop::Case(
+            match ::ratchet_formal::prop::parse_case_expr_str(
+                #scrutinee_text
+            ) {
+                Ok(e) => e,
+                Err(e) => panic!(
+                    "sva! property case scrutinee refused: {e}"
+                ),
+            },
+            vec![#(#items),*],
+            #default
+        )))
     }
 
     // seq := bool (##n bool | ##[m:n] bool)*
@@ -10688,6 +10998,62 @@ impl SvaParser {
             return Ok(quote!(
                 ::ratchet_formal::prop::Prop::StrongAlways(Box::new(#inner))
             ));
+        }
+        // Cheap property operators (2026-12-27): prefix
+        // not / nexttime / s_nexttime / if / case. The
+        // operand is a sequence expression, so
+        // `not a ##1 b and c` is `(not (a ##1 b)) and c`.
+        if self.eat_operator("not") {
+            let inner = self.seq_expr()?;
+            return Ok(quote!(
+                ::ratchet_formal::prop::Prop::Not(Box::new(#inner))
+            ));
+        }
+        if self.peek_operator("nexttime")
+            || self.peek_operator("s_nexttime")
+        {
+            let strong = self.eat_operator("s_nexttime");
+            if !strong {
+                self.expect_ident("nexttime")?;
+            }
+            let n = if matches!(self.peek(), Some(proc_macro2::TokenTree::Group(g))
+                if g.delimiter() == proc_macro2::Delimiter::Bracket)
+            {
+                let mut sub = match self.next() {
+                    Some(proc_macro2::TokenTree::Group(g)) => SvaParser {
+                        toks: g.stream().into_iter().collect(),
+                        pos: 0,
+                        census: self.census.clone(),
+                        sequences: self.sequences.clone(),
+                        specs: self.specs.clone(),
+                        spec_stack: self.spec_stack.clone(),
+                    },
+                    _ => unreachable!(),
+                };
+                let n = sub.int_lit()?;
+                if sub.peek().is_some() {
+                    return Err(sub.trailing_refusal("nexttime [n]"));
+                }
+                if n < 0 {
+                    return Err(self.err(format!(
+                        "sva!: negative nexttime tick count {n} (named refusal)"
+                    )));
+                }
+                n as u32
+            } else {
+                1
+            };
+            let inner = self.seq_expr()?;
+            return Ok(quote!(
+                ::ratchet_formal::prop::Prop::NextTime(
+                    #n,
+                    #strong,
+                    Box::new(#inner)
+                )
+            ));
+        }
+        if self.peek_operator("if") || self.peek_operator("case") {
+            return self.prop_if_case();
         }
         if self.eat_ident("first_match") {
             let mut sub = self.group()?;
@@ -11380,10 +11746,44 @@ impl SvaParser {
         }
         let mut i = self.pos;
         let mut has_arith = false;
+        // Infix property operators end an arithmetic
+        // predicate: `count + 1 == 2 and req` collects
+        // only the comparison. A bound leaf named like
+        // an operator in operand position (previous
+        // token an operator) does not end it.
+        let infix_boundary = |toks: &[proc_macro2::TokenTree],
+                              i: usize,
+                              pos: usize|
+         -> bool {
+            if i == pos {
+                return false;
+            }
+            let name = match &toks[i] {
+                proc_macro2::TokenTree::Ident(id) => id.to_string(),
+                _ => return false,
+            };
+            if !matches!(
+                name.as_str(),
+                "and" | "or" | "implies" | "iff" | "until" | "s_until"
+                    | "until_with" | "s_until_with" | "intersect"
+                    | "throughout" | "within" | "else" | "endcase"
+            ) {
+                return false;
+            }
+            matches!(
+                &toks[i - 1],
+                proc_macro2::TokenTree::Ident(_)
+                    | proc_macro2::TokenTree::Literal(_)
+                    | proc_macro2::TokenTree::Group(_)
+            )
+        };
         let mut has_div = false;
         let mut cmp_nonlit = false;
         let mut bool_boundary: Option<usize> = None;
         while i < self.toks.len() {
+            if infix_boundary(&self.toks, i, self.pos) {
+                break;
+            }
             match &self.toks[i] {
                 proc_macro2::TokenTree::Group(g) => {
                     if g.delimiter() == proc_macro2::Delimiter::Bracket {

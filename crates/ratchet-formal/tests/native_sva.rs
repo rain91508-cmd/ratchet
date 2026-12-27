@@ -372,6 +372,38 @@ fn native_sva_monitor_differential() {
             ],
         },
         Case {
+            // Property implies: a=1,b=0 at attempt 0
+            // fails same cycle; a=0 passes vacuously.
+            named: named(
+                PropKind::Assert,
+                "implies_check",
+                Prop::implies(leaf("a"), leaf("b")),
+            ),
+            rows: vec![
+                [1, 0, 0, 0],
+                [0, 0, 0, 0],
+                [1, 1, 0, 0],
+                [0, 1, 0, 0],
+            ],
+        },
+        Case {
+            // Property iff (boolean sides; Verilator
+            // rejects ## delays inside iff operands,
+            // checked 2026-12-27 -- temporal iff native
+            // text is for external formal tools).
+            named: named(
+                PropKind::Assert,
+                "iff_check",
+                Prop::iff(leaf("a"), leaf("b")),
+            ),
+            rows: vec![
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [1, 1, 0, 0],
+                [0, 0, 0, 0],
+            ],
+        },
+        Case {
             named: named(
                 PropKind::Assert,
                 "until_check",
